@@ -350,6 +350,147 @@ public final class MumboClientMCPServer {
                 "qos": qosJSON
             ]))
 
+        case "client_set_transmit_mode":
+            guard let mode = args["transmit_mode"]?.stringValue?.trimmingCharacters(in: .whitespaces),
+                  mode == "vad" || mode == "ptt"
+            else {
+                return wrapToolResult(.error("transmit_mode must be 'vad' or 'ptt'"))
+            }
+            session.setTransmitMode(mode, transmitting: args["transmitting"]?.boolValue)
+            toolResult = .json(.object([
+                "transmit_mode": .string(session.transmitMode),
+                "is_transmitting": .bool(session.isTransmitting)
+            ]))
+
+        case "client_send_chat":
+            guard let text = args["text"]?.stringValue?.trimmingCharacters(in: .whitespaces), !text.isEmpty else {
+                return wrapToolResult(.error("text is required"))
+            }
+            let mode = args["transport_mode"]?.stringValue ?? "text_stream"
+            guard mode == "text_stream" || mode == "legacy" else {
+                return wrapToolResult(.error("transport_mode must be 'text_stream' or 'legacy'"))
+            }
+            let msg = session.sendChat(
+                channelID: args["channel_id"]?.stringValue,
+                text: text,
+                sender: args["sender"]?.stringValue,
+                transportMode: mode
+            )
+            toolResult = .json(.object(msg))
+
+        case "client_list_chat":
+            let filter = args["channel_id"]?.stringValue?.trimmingCharacters(in: .whitespaces) ?? ""
+            let limit = max(1, min(args["limit"]?.intValue ?? 50, MumboSessionController.maxEventLogCapacity))
+            let filtered = session.chatMessages.filter { filter.isEmpty || $0["channel_id"]?.stringValue == filter }
+            let slice = Array(filtered.suffix(limit))
+            toolResult = .json(.object([
+                "count": .int(slice.count),
+                "messages": .array(slice.map(JSONValue.object))
+            ]))
+
+        case "client_set_participant_audio":
+            guard let pid = args["participant_id"]?.stringValue?.trimmingCharacters(in: .whitespaces), !pid.isEmpty else {
+                return wrapToolResult(.error("participant_id is required"))
+            }
+            let vol: Double? = {
+                if case let .double(d) = args["local_volume"] { return d }
+                if case let .int(i) = args["local_volume"] { return Double(i) }
+                return nil
+            }()
+            let updated = session.setParticipantAudio(
+                participantID: pid,
+                localMuted: args["local_muted"]?.boolValue,
+                localVolume: vol
+            )
+            toolResult = .json(.object(updated))
+
+        case "client_list_audio_devices":
+            toolResult = .json(session.audioStateJSON())
+
+        case "client_select_audio_device":
+            guard let kind = args["kind"]?.stringValue,
+                  let deviceID = args["device_id"]?.stringValue,
+                  session.selectAudioDevice(kind: kind, deviceID: deviceID)
+            else {
+                return wrapToolResult(.error("invalid audio device kind or device_id"))
+            }
+            toolResult = .json(.object([
+                "kind": .string(kind),
+                "selected_device_id": .string(deviceID)
+            ]))
+
+        case "client_manage_bookmarks":
+            let action = args["action"]?.stringValue ?? ""
+            switch action {
+            case "list":
+                toolResult = .json(.object([
+                    "count": .int(session.bookmarks.count),
+                    "bookmarks": .array(session.bookmarks.map(JSONValue.object))
+                ]))
+            case "add":
+                guard let baseURL = args["base_url"]?.stringValue, !baseURL.isEmpty,
+                      let identity = args["identity"]?.stringValue, !identity.isEmpty
+                else {
+                    return wrapToolResult(.error("base_url and identity are required"))
+                }
+                let bm = session.addBookmark(
+                    id: args["id"]?.stringValue,
+                    name: args["name"]?.stringValue,
+                    baseURL: baseURL,
+                    identity: identity,
+                    displayName: args["display_name"]?.stringValue
+                )
+                toolResult = .json(.object([
+                    "bookmark": .object(bm),
+                    "count": .int(session.bookmarks.count)
+                ]))
+            case "remove":
+                guard let id = args["id"]?.stringValue, !id.isEmpty else {
+                    return wrapToolResult(.error("id is required"))
+                }
+                let removed = session.removeBookmark(id: id)
+                toolResult = .json(.object([
+                    "removed": .bool(removed),
+                    "id": .string(id),
+                    "count": .int(session.bookmarks.count)
+                ]))
+            default:
+                toolResult = .error("action must be 'list', 'add', or 'remove'")
+            }
+
+        case "client_simulate_rpc":
+            let method = args["method"]?.stringValue?.trimmingCharacters(in: .whitespaces) ?? ""
+            if method.hasPrefix("lk.rpc") {
+                return wrapToolResult(.error("reserved lk.rpc prefix is forbidden"))
+            }
+            guard method.hasPrefix("mumbo.rpc."), method.count > "mumbo.rpc.".count else {
+                return wrapToolResult(.error("method must start with 'mumbo.rpc.'"))
+            }
+            if let target = args["target_channel_id"]?.stringValue, !target.isEmpty {
+                session.selectChannel(id: target)
+            }
+            session.recordEvent(
+                type: "rpc_simulated",
+                summary: method,
+                data: ["method": .string(method)]
+            )
+            toolResult = .json(.object([
+                "accepted": .bool(true),
+                "method": .string(method),
+                "selected_channel_id": session.selectedChannelID.map(JSONValue.string) ?? .null
+            ]))
+
+        case "client_get_audio_rack" where session.audioRackAdapter != nil:
+            toolResult = .json(session.audioRackAdapter!.audioRackSnapshotJSON())
+
+        case "client_configure_audio_rack" where session.audioRackAdapter != nil:
+            do {
+                let val = try session.audioRackAdapter!.configureAudioRack(args: args)
+                toolResult = .json(val)
+            } catch {
+                toolResult = .error(error.localizedDescription)
+            }
+
         case "client_refresh_from_server" where session.apiClient != nil:
             do {
                 try await session.refreshFromServer()
@@ -442,6 +583,15 @@ public final class MumboClientMCPServer {
                     "qos": qosJSON
                 ]).prettyJSONString()
             )
+        case "mumbo-client://chat":
+            return .success(
+                JSONValue.object([
+                    "count": .int(session.chatMessages.count),
+                    "messages": .array(session.chatMessages.map(JSONValue.object))
+                ]).prettyJSONString()
+            )
+        case "mumbo-client://audio":
+            return .success(session.audioStateJSON().prettyJSONString())
         default:
             return .failure(MCPError(code: MCPConstants.invalidParamsCode, message: "unknown resource: \(uri)"))
         }
@@ -622,8 +772,127 @@ public final class MumboClientMCPServer {
                 name: "get_media_qos",
                 description: "Read the client's standardized MediaQoSSnapshot (connection quality, RTT, jitter, packet loss ratio, bitrate, audio codec, transport type, ICE state, updated_at). Read-only, loopback/debug-only, and strictly redacted: never exposes candidate IPs, TURN credentials, or room JWTs.",
                 inputSchema: .object(["type": .string("object"), "additionalProperties": .bool(false), "properties": .object([:])])
+            ),
+            MCPTool(
+                name: "client_set_transmit_mode",
+                description: "Set transmit mode ('vad' or 'ptt') and optional PTT transmitting state.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "required": .array([.string("transmit_mode")]),
+                    "properties": .object([
+                        "transmit_mode": .object(["type": .string("string"), "enum": .array([.string("vad"), .string("ptt")])]),
+                        "transmitting": .object(["type": .string("boolean")])
+                    ])
+                ])
+            ),
+            MCPTool(
+                name: "client_send_chat",
+                description: "Send a text chat message over mumbo.text.chat or legacy transport mode.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "required": .array([.string("text")]),
+                    "properties": .object([
+                        "channel_id": .object(["type": .string("string")]),
+                        "text": .object(["type": .string("string")]),
+                        "sender": .object(["type": .string("string")]),
+                        "transport_mode": .object(["type": .string("string"), "enum": .array([.string("text_stream"), .string("legacy")])])
+                    ])
+                ])
+            ),
+            MCPTool(
+                name: "client_list_chat",
+                description: "List cached chat messages optionally filtered by channel_id and limit.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "channel_id": .object(["type": .string("string")]),
+                        "limit": .object(["type": .string("integer")])
+                    ])
+                ])
+            ),
+            MCPTool(
+                name: "client_set_participant_audio",
+                description: "Configure local mute and/or local volume (clamped 0.0..2.0) for a participant.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "required": .array([.string("participant_id")]),
+                    "properties": .object([
+                        "participant_id": .object(["type": .string("string")]),
+                        "local_muted": .object(["type": .string("boolean")]),
+                        "local_volume": .object(["type": .string("number")])
+                    ])
+                ])
+            ),
+            MCPTool(
+                name: "client_list_audio_devices",
+                description: "List available audio input/output devices and currently selected device IDs.",
+                inputSchema: .object(["type": .string("object"), "additionalProperties": .bool(false), "properties": .object([:])])
+            ),
+            MCPTool(
+                name: "client_select_audio_device",
+                description: "Select active input or output audio device by device_id.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "required": .array([.string("kind"), .string("device_id")]),
+                    "properties": .object([
+                        "kind": .object(["type": .string("string"), "enum": .array([.string("input"), .string("output")])]),
+                        "device_id": .object(["type": .string("string")])
+                    ])
+                ])
+            ),
+            MCPTool(
+                name: "client_manage_bookmarks",
+                description: "List, add, or remove saved server bookmarks.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "required": .array([.string("action")]),
+                    "properties": .object([
+                        "action": .object(["type": .string("string"), "enum": .array([.string("list"), .string("add"), .string("remove")])]),
+                        "id": .object(["type": .string("string")]),
+                        "name": .object(["type": .string("string")]),
+                        "base_url": .object(["type": .string("string")]),
+                        "identity": .object(["type": .string("string")]),
+                        "display_name": .object(["type": .string("string")])
+                    ])
+                ])
+            ),
+            MCPTool(
+                name: "client_simulate_rpc",
+                description: "Simulate a participant RPC call (requires mumbo.rpc.* prefix; rejects reserved lk.rpc* prefix).",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "required": .array([.string("method"), .string("payload")]),
+                    "properties": .object([
+                        "method": .object(["type": .string("string")]),
+                        "payload": .object(["type": .string("string")]),
+                        "source_identity": .object(["type": .string("string")]),
+                        "target_channel_id": .object(["type": .string("string")])
+                    ])
+                ])
             )
         ]
+
+        if session.audioRackAdapter != nil {
+            tools.append(MCPTool(
+                name: "client_get_audio_rack",
+                description: "Read Apple DAW audio plugin rack state (tracks, plugins, safe mode).",
+                inputSchema: .object(["type": .string("object"), "additionalProperties": .bool(false), "properties": .object([:])])
+            ))
+            tools.append(MCPTool(
+                name: "client_configure_audio_rack",
+                description: "Configure Apple DAW audio plugin rack (safe mode, plugin bypass, stage gain).",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "safe_mode": .object(["type": .string("boolean")]),
+                        "track_key": .object(["type": .string("string")]),
+                        "plugin_id": .object(["type": .string("string")]),
+                        "bypassed": .object(["type": .string("boolean")]),
+                        "stage_gain": .object(["type": .string("number")])
+                    ])
+                ])
+            ))
+        }
 
         if session.apiClient != nil {
             tools.append(MCPTool(
@@ -660,7 +929,9 @@ public final class MumboClientMCPServer {
                 uri: "mumbo-client://media-qos",
                 name: "Client Media QoS",
                 description: "Aggregated client media QoS snapshot without candidate IPs, TURN credentials, or room JWTs."
-            )
+            ),
+            MCPResource(uri: "mumbo-client://chat", name: "Client Chat Messages"),
+            MCPResource(uri: "mumbo-client://audio", name: "Client Audio Devices & Mode")
         ]
     }
 

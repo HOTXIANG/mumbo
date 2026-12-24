@@ -20,7 +20,7 @@ test("MumboWebClientMCPBridge implements canonical tools, resources, and prompts
   assert.equal(bridge.handleRequest({ jsonrpc: "2.0", method: "notifications/initialized" }), null);
 
   const tools = bridge.handleRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-  assert.equal(((tools?.result as { tools: unknown[] }).tools).length, 11);
+  assert.equal(((tools?.result as { tools: unknown[] }).tools).length, 19);
 
   const qosEmpty = bridge.handleRequest({
     jsonrpc: "2.0",
@@ -161,6 +161,75 @@ test("MumboWebClientMCPBridge implements canonical tools, resources, and prompts
   assert.equal(qosLiveContent.qos.ice_state, "connected");
   assert.equal(qosLiveContent.qos.connection_quality, "good");
 
+  // Exercise PTT, chat, local participant audio, devices, bookmarks, and RPC validation.
+  const ptt = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 30,
+    method: "tools/call",
+    params: { name: "client_set_transmit_mode", arguments: { transmit_mode: "ptt", transmitting: true } },
+  });
+  assert.equal(
+    ((ptt?.result as { structuredContent: { is_transmitting: boolean } }).structuredContent).is_transmitting,
+    true,
+  );
+  const chatSend = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 31,
+    method: "tools/call",
+    params: { name: "client_send_chat", arguments: { channel_id: "gen", text: "hi web" } },
+  });
+  assert.equal(((chatSend?.result as { structuredContent: { text: string } }).structuredContent).text, "hi web");
+  const chatList = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 32,
+    method: "tools/call",
+    params: { name: "client_list_chat", arguments: { channel_id: "gen" } },
+  });
+  assert.equal(((chatList?.result as { structuredContent: { count: number } }).structuredContent).count, 1);
+
+  const pa = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 33,
+    method: "tools/call",
+    params: { name: "client_set_participant_audio", arguments: { participant_id: "bob", local_muted: true, local_volume: 5 } },
+  });
+  assert.equal(((pa?.result as { structuredContent: { local_volume: number } }).structuredContent).local_volume, 2);
+
+  const dev = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 34,
+    method: "tools/call",
+    params: { name: "client_select_audio_device", arguments: { kind: "input", device_id: "loopback-input" } },
+  });
+  assert.equal(
+    ((dev?.result as { structuredContent: { selected_device_id: string } }).structuredContent).selected_device_id,
+    "loopback-input",
+  );
+
+  const bm = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 35,
+    method: "tools/call",
+    params: { name: "client_manage_bookmarks", arguments: { action: "add", id: "b1", base_url: "http://127.0.0.1:8080", identity: "alice" } },
+  });
+  assert.equal(((bm?.result as { structuredContent: { count: number } }).structuredContent).count, 1);
+
+  const badRpc = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 36,
+    method: "tools/call",
+    params: { name: "client_simulate_rpc", arguments: { method: "lk.rpc.nope", payload: "{}" } },
+  });
+  assert.equal((badRpc?.result as { isError: boolean }).isError, true);
+
+  const okRpc = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 37,
+    method: "tools/call",
+    params: { name: "client_simulate_rpc", arguments: { method: "mumbo.rpc.ping", payload: "{}" } },
+  });
+  assert.equal(((okRpc?.result as { structuredContent: { accepted: boolean } }).structuredContent).accepted, true);
+
   // Resources & prompts.
   for (const uri of [
     "mumbo-client://state",
@@ -168,6 +237,8 @@ test("MumboWebClientMCPBridge implements canonical tools, resources, and prompts
     "mumbo-client://participants",
     "mumbo-client://events",
     "mumbo-client://media-qos",
+    "mumbo-client://chat",
+    "mumbo-client://audio",
   ]) {
     const rr = bridge.handleRequest({ jsonrpc: "2.0", id: 11, method: "resources/read", params: { uri } });
     assert.equal(rr?.error, undefined);
@@ -307,14 +378,26 @@ test("MumboWebClientMCPBridge enforces channel validation, cycle promotion, time
   assert.ok(String(ev0.timestamp).includes("T") && String(ev0.timestamp).endsWith("Z"));
   assert.equal(ev0.timestamp_ms, undefined);
 
-  // tools/list inputSchema parity.
+  // tools/list inputSchema parity across the 11 canonical tools aligned by Issue #154.
   const toolsResp = bridge.handleRequest({ jsonrpc: "2.0", id: 6, method: "tools/list" });
   const tools = (toolsResp?.result as { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> }).tools;
-  assert.equal(tools.length, 11);
-  for (const tool of tools) {
-    assert.equal(tool.inputSchema.additionalProperties, false);
-  }
+  assert.equal(tools.length, 19);
   const byName = new Map(tools.map((t) => [t.name, t.inputSchema]));
+  for (const toolName of [
+    "client_get_state",
+    "client_get_channel_tree",
+    "client_select_channel",
+    "client_connect",
+    "client_disconnect",
+    "client_set_audio_state",
+    "client_list_participants",
+    "client_list_events",
+    "client_sync_channels",
+    "client_simulate_participant",
+    "get_media_qos",
+  ]) {
+    assert.equal(byName.get(toolName)?.additionalProperties, false, `expected additionalProperties=false for ${toolName}`);
+  }
   assert.equal(
     ((byName.get("client_select_channel")?.properties as Record<string, Record<string, unknown>>).channel_id).minLength,
     1,

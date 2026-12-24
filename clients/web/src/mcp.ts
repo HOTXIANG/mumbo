@@ -145,8 +145,12 @@ export interface WebClientDebugState {
   identity: string | null;
   is_muted: boolean;
   is_deafened: boolean;
+  transmit_mode: "vad" | "ptt";
+  is_transmitting: boolean;
   channel_count: number;
   participant_count: number;
+  chat_count: number;
+  bookmark_count: number;
   event_count: number;
 }
 
@@ -296,11 +300,40 @@ export class MumboWebClientMCPBridge {
   private identity: string | null = null;
   private isMuted = false;
   private isDeafened = false;
+  private transmitMode: "vad" | "ptt" = "vad";
+  private isTransmitting = false;
   private channels: Channel[] = [];
   private participants: WebParticipant[] = [];
+  private chatMessages: Array<{
+    id: number;
+    channel_id: string;
+    sender: string;
+    text: string;
+    transport_mode: string;
+    timestamp: string;
+  }> = [];
+  private participantAudio = new Map<string, { local_muted: boolean; local_volume: number }>();
+  private inputDevices = [
+    { id: "default-input", name: "System Default Microphone", kind: "input" },
+    { id: "loopback-input", name: "Loopback Virtual Mic", kind: "input" },
+  ];
+  private outputDevices = [
+    { id: "default-output", name: "System Default Speaker", kind: "output" },
+    { id: "loopback-output", name: "Loopback Virtual Output", kind: "output" },
+  ];
+  private selectedInputDeviceId: string | null = "default-input";
+  private selectedOutputDeviceId: string | null = "default-output";
+  private bookmarks: Array<{
+    id: string;
+    name: string;
+    base_url: string;
+    identity: string;
+    display_name: string;
+  }> = [];
   private events: WebClientDebugEvent[] = [];
   private mediaQoS: MediaQoSSnapshot | null = null;
   private nextEventId = 1;
+  private nextChatId = 1;
 
   constructor(options: { platform?: string; serverUrl?: string | null } = {}) {
     this.platform = options.platform ?? "web";
@@ -325,8 +358,12 @@ export class MumboWebClientMCPBridge {
       identity: this.identity,
       is_muted: this.isMuted,
       is_deafened: this.isDeafened,
+      transmit_mode: this.transmitMode,
+      is_transmitting: this.isTransmitting,
       channel_count: this.channels.length,
       participant_count: this.participants.length,
+      chat_count: this.chatMessages.length,
+      bookmark_count: this.bookmarks.length,
       event_count: this.events.length,
     };
   }
@@ -622,6 +659,171 @@ export class MumboWebClientMCPBridge {
           qos: this.mediaQoS,
         });
 
+      case "client_set_transmit_mode": {
+        const mode = typeof args.transmit_mode === "string" ? args.transmit_mode.trim() : "";
+        if (mode !== "vad" && mode !== "ptt") {
+          return errorToolResult("transmit_mode must be 'vad' or 'ptt'");
+        }
+        this.transmitMode = mode;
+        if (typeof args.transmitting === "boolean") {
+          this.isTransmitting = args.transmitting;
+        } else if (mode === "vad") {
+          this.isTransmitting = false;
+        }
+        this.recordEvent("transmit_mode_changed", mode, {
+          transmit_mode: this.transmitMode,
+          is_transmitting: this.isTransmitting,
+        });
+        return jsonToolResult({
+          transmit_mode: this.transmitMode,
+          is_transmitting: this.isTransmitting,
+        });
+      }
+
+      case "client_send_chat": {
+        const text = typeof args.text === "string" ? args.text.trim() : "";
+        if (!text) return errorToolResult("text is required");
+        const mode = typeof args.transport_mode === "string" ? args.transport_mode.trim() : "text_stream";
+        if (mode !== "text_stream" && mode !== "legacy") {
+          return errorToolResult("transport_mode must be 'text_stream' or 'legacy'");
+        }
+        const channelId =
+          typeof args.channel_id === "string" && args.channel_id.trim().length > 0
+            ? args.channel_id.trim()
+            : (this.selectedChannelId ?? "root");
+        const sender =
+          typeof args.sender === "string" && args.sender.trim().length > 0
+            ? args.sender.trim()
+            : (this.identity ?? "local-user");
+        const msg = {
+          id: this.nextChatId++,
+          channel_id: channelId,
+          sender,
+          text,
+          transport_mode: mode,
+          timestamp: new Date().toISOString(),
+        };
+        if (this.chatMessages.length >= MAX_EVENT_LOG_CAPACITY) {
+          this.chatMessages.shift();
+        }
+        this.chatMessages.push(msg);
+        this.recordEvent("chat_sent", channelId, { channel_id: channelId, transport_mode: mode });
+        return jsonToolResult(msg);
+      }
+
+      case "client_list_chat": {
+        const filter = typeof args.channel_id === "string" ? args.channel_id.trim() : "";
+        const rawLimit = typeof args.limit === "number" ? Math.floor(args.limit) : DEFAULT_EVENT_LIMIT;
+        const limit = Math.max(1, Math.min(rawLimit, MAX_EVENT_LOG_CAPACITY));
+        const filtered = filter
+          ? this.chatMessages.filter((m) => m.channel_id === filter)
+          : this.chatMessages;
+        const items = filtered.slice(-limit);
+        return jsonToolResult({ count: items.length, messages: items });
+      }
+
+      case "client_set_participant_audio": {
+        const pid = typeof args.participant_id === "string" ? args.participant_id.trim() : "";
+        if (!pid) return errorToolResult("participant_id is required");
+        const cur = this.participantAudio.get(pid) ?? { local_muted: false, local_volume: 1.0 };
+        if (typeof args.local_muted === "boolean") cur.local_muted = args.local_muted;
+        if (typeof args.local_volume === "number" && Number.isFinite(args.local_volume)) {
+          cur.local_volume = Math.max(0.0, Math.min(2.0, args.local_volume));
+        }
+        this.participantAudio.set(pid, cur);
+        this.recordEvent("participant_audio_updated", pid, { participant_id: pid, ...cur });
+        return jsonToolResult({ participant_id: pid, ...cur });
+      }
+
+      case "client_list_audio_devices":
+        return jsonToolResult({
+          input_devices: this.inputDevices,
+          output_devices: this.outputDevices,
+          selected_input_device_id: this.selectedInputDeviceId,
+          selected_output_device_id: this.selectedOutputDeviceId,
+        });
+
+      case "client_select_audio_device": {
+        const kind = typeof args.kind === "string" ? args.kind.trim() : "";
+        const deviceId = typeof args.device_id === "string" ? args.device_id.trim() : "";
+        if (!deviceId) return errorToolResult("device_id is required");
+        if (kind === "input") {
+          if (!this.inputDevices.some((d) => d.id === deviceId)) {
+            return errorToolResult("unknown input device_id");
+          }
+          this.selectedInputDeviceId = deviceId;
+        } else if (kind === "output") {
+          if (!this.outputDevices.some((d) => d.id === deviceId)) {
+            return errorToolResult("unknown output device_id");
+          }
+          this.selectedOutputDeviceId = deviceId;
+        } else {
+          return errorToolResult("kind must be 'input' or 'output'");
+        }
+        this.recordEvent("audio_device_selected", deviceId, { kind, device_id: deviceId });
+        return jsonToolResult({ kind, selected_device_id: deviceId });
+      }
+
+      case "client_manage_bookmarks": {
+        const action = typeof args.action === "string" ? args.action.trim() : "";
+        if (action === "list") {
+          return jsonToolResult({ count: this.bookmarks.length, bookmarks: this.bookmarks });
+        }
+        if (action === "add") {
+          const baseUrl = typeof args.base_url === "string" ? args.base_url.trim() : "";
+          const identity = typeof args.identity === "string" ? args.identity.trim() : "";
+          if (!baseUrl || !identity) return errorToolResult("base_url and identity are required");
+          const id =
+            typeof args.id === "string" && args.id.trim().length > 0
+              ? args.id.trim()
+              : `bm-${this.bookmarks.length + 1}`;
+          const bm = {
+            id,
+            name: typeof args.name === "string" && args.name.trim().length > 0 ? args.name.trim() : baseUrl,
+            base_url: baseUrl,
+            identity,
+            display_name:
+              typeof args.display_name === "string" && args.display_name.trim().length > 0
+                ? args.display_name.trim()
+                : identity,
+          };
+          const idx = this.bookmarks.findIndex((b) => b.id === id);
+          if (idx >= 0) this.bookmarks[idx] = bm;
+          else this.bookmarks.push(bm);
+          return jsonToolResult({ bookmark: bm, count: this.bookmarks.length });
+        }
+        if (action === "remove") {
+          const id = typeof args.id === "string" ? args.id.trim() : "";
+          if (!id) return errorToolResult("id is required");
+          const before = this.bookmarks.length;
+          this.bookmarks = this.bookmarks.filter((b) => b.id !== id);
+          return jsonToolResult({
+            removed: this.bookmarks.length !== before,
+            id,
+            count: this.bookmarks.length,
+          });
+        }
+        return errorToolResult("action must be 'list', 'add', or 'remove'");
+      }
+
+      case "client_simulate_rpc": {
+        const method = typeof args.method === "string" ? args.method.trim() : "";
+        if (method.startsWith("lk.rpc")) {
+          return errorToolResult("reserved lk.rpc prefix is forbidden");
+        }
+        if (!method.startsWith("mumbo.rpc.") || method.length <= "mumbo.rpc.".length) {
+          return errorToolResult("method must start with 'mumbo.rpc.'");
+        }
+        const target = typeof args.target_channel_id === "string" ? args.target_channel_id.trim() : "";
+        if (target) this.selectedChannelId = target;
+        this.recordEvent("rpc_simulated", method, { method });
+        return jsonToolResult({
+          accepted: true,
+          method,
+          selected_channel_id: this.selectedChannelId,
+        });
+      }
+
       default:
         throw new RpcDispatchError(ERR_METHOD_NOT_FOUND, `unknown tool: ${name}`);
     }
@@ -655,6 +857,26 @@ export class MumboWebClientMCPBridge {
             available: this.mediaQoS !== null,
             connection_state: this.connectionState,
             qos: this.mediaQoS,
+          },
+          null,
+          2,
+        );
+      case "mumbo-client://chat":
+        return JSON.stringify(
+          { count: this.chatMessages.length, messages: this.chatMessages },
+          null,
+          2,
+        );
+      case "mumbo-client://audio":
+        return JSON.stringify(
+          {
+            transmit_mode: this.transmitMode,
+            is_transmitting: this.isTransmitting,
+            input_devices: this.inputDevices,
+            output_devices: this.outputDevices,
+            selected_input_device_id: this.selectedInputDeviceId,
+            selected_output_device_id: this.selectedOutputDeviceId,
+            participant_audio: Object.fromEntries(this.participantAudio.entries()),
           },
           null,
           2,
@@ -834,6 +1056,103 @@ function webToolDefinitions(): McpToolDefinition[] {
         "Read the client's standardized MediaQoSSnapshot (connection quality, RTT, jitter, packet loss ratio, bitrate, audio codec, transport type, ICE state, updated_at). Read-only, loopback/debug-only, and strictly redacted: never exposes candidate IPs, TURN credentials, or room JWTs.",
       inputSchema: { type: "object", additionalProperties: false, properties: {} },
     },
+    {
+      name: "client_set_transmit_mode",
+      description: "Set transmit mode ('vad' or 'ptt') and optional PTT transmitting state.",
+      inputSchema: {
+        type: "object",
+        required: ["transmit_mode"],
+        properties: {
+          transmit_mode: { type: "string", enum: ["vad", "ptt"] },
+          transmitting: { type: "boolean" },
+        },
+      },
+    },
+    {
+      name: "client_send_chat",
+      description: "Send a text chat message over mumbo.text.chat or legacy transport mode.",
+      inputSchema: {
+        type: "object",
+        required: ["text"],
+        properties: {
+          channel_id: { type: "string" },
+          text: { type: "string" },
+          sender: { type: "string" },
+          transport_mode: { type: "string", enum: ["text_stream", "legacy"] },
+        },
+      },
+    },
+    {
+      name: "client_list_chat",
+      description: "List cached chat messages optionally filtered by channel_id and limit.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          channel_id: { type: "string" },
+          limit: { type: "integer" },
+        },
+      },
+    },
+    {
+      name: "client_set_participant_audio",
+      description: "Configure local mute and/or local volume (clamped 0.0..2.0) for a participant.",
+      inputSchema: {
+        type: "object",
+        required: ["participant_id"],
+        properties: {
+          participant_id: { type: "string" },
+          local_muted: { type: "boolean" },
+          local_volume: { type: "number" },
+        },
+      },
+    },
+    {
+      name: "client_list_audio_devices",
+      description: "List available audio input/output devices and currently selected device IDs.",
+      inputSchema: { type: "object", additionalProperties: false, properties: {} },
+    },
+    {
+      name: "client_select_audio_device",
+      description: "Select active input or output audio device by device_id.",
+      inputSchema: {
+        type: "object",
+        required: ["kind", "device_id"],
+        properties: {
+          kind: { type: "string", enum: ["input", "output"] },
+          device_id: { type: "string" },
+        },
+      },
+    },
+    {
+      name: "client_manage_bookmarks",
+      description: "List, add, or remove saved server bookmarks.",
+      inputSchema: {
+        type: "object",
+        required: ["action"],
+        properties: {
+          action: { type: "string", enum: ["list", "add", "remove"] },
+          id: { type: "string" },
+          name: { type: "string" },
+          base_url: { type: "string" },
+          identity: { type: "string" },
+          display_name: { type: "string" },
+        },
+      },
+    },
+    {
+      name: "client_simulate_rpc",
+      description: "Simulate a participant RPC call (requires mumbo.rpc.* prefix; rejects reserved lk.rpc* prefix).",
+      inputSchema: {
+        type: "object",
+        required: ["method", "payload"],
+        properties: {
+          method: { type: "string" },
+          payload: { type: "string" },
+          source_identity: { type: "string" },
+          target_channel_id: { type: "string" },
+        },
+      },
+    },
   ];
 }
 
@@ -849,6 +1168,8 @@ function webResourceDefinitions(): McpResourceDefinition[] {
       mimeType: "application/json",
       description: "Aggregated client media QoS snapshot without candidate IPs, TURN credentials, or room JWTs.",
     },
+    { uri: "mumbo-client://chat", name: "Client Chat Messages", mimeType: "application/json" },
+    { uri: "mumbo-client://audio", name: "Client Audio Devices & Mode", mimeType: "application/json" },
   ];
 }
 

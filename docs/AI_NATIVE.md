@@ -4,6 +4,13 @@ Mumbo implements native **Model Context Protocol (MCP `2025-03-26`, JSON-RPC 2.0
 
 Canonical specification: [`../protocol/mcp.yaml`](../protocol/mcp.yaml) · Architecture decision: [`adr/0003-ai-native-mcp.md`](adr/0003-ai-native-mcp.md)
 
+### Current Coverage Summary
+
+| Surface | Tools | Resources | Prompts | Feature Gate |
+| --- | --- | --- | --- | --- |
+| Control plane (`mumbo-server`) | **44** (11 core + 31 admin + 2 debug) | **9** (5 base + 4 admin) | **5** | `MUMBO_MCP_ADMIN_TOOLS`, `MUMBO_MCP_DEBUG_TOOLS` (both default `true` in dev; set `false` in production) |
+| Client debug bridge (`core`, `apple`, `web`, `linux`, `windows`, `android`) | **19** canonical (+4 optional connected / Apple DAW rack tools) | **7** | **2** | Debug builds only, loopback-only (`127.0.0.1` / `localhost` / `::1`) |
+
 ---
 
 ## 1. Pre-Configured MCP Servers (`.mcp.json`)
@@ -38,6 +45,11 @@ cargo run --manifest-path core/Cargo.toml --bin mumbo-client-mcp -- --platform l
 # Apple Swift client MCP debug bridge (stdio or loopback HTTP, optionally connected to mumbo-server)
 make dev-apple-mcp
 swift run --package-path clients/apple MumboAppleMCP --server-url http://127.0.0.1:8080 --http 8081
+
+# Unified AI-agent full-feature MCP E2E suite (server HTTP/stdio + Rust desktop + Web + Apple)
+make test-mcp-agent
+# Or skip Apple Swift build (matches Linux CI):
+python3 -B scripts/mcp_agent_e2e.py --skip-apple --json-report /tmp/mcp-e2e.json
 ```
 
 ---
@@ -60,10 +72,10 @@ swift run --package-path clients/apple MumboAppleMCP --server-url http://127.0.0
 5. Read `mumbo-client://state` and `mumbo-client://events` resources to review transitions.
 
 ### Playbook C: Cross-Platform Client Bridges
-- **Apple (`clients/apple`)**: Embed `MumboClientMCPServer` + `MumboClientMCPHTTPBridge` (port `8081` in `#if DEBUG`) backed by `MumboSessionController`.
-- **Linux (`clients/linux`)**: Depend on `mumbo_core::mcp::ClientMcpServer` and `mumbo_core::mcp_http::spawn_loopback_http_bridge` (port `8082` in debug builds) with a `ClientActionHandler` forwarding onto the GTK4 `glib::MainContext`.
-- **Windows (`clients/windows`)**: Call `mumbo_core_mcp_create`, `mumbo_core_mcp_handle_json`, `mumbo_core_free_string`, and `mumbo_core_mcp_destroy` via P/Invoke against `mumbo_core.dll`, marshaling UI updates onto `DispatcherQueue`.
-- **Android (`clients/android`)**: Implement `core-mcp` debug-only loopback server on `127.0.0.1:8083`, then expose it to host AI agents with:
+- **Apple (`clients/apple`)**: `MumboApp` embeds `MumboClientMCPServer` + `MumboClientMCPHTTPBridge` (loopback `127.0.0.1:8081` in `#if DEBUG`, configurable via `MUMBO_APPLE_MCP_PORT`, opt-out via `MUMBO_APPLE_MCP_DISABLED=1`) backed by `MumboSessionController` and `LiveAudioRackMCPAdapter` for optional DAW rack tools (`client_get_audio_rack`, `client_configure_audio_rack`).
+- **Linux (`clients/linux`)**: `src/mcp_bridge.rs` wraps `mumbo_core::mcp::ClientMcpServer` and `mumbo_core::mcp_http::spawn_loopback_http_bridge` (port `8082` in debug builds) with a `ClientActionHandler` forwarding onto the GTK4 `glib::MainContext`.
+- **Windows (`clients/windows`)**: `MumboClientMcpBridge.cs` calls `CreateMcpHandle`, `HandleMcpJson`, and `DestroyMcpHandle` on `MumboCoreNative` against `mumbo_core.dll`, marshaling UI updates onto `DispatcherQueue`.
+- **Android (`clients/android`)**: `core-mcp` provides `ClientMcpBridge` + `LoopbackMcpHttpServer` on `127.0.0.1:8083` (debug-only), exposed to host AI agents with:
   ```bash
   adb forward tcp:8083 tcp:8083
   ```
@@ -73,7 +85,7 @@ swift run --package-path clients/apple MumboAppleMCP --server-url http://127.0.0
 
 ## 4. Security Rules
 
-- Never set `MUMBO_MCP_DEBUG_TOOLS=true` in untrusted production deployments.
+- Never set `MUMBO_MCP_DEBUG_TOOLS=true` or `MUMBO_MCP_ADMIN_TOOLS=true` in untrusted production deployments.
 - Always set `MUMBO_MCP_AUTH_TOKEN` when exposing `/mcp` beyond localhost.
-- Never log or return `LIVEKIT_API_SECRET`, `MUMBO_MCP_AUTH_TOKEN`, or raw minted JWTs inside diagnostic event buffers.
+- Never log or return `LIVEKIT_API_SECRET`, `MUMBO_MCP_AUTH_TOKEN`, `MUMBO_ADMIN_BOOTSTRAP_TOKEN`, S3 credentials, Ingress stream keys, or raw minted JWTs inside diagnostic event buffers, audit logs, or redacted config outputs.
 - Keep client MCP debug bridges bound strictly to loopback (`127.0.0.1`, `localhost`, or `::1`) and disabled in store/production release builds.

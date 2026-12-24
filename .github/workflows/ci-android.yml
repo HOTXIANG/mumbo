@@ -37,7 +37,7 @@ jobs:
         working-directory: clients/android
         run: |
           chmod +x gradlew
-          ./gradlew :core-network:test testDebugUnitTest assembleDebug --no-daemon
+          ./gradlew :core-network:test :core-mcp:test testDebugUnitTest assembleDebug --no-daemon
 
       - name: Validate Android scaffold structure
         if: steps.gradle.outputs.exists != 'true'

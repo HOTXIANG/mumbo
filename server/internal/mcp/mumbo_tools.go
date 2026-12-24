@@ -644,7 +644,9 @@ func registerMumboTools(
 				"properties":           map[string]any{},
 			},
 		}, func(_ context.Context, _ json.RawMessage) (CallToolResult, error) {
-			store.Reset()
+			if err := store.Reset(); err != nil {
+				return ToolErrorResult(err.Error()), nil
+			}
 			presence.Reset()
 			eventLog.Reset()
 			eventLog.Record("dev_state_reset", "channels, presence, and event log reset", map[string]any{"source": "mcp"})
