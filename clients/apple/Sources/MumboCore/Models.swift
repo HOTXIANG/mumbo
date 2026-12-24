@@ -19,7 +19,74 @@ public struct HealthResponse: Codable, Equatable, Sendable {
     }
 }
 
+/// Compact anonymous status probe payload aligned with `GET /api/v1/status`.
+/// `activeUsers` is omitted (`nil`) when `MUMBO_PUBLIC_STATS_ENABLED=false`.
+public struct MumboPublicStatus: Codable, Equatable, Sendable {
+    public let status: String
+    public let version: String
+    public let channelCount: Int
+    public let activeUsers: Int?
+    public let maxUsers: Int
+    public let allowAnonymous: Bool
+    public let serverTime: String
+
+    public var isFull: Bool {
+        guard let activeUsers, maxUsers > 0 else { return false }
+        return activeUsers >= maxUsers
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case version
+        case channelCount = "channel_count"
+        case activeUsers = "active_users"
+        case maxUsers = "max_users"
+        case allowAnonymous = "allow_anonymous"
+        case serverTime = "server_time"
+    }
+
+    public init(
+        status: String,
+        version: String,
+        channelCount: Int,
+        activeUsers: Int? = nil,
+        maxUsers: Int = 0,
+        allowAnonymous: Bool = true,
+        serverTime: String
+    ) {
+        self.status = status
+        self.version = version
+        self.channelCount = channelCount
+        self.activeUsers = activeUsers
+        self.maxUsers = maxUsers
+        self.allowAnonymous = allowAnonymous
+        self.serverTime = serverTime
+    }
+}
+
+/// Result of probing `GET /api/v1/status`, distinguishing initial TCP/TLS
+/// handshake probes from reused keep-alive connection probes.
+public struct MumboStatusProbeResult: Equatable, Sendable {
+    public let status: MumboPublicStatus
+    public let rttMs: Int
+    public let isReusedConnection: Bool
+    public let handshakeMs: Int?
+
+    public init(
+        status: MumboPublicStatus,
+        rttMs: Int,
+        isReusedConnection: Bool = false,
+        handshakeMs: Int? = nil
+    ) {
+        self.status = status
+        self.rttMs = max(0, rttMs)
+        self.isReusedConnection = isReusedConnection
+        self.handshakeMs = handshakeMs.map { max(0, $0) }
+    }
+}
+
 public struct MumboServerInfo: Codable, Equatable, Sendable {
+    public let serverID: String?
     public let name: String
     public let version: String
     public let protocolVersion: String
@@ -29,6 +96,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
     public let mcpEndpoint: String?
 
     enum CodingKeys: String, CodingKey {
+        case serverID = "server_id"
         case name
         case version
         case protocolVersion = "protocol_version"
@@ -45,8 +113,10 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         livekitURL: String,
         rootChannelID: String,
         channelCount: Int,
-        mcpEndpoint: String? = nil
+        mcpEndpoint: String? = nil,
+        serverID: String? = nil
     ) {
+        self.serverID = serverID
         self.name = name
         self.version = version
         self.protocolVersion = protocolVersion
@@ -64,11 +134,21 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
     public let description: String
     public let position: Int
     public let maxUsers: Int
+    public let temporary: Bool?
+    public let hasPassword: Bool?
     public let audioProfile: ChannelAudioProfile?
     public let roomName: String
     public let e2eeEnabled: Bool?
     public let e2eeMode: E2EEMode?
     public let createdAt: String
+
+    public var isTemporary: Bool {
+        temporary ?? false
+    }
+
+    public var isPasswordProtected: Bool {
+        hasPassword ?? false
+    }
 
     public var effectiveAudioProfile: ChannelAudioProfile {
         audioProfile ?? .voice
@@ -89,6 +169,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         case description
         case position
         case maxUsers = "max_users"
+        case temporary
+        case hasPassword = "has_password"
         case audioProfile = "audio_profile"
         case roomName = "room_name"
         case e2eeEnabled = "e2ee_enabled"
@@ -103,6 +185,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         description: String = "",
         position: Int = 0,
         maxUsers: Int = 0,
+        temporary: Bool? = nil,
+        hasPassword: Bool? = nil,
         audioProfile: ChannelAudioProfile? = nil,
         roomName: String,
         e2eeEnabled: Bool? = nil,
@@ -115,6 +199,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         self.description = description
         self.position = position
         self.maxUsers = maxUsers
+        self.temporary = temporary
+        self.hasPassword = hasPassword
         self.audioProfile = audioProfile
         self.roomName = roomName
         self.e2eeEnabled = e2eeEnabled
@@ -137,6 +223,8 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
     public let description: String
     public let position: Int
     public let maxUsers: Int
+    public let temporary: Bool?
+    public let password: String?
     public let audioProfile: ChannelAudioProfile?
     public let e2eeEnabled: Bool?
     public let e2eeMode: E2EEMode?
@@ -147,6 +235,8 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
         case description
         case position
         case maxUsers = "max_users"
+        case temporary
+        case password
         case audioProfile = "audio_profile"
         case e2eeEnabled = "e2ee_enabled"
         case e2eeMode = "e2ee_mode"
@@ -158,6 +248,8 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
         description: String = "",
         position: Int = 0,
         maxUsers: Int = 0,
+        temporary: Bool? = nil,
+        password: String? = nil,
         audioProfile: ChannelAudioProfile? = nil,
         e2eeEnabled: Bool? = nil,
         e2eeMode: E2EEMode? = nil
@@ -167,9 +259,69 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
         self.description = description
         self.position = position
         self.maxUsers = maxUsers
+        self.temporary = temporary
+        self.password = password
         self.audioProfile = audioProfile
         self.e2eeEnabled = e2eeEnabled
         self.e2eeMode = e2eeMode
+    }
+}
+
+public struct UpdateChannelRequest: Codable, Equatable, Sendable {
+    public let parentID: String?
+    public let name: String?
+    public let description: String?
+    public let position: Int?
+    public let maxUsers: Int?
+    public let temporary: Bool?
+    public let password: String?
+    public let clearPassword: Bool?
+    public let audioProfile: ChannelAudioProfile?
+    public let allowScreenShare: Bool?
+    public let allowVideo: Bool?
+    public let e2eeEnabled: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case parentID = "parent_id"
+        case name
+        case description
+        case position
+        case maxUsers = "max_users"
+        case temporary
+        case password
+        case clearPassword = "clear_password"
+        case audioProfile = "audio_profile"
+        case allowScreenShare = "allow_screen_share"
+        case allowVideo = "allow_video"
+        case e2eeEnabled = "e2ee_enabled"
+    }
+
+    public init(
+        parentID: String? = nil,
+        name: String? = nil,
+        description: String? = nil,
+        position: Int? = nil,
+        maxUsers: Int? = nil,
+        temporary: Bool? = nil,
+        password: String? = nil,
+        clearPassword: Bool? = nil,
+        audioProfile: ChannelAudioProfile? = nil,
+        allowScreenShare: Bool? = nil,
+        allowVideo: Bool? = nil,
+        e2eeEnabled: Bool? = nil
+    ) {
+        self.parentID = parentID
+        self.name = name
+        self.description = description
+        self.position = position
+        self.maxUsers = maxUsers
+        self.temporary = temporary
+        self.password = password
+        self.clearPassword = clearPassword
+        self.audioProfile = audioProfile
+        self.allowScreenShare = allowScreenShare
+        self.allowVideo = allowVideo
+        self.e2eeEnabled = e2eeEnabled
     }
 }
 
@@ -177,12 +329,14 @@ public struct JoinTokenRequest: Codable, Equatable, Sendable {
     public let identity: String
     public let displayName: String
     public let metadata: String
+    public let password: String?
     public let attributes: [String: String]?
 
     enum CodingKeys: String, CodingKey {
         case identity
         case displayName = "display_name"
         case metadata
+        case password
         case attributes
     }
 
@@ -190,11 +344,13 @@ public struct JoinTokenRequest: Codable, Equatable, Sendable {
         identity: String,
         displayName: String = "",
         metadata: String = "",
+        password: String? = nil,
         attributes: [String: String]? = nil
     ) {
         self.identity = identity
         self.displayName = displayName
         self.metadata = metadata
+        self.password = password
         self.attributes = attributes
     }
 }
@@ -269,6 +425,111 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
     }
 }
 
+public enum MumboPrioritySpeakerAttribute {
+    public static let attributeKey = "priority_speaker"
+
+    /// Parses a participant attribute string value for `priority_speaker`.
+    /// Accepts `"true"`, `"1"`, or `"yes"` (case-insensitive, trimmed).
+    public static func parse(_ rawValue: String?) -> Bool {
+        guard let rawValue else { return false }
+        switch rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "true", "1", "yes":
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+/// Canonical per-user local audio preference persisted under `(serverKey, identity)`.
+public struct ParticipantAudioPreference: Codable, Equatable, Sendable {
+    public static let volumeRange: ClosedRange<Double> = 0.0...3.0
+    public static let defaultVolume: Double = 1.0
+    public static let unitySnapTolerance: Double = 0.025
+    public static let `default` = ParticipantAudioPreference()
+
+    private static let defaultEpsilon: Double = 0.000_001
+
+    public var volume: Double
+    public var isLocallyMuted: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case volume
+        case isLocallyMuted = "is_locally_muted"
+    }
+
+    public init(
+        volume: Double = defaultVolume,
+        isLocallyMuted: Bool = false
+    ) {
+        self.volume = Self.clampVolume(volume)
+        self.isLocallyMuted = isLocallyMuted
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawVolume = (try? container.decodeIfPresent(Double.self, forKey: .volume)) ?? Self.defaultVolume
+        self.volume = Self.clampVolume(rawVolume)
+        self.isLocallyMuted = (try? container.decodeIfPresent(Bool.self, forKey: .isLocallyMuted)) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(Self.clampVolume(volume), forKey: .volume)
+        try container.encode(isLocallyMuted, forKey: .isLocallyMuted)
+    }
+
+    /// Returns `true` when both volume and local mute match unmodified defaults.
+    public var isDefault: Bool {
+        abs(Self.clampVolume(volume) - Self.defaultVolume) <= Self.defaultEpsilon && !isLocallyMuted
+    }
+
+    /// Clamps a raw volume multiplier into `0.0...3.0` (`0%–300%`), safely handling `NaN` and `±inf`.
+    public static func clampVolume(_ raw: Double) -> Double {
+        if raw.isNaN {
+            return defaultVolume
+        }
+        if raw <= volumeRange.lowerBound {
+            return volumeRange.lowerBound
+        }
+        if raw >= volumeRange.upperBound {
+            return volumeRange.upperBound
+        }
+        return raw
+    }
+
+    /// Clamps `raw` to `0.0...3.0` and snaps values within `1.0 ± tolerance` directly to `1.0`.
+    public static func snapVolume(_ raw: Double, tolerance: Double = unitySnapTolerance) -> Double {
+        let clamped = clampVolume(raw)
+        let effectiveTolerance = (tolerance.isNaN || tolerance < 0) ? 0.0 : tolerance
+        // Include a tiny epsilon so exact decimal boundaries (e.g. 0.975 / 1.025) snap under IEEE-754.
+        if abs(clamped - defaultVolume) <= effectiveTolerance + 1e-12 {
+            return defaultVolume
+        }
+        return clamped
+    }
+
+    /// Returns `true` when `raw` (after clamping) falls inside the unity snap zone (`1.0 ± tolerance`).
+    public static func isSnappedToUnity(_ raw: Double, tolerance: Double = unitySnapTolerance) -> Bool {
+        let clamped = clampVolume(raw)
+        let effectiveTolerance = (tolerance.isNaN || tolerance < 0) ? 0.0 : tolerance
+        return abs(clamped - defaultVolume) <= effectiveTolerance + 1e-12
+    }
+
+    /// Builds a canonical server key, preferring a non-empty `server_id` and otherwise
+    /// falling back to `MumboServerURLNormalizer.canonicalKey` (`scheme://host:port/path`).
+    /// Returns an empty string when `serverID` is absent and `baseURLString` cannot be normalized safely.
+    public static func canonicalServerKey(serverID: String?, baseURLString: String) -> String {
+        if let trimmedID = serverID?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedID.isEmpty {
+            return "server-id:\(trimmedID)"
+        }
+        if let canonicalURL = try? MumboServerURLNormalizer.canonicalKey(baseURLString) {
+            return canonicalURL
+        }
+        return ""
+    }
+}
+
 public struct PresenceParticipant: Codable, Identifiable, Equatable, Sendable {
     public var id: String { identity }
     public let identity: String
@@ -281,7 +542,13 @@ public struct PresenceParticipant: Codable, Identifiable, Equatable, Sendable {
     public let hidden: Bool?
     public let agent: Bool?
     public let recorder: Bool?
+    public let prioritySpeaker: Bool?
     public let joinedAt: String
+
+    /// Effective priority-speaker flag from explicit `priority_speaker` JSON field or participant attributes.
+    public var isPrioritySpeaker: Bool {
+        prioritySpeaker ?? MumboPrioritySpeakerAttribute.parse(attributes?[MumboPrioritySpeakerAttribute.attributeKey])
+    }
 
     enum CodingKeys: String, CodingKey {
         case identity
@@ -294,6 +561,7 @@ public struct PresenceParticipant: Codable, Identifiable, Equatable, Sendable {
         case hidden
         case agent
         case recorder
+        case prioritySpeaker = "priority_speaker"
         case joinedAt = "joined_at"
     }
 
@@ -308,6 +576,7 @@ public struct PresenceParticipant: Codable, Identifiable, Equatable, Sendable {
         hidden: Bool? = nil,
         agent: Bool? = nil,
         recorder: Bool? = nil,
+        prioritySpeaker: Bool? = nil,
         joinedAt: String
     ) {
         self.identity = identity
@@ -320,6 +589,7 @@ public struct PresenceParticipant: Codable, Identifiable, Equatable, Sendable {
         self.hidden = hidden
         self.agent = agent
         self.recorder = recorder
+        self.prioritySpeaker = prioritySpeaker
         self.joinedAt = joinedAt
     }
 }
@@ -820,6 +1090,7 @@ public struct MumboParticipant: Identifiable, Codable, Equatable, Sendable {
     public var isHidden: Bool?
     public var isAgent: Bool?
     public var isRecorder: Bool?
+    public var isPrioritySpeaker: Bool
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -836,6 +1107,8 @@ public struct MumboParticipant: Identifiable, Codable, Equatable, Sendable {
         case isHidden = "is_hidden"
         case isAgent = "is_agent"
         case isRecorder = "is_recorder"
+        case isPrioritySpeaker = "is_priority_speaker"
+        case prioritySpeaker = "priority_speaker"
     }
 
     public init(
@@ -852,7 +1125,8 @@ public struct MumboParticipant: Identifiable, Codable, Equatable, Sendable {
         attributes: [String: String]? = nil,
         isHidden: Bool? = nil,
         isAgent: Bool? = nil,
-        isRecorder: Bool? = nil
+        isRecorder: Bool? = nil,
+        isPrioritySpeaker: Bool? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -868,6 +1142,54 @@ public struct MumboParticipant: Identifiable, Codable, Equatable, Sendable {
         self.isHidden = isHidden
         self.isAgent = isAgent
         self.isRecorder = isRecorder
+        self.isPrioritySpeaker = isPrioritySpeaker ?? MumboPrioritySpeakerAttribute.parse(attributes?[MumboPrioritySpeakerAttribute.attributeKey])
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.displayName = try container.decode(String.self, forKey: .displayName)
+        self.channelID = try container.decode(String.self, forKey: .channelID)
+        self.isMuted = try container.decode(Bool.self, forKey: .isMuted)
+        self.isDeafened = try container.decode(Bool.self, forKey: .isDeafened)
+        self.talkingState = try container.decode(MumboTalkingState.self, forKey: .talkingState)
+        self.isSelf = try container.decode(Bool.self, forKey: .isSelf)
+        self.isLocalMuted = try container.decode(Bool.self, forKey: .isLocalMuted)
+        self.localVolume = try container.decode(Double.self, forKey: .localVolume)
+        self.audioLevel = try container.decode(Float.self, forKey: .audioLevel)
+        self.attributes = try container.decodeIfPresent([String: String].self, forKey: .attributes)
+        self.isHidden = try container.decodeIfPresent(Bool.self, forKey: .isHidden)
+        self.isAgent = try container.decodeIfPresent(Bool.self, forKey: .isAgent)
+        self.isRecorder = try container.decodeIfPresent(Bool.self, forKey: .isRecorder)
+        if let explicit = try container.decodeIfPresent(Bool.self, forKey: .isPrioritySpeaker) {
+            self.isPrioritySpeaker = explicit
+        } else if let legacy = try container.decodeIfPresent(Bool.self, forKey: .prioritySpeaker) {
+            self.isPrioritySpeaker = legacy
+        } else {
+            self.isPrioritySpeaker = MumboPrioritySpeakerAttribute.parse(self.attributes?[MumboPrioritySpeakerAttribute.attributeKey])
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(displayName, forKey: .displayName)
+        try container.encode(channelID, forKey: .channelID)
+        try container.encode(isMuted, forKey: .isMuted)
+        try container.encode(isDeafened, forKey: .isDeafened)
+        try container.encode(talkingState, forKey: .talkingState)
+        try container.encode(isSelf, forKey: .isSelf)
+        try container.encode(isLocalMuted, forKey: .isLocalMuted)
+        try container.encode(localVolume, forKey: .localVolume)
+        try container.encode(audioLevel, forKey: .audioLevel)
+        try container.encodeIfPresent(attributes, forKey: .attributes)
+        try container.encodeIfPresent(isHidden, forKey: .isHidden)
+        try container.encodeIfPresent(isAgent, forKey: .isAgent)
+        try container.encodeIfPresent(isRecorder, forKey: .isRecorder)
+        // Omit default `false` so legacy/MCP consumers see unchanged minimal payload shape.
+        if isPrioritySpeaker {
+            try container.encode(true, forKey: .isPrioritySpeaker)
+        }
     }
 }
 

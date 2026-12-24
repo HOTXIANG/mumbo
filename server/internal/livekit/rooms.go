@@ -54,6 +54,49 @@ type TrackSnapshot struct {
 	Muted bool
 }
 
+// TrackStatsSnapshot captures structured per-track metadata from LiveKit
+// RoomService.GetParticipant for operator diagnostics.
+type TrackStatsSnapshot struct {
+	SID       string   `json:"sid"`
+	Name      string   `json:"name,omitempty"`
+	Type      string   `json:"type"`
+	Source    string   `json:"source"`
+	MimeType  string   `json:"mime_type,omitempty"`
+	Codecs    []string `json:"codecs,omitempty"`
+	Muted     bool     `json:"muted"`
+	Simulcast bool     `json:"simulcast"`
+	Width     uint32   `json:"width,omitempty"`
+	Height    uint32   `json:"height,omitempty"`
+}
+
+// ParticipantStatsPermission captures core publish/subscribe permissions from LiveKit.
+type ParticipantStatsPermission struct {
+	CanPublish     bool `json:"can_publish"`
+	CanSubscribe   bool `json:"can_subscribe"`
+	CanPublishData bool `json:"can_publish_data"`
+}
+
+// ParticipantStatsSnapshot captures structured participant state and track metadata
+// from LiveKit RoomService.GetParticipant.
+type ParticipantStatsSnapshot struct {
+	Identity    string                     `json:"identity"`
+	Name        string                     `json:"name"`
+	SID         string                     `json:"sid"`
+	RoomName    string                     `json:"room_name"`
+	State       string                     `json:"state"`
+	JoinedAt    time.Time                  `json:"joined_at"`
+	IsPublisher bool                       `json:"is_publisher"`
+	Region      string                     `json:"region,omitempty"`
+	Permission  ParticipantStatsPermission `json:"permission"`
+	Tracks      []TrackStatsSnapshot       `json:"tracks"`
+}
+
+// ParticipantInspector fetches a single participant's track and permission snapshot
+// from LiveKit RoomService.GetParticipant.
+type ParticipantInspector interface {
+	GetParticipant(ctx context.Context, roomName, identity string) (*ParticipantStatsSnapshot, error)
+}
+
 // ParticipantSnapshot captures minimal live participant state from LiveKit.
 type ParticipantSnapshot struct {
 	Identity            string
@@ -347,7 +390,7 @@ func (m *TwirpRoomManager) ListParticipants(ctx context.Context, roomName string
 			Room: roomName,
 		})
 		if err != nil {
-			if isTwirpCode(err, twirp.NotFound) {
+			if IsUncreatedRoomError(err) {
 				snapshots = []ParticipantSnapshot{}
 				return nil
 			}
@@ -370,6 +413,117 @@ func (m *TwirpRoomManager) ListParticipants(ctx context.Context, roomName string
 }
 
 var _ TokenRevoker = (*TwirpRoomManager)(nil)
+var _ ParticipantInspector = (*TwirpRoomManager)(nil)
+
+// GetParticipant retrieves a single participant's track and permission snapshot
+// via LiveKit RoomService.GetParticipant.
+func (m *TwirpRoomManager) GetParticipant(ctx context.Context, roomName, identity string) (*ParticipantStatsSnapshot, error) {
+	roomName = strings.TrimSpace(roomName)
+	identity = strings.TrimSpace(identity)
+	if roomName == "" {
+		return nil, errors.New("room name must not be empty")
+	}
+	if identity == "" {
+		return nil, errors.New("participant identity must not be empty")
+	}
+
+	grant := &auth.VideoGrant{
+		RoomAdmin: true,
+		Room:      roomName,
+	}
+	var snapshot *ParticipantStatsSnapshot
+	err := m.doWithRetry(ctx, grant, func(callCtx context.Context) error {
+		info, err := m.client.GetParticipant(callCtx, &lkproto.RoomParticipantIdentity{
+			Room:     roomName,
+			Identity: identity,
+		})
+		if err != nil {
+			if IsUncreatedRoomError(err) {
+				return fmt.Errorf("%w: %w", ErrParticipantNotFound, err)
+			}
+			return err
+		}
+		if info == nil || strings.TrimSpace(info.GetIdentity()) == "" {
+			return ErrParticipantNotFound
+		}
+		snap := participantStatsSnapshotFromProto(roomName, info)
+		snapshot = &snap
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return snapshot, nil
+}
+
+func participantStatsSnapshotFromProto(roomName string, p *lkproto.ParticipantInfo) ParticipantStatsSnapshot {
+	displayName := strings.TrimSpace(p.GetName())
+	if displayName == "" {
+		displayName = p.GetIdentity()
+	}
+	perm := ParticipantStatsPermission{
+		CanPublish:     true,
+		CanSubscribe:   true,
+		CanPublishData: true,
+	}
+	if rawPerm := p.GetPermission(); rawPerm != nil {
+		perm.CanPublish = rawPerm.GetCanPublish()
+		perm.CanSubscribe = rawPerm.GetCanSubscribe()
+		perm.CanPublishData = rawPerm.GetCanPublishData()
+	}
+
+	rawTracks := p.GetTracks()
+	tracks := make([]TrackStatsSnapshot, 0, len(rawTracks))
+	for _, t := range rawTracks {
+		if t == nil {
+			continue
+		}
+		var codecs []string
+		if rawCodecs := t.GetCodecs(); len(rawCodecs) > 0 {
+			seen := make(map[string]struct{}, len(rawCodecs))
+			codecs = make([]string, 0, len(rawCodecs))
+			for _, c := range rawCodecs {
+				if c == nil {
+					continue
+				}
+				mime := strings.TrimSpace(c.GetMimeType())
+				if mime == "" {
+					continue
+				}
+				if _, dup := seen[mime]; dup {
+					continue
+				}
+				seen[mime] = struct{}{}
+				codecs = append(codecs, mime)
+			}
+		}
+		tracks = append(tracks, TrackStatsSnapshot{
+			SID:       strings.TrimSpace(t.GetSid()),
+			Name:      strings.TrimSpace(t.GetName()),
+			Type:      strings.ToLower(t.GetType().String()),
+			Source:    strings.ToLower(t.GetSource().String()),
+			MimeType:  strings.TrimSpace(t.GetMimeType()),
+			Codecs:    codecs,
+			Muted:     t.GetMuted(),
+			Simulcast: t.GetSimulcast(), //nolint:staticcheck // preserve LiveKit TrackInfo.simulcast flag for SFU/client compatibility
+			Width:     t.GetWidth(),
+			Height:    t.GetHeight(),
+		})
+	}
+
+	return ParticipantStatsSnapshot{
+		Identity:    strings.TrimSpace(p.GetIdentity()),
+		Name:        displayName,
+		SID:         strings.TrimSpace(p.GetSid()),
+		RoomName:    roomName,
+		State:       strings.ToLower(p.GetState().String()),
+		JoinedAt:    participantJoinedAt(p),
+		IsPublisher: p.GetIsPublisher(),
+		Region:      strings.TrimSpace(p.GetRegion()),
+		Permission:  perm,
+		Tracks:      tracks,
+	}
+}
 
 // RevokeParticipantTokens removes a participant from a LiveKit room and passes
 // an optional revoke_token_ts cutoff to invalidate existing join tokens when
@@ -474,6 +628,20 @@ func (m *TwirpRoomManager) withAuthHeader(ctx context.Context, grant *auth.Video
 	return twirp.WithHTTPRequestHeaders(ctx, headers)
 }
 
+// IsUncreatedRoomError matches LiveKit RPC errors indicating that a room does
+// not exist yet: ErrRoomNotFound, twirp.NotFound, or LiveKit v1.14.1's psrpc
+// ErrNoResponse (HTTP 503 / twirp.Unavailable with msg "no response from servers").
+func IsUncreatedRoomError(err error) bool {
+	if errors.Is(err, ErrRoomNotFound) || isTwirpCode(err, twirp.NotFound) {
+		return true
+	}
+	var twErr twirp.Error
+	if !errors.As(err, &twErr) || twErr.Code() != twirp.Unavailable {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(twErr.Msg()), "no response from servers")
+}
+
 func isTwirpCode(err error, code twirp.ErrorCode) bool {
 	if err == nil {
 		return false
@@ -483,7 +651,11 @@ func isTwirpCode(err error, code twirp.ErrorCode) bool {
 }
 
 func isRetryableError(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isUnsupportedRPCError(err) {
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ErrParticipantNotFound) ||
+		IsUncreatedRoomError(err) ||
+		isUnsupportedRPCError(err) {
 		return false
 	}
 	var twErr twirp.Error

@@ -14,6 +14,7 @@ public struct AudioPluginParameterSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var stageGain: Float
+    @State private var mix: Float
     @State private var showCustomUI: Bool = false
     #if os(macOS)
     @State private var customViewController: NSViewController?
@@ -29,6 +30,7 @@ public struct AudioPluginParameterSheet: View {
         self.plugin = plugin
         self.trackKey = trackKey
         _stageGain = State(initialValue: plugin.stageGain)
+        _mix = State(initialValue: plugin.mix)
     }
 
     private var parameters: [MumboPluginParameterInfo] {
@@ -57,6 +59,27 @@ public struct AudioPluginParameterSheet: View {
                             ),
                             in: 0.0...2.0,
                             step: 0.02
+                        )
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Wet / Dry Mix")
+                            Spacer()
+                            Text("\(Int((mix * 100).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { Double(mix) },
+                                set: { newVal in
+                                    mix = Float(newVal)
+                                    rackManager.setMix(Float(newVal), for: plugin.id, on: trackKey)
+                                }
+                            ),
+                            in: 0.0...1.0,
+                            step: 0.01
                         )
                     }
                 }

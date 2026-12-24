@@ -8,6 +8,7 @@ import AppKit
 
 @main
 struct MumboApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var store = MumboSessionStore(voiceTransport: LiveKitVoiceTransport())
     @StateObject private var preferences = MumboPreferencesStore()
     @StateObject private var rackManager = AudioPluginRackManager.shared
@@ -34,11 +35,26 @@ struct MumboApp: App {
                     NSApplication.shared.activate(ignoringOtherApps: true)
                     bootstrapAudioRackIfNeeded()
                 }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    rackManager.recordLifecycleState(.terminating)
+                }
                 #else
                 .onAppear {
                     bootstrapAudioRackIfNeeded()
                 }
                 #endif
+                .onChange(of: scenePhase) { _, newPhase in
+                    switch newPhase {
+                    case .active:
+                        rackManager.recordLifecycleState(.active)
+                    case .inactive:
+                        rackManager.recordLifecycleState(.inactive)
+                    case .background:
+                        rackManager.recordLifecycleState(.background)
+                    @unknown default:
+                        break
+                    }
+                }
                 .alert(
                     "Start Audio Rack in Safe Mode?",
                     isPresented: Binding(
@@ -81,6 +97,18 @@ struct MumboApp: App {
                 stageGains: gains,
                 pluginIDs: ids
             )
+        }
+        rackManager.onSyncTrackAudioUnitsWithMix = { trackKey, units, gains, ids, mixes in
+            LiveKitAudioRackBridge.shared.syncTrack(
+                trackKey: trackKey,
+                audioUnits: units,
+                stageGains: gains,
+                pluginIDs: ids,
+                mixes: mixes
+            )
+        }
+        rackManager.onSyncSendRoutes = { routes in
+            LiveKitAudioRackBridge.shared.syncRoutes(routes)
         }
         rackManager.onSafeModeChanged = { enabled in
             LiveKitAudioRackBridge.shared.isSafeModeEnabled = enabled

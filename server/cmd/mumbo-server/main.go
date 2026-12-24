@@ -27,8 +27,6 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
 )
 
-const reconcileTimeout = 5 * time.Second
-
 func main() {
 	mcpStdio := flag.Bool("mcp-stdio", false, "Serve the Mumbo control-plane MCP server over stdin/stdout (logs go to stderr)")
 	flag.Parse()
@@ -147,9 +145,32 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		return err
 	}
 
-	reconcileCtx, cancelReconcile := context.WithTimeout(context.Background(), reconcileTimeout)
-	reconcileInitialPresence(reconcileCtx, roomManager, store, tracker, logger)
-	cancelReconcile()
+	metrics := observability.NewMetrics(startedAt)
+
+	reconciler := presence.NewReconciler(presence.ReconcilerOptions{
+		Tracker: tracker,
+		Rooms:   roomManager,
+		ResolveChannel: func(roomName string) string {
+			if ch, ok := store.GetByRoomName(roomName); ok {
+				return ch.ID
+			}
+			return ""
+		},
+		Interval: cfg.PresenceReconcileInterval,
+		Timeout:  presence.ComputeReconcileTimeout(cfg.PresenceReconcileInterval),
+		Metrics:  metrics,
+		Logger:   logger,
+	})
+	reconcileCtx, cancelReconcile := context.WithCancel(ctx)
+	reconcileDone := make(chan struct{})
+	go func() {
+		defer close(reconcileDone)
+		reconciler.Run(reconcileCtx)
+	}()
+	defer func() {
+		cancelReconcile()
+		<-reconcileDone
+	}()
 
 	useDedicatedAdmin := cfg.AdminReady() && cfg.AdminListenAddr != "" && cfg.AdminListenAddr != cfg.ListenAddr
 	var (
@@ -181,7 +202,6 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		LiveKit:   roomManager,
 		RedisAddr: cfg.RedisAddr,
 	})
-	metrics := observability.NewMetrics(startedAt)
 
 	var mcpServer *mcp.Server
 	if cfg.MCPEnabled {
@@ -206,6 +226,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		api.WithRoomManager(roomManager),
 		api.WithAgentDispatcher(roomManager),
 		api.WithPresenceTracker(tracker),
+		api.WithPresenceReconciler(reconciler),
 		api.WithEventLog(eventLog),
 		api.WithAuditStore(auditStore),
 		api.WithWebhookDiagnostics(webhookDiag),
@@ -358,42 +379,4 @@ func serveHTTPServers(ctx context.Context, cfg config.Config, srv, adminSrv *htt
 		}
 	}
 	return errors.Join(shutdownErrs...)
-}
-
-func reconcileInitialPresence(
-	ctx context.Context,
-	rooms livekit.RoomManager,
-	store *channel.Store,
-	tracker *presence.Tracker,
-	logger *slog.Logger,
-) {
-	liveRooms, err := rooms.ListRooms(ctx)
-	if err != nil {
-		logger.Warn("initial livekit reconciliation skipped", "error", err)
-		return
-	}
-
-	participantsByRoom := make(map[string][]livekit.ParticipantSnapshot, len(liveRooms))
-	for _, r := range liveRooms {
-		participants, err := rooms.ListParticipants(ctx, r.Name)
-		if err != nil {
-			logger.Warn("failed to list room participants during reconciliation",
-				"room_name", r.Name,
-				"error", err,
-			)
-			continue
-		}
-		participantsByRoom[r.Name] = participants
-	}
-
-	tracker.Reconcile(liveRooms, participantsByRoom, func(roomName string) string {
-		if ch, ok := store.GetByRoomName(roomName); ok {
-			return ch.ID
-		}
-		return ""
-	})
-	logger.Info("initial livekit reconciliation complete",
-		"rooms", len(liveRooms),
-		"participants", len(tracker.ListParticipants()),
-	)
 }

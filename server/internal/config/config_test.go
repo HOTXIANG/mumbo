@@ -426,3 +426,101 @@ func TestLoadFromEnvMCPAdminToolsDefault(t *testing.T) {
 		t.Fatal("expected error for invalid MUMBO_MCP_ADMIN_TOOLS")
 	}
 }
+
+func TestLoadFromEnvPublicStatsAndStatusRateLimit(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+	t.Setenv("MUMBO_PUBLIC_STATS_ENABLED", "")
+	t.Setenv("MUMBO_STATUS_RATE_LIMIT_PER_MIN", "")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv defaults: %v", err)
+	}
+	if !cfg.PublicStatsEnabled {
+		t.Fatal("expected PublicStatsEnabled true by default")
+	}
+	if cfg.StatusRateLimitPerMin != DefaultStatusRateLimitPerMin {
+		t.Fatalf("expected default StatusRateLimitPerMin=%d, got %d", DefaultStatusRateLimitPerMin, cfg.StatusRateLimitPerMin)
+	}
+
+	t.Setenv("MUMBO_PUBLIC_STATS_ENABLED", "false")
+	t.Setenv("MUMBO_STATUS_RATE_LIMIT_PER_MIN", "30")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv overrides: %v", err)
+	}
+	if cfg.PublicStatsEnabled {
+		t.Fatal("expected PublicStatsEnabled false")
+	}
+	if cfg.StatusRateLimitPerMin != 30 {
+		t.Fatalf("expected StatusRateLimitPerMin=30, got %d", cfg.StatusRateLimitPerMin)
+	}
+	if cfg.FieldSource("MUMBO_PUBLIC_STATS_ENABLED") != "env" {
+		t.Fatalf("expected env source for MUMBO_PUBLIC_STATS_ENABLED, got %q", cfg.FieldSource("MUMBO_PUBLIC_STATS_ENABLED"))
+	}
+
+	t.Setenv("MUMBO_PUBLIC_STATS_ENABLED", "maybe")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for invalid MUMBO_PUBLIC_STATS_ENABLED")
+	}
+
+	t.Setenv("MUMBO_PUBLIC_STATS_ENABLED", "true")
+	t.Setenv("MUMBO_STATUS_RATE_LIMIT_PER_MIN", "-1")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for negative MUMBO_STATUS_RATE_LIMIT_PER_MIN")
+	}
+}
+
+func TestLoadFromEnvPresenceReconcileInterval(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+	t.Setenv("MUMBO_PRESENCE_RECONCILE_INTERVAL", "")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv defaults: %v", err)
+	}
+	if cfg.PresenceReconcileInterval != DefaultPresenceReconcileInterval {
+		t.Fatalf("expected default PresenceReconcileInterval %v, got %v", DefaultPresenceReconcileInterval, cfg.PresenceReconcileInterval)
+	}
+	if cfg.FieldSource("MUMBO_PRESENCE_RECONCILE_INTERVAL") != "default" {
+		t.Fatalf("expected default source, got %q", cfg.FieldSource("MUMBO_PRESENCE_RECONCILE_INTERVAL"))
+	}
+
+	t.Setenv("MUMBO_PRESENCE_RECONCILE_INTERVAL", "15s")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv custom interval: %v", err)
+	}
+	if cfg.PresenceReconcileInterval.Seconds() != 15 {
+		t.Fatalf("expected 15s interval, got %v", cfg.PresenceReconcileInterval)
+	}
+	if cfg.FieldSource("MUMBO_PRESENCE_RECONCILE_INTERVAL") != "env" {
+		t.Fatalf("expected env source, got %q", cfg.FieldSource("MUMBO_PRESENCE_RECONCILE_INTERVAL"))
+	}
+
+	t.Setenv("MUMBO_PRESENCE_RECONCILE_INTERVAL", "0")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv zero interval: %v", err)
+	}
+	if cfg.PresenceReconcileInterval != 0 {
+		t.Fatalf("expected 0 interval (disabled), got %v", cfg.PresenceReconcileInterval)
+	}
+
+	for _, bad := range []string{"-5s", "-1ms", "not-a-duration", "30"} {
+		t.Setenv("MUMBO_PRESENCE_RECONCILE_INTERVAL", bad)
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected error for invalid MUMBO_PRESENCE_RECONCILE_INTERVAL=%q", bad)
+		}
+	}
+
+	badCfg := cfg
+	badCfg.PresenceReconcileInterval = -1
+	if err := badCfg.Validate(); err == nil {
+		t.Fatal("expected Validate error for negative PresenceReconcileInterval")
+	}
+}

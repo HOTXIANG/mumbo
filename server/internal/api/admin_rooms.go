@@ -46,6 +46,7 @@ func (s *Server) registerAdminRoomRoutes(mux *http.ServeMux) {
 	wrap := adminSecurityHeadersMiddleware
 	mux.Handle("GET /api/v1/admin/rooms", wrap(s.admin.RequireRole(adminauth.RoleViewer, http.HandlerFunc(s.handleAdminListRooms))))
 	mux.Handle("GET /api/v1/admin/rooms/{roomName}/participants", wrap(s.admin.RequireRole(adminauth.RoleViewer, http.HandlerFunc(s.handleAdminListRoomParticipants))))
+	mux.Handle("GET /api/v1/admin/rooms/{roomName}/participants/{identity}/stats", wrap(s.admin.RequireRole(adminauth.RoleModerator, http.HandlerFunc(s.handleAdminGetParticipantStats))))
 	mux.Handle("POST /api/v1/admin/rooms/{roomName}/participants/{identity}/kick", wrap(s.admin.RequireRole(adminauth.RoleModerator, http.HandlerFunc(s.handleAdminKickParticipant))))
 	mux.Handle("POST /api/v1/admin/rooms/{roomName}/participants/{identity}/mute", wrap(s.admin.RequireRole(adminauth.RoleModerator, http.HandlerFunc(s.handleAdminMuteParticipant))))
 	mux.Handle("POST /api/v1/admin/rooms/{roomName}/participants/{identity}/deafen", wrap(s.admin.RequireRole(adminauth.RoleModerator, http.HandlerFunc(s.handleAdminDeafenParticipant))))
@@ -344,6 +345,59 @@ func (s *Server) handleAdminListRoomParticipants(w http.ResponseWriter, r *http.
 		Stale:         freshness.Stale,
 		Warning:       freshness.Warning,
 	})
+}
+
+func (s *Server) handleAdminGetParticipantStats(w http.ResponseWriter, r *http.Request) {
+	roomName, identity, ok := parseRoomParticipantPath(w, r)
+	if !ok {
+		return
+	}
+	if s.rooms == nil {
+		writeError(w, http.StatusServiceUnavailable, "livekit_unavailable", "LiveKit room manager is not configured")
+		return
+	}
+	inspector, ok := s.rooms.(livekit.ParticipantInspector)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "livekit_unavailable", "LiveKit participant inspector is not configured")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), roomCallTimeout)
+	defer cancel()
+	stats, err := inspector.GetParticipant(ctx, roomName, identity)
+	if err != nil {
+		if errors.Is(err, livekit.ErrParticipantNotFound) || errors.Is(err, livekit.ErrRoomNotFound) {
+			writeError(w, http.StatusNotFound, "participant_not_found", "participant not found in live room")
+			return
+		}
+		if s.logger != nil {
+			s.logger.Error("livekit GetParticipant failed",
+				"room_name", roomName,
+				"identity", identity,
+				"error", err,
+			)
+		}
+		writeError(w, http.StatusBadGateway, "livekit_error", "LiveKit participant stats request failed")
+		return
+	}
+	if stats == nil {
+		writeError(w, http.StatusNotFound, "participant_not_found", "participant not found in live room")
+		return
+	}
+
+	resp := *stats
+	if resp.Tracks == nil {
+		resp.Tracks = []livekit.TrackStatsSnapshot{}
+	}
+	resp.JoinedAt = resp.JoinedAt.UTC()
+
+	// Region / network location fields are strictly restricted to RoleAdmin and never logged.
+	principal, hasPrincipal := adminauth.PrincipalFromContext(r.Context())
+	if !hasPrincipal || principal.Role != adminauth.RoleAdmin {
+		resp.Region = ""
+	}
+
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleAdminKickParticipant(w http.ResponseWriter, r *http.Request) {

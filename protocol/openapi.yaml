@@ -97,6 +97,49 @@ paths:
                 channel_count: 1
                 mcp_endpoint: /mcp
 
+  /api/v1/status:
+    get:
+      tags: [server]
+      operationId: getPublicStatus
+      summary: Lightweight public status probe
+      description: |
+        Anonymous latency-friendly status probe replacing Murmur UDP ping for
+        favourite server lists. Never exposes secrets, internal topology IPs,
+        participant lists, or private keys. `active_users` is omitted when
+        `MUMBO_PUBLIC_STATS_ENABLED=false`. Protected by lightweight per-IP rate limiting.
+      responses:
+        "200":
+          description: Compact server status snapshot
+          headers:
+            Cache-Control:
+              description: Always `no-store` so clients measure fresh RTT and status
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublicStatusResponse"
+              example:
+                status: ok
+                version: 0.1.0
+                channel_count: 3
+                active_users: 4
+                max_users: 0
+                allow_anonymous: true
+                server_time: "2026-12-24T19:30:00Z"
+        "429":
+          description: Per-IP status probe rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/channels:
     get:
       tags: [channels]
@@ -118,6 +161,8 @@ paths:
                     description: Default root channel
                     position: 0
                     max_users: 0
+                    temporary: false
+                    has_password: false
                     room_name: mumbo-root
                     e2ee_enabled: false
                     e2ee_mode: none
@@ -211,6 +256,60 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      tags: [channels]
+      operationId: updateChannel
+      summary: Atomically update a channel
+      description: |
+        Performs an atomic partial update on channel properties including optional
+        tri-state password changes (omitted keeps existing password, `""` or
+        `clear_password: true` clears it, non-empty string replaces it with a new
+        salted hash). Rejects root channel rename/reparent with `400`, hierarchy
+        cycles (including moving to self) with `409 channel_cycle`, and duplicate
+        sibling names with `409 duplicate_channel_name`. Never returns plaintext
+        passwords or password hashes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateChannelRequest"
+      responses:
+        "200":
+          description: Updated channel
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Channel"
+        "400":
+          description: Invalid payload or protected root rename/reparent
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel or parent channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Hierarchy cycle (`channel_cycle`) or duplicate sibling name (`duplicate_channel_name`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                channel_cycle:
+                  value:
+                    error:
+                      code: channel_cycle
+                      message: parent_id would create a channel hierarchy cycle
+                duplicate_channel_name:
+                  value:
+                    error:
+                      code: duplicate_channel_name
+                      message: sibling channel with the same name already exists
     delete:
       tags: [channels]
       operationId: deleteChannel
@@ -276,7 +375,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Access denied by active ban (`error.code=banned`) or enforced allowlist (`error.code=not_allowlisted`)
+          description: |
+            Access denied by active ban (`error.code=banned`), enforced allowlist
+            (`error.code=not_allowlisted`), missing channel password
+            (`error.code=channel_password_required`), or wrong channel password
+            (`error.code=invalid_channel_password`).
           content:
             application/json:
               schema:
@@ -292,6 +395,16 @@ paths:
                     error:
                       code: not_allowlisted
                       message: identity is not on the allowlist
+                channel_password_required:
+                  value:
+                    error:
+                      code: channel_password_required
+                      message: channel password is required
+                invalid_channel_password:
+                  value:
+                    error:
+                      code: invalid_channel_password
+                      message: invalid channel password
         "404":
           description: Channel not found
           content:
@@ -1013,6 +1126,78 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Admin endpoints disabled (fail-closed)
+
+  /api/v1/admin/rooms/{roomName}/participants/{identity}/stats:
+    parameters:
+      - name: roomName
+        in: path
+        required: true
+        description: LiveKit room name
+        schema:
+          type: string
+          minLength: 1
+      - name: identity
+        in: path
+        required: true
+        description: Participant identity
+        schema:
+          type: string
+          minLength: 1
+    get:
+      tags: [admin]
+      operationId: adminGetParticipantStats
+      summary: Get participant state and track stats snapshot
+      description: |
+        Requires `moderator` or `admin` role (`viewer` receives `403`, unauthenticated
+        receives `401`). Calls LiveKit `RoomService.GetParticipant` and returns structured
+        permission and published track metadata. Sensitive `region` metadata is returned
+        only to `admin` and is never written to logs.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      responses:
+        "200":
+          description: Participant track and permission snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminParticipantStatsResponse"
+        "400":
+          description: Invalid room name or identity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient role (requires moderator or admin)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Participant or room not found (or admin endpoints disabled)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: LiveKit SFU request failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: LiveKit room inspector is not configured
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/admin/rooms/{roomName}/participants/{identity}/kick:
     parameters:
@@ -2790,6 +2975,14 @@ components:
           type: integer
           minimum: 0
           description: Maximum participants allowed (0 means unlimited)
+        temporary:
+          type: boolean
+          default: false
+          description: Whether this channel is marked as temporary
+        has_password:
+          type: boolean
+          default: false
+          description: Whether this channel requires a password to mint a join token (never exposes plaintext password or hash)
         audio_profile:
           $ref: "#/components/schemas/ChannelAudioProfile"
         allow_screen_share:
@@ -2844,6 +3037,16 @@ components:
         max_users:
           type: integer
           minimum: 0
+        temporary:
+          type: boolean
+          default: false
+          description: Mark the newly created channel as temporary
+        password:
+          type: string
+          format: password
+          maxLength: 128
+          writeOnly: true
+          description: Optional initial channel password (stored only as a salted PBKDF2-SHA256 hash; never returned or logged)
         audio_profile:
           $ref: "#/components/schemas/ChannelAudioProfile"
         allow_screen_share:
@@ -2878,6 +3081,12 @@ components:
           type: string
           maxLength: 2048
           description: Optional opaque participant metadata forwarded to LiveKit (max 2048 UTF-8 bytes)
+        password:
+          type: string
+          format: password
+          maxLength: 128
+          writeOnly: true
+          description: "Optional channel password required when target channel has `has_password: true` (never logged or echoed)"
         attributes:
           type: object
           maxProperties: 64
@@ -3329,6 +3538,120 @@ components:
         trusted_proxies:
           $ref: "#/components/schemas/AdminStringsField"
 
+    PublicStatusResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - version
+        - channel_count
+        - max_users
+        - allow_anonymous
+        - server_time
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        version:
+          type: string
+        channel_count:
+          type: integer
+          minimum: 0
+        active_users:
+          type: integer
+          minimum: 0
+          description: Present only when `MUMBO_PUBLIC_STATS_ENABLED=true`.
+        max_users:
+          type: integer
+          minimum: 0
+          description: Aggregated channel capacity across rooms; `0` means unlimited.
+        allow_anonymous:
+          type: boolean
+        server_time:
+          type: string
+          format: date-time
+
+    AdminParticipantStatsPermission:
+      type: object
+      additionalProperties: false
+      required: [can_publish, can_subscribe, can_publish_data]
+      properties:
+        can_publish:
+          type: boolean
+        can_subscribe:
+          type: boolean
+        can_publish_data:
+          type: boolean
+
+    AdminParticipantTrackStats:
+      type: object
+      additionalProperties: false
+      required: [sid, type, source, muted, simulcast]
+      properties:
+        sid:
+          type: string
+        name:
+          type: string
+        type:
+          type: string
+        source:
+          type: string
+        mime_type:
+          type: string
+        codecs:
+          type: array
+          items:
+            type: string
+        muted:
+          type: boolean
+        simulcast:
+          type: boolean
+        width:
+          type: integer
+          minimum: 0
+        height:
+          type: integer
+          minimum: 0
+
+    AdminParticipantStatsResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - identity
+        - name
+        - sid
+        - room_name
+        - state
+        - joined_at
+        - is_publisher
+        - permission
+        - tracks
+      properties:
+        identity:
+          type: string
+        name:
+          type: string
+        sid:
+          type: string
+        room_name:
+          type: string
+        state:
+          type: string
+        joined_at:
+          type: string
+          format: date-time
+        is_publisher:
+          type: boolean
+        region:
+          type: string
+          description: Present only for `admin` role when reported by LiveKit SFU; never logged.
+        permission:
+          $ref: "#/components/schemas/AdminParticipantStatsPermission"
+        tracks:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminParticipantTrackStats"
+
     HealthStatus:
       type: string
       enum: [ok, degraded, not_ready, not_configured]
@@ -3702,6 +4025,21 @@ components:
         max_users:
           type: integer
           minimum: 0
+        temporary:
+          type: boolean
+          description: Optional toggle marking the channel as temporary
+        password:
+          type: string
+          format: password
+          maxLength: 128
+          writeOnly: true
+          description: |
+            Optional tri-state password update: omit to keep current password,
+            pass `""` to clear it, or pass a non-empty string to replace it with
+            a new salted hash. Cannot be non-empty when `clear_password` is `true`.
+        clear_password:
+          type: boolean
+          description: When `true`, clears any existing channel password (mutually exclusive with non-empty `password`)
         audio_profile:
           $ref: "#/components/schemas/ChannelAudioProfile"
         e2ee_enabled:
