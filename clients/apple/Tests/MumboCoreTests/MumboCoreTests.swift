@@ -961,12 +961,14 @@ final class MumboCoreTests: XCTestCase {
         await store.connect(to: bookmarkA)
         XCTAssertGreaterThan(transport.disconnectCallCount, disconnectCountBeforeDirectSwitch)
         XCTAssertTrue(store.chatMessages(for: "root").isEmpty)
-        XCTAssertTrue(store.participantVolumes.isEmpty)
-        XCTAssertTrue(store.locallyMutedParticipantIDs.isEmpty)
-        XCTAssertTrue(transport.participantVolumes.isEmpty)
-        XCTAssertTrue(transport.locallyMutedParticipantIDs.isEmpty)
-        XCTAssertTrue(transport.participantVolumesAtLastConnect.isEmpty)
-        XCTAssertTrue(transport.locallyMutedParticipantIDsAtLastConnect.isEmpty)
+        // Server A restores its own canonical (serverKey, identity) preference (1.6 / muted),
+        // without leaking Server B's 0.25 volume.
+        XCTAssertEqual(store.participantVolumes["bob"], 1.6)
+        XCTAssertTrue(store.locallyMutedParticipantIDs.contains("bob"))
+        XCTAssertEqual(transport.participantVolumes["bob"], 1.6)
+        XCTAssertTrue(transport.locallyMutedParticipantIDs.contains("bob"))
+        XCTAssertEqual(transport.participantVolumesAtLastConnect["bob"], 1.6)
+        XCTAssertTrue(transport.locallyMutedParticipantIDsAtLastConnect.contains("bob"))
     }
 
     func testParticipantAttributesRoleFlagsAndRoomMetadataDTOs() throws {

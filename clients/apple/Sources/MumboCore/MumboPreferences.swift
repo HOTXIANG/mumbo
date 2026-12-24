@@ -51,6 +51,8 @@ public enum MumboColorSchemeOption: String, CaseIterable, Identifiable, Codable,
 
 @MainActor
 public final class MumboPreferencesStore: ObservableObject {
+    nonisolated public static let defaultParticipantAudioStorageKey = "mumbo.prefs.participantAudio.v1"
+
     private enum Keys {
         static let colorSchemeOption = "mumbo.prefs.colorSchemeOption"
         static let pttHotkeyCode = "mumbo.prefs.pttHotkeyCode"
@@ -60,9 +62,12 @@ public final class MumboPreferencesStore: ObservableObject {
         static let pluginHostBufferFrames = "mumbo.prefs.pluginHostBufferFrames"
         static let showPTTButton = "mumbo.prefs.showPTTButton"
         static let transmitMode = "mumbo.prefs.transmitMode"
+        static let prioritySpeakerDuckingEnabled = "mumbo.prefs.prioritySpeakerDuckingEnabled"
+        static let prioritySpeakerDuckFactor = "mumbo.prefs.prioritySpeakerDuckFactor"
     }
 
     private let userDefaults: UserDefaults
+    private let participantAudioStorageKey: String
 
     @Published public var colorSchemeOption: MumboColorSchemeOption {
         didSet { userDefaults.set(colorSchemeOption.rawValue, forKey: Keys.colorSchemeOption) }
@@ -109,8 +114,28 @@ public final class MumboPreferencesStore: ObservableObject {
         didSet { userDefaults.set(transmitMode.rawValue, forKey: Keys.transmitMode) }
     }
 
-    public init(userDefaults: UserDefaults = .standard) {
+    @Published public var prioritySpeakerDuckingEnabled: Bool {
+        didSet { userDefaults.set(prioritySpeakerDuckingEnabled, forKey: Keys.prioritySpeakerDuckingEnabled) }
+    }
+
+    @Published public var prioritySpeakerDuckFactor: Double {
+        didSet {
+            let clamped = Self.clampDuckFactor(prioritySpeakerDuckFactor)
+            if clamped != prioritySpeakerDuckFactor { prioritySpeakerDuckFactor = clamped; return }
+            userDefaults.set(clamped, forKey: Keys.prioritySpeakerDuckFactor)
+        }
+    }
+
+    /// Persisted per-user audio overrides grouped by canonical `serverKey` -> `identity`.
+    /// Default entries (`volume == 1.0 && !isLocallyMuted`) and empty server maps are pruned automatically.
+    @Published public private(set) var participantAudioPreferencesByServer: [String: [String: ParticipantAudioPreference]]
+
+    public init(
+        userDefaults: UserDefaults = .standard,
+        participantAudioStorageKey: String = MumboPreferencesStore.defaultParticipantAudioStorageKey
+    ) {
         self.userDefaults = userDefaults
+        self.participantAudioStorageKey = participantAudioStorageKey
 
         self.colorSchemeOption = userDefaults.string(forKey: Keys.colorSchemeOption)
             .flatMap(MumboColorSchemeOption.init(rawValue:)) ?? .system
@@ -132,5 +157,178 @@ public final class MumboPreferencesStore: ObservableObject {
         self.showPTTButton = userDefaults.object(forKey: Keys.showPTTButton) as? Bool ?? false
         self.transmitMode = userDefaults.string(forKey: Keys.transmitMode)
             .flatMap(MumboTransmitMode.init(rawValue:)) ?? .vad
+
+        self.prioritySpeakerDuckingEnabled = userDefaults.object(forKey: Keys.prioritySpeakerDuckingEnabled) as? Bool ?? true
+        let savedDuckFactor = (userDefaults.object(forKey: Keys.prioritySpeakerDuckFactor) as? NSNumber)?.doubleValue ?? 0.25
+        self.prioritySpeakerDuckFactor = Self.clampDuckFactor(savedDuckFactor)
+
+        self.participantAudioPreferencesByServer = Self.loadParticipantAudioPreferences(
+            from: userDefaults,
+            key: participantAudioStorageKey
+        )
+    }
+
+    // MARK: - Canonical Per-User Audio Persistence
+
+    public var storedParticipantAudioEntryCount: Int {
+        participantAudioPreferencesByServer.values.reduce(0) { $0 + $1.count }
+    }
+
+    public func participantAudioPreference(serverKey: String, identity: String) -> ParticipantAudioPreference {
+        guard let normalizedServer = Self.normalizedComponent(serverKey),
+              let normalizedIdentity = Self.normalizedComponent(identity) else {
+            return .default
+        }
+        return participantAudioPreferencesByServer[normalizedServer]?[normalizedIdentity] ?? .default
+    }
+
+    public func participantAudioPreferences(forServerKey serverKey: String) -> [String: ParticipantAudioPreference] {
+        guard let normalizedServer = Self.normalizedComponent(serverKey) else {
+            return [:]
+        }
+        return participantAudioPreferencesByServer[normalizedServer] ?? [:]
+    }
+
+    @discardableResult
+    public func setParticipantVolume(
+        serverKey: String,
+        identity: String,
+        volume: Double,
+        snapToUnity: Bool = true
+    ) -> Double {
+        let resolvedVolume = snapToUnity
+            ? ParticipantAudioPreference.snapVolume(volume)
+            : ParticipantAudioPreference.clampVolume(volume)
+        guard let normalizedServer = Self.normalizedComponent(serverKey),
+              let normalizedIdentity = Self.normalizedComponent(identity) else {
+            return resolvedVolume
+        }
+        var current = participantAudioPreferencesByServer[normalizedServer]?[normalizedIdentity] ?? .default
+        current.volume = resolvedVolume
+        storeParticipantAudioPreference(current, serverKey: normalizedServer, identity: normalizedIdentity)
+        return resolvedVolume
+    }
+
+    public func setParticipantLocalMuted(
+        serverKey: String,
+        identity: String,
+        muted: Bool
+    ) {
+        guard let normalizedServer = Self.normalizedComponent(serverKey),
+              let normalizedIdentity = Self.normalizedComponent(identity) else {
+            return
+        }
+        var current = participantAudioPreferencesByServer[normalizedServer]?[normalizedIdentity] ?? .default
+        current.isLocallyMuted = muted
+        storeParticipantAudioPreference(current, serverKey: normalizedServer, identity: normalizedIdentity)
+    }
+
+    public func resetParticipantAudioPreference(serverKey: String, identity: String) {
+        guard let normalizedServer = Self.normalizedComponent(serverKey),
+              let normalizedIdentity = Self.normalizedComponent(identity) else {
+            return
+        }
+        storeParticipantAudioPreference(.default, serverKey: normalizedServer, identity: normalizedIdentity)
+    }
+
+    private func storeParticipantAudioPreference(
+        _ preference: ParticipantAudioPreference,
+        serverKey: String,
+        identity: String
+    ) {
+        var next = participantAudioPreferencesByServer
+        if preference.isDefault {
+            next[serverKey]?.removeValue(forKey: identity)
+            if next[serverKey]?.isEmpty == true {
+                next.removeValue(forKey: serverKey)
+            }
+        } else {
+            next[serverKey, default: [:]][identity] = ParticipantAudioPreference(
+                volume: preference.volume,
+                isLocallyMuted: preference.isLocallyMuted
+            )
+        }
+        participantAudioPreferencesByServer = next
+        persistParticipantAudioPreferences()
+    }
+
+    private func persistParticipantAudioPreferences() {
+        if participantAudioPreferencesByServer.isEmpty {
+            userDefaults.removeObject(forKey: participantAudioStorageKey)
+            return
+        }
+        if let data = try? JSONEncoder().encode(participantAudioPreferencesByServer) {
+            userDefaults.set(data, forKey: participantAudioStorageKey)
+        }
+    }
+
+    private static func normalizedComponent(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func clampDuckFactor(_ raw: Double) -> Double {
+        if raw.isNaN { return 0.25 }
+        return min(1.0, max(0.0, raw))
+    }
+
+    /// Tolerantly loads persisted per-user audio preferences.
+    /// Corrupted bytes, unknown/legacy flat shapes, or malformed individual entries fall back safely
+    /// without crashing and without leaking unkeyed legacy entries across servers.
+    private static func loadParticipantAudioPreferences(
+        from userDefaults: UserDefaults,
+        key: String
+    ) -> [String: [String: ParticipantAudioPreference]] {
+        guard let data = userDefaults.data(forKey: key),
+              let rawRoot = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            return [:]
+        }
+
+        var sanitized: [String: [String: ParticipantAudioPreference]] = [:]
+        for (rawServerKey, rawServerValue) in rawRoot {
+            guard let serverKey = normalizedComponent(rawServerKey),
+                  let rawUsers = rawServerValue as? [String: Any] else {
+                // Skip legacy flat entries or corrupt server buckets safely to prevent cross-server leakage.
+                continue
+            }
+
+            var validUsers: [String: ParticipantAudioPreference] = [:]
+            for (rawIdentity, rawPrefValue) in rawUsers {
+                guard let identity = normalizedComponent(rawIdentity),
+                      let pref = decodeTolerantPreference(rawPrefValue),
+                      !pref.isDefault else {
+                    continue
+                }
+                validUsers[identity] = pref
+            }
+
+            if !validUsers.isEmpty {
+                sanitized[serverKey] = validUsers
+            }
+        }
+        return sanitized
+    }
+
+    private static func decodeTolerantPreference(_ rawValue: Any) -> ParticipantAudioPreference? {
+        if let dict = rawValue as? [String: Any] {
+            let volume: Double = {
+                if let num = dict["volume"] as? NSNumber,
+                   CFGetTypeID(num) != CFBooleanGetTypeID() {
+                    return num.doubleValue
+                }
+                return ParticipantAudioPreference.defaultVolume
+            }()
+            let muted: Bool = {
+                if let flag = dict["is_locally_muted"] as? Bool {
+                    return flag
+                }
+                if let flag = dict["isLocallyMuted"] as? Bool {
+                    return flag
+                }
+                return false
+            }()
+            return ParticipantAudioPreference(volume: volume, isLocallyMuted: muted)
+        }
+        return nil
     }
 }

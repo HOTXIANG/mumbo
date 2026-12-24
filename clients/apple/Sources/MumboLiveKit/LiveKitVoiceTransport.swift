@@ -87,8 +87,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var lastIdentity: String = ""
     private var lastDisplayName: String = ""
     private var switchValidator = ChannelSwitchValidator()
+    private static let duckingTickInterval: Duration = .milliseconds(16)
     private var participantVolumes: [String: Double] = [:]
     private var locallyMutedParticipantIDs: Set<String> = []
+    private var prioritySpeakerOverrides: Set<String> = []
+    private var duckingController = PrioritySpeakerDuckingController()
+    private var duckingEnvelopeTask: Task<Void, Never>?
     private var volumeGeneration: UInt64 = 0
     private var latestVolumeGenerationByTrack: [ObjectIdentifier: UInt64] = [:]
     private var volumeUpdateTask: Task<Void, Never>?
@@ -642,7 +646,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             localAudioLevel = 0.0
         }
         if let room {
-            applyAllRemoteAudioPlayoutVolumes(in: room)
+            updateDuckingAndPlayoutVolumes(in: room)
             if case .connected = connectionState {
                 let shouldEnableMic = !isMuted && !deafened
                 try await room.localParticipant.setMicrophone(
@@ -871,10 +875,15 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     public func setParticipantVolume(id: String, volume: Double) async {
-        let clamped = min(2.0, max(0.0, volume))
-        participantVolumes[id] = clamped
+        // LiveKit Swift SDK `RemoteAudioTrack.volume` supports 0.0...10.0; clamp strictly to 0.0...3.0 (0%–300%).
+        let clamped = ParticipantAudioPreference.clampVolume(volume)
+        if abs(clamped - ParticipantAudioPreference.defaultVolume) <= 0.000_001 {
+            participantVolumes.removeValue(forKey: id)
+        } else {
+            participantVolumes[id] = clamped
+        }
         if let room {
-            applyRemoteAudioVolume(for: id, in: room)
+            updateDuckingAndPlayoutVolumes(in: room)
         }
         rebuildParticipants()
     }
@@ -886,9 +895,24 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             locallyMutedParticipantIDs.remove(id)
         }
         if let room {
-            applyRemoteAudioVolume(for: id, in: room)
+            updateDuckingAndPlayoutVolumes(in: room)
         }
         rebuildParticipants()
+    }
+
+    public func setPrioritySpeakerDuckingConfig(_ config: PrioritySpeakerDuckingConfig) {
+        duckingController.config = config
+        if let room {
+            updateDuckingAndPlayoutVolumes(in: room)
+        }
+    }
+
+    public func setPrioritySpeakerOverrides(_ participantIDs: Set<String>) {
+        prioritySpeakerOverrides = participantIDs
+        if let room {
+            updateDuckingAndPlayoutVolumes(in: room)
+            rebuildParticipants()
+        }
     }
 
     /// Updates audio profile, Opus parameters, and noise cancellation mode.
@@ -1505,6 +1529,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
         if changed {
             participants = updated
+            updateDuckingAndPlayoutVolumes(in: room)
             onStateChange?()
         }
     }
@@ -1514,6 +1539,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     fileprivate func handleRoomDidUpdateParticipants(sourceRoom: Room?) {
         guard let room, let sourceRoom, sourceRoom === room else { return }
         rebuildParticipants()
+        updateDuckingAndPlayoutVolumes(in: room)
     }
 
     fileprivate func handleRoomDidSubscribeRemoteTrack(
@@ -1522,12 +1548,13 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         publication: RemoteTrackPublication
     ) {
         guard let room, let sourceRoom, sourceRoom === room else { return }
+        rebuildParticipants()
+        updateDuckingAndPlayoutVolumes(in: room)
         if publication.kind == .audio, let audioTrack = publication.track as? RemoteAudioTrack {
             let remoteID = participant.identity?.stringValue ?? ""
-            let targetVolume = effectiveVolume(for: remoteID)
+            let targetVolume = effectiveVolume(for: remoteID, in: room)
             enqueueRemoteVolumeUpdates([(audioTrack, targetVolume)])
         }
-        rebuildParticipants()
     }
 
     fileprivate func handleRoomDidReceiveData(
@@ -2079,6 +2106,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 ? room.localParticipant.name!
                 : localID
             let rawLocal = (isMuted || isDeafened) ? Float(0.0) : max(0.0, min(1.0, room.localParticipant.audioLevel))
+            let localAttrs = room.localParticipant.attributes
+            let localPriority = prioritySpeakerOverrides.contains(localID)
+                || MumboPrioritySpeakerAttribute.parse(localAttrs[MumboPrioritySpeakerAttribute.attributeKey])
             mapped.append(
                 MumboParticipant(
                     id: localID,
@@ -2090,7 +2120,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     isSelf: true,
                     isLocalMuted: false,
                     localVolume: 1.0,
-                    audioLevel: rawLocal
+                    audioLevel: rawLocal,
+                    attributes: localAttrs.isEmpty ? nil : localAttrs,
+                    isPrioritySpeaker: localPriority
                 )
             )
         }
@@ -2099,6 +2131,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             guard let remoteID = remote.identity?.stringValue, !remoteID.isEmpty else { continue }
             let remoteName = (remote.name?.isEmpty == false) ? remote.name! : remoteID
             let rawRemote = max(0.0, min(1.0, remote.audioLevel))
+            let remoteAttrs = remote.attributes
+            let remotePriority = prioritySpeakerOverrides.contains(remoteID)
+                || MumboPrioritySpeakerAttribute.parse(remoteAttrs[MumboPrioritySpeakerAttribute.attributeKey])
             mapped.append(
                 MumboParticipant(
                     id: remoteID,
@@ -2110,7 +2145,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     isSelf: false,
                     isLocalMuted: locallyMutedParticipantIDs.contains(remoteID),
                     localVolume: participantVolumes[remoteID] ?? 1.0,
-                    audioLevel: rawRemote
+                    audioLevel: rawRemote,
+                    attributes: remoteAttrs.isEmpty ? nil : remoteAttrs,
+                    isPrioritySpeaker: remotePriority
                 )
             )
         }
@@ -2128,34 +2165,97 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         onStateChange?()
     }
 
-    private func effectiveVolume(for participantID: String) -> Double {
-        if isDeafened || locallyMutedParticipantIDs.contains(participantID) {
-            return 0.0
+    private func isPrioritySpeaker(_ participant: Participant) -> Bool {
+        let id = participant.identity?.stringValue ?? ""
+        if prioritySpeakerOverrides.contains(id) {
+            return true
         }
-        return min(2.0, max(0.0, participantVolumes[participantID] ?? 1.0))
+        return MumboPrioritySpeakerAttribute.parse(participant.attributes[MumboPrioritySpeakerAttribute.attributeKey])
     }
 
-    private func applyAllRemoteAudioPlayoutVolumes(in room: Room) {
+    private func makeDuckingParticipants(in room: Room) -> [PrioritySpeakerDuckingParticipant] {
+        room.remoteParticipants.values.compactMap { remote in
+            guard let remoteID = remote.identity?.stringValue, !remoteID.isEmpty else { return nil }
+            let rawRemote = max(0.0, min(1.0, remote.audioLevel))
+            return PrioritySpeakerDuckingParticipant(
+                id: remoteID,
+                isPrioritySpeaker: isPrioritySpeaker(remote),
+                isSpeaking: remote.isSpeaking || rawRemote > 0.05,
+                isLocallyMuted: locallyMutedParticipantIDs.contains(remoteID),
+                isRemoteMuted: !remote.isMicrophoneEnabled(),
+                isSelf: false,
+                localVolume: participantVolumes[remoteID] ?? ParticipantAudioPreference.defaultVolume
+            )
+        }
+    }
+
+    private func effectiveVolume(for participantID: String, in room: Room) -> Double {
+        guard let remote = room.remoteParticipants.values.first(where: {
+            $0.identity?.stringValue == participantID
+        }) else {
+            if isDeafened || locallyMutedParticipantIDs.contains(participantID) {
+                return 0.0
+            }
+            return ParticipantAudioPreference.clampVolume(participantVolumes[participantID] ?? ParticipantAudioPreference.defaultVolume)
+        }
+        let rawRemote = max(0.0, min(1.0, remote.audioLevel))
+        let state = PrioritySpeakerDuckingParticipant(
+            id: participantID,
+            isPrioritySpeaker: isPrioritySpeaker(remote),
+            isSpeaking: remote.isSpeaking || rawRemote > 0.05,
+            isLocallyMuted: locallyMutedParticipantIDs.contains(participantID),
+            isRemoteMuted: !remote.isMicrophoneEnabled(),
+            isSelf: false,
+            localVolume: participantVolumes[participantID] ?? ParticipantAudioPreference.defaultVolume
+        )
+        return duckingController.effectiveVolume(for: state, isLocalDeafened: isDeafened)
+    }
+
+    private func updateDuckingAndPlayoutVolumes(in room: Room) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let snapshots = makeDuckingParticipants(in: room)
+        duckingController.step(participants: snapshots, isLocalDeafened: isDeafened, now: now)
+        applyAllRemoteAudioPlayoutVolumes(in: room, snapshots: snapshots)
+
+        if duckingController.isSettled {
+            duckingEnvelopeTask?.cancel()
+            duckingEnvelopeTask = nil
+        } else if duckingEnvelopeTask == nil {
+            duckingEnvelopeTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: Self.duckingTickInterval)
+                    guard !Task.isCancelled, let self, let activeRoom = self.room else { break }
+                    let currentNow = ProcessInfo.processInfo.systemUptime
+                    let currentSnapshots = self.makeDuckingParticipants(in: activeRoom)
+                    self.duckingController.step(
+                        participants: currentSnapshots,
+                        isLocalDeafened: self.isDeafened,
+                        now: currentNow
+                    )
+                    self.applyAllRemoteAudioPlayoutVolumes(in: activeRoom, snapshots: currentSnapshots)
+                    if self.duckingController.isSettled {
+                        self.duckingEnvelopeTask = nil
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    private func applyAllRemoteAudioPlayoutVolumes(
+        in room: Room,
+        snapshots: [PrioritySpeakerDuckingParticipant]? = nil
+    ) {
+        let resolvedSnapshots = snapshots ?? makeDuckingParticipants(in: room)
+        let volumesByID = duckingController.effectiveVolumes(for: resolvedSnapshots, isLocalDeafened: isDeafened)
         let updates: [(RemoteAudioTrack, Double)] = room.remoteParticipants.values.flatMap { participant in
-            let volume = effectiveVolume(for: participant.identity?.stringValue ?? "")
+            let remoteID = participant.identity?.stringValue ?? ""
+            let volume = volumesByID[remoteID] ?? effectiveVolume(for: remoteID, in: room)
             return participant.trackPublications.values.compactMap { publication -> (RemoteAudioTrack, Double)? in
                 guard publication.kind == .audio,
                       let track = publication.track as? RemoteAudioTrack else { return nil }
                 return (track, volume)
             }
-        }
-        enqueueRemoteVolumeUpdates(updates)
-    }
-
-    private func applyRemoteAudioVolume(for participantID: String, in room: Room) {
-        guard let participant = room.remoteParticipants.values.first(where: {
-            $0.identity?.stringValue == participantID
-        }) else { return }
-        let volume = effectiveVolume(for: participantID)
-        let updates = participant.trackPublications.values.compactMap { publication -> (RemoteAudioTrack, Double)? in
-            guard publication.kind == .audio,
-                  let track = publication.track as? RemoteAudioTrack else { return nil }
-            return (track, volume)
         }
         enqueueRemoteVolumeUpdates(updates)
     }
@@ -2192,6 +2292,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     private func resetRemoteVolumeQueue() {
+        duckingEnvelopeTask?.cancel()
+        duckingEnvelopeTask = nil
+        duckingController.reset()
         volumeUpdateTask?.cancel()
         volumeUpdateTask = nil
         volumeGeneration &+= 1
@@ -2219,6 +2322,10 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
     }
 
     func room(_ room: Room, participant: Participant, didUpdateName name: String) {
+        notifyParticipantsChanged(from: room)
+    }
+
+    func room(_ room: Room, participant: Participant, didUpdateAttributes attributes: [String: String]) {
         notifyParticipantsChanged(from: room)
     }
 
