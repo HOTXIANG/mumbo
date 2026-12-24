@@ -25,16 +25,27 @@ public protocol VoiceTransport: AnyObject {
     var audioProcessingConfig: AudioProcessingConfig { get }
     var connectionOptions: VoiceConnectionOptions { get set }
     var currentMediaQoS: MediaQoSSnapshot? { get }
+    var e2eeState: MumboE2EEState { get }
+    var e2eeConfiguration: MumboE2EEConfiguration { get }
+    var e2eeKeyIndex: Int32 { get }
+    var e2eeEpoch: UInt64 { get }
     var onStateChange: (() -> Void)? { get set }
     var onChatMessageReceived: ((MumboChatMessage) -> Void)? { get set }
     var onChannelSwitchRequested: ((ChannelSwitchCommand) -> Void)? { get set }
     var onTextStreamReceived: ((MumboTextMessage) -> Void)? { get set }
     var onByteStreamReceived: ((MumboByteStreamMessage) -> Void)? { get set }
     var onTelemetryFrameReceived: ((MumboTelemetryFrame) -> Void)? { get set }
+    var onE2EEStateChange: ((MumboE2EEState) -> Void)? { get set }
+    var onE2EEKeyRotation: ((MumboE2EEKeyRotationEvent) -> Void)? { get set }
+    var onE2EEDecryptionFailure: ((MumboE2EEDecryptionFailureEvent) -> Void)? { get set }
     var chatTransportMode: MumboChatTransportMode { get set }
 
     func connect(using joinToken: JoinTokenResponse) async throws
     func disconnect() async
+    func configureE2EE(_ configuration: MumboE2EEConfiguration, initialKey: MumboE2EEKeyMaterial?) async throws
+    func rotateE2EEKey(keyData: Data, keyIndex: Int32?) async throws -> MumboE2EEKeyRotationEvent
+    func ratchetE2EEKey(participantIdentity: String?, keyIndex: Int32?) async throws -> MumboE2EEKeyRotationEvent
+    func clearE2EEKeys() async
     func setMuted(_ muted: Bool) async throws
     func setDeafened(_ deafened: Bool) async throws
     func selectInputDevice(id: String) async throws
@@ -74,6 +85,14 @@ public protocol VoiceTransport: AnyObject {
 public extension VoiceTransport {
     func fetchMediaQoS() async -> MediaQoSSnapshot? {
         currentMediaQoS
+    }
+
+    func rotateE2EEKey(keyData: Data) async throws -> MumboE2EEKeyRotationEvent {
+        try await rotateE2EEKey(keyData: keyData, keyIndex: nil)
+    }
+
+    func ratchetE2EEKey() async throws -> MumboE2EEKeyRotationEvent {
+        try await ratchetE2EEKey(participantIdentity: nil, keyIndex: nil)
     }
 }
 
@@ -137,7 +156,30 @@ public final class MockVoiceTransport: VoiceTransport {
     public var onTextStreamReceived: ((MumboTextMessage) -> Void)?
     public var onByteStreamReceived: ((MumboByteStreamMessage) -> Void)?
     public var onTelemetryFrameReceived: ((MumboTelemetryFrame) -> Void)?
+    public var onE2EEStateChange: ((MumboE2EEState) -> Void)?
+    public var onE2EEKeyRotation: ((MumboE2EEKeyRotationEvent) -> Void)?
+    public var onE2EEDecryptionFailure: ((MumboE2EEDecryptionFailureEvent) -> Void)?
     public var chatTransportMode: MumboChatTransportMode = .textStream
+
+    public private(set) var e2eeState: MumboE2EEState = .disabled {
+        didSet {
+            if e2eeState != oldValue {
+                onE2EEStateChange?(e2eeState)
+            }
+            onStateChange?()
+        }
+    }
+    public private(set) var e2eeConfiguration: MumboE2EEConfiguration = .disabled
+    public private(set) var e2eeKeyIndex: Int32 = 0
+    public private(set) var e2eeEpoch: UInt64 = 0
+    public private(set) var e2eeRotationEvents: [MumboE2EEKeyRotationEvent] = []
+    public private(set) var e2eeDecryptionFailures: [MumboE2EEDecryptionFailureEvent] = []
+    private var activeE2EEKeyMaterial: MumboE2EEKeyMaterial?
+
+    public var hasRetainedE2EEKeyMaterial: Bool {
+        guard let material = activeE2EEKeyMaterial else { return false }
+        return !material.isZeroized
+    }
 
     public private(set) var lastJoinToken: JoinTokenResponse?
     public private(set) var connectCallCount: Int = 0
@@ -172,6 +214,34 @@ public final class MockVoiceTransport: VoiceTransport {
         locallyMutedParticipantIDsAtLastConnect = locallyMutedParticipantIDs
         connectionState = .connecting(roomName: joinToken.roomName)
         lastJoinToken = joinToken
+
+        let effectiveE2EE: MumboE2EEConfiguration
+        if joinToken.isE2EEEnabled {
+            effectiveE2EE = e2eeConfiguration.enabled
+                ? e2eeConfiguration.normalized()
+                : MumboE2EEConfiguration.forMode(joinToken.effectiveE2EEMode)
+        } else if e2eeConfiguration.enabled, joinToken.e2eeEnabled != false {
+            effectiveE2EE = e2eeConfiguration.normalized()
+        } else {
+            effectiveE2EE = .disabled
+        }
+        e2eeConfiguration = effectiveE2EE
+        if effectiveE2EE.enabled {
+            if let key = activeE2EEKeyMaterial, !key.isZeroized {
+                e2eeKeyIndex = key.keyIndex
+                e2eeEpoch = key.epoch
+                e2eeState = .active
+            } else {
+                e2eeKeyIndex = 0
+                e2eeEpoch = 0
+                e2eeState = .keyMismatch
+            }
+        } else {
+            e2eeKeyIndex = 0
+            e2eeEpoch = 0
+            e2eeState = .disabled
+        }
+
         connectionState = .connected(roomName: joinToken.roomName)
     }
 
@@ -182,7 +252,156 @@ public final class MockVoiceTransport: VoiceTransport {
         localAudioLevel = 0.0
         participantVolumes.removeAll()
         locallyMutedParticipantIDs.removeAll()
+        await clearE2EEKeys()
         connectionState = .disconnected
+    }
+
+    public func configureE2EE(_ configuration: MumboE2EEConfiguration, initialKey: MumboE2EEKeyMaterial?) async throws {
+        let normalized = configuration.normalized()
+        guard normalized.enabled else {
+            e2eeConfiguration = .disabled
+            await clearE2EEKeys()
+            return
+        }
+        if let initialKey {
+            guard !initialKey.isZeroized else {
+                throw MumboE2EEError.keyZeroized
+            }
+            guard initialKey.keyByteCount >= normalized.keySize.byteCount else {
+                throw MumboE2EEError.invalidKeyLength(
+                    expectedMinimum: normalized.keySize.byteCount,
+                    actual: initialKey.keyByteCount
+                )
+            }
+            activeE2EEKeyMaterial?.zeroize()
+            activeE2EEKeyMaterial = initialKey
+            e2eeKeyIndex = MumboE2EEKeyMaterial.normalizedIndex(initialKey.keyIndex, ringSize: normalized.keyRingSize)
+            e2eeEpoch = initialKey.epoch
+        }
+        e2eeConfiguration = normalized
+        if case .connected = connectionState {
+            e2eeState = hasRetainedE2EEKeyMaterial ? .active : .keyMismatch
+        } else {
+            e2eeState = .disabled
+        }
+    }
+
+    @discardableResult
+    public func rotateE2EEKey(keyData: Data, keyIndex: Int32? = nil) async throws -> MumboE2EEKeyRotationEvent {
+        let config = e2eeConfiguration.normalized()
+        guard config.enabled else {
+            throw MumboE2EEError.notEnabled
+        }
+        let requiredBytes = config.keySize.byteCount
+        guard keyData.count >= requiredBytes else {
+            throw MumboE2EEError.invalidKeyLength(expectedMinimum: requiredBytes, actual: keyData.count)
+        }
+        let targetIndex = MumboE2EEKeyMaterial.normalizedIndex(keyIndex ?? (e2eeKeyIndex &+ 1), ringSize: config.keyRingSize)
+        var bytes = [UInt8](keyData)
+        defer { MumboE2EEKeyMaterial.secureZero(&bytes) }
+
+        if let existing = activeE2EEKeyMaterial {
+            let result = try existing.replaceKey(with: bytes, keyIndex: targetIndex, expectedMinimumLength: requiredBytes)
+            e2eeKeyIndex = result.keyIndex
+            e2eeEpoch = result.epoch
+        } else {
+            let nextEpoch = e2eeEpoch &+ 1
+            activeE2EEKeyMaterial = try MumboE2EEKeyMaterial(
+                keyBytes: bytes,
+                keyIndex: targetIndex,
+                epoch: nextEpoch,
+                mode: config.mode,
+                keyRingSize: config.keyRingSize
+            )
+            e2eeKeyIndex = targetIndex
+            e2eeEpoch = nextEpoch
+        }
+
+        if case .connected = connectionState {
+            e2eeState = .active
+        }
+        let event = MumboE2EEKeyRotationEvent(
+            keyIndex: e2eeKeyIndex,
+            epoch: e2eeEpoch,
+            mode: config.mode,
+            participantIdentity: lastJoinToken?.identity
+        )
+        e2eeRotationEvents.append(event)
+        onE2EEKeyRotation?(event)
+        return event
+    }
+
+    @discardableResult
+    public func ratchetE2EEKey(participantIdentity: String? = nil, keyIndex: Int32? = nil) async throws -> MumboE2EEKeyRotationEvent {
+        let config = e2eeConfiguration.normalized()
+        guard config.enabled else {
+            throw MumboE2EEError.notEnabled
+        }
+        guard let material = activeE2EEKeyMaterial, !material.isZeroized else {
+            throw MumboE2EEError.missingKeyMaterial
+        }
+        let targetIndex = MumboE2EEKeyMaterial.normalizedIndex(keyIndex ?? e2eeKeyIndex, ringSize: config.keyRingSize)
+        let nextEpoch = try material.ratchetForward()
+        e2eeKeyIndex = targetIndex
+        e2eeEpoch = nextEpoch
+
+        if case .connected = connectionState {
+            e2eeState = .active
+        }
+        let event = MumboE2EEKeyRotationEvent(
+            keyIndex: e2eeKeyIndex,
+            epoch: e2eeEpoch,
+            mode: config.mode,
+            participantIdentity: participantIdentity ?? lastJoinToken?.identity
+        )
+        e2eeRotationEvents.append(event)
+        onE2EEKeyRotation?(event)
+        return event
+    }
+
+    public func clearE2EEKeys() async {
+        activeE2EEKeyMaterial?.zeroize()
+        activeE2EEKeyMaterial = nil
+        e2eeConfiguration = .disabled
+        e2eeKeyIndex = 0
+        e2eeEpoch = 0
+        e2eeState = .disabled
+    }
+
+    /// Simulates an E2EE state transition offline with optional generation isolation.
+    @discardableResult
+    public func simulateE2EEState(_ state: MumboE2EEState, forGeneration generation: UInt64? = nil) -> Bool {
+        if let generation, generation != connectionGeneration {
+            return false
+        }
+        e2eeState = state
+        return true
+    }
+
+    /// Simulates an undecryptable frame or data payload failure with optional generation isolation.
+    @discardableResult
+    public func simulateE2EEDecryptionFailure(
+        participantIdentity: String? = nil,
+        trackSID: String? = nil,
+        source: MumboE2EEDecryptionFailureEvent.Source = .media,
+        reason: String = "decryption_failed",
+        forGeneration generation: UInt64? = nil
+    ) -> Bool {
+        if let generation, generation != connectionGeneration {
+            return false
+        }
+        let event = MumboE2EEDecryptionFailureEvent(
+            participantIdentity: participantIdentity,
+            trackSID: trackSID,
+            source: source,
+            reason: reason
+        )
+        e2eeDecryptionFailures.append(event)
+        if e2eeConfiguration.enabled {
+            e2eeState = (reason == "encryption_failed" || reason == "internal_error") ? .error : .keyMismatch
+        }
+        onE2EEDecryptionFailure?(event)
+        return true
     }
 
     /// Simulates a stale disconnect callback from a prior room generation.

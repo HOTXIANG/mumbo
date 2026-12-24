@@ -1,4 +1,13 @@
 import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
+#if canImport(Security)
+import Security
+#endif
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - Control Plane DTOs (aligned with protocol/openapi.yaml)
 
@@ -57,10 +66,20 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
     public let maxUsers: Int
     public let audioProfile: ChannelAudioProfile?
     public let roomName: String
+    public let e2eeEnabled: Bool?
+    public let e2eeMode: E2EEMode?
     public let createdAt: String
 
     public var effectiveAudioProfile: ChannelAudioProfile {
         audioProfile ?? .voice
+    }
+
+    public var isE2EEEnabled: Bool {
+        e2eeEnabled ?? false
+    }
+
+    public var effectiveE2EEMode: E2EEMode {
+        isE2EEEnabled ? (e2eeMode ?? .sframeSharedKey) : .none
     }
 
     enum CodingKeys: String, CodingKey {
@@ -72,6 +91,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         case maxUsers = "max_users"
         case audioProfile = "audio_profile"
         case roomName = "room_name"
+        case e2eeEnabled = "e2ee_enabled"
+        case e2eeMode = "e2ee_mode"
         case createdAt = "created_at"
     }
 
@@ -84,6 +105,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         maxUsers: Int = 0,
         audioProfile: ChannelAudioProfile? = nil,
         roomName: String,
+        e2eeEnabled: Bool? = nil,
+        e2eeMode: E2EEMode? = nil,
         createdAt: String
     ) {
         self.id = id
@@ -94,6 +117,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         self.maxUsers = maxUsers
         self.audioProfile = audioProfile
         self.roomName = roomName
+        self.e2eeEnabled = e2eeEnabled
+        self.e2eeMode = e2eeMode
         self.createdAt = createdAt
     }
 }
@@ -113,6 +138,8 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
     public let position: Int
     public let maxUsers: Int
     public let audioProfile: ChannelAudioProfile?
+    public let e2eeEnabled: Bool?
+    public let e2eeMode: E2EEMode?
 
     enum CodingKeys: String, CodingKey {
         case parentID = "parent_id"
@@ -121,6 +148,8 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
         case position
         case maxUsers = "max_users"
         case audioProfile = "audio_profile"
+        case e2eeEnabled = "e2ee_enabled"
+        case e2eeMode = "e2ee_mode"
     }
 
     public init(
@@ -129,7 +158,9 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
         description: String = "",
         position: Int = 0,
         maxUsers: Int = 0,
-        audioProfile: ChannelAudioProfile? = nil
+        audioProfile: ChannelAudioProfile? = nil,
+        e2eeEnabled: Bool? = nil,
+        e2eeMode: E2EEMode? = nil
     ) {
         self.parentID = parentID
         self.name = name
@@ -137,6 +168,8 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
         self.position = position
         self.maxUsers = maxUsers
         self.audioProfile = audioProfile
+        self.e2eeEnabled = e2eeEnabled
+        self.e2eeMode = e2eeMode
     }
 }
 
@@ -175,10 +208,20 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
     public let displayName: String
     public let audioProfile: ChannelAudioProfile?
     public let audioPreset: AudioProfilePreset?
+    public let e2eeEnabled: Bool?
+    public let e2eeMode: E2EEMode?
     public let expiresAt: String
 
     public var effectiveAudioProfile: ChannelAudioProfile {
         audioProfile ?? audioPreset?.profile ?? .voice
+    }
+
+    public var isE2EEEnabled: Bool {
+        e2eeEnabled ?? false
+    }
+
+    public var effectiveE2EEMode: E2EEMode {
+        isE2EEEnabled ? (e2eeMode ?? .sframeSharedKey) : .none
     }
 
     enum CodingKeys: String, CodingKey {
@@ -190,6 +233,8 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         case displayName = "display_name"
         case audioProfile = "audio_profile"
         case audioPreset = "audio_preset"
+        case e2eeEnabled = "e2ee_enabled"
+        case e2eeMode = "e2ee_mode"
         case expiresAt = "expires_at"
     }
 
@@ -202,6 +247,8 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         displayName: String,
         audioProfile: ChannelAudioProfile? = nil,
         audioPreset: AudioProfilePreset? = nil,
+        e2eeEnabled: Bool? = nil,
+        e2eeMode: E2EEMode? = nil,
         expiresAt: String
     ) {
         self.url = url
@@ -212,6 +259,8 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         self.displayName = displayName
         self.audioProfile = audioProfile
         self.audioPreset = audioPreset
+        self.e2eeEnabled = e2eeEnabled
+        self.e2eeMode = e2eeMode
         self.expiresAt = expiresAt
     }
 }
@@ -692,3 +741,741 @@ public struct MumboSubscriptionUpdateRequest: Codable, Equatable, Sendable {
         self.reason = reason
     }
 }
+
+// MARK: - Application-Layer SFrame E2EE Models (aligned with protocol/openapi.yaml)
+
+/// Application-layer SFrame encryption policy mode for a channel.
+/// Mirrors `E2EEMode` in `protocol/openapi.yaml`.
+public enum E2EEMode: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case none = "none"
+    case sframeSharedKey = "sframe_shared_key"
+    case sframeRatchet = "sframe_ratchet"
+}
+
+/// Client-side SFrame E2EE runtime state exposed across `VoiceTransport`.
+public enum MumboE2EEState: String, Codable, CaseIterable, Equatable, Sendable {
+    case disabled
+    case active
+    case keyMismatch = "key_mismatch"
+    case error
+}
+
+/// Key derivation algorithm aligned with LiveKit SDK `KeyDerivationAlgorithm`.
+public enum MumboE2EEKDF: String, Codable, CaseIterable, Equatable, Sendable {
+    case pbkdf2
+    case hkdf
+}
+
+/// Symmetric AES-GCM key size aligned with LiveKit SDK `KeySize`.
+public enum MumboE2EEKeySize: Int, Codable, CaseIterable, Equatable, Sendable {
+    case bits128 = 128
+    case bits256 = 256
+
+    public var byteCount: Int {
+        rawValue / 8
+    }
+}
+
+/// Non-secret configuration governing client-side SFrame E2EE behavior.
+public struct MumboE2EEConfiguration: Equatable, Sendable {
+    public static let defaultKeyRingSize: Int32 = 16
+    public static let defaultRatchetWindowSize: Int32 = 16
+
+    public let enabled: Bool
+    public let mode: E2EEMode
+    public let keyRingSize: Int32
+    public let ratchetWindowSize: Int32
+    public let discardFrameWhenCryptorNotReady: Bool
+    public let keyDerivationAlgorithm: MumboE2EEKDF
+    public let keySize: MumboE2EEKeySize
+    public let failureTolerance: Int32
+    public let sharedKeyMode: Bool
+
+    public static let disabled = MumboE2EEConfiguration(
+        enabled: false,
+        mode: .none,
+        keyRingSize: defaultKeyRingSize,
+        ratchetWindowSize: 0,
+        discardFrameWhenCryptorNotReady: true,
+        keyDerivationAlgorithm: .hkdf,
+        keySize: .bits256,
+        failureTolerance: -1,
+        sharedKeyMode: true
+    )
+
+    public init(
+        enabled: Bool,
+        mode: E2EEMode,
+        keyRingSize: Int32 = defaultKeyRingSize,
+        ratchetWindowSize: Int32 = 0,
+        discardFrameWhenCryptorNotReady: Bool = true,
+        keyDerivationAlgorithm: MumboE2EEKDF = .hkdf,
+        keySize: MumboE2EEKeySize = .bits256,
+        failureTolerance: Int32 = -1,
+        sharedKeyMode: Bool = true
+    ) {
+        self.enabled = enabled
+        self.mode = mode
+        self.keyRingSize = max(1, keyRingSize)
+        self.ratchetWindowSize = max(0, ratchetWindowSize)
+        self.discardFrameWhenCryptorNotReady = discardFrameWhenCryptorNotReady
+        self.keyDerivationAlgorithm = keyDerivationAlgorithm
+        self.keySize = keySize
+        self.failureTolerance = failureTolerance
+        self.sharedKeyMode = sharedKeyMode
+    }
+
+    public static func forMode(
+        _ mode: E2EEMode,
+        keySize: MumboE2EEKeySize = .bits256,
+        sharedKeyMode: Bool = true
+    ) -> MumboE2EEConfiguration {
+        switch mode {
+        case .none:
+            return .disabled
+        case .sframeSharedKey:
+            return MumboE2EEConfiguration(
+                enabled: true,
+                mode: .sframeSharedKey,
+                keyRingSize: defaultKeyRingSize,
+                ratchetWindowSize: 0,
+                discardFrameWhenCryptorNotReady: true,
+                keyDerivationAlgorithm: .pbkdf2,
+                keySize: keySize,
+                failureTolerance: -1,
+                sharedKeyMode: sharedKeyMode
+            )
+        case .sframeRatchet:
+            return MumboE2EEConfiguration(
+                enabled: true,
+                mode: .sframeRatchet,
+                keyRingSize: defaultKeyRingSize,
+                ratchetWindowSize: defaultRatchetWindowSize,
+                discardFrameWhenCryptorNotReady: true,
+                keyDerivationAlgorithm: .hkdf,
+                keySize: keySize,
+                failureTolerance: -1,
+                sharedKeyMode: sharedKeyMode
+            )
+        }
+    }
+
+    /// Normalizes `(enabled, mode)` consistently with the server's `NormalizeE2EEPolicy`.
+    public func normalized() -> MumboE2EEConfiguration {
+        guard enabled else { return .disabled }
+        let resolvedMode: E2EEMode = (mode == .none) ? .sframeSharedKey : mode
+        return MumboE2EEConfiguration(
+            enabled: true,
+            mode: resolvedMode,
+            keyRingSize: max(1, keyRingSize),
+            ratchetWindowSize: max(0, ratchetWindowSize),
+            discardFrameWhenCryptorNotReady: discardFrameWhenCryptorNotReady,
+            keyDerivationAlgorithm: keyDerivationAlgorithm,
+            keySize: keySize,
+            failureTolerance: failureTolerance,
+            sharedKeyMode: sharedKeyMode
+        )
+    }
+}
+
+/// Errors surfaced by E2EE configuration, rotation, ratcheting, and envelope sealing/opening.
+/// Error descriptions never contain plaintext keys, passphrases, or safety numbers.
+public enum MumboE2EEError: Error, LocalizedError, Equatable, Sendable {
+    case notEnabled
+    case notConnected
+    case missingKeyMaterial
+    case keyZeroized
+    case invalidKeyLength(expectedMinimum: Int, actual: Int)
+    case unsupportedMode(E2EEMode)
+    case keyRotationFailed(String)
+    case randomGenerationFailed(Int32)
+    case configurationMismatch(String)
+    case invalidEnvelope(String)
+    case decryptionFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .notEnabled:
+            return "E2EE is not enabled for the current session"
+        case .notConnected:
+            return "Not connected to an active voice room"
+        case .missingKeyMaterial:
+            return "E2EE key material has not been configured"
+        case .keyZeroized:
+            return "E2EE key material has already been zeroized"
+        case let .invalidKeyLength(expectedMinimum, actual):
+            return "E2EE key length \(actual) bytes is below minimum \(expectedMinimum) bytes"
+        case let .unsupportedMode(mode):
+            return "Unsupported E2EE mode: \(mode.rawValue)"
+        case let .keyRotationFailed(reason):
+            return "E2EE key rotation failed: \(reason)"
+        case let .randomGenerationFailed(status):
+            return "CSPRNG key generation failed with OSStatus \(status)"
+        case let .configurationMismatch(reason):
+            return "E2EE configuration mismatch: \(reason)"
+        case let .invalidEnvelope(reason):
+            return "Invalid E2EE key envelope: \(reason)"
+        case let .decryptionFailed(reason):
+            return "E2EE decryption failed: \(reason)"
+        }
+    }
+}
+
+/// Opaque client-to-client E2EE key distribution envelope aligned with `protocol/openapi.yaml`.
+/// `description` and `debugDescription` strictly redact cryptographic payload fields.
+public struct E2EEKeyEnvelope: Codable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public static let currentVersion = 1
+
+    public let version: Int
+    public let keyIndex: Int32
+    public let mode: E2EEMode
+    public let senderIdentity: String
+    public let recipientIdentity: String?
+    public let senderPublicKeyB64: String?
+    public let ciphertextB64: String
+    public let nonceB64: String?
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case keyIndex = "key_index"
+        case mode
+        case senderIdentity = "sender_identity"
+        case recipientIdentity = "recipient_identity"
+        case senderPublicKeyB64 = "sender_public_key_b64"
+        case ciphertextB64 = "ciphertext_b64"
+        case nonceB64 = "nonce_b64"
+    }
+
+    public init(
+        version: Int = currentVersion,
+        keyIndex: Int32,
+        mode: E2EEMode,
+        senderIdentity: String,
+        recipientIdentity: String? = nil,
+        senderPublicKeyB64: String? = nil,
+        ciphertextB64: String,
+        nonceB64: String? = nil
+    ) {
+        self.version = version
+        self.keyIndex = keyIndex
+        self.mode = mode
+        self.senderIdentity = senderIdentity
+        self.recipientIdentity = recipientIdentity
+        self.senderPublicKeyB64 = senderPublicKeyB64
+        self.ciphertextB64 = ciphertextB64
+        self.nonceB64 = nonceB64
+    }
+
+    public var description: String {
+        "E2EEKeyEnvelope(version: \(version), keyIndex: \(keyIndex), mode: \(mode.rawValue), senderIdentity: \(senderIdentity), recipientIdentity: \(recipientIdentity ?? "broadcast"), ciphertext: <redacted>, nonce: <redacted>, senderPublicKey: <redacted>)"
+    }
+
+    public var debugDescription: String {
+        description
+    }
+
+    public var customMirror: Mirror {
+        Mirror(
+            self,
+            children: [
+                "version": version,
+                "keyIndex": keyIndex,
+                "mode": mode.rawValue,
+                "senderIdentity": senderIdentity,
+                "recipientIdentity": recipientIdentity ?? "",
+                "ciphertextB64": "<redacted>",
+                "nonceB64": "<redacted>",
+                "senderPublicKeyB64": "<redacted>"
+            ],
+            displayStyle: .struct
+        )
+    }
+}
+
+/// Non-secret metadata emitted when an SFrame key rotates or ratchets forward.
+/// Never carries raw key bytes, passphrases, or safety numbers.
+public struct MumboE2EEKeyRotationEvent: Equatable, Sendable {
+    public let keyIndex: Int32
+    public let epoch: UInt64
+    public let mode: E2EEMode
+    public let participantIdentity: String?
+    public let rotatedAt: Date
+
+    public init(
+        keyIndex: Int32,
+        epoch: UInt64,
+        mode: E2EEMode,
+        participantIdentity: String? = nil,
+        rotatedAt: Date = Date()
+    ) {
+        self.keyIndex = keyIndex
+        self.epoch = epoch
+        self.mode = mode
+        self.participantIdentity = participantIdentity
+        self.rotatedAt = rotatedAt
+    }
+}
+
+/// Sanitized event reported when an incoming SFrame media frame or data payload cannot be decrypted.
+public struct MumboE2EEDecryptionFailureEvent: Equatable, Sendable {
+    public enum Source: String, Codable, Equatable, Sendable {
+        case media
+        case dataChannel = "data_channel"
+        case dataTrack = "data_track"
+    }
+
+    public let participantIdentity: String?
+    public let trackSID: String?
+    public let source: Source
+    public let reason: String
+    public let occurredAt: Date
+
+    public init(
+        participantIdentity: String? = nil,
+        trackSID: String? = nil,
+        source: Source,
+        reason: String,
+        occurredAt: Date = Date()
+    ) {
+        self.participantIdentity = participantIdentity
+        self.trackSID = trackSID
+        self.source = source
+        self.reason = reason
+        self.occurredAt = occurredAt
+    }
+}
+
+/// In-memory SFrame key material container supporting forward-secrecy HKDF-SHA256 ratcheting
+/// and deterministic zeroization via `memset_s` on explicit clear and `deinit`.
+///
+/// Key bytes are strictly redacted in `description`, `debugDescription`, and `customMirror`.
+public final class MumboE2EEKeyMaterial: @unchecked Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public static let minimumKeyByteCount = 16
+    public static let defaultKeyByteCount = 32
+    public static let defaultRatchetSalt = Data("MumboSFrameRatchet".utf8)
+
+    private let lock = NSLock()
+    private var storage: [UInt8]
+    private var _keyIndex: Int32
+    private var _epoch: UInt64
+    private var _isZeroized: Bool
+
+    public let mode: E2EEMode
+    public let keyRingSize: Int32
+
+    public var keyIndex: Int32 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _keyIndex
+    }
+
+    public var epoch: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _epoch
+    }
+
+    public var isZeroized: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isZeroized
+    }
+
+    public var keyByteCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage.count
+    }
+
+    public init(
+        keyBytes: [UInt8],
+        keyIndex: Int32 = 0,
+        epoch: UInt64 = 0,
+        mode: E2EEMode = .sframeSharedKey,
+        keyRingSize: Int32 = MumboE2EEConfiguration.defaultKeyRingSize
+    ) throws {
+        guard keyBytes.count >= Self.minimumKeyByteCount else {
+            throw MumboE2EEError.invalidKeyLength(expectedMinimum: Self.minimumKeyByteCount, actual: keyBytes.count)
+        }
+        let ringSize = max(1, keyRingSize)
+        self.mode = mode
+        self.keyRingSize = ringSize
+        self.storage = keyBytes
+        self._keyIndex = Self.normalizedIndex(keyIndex, ringSize: ringSize)
+        self._epoch = epoch
+        self._isZeroized = false
+    }
+
+    public convenience init(
+        keyData: Data,
+        keyIndex: Int32 = 0,
+        epoch: UInt64 = 0,
+        mode: E2EEMode = .sframeSharedKey,
+        keyRingSize: Int32 = MumboE2EEConfiguration.defaultKeyRingSize
+    ) throws {
+        try self.init(
+            keyBytes: [UInt8](keyData),
+            keyIndex: keyIndex,
+            epoch: epoch,
+            mode: mode,
+            keyRingSize: keyRingSize
+        )
+    }
+
+    deinit {
+        zeroize()
+    }
+
+    /// Generates cryptographically secure random key bytes using the OS CSPRNG.
+    public static func generateRandomKeyBytes(byteCount: Int = defaultKeyByteCount) throws -> [UInt8] {
+        guard byteCount >= minimumKeyByteCount else {
+            throw MumboE2EEError.invalidKeyLength(expectedMinimum: minimumKeyByteCount, actual: byteCount)
+        }
+        var bytes = [UInt8](repeating: 0, count: byteCount)
+        #if canImport(Security)
+        let status = bytes.withUnsafeMutableBytes { buffer -> Int32 in
+            guard let baseAddress = buffer.baseAddress else { return errSecAllocate }
+            return SecRandomCopyBytes(kSecRandomDefault, byteCount, baseAddress)
+        }
+        guard status == errSecSuccess else {
+            secureZero(&bytes)
+            throw MumboE2EEError.randomGenerationFailed(status)
+        }
+        return bytes
+        #else
+        var generator = SystemRandomNumberGenerator()
+        for idx in bytes.indices {
+            bytes[idx] = UInt8.random(in: .min ... .max, using: &generator)
+        }
+        return bytes
+        #endif
+    }
+
+    /// Creates a new key material instance backed by OS CSPRNG bytes.
+    public static func generate(
+        byteCount: Int = defaultKeyByteCount,
+        keyIndex: Int32 = 0,
+        epoch: UInt64 = 0,
+        mode: E2EEMode = .sframeSharedKey,
+        keyRingSize: Int32 = MumboE2EEConfiguration.defaultKeyRingSize
+    ) throws -> MumboE2EEKeyMaterial {
+        var bytes = try generateRandomKeyBytes(byteCount: byteCount)
+        defer { secureZero(&bytes) }
+        return try MumboE2EEKeyMaterial(
+            keyBytes: bytes,
+            keyIndex: keyIndex,
+            epoch: epoch,
+            mode: mode,
+            keyRingSize: keyRingSize
+        )
+    }
+
+    /// Returns a copy of the active key bytes, or `nil` if the material has been zeroized.
+    /// Callers should zeroize returned copies with `Data.resetBytes(in:)` promptly after use.
+    public func copyKeyData() -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !_isZeroized, !storage.isEmpty else { return nil }
+        return Data(storage)
+    }
+
+    /// Grants scoped read-only access to the active key bytes without allocating a persistent copy.
+    public func withKeyBytes<R>(_ body: (UnsafeBufferPointer<UInt8>) throws -> R) throws -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !_isZeroized, !storage.isEmpty else {
+            throw MumboE2EEError.keyZeroized
+        }
+        return try storage.withUnsafeBufferPointer(body)
+    }
+
+    /// Replaces the stored key bytes, zeroizing the previous key in place, and advances the epoch.
+    @discardableResult
+    public func replaceKey(
+        with newBytes: [UInt8],
+        keyIndex nextIndex: Int32? = nil,
+        expectedMinimumLength: Int = minimumKeyByteCount
+    ) throws -> (keyIndex: Int32, epoch: UInt64) {
+        let minLength = max(Self.minimumKeyByteCount, expectedMinimumLength)
+        guard newBytes.count >= minLength else {
+            throw MumboE2EEError.invalidKeyLength(expectedMinimum: minLength, actual: newBytes.count)
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        Self.secureZero(&storage)
+        storage = newBytes
+        _keyIndex = Self.normalizedIndex(nextIndex ?? (_keyIndex &+ 1), ringSize: keyRingSize)
+        _epoch &+= 1
+        _isZeroized = false
+        return (_keyIndex, _epoch)
+    }
+
+    /// Advances the key forward one epoch via HKDF-SHA256 and zeroizes the previous epoch key
+    /// so compromise of the new key cannot decrypt past epochs (Forward Secrecy).
+    @discardableResult
+    public func ratchetForward(
+        salt: Data = defaultRatchetSalt,
+        info: Data? = nil,
+        outputByteCount: Int? = nil
+    ) throws -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !_isZeroized, !storage.isEmpty else {
+            throw MumboE2EEError.keyZeroized
+        }
+        let targetLength = max(Self.minimumKeyByteCount, outputByteCount ?? storage.count)
+        let nextEpoch = _epoch &+ 1
+        let effectiveInfo = info ?? Data("mumbo-e2ee-epoch-\(nextEpoch)-index-\(_keyIndex)".utf8)
+
+        #if canImport(CryptoKit)
+        let derived = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: storage),
+            salt: salt,
+            info: effectiveInfo,
+            outputByteCount: targetLength
+        )
+        var nextBytes = derived.withUnsafeBytes { Array($0) }
+        defer { Self.secureZero(&nextBytes) }
+        Self.secureZero(&storage)
+        storage = nextBytes
+        _epoch = nextEpoch
+        return nextEpoch
+        #else
+        throw MumboE2EEError.keyRotationFailed("CryptoKit unavailable on this platform")
+        #endif
+    }
+
+    /// Deterministically wipes in-memory key bytes and prevents further use.
+    public func zeroize() {
+        lock.lock()
+        defer { lock.unlock() }
+        Self.secureZero(&storage)
+        storage.removeAll(keepingCapacity: false)
+        _isZeroized = true
+    }
+
+    public static func normalizedIndex(_ index: Int32, ringSize: Int32) -> Int32 {
+        let size = max(1, ringSize)
+        let rem = index % size
+        return rem >= 0 ? rem : rem + size
+    }
+
+    public static func secureZero(_ bytes: inout [UInt8]) {
+        guard !bytes.isEmpty else { return }
+        #if canImport(Darwin)
+        bytes.withUnsafeMutableBytes { buffer in
+            guard let baseAddress = buffer.baseAddress, buffer.count > 0 else { return }
+            _ = memset_s(baseAddress, buffer.count, 0, buffer.count)
+        }
+        #else
+        bytes.withUnsafeMutableBytes { buffer in
+            guard let baseAddress = buffer.baseAddress else { return }
+            baseAddress.initializeMemory(as: UInt8.self, repeating: 0)
+        }
+        #endif
+    }
+
+    public static func secureZero(_ data: inout Data) {
+        guard !data.isEmpty else { return }
+        data.resetBytes(in: 0..<data.count)
+    }
+
+    public var description: String {
+        "MumboE2EEKeyMaterial(mode: \(mode.rawValue), keyIndex: \(keyIndex), epoch: \(epoch), key: <redacted>, zeroized: \(isZeroized))"
+    }
+
+    public var debugDescription: String {
+        description
+    }
+
+    public var customMirror: Mirror {
+        Mirror(
+            self,
+            children: [
+                "mode": mode.rawValue,
+                "keyIndex": keyIndex,
+                "epoch": epoch,
+                "keyRingSize": keyRingSize,
+                "isZeroized": isZeroized,
+                "key": "<redacted>"
+            ],
+            displayStyle: .class
+        )
+    }
+}
+
+/// Formats symmetric, order-independent verification safety numbers from participant identities
+/// and public keys using SHA-512. Never logs inputs or outputs.
+public enum MumboE2EESafetyNumber {
+    public static let groupCount = 12
+    public static let digitsPerGroup = 5
+
+    public static func format(fingerprint: Data) -> String {
+        let bytes = [UInt8](fingerprint)
+        guard !bytes.isEmpty else { return "" }
+        var groups: [String] = []
+        groups.reserveCapacity(groupCount)
+        for groupIndex in 0..<groupCount {
+            let start = (groupIndex * 5) % bytes.count
+            var value: UInt64 = 0
+            for offset in 0..<5 {
+                value = (value << 8) | UInt64(bytes[(start + offset) % bytes.count])
+            }
+            let chunk = value % 100_000
+            groups.append(String(format: "%05llu", chunk))
+        }
+        return groups.joined(separator: " ")
+    }
+
+    public static func compute(
+        localIdentity: String,
+        remoteIdentity: String,
+        localPublicKey: Data,
+        remotePublicKey: Data
+    ) -> String {
+        let pairA = (identity: localIdentity, key: localPublicKey)
+        let pairB = (identity: remoteIdentity, key: remotePublicKey)
+        let ordered: [(identity: String, key: Data)]
+        if pairA.identity != pairB.identity {
+            ordered = pairA.identity < pairB.identity ? [pairA, pairB] : [pairB, pairA]
+        } else {
+            ordered = pairA.key.lexicographicallyPrecedes(pairB.key) ? [pairA, pairB] : [pairB, pairA]
+        }
+
+        var material = Data("mumbo-safety-number-v1\0".utf8)
+        for entry in ordered {
+            let idData = Data(entry.identity.utf8)
+            var idLen = UInt32(idData.count).bigEndian
+            material.append(Data(bytes: &idLen, count: MemoryLayout<UInt32>.size))
+            material.append(idData)
+            var keyLen = UInt32(entry.key.count).bigEndian
+            material.append(Data(bytes: &keyLen, count: MemoryLayout<UInt32>.size))
+            material.append(entry.key)
+        }
+
+        #if canImport(CryptoKit)
+        let digest = Data(SHA512.hash(data: material))
+        return format(fingerprint: digest)
+        #else
+        return format(fingerprint: material)
+        #endif
+    }
+}
+
+#if canImport(CryptoKit)
+/// Ephemeral X25519 + HKDF-SHA256 + AES-GCM helper for sealing and opening opaque
+/// `E2EEKeyEnvelope` payloads between clients without exposing plaintext keys to the SFU or server.
+public enum MumboE2EEKeyExchange {
+    private static let envelopeSalt = Data("mumbo-e2ee-envelope-v1".utf8)
+
+    public static func generateEphemeralKeyPair() -> Curve25519.KeyAgreement.PrivateKey {
+        Curve25519.KeyAgreement.PrivateKey()
+    }
+
+    public static func sealEnvelope(
+        keyMaterial: MumboE2EEKeyMaterial,
+        senderIdentity: String,
+        recipientIdentity: String,
+        senderPrivateKey: Curve25519.KeyAgreement.PrivateKey = Curve25519.KeyAgreement.PrivateKey(),
+        recipientPublicKey: Curve25519.KeyAgreement.PublicKey
+    ) throws -> E2EEKeyEnvelope {
+        let senderID = senderIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let recipientID = recipientIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !senderID.isEmpty, !recipientID.isEmpty else {
+            throw MumboE2EEError.invalidEnvelope("sender and recipient identities are required")
+        }
+        guard var plaintext = keyMaterial.copyKeyData() else {
+            throw MumboE2EEError.keyZeroized
+        }
+        defer { MumboE2EEKeyMaterial.secureZero(&plaintext) }
+
+        let keyIndex = keyMaterial.keyIndex
+        let mode = keyMaterial.mode
+        let sharedSecret = try senderPrivateKey.sharedSecretFromKeyAgreement(with: recipientPublicKey)
+        let info = envelopeInfo(mode: mode, keyIndex: keyIndex, senderIdentity: senderID, recipientIdentity: recipientID)
+        let sealingKey = sharedSecret.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: envelopeSalt,
+            sharedInfo: info,
+            outputByteCount: 32
+        )
+        let sealedBox = try AES.GCM.seal(plaintext, using: sealingKey)
+        let ciphertextWithTag = sealedBox.ciphertext + sealedBox.tag
+        return E2EEKeyEnvelope(
+            version: E2EEKeyEnvelope.currentVersion,
+            keyIndex: keyIndex,
+            mode: mode,
+            senderIdentity: senderID,
+            recipientIdentity: recipientID,
+            senderPublicKeyB64: senderPrivateKey.publicKey.rawRepresentation.base64EncodedString(),
+            ciphertextB64: ciphertextWithTag.base64EncodedString(),
+            nonceB64: Data(sealedBox.nonce).base64EncodedString()
+        )
+    }
+
+    public static func openEnvelope(
+        _ envelope: E2EEKeyEnvelope,
+        recipientIdentity: String,
+        recipientPrivateKey: Curve25519.KeyAgreement.PrivateKey,
+        epoch: UInt64 = 0,
+        keyRingSize: Int32 = MumboE2EEConfiguration.defaultKeyRingSize
+    ) throws -> MumboE2EEKeyMaterial {
+        guard envelope.version == E2EEKeyEnvelope.currentVersion else {
+            throw MumboE2EEError.invalidEnvelope("unsupported envelope version \(envelope.version)")
+        }
+        guard let pubKeyB64 = envelope.senderPublicKeyB64,
+              let senderPubKeyData = Data(base64Encoded: pubKeyB64),
+              let nonceB64 = envelope.nonceB64,
+              let nonceData = Data(base64Encoded: nonceB64),
+              let ciphertextWithTag = Data(base64Encoded: envelope.ciphertextB64),
+              ciphertextWithTag.count > 16 else {
+            throw MumboE2EEError.invalidEnvelope("missing or malformed encrypted payload fields")
+        }
+        let targetRecipient = recipientIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let declaredRecipient = envelope.recipientIdentity, !declaredRecipient.isEmpty, declaredRecipient != targetRecipient {
+            throw MumboE2EEError.invalidEnvelope("envelope recipient mismatch")
+        }
+        let senderPublicKey = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: senderPubKeyData)
+        let sharedSecret = try recipientPrivateKey.sharedSecretFromKeyAgreement(with: senderPublicKey)
+        let info = envelopeInfo(
+            mode: envelope.mode,
+            keyIndex: envelope.keyIndex,
+            senderIdentity: envelope.senderIdentity,
+            recipientIdentity: envelope.recipientIdentity ?? targetRecipient
+        )
+        let sealingKey = sharedSecret.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: envelopeSalt,
+            sharedInfo: info,
+            outputByteCount: 32
+        )
+        let nonce = try AES.GCM.Nonce(data: nonceData)
+        let ciphertext = ciphertextWithTag.dropLast(16)
+        let tag = ciphertextWithTag.suffix(16)
+        let sealedBox = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag)
+        var plaintext: Data
+        do {
+            plaintext = try AES.GCM.open(sealedBox, using: sealingKey)
+        } catch {
+            throw MumboE2EEError.decryptionFailed("envelope authentication failed")
+        }
+        defer { MumboE2EEKeyMaterial.secureZero(&plaintext) }
+        return try MumboE2EEKeyMaterial(
+            keyData: plaintext,
+            keyIndex: envelope.keyIndex,
+            epoch: epoch,
+            mode: envelope.mode,
+            keyRingSize: keyRingSize
+        )
+    }
+
+    private static func envelopeInfo(
+        mode: E2EEMode,
+        keyIndex: Int32,
+        senderIdentity: String,
+        recipientIdentity: String
+    ) -> Data {
+        Data("mumbo-e2ee|\(mode.rawValue)|\(keyIndex)|\(senderIdentity)|\(recipientIdentity)".utf8)
+    }
+}
+#endif
