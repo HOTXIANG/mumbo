@@ -114,6 +114,25 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private string? _loopbackError;
     private long _loopbackGeneration;
 
+    // Cached transport snapshot for diffing OnTransportStateChanged notifications.
+    private VoiceConnectionState _lastVoiceState = VoiceConnectionState.Disconnected;
+    private string? _lastActiveChannelId;
+    private bool _lastIsMuted;
+    private bool _lastIsDeafened;
+    private bool _lastIsTransmitting;
+    private bool _lastIsLocalServerMuted;
+    private bool _lastIsLocalServerDeafened;
+    private float _lastReportedLocalAudioLevel;
+    private IReadOnlyList<ParticipantState> _lastParticipantsSnapshot = [];
+    private LoopbackMode _lastReportedLoopbackMode = LoopbackMode.Off;
+    private double _lastReportedLoopbackGain = LoopbackDefaults.DefaultGain;
+    private bool _lastReportedLoopbackUplinkPaused;
+    private float _lastReportedLoopbackAudioLevel;
+    private LoopbackTelemetry? _lastReportedLoopbackTelemetry;
+    private string? _lastReportedLoopbackServerDisabledReason;
+    private bool _lastReportedServerLoopbackAvailable;
+    private string? _lastReportedLoopbackError;
+
     public MumboSessionStore(
         IVoiceTransport transport,
         IBookmarkStore? bookmarkStore = null,
@@ -155,6 +174,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         {
             _bookmarks.Add(ServerBookmark.CreateDefault());
         }
+
+        _lastReportedLoopbackServerDisabledReason = LoopbackServerDisabledReason;
+        _lastReportedServerLoopbackAvailable = IsServerLoopbackAvailable;
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -863,6 +885,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
 
         Volatile.Write(ref _localAudioLevel, clamped);
+        Volatile.Write(ref _lastReportedLocalAudioLevel, clamped);
         OnPropertyChanged(nameof(LocalAudioLevel));
     }
 
@@ -1593,14 +1616,62 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     private void NotifyLoopbackChanged()
     {
-        OnPropertyChanged(nameof(LoopbackMode));
-        OnPropertyChanged(nameof(LoopbackGain));
-        OnPropertyChanged(nameof(IsLoopbackUplinkPaused));
-        OnPropertyChanged(nameof(LoopbackAudioLevel));
-        OnPropertyChanged(nameof(LoopbackTelemetry));
-        OnPropertyChanged(nameof(LoopbackServerDisabledReason));
-        OnPropertyChanged(nameof(IsServerLoopbackAvailable));
-        OnPropertyChanged(nameof(LoopbackError));
+        LoopbackMode mode = _loopbackMode;
+        double gain = _loopbackGain;
+        bool uplinkPaused = _isLoopbackUplinkPaused;
+        float audioLevel = LoopbackAudioLevel;
+        LoopbackTelemetry? telemetry = _loopbackTelemetry;
+        string? disabledReason = LoopbackServerDisabledReason;
+        bool serverAvailable = IsServerLoopbackAvailable;
+        string? error = _loopbackError;
+
+        if (_lastReportedLoopbackMode != mode)
+        {
+            _lastReportedLoopbackMode = mode;
+            OnPropertyChanged(nameof(LoopbackMode));
+        }
+
+        if (Math.Abs(_lastReportedLoopbackGain - gain) > 0.0005)
+        {
+            _lastReportedLoopbackGain = gain;
+            OnPropertyChanged(nameof(LoopbackGain));
+        }
+
+        if (_lastReportedLoopbackUplinkPaused != uplinkPaused)
+        {
+            _lastReportedLoopbackUplinkPaused = uplinkPaused;
+            OnPropertyChanged(nameof(IsLoopbackUplinkPaused));
+        }
+
+        if (!AudioLevelsEqual(_lastReportedLoopbackAudioLevel, audioLevel))
+        {
+            _lastReportedLoopbackAudioLevel = audioLevel;
+            OnPropertyChanged(nameof(LoopbackAudioLevel));
+        }
+
+        if (_lastReportedLoopbackTelemetry != telemetry)
+        {
+            _lastReportedLoopbackTelemetry = telemetry;
+            OnPropertyChanged(nameof(LoopbackTelemetry));
+        }
+
+        if (!string.Equals(_lastReportedLoopbackServerDisabledReason, disabledReason, StringComparison.Ordinal))
+        {
+            _lastReportedLoopbackServerDisabledReason = disabledReason;
+            OnPropertyChanged(nameof(LoopbackServerDisabledReason));
+        }
+
+        if (_lastReportedServerLoopbackAvailable != serverAvailable)
+        {
+            _lastReportedServerLoopbackAvailable = serverAvailable;
+            OnPropertyChanged(nameof(IsServerLoopbackAvailable));
+        }
+
+        if (!string.Equals(_lastReportedLoopbackError, error, StringComparison.Ordinal))
+        {
+            _lastReportedLoopbackError = error;
+            OnPropertyChanged(nameof(LoopbackError));
+        }
     }
 
     public void DismissToast() => LatestToast = null;
@@ -2310,7 +2381,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     private void OnTransportStateChanged(object? sender, EventArgs e)
     {
-        if (_transport.ConnectionState == VoiceConnectionState.Disconnected)
+        VoiceConnectionState voiceState = _transport.ConnectionState;
+        if (voiceState == VoiceConnectionState.Disconnected)
         {
             IsScreenShareEnabled = false;
             IsCameraEnabled = false;
@@ -2324,17 +2396,113 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _loopbackTelemetry = _transport.LoopbackTelemetry;
         }
 
-        OnPropertyChanged(nameof(VoiceState));
-        OnPropertyChanged(nameof(ActiveChannelId));
-        OnPropertyChanged(nameof(ActiveChannel));
-        OnPropertyChanged(nameof(IsMuted));
-        OnPropertyChanged(nameof(IsDeafened));
-        OnPropertyChanged(nameof(IsTransmitting));
-        OnPropertyChanged(nameof(IsLocalServerMuted));
-        OnPropertyChanged(nameof(IsLocalServerDeafened));
-        OnPropertyChanged(nameof(LocalAudioLevel));
-        OnPropertyChanged(nameof(Participants));
+        string? activeChannelId = _transport.ActiveChannelId;
+        bool isMuted = _transport.IsMuted;
+        bool isDeafened = _transport.IsDeafened;
+        bool isTransmitting = _transport.IsTransmitting;
+        bool isLocalServerMuted = IsLocalServerMuted;
+        bool isLocalServerDeafened = IsLocalServerDeafened;
+        float localAudioLevel = LocalAudioLevel;
+        IReadOnlyList<ParticipantState> participants = _transport.Participants;
+
+        if (_lastVoiceState != voiceState)
+        {
+            _lastVoiceState = voiceState;
+            OnPropertyChanged(nameof(VoiceState));
+        }
+
+        if (!string.Equals(_lastActiveChannelId, activeChannelId, StringComparison.Ordinal))
+        {
+            _lastActiveChannelId = activeChannelId;
+            OnPropertyChanged(nameof(ActiveChannelId));
+            OnPropertyChanged(nameof(ActiveChannel));
+        }
+
+        if (_lastIsMuted != isMuted)
+        {
+            _lastIsMuted = isMuted;
+            OnPropertyChanged(nameof(IsMuted));
+        }
+
+        if (_lastIsDeafened != isDeafened)
+        {
+            _lastIsDeafened = isDeafened;
+            OnPropertyChanged(nameof(IsDeafened));
+        }
+
+        if (_lastIsTransmitting != isTransmitting)
+        {
+            _lastIsTransmitting = isTransmitting;
+            OnPropertyChanged(nameof(IsTransmitting));
+        }
+
+        if (_lastIsLocalServerMuted != isLocalServerMuted)
+        {
+            _lastIsLocalServerMuted = isLocalServerMuted;
+            OnPropertyChanged(nameof(IsLocalServerMuted));
+        }
+
+        if (_lastIsLocalServerDeafened != isLocalServerDeafened)
+        {
+            _lastIsLocalServerDeafened = isLocalServerDeafened;
+            OnPropertyChanged(nameof(IsLocalServerDeafened));
+        }
+
+        if (!AudioLevelsEqual(Volatile.Read(ref _lastReportedLocalAudioLevel), localAudioLevel))
+        {
+            Volatile.Write(ref _lastReportedLocalAudioLevel, localAudioLevel);
+            OnPropertyChanged(nameof(LocalAudioLevel));
+        }
+
+        if (!ParticipantListsEqual(_lastParticipantsSnapshot, participants))
+        {
+            _lastParticipantsSnapshot = participants.ToArray();
+            OnPropertyChanged(nameof(Participants));
+        }
+
         NotifyLoopbackChanged();
+    }
+
+    private static bool AudioLevelsEqual(float left, float right)
+    {
+        if (left == 0f || right == 0f)
+        {
+            return left == right;
+        }
+
+        return MathF.Abs(left - right) <= 0.0005f;
+    }
+
+    private static bool ParticipantStatesEqualIgnoringLevel(ParticipantState a, ParticipantState b) =>
+        string.Equals(a.Identity, b.Identity, StringComparison.Ordinal)
+        && string.Equals(a.DisplayName, b.DisplayName, StringComparison.Ordinal)
+        && a.IsSpeaking == b.IsSpeaking
+        && a.IsMuted == b.IsMuted
+        && a.IsDeafened == b.IsDeafened
+        && a.IsLocal == b.IsLocal
+        && a.IsServerMuted == b.IsServerMuted
+        && a.IsServerDeafened == b.IsServerDeafened
+        && Math.Abs(a.LocalVolume - b.LocalVolume) <= 0.0005
+        && a.IsLocalMuted == b.IsLocalMuted;
+
+    private static bool ParticipantListsEqual(
+        IReadOnlyList<ParticipantState> left,
+        IReadOnlyList<ParticipantState> right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < left.Count; i++)
+        {
+            if (!ParticipantStatesEqualIgnoringLevel(left[i], right[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private ParticipantState? GetLocalParticipant()
@@ -2664,7 +2832,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             for (int i = 0; i < leftItems.Count; i++)
             {
-                if (leftItems[i] != rightItems[i])
+                if (!ParticipantStatesEqualIgnoringLevel(leftItems[i], rightItems[i]))
                 {
                     return false;
                 }

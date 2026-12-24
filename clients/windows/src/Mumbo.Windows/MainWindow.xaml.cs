@@ -37,6 +37,7 @@ public sealed partial class MainWindow : Window
 
     private readonly MumboSessionStore _session;
     private readonly WindowsAudioDeviceService? _audioDeviceService;
+    private readonly WindowsMicLevelMonitor _micLevelMonitor = new();
     private readonly Win32HotKeyService _hotKeyService = new();
     private readonly AudioMeterModel _audioMeterModel = new();
     private readonly Stopwatch _meterClock = Stopwatch.StartNew();
@@ -44,6 +45,8 @@ public sealed partial class MainWindow : Window
     private PreferencesWindow? _preferencesWindow;
     private Window? _mixerWindow;
     private AudioMixerView? _mixerView;
+    private VadOnboardingDialog? _activeVadDialog;
+    private DispatcherQueueTimer? _audioMeterTimer;
 
     private int _uiUpdatePending;
     private int _needsFullUiUpdate;
@@ -57,6 +60,7 @@ public sealed partial class MainWindow : Window
     private bool _isEnforcingMinSize;
     private bool _isClosed;
     private bool _syncingLoopbackGain;
+    private bool _micMonitorHeldForCall;
     private long _lastMeterTickMs;
     private string? _lastMessagesChannelId;
     private int _lastMessagesCount = -1;
@@ -92,6 +96,14 @@ public sealed partial class MainWindow : Window
         RootGrid.ActualThemeChanged += RootGrid_ActualThemeChanged;
         _session.PropertyChanged += OnSessionPropertyChanged;
         Closed += MainWindow_Closed;
+
+        if (DispatcherQueue is { } queue)
+        {
+            _audioMeterTimer = queue.CreateTimer();
+            _audioMeterTimer.Interval = TimeSpan.FromMilliseconds(AudioMeterModel.RefreshIntervalMs);
+            _audioMeterTimer.IsRepeating = true;
+            _audioMeterTimer.Tick += AudioMeterTimer_Tick;
+        }
 
         UpdateCompactLayoutState(DefaultWindowWidth);
         UpdateUi();
@@ -308,6 +320,15 @@ public sealed partial class MainWindow : Window
             }
         }
 
+        if (_audioMeterTimer is not null)
+        {
+            _audioMeterTimer.Stop();
+            _audioMeterTimer.Tick -= AudioMeterTimer_Tick;
+            _audioMeterTimer = null;
+        }
+
+        _micMonitorHeldForCall = false;
+        _micLevelMonitor.Dispose();
         _hotKeyService.Dispose();
         _audioDeviceService?.Dispose();
         _session.Dispose();
@@ -548,8 +569,8 @@ public sealed partial class MainWindow : Window
         }
 
         UpdateAudioMeter();
+        UpdateAudioMeterTimerState();
         SyncToastBanner();
-        SyncPreferencesAudioDevices();
         SyncMixerParticipants();
     }
 
@@ -752,37 +773,121 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void AudioMeterTimer_Tick(DispatcherQueueTimer sender, object args)
+    {
+        if (_isClosed)
+        {
+            sender.Stop();
+            return;
+        }
+
+        UpdateAudioMeter();
+    }
+
+    private void UpdateAudioMeterTimerState()
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        bool inCall = _session.VoiceState == VoiceConnectionState.Connected;
+        bool hardMuted = _session.IsMuted
+            || _session.IsDeafened
+            || _session.IsLocalServerMuted
+            || _session.IsLocalServerDeafened;
+        bool wantsCallMonitor = inCall && !hardMuted && _session.IsTransmitting;
+        if (wantsCallMonitor && !_micMonitorHeldForCall)
+        {
+            _micMonitorHeldForCall = true;
+            _micLevelMonitor.Acquire();
+        }
+        else if (!wantsCallMonitor && _micMonitorHeldForCall)
+        {
+            _micMonitorHeldForCall = false;
+            _micLevelMonitor.Release();
+        }
+
+        if (_audioMeterTimer is null)
+        {
+            return;
+        }
+
+        bool needsMeter = _session.IsConnected || _preferencesWindow is not null || _activeVadDialog is not null;
+        if (needsMeter)
+        {
+            if (!_audioMeterTimer.IsRunning)
+            {
+                _lastMeterTickMs = _meterClock.ElapsedMilliseconds;
+                _audioMeterTimer.Start();
+            }
+        }
+        else if (_audioMeterTimer.IsRunning)
+        {
+            _audioMeterTimer.Stop();
+        }
+    }
+
     private void UpdateAudioMeter()
     {
         long nowMs = _meterClock.ElapsedMilliseconds;
-        double deltaMs = Math.Max(0.0, nowMs - _lastMeterTickMs);
+        double deltaMs = Math.Clamp(nowMs - _lastMeterTickMs, 0.0, 250.0);
         _lastMeterTickMs = nowMs;
 
-        bool suppressed = _session.VoiceState != VoiceConnectionState.Connected
-            || _session.IsMuted
+        bool inCallActive = _session.VoiceState == VoiceConnectionState.Connected;
+        bool isPreviewOpen = _preferencesWindow is not null || _activeVadDialog is not null;
+        bool hardMuted = _session.IsMuted
             || _session.IsDeafened
             || _session.IsLocalServerMuted
-            || _session.IsLocalServerDeafened
-            || !_session.IsTransmitting;
+            || _session.IsLocalServerDeafened;
+
+        float transportLevel = (!inCallActive || hardMuted || !_session.IsTransmitting)
+            ? 0f
+            : _session.LocalAudioLevel;
+        float monitorLevel = _micLevelMonitor.CurrentLevel;
+
+        bool previewSuppressed = inCallActive ? hardMuted : !isPreviewOpen;
+        float rawLevel = Math.Max(transportLevel, monitorLevel);
+        bool modelSuppressed = isPreviewOpen
+            ? previewSuppressed
+            : (!inCallActive || hardMuted || !_session.IsTransmitting);
 
         AudioMeterSnapshot snapshot = _audioMeterModel.Update(
-            _session.LocalAudioLevel,
+            rawLevel,
             deltaMs,
             _session.VadLowerThreshold,
             _session.VadUpperThreshold,
-            suppressed);
+            modelSuppressed);
 
-        StatusAudioBar.ApplySnapshot(snapshot);
-        StatusLevelPercentText.Text = string.Create(CultureInfo.InvariantCulture, $"{snapshot.Percentage}%");
+        AudioMeterSnapshot statusSnapshot = (!inCallActive || hardMuted || !_session.IsTransmitting)
+            ? new AudioMeterSnapshot(
+                Level: 0f,
+                PeakLevel: 0f,
+                LowerThreshold: _session.VadLowerThreshold,
+                UpperThreshold: _session.VadUpperThreshold,
+                ActiveZone: AudioMeterZone.Muted,
+                IsSuppressed: true,
+                IsAboveOpenThreshold: false,
+                IsAboveCloseThreshold: false,
+                Percentage: 0)
+            : snapshot;
+
+        StatusAudioBar.ApplySnapshot(statusSnapshot);
+        StatusLevelPercentText.Text = string.Create(CultureInfo.InvariantCulture, $"{statusSnapshot.Percentage}%");
 
         if (_preferencesWindow is not null)
         {
             _preferencesWindow.View.SetInputLevel(snapshot.Level);
         }
 
+        if (_activeVadDialog is not null)
+        {
+            _activeVadDialog.ApplyMeterSnapshot(snapshot);
+        }
+
         if (_mixerView is not null)
         {
-            _mixerView.UpdateTrackLevel(AudioMixerView.InputTrackKey, snapshot.Level);
+            _mixerView.UpdateTrackLevel(AudioMixerView.InputTrackKey, statusSnapshot.Level);
             foreach (ParticipantState p in _session.Participants)
             {
                 if (!p.IsLocal)
@@ -983,8 +1088,28 @@ public sealed partial class MainWindow : Window
 
     private async void StatsButton_Click(object sender, RoutedEventArgs e)
     {
-        var dialog = new ConnectionStatsDialog(_session);
-        await ShowDialogSafeAsync(dialog);
+        if (_isClosed || _isDialogOpen || RootGrid.XamlRoot is null)
+        {
+            return;
+        }
+
+        ConnectionStatsDialog? dialog = null;
+        try
+        {
+            dialog = new ConnectionStatsDialog(_session);
+            await ShowDialogSafeAsync(dialog);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "Stats dialog error", ex.Message);
+            }
+        }
+        finally
+        {
+            dialog?.UnbindStore();
+        }
     }
 
     private void PreferencesButton_Click(object sender, RoutedEventArgs e) =>
@@ -1495,6 +1620,7 @@ public sealed partial class MainWindow : Window
         view.VadThresholdsChanged += PreferencesView_VadThresholdsChanged;
         view.VadTutorialRequested += PreferencesView_VadTutorialRequested;
 
+        bool acquiredMonitor = false;
         window.Closed += (_, _) =>
         {
             view.RefreshDevicesAsync = null;
@@ -1508,11 +1634,41 @@ public sealed partial class MainWindow : Window
             {
                 _preferencesWindow = null;
             }
+
+            if (acquiredMonitor)
+            {
+                acquiredMonitor = false;
+                _micLevelMonitor.Release();
+            }
+
+            UpdateAudioMeterTimerState();
         };
 
-        _preferencesWindow = window;
-        window.Activate();
-        _ = view.TriggerRefreshDevicesAsync();
+        try
+        {
+            _micLevelMonitor.Acquire();
+            acquiredMonitor = true;
+            _preferencesWindow = window;
+            UpdateAudioMeterTimerState();
+            window.Activate();
+            _ = view.TriggerRefreshDevicesAsync();
+        }
+        catch (Exception ex)
+        {
+            if (ReferenceEquals(_preferencesWindow, window))
+            {
+                _preferencesWindow = null;
+            }
+
+            if (acquiredMonitor)
+            {
+                acquiredMonitor = false;
+                _micLevelMonitor.Release();
+            }
+
+            UpdateAudioMeterTimerState();
+            ToastBanner.Show(ToastKind.Error, "Preferences error", ex.Message);
+        }
     }
 
     private async void PreferencesView_InputDeviceSelected(object? sender, string? deviceId)
@@ -1584,8 +1740,23 @@ public sealed partial class MainWindow : Window
 
     private async void PreferencesView_VadTutorialRequested(object? sender, EventArgs e)
     {
-        Activate();
-        await ShowVadOnboardingDialogAsync();
+        if (_isClosed)
+        {
+            return;
+        }
+
+        try
+        {
+            Activate();
+            await ShowVadOnboardingDialogAsync();
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "VAD dialog error", ex.Message);
+            }
+        }
     }
 
     private void OpenMixerWindow(string? focusParticipantIdentity = null)
@@ -1727,15 +1898,51 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowVadOnboardingDialogAsync()
     {
-        var dialog = new VadOnboardingDialog(_session.VadLowerThreshold, _session.VadUpperThreshold);
-        dialog.BindToStore(_session);
-
-        await ShowDialogSafeAsync(dialog);
-        if (dialog.WasSaved)
+        if (_isClosed || _isDialogOpen || RootGrid.XamlRoot is null)
         {
-            _session.SetVadThresholds(dialog.LowerThreshold, dialog.UpperThreshold);
-            _preferencesWindow?.View.SetVadThresholds(dialog.LowerThreshold, dialog.UpperThreshold, dialog.SilenceHoldMs);
-            ToastBanner.Show(ToastKind.Success, "Microphone calibrated", "Updated VAD thresholds.");
+            return;
+        }
+
+        VadOnboardingDialog? dialog = null;
+        bool acquiredMonitor = false;
+        try
+        {
+            dialog = new VadOnboardingDialog(_session.VadLowerThreshold, _session.VadUpperThreshold);
+            dialog.BindToStore(_session);
+            _activeVadDialog = dialog;
+            _micLevelMonitor.Acquire();
+            acquiredMonitor = true;
+            UpdateAudioMeterTimerState();
+
+            ContentDialogResult? result = await ShowDialogSafeAsync(dialog);
+            if (!_isClosed && result == ContentDialogResult.Primary && dialog.WasSaved)
+            {
+                _session.SetVadThresholds(dialog.LowerThreshold, dialog.UpperThreshold);
+                _preferencesWindow?.View.SetVadThresholds(dialog.LowerThreshold, dialog.UpperThreshold, dialog.SilenceHoldMs);
+                ToastBanner.Show(ToastKind.Success, "Microphone calibrated", "Updated VAD thresholds.");
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "VAD dialog error", ex.Message);
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_activeVadDialog, dialog))
+            {
+                _activeVadDialog = null;
+            }
+
+            dialog?.UnbindStore();
+            if (acquiredMonitor)
+            {
+                _micLevelMonitor.Release();
+            }
+
+            UpdateAudioMeterTimerState();
         }
     }
 

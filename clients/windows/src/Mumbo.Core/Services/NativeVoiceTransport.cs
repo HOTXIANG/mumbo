@@ -432,7 +432,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         return new NativeVoiceTransport(new MockVoiceTransport());
     }
 
-    public Task ConnectAsync(JoinTokenResponse token, CancellationToken cancellationToken = default)
+    public async Task ConnectAsync(JoinTokenResponse token, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(token);
         cancellationToken.ThrowIfCancellationRequested();
@@ -440,7 +440,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
 
         if (_fallback is not null)
         {
-            return ConnectFallbackAsync(_fallback, token, cancellationToken);
+            await ConnectFallbackAsync(_fallback, token, cancellationToken).ConfigureAwait(false);
+            return;
         }
 
         CancellationTokenSource? previousCts = null;
@@ -449,56 +450,60 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         bool disconnectedPrevious = false;
         try
         {
-            lock (_sync)
+            await Task.Run(() =>
             {
-                ThrowIfDisposed();
-                if (_connectionState != VoiceConnectionState.Disconnected)
+                cancellationToken.ThrowIfCancellationRequested();
+                lock (_sync)
                 {
-                    (previousCts, previousTask) = DetachPollingLocked();
-                    _ = _disconnectHandler is not null
-                        ? _disconnectHandler()
-                        : _disconnectNative(_handle);
-                    _connectionState = VoiceConnectionState.Disconnected;
-                    _activeChannelId = null;
-                    _activeRoomName = null;
-                    _localIdentity = null;
-                    _isTransmitting = false;
-                    _localAudioLevel = 0f;
-                    _lastSnapshotJson = null;
-                    _nativeParticipants = [];
-                    disconnectedPrevious = true;
-                }
+                    ThrowIfDisposed();
+                    if (_connectionState != VoiceConnectionState.Disconnected)
+                    {
+                        (previousCts, previousTask) = DetachPollingLocked();
+                        _ = _disconnectHandler is not null
+                            ? _disconnectHandler()
+                            : _disconnectNative(_handle);
+                        _connectionState = VoiceConnectionState.Disconnected;
+                        _activeChannelId = null;
+                        _activeRoomName = null;
+                        _localIdentity = null;
+                        _isTransmitting = false;
+                        _localAudioLevel = 0f;
+                        _lastSnapshotJson = null;
+                        _nativeParticipants = [];
+                        disconnectedPrevious = true;
+                    }
 
-                int code = _connectHandler is not null
-                    ? _connectHandler(token)
-                    : _connectNative(_handle, tokenJson);
-                if (code != 0)
-                {
-                    throw new InvalidOperationException($"mumbo_voice_connect failed with code {code}.");
-                }
+                    int code = _connectHandler is not null
+                        ? _connectHandler(token)
+                        : _connectNative(_handle, tokenJson);
+                    if (code != 0)
+                    {
+                        throw new InvalidOperationException($"mumbo_voice_connect failed with code {code}.");
+                    }
 
-                _connectionState = VoiceConnectionState.Connected;
-                _activeChannelId = token.ChannelId;
-                _activeRoomName = token.RoomName;
-                _localIdentity = token.Identity;
-                _nativeParticipants =
-                [
-                    new ParticipantState(
-                        Identity: token.Identity,
-                        DisplayName: string.IsNullOrWhiteSpace(token.DisplayName) ? token.Identity : token.DisplayName,
-                        IsSpeaking: _isTransmitting && !_isMuted,
-                        IsMuted: _isMuted,
-                        IsDeafened: _isDeafened,
-                        IsLocal: true),
-                ];
+                    _connectionState = VoiceConnectionState.Connected;
+                    _activeChannelId = token.ChannelId;
+                    _activeRoomName = token.RoomName;
+                    _localIdentity = token.Identity;
+                    _nativeParticipants =
+                    [
+                        new ParticipantState(
+                            Identity: token.Identity,
+                            DisplayName: string.IsNullOrWhiteSpace(token.DisplayName) ? token.Identity : token.DisplayName,
+                            IsSpeaking: _isTransmitting && !_isMuted,
+                            IsMuted: _isMuted,
+                            IsDeafened: _isDeafened,
+                            IsLocal: true),
+                    ];
 
-                TrySyncFromNativeStateLocked(allowDisconnect: false, out _, out _);
-                (CancellationTokenSource? staleCts, Task? staleTask) = StartPollingLocked();
-                if (staleCts is not null || staleTask is not null)
-                {
-                    CancelAndDisposeWhenDone(staleCts, staleTask);
+                    TrySyncFromNativeStateLocked(allowDisconnect: false, out _, out _);
+                    (CancellationTokenSource? staleCts, Task? staleTask) = StartPollingLocked();
+                    if (staleCts is not null || staleTask is not null)
+                    {
+                        CancelAndDisposeWhenDone(staleCts, staleTask);
+                    }
                 }
-            }
+            }, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
@@ -513,7 +518,6 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
 
         CancelAndDisposeWhenDone(previousCts, previousTask);
         RaiseStateChanged();
-        return Task.CompletedTask;
     }
 
     private async Task ConnectFallbackAsync(
@@ -542,140 +546,156 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             return;
         }
 
-        CancellationTokenSource? pollCts;
-        Task? pollTask;
-        lock (_sync)
+        CancellationTokenSource? pollCts = null;
+        Task? pollTask = null;
+        await Task.Run(() =>
         {
-            ThrowIfDisposed();
-            (pollCts, pollTask) = DetachPollingLocked();
-            _ = _disconnectHandler is not null
-                ? _disconnectHandler()
-                : _disconnectNative(_handle);
-            _connectionState = VoiceConnectionState.Disconnected;
-            _activeChannelId = null;
-            _activeRoomName = null;
-            _localIdentity = null;
-            _isTransmitting = false;
-            _localAudioLevel = 0f;
-            _lastSnapshotJson = null;
-            _nativeParticipants = [];
-        }
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
+            {
+                ThrowIfDisposed();
+                (pollCts, pollTask) = DetachPollingLocked();
+                _ = _disconnectHandler is not null
+                    ? _disconnectHandler()
+                    : _disconnectNative(_handle);
+                _connectionState = VoiceConnectionState.Disconnected;
+                _activeChannelId = null;
+                _activeRoomName = null;
+                _localIdentity = null;
+                _isTransmitting = false;
+                _localAudioLevel = 0f;
+                _lastSnapshotJson = null;
+                _nativeParticipants = [];
+            }
+        }, cancellationToken).ConfigureAwait(false);
 
         await StopPollingAsync(pollCts, pollTask).ConfigureAwait(false);
         RaiseStateChanged();
     }
 
-    public Task SetMutedAsync(bool muted, CancellationToken cancellationToken = default)
+    public async Task SetMutedAsync(bool muted, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ThrowIfDisposed();
 
         if (_fallback is not null)
         {
-            return _fallback.SetMutedAsync(muted, cancellationToken);
+            await _fallback.SetMutedAsync(muted, cancellationToken).ConfigureAwait(false);
+            return;
         }
 
-        lock (_sync)
+        await Task.Run(() =>
         {
-            ThrowIfDisposed();
-            int code = _setMutedHandler is not null
-                ? _setMutedHandler(muted)
-                : MumboVoiceNative.SetMuted(_handle, muted);
-            if (code != 0)
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
             {
-                throw new InvalidOperationException($"mumbo_voice_set_muted failed with code {code}.");
-            }
+                ThrowIfDisposed();
+                int code = _setMutedHandler is not null
+                    ? _setMutedHandler(muted)
+                    : MumboVoiceNative.SetMuted(_handle, muted);
+                if (code != 0)
+                {
+                    throw new InvalidOperationException($"mumbo_voice_set_muted failed with code {code}.");
+                }
 
-            _isMuted = muted;
-            if (muted)
-            {
-                _isTransmitting = false;
-                _localAudioLevel = 0f;
-            }
+                _isMuted = muted;
+                if (muted)
+                {
+                    _isTransmitting = false;
+                    _localAudioLevel = 0f;
+                }
 
-            _lastSnapshotJson = null;
-            UpdateLocalParticipantLocked();
-        }
+                _lastSnapshotJson = null;
+                UpdateLocalParticipantLocked();
+            }
+        }, cancellationToken).ConfigureAwait(false);
 
         RaiseStateChanged();
-        return Task.CompletedTask;
     }
 
-    public Task SetDeafenedAsync(bool deafened, CancellationToken cancellationToken = default)
+    public async Task SetDeafenedAsync(bool deafened, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ThrowIfDisposed();
 
         if (_fallback is not null)
         {
-            return _fallback.SetDeafenedAsync(deafened, cancellationToken);
+            await _fallback.SetDeafenedAsync(deafened, cancellationToken).ConfigureAwait(false);
+            return;
         }
 
-        lock (_sync)
+        await Task.Run(() =>
         {
-            ThrowIfDisposed();
-            int code = _setDeafenedHandler is not null
-                ? _setDeafenedHandler(deafened)
-                : MumboVoiceNative.SetDeafened(_handle, deafened);
-            if (code != 0)
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
             {
-                throw new InvalidOperationException($"mumbo_voice_set_deafened failed with code {code}.");
-            }
+                ThrowIfDisposed();
+                int code = _setDeafenedHandler is not null
+                    ? _setDeafenedHandler(deafened)
+                    : MumboVoiceNative.SetDeafened(_handle, deafened);
+                if (code != 0)
+                {
+                    throw new InvalidOperationException($"mumbo_voice_set_deafened failed with code {code}.");
+                }
 
-            _isDeafened = deafened;
-            if (deafened)
-            {
-                _isMuted = true;
-                _isTransmitting = false;
-                _localAudioLevel = 0f;
-            }
+                _isDeafened = deafened;
+                if (deafened)
+                {
+                    _isMuted = true;
+                    _isTransmitting = false;
+                    _localAudioLevel = 0f;
+                }
 
-            _lastSnapshotJson = null;
-            UpdateLocalParticipantLocked();
-        }
+                _lastSnapshotJson = null;
+                UpdateLocalParticipantLocked();
+            }
+        }, cancellationToken).ConfigureAwait(false);
 
         RaiseStateChanged();
-        return Task.CompletedTask;
     }
 
-    public Task SetTransmittingAsync(bool transmitting, CancellationToken cancellationToken = default)
+    public async Task SetTransmittingAsync(bool transmitting, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ThrowIfDisposed();
 
         if (_fallback is not null)
         {
-            return _fallback.SetTransmittingAsync(transmitting, cancellationToken);
+            await _fallback.SetTransmittingAsync(transmitting, cancellationToken).ConfigureAwait(false);
+            return;
         }
 
-        lock (_sync)
+        await Task.Run(() =>
         {
-            ThrowIfDisposed();
-            bool effective = transmitting && !_isMuted && !_isDeafened;
-            int code = _setTransmittingHandler is not null
-                ? _setTransmittingHandler(effective)
-                : MumboVoiceNative.SetTransmitting(_handle, effective);
-            if (code != 0)
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
             {
-                string? detail = ExtractNativeLastErrorLocked();
-                string message = string.IsNullOrWhiteSpace(detail)
-                    ? $"mumbo_voice_set_transmitting failed with code {code}."
-                    : $"mumbo_voice_set_transmitting failed (code {code}): {detail}";
-                throw new InvalidOperationException(message);
-            }
+                ThrowIfDisposed();
+                bool effective = transmitting && !_isMuted && !_isDeafened;
+                int code = _setTransmittingHandler is not null
+                    ? _setTransmittingHandler(effective)
+                    : MumboVoiceNative.SetTransmitting(_handle, effective);
+                if (code != 0)
+                {
+                    string? detail = ExtractNativeLastErrorLocked();
+                    string message = string.IsNullOrWhiteSpace(detail)
+                        ? $"mumbo_voice_set_transmitting failed with code {code}."
+                        : $"mumbo_voice_set_transmitting failed (code {code}): {detail}";
+                    throw new InvalidOperationException(message);
+                }
 
-            _isTransmitting = effective;
-            if (!effective)
-            {
-                _localAudioLevel = 0f;
-            }
+                _isTransmitting = effective;
+                if (!effective)
+                {
+                    _localAudioLevel = 0f;
+                }
 
-            _lastSnapshotJson = null;
-            UpdateLocalParticipantLocked();
-        }
+                _lastSnapshotJson = null;
+                UpdateLocalParticipantLocked();
+            }
+        }, cancellationToken).ConfigureAwait(false);
 
         RaiseStateChanged();
-        return Task.CompletedTask;
     }
 
     public Task SetLoopbackLocalAsync(bool enabled, CancellationToken cancellationToken = default)
@@ -1421,7 +1441,26 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                     break;
                 }
 
-                bool changed = SyncFromNativeState(cancellationToken, out bool remoteDisconnected);
+                bool changed;
+                bool remoteDisconnected;
+                try
+                {
+                    changed = SyncFromNativeState(cancellationToken, out remoteDisconnected);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch
+                {
+                    // Guard against transient native/parse errors so polling never dies silently.
+                    continue;
+                }
+
                 if (changed
                     && (remoteDisconnected || !cancellationToken.IsCancellationRequested)
                     && !IsDisposed())
@@ -1431,6 +1470,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                     try
                     {
                         RaiseStateChanged();
+                    }
+                    catch
+                    {
+                        // Guard against subscriber exceptions so one bad listener cannot kill polling.
                     }
                     finally
                     {

@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Globalization;
 using Microsoft.UI;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
@@ -64,9 +65,11 @@ public sealed partial class VadOnboardingDialog : ContentDialog
     private readonly SolidColorBrush _silentAccentBrush =
         new(global::Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x45, 0x3A));
 
+    private readonly DispatcherQueue? _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
     private bool _isUpdatingControls;
     private float _currentLevel;
     private bool _isSpeakingState;
+    private volatile bool _useExternalMeterFeed;
     private MumboSessionStore? _boundStore;
 
     public VadOnboardingDialog()
@@ -130,6 +133,7 @@ public sealed partial class VadOnboardingDialog : ContentDialog
         UnbindStore();
 
         _boundStore = store;
+        _useExternalMeterFeed = false;
         (float normalizedLower, float normalizedUpper) =
             VadMeterZones.NormalizeThresholds(store.VadLowerThreshold, store.VadUpperThreshold);
         LowerThreshold = normalizedLower;
@@ -143,13 +147,21 @@ public sealed partial class VadOnboardingDialog : ContentDialog
     /// <summary>Updates the live input level meter and speaking pill (safe to call from any thread).</summary>
     public void UpdateAudioLevel(float level, bool? isSpeakingOverride = null)
     {
-        if (DispatcherQueue is { HasThreadAccess: false } dispatcher)
+        if (_dispatcherQueue is { HasThreadAccess: false } dispatcher)
         {
             dispatcher.TryEnqueue(() => ApplyAudioLevel(level, isSpeakingOverride));
             return;
         }
 
         ApplyAudioLevel(level, isSpeakingOverride);
+    }
+
+    /// <summary>Applies a smoothed <see cref="AudioMeterSnapshot"/> to the live meter and speaking pill (safe from any thread).</summary>
+    public void ApplyMeterSnapshot(AudioMeterSnapshot snapshot, bool? isSpeakingOverride = null)
+    {
+        _useExternalMeterFeed = true;
+        bool? speaking = isSpeakingOverride ?? (snapshot.IsSuppressed ? false : null);
+        UpdateAudioLevel(snapshot.Level, speaking);
     }
 
     private void ApplyAudioLevel(float level, bool? isSpeakingOverride)
@@ -199,9 +211,14 @@ public sealed partial class VadOnboardingDialog : ContentDialog
     private void RenderMeter()
     {
         double availableWidth = MeterCanvas.ActualWidth;
-        if (availableWidth <= 0)
+        if (!double.IsFinite(availableWidth) || availableWidth <= 0)
         {
             availableWidth = Math.Max(0, MeterContainer.ActualWidth - 2);
+        }
+
+        if (!double.IsFinite(availableWidth))
+        {
+            availableWidth = 0;
         }
 
         VadMeterZones zones = VadMeterZones.Compute(_currentLevel, LowerThreshold, UpperThreshold, availableWidth);
@@ -374,20 +391,34 @@ public sealed partial class VadOnboardingDialog : ContentDialog
 
     private void BoundStore_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (_boundStore is null)
+        if (_useExternalMeterFeed)
         {
             return;
         }
 
-        if (string.Equals(e.PropertyName, nameof(MumboSessionStore.LocalAudioLevel), StringComparison.Ordinal) ||
-            string.Equals(e.PropertyName, nameof(MumboSessionStore.IsTransmitting), StringComparison.Ordinal))
+        MumboSessionStore? store = _boundStore;
+        if (store is null)
         {
-            UpdateAudioLevel(_boundStore.LocalAudioLevel, _boundStore.IsTransmitting);
+            return;
+        }
+
+        try
+        {
+            if (string.Equals(e.PropertyName, nameof(MumboSessionStore.LocalAudioLevel), StringComparison.Ordinal) ||
+                string.Equals(e.PropertyName, nameof(MumboSessionStore.IsTransmitting), StringComparison.Ordinal))
+            {
+                UpdateAudioLevel(store.LocalAudioLevel, store.IsTransmitting);
+            }
+        }
+        catch
+        {
+            // Swallow transient teardown/cross-thread errors from background notifications.
         }
     }
 
-    private void UnbindStore()
+    public void UnbindStore()
     {
+        _useExternalMeterFeed = false;
         if (_boundStore is not null)
         {
             _boundStore.PropertyChanged -= BoundStore_PropertyChanged;
