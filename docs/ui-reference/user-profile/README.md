@@ -1,19 +1,32 @@
 # User Profile Inspector, Avatar Cache & Bio Editor UI Reference（Apple 基准规范）
 
 > **来源基线**：`clients/apple/`（macOS 14+ / iOS 17+，SwiftUI + Material/Glass 分层，纯合成演示数据）。  
-> **关联 Issue**：`#327`（Apple 实现与参考归档），前置后端 API：`#350`（`31d1296`），前置聊天/附件/Markdown 基线：`#325`（`1ed1edc`）。
-> **Follow-up screenshots**：`#365`（待交互式 macOS/iOS 环境补拍浅/深色 PNG 截图）。  
+> **关联 Issue**：`#327`（Apple 实现与参考归档，已通过 PR `#364` 合入），前置后端 API：`#350`（`31d1296`），前置聊天/附件/Markdown 基线：`#325`（`1ed1edc`）。  
+> **截图归档**：`#365`（已通过 macOS `NSHostingView` + `cacheDisplay` 2× Retina 离屏渲染归档全套浅/深色 PNG 截图）。  
 > **跨端规范**：Android / Windows / Linux / Web 须严格遵循 [`docs/UI_DESIGN_RULES.md`](../../UI_DESIGN_RULES.md) 与 [`docs/ui-reference/neomumble/design-tokens.md`](../neomumble/design-tokens.md)，使用各自原生 UI SDK 忠实复刻以下视觉效果、布局比例、语义色彩与交互逻辑（禁止套壳 WebView/Electron/Flutter）。
-
-> **截图归档说明**：当前执行环境为无头 CI/CLI 隔离工作树，未直接采集实时交互式 macOS/iOS 模拟器浅/深色 PNG 截图（且遵循仓库规范严禁提交占位 PNG）。后续补图已追踪至 Follow-up screenshots: `#365`，待交互式 macOS/iOS 渲染环境可用时补齐 `screenshots/` 下浅/深色合成数据截图：
-> - `inspector-popover-light.png` / `inspector-popover-dark.png`
-> - `inspector-reset-bio-sheet-light.png` / `inspector-reset-bio-sheet-dark.png`
-> - `preferences-profile-edit-light.png` / `preferences-profile-edit-dark.png`
-> - `preferences-profile-preview-light.png` / `preferences-profile-preview-dark.png`
 
 ---
 
-## 1. Layout Metrics & Design Tokens
+## 1. Screenshots（浅/深色合成数据截图，2× Retina）
+
+| 视图 / 状态 | Light Mode | Dark Mode | 尺寸 (px, 2×) |
+| --- | :---: | :---: | :---: |
+| 用户资料检查器弹窗 (`UserProfileInspectorPopover`) | ![Inspector Popover Light](screenshots/inspector-popover-light.png) | ![Inspector Popover Dark](screenshots/inspector-popover-dark.png) | `712 × 624` |
+| 管理员重置简介确认弹窗 (`moderatorResetBioSheet`) | ![Reset Bio Sheet Light](screenshots/inspector-reset-bio-sheet-light.png) | ![Reset Bio Sheet Dark](screenshots/inspector-reset-bio-sheet-dark.png) | `856 × 580` |
+| 偏好设置 Profile 标签页 — Edit（`PreferencesView`） | ![Preferences Profile Edit Light](screenshots/preferences-profile-edit-light.png) | ![Preferences Profile Edit Dark](screenshots/preferences-profile-edit-dark.png) | `1360 × 1220` |
+| 偏好设置 Profile 标签页 — Preview（`RestrictedMarkdownView`） | ![Preferences Profile Preview Light](screenshots/preferences-profile-preview-light.png) | ![Preferences Profile Preview Dark](screenshots/preferences-profile-preview-dark.png) | `1360 × 1220` |
+| 头像选择器 / 裁剪器（`SelfProfilePreferencesSection` — Avatar） | ![Avatar Picker Cropper Light](screenshots/avatar-picker-cropper-light.png) | ![Avatar Picker Cropper Dark](screenshots/avatar-picker-cropper-dark.png) | `1320 × 376` |
+| 受限 Markdown 简介编辑器（`SelfProfilePreferencesSection` — Identity & Bio） | ![Bio Editor Light](screenshots/bio-editor-light.png) | ![Bio Editor Dark](screenshots/bio-editor-dark.png) | `1320 × 740` |
+
+> **合成演示数据说明（零真实用户数据 / 零隐私信息）**：
+> - 所有截图均由真实 `MumboUI` 组件通过 AppKit `NSHostingView` + `cacheDisplay` 离屏 2× Retina 渲染，并连接到仅返回内存合成 JSON 的 `URLProtocol`（域名采用 RFC 2606 保留域 `voice.example.test` / `mumbo.example.test`）。
+> - 示例角色为合成账号：`@maya_chen`（`Maya Chen`，青蓝渐变几何 `MC` 占位头像）与 `@alex_rivera`（`Alex Rivera`，珊瑚橙渐变几何 `AR` 占位头像，`Priority` 徽标与说话中绿色光环）。
+> - **零**真实照片、邮箱、密码、Bearer Token、私有 IP 或本机路径。管理员重置简介弹窗中的 Bearer Token 输入框保持空态占位（`Reset Bio` 按钮按安全规则置灰）。
+> - **渲染注记**：离屏非激活窗口中 macOS 开关与按钮呈中性灰态（激活态呈系统强调色）；`preferences-profile-*-dark.png` 顶部标签栏使用同标签原生 Dark Aqua AppKit `NSSegmentedControl` 渲染，以规避 macOS 27 离屏 `cacheDisplay` 对 `NSTabView` 顶栏 bezel 忽略 `darkAqua` 外观的已知渲染差异。
+
+---
+
+## 2. Layout Metrics & Design Tokens
 
 | 组件 / 元素 | 尺寸 / 圆角 / 间距 | 字体 / 字重 | 材质 / 语义色 |
 | --- | --- | --- | --- |
@@ -32,7 +45,7 @@
 
 ---
 
-## 2. Interaction & State Logic（交互与安全不变量）
+## 3. Interaction & State Logic（交互与安全不变量）
 
 1. **头像上传前客户端离线压缩 (`MumboAvatarCompressor`)**：
    - 使用 Apple 原生 `ImageIO` / `CoreGraphics` 在 `Task.detached` 后台线程完成：EXIF 方向归一化、可选居中正方形裁剪、等比缩放至 `≤512 px`、剥离元数据并渐进压缩为 JPEG（`≤2 MiB`）。
