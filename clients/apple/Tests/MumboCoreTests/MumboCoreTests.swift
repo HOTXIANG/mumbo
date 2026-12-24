@@ -721,7 +721,7 @@ final class MumboCoreTests: XCTestCase {
         store.beginVerification(for: ["input", "masterBus"])
         let crashCtx = store.evaluateStartupRecovery()
         XCTAssertTrue(crashCtx.shouldOfferSafeMode)
-        XCTAssertEqual(crashCtx.pendingTrackKeys, ["input", "masterBus"])
+        XCTAssertEqual(crashCtx.pendingTrackKeys, ["input", "masterBus1"])
 
         // Non-crash lifecycle (background / terminating) clears stale marker.
         store.recordLifecycleState(.terminating)

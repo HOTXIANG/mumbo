@@ -6,34 +6,129 @@ public enum MumboPluginSource: String, Codable, Equatable, Hashable, Sendable {
     case audioUnit
 }
 
+public enum MumboAudioRackConfig {
+    public static let defaultInsertSlots = 8
+    public static let maxInsertSlots = 100
+    public static let minStageGain: Float = 0.0
+    public static let maxStageGain: Float = 4.0
+    public static let minMix: Float = 0.0
+    public static let maxMix: Float = 1.0
+    public static let minSendGain: Float = 0.0
+    public static let maxSendGain: Float = 2.0
+
+    public static func clampSlotCount(_ count: Int) -> Int {
+        max(1, min(maxInsertSlots, count))
+    }
+
+    public static func sanitizeGain(_ gain: Float) -> Float {
+        guard gain.isFinite else { return 1.0 }
+        return max(minStageGain, min(maxStageGain, gain))
+    }
+
+    public static func sanitizeMix(_ mix: Float) -> Float {
+        guard mix.isFinite else { return 1.0 }
+        return max(minMix, min(maxMix, mix))
+    }
+
+    public static func sanitizeSendGain(_ gain: Float) -> Float {
+        guard gain.isFinite else { return 1.0 }
+        return max(minSendGain, min(maxSendGain, gain))
+    }
+}
+
 public enum MumboTrackKey: Equatable, Hashable, Sendable {
     case input
-    case masterBus
+    case sidetone
+    case masterBus1
+    case masterBus2
     case remoteUser(identity: String)
+
+    /// Backwards-compatible alias pointing to the migrated primary master bus (`masterBus1`).
+    public static let masterBus: MumboTrackKey = .masterBus1
+
+    /// All 4 fixed DAW rack tracks in mixer display order.
+    public static let fixedTracks: [MumboTrackKey] = [
+        .input,
+        .sidetone,
+        .masterBus1,
+        .masterBus2
+    ]
 
     public var rawKey: String {
         switch self {
         case .input: return "input"
-        case .masterBus: return "masterBus"
+        case .sidetone: return "sidetone"
+        case .masterBus1: return "masterBus1"
+        case .masterBus2: return "masterBus2"
         case let .remoteUser(identity): return "remote:\(identity)"
+        }
+    }
+
+    public var shortBadge: String {
+        switch self {
+        case .input: return "IN"
+        case .sidetone: return "MON"
+        case .masterBus1: return "M1"
+        case .masterBus2: return "M2"
+        case .remoteUser: return "USR"
         }
     }
 
     public var displayTitle: String {
         switch self {
-        case .input: return "Input Track (Mic)"
-        case .masterBus: return "Master Bus (Output)"
+        case .input: return "Input Track"
+        case .sidetone: return "Sidetone Track"
+        case .masterBus1: return "Master Bus 1"
+        case .masterBus2: return "Master Bus 2"
         case let .remoteUser(identity): return "User: \(identity)"
         }
     }
 
+    public var displaySubtitle: String {
+        switch self {
+        case .input: return "Local microphone before encode"
+        case .sidetone: return "Dedicated local monitor bus after input"
+        case .masterBus1: return "Post-mix output bus 1"
+        case .masterBus2: return "Post-mix output bus 2"
+        case .remoteUser: return "Remote participant"
+        }
+    }
+
+    public var isMasterBus: Bool {
+        switch self {
+        case .masterBus1, .masterBus2: return true
+        case .input, .sidetone, .remoteUser: return false
+        }
+    }
+
+    /// `sidetone`, `masterBus1`, and `masterBus2` are terminal buses and cannot emit sends.
+    public var canEmitSend: Bool {
+        switch self {
+        case .input, .remoteUser: return true
+        case .sidetone, .masterBus1, .masterBus2: return false
+        }
+    }
+
+    /// Maps legacy persisted track keys (e.g. `"masterBus"`) to their canonical v2 key (`"masterBus1"`).
+    public static func migrateRawKey(_ rawKey: String) -> String {
+        if rawKey == "masterBus" {
+            return MumboTrackKey.masterBus1.rawKey
+        }
+        return rawKey
+    }
+
     public init?(rawKey: String) {
-        if rawKey == "input" {
+        let canonical = Self.migrateRawKey(rawKey)
+        if canonical == "input" {
             self = .input
-        } else if rawKey == "masterBus" {
-            self = .masterBus
-        } else if rawKey.hasPrefix("remote:") {
-            let identity = String(rawKey.dropFirst("remote:".count))
+        } else if canonical == "sidetone" {
+            self = .sidetone
+        } else if canonical == "masterBus1" {
+            self = .masterBus1
+        } else if canonical == "masterBus2" {
+            self = .masterBus2
+        } else if canonical.hasPrefix("remote:") {
+            let identity = String(canonical.dropFirst("remote:".count))
             guard !identity.isEmpty else { return nil }
             self = .remoteUser(identity: identity)
         } else {
@@ -41,6 +136,283 @@ public enum MumboTrackKey: Equatable, Hashable, Sendable {
         }
     }
 }
+
+// MARK: - Track Sends & DFS Cycle Prevention
+
+public enum TrackSendMode: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case audio
+    case sidechain
+}
+
+public struct TrackSendRoute: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public var sourceKey: String
+    public var destinationKey: String
+    public var mode: TrackSendMode
+    public var gain: Float
+
+    public var id: String { "\(sourceKey)->\(destinationKey):\(mode.rawValue)" }
+
+    enum CodingKeys: String, CodingKey {
+        case sourceKey, destinationKey, mode, gain
+    }
+
+    public init(
+        sourceKey: String,
+        destinationKey: String,
+        mode: TrackSendMode = .audio,
+        gain: Float = 1.0
+    ) {
+        self.sourceKey = MumboTrackKey.migrateRawKey(sourceKey)
+        self.destinationKey = MumboTrackKey.migrateRawKey(destinationKey)
+        self.mode = mode
+        self.gain = MumboAudioRackConfig.sanitizeSendGain(gain)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawSource = try container.decode(String.self, forKey: .sourceKey)
+        let rawDestination = try container.decode(String.self, forKey: .destinationKey)
+        sourceKey = MumboTrackKey.migrateRawKey(rawSource)
+        destinationKey = MumboTrackKey.migrateRawKey(rawDestination)
+        mode = try container.decodeIfPresent(TrackSendMode.self, forKey: .mode) ?? .audio
+        let rawGain = try container.decodeIfPresent(Float.self, forKey: .gain) ?? 1.0
+        gain = MumboAudioRackConfig.sanitizeSendGain(rawGain)
+    }
+}
+
+public enum MumboTrackSendRouter {
+    public enum SendValidationError: Error, Equatable, Sendable {
+        case invalidSourceTrack(String)
+        case invalidDestinationTrack(String)
+        case sourceCannotSend(String)
+        case selfSendNotAllowed(String)
+        case invalidSidetoneSource(String)
+        case invalidSidetoneMode
+        case wouldCreateCycle(source: String, destination: String)
+
+        public var message: String {
+            switch self {
+            case let .invalidSourceTrack(key):
+                return "Unknown source track: \(key)."
+            case let .invalidDestinationTrack(key):
+                return "Unknown destination track: \(key)."
+            case let .sourceCannotSend(key):
+                return "\(MumboTrackKey(rawKey: key)?.displayTitle ?? key) cannot emit sends."
+            case let .selfSendNotAllowed(key):
+                return "Cannot route \(MumboTrackKey(rawKey: key)?.displayTitle ?? key) to itself."
+            case .invalidSidetoneSource:
+                return "Sidetone Track only accepts sends from Input Track."
+            case .invalidSidetoneMode:
+                return "Sidetone Track only accepts audio sends (sidechain is not supported)."
+            case let .wouldCreateCycle(source, destination):
+                return "Send route \(source) → \(destination) would create a feedback cycle."
+            }
+        }
+    }
+
+    /// DFS reachability check: returns `true` if adding `source -> destination` creates a self-loop or directed cycle.
+    public static func wouldCreateSendCycle(
+        from source: String,
+        to destination: String,
+        existingRoutes: [TrackSendRoute]
+    ) -> Bool {
+        let canonicalSource = MumboTrackKey.migrateRawKey(source)
+        let canonicalDestination = MumboTrackKey.migrateRawKey(destination)
+        if canonicalSource == canonicalDestination {
+            return true
+        }
+
+        var adjacency: [String: [String]] = [:]
+        for route in existingRoutes {
+            let src = MumboTrackKey.migrateRawKey(route.sourceKey)
+            let dst = MumboTrackKey.migrateRawKey(route.destinationKey)
+            adjacency[src, default: []].append(dst)
+        }
+
+        var visited = Set<String>()
+        var stack = [canonicalDestination]
+        while let current = stack.popLast() {
+            if current == canonicalSource {
+                return true
+            }
+            if !visited.insert(current).inserted {
+                continue
+            }
+            if let neighbors = adjacency[current] {
+                stack.append(contentsOf: neighbors)
+            }
+        }
+        return false
+    }
+
+    /// Validates a candidate `TrackSendRoute` against all structural and cycle constraints.
+    public static func validateRoute(
+        _ candidate: TrackSendRoute,
+        existingRoutes: [TrackSendRoute]
+    ) -> Result<TrackSendRoute, SendValidationError> {
+        let normalized = TrackSendRoute(
+            sourceKey: candidate.sourceKey,
+            destinationKey: candidate.destinationKey,
+            mode: candidate.mode,
+            gain: candidate.gain
+        )
+
+        guard let sourceTrack = MumboTrackKey(rawKey: normalized.sourceKey) else {
+            return .failure(.invalidSourceTrack(normalized.sourceKey))
+        }
+        guard let destinationTrack = MumboTrackKey(rawKey: normalized.destinationKey) else {
+            return .failure(.invalidDestinationTrack(normalized.destinationKey))
+        }
+        guard sourceTrack.canEmitSend else {
+            return .failure(.sourceCannotSend(normalized.sourceKey))
+        }
+        guard normalized.sourceKey != normalized.destinationKey else {
+            return .failure(.selfSendNotAllowed(normalized.sourceKey))
+        }
+        if destinationTrack == .sidetone {
+            guard sourceTrack == .input else {
+                return .failure(.invalidSidetoneSource(normalized.sourceKey))
+            }
+            guard normalized.mode == .audio else {
+                return .failure(.invalidSidetoneMode)
+            }
+        }
+
+        let others = existingRoutes.filter { $0.id != normalized.id }
+        if wouldCreateSendCycle(from: normalized.sourceKey, to: normalized.destinationKey, existingRoutes: others) {
+            return .failure(.wouldCreateCycle(source: normalized.sourceKey, destination: normalized.destinationKey))
+        }
+
+        return .success(normalized)
+    }
+
+    public static func canAddRoute(
+        source: String,
+        destination: String,
+        mode: TrackSendMode,
+        existingRoutes: [TrackSendRoute]
+    ) -> Bool {
+        if case .success = validateRoute(
+            TrackSendRoute(sourceKey: source, destinationKey: destination, mode: mode),
+            existingRoutes: existingRoutes
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /// Returns audible upstream sends that may be mixed into `destinationKey` during rendering.
+    ///
+    /// **Anti-comb-filter invariant:** Master Buses (`masterBus1`, `masterBus2`) already receive
+    /// the post-mix render output from LiveKit and MUST NEVER mix upstream audio sends again.
+    public static func effectiveMixableAudioSends(
+        for destinationKey: String,
+        routes: [TrackSendRoute]
+    ) -> [TrackSendRoute] {
+        let canonicalDestination = MumboTrackKey.migrateRawKey(destinationKey)
+        guard let destTrack = MumboTrackKey(rawKey: canonicalDestination) else { return [] }
+        if destTrack.isMasterBus {
+            return []
+        }
+
+        var result: [TrackSendRoute] = []
+        var seenSources = Set<String>()
+        for route in routes {
+            let src = MumboTrackKey.migrateRawKey(route.sourceKey)
+            let dst = MumboTrackKey.migrateRawKey(route.destinationKey)
+            guard dst == canonicalDestination, route.mode == .audio, src != dst else { continue }
+            guard let sourceTrack = MumboTrackKey(rawKey: src), sourceTrack.canEmitSend else { continue }
+            if destTrack == .sidetone && sourceTrack != .input { continue }
+            if seenSources.insert(src).inserted {
+                result.append(TrackSendRoute(sourceKey: src, destinationKey: dst, mode: .audio, gain: route.gain))
+            }
+        }
+        return result
+    }
+
+    /// Returns sidechain sends targeting `destinationKey` (never mixes audio into the main output path).
+    public static func effectiveSidechainSends(
+        for destinationKey: String,
+        routes: [TrackSendRoute]
+    ) -> [TrackSendRoute] {
+        let canonicalDestination = MumboTrackKey.migrateRawKey(destinationKey)
+        guard let destTrack = MumboTrackKey(rawKey: canonicalDestination), destTrack != .sidetone else {
+            return []
+        }
+        var result: [TrackSendRoute] = []
+        var seenSources = Set<String>()
+        for route in routes {
+            let src = MumboTrackKey.migrateRawKey(route.sourceKey)
+            let dst = MumboTrackKey.migrateRawKey(route.destinationKey)
+            guard dst == canonicalDestination, route.mode == .sidechain, src != dst else { continue }
+            guard let sourceTrack = MumboTrackKey(rawKey: src), sourceTrack.canEmitSend else { continue }
+            if seenSources.insert(src).inserted {
+                result.append(TrackSendRoute(sourceKey: src, destinationKey: dst, mode: .sidechain, gain: route.gain))
+            }
+        }
+        return result
+    }
+
+    /// Migrates legacy keys and drops any invalid, duplicate, or cycle-forming routes safely.
+    public static func sanitizedRoutes(_ routes: [TrackSendRoute]) -> [TrackSendRoute] {
+        var accepted: [TrackSendRoute] = []
+        var seenIDs = Set<String>()
+        for route in routes {
+            if case let .success(valid) = validateRoute(route, existingRoutes: accepted),
+               seenIDs.insert(valid.id).inserted {
+                accepted.append(valid)
+            }
+        }
+        return accepted
+    }
+}
+
+// MARK: - Config Migration Helpers
+
+public enum MumboAudioRackConfigMigrator {
+    public static func migrateTrackKey(_ rawKey: String) -> String {
+        MumboTrackKey.migrateRawKey(rawKey)
+    }
+
+    /// Losslessly migrates legacy `"masterBus"` chain entries to `"masterBus1"`.
+    /// If both exist, preserves `"masterBus1"` first and appends non-duplicate IDs from `"masterBus"`.
+    public static func migrateTrackChains(_ chains: [String: [MumboTrackPlugin]]) -> [String: [MumboTrackPlugin]] {
+        var migrated: [String: [MumboTrackPlugin]] = [:]
+        // Process canonical keys first so explicit masterBus1 ordering wins.
+        for (rawKey, plugins) in chains where rawKey != "masterBus" {
+            migrated[rawKey] = plugins
+        }
+        if let legacyMaster = chains["masterBus"], !legacyMaster.isEmpty {
+            let targetKey = MumboTrackKey.masterBus1.rawKey
+            var combined = migrated[targetKey] ?? []
+            var existingIDs = Set(combined.map(\.id))
+            for plugin in legacyMaster where existingIDs.insert(plugin.id).inserted {
+                combined.append(plugin)
+            }
+            migrated[targetKey] = combined
+        }
+        return migrated
+    }
+
+    public static func migrateSlotCounts(_ counts: [String: Int]) -> [String: Int] {
+        var migrated: [String: Int] = [:]
+        for (rawKey, count) in counts where rawKey != "masterBus" {
+            migrated[rawKey] = MumboAudioRackConfig.clampSlotCount(count)
+        }
+        if let legacyCount = counts["masterBus"] {
+            let targetKey = MumboTrackKey.masterBus1.rawKey
+            let existing = migrated[targetKey] ?? 0
+            migrated[targetKey] = MumboAudioRackConfig.clampSlotCount(max(existing, legacyCount))
+        }
+        return migrated
+    }
+
+    public static func migratePendingVerificationKeys(_ keys: [String]) -> [String] {
+        Array(Set(keys.map(MumboTrackKey.migrateRawKey))).sorted()
+    }
+}
+
+// MARK: - Plugin, Preset, and Undo Snapshot Models
 
 public struct MumboTrackPlugin: Identifiable, Codable, Equatable, Hashable, Sendable {
     public let id: String
@@ -50,11 +422,12 @@ public struct MumboTrackPlugin: Identifiable, Codable, Equatable, Hashable, Send
     public var identifier: String
     public var bypassed: Bool
     public var stageGain: Float
+    public var mix: Float
     public var autoLoad: Bool
     public var savedParameterValues: [String: Float]
 
     enum CodingKeys: String, CodingKey {
-        case id, name, subtitle, source, identifier, bypassed, stageGain, autoLoad, savedParameterValues
+        case id, name, subtitle, source, identifier, bypassed, stageGain, mix, autoLoad, savedParameterValues
     }
 
     public init(
@@ -65,6 +438,7 @@ public struct MumboTrackPlugin: Identifiable, Codable, Equatable, Hashable, Send
         identifier: String,
         bypassed: Bool = false,
         stageGain: Float = 1.0,
+        mix: Float = 1.0,
         autoLoad: Bool = true,
         savedParameterValues: [String: Float] = [:]
     ) {
@@ -74,7 +448,8 @@ public struct MumboTrackPlugin: Identifiable, Codable, Equatable, Hashable, Send
         self.source = source
         self.identifier = identifier
         self.bypassed = bypassed
-        self.stageGain = stageGain
+        self.stageGain = MumboAudioRackConfig.sanitizeGain(stageGain)
+        self.mix = MumboAudioRackConfig.sanitizeMix(mix)
         self.autoLoad = autoLoad
         self.savedParameterValues = savedParameterValues
     }
@@ -87,7 +462,10 @@ public struct MumboTrackPlugin: Identifiable, Codable, Equatable, Hashable, Send
         source = try container.decodeIfPresent(MumboPluginSource.self, forKey: .source) ?? .audioUnit
         identifier = try container.decode(String.self, forKey: .identifier)
         bypassed = try container.decodeIfPresent(Bool.self, forKey: .bypassed) ?? false
-        stageGain = try container.decodeIfPresent(Float.self, forKey: .stageGain) ?? 1.0
+        let rawGain = try container.decodeIfPresent(Float.self, forKey: .stageGain) ?? 1.0
+        stageGain = MumboAudioRackConfig.sanitizeGain(rawGain)
+        let rawMix = try container.decodeIfPresent(Float.self, forKey: .mix) ?? 1.0
+        mix = MumboAudioRackConfig.sanitizeMix(rawMix)
         autoLoad = try container.decodeIfPresent(Bool.self, forKey: .autoLoad) ?? true
         savedParameterValues = try container.decodeIfPresent([String: Float].self, forKey: .savedParameterValues) ?? [:]
     }
@@ -100,8 +478,13 @@ public struct MumboTrackChainPresetPlugin: Codable, Equatable, Hashable, Sendabl
     public let identifier: String
     public let bypassed: Bool
     public let stageGain: Float
+    public let mix: Float
     public let autoLoad: Bool
     public let savedParameterValues: [String: Float]
+
+    enum CodingKeys: String, CodingKey {
+        case name, subtitle, source, identifier, bypassed, stageGain, mix, autoLoad, savedParameterValues
+    }
 
     public init(plugin: MumboTrackPlugin) {
         name = plugin.name
@@ -109,9 +492,25 @@ public struct MumboTrackChainPresetPlugin: Codable, Equatable, Hashable, Sendabl
         source = plugin.source
         identifier = plugin.identifier
         bypassed = plugin.bypassed
-        stageGain = plugin.stageGain
+        stageGain = MumboAudioRackConfig.sanitizeGain(plugin.stageGain)
+        mix = MumboAudioRackConfig.sanitizeMix(plugin.mix)
         autoLoad = plugin.autoLoad
         savedParameterValues = plugin.savedParameterValues
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        subtitle = try container.decode(String.self, forKey: .subtitle)
+        source = try container.decodeIfPresent(MumboPluginSource.self, forKey: .source) ?? .audioUnit
+        identifier = try container.decode(String.self, forKey: .identifier)
+        bypassed = try container.decodeIfPresent(Bool.self, forKey: .bypassed) ?? false
+        let rawGain = try container.decodeIfPresent(Float.self, forKey: .stageGain) ?? 1.0
+        stageGain = MumboAudioRackConfig.sanitizeGain(rawGain)
+        let rawMix = try container.decodeIfPresent(Float.self, forKey: .mix) ?? 1.0
+        mix = MumboAudioRackConfig.sanitizeMix(rawMix)
+        autoLoad = try container.decodeIfPresent(Bool.self, forKey: .autoLoad) ?? true
+        savedParameterValues = try container.decodeIfPresent([String: Float].self, forKey: .savedParameterValues) ?? [:]
     }
 
     public func makeTrackPlugin() -> MumboTrackPlugin {
@@ -123,6 +522,7 @@ public struct MumboTrackChainPresetPlugin: Codable, Equatable, Hashable, Sendabl
             identifier: identifier,
             bypassed: bypassed,
             stageGain: stageGain,
+            mix: mix,
             autoLoad: autoLoad,
             savedParameterValues: savedParameterValues
         )
@@ -138,8 +538,12 @@ public struct MumboTrackChainPresetFile: Codable, Equatable, Hashable, Sendable 
     public let slotCount: Int
     public let plugins: [MumboTrackChainPresetPlugin]
 
+    enum CodingKeys: String, CodingKey {
+        case version, exportedAt, name, sourceTrackKey, sourceTrackTitle, slotCount, plugins
+    }
+
     public init(
-        version: Int = 1,
+        version: Int = 2,
         exportedAt: Date = Date(),
         name: String,
         sourceTrackKey: String,
@@ -150,10 +554,48 @@ public struct MumboTrackChainPresetFile: Codable, Equatable, Hashable, Sendable 
         self.version = version
         self.exportedAt = exportedAt
         self.name = name
-        self.sourceTrackKey = sourceTrackKey
+        self.sourceTrackKey = MumboTrackKey.migrateRawKey(sourceTrackKey)
         self.sourceTrackTitle = sourceTrackTitle
-        self.slotCount = slotCount
+        self.slotCount = MumboAudioRackConfig.clampSlotCount(slotCount)
         self.plugins = plugins
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        exportedAt = try container.decodeIfPresent(Date.self, forKey: .exportedAt) ?? Date()
+        name = try container.decode(String.self, forKey: .name)
+        let rawSourceKey = try container.decode(String.self, forKey: .sourceTrackKey)
+        let migratedKey = MumboTrackKey.migrateRawKey(rawSourceKey)
+        sourceTrackKey = migratedKey
+        if rawSourceKey == "masterBus",
+           let migratedTitle = MumboTrackKey(rawKey: migratedKey)?.displayTitle {
+            sourceTrackTitle = migratedTitle
+        } else {
+            sourceTrackTitle = try container.decode(String.self, forKey: .sourceTrackTitle)
+        }
+        let rawSlotCount = try container.decodeIfPresent(Int.self, forKey: .slotCount) ?? MumboAudioRackConfig.defaultInsertSlots
+        plugins = try container.decode([MumboTrackChainPresetPlugin].self, forKey: .plugins)
+        slotCount = MumboAudioRackConfig.clampSlotCount(max(rawSlotCount, plugins.count))
+    }
+}
+
+public struct MumboTrackChainUndoSnapshot: Codable, Equatable, Sendable {
+    public let trackKey: String
+    public let slotCount: Int
+    public let plugins: [MumboTrackPlugin]
+    public let capturedAt: Date
+
+    public init(
+        trackKey: String,
+        slotCount: Int,
+        plugins: [MumboTrackPlugin],
+        capturedAt: Date = Date()
+    ) {
+        self.trackKey = MumboTrackKey.migrateRawKey(trackKey)
+        self.slotCount = MumboAudioRackConfig.clampSlotCount(max(slotCount, plugins.count))
+        self.plugins = plugins
+        self.capturedAt = capturedAt
     }
 }
 
@@ -171,23 +613,24 @@ public struct MumboAudioPluginChainPreset: Identifiable, Codable, Equatable, Has
     ) {
         self.id = id
         self.name = name
-        self.slotCount = slotCount
+        self.slotCount = MumboAudioRackConfig.clampSlotCount(max(slotCount, plugins.count))
         self.plugins = plugins
     }
 
     public init(file: MumboTrackChainPresetFile) {
         id = UUID().uuidString
         name = file.name
-        slotCount = file.slotCount
         plugins = file.plugins.map { $0.makeTrackPlugin() }
+        slotCount = MumboAudioRackConfig.clampSlotCount(max(file.slotCount, plugins.count))
     }
 
     public func makeFile(sourceTrackKey: String, sourceTrackTitle: String) -> MumboTrackChainPresetFile {
-        MumboTrackChainPresetFile(
-            version: 1,
+        let migratedKey = MumboTrackKey.migrateRawKey(sourceTrackKey)
+        return MumboTrackChainPresetFile(
+            version: 2,
             exportedAt: Date(),
             name: name,
-            sourceTrackKey: sourceTrackKey,
+            sourceTrackKey: migratedKey,
             sourceTrackTitle: sourceTrackTitle,
             slotCount: slotCount,
             plugins: plugins.map(MumboTrackChainPresetPlugin.init(plugin:))
@@ -217,6 +660,7 @@ public struct MumboAudioPluginChainPreset: Identifiable, Codable, Equatable, Has
                 identifier: plugin.identifier,
                 bypassed: plugin.bypassed,
                 stageGain: plugin.stageGain,
+                mix: plugin.mix,
                 autoLoad: plugin.autoLoad,
                 savedParameterValues: plugin.savedParameterValues
             )
@@ -231,6 +675,7 @@ public struct MumboAudioPluginChainPreset: Identifiable, Codable, Equatable, Has
                     == Self.componentIdentity(actual.identifier, source: actual.source),
                   expected.bypassed == actual.bypassed,
                   Self.nearlyEqual(expected.stageGain, actual.stageGain),
+                  Self.nearlyEqual(expected.mix, actual.mix),
                   expected.autoLoad == actual.autoLoad else {
                 return false
             }
@@ -278,17 +723,17 @@ public struct MumboAudioRackMeterSnapshot: Equatable, Sendable {
     public let activeMasterPlugins: Int
     public let sampleRateHz: Int
     public let bufferFrames: Int
+    public let sidetoneRMS: Float
+    public let sidetonePeak: Float
+    public let activeSidetonePlugins: Int
+    public let masterBus2RMS: Float
+    public let masterBus2Peak: Float
+    public let activeMasterBus2Plugins: Int
+    public let sidetoneEnabled: Bool
+    public let masterBus1Enabled: Bool
+    public let masterBus2Enabled: Bool
 
-    public static let empty = MumboAudioRackMeterSnapshot(
-        inputRMS: 0,
-        inputPeak: 0,
-        outputRMS: 0,
-        outputPeak: 0,
-        activeInputPlugins: 0,
-        activeMasterPlugins: 0,
-        sampleRateHz: 48_000,
-        bufferFrames: 480
-    )
+    public static let empty = MumboAudioRackMeterSnapshot()
 
     public init(
         inputRMS: Float = 0,
@@ -298,7 +743,16 @@ public struct MumboAudioRackMeterSnapshot: Equatable, Sendable {
         activeInputPlugins: Int = 0,
         activeMasterPlugins: Int = 0,
         sampleRateHz: Int = 48_000,
-        bufferFrames: Int = 480
+        bufferFrames: Int = 480,
+        sidetoneRMS: Float = 0,
+        sidetonePeak: Float = 0,
+        activeSidetonePlugins: Int = 0,
+        masterBus2RMS: Float = 0,
+        masterBus2Peak: Float = 0,
+        activeMasterBus2Plugins: Int = 0,
+        sidetoneEnabled: Bool = false,
+        masterBus1Enabled: Bool = true,
+        masterBus2Enabled: Bool = false
     ) {
         self.inputRMS = inputRMS
         self.inputPeak = inputPeak
@@ -308,6 +762,15 @@ public struct MumboAudioRackMeterSnapshot: Equatable, Sendable {
         self.activeMasterPlugins = activeMasterPlugins
         self.sampleRateHz = sampleRateHz
         self.bufferFrames = bufferFrames
+        self.sidetoneRMS = sidetoneRMS
+        self.sidetonePeak = sidetonePeak
+        self.activeSidetonePlugins = activeSidetonePlugins
+        self.masterBus2RMS = masterBus2RMS
+        self.masterBus2Peak = masterBus2Peak
+        self.activeMasterBus2Plugins = activeMasterBus2Plugins
+        self.sidetoneEnabled = sidetoneEnabled
+        self.masterBus1Enabled = masterBus1Enabled
+        self.masterBus2Enabled = masterBus2Enabled
     }
 }
 
@@ -319,13 +782,14 @@ public struct MumboAudioPluginStartupRecoveryContext: Equatable, Sendable {
 
     public init(shouldOfferSafeMode: Bool, pendingTrackKeys: [String]) {
         self.shouldOfferSafeMode = shouldOfferSafeMode
-        self.pendingTrackKeys = pendingTrackKeys
+        self.pendingTrackKeys = MumboAudioRackConfigMigrator.migratePendingVerificationKeys(pendingTrackKeys)
     }
 }
 
 public final class MumboSafeModeRecoveryStore: @unchecked Sendable {
     public static let defaultPendingKey = "mumbo.audioRack.pendingVerification.v1"
     public static let defaultLifecycleKey = "mumbo.audioRack.lastLifecycleState.v1"
+    public static let verificationIntervalSeconds: TimeInterval = 5.0
 
     public enum LifecycleState: String, Sendable {
         case active
@@ -356,7 +820,7 @@ public final class MumboSafeModeRecoveryStore: @unchecked Sendable {
     }
 
     public func beginVerification(for trackKeys: [String]) {
-        let unique = Array(Set(trackKeys)).sorted()
+        let unique = MumboAudioRackConfigMigrator.migratePendingVerificationKeys(trackKeys)
         if unique.isEmpty {
             userDefaults.removeObject(forKey: pendingKey)
         } else {
@@ -374,7 +838,8 @@ public final class MumboSafeModeRecoveryStore: @unchecked Sendable {
     }
 
     public func evaluateStartupRecovery() -> MumboAudioPluginStartupRecoveryContext {
-        let pending = userDefaults.stringArray(forKey: pendingKey) ?? []
+        let rawPending = userDefaults.stringArray(forKey: pendingKey) ?? []
+        let pending = MumboAudioRackConfigMigrator.migratePendingVerificationKeys(rawPending)
         guard !pending.isEmpty else {
             return MumboAudioPluginStartupRecoveryContext(shouldOfferSafeMode: false, pendingTrackKeys: [])
         }
@@ -383,6 +848,9 @@ public final class MumboSafeModeRecoveryStore: @unchecked Sendable {
         if !isCrashCandidate {
             userDefaults.removeObject(forKey: pendingKey)
             return MumboAudioPluginStartupRecoveryContext(shouldOfferSafeMode: false, pendingTrackKeys: [])
+        }
+        if pending != rawPending {
+            userDefaults.set(pending, forKey: pendingKey)
         }
         return MumboAudioPluginStartupRecoveryContext(shouldOfferSafeMode: true, pendingTrackKeys: pending)
     }
