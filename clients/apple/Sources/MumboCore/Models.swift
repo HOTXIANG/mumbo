@@ -1289,11 +1289,13 @@ public struct MumboAudioDevice: Identifiable, Equatable, Hashable, Sendable {
     public let id: String
     public let name: String
     public let isDefault: Bool
+    public let channelCount: Int
 
-    public init(id: String, name: String, isDefault: Bool = false) {
+    public init(id: String, name: String, isDefault: Bool = false, channelCount: Int = 2) {
         self.id = id
         self.name = name
         self.isDefault = isDefault
+        self.channelCount = max(1, min(MumboInputChannelMapping.maxAllowedChannelIndex, channelCount))
     }
 }
 

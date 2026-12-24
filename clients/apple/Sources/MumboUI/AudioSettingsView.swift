@@ -135,6 +135,95 @@ public struct AudioSettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+
+                    #if os(macOS)
+                    let channelCount = max(1, store.selectedInputDeviceChannelCount)
+                    Picker(
+                        "Input Channel Mapping",
+                        selection: Binding(
+                            get: { preferences.inputChannelMapping.mode },
+                            set: { newMode in
+                                var next = preferences.inputChannelMapping
+                                next.mode = newMode
+                                preferences.inputChannelMapping = next.clamped(forDeviceChannelCount: channelCount)
+                            }
+                        )
+                    ) {
+                        ForEach(MumboInputChannelMappingMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+
+                    if preferences.inputChannelMapping.mode == .mono {
+                        Picker(
+                            "Mono Channel",
+                            selection: Binding(
+                                get: {
+                                    MumboInputChannelMapping.clampIndex(
+                                        preferences.inputChannelMapping.monoChannel,
+                                        deviceChannelCount: channelCount
+                                    )
+                                },
+                                set: { newCh in
+                                    var next = preferences.inputChannelMapping
+                                    next.monoChannel = newCh
+                                    preferences.inputChannelMapping = next.clamped(forDeviceChannelCount: channelCount)
+                                }
+                            )
+                        ) {
+                            ForEach(1...channelCount, id: \.self) { ch in
+                                Text("Channel \(ch)").tag(ch)
+                            }
+                        }
+                    } else if preferences.inputChannelMapping.mode == .stereoPair {
+                        Picker(
+                            "Left Channel",
+                            selection: Binding(
+                                get: {
+                                    MumboInputChannelMapping.clampIndex(
+                                        preferences.inputChannelMapping.stereoLeftChannel,
+                                        deviceChannelCount: channelCount
+                                    )
+                                },
+                                set: { newCh in
+                                    var next = preferences.inputChannelMapping
+                                    next.stereoLeftChannel = newCh
+                                    preferences.inputChannelMapping = next.clamped(forDeviceChannelCount: channelCount)
+                                }
+                            )
+                        ) {
+                            ForEach(1...channelCount, id: \.self) { ch in
+                                Text("Channel \(ch)").tag(ch)
+                            }
+                        }
+                        Picker(
+                            "Right Channel",
+                            selection: Binding(
+                                get: {
+                                    MumboInputChannelMapping.clampIndex(
+                                        preferences.inputChannelMapping.stereoRightChannel,
+                                        deviceChannelCount: channelCount
+                                    )
+                                },
+                                set: { newCh in
+                                    var next = preferences.inputChannelMapping
+                                    next.stereoRightChannel = newCh
+                                    preferences.inputChannelMapping = next.clamped(forDeviceChannelCount: channelCount)
+                                }
+                            )
+                        ) {
+                            ForEach(1...channelCount, id: \.self) { ch in
+                                Text("Channel \(ch)").tag(ch)
+                            }
+                        }
+                    }
+
+                    if preferences.inputChannelMapping.mode != .stereoMix {
+                        Text("Detected \(channelCount) input channel\(channelCount == 1 ? "" : "s"). Out-of-range selections clamp automatically when switching devices.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    #endif
                 }
 
                 Section("Transmit Mode") {
@@ -237,7 +326,15 @@ public struct AudioSettingsView: View {
             }
             .onAppear {
                 isSheetVisible = true
+                if store.selectedInputDeviceChannelCount > 0 {
+                    preferences.clampInputChannelMapping(forDeviceChannelCount: store.selectedInputDeviceChannelCount)
+                }
                 try? store.acquireAudioLease(.inputSettings)
+            }
+            .onChange(of: store.selectedInputDeviceID) { _, _ in
+                if store.selectedInputDeviceChannelCount > 0 {
+                    preferences.clampInputChannelMapping(forDeviceChannelCount: store.selectedInputDeviceChannelCount)
+                }
             }
             .onDisappear {
                 isSheetVisible = false

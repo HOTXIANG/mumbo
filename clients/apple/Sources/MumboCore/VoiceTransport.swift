@@ -254,6 +254,8 @@ public protocol VoiceTransport: AnyObject {
     func setTransmitMode(_ mode: MumboTransmitMode)
     func setVADConfiguration(_ configuration: MumboVADConfiguration)
     func setInputMicGain(_ gain: Float)
+    func setInputChannelMapping(_ mapping: MumboInputChannelMapping)
+    var isCustomRendererEnabled: Bool { get }
     func setChannelMediaACL(_ acl: ChannelMediaACL)
     func setScreenShareEnabled(_ enabled: Bool, includeAppAudio: Bool) async throws
     func setCameraEnabled(_ enabled: Bool) async throws
@@ -332,6 +334,10 @@ public extension VoiceTransport {
     func setVADConfiguration(_ configuration: MumboVADConfiguration) {}
 
     func setInputMicGain(_ gain: Float) {}
+
+    func setInputChannelMapping(_ mapping: MumboInputChannelMapping) {}
+
+    var isCustomRendererEnabled: Bool { MumboCustomAudioIOGate.defaultCustomRendererEnabled }
 
     func setPrioritySpeakerDuckingConfig(_ config: PrioritySpeakerDuckingConfig) {}
 

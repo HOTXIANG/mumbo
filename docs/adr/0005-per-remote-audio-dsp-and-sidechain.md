@@ -189,3 +189,49 @@ To keep [`#29`](https://github.com/HOTXIANG/mumbo/issues/29) and `clients/apple/
 - Architecture overview: [`docs/architecture/audio-plugin-mixer-livekit.md`](../architecture/audio-plugin-mixer-livekit.md)
 - LiveKit official roadmap: [`docs/architecture/livekit-official-roadmap.md`](../architecture/livekit-official-roadmap.md)
 - Related ADRs: [`0001-livekit-backend.md`](0001-livekit-backend.md), [`0002-native-client-sdks.md`](0002-native-client-sdks.md), [`0004-cross-channel-audio.md`](0004-cross-channel-audio.md)
+
+---
+
+## 9. Phase 2 Verification Gate Report (`#319`)
+
+### Gate Criteria (`MumboCustomAudioIOGate`)
+
+The experimental per-remote custom renderer (Option A) remains **disabled by default** (`MumboCustomAudioIOGate.defaultCustomRendererEnabled == false`) until a real physical-device loudspeaker acoustic rig report satisfies **all** of the following:
+
+1. `hardwareDeviceVerified == true` (physical macOS + iOS dual-device loudspeaker run; offline synthetic tests explicitly cannot unlock the gate).
+2. `erleDB >= 15.0 dB` (`10 * log10(P_echo / P_residual)`).
+3. `howlingDetected == false` (no runaway trailing block RMS growth).
+4. `p99BudgetPercent <= 25.0%` (`<= 2,500 µs` of the 10,000 µs 48 kHz / 480-frame budget).
+5. `doubleTalkClipRatio <= 0.01` (`<= 1%` clipped/non-finite samples during double-talk).
+
+### Measured Production Pool Callback Latency (`MumboPerRemoteDSPTrackPool`, 48 kHz / 480 Frames)
+
+Measured via [`clients/apple/Tests/MumboCoreTests/PerRemoteAudioDSPAndChannelMappingTests.swift`](../../clients/apple/Tests/MumboCoreTests/PerRemoteAudioDSPAndChannelMappingTests.swift) (100 warmup + 1,000 measured blocks, 8 concurrent `remote:<identity>` stereo tracks with biquad HPF + peaking EQ + pre-fader sidechain ducker + click-free join/leave ramp + stereo mix, zero locks / zero heap allocation):
+
+| Build Config | Workload | Mean (µs) | P50 (µs) | P95 (µs) | P99 (µs) | Max (µs) | P99 Budget % |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Release (`-O`)** | `MumboPerRemoteDSPTrackPool` (8× built-in DSP + sidechain + mix) | 32.48 | 31.88 | 36.21 | **40.54** | 69.04 | **0.41%** |
+| **Debug (`-Onone`)**\*\* | `MumboPerRemoteDSPTrackPool` (8× built-in DSP + sidechain + mix) | 2,192.48 | 1,256.42 | 4,549.54 | 24,035.79 | 108,999.42 | 240.36% |
+
+*\*\*Recorded during parallel full-suite Debug XCTest execution without `MACH_TIME_CONSTRAINT_POLICY`; included for transparency.*
+
+### Acoustic Loudspeaker ERLE Gate Status
+
+| Check | Result | Notes |
+| --- | --- | --- |
+| Offline synthetic ERLE harness math (`MumboAECERLEHarness`) | **PASS** | >20 dB cancelled, ~0 dB uncancelled, runaway howling & clipping detected accurately. |
+| Production `MumboPerRemoteDSPTrackPool` Release P99 latency | **PASS** | **40.54 µs (0.41%)** vs 25.0% threshold. |
+| Physical macOS & iOS loudspeaker acoustic ERLE measurement | **PENDING HARDWARE RIG** | Not executed in headless CI/worktree; `hardwareDeviceVerified` remains `false`. |
+| **Overall Gate Verdict** | **LOCKED (OFF BY DEFAULT)** | `LiveKitAudioRackBridge.isCustomRendererEnabled` defaults to `false` and refuses to enable without a passing `MumboCustomAudioIOGateVerdict`. Option B remains the production default. |
+
+### Safe Multichannel & Per-Remote Foundations Landed (Gated)
+
+- **Multichannel soundcard input mapping (`MumboInputChannelMapping`)**: Mono `1..N` and Stereo Pair `L,R` with safe out-of-range clamping (`1...max(1, channelCount)`), CoreAudio channel-count detection on macOS, persistence in `MumboPreferencesStore`, lock-free remapping in `LiveKitAudioRackProcessor`, and macOS controls in `AudioSettingsView`.
+- **Built-in per-remote DSP pool (`MumboPerRemoteDSPTrackPool`)**: fixed 8-track cap (`remote:<identity>`), hazard-pointer snapshot hot-swaps (`MumboLockFreeSnapshotSlot`), raw atomic sidechain envelope pool (zero Swift ARC on audio path), click-free join/leave gain ramping (`128` frames), and instantaneous atomic Safe Mode bypass.
+
+### Physical-Device Execution Procedure (To Unlock Gate)
+
+1. Pair one macOS host and one iOS physical device in a quiet room on loudspeaker mode (`isVoiceProcessingBypassed == false`).
+2. Capture far-end reference PCM, uncancelled echo baseline, and processed residual PCM during single-talk and double-talk while running both Option B and the gated Option A prototype.
+3. Feed captured buffers and real-time callback timings into `MumboAECERLEHarness` and evaluate with `MumboCustomAudioIOGate.evaluate(report:)`.
+4. Commit the physical report and change `defaultCustomRendererEnabled` only after all 5 checks pass.

@@ -167,6 +167,8 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
     public let localLoopbackRingBuffer: MumboLockFreeMonitorRingBuffer?
     public let audioGate: MumboInStreamAudioGate?
     public let healthTracker: MumboAudioCallbackHealthTracker?
+    public let inputChannelMapping: MumboAtomicInputChannelMapping?
+    public let perRemoteDSPPool: MumboPerRemoteDSPTrackPool?
 
     private let isInputTrack: Bool
     private let cachedName: String
@@ -197,7 +199,9 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         secondaryDucker: MumboSidechainDucker? = nil,
         localLoopbackRingBuffer: MumboLockFreeMonitorRingBuffer? = nil,
         audioGate: MumboInStreamAudioGate? = nil,
-        healthTracker: MumboAudioCallbackHealthTracker? = nil
+        healthTracker: MumboAudioCallbackHealthTracker? = nil,
+        inputChannelMapping: MumboAtomicInputChannelMapping? = nil,
+        perRemoteDSPPool: MumboPerRemoteDSPTrackPool? = nil
     ) {
         self.trackKey = trackKey
         self.chain = chain
@@ -210,6 +214,8 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         self.localLoopbackRingBuffer = localLoopbackRingBuffer
         self.audioGate = audioGate
         self.healthTracker = healthTracker
+        self.inputChannelMapping = inputChannelMapping
+        self.perRemoteDSPPool = perRemoteDSPPool
         self.isInputTrack = (trackKey == MumboTrackKey.input.rawKey)
         self.cachedName = "mumbo_au_rack_\(trackKey)"
 
@@ -384,11 +390,52 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
             channelPointerStorage[ch] = audioBuffer.rawBuffer(forChannel: ch)
         }
 
+        // Apply lock-free multichannel input mapping (Mono 1..N / Stereo Pair L,R) before
+        // pre-fader RMS publish, insert chain, and gate. Fast-path no-op in `.stereoMix`.
+        if isInputTrack, let mapping = inputChannelMapping?.load(), mapping.mode != .stereoMix {
+            switch mapping.mode {
+            case .stereoMix:
+                break
+            case .mono:
+                let idx = MumboInputChannelMapping.clampIndex(mapping.monoChannel, deviceChannelCount: channels) - 1
+                let src = audioBuffer.rawBuffer(forChannel: idx)
+                for i in 0..<frames {
+                    let s = src[i].isFinite ? src[i] : 0.0
+                    for ch in 0..<safeChannels {
+                        channelPointerStorage[ch][i] = s
+                    }
+                }
+            case .stereoPair:
+                let leftIdx = MumboInputChannelMapping.clampIndex(mapping.stereoLeftChannel, deviceChannelCount: channels) - 1
+                let rightIdx = MumboInputChannelMapping.clampIndex(mapping.stereoRightChannel, deviceChannelCount: channels) - 1
+                let srcL = audioBuffer.rawBuffer(forChannel: leftIdx)
+                let srcR = audioBuffer.rawBuffer(forChannel: rightIdx)
+                if safeChannels == 1 {
+                    let dst = channelPointerStorage[0]
+                    for i in 0..<frames {
+                        let l = srcL[i].isFinite ? srcL[i] : 0.0
+                        let r = srcR[i].isFinite ? srcR[i] : 0.0
+                        dst[i] = 0.5 * (l + r)
+                    }
+                } else {
+                    let dstL = channelPointerStorage[0]
+                    let dstR = channelPointerStorage[1]
+                    for i in 0..<frames {
+                        let l = srcL[i].isFinite ? srcL[i] : 0.0
+                        let r = srcR[i].isFinite ? srcR[i] : 0.0
+                        dstL[i] = l
+                        dstR[i] = r
+                    }
+                }
+            }
+        }
+
         // Publish pre-fader `input` RMS BEFORE insert chain or gate processing so sidechain
         // ducking responds to raw mic speech with zero extra latency (Option B / ADR 0005).
         if isInputTrack, let sidechainBus {
             if audioGate?.isSidechainKeySuppressed == true {
                 sidechainBus.publishPreFaderRMS(0.0, for: .input)
+                perRemoteDSPPool?.setLocalInputPreFaderRMS(0.0)
             } else {
                 let preLevels = MumboAudioDSPHelpers.computeLevelsNonInterleaved(
                     from: channelPointerStorage,
@@ -398,6 +445,7 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
                     scale: MumboAudioDSPHelpers.int16ToUnit
                 )
                 sidechainBus.publishPreFaderRMS(preLevels.rms, for: .input)
+                perRemoteDSPPool?.setLocalInputPreFaderRMS(preLevels.rms)
             }
         }
 
@@ -524,6 +572,10 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
     public let inputGate = MumboInStreamAudioGate(mode: .vad)
     public let localLoopbackRingBuffer = MumboLockFreeMonitorRingBuffer(capacityFrames: 16_384, maxChannels: 2)
     public let healthTracker = MumboAudioCallbackHealthTracker()
+    public let inputChannelMapping = MumboAtomicInputChannelMapping()
+    /// Fixed-capacity (`<= 8` tracks) built-in per-remote pre-mix DSP pool (macOS desktop only,
+    /// gated off by default until physical loudspeaker AEC/ERLE gate passes per ADR 0005).
+    public let perRemoteDSPPool = MumboPerRemoteDSPTrackPool(maxTracks: MumboPerRemoteDSPTrackPool.defaultMaxTracks)
 
     /// Backwards-compatible alias for the primary master bus (`masterBus1`).
     public var masterBusChain: MumboAudioUnitDSPChain { masterBus1Chain }
@@ -537,7 +589,9 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         sidechainBus: sidechainBus,
         localLoopbackRingBuffer: localLoopbackRingBuffer,
         audioGate: inputGate,
-        healthTracker: healthTracker
+        healthTracker: healthTracker,
+        inputChannelMapping: inputChannelMapping,
+        perRemoteDSPPool: perRemoteDSPPool
     )
     private lazy var masterBusProcessor = LiveKitAudioRackProcessor(
         trackKey: MumboTrackKey.masterBus1.rawKey,
@@ -556,6 +610,7 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
     private var maintenanceTimer: DispatchSourceTimer?
     private var _isAttached = false
     private var _isSafeModeEnabled = false
+    private var _isCustomRendererEnabled = MumboCustomAudioIOGate.defaultCustomRendererEnabled
     private var _onAutoBypassed: (@Sendable (String, String) -> Void)?
     private var _activeRoutes: [TrackSendRoute] = []
     private var _sidetoneEnabled = false
@@ -586,12 +641,62 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         set {
             lock.lock()
             _isSafeModeEnabled = newValue
-            lock.unlock()
             if newValue {
+                _isCustomRendererEnabled = false
+            }
+            lock.unlock()
+            perRemoteDSPPool.setSafeMode(newValue)
+            if newValue {
+                perRemoteDSPPool.clearAll()
                 clearAllChains()
                 detachProcessors()
             }
         }
+    }
+
+    /// Whether the experimental per-remote custom renderer (Option A) is active.
+    /// Defaults strictly to `false` until a physical-device AEC/ERLE gate report passes.
+    public var isCustomRendererEnabled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isCustomRendererEnabled
+    }
+
+    /// Enables or disables the gated macOS desktop per-remote custom renderer.
+    /// Always refuses to enable unless Safe Mode is off, platform is macOS, and a passing
+    /// `MumboCustomAudioIOGateVerdict` is provided.
+    @discardableResult
+    public func setCustomRendererEnabled(
+        _ enabled: Bool,
+        gateVerdict: MumboCustomAudioIOGateVerdict? = nil
+    ) -> Bool {
+        if !enabled {
+            lock.lock()
+            _isCustomRendererEnabled = false
+            lock.unlock()
+            perRemoteDSPPool.clearAll()
+            return false
+        }
+        #if os(macOS)
+        guard let gateVerdict, gateVerdict.allowDefaultCustomRenderer else {
+            return false
+        }
+        lock.lock()
+        guard !_isSafeModeEnabled else {
+            lock.unlock()
+            return false
+        }
+        _isCustomRendererEnabled = true
+        lock.unlock()
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// Updates lock-free multichannel input mapping clamped to the active input device channel count.
+    public func syncInputChannelMapping(_ mapping: MumboInputChannelMapping, deviceChannelCount: Int) {
+        inputChannelMapping.update(mapping, deviceChannelCount: deviceChannelCount)
     }
 
     public func setAutoBypassHandler(_ handler: (@Sendable (String, String) -> Void)?) {
@@ -753,6 +858,8 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         sidetonePlayer.stop()
         inputProcessor.setLocalLoopback(enabled: false, gain: 0.0, muted: true)
         inputProcessor.setUplinkPaused(false)
+        perRemoteDSPPool.clearAll()
+        perRemoteDSPPool.setLocalInputPreFaderRMS(0.0)
     }
 
     /// Drains atomic auto-bypass notifications across all 4 chains off the audio thread.
@@ -768,6 +875,7 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         sidetoneChain.reclaimRetiredSnapshots()
         masterBus1Chain.reclaimRetiredSnapshots()
         masterBus2Chain.reclaimRetiredSnapshots()
+        perRemoteDSPPool.reclaimRetired()
     }
 
     /// Real-time lock-free input PCM telemetry from the capture post-processing delegate.
