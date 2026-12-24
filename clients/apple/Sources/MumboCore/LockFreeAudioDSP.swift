@@ -258,6 +258,251 @@ public final class MumboLockFreeSnapshotSlot<Snapshot: AnyObject>: @unchecked Se
 
 // MARK: - Lock-Free Audio Metering Storage
 
+/// Snapshot of real-time PCM level telemetry read atomically off the audio thread.
+public struct MumboAudioLevelSnapshot: Equatable, Sendable {
+    public let rms: Float
+    public let peak: Float
+    public let frameCount: Int
+    public let sampleRateHz: Int
+    public let isGateOpen: Bool
+    public let hasProcessedFrames: Bool
+
+    public static let empty = MumboAudioLevelSnapshot()
+
+    public init(
+        rms: Float = 0.0,
+        peak: Float = 0.0,
+        frameCount: Int = 0,
+        sampleRateHz: Int = 48_000,
+        isGateOpen: Bool = false,
+        hasProcessedFrames: Bool = false
+    ) {
+        self.rms = rms.isFinite ? max(0.0, min(1.0, rms)) : 0.0
+        self.peak = peak.isFinite ? max(0.0, min(1.0, peak)) : 0.0
+        self.frameCount = max(0, frameCount)
+        self.sampleRateHz = max(8_000, sampleRateHz)
+        self.isGateOpen = isGateOpen
+        self.hasProcessedFrames = hasProcessedFrames
+    }
+}
+
+/// Ballistics and hysteresis parameters for 20–30 FPS UI audio metering and speaking indicators.
+public struct MumboAudioLevelBallistics: Equatable, Sendable {
+    public static let local = MumboAudioLevelBallistics(
+        tauAttackSeconds: 0.015,
+        tauReleaseSeconds: 0.140,
+        silenceEpsilon: 0.012,
+        publishEpsilon: 0.010,
+        talkingOnThreshold: 0.045,
+        talkingOffThreshold: 0.028,
+        talkingHoldSeconds: 0.160
+    )
+
+    public static let remote = MumboAudioLevelBallistics(
+        tauAttackSeconds: 0.015,
+        tauReleaseSeconds: 0.130,
+        silenceEpsilon: 0.012,
+        publishEpsilon: 0.010,
+        talkingOnThreshold: 0.035,
+        talkingOffThreshold: 0.020,
+        talkingHoldSeconds: 0.180
+    )
+
+    public let tauAttackSeconds: TimeInterval
+    public let tauReleaseSeconds: TimeInterval
+    public let silenceEpsilon: Float
+    public let publishEpsilon: Float
+    public let talkingOnThreshold: Float
+    public let talkingOffThreshold: Float
+    public let talkingHoldSeconds: TimeInterval
+
+    public init(
+        tauAttackSeconds: TimeInterval = 0.015,
+        tauReleaseSeconds: TimeInterval = 0.140,
+        silenceEpsilon: Float = 0.012,
+        publishEpsilon: Float = 0.010,
+        talkingOnThreshold: Float = 0.045,
+        talkingOffThreshold: Float = 0.028,
+        talkingHoldSeconds: TimeInterval = 0.160
+    ) {
+        self.tauAttackSeconds = max(0.001, tauAttackSeconds.isFinite ? tauAttackSeconds : 0.015)
+        self.tauReleaseSeconds = max(0.001, tauReleaseSeconds.isFinite ? tauReleaseSeconds : 0.140)
+        self.silenceEpsilon = max(0.0, min(0.5, silenceEpsilon.isFinite ? silenceEpsilon : 0.012))
+        self.publishEpsilon = max(0.0, min(0.5, publishEpsilon.isFinite ? publishEpsilon : 0.010))
+        let safeOn = max(0.0, min(1.0, talkingOnThreshold.isFinite ? talkingOnThreshold : 0.045))
+        let safeOff = max(0.0, min(safeOn, talkingOffThreshold.isFinite ? talkingOffThreshold : 0.028))
+        self.talkingOnThreshold = safeOn
+        self.talkingOffThreshold = safeOff
+        self.talkingHoldSeconds = max(0.0, talkingHoldSeconds.isFinite ? talkingHoldSeconds : 0.160)
+    }
+}
+
+/// Output of a single `MumboAudioLevelSmoother` tick.
+public struct MumboAudioLevelSmoothResult: Equatable, Sendable {
+    public let level: Float
+    public let isTalking: Bool
+    public let levelChanged: Bool
+    public let talkingChanged: Bool
+
+    public init(level: Float, isTalking: Bool, levelChanged: Bool, talkingChanged: Bool) {
+        self.level = level
+        self.isTalking = isTalking
+        self.levelChanged = levelChanged
+        self.talkingChanged = talkingChanged
+    }
+}
+
+/// Result of fusing remote participant signaling (`ActiveSpeakersChanged`) with real-time decoded PCM energy.
+public struct MumboRemoteSpeakingFusionResult: Equatable, Sendable {
+    public let rawLevel: Float
+    public let externalSpeaking: Bool
+
+    public init(rawLevel: Float, externalSpeaking: Bool) {
+        self.rawLevel = rawLevel
+        self.externalSpeaking = externalSpeaking
+    }
+}
+
+/// Pure value-type attack/release level smoother with silence deadband and talking hysteresis.
+///
+/// Guarantees:
+/// - Hard mute/deafen/server-mute/PTT-inactive immediately zeroes level and clears talking state.
+/// - Silence deadband snaps tiny noise tails cleanly to `0.0` and suppresses redundant UI publishes.
+/// - Time-constant-based exponential attack/release feels identical across 20–30 FPS polling rates.
+public struct MumboAudioLevelSmoother: Equatable, Sendable {
+    public let ballistics: MumboAudioLevelBallistics
+    public private(set) var level: Float = 0.0
+    public private(set) var isTalking: Bool = false
+    private var publishedLevel: Float = 0.0
+    private var publishedTalking: Bool = false
+    private var holdRemainingSeconds: TimeInterval = 0.0
+
+    public init(ballistics: MumboAudioLevelBallistics = .local) {
+        self.ballistics = ballistics
+    }
+
+    public mutating func reset() {
+        level = 0.0
+        isTalking = false
+        publishedLevel = 0.0
+        publishedTalking = false
+        holdRemainingSeconds = 0.0
+    }
+
+    /// Advances the smoother by `deltaTimeSeconds` for a new raw level reading.
+    @discardableResult
+    public mutating func update(
+        rawLevel: Float,
+        deltaTimeSeconds: TimeInterval,
+        isHardMuted: Bool,
+        externalSpeaking: Bool = false,
+        gateOpen: Bool = false
+    ) -> MumboAudioLevelSmoothResult {
+        if isHardMuted {
+            let levelChanged = publishedLevel != 0.0
+            let talkingChanged = publishedTalking
+            level = 0.0
+            isTalking = false
+            publishedLevel = 0.0
+            publishedTalking = false
+            holdRemainingSeconds = 0.0
+            return MumboAudioLevelSmoothResult(
+                level: 0.0,
+                isTalking: false,
+                levelChanged: levelChanged,
+                talkingChanged: talkingChanged
+            )
+        }
+
+        let dt = deltaTimeSeconds.isFinite ? max(0.001, min(0.5, deltaTimeSeconds)) : 0.033
+        let clampedRaw = rawLevel.isFinite ? max(0.0, min(1.0, rawLevel)) : 0.0
+        let target: Float = clampedRaw < ballistics.silenceEpsilon ? 0.0 : clampedRaw
+
+        let tau = target > level ? ballistics.tauAttackSeconds : ballistics.tauReleaseSeconds
+        let alpha = Float(1.0 - exp(-dt / tau))
+        var nextLevel = level + (target - level) * alpha
+        if !nextLevel.isFinite || (target == 0.0 && nextLevel < ballistics.silenceEpsilon) {
+            nextLevel = 0.0
+        }
+        nextLevel = max(0.0, min(1.0, nextLevel))
+        level = nextLevel
+
+        let wantsTalking = gateOpen || externalSpeaking || nextLevel >= ballistics.talkingOnThreshold
+        let staysTalking = gateOpen || externalSpeaking || nextLevel >= ballistics.talkingOffThreshold
+        let nextTalking: Bool
+        if isTalking {
+            if staysTalking {
+                holdRemainingSeconds = ballistics.talkingHoldSeconds
+                nextTalking = true
+            } else {
+                holdRemainingSeconds = max(0.0, holdRemainingSeconds - dt)
+                nextTalking = holdRemainingSeconds > 0.0
+            }
+        } else if wantsTalking {
+            holdRemainingSeconds = ballistics.talkingHoldSeconds
+            nextTalking = true
+        } else {
+            holdRemainingSeconds = 0.0
+            nextTalking = false
+        }
+        isTalking = nextTalking
+
+        let levelChanged = abs(nextLevel - publishedLevel) >= ballistics.publishEpsilon
+            || (nextLevel == 0.0 && publishedLevel != 0.0)
+        if levelChanged {
+            publishedLevel = nextLevel
+        }
+
+        let talkingChanged = nextTalking != publishedTalking
+        if talkingChanged {
+            publishedTalking = nextTalking
+        }
+
+        return MumboAudioLevelSmoothResult(
+            level: publishedLevel,
+            isTalking: publishedTalking,
+            levelChanged: levelChanged,
+            talkingChanged: talkingChanged
+        )
+    }
+
+    /// Fuses a remote participant's signaling state (`ActiveSpeakersChanged`) with real-time decoded
+    /// playout mix energy when the audio output processor is active.
+    public static func fuseRemoteInput(
+        activeSpeakerFlag: Bool,
+        remoteAudioLevel: Float,
+        mixOutputLevel: Float,
+        isMixProcessorActive: Bool,
+        isSingleEligibleRemote: Bool,
+        mixSilenceSeconds: TimeInterval,
+        canExtinguishFromMixSilence: Bool,
+        holdSeconds: TimeInterval,
+        isHardMuted: Bool
+    ) -> MumboRemoteSpeakingFusionResult {
+        if isHardMuted {
+            return MumboRemoteSpeakingFusionResult(rawLevel: 0.0, externalSpeaking: false)
+        }
+
+        let safeRemote = remoteAudioLevel.isFinite ? max(0.0, min(1.0, remoteAudioLevel)) : 0.0
+        let safeMix = mixOutputLevel.isFinite ? max(0.0, min(1.0, mixOutputLevel)) : 0.0
+        let mixConfirmsSilence = isMixProcessorActive
+            && canExtinguishFromMixSilence
+            && mixSilenceSeconds >= max(0.0, holdSeconds)
+
+        if isMixProcessorActive && isSingleEligibleRemote {
+            let fusedLevel = max(safeRemote, safeMix)
+            let speaking = mixConfirmsSilence ? false : activeSpeakerFlag
+            return MumboRemoteSpeakingFusionResult(rawLevel: fusedLevel, externalSpeaking: speaking)
+        }
+
+        if mixConfirmsSilence {
+            return MumboRemoteSpeakingFusionResult(rawLevel: 0.0, externalSpeaking: false)
+        }
+
+        return MumboRemoteSpeakingFusionResult(rawLevel: safeRemote, externalSpeaking: activeSpeakerFlag)
+    }
+}
+
 public final class MumboAtomicMeterStorage: @unchecked Sendable {
     private let rmsBits: UnsafeMutablePointer<Int32>
     private let peakBits: UnsafeMutablePointer<Int32>
@@ -567,6 +812,14 @@ public enum MumboAudioDSPHelpers {
 
         let denom = max(1, sampleCount)
         return (Float((sumSquares / Double(denom)).squareRoot()), peak)
+    }
+
+    /// Combines sanitized RMS and peak levels into a responsive display meter value in `[0.0, 1.0]`.
+    @inline(__always)
+    public static func displayMeterLevel(rms: Float, peak: Float) -> Float {
+        let safeRMS = rms.isFinite ? max(0.0, min(1.0, rms)) : 0.0
+        let safePeak = peak.isFinite ? max(0.0, min(1.0, peak)) : 0.0
+        return max(safeRMS, min(1.0, safePeak * 0.6))
     }
 
     /// Computes sanitized RMS & peak levels from non-interleaved buffers.

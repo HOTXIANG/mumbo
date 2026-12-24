@@ -24,9 +24,12 @@ public struct AudioBarView: View {
             Canvas { context, size in
                 let width = size.width
                 let barHeight = size.height
-                let safeLevel = min(1.0, max(0, CGFloat(level)))
-                let safeLower = max(0, min(1, CGFloat(lower)))
-                let safeUpper = max(safeLower, min(1, CGFloat(upper)))
+                let finiteLevel = level.isFinite ? level : 0
+                let finiteLower = lower.isFinite ? lower : 0
+                let finiteUpper = upper.isFinite ? upper : 1
+                let safeLevel = min(1.0, max(0, CGFloat(finiteLevel)))
+                let safeLower = max(0, min(1, CGFloat(finiteLower)))
+                let safeUpper = max(safeLower, min(1, CGFloat(finiteUpper)))
                 let lowerX = safeLower * width
                 let upperX = safeUpper * width
                 let levelX = safeLevel * width
@@ -38,6 +41,12 @@ public struct AudioBarView: View {
                 fillBand(in: &context, x: 0, width: min(lowerX, levelX), height: barHeight, color: .red)
                 fillBand(in: &context, x: lowerX, width: min(max(levelX - lowerX, 0), upperX - lowerX), height: barHeight, color: .yellow)
                 fillBand(in: &context, x: upperX, width: max(levelX - upperX, 0), height: barHeight, color: .green)
+
+                if safeLevel > 0.005 {
+                    let indicatorWidth: CGFloat = min(2, max(1, width))
+                    let indicatorX = max(0, min(width - indicatorWidth, levelX - indicatorWidth))
+                    fillBand(in: &context, x: indicatorX, width: indicatorWidth, height: barHeight, color: .white.opacity(0.75))
+                }
 
                 fillBand(in: &context, x: lowerX, width: 2, height: barHeight, color: .primary.opacity(0.5))
                 fillBand(in: &context, x: upperX, width: 2, height: barHeight, color: .primary.opacity(0.5))
