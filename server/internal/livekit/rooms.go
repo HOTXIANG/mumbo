@@ -390,7 +390,7 @@ func (m *TwirpRoomManager) ListParticipants(ctx context.Context, roomName string
 			Room: roomName,
 		})
 		if err != nil {
-			if isTwirpCode(err, twirp.NotFound) {
+			if IsUncreatedRoomError(err) {
 				snapshots = []ParticipantSnapshot{}
 				return nil
 			}
@@ -438,7 +438,7 @@ func (m *TwirpRoomManager) GetParticipant(ctx context.Context, roomName, identit
 			Identity: identity,
 		})
 		if err != nil {
-			if isTwirpCode(err, twirp.NotFound) {
+			if IsUncreatedRoomError(err) {
 				return fmt.Errorf("%w: %w", ErrParticipantNotFound, err)
 			}
 			return err
@@ -628,6 +628,20 @@ func (m *TwirpRoomManager) withAuthHeader(ctx context.Context, grant *auth.Video
 	return twirp.WithHTTPRequestHeaders(ctx, headers)
 }
 
+// IsUncreatedRoomError matches LiveKit RPC errors indicating that a room does
+// not exist yet: ErrRoomNotFound, twirp.NotFound, or LiveKit v1.14.1's psrpc
+// ErrNoResponse (HTTP 503 / twirp.Unavailable with msg "no response from servers").
+func IsUncreatedRoomError(err error) bool {
+	if errors.Is(err, ErrRoomNotFound) || isTwirpCode(err, twirp.NotFound) {
+		return true
+	}
+	var twErr twirp.Error
+	if !errors.As(err, &twErr) || twErr.Code() != twirp.Unavailable {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(twErr.Msg()), "no response from servers")
+}
+
 func isTwirpCode(err error, code twirp.ErrorCode) bool {
 	if err == nil {
 		return false
@@ -637,7 +651,11 @@ func isTwirpCode(err error, code twirp.ErrorCode) bool {
 }
 
 func isRetryableError(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isUnsupportedRPCError(err) {
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ErrParticipantNotFound) ||
+		IsUncreatedRoomError(err) ||
+		isUnsupportedRPCError(err) {
 		return false
 	}
 	var twErr twirp.Error

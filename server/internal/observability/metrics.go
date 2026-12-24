@@ -136,13 +136,17 @@ type Metrics struct {
 	snapshotFn  func() StateSnapshot
 	extraRoutes map[string]struct{}
 
-	httpRequests  map[httpReqKey]uint64
-	httpDurations map[httpDurKey]*histogram
-	tokenMints    map[string]uint64
-	webhooks      map[webhookKey]uint64
-	mcpCalls      uint64
-	mcpErrors     uint64
-	moderation    map[string]uint64
+	httpRequests           map[httpReqKey]uint64
+	httpDurations          map[httpDurKey]*histogram
+	tokenMints             map[string]uint64
+	webhooks               map[webhookKey]uint64
+	mcpCalls               uint64
+	mcpErrors              uint64
+	moderation             map[string]uint64
+	reconcileRuns          map[string]uint64
+	reconcileGhostsRemoved uint64
+	reconcileMissingAdded  uint64
+	reconcileDuration      histogram
 }
 
 // NewMetrics constructs an empty bounded-cardinality Metrics registry.
@@ -159,6 +163,10 @@ func NewMetrics(startedAt time.Time) *Metrics {
 		tokenMints:    map[string]uint64{"ok": 0, "error": 0},
 		webhooks:      make(map[webhookKey]uint64),
 		moderation:    make(map[string]uint64),
+		reconcileRuns: map[string]uint64{"ok": 0, "error": 0, "skipped": 0},
+		reconcileDuration: histogram{
+			buckets: make([]uint64, len(defaultHTTPBuckets)),
+		},
 	}
 }
 
@@ -278,6 +286,49 @@ func (m *Metrics) RecordModerationAction(action string) {
 	m.moderation[label]++
 }
 
+// RecordPresenceReconcile records a single presence reconciliation attempt with
+// bounded result labels ("ok", "error", "skipped"). Skipped runs increment only
+// the skipped counter and do not pollute the duration histogram.
+func (m *Metrics) RecordPresenceReconcile(result string, ghostsRemoved, missingAdded int, duration time.Duration) {
+	if m == nil {
+		return
+	}
+	label := NormalizeReconcileResult(result)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.reconcileRuns[label]++
+	if ghostsRemoved > 0 {
+		m.reconcileGhostsRemoved += uint64(ghostsRemoved)
+	}
+	if missingAdded > 0 {
+		m.reconcileMissingAdded += uint64(missingAdded)
+	}
+	if label == "skipped" {
+		return
+	}
+	secs := duration.Seconds()
+	if secs < 0 {
+		secs = 0
+	}
+	m.reconcileDuration.count++
+	m.reconcileDuration.sum += secs
+	for i, upper := range defaultHTTPBuckets {
+		if secs <= upper {
+			m.reconcileDuration.buckets[i]++
+		}
+	}
+}
+
+// NormalizeReconcileResult maps a reconciliation outcome string into a bounded label.
+func NormalizeReconcileResult(result string) string {
+	switch strings.TrimSpace(strings.ToLower(result)) {
+	case "ok", "error", "skipped":
+		return strings.TrimSpace(strings.ToLower(result))
+	default:
+		return "other"
+	}
+}
+
 // NormalizeRoutePattern maps a Go ServeMux pattern to a bounded route template label.
 func NormalizeRoutePattern(pattern string) string {
 	cleaned := stripMethodPrefix(pattern)
@@ -381,6 +432,17 @@ func (m *Metrics) Render() []byte {
 	moderation := make(map[string]uint64, len(m.moderation))
 	for k, v := range m.moderation {
 		moderation[k] = v
+	}
+	reconcileRuns := make(map[string]uint64, len(m.reconcileRuns))
+	for k, v := range m.reconcileRuns {
+		reconcileRuns[k] = v
+	}
+	reconcileGhostsRemoved := m.reconcileGhostsRemoved
+	reconcileMissingAdded := m.reconcileMissingAdded
+	reconcileDur := histogram{
+		buckets: slices.Clone(m.reconcileDuration.buckets),
+		count:   m.reconcileDuration.count,
+		sum:     m.reconcileDuration.sum,
 	}
 	m.mu.Unlock()
 
@@ -501,6 +563,30 @@ func (m *Metrics) Render() []byte {
 	for _, k := range modKeys {
 		fmt.Fprintf(&buf, "mumbo_moderation_actions_total{action=\"%s\"} %d\n", escapeLabel(k), moderation[k])
 	}
+
+	writeHeader(&buf, "mumbo_presence_reconcile_runs_total", "counter", "Total LiveKit room-to-presence reconciliation runs by result.")
+	recKeys := make([]string, 0, len(reconcileRuns))
+	for k := range reconcileRuns {
+		recKeys = append(recKeys, k)
+	}
+	sort.Strings(recKeys)
+	for _, k := range recKeys {
+		fmt.Fprintf(&buf, "mumbo_presence_reconcile_runs_total{result=\"%s\"} %d\n", escapeLabel(k), reconcileRuns[k])
+	}
+
+	writeHeader(&buf, "mumbo_presence_reconcile_ghosts_removed_total", "counter", "Total ghost participants removed by presence reconciliation.")
+	fmt.Fprintf(&buf, "mumbo_presence_reconcile_ghosts_removed_total %d\n", reconcileGhostsRemoved)
+
+	writeHeader(&buf, "mumbo_presence_reconcile_missing_added_total", "counter", "Total missing participants added by presence reconciliation.")
+	fmt.Fprintf(&buf, "mumbo_presence_reconcile_missing_added_total %d\n", reconcileMissingAdded)
+
+	writeHeader(&buf, "mumbo_presence_reconcile_duration_seconds", "histogram", "Presence reconciliation duration distribution in seconds.")
+	for i, upper := range defaultHTTPBuckets {
+		fmt.Fprintf(&buf, "mumbo_presence_reconcile_duration_seconds_bucket{le=\"%s\"} %d\n", formatFloat(upper), reconcileDur.buckets[i])
+	}
+	fmt.Fprintf(&buf, "mumbo_presence_reconcile_duration_seconds_bucket{le=\"+Inf\"} %d\n", reconcileDur.count)
+	fmt.Fprintf(&buf, "mumbo_presence_reconcile_duration_seconds_sum %s\n", formatFloat(reconcileDur.sum))
+	fmt.Fprintf(&buf, "mumbo_presence_reconcile_duration_seconds_count %d\n", reconcileDur.count)
 
 	return buf.Bytes()
 }

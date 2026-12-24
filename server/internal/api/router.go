@@ -42,6 +42,7 @@ type Server struct {
 	ingress              livekit.IngressManager
 	agents               livekit.AgentDispatcher
 	presence             *presence.Tracker
+	reconciler           *presence.Reconciler
 	eventLog             *events.Log
 	auditStore           audit.Store
 	webhookDiag          *WebhookDiagnostics
@@ -114,6 +115,13 @@ func WithRoomManager(rm livekit.RoomManager) Option {
 func WithPresenceTracker(pt *presence.Tracker) Option {
 	return func(s *Server) {
 		s.presence = pt
+	}
+}
+
+// WithPresenceReconciler wires an optional periodic/on-demand LiveKit presence Reconciler.
+func WithPresenceReconciler(r *presence.Reconciler) Option {
+	return func(s *Server) {
+		s.reconciler = r
 	}
 }
 
@@ -308,7 +316,12 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /readyz", s.handleReady)
 	mux.HandleFunc("GET /api/v1/server", s.handleServerInfo)
-	mux.HandleFunc("GET /api/v1/status", s.rateLimitMiddleware("status_probe", s.statusLimiter, s.handleStatus))
+	statusHandler := s.rateLimitMiddleware("status_probe", s.statusLimiter, s.handleStatus)
+	mux.HandleFunc("GET /api/v1/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		statusHandler(w, r)
+	})
 	mux.HandleFunc("GET /api/v1/channels", s.handleListChannels)
 	mux.HandleFunc("POST /api/v1/channels", s.rateLimitMiddleware("channel_create", s.channelCreateLimiter, s.handleCreateChannel))
 	mux.HandleFunc("GET /api/v1/channels/{id}", s.handleGetChannel)

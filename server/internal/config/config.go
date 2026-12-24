@@ -82,6 +82,9 @@ const (
 	// DefaultStatusRateLimitPerMin is the default per-IP rate limit for GET /api/v1/status.
 	// Set to 0 to disable rate limiting on GET /api/v1/status.
 	DefaultStatusRateLimitPerMin = 120
+	// DefaultPresenceReconcileInterval is the default interval for periodic LiveKit
+	// room-to-presence reconciliation. Set to 0 to disable periodic reconciliation.
+	DefaultPresenceReconcileInterval = 30 * time.Second
 )
 
 // Config holds runtime configuration for mumbo-server.
@@ -127,6 +130,7 @@ type Config struct {
 	ChannelCreateRateLimitPerMin  int
 	PublicStatsEnabled            bool
 	StatusRateLimitPerMin         int
+	PresenceReconcileInterval     time.Duration
 	sources                       map[string]string
 }
 
@@ -235,6 +239,7 @@ func LoadFromEnv() (Config, error) {
 		ChannelCreateRateLimitPerMin:  DefaultChannelCreateRateLimitPerMin,
 		PublicStatsEnabled:            DefaultPublicStatsEnabled,
 		StatusRateLimitPerMin:         DefaultStatusRateLimitPerMin,
+		PresenceReconcileInterval:     DefaultPresenceReconcileInterval,
 		sources:                       sources,
 	}
 
@@ -422,6 +427,15 @@ func LoadFromEnv() (Config, error) {
 		sources["MUMBO_STATUS_RATE_LIMIT_PER_MIN"] = "env"
 	}
 
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_PRESENCE_RECONCILE_INTERVAL")); raw != "" {
+		interval, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_PRESENCE_RECONCILE_INTERVAL %q: %w", raw, err)
+		}
+		cfg.PresenceReconcileInterval = interval
+		sources["MUMBO_PRESENCE_RECONCILE_INTERVAL"] = "env"
+	}
+
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -491,6 +505,9 @@ func (c Config) Validate() error {
 	}
 	if c.StatusRateLimitPerMin < 0 {
 		return errors.New("MUMBO_STATUS_RATE_LIMIT_PER_MIN must be non-negative")
+	}
+	if c.PresenceReconcileInterval < 0 {
+		return errors.New("MUMBO_PRESENCE_RECONCILE_INTERVAL must be non-negative")
 	}
 	return nil
 }

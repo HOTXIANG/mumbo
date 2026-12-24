@@ -136,6 +136,9 @@ func TestPublicStatusProbeBehaviorAndRateLimit(t *testing.T) {
 	if rec3.Header().Get("Retry-After") == "" {
 		t.Fatal("expected Retry-After header on 429")
 	}
+	if rec3.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store on 429, got %q", rec3.Header().Get("Cache-Control"))
+	}
 
 	// 4. Disabled public stats omits active_users entirely and aggregates bounded max_users.
 	boundedStore := channel.NewStore()
