@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   web-check:
-    name: Web TypeScript / Scaffold Check
+    name: Web TypeCheck, Test & Build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -19,24 +19,37 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: clients/web/package-lock.json
 
-      - name: Validate package and run TypeScript check if configured
+      - name: Run zero-dependency MCP test
+        run: node --test clients/web/test/mcp.test.ts
+
+      - name: Install dependencies
+        working-directory: clients/web
+        run: npm ci
+
+      - name: Type check
+        working-directory: clients/web
+        run: npm run check
+
+      - name: Unit tests
+        working-directory: clients/web
+        run: npm run test
+
+      - name: Production build
+        working-directory: clients/web
+        run: npm run build
+
+      - name: Verify zero-CDN build output
         working-directory: clients/web
         run: |
-          node -e 'JSON.parse(require("fs").readFileSync("package.json","utf8")); JSON.parse(require("fs").readFileSync("tsconfig.json","utf8")); console.log("JSON configs valid");'
-          HAS_DEPS=$(node -e 'const p=require("./package.json"); const n=Object.keys(p.dependencies||{}).length+Object.keys(p.devDependencies||{}).length; console.log(n>0?"yes":"no");')
-          if [[ -f pnpm-lock.yaml ]]; then
-            corepack enable
-            pnpm install --frozen-lockfile
-            if pnpm run | grep -qE '^  check$'; then pnpm run check; else pnpm exec tsc --noEmit; fi
-          elif [[ -f package-lock.json ]]; then
-            npm ci
-            if npm run | grep -qE '^  check$'; then npm run check; else npx tsc --noEmit; fi
-          elif [[ "$HAS_DEPS" == "yes" ]]; then
-            npm install
-            if npm run | grep -qE '^  check$'; then npm run check; else npx tsc --noEmit; fi
-          else
-            echo "clients/web is currently a zero-dependency scaffold; verifying entrypoint exists."
-            test -f src/index.ts
-            test -f README.md
-          fi
+          node -e '
+            const fs = require("node:fs");
+            const html = fs.readFileSync("dist/index.html", "utf8");
+            if (/https?:\/\//i.test(html)) {
+              console.error("dist/index.html must not contain external http:// or https:// references");
+              process.exit(1);
+            }
+            console.log("zero-CDN HTML check OK");
+          '
