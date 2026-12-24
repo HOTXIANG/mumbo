@@ -1,0 +1,1123 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Reflection;
+using Microsoft.UI;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Media;
+using Mumbo.Core.Models;
+
+namespace Mumbo.Windows.Views;
+
+/// <summary>Tabs available in the NeoMumble-aligned Preferences view.</summary>
+public enum PreferencesTab
+{
+    General = 0,
+    Input = 1,
+    Output = 2,
+    Notifications = 3,
+    Logging = 4,
+    About = 5,
+}
+
+/// <summary>Transmit mode options presented in Preferences Input settings.</summary>
+public enum PreferencesTransmitMode
+{
+    VoiceActivity = 0,
+    PushToTalk = 1,
+    Continuous = 2,
+}
+
+/// <summary>Voice Activity Detection mode options.</summary>
+public enum PreferencesVadDetectionMode
+{
+    Amplitude = 0,
+    SignalToNoise = 1,
+}
+
+/// <summary>Runtime log verbosity levels.</summary>
+public enum PreferencesLogLevel
+{
+    Trace = 0,
+    Debug = 1,
+    Info = 2,
+    Warn = 3,
+    Error = 4,
+}
+
+/// <summary>Event arguments raised when VAD thresholds, hold time, or detection mode change.</summary>
+public sealed class VadThresholdsChangedEventArgs : EventArgs
+{
+    public VadThresholdsChangedEventArgs(
+        float lowerThreshold,
+        float upperThreshold,
+        int holdMilliseconds,
+        PreferencesVadDetectionMode detectionMode)
+    {
+        LowerThreshold = lowerThreshold;
+        UpperThreshold = upperThreshold;
+        HoldMilliseconds = holdMilliseconds;
+        DetectionMode = detectionMode;
+    }
+
+    public float LowerThreshold { get; }
+
+    public float UpperThreshold { get; }
+
+    public int HoldMilliseconds { get; }
+
+    public PreferencesVadDetectionMode DetectionMode { get; }
+}
+
+/// <summary>Snapshot of General preferences selections.</summary>
+public sealed record GeneralPreferencesSnapshot(
+    string LanguageCode,
+    string Appearance,
+    bool ShowHiddenChannels,
+    bool MinimizeToTray,
+    bool ConfirmBeforeDisconnect);
+
+/// <summary>Snapshot of fine-grained Notification preference toggles.</summary>
+public sealed record NotificationPreferencesSnapshot(
+    bool UserJoined,
+    bool UserLeft,
+    bool ChatMention,
+    bool MutedAlert,
+    bool ConnectionLost,
+    bool PushToTalkSoundCue);
+
+/// <summary>
+/// WinUI 3 replication of NeoMumble's macOS tabbed Preferences view
+/// (General, Input, Output, Notifications, Logging, and About).
+/// </summary>
+public sealed partial class PreferencesView : UserControl
+{
+    private const double OutputVolumeSnapWindow = 0.025;
+    private const double MinMasterVolume = 0.0;
+    private const double MaxMasterVolume = 2.0;
+
+    private static readonly SolidColorBrush TransparentBrush = new(Colors.Transparent);
+    private static readonly SolidColorBrush WhiteBrush = new(Colors.White);
+    private static readonly SolidColorBrush StatusSuccessBgBrush = BrushFromArgb(0x28, 0x30, 0xD1, 0x58);
+    private static readonly SolidColorBrush StatusSuccessBorderBrush = BrushFromArgb(0x66, 0x30, 0xD1, 0x58);
+    private static readonly SolidColorBrush StatusSuccessIconBrush = BrushFromArgb(0xFF, 0x30, 0xD1, 0x58);
+    private static readonly SolidColorBrush StatusErrorBgBrush = BrushFromArgb(0x2E, 0xFF, 0x45, 0x3A);
+    private static readonly SolidColorBrush StatusErrorBorderBrush = BrushFromArgb(0x70, 0xFF, 0x45, 0x3A);
+    private static readonly SolidColorBrush StatusErrorIconBrush = BrushFromArgb(0xFF, 0xFF, 0x45, 0x3A);
+    private static readonly SolidColorBrush StatusInfoBgBrush = BrushFromArgb(0x28, 0x0A, 0x84, 0xFF);
+    private static readonly SolidColorBrush StatusInfoBorderBrush = BrushFromArgb(0x66, 0x0A, 0x84, 0xFF);
+    private static readonly SolidColorBrush StatusInfoIconBrush = BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF);
+
+    private readonly List<DevicePickerItem> _inputItems = [];
+    private readonly List<DevicePickerItem> _outputItems = [];
+
+    private PreferencesTab _selectedTab = PreferencesTab.General;
+    private PreferencesTransmitMode _transmitMode = PreferencesTransmitMode.VoiceActivity;
+    private PreferencesVadDetectionMode _vadDetectionMode = PreferencesVadDetectionMode.Amplitude;
+    private float _vadLowerThreshold = VadMeterZones.DefaultLowerThreshold;
+    private float _vadUpperThreshold = VadMeterZones.DefaultUpperThreshold;
+    private int _vadHoldMilliseconds = 100;
+    private float _currentInputLevel;
+    private bool _isUpdatingControls = true;
+    private bool _isRefreshingDevices;
+    private CancellationTokenSource? _refreshCts;
+    private string _logFolderPath;
+
+    public PreferencesView()
+    {
+        InitializeComponent();
+
+        _logFolderPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Mumbo",
+            "logs");
+        LogFolderPathText.Text = _logFolderPath;
+
+        string? informationalVersion = Assembly.GetExecutingAssembly()
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()
+            ?.InformationalVersion;
+        string defaultVersion = string.IsNullOrWhiteSpace(informationalVersion)
+            ? Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "0.1.0"
+            : informationalVersion.Split('+')[0];
+        SetVersionInfo(defaultVersion);
+
+        PopulateDefaultDevicePickers();
+        UpdateTabSelectionVisuals();
+        UpdateTransmitModeVisuals();
+        UpdateVadDetectionModeVisuals();
+        UpdateVadNumericReadouts();
+        UpdateVadMeterVisuals();
+
+        ActualThemeChanged += PreferencesView_ActualThemeChanged;
+        Unloaded += PreferencesView_Unloaded;
+        _isUpdatingControls = false;
+    }
+
+    /// <summary>
+    /// Optional async callback wired by the host window to enumerate audio devices off the UI thread.
+    /// When set, clicking Refresh Devices awaits this delegate, shows a loading ring, updates both
+    /// device pickers, and surfaces any error inline.
+    /// </summary>
+    public Func<CancellationToken, Task<AudioDeviceList?>>? RefreshDevicesAsync { get; set; }
+
+    /// <summary>Raised when the user switches the active Preferences tab.</summary>
+    public event EventHandler<PreferencesTab>? SelectedTabChanged;
+
+    /// <summary>Raised when the user clicks Refresh Devices (in addition to <see cref="RefreshDevicesAsync"/>).</summary>
+    public event EventHandler? RefreshDevicesRequested;
+
+    /// <summary>Raised when the user selects a microphone (<c>null</c> means System Default).</summary>
+    public event EventHandler<string?>? InputDeviceSelected;
+
+    /// <summary>Raised when the user selects an output device (<c>null</c> means System Default).</summary>
+    public event EventHandler<string?>? OutputDeviceSelected;
+
+    /// <summary>Raised when the user switches transmission mode (VAD / PTT / Continuous).</summary>
+    public event EventHandler<PreferencesTransmitMode>? TransmitModeChanged;
+
+    /// <summary>Raised when VAD lower/upper thresholds, hold time, or detection mode change.</summary>
+    public event EventHandler<VadThresholdsChangedEventArgs>? VadThresholdsChanged;
+
+    /// <summary>Raised when the user clicks "Show VAD Tutorial Again".</summary>
+    public event EventHandler? VadTutorialRequested;
+
+    /// <summary>Raised when the user clicks "Change..." on the Push-to-Talk hotkey.</summary>
+    public event EventHandler? PttHotkeyChangeRequested;
+
+    /// <summary>Raised when the user clicks "Reset" on the Push-to-Talk hotkey.</summary>
+    public event EventHandler? PttHotkeyResetRequested;
+
+    /// <summary>Raised when master output volume changes (0.0 to 2.0, representing 0%–200%).</summary>
+    public event EventHandler<double>? MasterOutputVolumeChanged;
+
+    /// <summary>Raised when any notification toggle changes.</summary>
+    public event EventHandler<NotificationPreferencesSnapshot>? NotificationPreferencesChanged;
+
+    /// <summary>Raised when the runtime log verbosity changes.</summary>
+    public event EventHandler<PreferencesLogLevel>? LogLevelChanged;
+
+    /// <summary>Raised when the user clicks "Open Log Folder".</summary>
+    public event EventHandler? OpenLogFolderRequested;
+
+    /// <summary>Raised when any General tab setting changes.</summary>
+    public event EventHandler<GeneralPreferencesSnapshot>? GeneralPreferencesChanged;
+
+    /// <summary>Gets the currently selected tab.</summary>
+    public PreferencesTab SelectedTab => _selectedTab;
+
+    /// <summary>Switches the active Preferences tab programmatically.</summary>
+    public void SelectTab(PreferencesTab tab)
+    {
+        if (_selectedTab == tab)
+        {
+            return;
+        }
+
+        _selectedTab = tab;
+        UpdateTabSelectionVisuals();
+        SelectedTabChanged?.Invoke(this, tab);
+    }
+
+    /// <summary>Updates both input and output device pickers from an <see cref="AudioDeviceList"/>.</summary>
+    public void UpdateAudioDevices(AudioDeviceList list)
+    {
+        ArgumentNullException.ThrowIfNull(list);
+        UpdateInputDevices(list.Inputs, list.SelectedInputId);
+        UpdateOutputDevices(list.Outputs, list.SelectedOutputId);
+    }
+
+    /// <summary>Populates the Microphone picker with "System Default" followed by the provided devices.</summary>
+    public void UpdateInputDevices(IReadOnlyList<AudioDeviceInfo> devices, string? selectedDeviceId)
+    {
+        ArgumentNullException.ThrowIfNull(devices);
+
+        _isUpdatingControls = true;
+        try
+        {
+            _inputItems.Clear();
+            string defaultLabel = BuildDefaultDeviceLabel(devices);
+            _inputItems.Add(new DevicePickerItem(null, defaultLabel));
+
+            foreach (AudioDeviceInfo device in devices)
+            {
+                string label = device.IsDefault
+                    ? $"{device.Name} (Default)"
+                    : device.Name;
+                _inputItems.Add(new DevicePickerItem(device.Id, label));
+            }
+
+            InputDeviceComboBox.ItemsSource = null;
+            InputDeviceComboBox.ItemsSource = _inputItems;
+            InputDeviceComboBox.SelectedIndex = FindSelectedIndex(_inputItems, selectedDeviceId);
+            InputDeviceCountText.Text = FormatDeviceCount(devices.Count, "microphone", "microphones");
+        }
+        finally
+        {
+            _isUpdatingControls = false;
+        }
+    }
+
+    /// <summary>Populates the Speaker/Headset picker with "System Default" followed by the provided devices.</summary>
+    public void UpdateOutputDevices(IReadOnlyList<AudioDeviceInfo> devices, string? selectedDeviceId)
+    {
+        ArgumentNullException.ThrowIfNull(devices);
+
+        _isUpdatingControls = true;
+        try
+        {
+            _outputItems.Clear();
+            string defaultLabel = BuildDefaultDeviceLabel(devices);
+            _outputItems.Add(new DevicePickerItem(null, defaultLabel));
+
+            foreach (AudioDeviceInfo device in devices)
+            {
+                string label = device.IsDefault
+                    ? $"{device.Name} (Default)"
+                    : device.Name;
+                _outputItems.Add(new DevicePickerItem(device.Id, label));
+            }
+
+            OutputDeviceComboBox.ItemsSource = null;
+            OutputDeviceComboBox.ItemsSource = _outputItems;
+            OutputDeviceComboBox.SelectedIndex = FindSelectedIndex(_outputItems, selectedDeviceId);
+            OutputDeviceCountText.Text = FormatDeviceCount(devices.Count, "output device", "output devices");
+        }
+        finally
+        {
+            _isUpdatingControls = false;
+        }
+    }
+
+    /// <summary>Toggles the inline loading indicator on both Input and Output device refresh controls.</summary>
+    public void SetDevicesLoading(bool isLoading)
+    {
+        _isRefreshingDevices = isLoading;
+        Visibility ringVisibility = isLoading ? Visibility.Visible : Visibility.Collapsed;
+
+        InputRefreshProgressRing.IsActive = isLoading;
+        InputRefreshProgressRing.Visibility = ringVisibility;
+        InputRefreshDevicesButton.IsEnabled = !isLoading;
+
+        OutputRefreshProgressRing.IsActive = isLoading;
+        OutputRefreshProgressRing.Visibility = ringVisibility;
+        OutputRefreshDevicesButton.IsEnabled = !isLoading;
+    }
+
+    /// <summary>Displays an inline status or error banner on both Input and Output device sections.</summary>
+    public void SetDeviceStatus(string message, bool isError = false, bool isSuccess = false)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            ClearDeviceStatus();
+            return;
+        }
+
+        SolidColorBrush bg;
+        SolidColorBrush border;
+        SolidColorBrush iconBrush;
+        string glyph;
+
+        if (isError)
+        {
+            bg = StatusErrorBgBrush;
+            border = StatusErrorBorderBrush;
+            iconBrush = StatusErrorIconBrush;
+            glyph = "\uE783";
+        }
+        else if (isSuccess)
+        {
+            bg = StatusSuccessBgBrush;
+            border = StatusSuccessBorderBrush;
+            iconBrush = StatusSuccessIconBrush;
+            glyph = "\uE73E";
+        }
+        else
+        {
+            bg = StatusInfoBgBrush;
+            border = StatusInfoBorderBrush;
+            iconBrush = StatusInfoIconBrush;
+            glyph = "\uE946";
+        }
+
+        ApplyBanner(InputDeviceStatusBanner, InputDeviceStatusIcon, InputDeviceStatusText, message, bg, border, iconBrush, glyph);
+        ApplyBanner(OutputDeviceStatusBanner, OutputDeviceStatusIcon, OutputDeviceStatusText, message, bg, border, iconBrush, glyph);
+    }
+
+    /// <summary>Hides the inline audio device status/error banners.</summary>
+    public void ClearDeviceStatus()
+    {
+        InputDeviceStatusBanner.Visibility = Visibility.Collapsed;
+        OutputDeviceStatusBanner.Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>Triggers an async refresh via <see cref="RefreshDevicesAsync"/> or raises <see cref="RefreshDevicesRequested"/>.</summary>
+    public async Task TriggerRefreshDevicesAsync()
+    {
+        if (_isRefreshingDevices)
+        {
+            return;
+        }
+
+        RefreshDevicesRequested?.Invoke(this, EventArgs.Empty);
+
+        Func<CancellationToken, Task<AudioDeviceList?>>? callback = RefreshDevicesAsync;
+        if (callback is null)
+        {
+            return;
+        }
+
+        _refreshCts?.Cancel();
+        _refreshCts?.Dispose();
+        _refreshCts = new CancellationTokenSource();
+        CancellationToken token = _refreshCts.Token;
+
+        SetDevicesLoading(true);
+        SetDeviceStatus("Scanning audio devices...", isError: false, isSuccess: false);
+
+        try
+        {
+            AudioDeviceList? list = await callback(token);
+            if (token.IsCancellationRequested)
+            {
+                return;
+            }
+
+            if (list is null)
+            {
+                SetDeviceStatus("Audio device enumeration returned no device list.", isError: true);
+                return;
+            }
+
+            UpdateAudioDevices(list);
+
+            if (list.Inputs.Count == 0 && list.Outputs.Count == 0)
+            {
+                SetDeviceStatus(
+                    "No audio devices were detected. Check Windows sound settings or microphone permissions and try refreshing.",
+                    isError: true);
+            }
+            else
+            {
+                string summary = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Loaded {0} and {1}.",
+                    FormatDeviceCount(list.Inputs.Count, "microphone", "microphones"),
+                    FormatDeviceCount(list.Outputs.Count, "output device", "output devices"));
+                SetDeviceStatus(summary, isError: false, isSuccess: true);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancelled due to unload or subsequent refresh.
+        }
+        catch (Exception ex)
+        {
+            SetDeviceStatus($"Failed to refresh audio devices: {ex.Message}", isError: true);
+        }
+        finally
+        {
+            SetDevicesLoading(false);
+        }
+    }
+
+    /// <summary>Updates the live microphone input level shown in the 3-zone VAD meter (0.0 to 1.0).</summary>
+    public void SetInputLevel(float level)
+    {
+        _currentInputLevel = float.IsFinite(level) ? Math.Clamp(level, 0f, 1f) : 0f;
+        UpdateVadMeterVisuals();
+    }
+
+    /// <summary>Updates VAD thresholds, hold time, and detection mode without firing change events.</summary>
+    public void SetVadThresholds(
+        float lower,
+        float upper,
+        int holdMilliseconds = 100,
+        PreferencesVadDetectionMode detectionMode = PreferencesVadDetectionMode.Amplitude)
+    {
+        (float safeLower, float safeUpper) = VadMeterZones.NormalizeThresholds(lower, upper);
+        int safeHold = Math.Clamp(holdMilliseconds, 0, 300);
+
+        _isUpdatingControls = true;
+        try
+        {
+            _vadLowerThreshold = safeLower;
+            _vadUpperThreshold = safeUpper;
+            _vadHoldMilliseconds = safeHold;
+            _vadDetectionMode = detectionMode;
+
+            VadLowerSlider.Value = Math.Round(safeLower * 100.0);
+            VadUpperSlider.Value = Math.Round(safeUpper * 100.0);
+            VadHoldSlider.Value = safeHold;
+
+            UpdateVadNumericReadouts();
+            UpdateVadDetectionModeVisuals();
+            UpdateVadMeterVisuals();
+        }
+        finally
+        {
+            _isUpdatingControls = false;
+        }
+    }
+
+    /// <summary>Sets the active transmission mode without firing <see cref="TransmitModeChanged"/>.</summary>
+    public void SetTransmitMode(PreferencesTransmitMode mode)
+    {
+        _transmitMode = mode;
+        UpdateTransmitModeVisuals();
+    }
+
+    /// <summary>Maps a <see cref="Mumbo.Core.Models.TransmitMode"/> value into Preferences.</summary>
+    public void SetTransmitMode(TransmitMode mode) =>
+        SetTransmitMode(mode == TransmitMode.PushToTalk
+            ? PreferencesTransmitMode.PushToTalk
+            : PreferencesTransmitMode.VoiceActivity);
+
+    /// <summary>Updates the displayed Push-to-Talk hotkey string.</summary>
+    public void SetPttHotkeyDisplay(string hotkeyText)
+    {
+        PttHotkeyText.Text = string.IsNullOrWhiteSpace(hotkeyText) ? "Unassigned" : hotkeyText.Trim();
+    }
+
+    /// <summary>Sets the master output volume slider (0.0 to 2.0, representing 0%–200%).</summary>
+    public void SetMasterOutputVolume(double volume)
+    {
+        double normalized = NormalizeMasterVolume(volume);
+        int percent = (int)Math.Round(normalized * 100.0);
+
+        _isUpdatingControls = true;
+        try
+        {
+            MasterVolumeSlider.Value = percent;
+            MasterVolumeValueText.Text = $"{percent}%";
+        }
+        finally
+        {
+            _isUpdatingControls = false;
+        }
+    }
+
+    /// <summary>Shows or hides the Output tab Deafen notice banner.</summary>
+    public void SetDeafened(bool isDeafened)
+    {
+        DeafenNoticeBanner.Visibility = isDeafened ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>Updates the selected log verbosity level without firing <see cref="LogLevelChanged"/>.</summary>
+    public void SetLogLevel(PreferencesLogLevel level)
+    {
+        _isUpdatingControls = true;
+        try
+        {
+            LogLevelComboBox.SelectedIndex = (int)level;
+        }
+        finally
+        {
+            _isUpdatingControls = false;
+        }
+    }
+
+    /// <summary>Updates the displayed log folder path.</summary>
+    public void SetLogDirectoryPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        _logFolderPath = path;
+        LogFolderPathText.Text = path;
+    }
+
+    /// <summary>Applies a notification preferences snapshot without firing <see cref="NotificationPreferencesChanged"/>.</summary>
+    public void SetNotificationPreferences(NotificationPreferencesSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+
+        _isUpdatingControls = true;
+        try
+        {
+            NotifyUserJoinToggle.IsOn = snapshot.UserJoined;
+            NotifyUserLeaveToggle.IsOn = snapshot.UserLeft;
+            NotifyChatMentionToggle.IsOn = snapshot.ChatMention;
+            NotifyMutedAlertToggle.IsOn = snapshot.MutedAlert;
+            NotifyConnectionLostToggle.IsOn = snapshot.ConnectionLost;
+            NotifyPttCueToggle.IsOn = snapshot.PushToTalkSoundCue;
+        }
+        finally
+        {
+            _isUpdatingControls = false;
+        }
+    }
+
+    /// <summary>Applies a general preferences snapshot without firing <see cref="GeneralPreferencesChanged"/>.</summary>
+    public void SetGeneralPreferences(GeneralPreferencesSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+
+        _isUpdatingControls = true;
+        try
+        {
+            SelectComboItemByTag(LanguageComboBox, snapshot.LanguageCode);
+            SelectComboItemByTag(AppearanceComboBox, snapshot.Appearance);
+            ShowHiddenChannelsCheckBox.IsChecked = snapshot.ShowHiddenChannels;
+            MinimizeToTrayCheckBox.IsChecked = snapshot.MinimizeToTray;
+            ConfirmDisconnectCheckBox.IsChecked = snapshot.ConfirmBeforeDisconnect;
+        }
+        finally
+        {
+            _isUpdatingControls = false;
+        }
+    }
+
+    /// <summary>Sets the version badge strings displayed on the About tab.</summary>
+    public void SetVersionInfo(string appVersion, string? coreVersion = null)
+    {
+        AboutVersionText.Text = string.IsNullOrWhiteSpace(appVersion)
+            ? "Version 0.1.0"
+            : $"Version {appVersion.Trim()}";
+
+        if (string.IsNullOrWhiteSpace(coreVersion))
+        {
+            AboutCoreVersionText.Text = string.Empty;
+            AboutCoreVersionText.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            AboutCoreVersionText.Text = $"• core v{coreVersion.Trim()}";
+            AboutCoreVersionText.Visibility = Visibility.Visible;
+        }
+    }
+
+    private void PreferencesView_ActualThemeChanged(FrameworkElement sender, object args)
+    {
+        UpdateTabSelectionVisuals();
+        UpdateTransmitModeVisuals();
+        UpdateVadDetectionModeVisuals();
+    }
+
+    private void PreferencesView_Unloaded(object sender, RoutedEventArgs e)
+    {
+        _refreshCts?.Cancel();
+        _refreshCts?.Dispose();
+        _refreshCts = null;
+    }
+
+    private void PopulateDefaultDevicePickers()
+    {
+        UpdateInputDevices([], null);
+        UpdateOutputDevices([], null);
+    }
+
+    private void TabButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string tag } && Enum.TryParse(tag, out PreferencesTab tab))
+        {
+            SelectTab(tab);
+        }
+    }
+
+    private void OpenAboutButton_Click(object sender, RoutedEventArgs e)
+    {
+        SelectTab(PreferencesTab.About);
+    }
+
+    private async void RefreshDevicesButton_Click(object sender, RoutedEventArgs e)
+    {
+        await TriggerRefreshDevicesAsync();
+    }
+
+    private void InputDeviceComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        if (InputDeviceComboBox.SelectedItem is DevicePickerItem item)
+        {
+            InputDeviceSelected?.Invoke(this, item.DeviceId);
+        }
+    }
+
+    private void OutputDeviceComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        if (OutputDeviceComboBox.SelectedItem is DevicePickerItem item)
+        {
+            OutputDeviceSelected?.Invoke(this, item.DeviceId);
+        }
+    }
+
+    private void TransmitModeButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string tag } || !Enum.TryParse(tag, out PreferencesTransmitMode mode))
+        {
+            return;
+        }
+
+        if (_transmitMode == mode)
+        {
+            return;
+        }
+
+        _transmitMode = mode;
+        UpdateTransmitModeVisuals();
+        TransmitModeChanged?.Invoke(this, mode);
+    }
+
+    private void VadDetectionModeButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string tag } || !Enum.TryParse(tag, out PreferencesVadDetectionMode mode))
+        {
+            return;
+        }
+
+        if (_vadDetectionMode == mode)
+        {
+            return;
+        }
+
+        _vadDetectionMode = mode;
+        UpdateVadDetectionModeVisuals();
+        RaiseVadThresholdsChanged();
+    }
+
+    private void VadLowerSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        float requestedLower = (float)(e.NewValue / 100.0);
+        float adjustedUpper = Math.Max(_vadUpperThreshold, requestedLower + VadMeterZones.MinThresholdGap);
+        (float safeLower, float safeUpper) = VadMeterZones.NormalizeThresholds(requestedLower, adjustedUpper);
+
+        _isUpdatingControls = true;
+        try
+        {
+            _vadLowerThreshold = safeLower;
+            _vadUpperThreshold = safeUpper;
+            VadLowerSlider.Value = Math.Round(safeLower * 100.0);
+            VadUpperSlider.Value = Math.Round(safeUpper * 100.0);
+        }
+        finally
+        {
+            _isUpdatingControls = false;
+        }
+
+        UpdateVadNumericReadouts();
+        UpdateVadMeterVisuals();
+        RaiseVadThresholdsChanged();
+    }
+
+    private void VadUpperSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        float requestedUpper = (float)(e.NewValue / 100.0);
+        float adjustedLower = Math.Min(_vadLowerThreshold, requestedUpper - VadMeterZones.MinThresholdGap);
+        (float safeLower, float safeUpper) = VadMeterZones.NormalizeThresholds(adjustedLower, requestedUpper);
+
+        _isUpdatingControls = true;
+        try
+        {
+            _vadLowerThreshold = safeLower;
+            _vadUpperThreshold = safeUpper;
+            VadLowerSlider.Value = Math.Round(safeLower * 100.0);
+            VadUpperSlider.Value = Math.Round(safeUpper * 100.0);
+        }
+        finally
+        {
+            _isUpdatingControls = false;
+        }
+
+        UpdateVadNumericReadouts();
+        UpdateVadMeterVisuals();
+        RaiseVadThresholdsChanged();
+    }
+
+    private void VadHoldSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        _vadHoldMilliseconds = Math.Clamp((int)Math.Round(e.NewValue), 0, 300);
+        UpdateVadNumericReadouts();
+        RaiseVadThresholdsChanged();
+    }
+
+    private void VadMeterHost_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        UpdateVadMeterVisuals();
+    }
+
+    private void ShowVadTutorialButton_Click(object sender, RoutedEventArgs e)
+    {
+        VadTutorialRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void ChangePttHotkeyButton_Click(object sender, RoutedEventArgs e)
+    {
+        PttHotkeyChangeRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void ResetPttHotkeyButton_Click(object sender, RoutedEventArgs e)
+    {
+        PttHotkeyResetRequested?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void MasterVolumeSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        double normalized = NormalizeMasterVolume(e.NewValue / 100.0);
+        int percent = (int)Math.Round(normalized * 100.0);
+
+        _isUpdatingControls = true;
+        try
+        {
+            if (Math.Abs(MasterVolumeSlider.Value - percent) >= 0.5)
+            {
+                MasterVolumeSlider.Value = percent;
+            }
+
+            MasterVolumeValueText.Text = $"{percent}%";
+        }
+        finally
+        {
+            _isUpdatingControls = false;
+        }
+
+        MasterOutputVolumeChanged?.Invoke(this, normalized);
+    }
+
+    private void ResetMasterVolumeButton_Click(object sender, RoutedEventArgs e)
+    {
+        SetMasterOutputVolume(1.0);
+        MasterOutputVolumeChanged?.Invoke(this, 1.0);
+    }
+
+    private void NotificationToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        NotificationPreferencesChanged?.Invoke(
+            this,
+            new NotificationPreferencesSnapshot(
+                UserJoined: NotifyUserJoinToggle.IsOn,
+                UserLeft: NotifyUserLeaveToggle.IsOn,
+                ChatMention: NotifyChatMentionToggle.IsOn,
+                MutedAlert: NotifyMutedAlertToggle.IsOn,
+                ConnectionLost: NotifyConnectionLostToggle.IsOn,
+                PushToTalkSoundCue: NotifyPttCueToggle.IsOn));
+    }
+
+    private void LogLevelComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        if (LogLevelComboBox.SelectedItem is ComboBoxItem { Tag: string tag }
+            && Enum.TryParse(tag, out PreferencesLogLevel level))
+        {
+            LogLevelChanged?.Invoke(this, level);
+        }
+    }
+
+    private void OpenLogFolderButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (OpenLogFolderRequested is not null)
+        {
+            OpenLogFolderRequested.Invoke(this, EventArgs.Empty);
+            return;
+        }
+
+        try
+        {
+            Directory.CreateDirectory(_logFolderPath);
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = _logFolderPath,
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            SetDeviceStatus($"Unable to open log folder: {ex.Message}", isError: true);
+        }
+    }
+
+    private void GeneralControl_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        RaiseGeneralPreferencesChanged();
+    }
+
+    private void GeneralCheckBox_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        RaiseGeneralPreferencesChanged();
+    }
+
+    private void RaiseGeneralPreferencesChanged()
+    {
+        string language = (LanguageComboBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "system";
+        string appearance = (AppearanceComboBox.SelectedItem as ComboBoxItem)?.Tag as string ?? "system";
+
+        GeneralPreferencesChanged?.Invoke(
+            this,
+            new GeneralPreferencesSnapshot(
+                LanguageCode: language,
+                Appearance: appearance,
+                ShowHiddenChannels: ShowHiddenChannelsCheckBox.IsChecked == true,
+                MinimizeToTray: MinimizeToTrayCheckBox.IsChecked == true,
+                ConfirmBeforeDisconnect: ConfirmDisconnectCheckBox.IsChecked == true));
+    }
+
+    private void RaiseVadThresholdsChanged()
+    {
+        VadThresholdsChanged?.Invoke(
+            this,
+            new VadThresholdsChangedEventArgs(
+                _vadLowerThreshold,
+                _vadUpperThreshold,
+                _vadHoldMilliseconds,
+                _vadDetectionMode));
+    }
+
+    private void UpdateTabSelectionVisuals()
+    {
+        GeneralPanel.Visibility = _selectedTab == PreferencesTab.General ? Visibility.Visible : Visibility.Collapsed;
+        InputPanel.Visibility = _selectedTab == PreferencesTab.Input ? Visibility.Visible : Visibility.Collapsed;
+        OutputPanel.Visibility = _selectedTab == PreferencesTab.Output ? Visibility.Visible : Visibility.Collapsed;
+        NotificationsPanel.Visibility = _selectedTab == PreferencesTab.Notifications ? Visibility.Visible : Visibility.Collapsed;
+        LoggingPanel.Visibility = _selectedTab == PreferencesTab.Logging ? Visibility.Visible : Visibility.Collapsed;
+        AboutPanel.Visibility = _selectedTab == PreferencesTab.About ? Visibility.Visible : Visibility.Collapsed;
+
+        ApplyTabStyle(GeneralTabButton, GeneralTabIcon, GeneralTabLabel, _selectedTab == PreferencesTab.General);
+        ApplyTabStyle(InputTabButton, InputTabIcon, InputTabLabel, _selectedTab == PreferencesTab.Input);
+        ApplyTabStyle(OutputTabButton, OutputTabIcon, OutputTabLabel, _selectedTab == PreferencesTab.Output);
+        ApplyTabStyle(NotificationsTabButton, NotificationsTabIcon, NotificationsTabLabel, _selectedTab == PreferencesTab.Notifications);
+        ApplyTabStyle(LoggingTabButton, LoggingTabIcon, LoggingTabLabel, _selectedTab == PreferencesTab.Logging);
+        ApplyTabStyle(AboutTabButton, AboutTabIcon, AboutTabLabel, _selectedTab == PreferencesTab.About);
+    }
+
+    private void ApplyTabStyle(Button button, FontIcon icon, TextBlock label, bool isSelected)
+    {
+        Brush selectedBg = ResolveBrush("PrefTabSelectedBgBrush", BrushFromArgb(0x24, 0xFF, 0xFF, 0xFF));
+        Brush selectedBorder = ResolveBrush("PrefTabSelectedBorderBrush", BrushFromArgb(0x33, 0xFF, 0xFF, 0xFF));
+        Brush accentBrush = ResolveBrush("PrefAccentBlueBrush", BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF));
+        Brush mutedBrush = ResolveBrush("PrefSecondaryTextBrush", BrushFromArgb(0xA6, 0x8E, 0x8E, 0x93));
+
+        button.Background = isSelected ? selectedBg : TransparentBrush;
+        button.BorderBrush = isSelected ? selectedBorder : TransparentBrush;
+        icon.Foreground = isSelected ? accentBrush : mutedBrush;
+        label.Foreground = isSelected ? accentBrush : mutedBrush;
+    }
+
+    private void UpdateTransmitModeVisuals()
+    {
+        ApplySegmentedStyle(TransmitVadButton, _transmitMode == PreferencesTransmitMode.VoiceActivity);
+        ApplySegmentedStyle(TransmitPttButton, _transmitMode == PreferencesTransmitMode.PushToTalk);
+        ApplySegmentedStyle(TransmitContinuousButton, _transmitMode == PreferencesTransmitMode.Continuous);
+
+        VadSettingsSection.Visibility = _transmitMode == PreferencesTransmitMode.VoiceActivity
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        PttSettingsSection.Visibility = _transmitMode == PreferencesTransmitMode.PushToTalk
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        ContinuousModeNotice.Visibility = _transmitMode == PreferencesTransmitMode.Continuous
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private void UpdateVadDetectionModeVisuals()
+    {
+        ApplySegmentedStyle(VadAmplitudeButton, _vadDetectionMode == PreferencesVadDetectionMode.Amplitude);
+        ApplySegmentedStyle(VadSnrButton, _vadDetectionMode == PreferencesVadDetectionMode.SignalToNoise);
+    }
+
+    private void ApplySegmentedStyle(Button button, bool isSelected)
+    {
+        Brush accentBrush = ResolveBrush("PrefAccentBlueBrush", BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF));
+        Brush mutedBrush = ResolveBrush("PrefSecondaryTextBrush", BrushFromArgb(0xA6, 0x8E, 0x8E, 0x93));
+
+        button.Background = isSelected ? accentBrush : TransparentBrush;
+        button.Foreground = isSelected ? WhiteBrush : mutedBrush;
+    }
+
+    private void UpdateVadNumericReadouts()
+    {
+        VadLowerValueText.Text = $"{(int)Math.Round(_vadLowerThreshold * 100f)}%";
+        VadUpperValueText.Text = $"{(int)Math.Round(_vadUpperThreshold * 100f)}%";
+        VadHoldValueText.Text = $"{_vadHoldMilliseconds}ms";
+    }
+
+    private void UpdateVadMeterVisuals()
+    {
+        double width = VadMeterHost.ActualWidth;
+        VadMeterZones zones = VadMeterZones.Compute(_currentInputLevel, _vadLowerThreshold, _vadUpperThreshold, width);
+
+        VadBgRedCol.Width = new GridLength(Math.Max(zones.ClampedLower, 0.001), GridUnitType.Star);
+        VadBgYellowCol.Width = new GridLength(Math.Max(zones.ClampedUpper - zones.ClampedLower, 0.001), GridUnitType.Star);
+        VadBgGreenCol.Width = new GridLength(Math.Max(1.0 - zones.ClampedUpper, 0.001), GridUnitType.Star);
+
+        VadRedFill.Width = zones.RedFillWidth;
+        Canvas.SetLeft(VadRedFill, 0);
+
+        VadYellowFill.Width = zones.YellowFillWidth;
+        Canvas.SetLeft(VadYellowFill, zones.LowerX);
+
+        VadGreenFill.Width = zones.GreenFillWidth;
+        Canvas.SetLeft(VadGreenFill, zones.UpperX);
+
+        Canvas.SetLeft(VadLowerMarker, Math.Max(0, zones.LowerX - 1));
+        Canvas.SetLeft(VadUpperMarker, Math.Max(0, zones.UpperX - 1));
+
+        VadLevelPercentText.Text = $"{zones.Percentage}%";
+    }
+
+    private Brush ResolveBrush(string resourceKey, Brush fallback)
+    {
+        string themeKey = ActualTheme == ElementTheme.Light ? "Light" : "Default";
+        if (Resources.ThemeDictionaries.TryGetValue(themeKey, out object? themeDictObj)
+            && themeDictObj is ResourceDictionary themeDict
+            && themeDict.TryGetValue(resourceKey, out object? themeValue)
+            && themeValue is Brush themeBrush)
+        {
+            return themeBrush;
+        }
+
+        if (Resources.TryGetValue(resourceKey, out object? value) && value is Brush brush)
+        {
+            return brush;
+        }
+
+        if (Application.Current?.Resources.TryGetValue(resourceKey, out object? appValue) == true && appValue is Brush appBrush)
+        {
+            return appBrush;
+        }
+
+        return fallback;
+    }
+
+    private static void ApplyBanner(
+        Border banner,
+        FontIcon icon,
+        TextBlock textBlock,
+        string message,
+        Brush background,
+        Brush border,
+        Brush iconForeground,
+        string glyph)
+    {
+        banner.Background = background;
+        banner.BorderBrush = border;
+        icon.Foreground = iconForeground;
+        icon.Glyph = glyph;
+        textBlock.Text = message;
+        banner.Visibility = Visibility.Visible;
+    }
+
+    private static string BuildDefaultDeviceLabel(IReadOnlyList<AudioDeviceInfo> devices)
+    {
+        AudioDeviceInfo? defaultDevice = devices.FirstOrDefault(d => d.IsDefault);
+        return defaultDevice is not null
+            ? $"System Default ({defaultDevice.Name})"
+            : "System Default";
+    }
+
+    private static int FindSelectedIndex(IReadOnlyList<DevicePickerItem> items, string? selectedDeviceId)
+    {
+        if (string.IsNullOrWhiteSpace(selectedDeviceId))
+        {
+            return 0;
+        }
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (string.Equals(items[i].DeviceId, selectedDeviceId, StringComparison.Ordinal))
+            {
+                return i;
+            }
+        }
+
+        return 0;
+    }
+
+    private static string FormatDeviceCount(int count, string singular, string plural) =>
+        count switch
+        {
+            0 => "System Default only",
+            1 => $"1 {singular}",
+            _ => $"{count} {plural}",
+        };
+
+    private static double NormalizeMasterVolume(double raw)
+    {
+        if (!double.IsFinite(raw))
+        {
+            return 1.0;
+        }
+
+        double clamped = Math.Clamp(raw, MinMasterVolume, MaxMasterVolume);
+        return Math.Abs(clamped - 1.0) <= OutputVolumeSnapWindow ? 1.0 : clamped;
+    }
+
+    private static void SelectComboItemByTag(ComboBox comboBox, string? tag)
+    {
+        if (string.IsNullOrWhiteSpace(tag))
+        {
+            comboBox.SelectedIndex = 0;
+            return;
+        }
+
+        for (int i = 0; i < comboBox.Items.Count; i++)
+        {
+            if (comboBox.Items[i] is ComboBoxItem { Tag: string itemTag }
+                && string.Equals(itemTag, tag, StringComparison.OrdinalIgnoreCase))
+            {
+                comboBox.SelectedIndex = i;
+                return;
+            }
+        }
+
+        comboBox.SelectedIndex = 0;
+    }
+
+    private static SolidColorBrush BrushFromArgb(byte a, byte r, byte g, byte b) =>
+        new(global::Windows.UI.Color.FromArgb(a, r, g, b));
+
+    private sealed record DevicePickerItem(string? DeviceId, string DisplayName)
+    {
+        public override string ToString() => DisplayName;
+    }
+}
