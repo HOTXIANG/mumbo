@@ -194,6 +194,16 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     public bool IsTransmitting => _transport.IsTransmitting;
 
+    public float LocalAudioLevel =>
+        _transport is NativeVoiceTransport native
+            ? native.LocalAudioLevel
+            : _transport.ConnectionState == VoiceConnectionState.Disconnected
+                || _transport.IsMuted
+                || _transport.IsDeafened
+                || !_transport.IsTransmitting
+                ? 0f
+                : _transport.Participants.FirstOrDefault(p => p.IsLocal)?.AudioLevel ?? 0f;
+
     public IReadOnlyList<ParticipantState> Participants => _transport.Participants;
 
     public IReadOnlyList<PresenceParticipant> ServerParticipants
@@ -1142,6 +1152,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         OnPropertyChanged(nameof(IsMuted));
         OnPropertyChanged(nameof(IsDeafened));
         OnPropertyChanged(nameof(IsTransmitting));
+        OnPropertyChanged(nameof(LocalAudioLevel));
         OnPropertyChanged(nameof(Participants));
     }
 

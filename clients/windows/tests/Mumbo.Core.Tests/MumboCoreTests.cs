@@ -1921,6 +1921,189 @@ public sealed class MumboCoreTests
         Assert.Empty(session.Channels);
     }
 
+    [Fact]
+    public void NativeVoiceTransport_DefaultPollInterval_IsAtLeastTwentyFps()
+    {
+        Assert.True(
+            NativeVoiceTransport.DefaultPollInterval <= TimeSpan.FromMilliseconds(50),
+            $"Expected <= 50ms (>= 20 FPS), got {NativeVoiceTransport.DefaultPollInterval.TotalMilliseconds}ms.");
+    }
+
+    [Fact]
+    public void NativeVoiceTransport_TryParseStateSnapshot_ParsesClampsAndZeroesAudioLevels()
+    {
+        const string activeJson = """
+            {
+              "state": "Connected",
+              "muted": false,
+              "deafened": false,
+              "transmitting": true,
+              "local_audio_level": 0.42,
+              "room_name": "mumbo-meter",
+              "channel_id": "meter",
+              "identity": "alice",
+              "participants": [
+                {"identity": "alice", "display_name": "Alice", "is_muted": false, "is_speaking": true, "is_deafened": false, "audio_level": 1.8},
+                {"identity": "bob", "display_name": "Bob", "is_muted": false, "is_speaking": true, "is_deafened": false, "audio_level": -0.25},
+                {"identity": "carol", "display_name": "Carol", "is_muted": false, "is_speaking": true, "is_deafened": false, "audio_level": 0.73}
+              ]
+            }
+            """;
+
+        Assert.True(NativeVoiceTransport.TryParseStateSnapshot(activeJson, "alice", out var active));
+        Assert.NotNull(active);
+        Assert.InRange(active.LocalAudioLevel, 0.41f, 0.43f);
+        Assert.Equal(1.0f, active.Participants.Single(p => p.Identity == "alice").AudioLevel);
+        Assert.Equal(0.0f, active.Participants.Single(p => p.Identity == "bob").AudioLevel);
+        Assert.InRange(active.Participants.Single(p => p.Identity == "carol").AudioLevel, 0.72f, 0.74f);
+
+        // Muted local user must report 0.0 local_audio_level and is_speaking=false.
+        const string mutedJson = """
+            {
+              "state": "Connected",
+              "muted": true,
+              "deafened": false,
+              "transmitting": true,
+              "local_audio_level": 0.9,
+              "room_name": "mumbo-meter",
+              "channel_id": "meter",
+              "identity": "alice",
+              "participants": [
+                {"identity": "alice", "display_name": "Alice", "is_muted": true, "is_speaking": true, "is_deafened": false, "audio_level": 0.9}
+              ]
+            }
+            """;
+        Assert.True(NativeVoiceTransport.TryParseStateSnapshot(mutedJson, "alice", out var muted));
+        Assert.Equal(0.0f, muted!.LocalAudioLevel);
+        ParticipantState mutedAlice = muted.Participants.Single(p => p.Identity == "alice");
+        Assert.False(mutedAlice.IsSpeaking);
+        Assert.Equal(0.0f, mutedAlice.AudioLevel);
+
+        // Disconnected or not transmitting must report 0.0 local_audio_level.
+        const string pttOffJson = """
+            {
+              "state": "Connected",
+              "muted": false,
+              "deafened": false,
+              "transmitting": false,
+              "local_audio_level": 0.77,
+              "identity": "alice",
+              "participants": [
+                {"identity": "alice", "display_name": "Alice", "is_muted": false, "is_speaking": false, "is_deafened": false, "audio_level": 0.77}
+              ]
+            }
+            """;
+        Assert.True(NativeVoiceTransport.TryParseStateSnapshot(pttOffJson, "alice", out var pttOff));
+        Assert.Equal(0.0f, pttOff!.LocalAudioLevel);
+        Assert.Equal(0.0f, pttOff.Participants.Single(p => p.Identity == "alice").AudioLevel);
+
+        const string disconnectedJson = """
+            {
+              "state": "Disconnected",
+              "muted": false,
+              "deafened": false,
+              "transmitting": true,
+              "local_audio_level": 0.88,
+              "identity": "alice",
+              "participants": []
+            }
+            """;
+        Assert.True(NativeVoiceTransport.TryParseStateSnapshot(disconnectedJson, "alice", out var disconnected));
+        Assert.Equal(0.0f, disconnected!.LocalAudioLevel);
+    }
+
+    [Fact]
+    public async Task NativeVoiceTransport_DeduplicatesSubEpsilonAudioLevelJitterAndEmitsRealChanges()
+    {
+        string currentJson = """
+            {
+              "state": "Connected",
+              "muted": false,
+              "deafened": false,
+              "transmitting": true,
+              "local_audio_level": 0.200,
+              "room_name": "mumbo-meter",
+              "channel_id": "meter",
+              "identity": "alice",
+              "participants": [
+                {"identity": "alice", "display_name": "Alice", "is_muted": false, "is_speaking": true, "is_deafened": false, "audio_level": 0.200}
+              ]
+            }
+            """;
+        int events = 0;
+        using var transport = new NativeVoiceTransport(
+            stateJsonProvider: () => Volatile.Read(ref currentJson),
+            pollInterval: TimeSpan.FromMilliseconds(20));
+        transport.StateChanged += (_, _) => Interlocked.Increment(ref events);
+
+        await transport.ConnectAsync(new JoinTokenResponse(
+            Url: "ws://127.0.0.1:7880",
+            Token: "fake-jwt",
+            ChannelId: "meter",
+            RoomName: "mumbo-meter",
+            Identity: "alice",
+            DisplayName: "Alice",
+            ExpiresAt: "2026-12-25T00:00:00Z"));
+        int baselineEvents = Volatile.Read(ref events);
+
+        // Sub-epsilon jitter (0.002 <= 0.005) must not raise UI churn.
+        Volatile.Write(ref currentJson, """
+            {
+              "state": "Connected",
+              "muted": false,
+              "deafened": false,
+              "transmitting": true,
+              "local_audio_level": 0.202,
+              "room_name": "mumbo-meter",
+              "channel_id": "meter",
+              "identity": "alice",
+              "participants": [
+                {"identity": "alice", "display_name": "Alice", "is_muted": false, "is_speaking": true, "is_deafened": false, "audio_level": 0.202}
+              ]
+            }
+            """);
+        await Task.Delay(70);
+        Assert.Equal(baselineEvents, Volatile.Read(ref events));
+
+        // Real level jump emits update cleanly.
+        Volatile.Write(ref currentJson, """
+            {
+              "state": "Connected",
+              "muted": false,
+              "deafened": false,
+              "transmitting": true,
+              "local_audio_level": 0.650,
+              "room_name": "mumbo-meter",
+              "channel_id": "meter",
+              "identity": "alice",
+              "participants": [
+                {"identity": "alice", "display_name": "Alice", "is_muted": false, "is_speaking": true, "is_deafened": false, "audio_level": 0.650}
+              ]
+            }
+            """);
+        await WaitUntilAsync(() => transport.LocalAudioLevel > 0.6f);
+        Assert.True(Volatile.Read(ref events) > baselineEvents);
+
+        // Exact drop to zero with transmitting stopped must always emit so meter resets to 0.
+        Volatile.Write(ref currentJson, """
+            {
+              "state": "Connected",
+              "muted": false,
+              "deafened": false,
+              "transmitting": false,
+              "local_audio_level": 0.0,
+              "room_name": "mumbo-meter",
+              "channel_id": "meter",
+              "identity": "alice",
+              "participants": [
+                {"identity": "alice", "display_name": "Alice", "is_muted": false, "is_speaking": false, "is_deafened": false, "audio_level": 0.0}
+              ]
+            }
+            """);
+        await WaitUntilAsync(() => transport.LocalAudioLevel == 0.0f);
+        Assert.False(transport.Participants.Single(p => p.Identity == "alice").IsSpeaking);
+    }
+
     private static HttpResponseMessage JsonResponse<T>(HttpStatusCode statusCode, T payload) =>
         new(statusCode)
         {
