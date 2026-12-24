@@ -411,6 +411,9 @@ func (s *Server) handleListDirectMessages(w http.ResponseWriter, r *http.Request
 	if !verifyDirectMessageAccess(w, r, authIdentity, peerIdentity, "") {
 		return
 	}
+	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeDirect), "direct", authIdentity) {
+		return
+	}
 
 	opts, err := parseMessageListOptions(r)
 	if err != nil {
@@ -496,6 +499,9 @@ func (s *Server) handleGetReadCursor(w http.ResponseWriter, r *http.Request) {
 	if !verifyClaimedSenderMatches(w, authIdentity, r.URL.Query().Get("identity"), r.Header.Get("X-Mumbo-Identity")) {
 		return
 	}
+	if !s.enforceMessageAccessPolicy(w, r, "read_cursor", channelID, authIdentity) {
+		return
+	}
 	cur, err := s.messages.GetReadCursor(authIdentity, channelID)
 	if err != nil {
 		s.writeMessageError(w, err, "get read cursor")
@@ -526,6 +532,9 @@ func (s *Server) handleSetReadCursor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !verifyClaimedSenderMatches(w, authIdentity, req.Identity) {
+		return
+	}
+	if !s.enforceMessageAccessPolicy(w, r, "read_cursor", channelID, authIdentity) {
 		return
 	}
 

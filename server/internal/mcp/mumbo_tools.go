@@ -63,14 +63,15 @@ func NewMumboServer(
 
 	serverInfoSnapshot := func() map[string]any {
 		return map[string]any{
-			"name":             cfg.ServerName,
-			"version":          cfg.ServerVersion,
-			"protocol_version": cfg.ProtocolVersion,
-			"livekit_url":      cfg.LiveKitURL,
-			"root_channel_id":  channel.RootChannelID,
-			"channel_count":    store.Count(),
-			"active_rooms":     presence.ActiveRoomCount(),
-			"uptime_seconds":   int64(time.Since(startedAt).Seconds()),
+			"name":                    cfg.ServerName,
+			"version":                 cfg.ServerVersion,
+			"protocol_version":        cfg.ProtocolVersion,
+			"livekit_url":             cfg.LiveKitURL,
+			"root_channel_id":         channel.RootChannelID,
+			"channel_count":           store.Count(),
+			"active_rooms":            presence.ActiveRoomCount(),
+			"server_loopback_enabled": cfg.ServerLoopbackEnabled,
+			"uptime_seconds":          int64(time.Since(startedAt).Seconds()),
 			"mcp": map[string]any{
 				"protocol_version": ProtocolVersion,
 				"enabled":          cfg.MCPEnabled,
@@ -532,7 +533,7 @@ func registerMumboTools(
 			"properties":           map[string]any{},
 		},
 	}, func(_ context.Context, _ json.RawMessage) (CallToolResult, error) {
-		rooms := presence.Snapshot()
+		rooms := filterNonLoopbackRooms(presence.Snapshot())
 		return ToolJSONResult(map[string]any{
 			"active_room_count": len(rooms),
 			"rooms":             rooms,
@@ -740,6 +741,13 @@ func registerMumboTools(
 			if err := validateSimulatedWebhook(ev, in.ParticipantIdentity); err != nil {
 				return ToolErrorResult(err.Error()), nil
 			}
+			if livekit.IsLoopbackRoom(roomName) {
+				return ToolJSONResult(map[string]any{
+					"accepted": true,
+					"event":    ev,
+					"presence": nil,
+				})
+			}
 			presence.ApplyWebhook(ev, roomName, in.ParticipantIdentity, in.ParticipantName)
 			eventLog.Record("webhook_simulated", ev, map[string]any{
 				"event":                ev,
@@ -836,7 +844,7 @@ func registerMumboResources(
 		}
 	})
 	registerJSONResource("mumbo://server/presence", "Live Presence", "Active LiveKit rooms and participants reconciled from webhooks.", func() any {
-		rooms := presence.Snapshot()
+		rooms := filterNonLoopbackRooms(presence.Snapshot())
 		return map[string]any{
 			"active_room_count": len(rooms),
 			"rooms":             rooms,
@@ -872,6 +880,8 @@ func registerMumboResources(
 				{"method": "PUT", "path": "/api/v1/channels/{id}/read-cursor", "summary": "Persist caller channel read cursor"},
 				{"method": "GET", "path": "/api/v1/direct-messages/{identity}", "summary": "List direct messages with peer (strict bidirectional auth)"},
 				{"method": "POST", "path": "/api/v1/direct-messages/{identity}", "summary": "Send cross-channel direct message (strict bidirectional auth)"},
+				{"method": "POST", "path": "/api/v1/loopback/session", "summary": "Create private server loopback audio monitoring session"},
+				{"method": "DELETE", "path": "/api/v1/loopback/session/{session_id}", "summary": "Idempotently delete private server loopback session"},
 				{"method": "GET", "path": "/api/v1/presence", "summary": "List active participants"},
 				{"method": "GET", "path": "/api/v1/events", "summary": "Real-time channel and presence SSE stream"},
 				{"method": "POST", "path": "/api/v1/webhooks/livekit", "summary": "Verify and ingest LiveKit webhooks"},
@@ -1078,4 +1088,15 @@ func buildChannelTree(channels []channel.Channel) []channelTreeNode {
 		return nodes
 	}
 	return build("")
+}
+
+func filterNonLoopbackRooms(rooms []events.RoomPresence) []events.RoomPresence {
+	out := make([]events.RoomPresence, 0, len(rooms))
+	for _, room := range rooms {
+		if livekit.IsLoopbackRoom(room.RoomName) {
+			continue
+		}
+		out = append(out, room)
+	}
+	return out
 }

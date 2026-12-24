@@ -239,6 +239,29 @@ func TestChannelMessagesPaginationDedupSSEAndValidation(t *testing.T) {
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for banned sender, got %d: %s", w.Code, w.Body.String())
 	}
+
+	// Banned user cannot read DMs or get/set read cursors -> 403.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/direct-messages/bob", nil)
+	req.Header.Set("Authorization", aliceAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for banned user reading DMs, got %d: %s", w.Code, w.Body.String())
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/channels/"+child.ID+"/read-cursor", nil)
+	req.Header.Set("Authorization", aliceAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for banned user reading cursor, got %d: %s", w.Code, w.Body.String())
+	}
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/channels/"+child.ID+"/read-cursor", strings.NewReader(`{"last_read_message_id":"`+mut.Message.ID+`"}`))
+	req.Header.Set("Authorization", aliceAuth)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for banned user setting cursor, got %d: %s", w.Code, w.Body.String())
+	}
 }
 
 func TestDirectMessagesStrictAuthAndNoPublicLeak(t *testing.T) {

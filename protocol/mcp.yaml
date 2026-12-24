@@ -19,7 +19,7 @@ security:
   server:
     origin_policy: Allow absent Origin or loopback origins (localhost, 127.0.0.1, ::1) by default.
     auth: Optional Authorization Bearer token via MUMBO_MCP_AUTH_TOKEN.
-    redaction: Never expose LIVEKIT_API_SECRET, MUMBO_MCP_AUTH_TOKEN, or raw minted JWTs in event logs.
+    redaction: Never expose LIVEKIT_API_SECRET, MUMBO_MCP_AUTH_TOKEN, raw minted JWTs, or loopback publisher_token/subscriber_token values in event logs, audit logs, or MCP outputs. Exclude ephemeral mumbo-loopback-* rooms from public channel/presence summaries, SSE presence_updated events, active_users counts, and event ring buffers.
     debug_tools_flag: MUMBO_MCP_DEBUG_TOOLS (defaults to true in local dev; set false in production).
     admin_tools_flag: MUMBO_MCP_ADMIN_TOOLS (defaults to false, fail-closed; set true explicitly in local dev or trusted admin setups).
   client_debug_bridge:
@@ -34,7 +34,7 @@ server:
     LiveKit join tokens, webhook-driven room presence, and recent diagnostic events.
   tools:
     - name: server_info
-      description: Return server metadata, LiveKit URL, channel count, active rooms, uptime, and MCP capabilities.
+      description: Return server metadata, LiveKit URL, channel count, active rooms, server_loopback_enabled capability flag, uptime, and MCP capabilities.
       input_schema:
         type: object
         additionalProperties: false

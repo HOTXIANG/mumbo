@@ -96,6 +96,7 @@ paths:
                 root_channel_id: root
                 channel_count: 1
                 mcp_endpoint: /mcp
+                server_loopback_enabled: true
 
   /api/v1/status:
     get:
@@ -126,6 +127,7 @@ paths:
                 active_users: 4
                 max_users: 0
                 allow_anonymous: true
+                server_loopback_enabled: true
                 server_time: "2026-12-24T19:30:00Z"
         "429":
           description: Per-IP status probe rate limit exceeded
@@ -544,6 +546,94 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "500":
           description: Token minting failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/loopback/session:
+    post:
+      tags: [loopback]
+      operationId: createLoopbackSession
+      summary: Create private server audio loopback session
+      description: |
+        Mints a short-lived (5–10 minute TTL), dual-identity hidden LiveKit JWT pair
+        (`publisher_token` publish-only, `subscriber_token` subscribe-only, both
+        `hidden: true`) scoped to an isolated ephemeral room (`mumbo-loopback-<nonce>`).
+        Rate-limited per client IP and per identity. Fails closed (`403 Forbidden`) when
+        `MUMBO_SERVER_LOOPBACK_ENABLED=false`. Loopback rooms and tokens are strictly
+        excluded from public channels, presence, SSE `presence_updated`, `active_users`,
+        logs, event ring buffers, and MCP outputs.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateLoopbackSessionRequest"
+      responses:
+        "201":
+          description: Ephemeral loopback session created
+          headers:
+            Cache-Control:
+              description: Always `no-store` to protect ephemeral LiveKit tokens
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoopbackSessionResponse"
+        "400":
+          description: Invalid request body, identity, or display_name
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Server loopback audio monitoring is disabled (`MUMBO_SERVER_LOOPBACK_ENABLED=false`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Per-IP or per-identity loopback rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Token minting or session allocation failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/loopback/session/{session_id}:
+    delete:
+      tags: [loopback]
+      operationId: deleteLoopbackSession
+      summary: Delete private server audio loopback session
+      description: |
+        Idempotently deletes the ephemeral LiveKit room associated with `session_id`
+        and returns `204 No Content`. Safe to call repeatedly, after expiry, or when
+        `MUMBO_SERVER_LOOPBACK_ENABLED=false`.
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        "204":
+          description: Session cleaned up (idempotent)
+        "400":
+          description: Invalid empty session_id
           content:
             application/json:
               schema:
@@ -3422,6 +3512,9 @@ components:
         mcp_endpoint:
           type: string
           description: Optional path to the Streamable HTTP MCP endpoint (e.g. `/mcp`) when enabled
+        server_loopback_enabled:
+          type: boolean
+          description: Whether private server audio loopback sessions (`POST /api/v1/loopback/session`) are enabled.
 
     E2EEMode:
       type: string
@@ -4168,7 +4261,71 @@ components:
           description: Aggregated channel capacity across rooms; `0` means unlimited.
         allow_anonymous:
           type: boolean
+        server_loopback_enabled:
+          type: boolean
+          description: Whether private server audio loopback sessions (`POST /api/v1/loopback/session`) are enabled.
         server_time:
+          type: string
+          format: date-time
+
+    CreateLoopbackSessionRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - identity
+      properties:
+        identity:
+          type: string
+          minLength: 1
+          maxLength: 128
+        display_name:
+          type: string
+          maxLength: 128
+        channel_id:
+          type: string
+          description: Optional channel ID used to resolve `audio_profile`; defaults to `"voice"` if omitted or not found.
+
+    LoopbackSessionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - session_id
+        - room_name
+        - url
+        - audio_profile
+        - publisher_identity
+        - subscriber_identity
+        - publisher_token
+        - subscriber_token
+        - token_ttl_seconds
+        - expires_at
+      properties:
+        session_id:
+          type: string
+        room_name:
+          type: string
+          description: Isolated ephemeral room name prefixed with `mumbo-loopback-`.
+        url:
+          type: string
+          format: uri
+        audio_profile:
+          type: string
+          enum: [voice, low_bandwidth, music_hifi]
+        publisher_identity:
+          type: string
+        subscriber_identity:
+          type: string
+        publisher_token:
+          type: string
+          description: Short-lived hidden LiveKit JWT with `canPublish=true`, `canSubscribe=false`, `canPublishData=false`, `hidden=true`.
+        subscriber_token:
+          type: string
+          description: Short-lived hidden LiveKit JWT with `canPublish=false`, `canSubscribe=true`, `canPublishData=false`, `hidden=true`.
+        token_ttl_seconds:
+          type: integer
+          minimum: 300
+          maximum: 600
+        expires_at:
           type: string
           format: date-time
 

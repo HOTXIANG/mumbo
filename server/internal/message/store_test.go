@@ -205,6 +205,31 @@ func TestDirectMessageIsolation(t *testing.T) {
 	if err != nil || len(chView.Messages) != 0 {
 		t.Fatalf("channel history must not contain DMs: %+v err=%v", chView, err)
 	}
+
+	// Cross-scope cursors must be rejected with ErrInvalidCursor.
+	dmID := aliceView.Messages[0].ID
+	if _, err := s.ListChannelMessages("root", ListOptions{Before: dmID}); !errors.Is(err, ErrInvalidCursor) {
+		t.Fatalf("expected ErrInvalidCursor when passing DM id to channel list, got %v", err)
+	}
+	chMsg, _, err := s.Create(CreateInput{
+		ClientMsgID:    testUUID(202),
+		Scope:          ScopeChannel,
+		ChannelID:      "other-ch",
+		SenderIdentity: "alice",
+		Body:           "other channel message",
+	})
+	if err != nil {
+		t.Fatalf("create other channel msg: %v", err)
+	}
+	if _, err := s.ListChannelMessages("root", ListOptions{Before: chMsg.ID}); !errors.Is(err, ErrInvalidCursor) {
+		t.Fatalf("expected ErrInvalidCursor when passing other channel id as cursor, got %v", err)
+	}
+	if _, err := s.ListDirectMessages("alice", "bob", ListOptions{Before: chMsg.ID}); !errors.Is(err, ErrInvalidCursor) {
+		t.Fatalf("expected ErrInvalidCursor when passing channel id to DM list, got %v", err)
+	}
+	if _, err := s.ListDirectMessages("charlie", "alice", ListOptions{Before: dmID}); !errors.Is(err, ErrInvalidCursor) {
+		t.Fatalf("expected ErrInvalidCursor when passing alice<->bob DM id to charlie<->alice DM list, got %v", err)
+	}
 }
 
 func TestReadCursorsAndJSONPersistence0600(t *testing.T) {

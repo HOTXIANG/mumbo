@@ -751,7 +751,9 @@ func (s *MemoryStore) ListChannelMessages(channelID string, opts ListOptions) (L
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	beforeSeq, hasBefore, err := s.resolveBeforeSeqLocked(opts.Before)
+	beforeSeq, hasBefore, err := s.resolveBeforeSeqLocked(opts.Before, func(m Message) bool {
+		return (m.Scope == ScopeChannel || m.Scope == ScopeTree) && m.ChannelID == cid
+	})
 	if err != nil {
 		return ListResult{}, err
 	}
@@ -798,7 +800,9 @@ func (s *MemoryStore) ListDirectMessages(identityA, identityB string, opts ListO
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	beforeSeq, hasBefore, err := s.resolveBeforeSeqLocked(opts.Before)
+	beforeSeq, hasBefore, err := s.resolveBeforeSeqLocked(opts.Before, func(m Message) bool {
+		return m.Scope == ScopeDirect && directConversationKey(m.SenderIdentity, m.RecipientIdentity) == pairKey
+	})
 	if err != nil {
 		return ListResult{}, err
 	}
@@ -824,12 +828,15 @@ func (s *MemoryStore) ListDirectMessages(identityA, identityB string, opts ListO
 	return buildListResult(matched, limit), nil
 }
 
-func (s *MemoryStore) resolveBeforeSeqLocked(raw string) (uint64, bool, error) {
+func (s *MemoryStore) resolveBeforeSeqLocked(raw string, matches func(Message) bool) (uint64, bool, error) {
 	cursor := strings.TrimSpace(raw)
 	if cursor == "" {
 		return 0, false, nil
 	}
 	if m, ok := s.byID[cursor]; ok {
+		if matches != nil && !matches(m) {
+			return 0, false, fmt.Errorf("%w: unknown cursor %q", ErrInvalidCursor, cursor)
+		}
 		return m.Seq, true, nil
 	}
 	if seq, err := strconv.ParseUint(cursor, 10, 64); err == nil && seq > 0 {
