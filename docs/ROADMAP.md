@@ -7,7 +7,7 @@ Milestones align with GitHub Milestones on `HOTXIANG/mumbo` (`M0`–`M3` seeded 
 - [x] Fork `livekit/livekit` to `HOTXIANG/livekit` with clean `upstream` remote and local smoke build.
 - [x] Author OpenAPI 3.1 contract (`protocol/openapi.yaml`) and baseline Go server with real LiveKit JWT minting.
 - [x] Scaffold Apple Swift Package (`MumboCore`, `MumboUI`), shared Rust workspace (`core/mumbo-core`), Android/Windows/Linux/Web scaffolds.
-- [x] Configure CI workflows (`ci-repo`, `ci-server`, `ci-apple`, `ci-desktop`, `ci-android`, `ci-web`, `release`).
+- [x] Configure CI workflows (`ci-repo`, `ci-server`, `ci-admin`, `ci-apple`, `ci-desktop`, `ci-android`, `ci-web`, `release`).
 - [x] Add AI-native MCP (`2025-03-26`) support across `protocol/mcp.yaml`, `server/`, `core/`, `clients/apple/`, and `clients/web/` with `.mcp.json` and client bridge specs.
 - **Acceptance**: All local test suites and GitHub Actions workflows pass green on `main`.
 
@@ -16,6 +16,7 @@ Milestones align with GitHub Milestones on `HOTXIANG/mumbo` (`M0`–`M3` seeded 
 - Full LiveKit webhook signature verification and live room/participant state reconciliation.
 - LiveKit Server SDK room management hooks (create/delete/kick/mute actions driven by ACLs).
 - Structured auth (guest vs. registered tokens) and rate limiting.
+- [x] Standalone ops admin panel packaging (`admin/` + optional `-tags adminui` embed, strict CSP/hardening headers, multi-stage distroless Dockerfile, `ci-admin.yml` gate).
 - **Acceptance**: `mumbo-server` restarts without losing channel trees; webhook events update active participant counts end-to-end against local LiveKit (`make dev-livekit`).
 
 ## M2: Apple SwiftUI Migration (`clients/apple`)
