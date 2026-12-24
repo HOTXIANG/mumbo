@@ -539,6 +539,422 @@ public sealed class MumboCoreTests
             JsonSerializer.Serialize(MumboSessionStore.BuildChannelTreeManaged(cyclic)));
     }
 
+    [Fact]
+    public async Task SessionStore_JoinChannelSwitchesWithoutManualLeaveAndIsIdempotent()
+    {
+        var ops = new List<string>();
+        var channels = new List<Channel>
+        {
+            SampleChannel("root", null, "Root", 0),
+            SampleChannel("voice-test", "root", "Voice Test", 1),
+            SampleChannel("forbidden", "root", "Forbidden", 2),
+        };
+
+        var handler = new StubHttpMessageHandler(request =>
+        {
+            string path = request.RequestUri?.AbsolutePath ?? string.Empty;
+            if (request.Method == HttpMethod.Get && path == "/healthz")
+            {
+                return JsonResponse(HttpStatusCode.OK, new HealthResponse("ok"));
+            }
+
+            if (request.Method == HttpMethod.Get && path == "/api/v1/server")
+            {
+                return JsonResponse(
+                    HttpStatusCode.OK,
+                    new ServerInfo("Mumbo", "0.1.0", "1", "ws://127.0.0.1:7880", "root", channels.Count));
+            }
+
+            if (request.Method == HttpMethod.Get && path == "/api/v1/channels")
+            {
+                return JsonResponse(HttpStatusCode.OK, new ChannelsResponse(channels));
+            }
+
+            if (request.Method == HttpMethod.Post && path == "/api/v1/channels/root/token")
+            {
+                ops.Add("mint:root");
+                return JsonResponse(HttpStatusCode.OK, SampleToken("root"));
+            }
+
+            if (request.Method == HttpMethod.Post && path == "/api/v1/channels/voice-test/token")
+            {
+                ops.Add("mint:voice-test");
+                return JsonResponse(HttpStatusCode.OK, SampleToken("voice-test"));
+            }
+
+            if (request.Method == HttpMethod.Post && path == "/api/v1/channels/forbidden/token")
+            {
+                ops.Add("mint:forbidden");
+                return JsonResponse(
+                    HttpStatusCode.Forbidden,
+                    new ApiErrorEnvelope(new ApiErrorDetail("forbidden", "join denied")));
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+        var transport = new StrictVoiceTransport(ops);
+        using var session = new MumboSessionStore(
+            transport,
+            new InMemoryBookmarkStore(),
+            url => new MumboApiClient(url, http));
+
+        var bookmark = new ServerBookmark("dev", "Dev", "http://127.0.0.1:8080", "alice", "Alice");
+        await session.ConnectAsync(bookmark);
+
+        // Initial join from Disconnected connects directly without calling Disconnect.
+        await session.JoinChannelAsync("root");
+        Assert.Equal(VoiceConnectionState.Connected, session.VoiceState);
+        Assert.Equal("root", session.ActiveChannelId);
+        Assert.Equal("root", session.SelectedChannelId);
+        Assert.Equal(["mint:root", "connect:root"], ops);
+        Assert.Single(session.Participants);
+
+        // Re-joining the exact channel that is already Connected is a safe no-op.
+        ops.Clear();
+        bool busyChanged = false;
+        session.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(MumboSessionStore.IsBusy))
+            {
+                busyChanged = true;
+            }
+        };
+        await session.JoinChannelAsync("root");
+        Assert.Empty(ops);
+        Assert.False(busyChanged);
+        Assert.Equal(VoiceConnectionState.Connected, session.VoiceState);
+        Assert.Equal("root", session.ActiveChannelId);
+
+        // Token mint failure for target channel preserves the active session.
+        await session.SetPushToTalkActiveAsync(true);
+        Assert.True(session.IsTransmitting);
+        MumboApiException ex = await Assert.ThrowsAsync<MumboApiException>(
+            () => session.JoinChannelAsync("forbidden"));
+        Assert.Equal(HttpStatusCode.Forbidden, ex.StatusCode);
+        Assert.Equal(["mint:forbidden"], ops);
+        Assert.Equal(VoiceConnectionState.Connected, session.VoiceState);
+        Assert.Equal("root", session.ActiveChannelId);
+        Assert.True(session.IsTransmitting);
+        Assert.Single(session.Participants);
+
+        // Switching to a different channel mints token first, disconnects old session, then connects.
+        ops.Clear();
+        await session.JoinChannelAsync("voice-test");
+        Assert.Equal(["mint:voice-test", "disconnect", "connect:voice-test"], ops);
+        Assert.Equal(VoiceConnectionState.Connected, session.VoiceState);
+        Assert.Equal("voice-test", session.ActiveChannelId);
+        Assert.Equal("voice-test", session.SelectedChannelId);
+        Assert.False(session.IsTransmitting);
+        Assert.Single(session.Participants);
+
+        // Re-joining while Reconnecting (not Connected) cleanly disconnects and reconnects.
+        ops.Clear();
+        transport.SetConnectionState(VoiceConnectionState.Reconnecting);
+        await session.JoinChannelAsync("voice-test");
+        Assert.Equal(["mint:voice-test", "disconnect", "connect:voice-test"], ops);
+        Assert.Equal(VoiceConnectionState.Connected, session.VoiceState);
+        Assert.Equal("voice-test", session.ActiveChannelId);
+
+        // Switching while Connecting to another channel cleanly disconnects and connects.
+        ops.Clear();
+        transport.SetConnectionState(VoiceConnectionState.Connecting);
+        await session.JoinChannelAsync("root");
+        Assert.Equal(["mint:root", "disconnect", "connect:root"], ops);
+        Assert.Equal(VoiceConnectionState.Connected, session.VoiceState);
+        Assert.Equal("root", session.ActiveChannelId);
+    }
+
+    [Fact]
+    public async Task NativeVoiceTransport_RapidSequentialChannelSwitchesAndFailurePaths()
+    {
+        var ops = new List<string>();
+        bool nativeConnected = false;
+        string? nativeChannel = null;
+        int destroyCount = 0;
+        bool failNextConnect = false;
+        nint fakeHandle = new(12345);
+
+        using var transport = new NativeVoiceTransport(
+            fakeHandle,
+            connectNative: (handle, tokenJson) =>
+            {
+                Assert.Equal(fakeHandle, handle);
+                if (failNextConnect)
+                {
+                    ops.Add("native:connect:fail");
+                    return -4;
+                }
+
+                if (nativeConnected)
+                {
+                    ops.Add("native:connect:already-connected");
+                    return -4;
+                }
+
+                using JsonDocument doc = JsonDocument.Parse(tokenJson);
+                string channelId = doc.RootElement.GetProperty("channel_id").GetString() ?? string.Empty;
+                nativeConnected = true;
+                nativeChannel = channelId;
+                ops.Add($"native:connect:{channelId}");
+                return 0;
+            },
+            disconnectNative: handle =>
+            {
+                Assert.Equal(fakeHandle, handle);
+                ops.Add("native:disconnect");
+                nativeConnected = false;
+                nativeChannel = null;
+                return 0;
+            },
+            destroyNative: handle =>
+            {
+                Assert.Equal(fakeHandle, handle);
+                destroyCount++;
+            });
+
+        int stateChangedEvents = 0;
+        bool reentrantReadSucceeded = false;
+        transport.StateChanged += (_, _) =>
+        {
+            stateChangedEvents++;
+            // Reading transport state inside StateChanged must not deadlock under _sync.
+            _ = transport.ConnectionState;
+            _ = transport.ActiveChannelId;
+            _ = transport.Participants;
+            _ = transport.IsTransmitting;
+            reentrantReadSucceeded = true;
+        };
+
+        // Rapid sequential switches across channels without manual DisconnectAsync.
+        string[] sequence = ["root", "voice-test", "music", "root", "voice-test", "lobby"];
+        foreach (string channel in sequence)
+        {
+            await transport.ConnectAsync(SampleToken(channel));
+            Assert.Equal(VoiceConnectionState.Connected, transport.ConnectionState);
+            Assert.Equal(channel, transport.ActiveChannelId);
+            Assert.Equal($"mumbo-{channel}", transport.ActiveRoomName);
+            Assert.Equal(channel, nativeChannel);
+            Assert.Single(transport.Participants);
+            Assert.Equal("alice", transport.Participants[0].Identity);
+            Assert.False(transport.IsTransmitting);
+            Assert.Equal(0, destroyCount);
+        }
+
+        Assert.Equal(
+            [
+                "native:connect:root",
+                "native:disconnect", "native:connect:voice-test",
+                "native:disconnect", "native:connect:music",
+                "native:disconnect", "native:connect:root",
+                "native:disconnect", "native:connect:voice-test",
+                "native:disconnect", "native:connect:lobby",
+            ],
+            ops);
+        Assert.True(reentrantReadSucceeded);
+        Assert.Equal(sequence.Length, stateChangedEvents);
+
+        // If native connect fails after disconnecting the active session, state resets cleanly
+        // and StateChanged is still raised outside _sync without leaking/destroying the handle.
+        failNextConnect = true;
+        int eventsBeforeFail = stateChangedEvents;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => transport.ConnectAsync(SampleToken("broken")));
+        Assert.Equal(VoiceConnectionState.Disconnected, transport.ConnectionState);
+        Assert.Null(transport.ActiveChannelId);
+        Assert.Null(transport.ActiveRoomName);
+        Assert.Empty(transport.Participants);
+        Assert.False(transport.IsTransmitting);
+        Assert.Equal(eventsBeforeFail + 1, stateChangedEvents);
+        Assert.Equal(0, destroyCount);
+
+        // Subsequent valid connect recovers cleanly on the same handle.
+        failNextConnect = false;
+        await transport.ConnectAsync(SampleToken("recovered"));
+        Assert.Equal(VoiceConnectionState.Connected, transport.ConnectionState);
+        Assert.Equal("recovered", transport.ActiveChannelId);
+        Assert.Single(transport.Participants);
+
+        transport.Dispose();
+        transport.Dispose();
+        Assert.Equal(1, destroyCount);
+
+        // Fallback branch also disconnects before switching channels when wrapping a strict transport.
+        var fallbackOps = new List<string>();
+        var strictFallback = new StrictVoiceTransport(fallbackOps);
+        using var fallbackWrapper = new NativeVoiceTransport(strictFallback);
+        await fallbackWrapper.ConnectAsync(SampleToken("root"));
+        await fallbackWrapper.SetTransmittingAsync(true);
+        await fallbackWrapper.ConnectAsync(SampleToken("voice-test"));
+        Assert.Equal(["connect:root", "disconnect", "connect:voice-test"], fallbackOps);
+        Assert.Equal(VoiceConnectionState.Connected, fallbackWrapper.ConnectionState);
+        Assert.Equal("voice-test", fallbackWrapper.ActiveChannelId);
+        Assert.False(fallbackWrapper.IsTransmitting);
+        Assert.Single(fallbackWrapper.Participants);
+
+        // Concurrent ConnectAsync calls serialize cleanly under _sync without deadlocks or AlreadyConnected.
+        int concurrentNativeConnected = 0;
+        int concurrentDestroyCount = 0;
+        using var concurrentTransport = new NativeVoiceTransport(
+            new nint(67890),
+            connectNative: (_, _) =>
+            {
+                if (Interlocked.Exchange(ref concurrentNativeConnected, 1) != 0)
+                {
+                    return -4;
+                }
+
+                return 0;
+            },
+            disconnectNative: _ =>
+            {
+                Volatile.Write(ref concurrentNativeConnected, 0);
+                return 0;
+            },
+            destroyNative: _ => Interlocked.Increment(ref concurrentDestroyCount));
+        Task[] concurrentTasks = Enumerable.Range(0, 16)
+            .Select(i => Task.Run(() => concurrentTransport.ConnectAsync(SampleToken($"ch-{i}"))))
+            .ToArray();
+        await Task.WhenAll(concurrentTasks);
+        Assert.Equal(VoiceConnectionState.Connected, concurrentTransport.ConnectionState);
+        Assert.Single(concurrentTransport.Participants);
+        Assert.Equal(1, Volatile.Read(ref concurrentNativeConnected));
+        concurrentTransport.Dispose();
+        Assert.Equal(1, concurrentDestroyCount);
+
+        // Real CreateDefault() transport (native libmumbo_voice when present, mock fallback otherwise)
+        // must switch rooms sequentially without throwing AlreadyConnected.
+        using var defaultTransport = NativeVoiceTransport.CreateDefault();
+        await defaultTransport.ConnectAsync(SampleToken("root"));
+        await defaultTransport.SetTransmittingAsync(true);
+        await defaultTransport.ConnectAsync(SampleToken("voice-test"));
+        Assert.Equal(VoiceConnectionState.Connected, defaultTransport.ConnectionState);
+        Assert.Equal("voice-test", defaultTransport.ActiveChannelId);
+        Assert.Equal("mumbo-voice-test", defaultTransport.ActiveRoomName);
+        Assert.False(defaultTransport.IsTransmitting);
+        Assert.Single(defaultTransport.Participants);
+        if (defaultTransport.IsUsingNativeBackend)
+        {
+            string? stateJson = defaultTransport.GetNativeStateJson();
+            Assert.NotNull(stateJson);
+            using JsonDocument stateDoc = JsonDocument.Parse(stateJson);
+            Assert.Equal("Connected", stateDoc.RootElement.GetProperty("state").GetString());
+            Assert.Equal("voice-test", stateDoc.RootElement.GetProperty("channel_id").GetString());
+            Assert.Equal("mumbo-voice-test", stateDoc.RootElement.GetProperty("room_name").GetString());
+            Assert.False(stateDoc.RootElement.GetProperty("transmitting").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, stateDoc.RootElement.GetProperty("last_error").ValueKind);
+        }
+
+        await defaultTransport.DisconnectAsync();
+    }
+
+    private static JoinTokenResponse SampleToken(string channelId) =>
+        new(
+            Url: "ws://127.0.0.1:7880",
+            Token: $"fake-jwt-{channelId}",
+            ChannelId: channelId,
+            RoomName: $"mumbo-{channelId}",
+            Identity: "alice",
+            DisplayName: "Alice",
+            ExpiresAt: "2026-12-25T00:00:00Z");
+
+    private sealed class StrictVoiceTransport(List<string> ops) : IVoiceTransport
+    {
+        private readonly List<ParticipantState> _participants = [];
+
+        public VoiceConnectionState ConnectionState { get; private set; } = VoiceConnectionState.Disconnected;
+
+        public string? ActiveChannelId { get; private set; }
+
+        public string? ActiveRoomName { get; private set; }
+
+        public bool IsMuted { get; private set; }
+
+        public bool IsDeafened { get; private set; }
+
+        public bool IsTransmitting { get; private set; }
+
+        public IReadOnlyList<ParticipantState> Participants => _participants.AsReadOnly();
+
+        public event EventHandler? StateChanged;
+
+        public void SetConnectionState(VoiceConnectionState state)
+        {
+            ConnectionState = state;
+            StateChanged?.Invoke(this, EventArgs.Empty);
+        }
+
+        public Task ConnectAsync(JoinTokenResponse token, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(token);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (ConnectionState != VoiceConnectionState.Disconnected)
+            {
+                throw new InvalidOperationException("AlreadyConnected");
+            }
+
+            ops.Add($"connect:{token.ChannelId}");
+            ConnectionState = VoiceConnectionState.Connected;
+            ActiveChannelId = token.ChannelId;
+            ActiveRoomName = token.RoomName;
+            _participants.Clear();
+            _participants.Add(new ParticipantState(
+                Identity: token.Identity,
+                DisplayName: token.DisplayName,
+                IsSpeaking: IsTransmitting && !IsMuted,
+                IsMuted: IsMuted,
+                IsDeafened: IsDeafened,
+                IsLocal: true));
+            StateChanged?.Invoke(this, EventArgs.Empty);
+            return Task.CompletedTask;
+        }
+
+        public Task DisconnectAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ops.Add("disconnect");
+            ConnectionState = VoiceConnectionState.Disconnected;
+            ActiveChannelId = null;
+            ActiveRoomName = null;
+            IsTransmitting = false;
+            _participants.Clear();
+            StateChanged?.Invoke(this, EventArgs.Empty);
+            return Task.CompletedTask;
+        }
+
+        public Task SetMutedAsync(bool muted, CancellationToken cancellationToken = default)
+        {
+            IsMuted = muted;
+            if (muted)
+            {
+                IsTransmitting = false;
+            }
+
+            StateChanged?.Invoke(this, EventArgs.Empty);
+            return Task.CompletedTask;
+        }
+
+        public Task SetDeafenedAsync(bool deafened, CancellationToken cancellationToken = default)
+        {
+            IsDeafened = deafened;
+            if (deafened)
+            {
+                IsMuted = true;
+                IsTransmitting = false;
+            }
+
+            StateChanged?.Invoke(this, EventArgs.Empty);
+            return Task.CompletedTask;
+        }
+
+        public Task SetTransmittingAsync(bool transmitting, CancellationToken cancellationToken = default)
+        {
+            IsTransmitting = transmitting && !IsMuted;
+            StateChanged?.Invoke(this, EventArgs.Empty);
+            return Task.CompletedTask;
+        }
+    }
+
     private static HttpResponseMessage JsonResponse<T>(HttpStatusCode statusCode, T payload) =>
         new(statusCode)
         {
