@@ -38,6 +38,8 @@ var (
 	ErrRPCTimeout = errors.New("livekit RPC timed out")
 	// ErrInvalidChannelSwitchTTL indicates a requested channel-switch token TTL is non-positive or exceeds 60s.
 	ErrInvalidChannelSwitchTTL = errors.New("channel switch token TTL must be between 1s and 60s")
+	// ErrPrivilegedChannelSwitchToken rejects Hidden/Agent/Recorder flags on short-lived channel-switch tokens.
+	ErrPrivilegedChannelSwitchToken = errors.New("channel switch token must not grant privileged flags")
 )
 
 // ChannelSwitchPayload is the JSON payload carried by PerformRpc("mumbo.channel.switch").
@@ -106,6 +108,9 @@ type ShortLivedTokenMinter interface {
 func (m *Minter) MintJoinTokenWithTTL(req TokenRequest, ttl time.Duration) (TokenResult, error) {
 	if ttl <= 0 || ttl > MaxChannelSwitchTokenTTL {
 		return TokenResult{}, fmt.Errorf("%w: got %s", ErrInvalidChannelSwitchTTL, ttl)
+	}
+	if req.Hidden || req.Agent || req.Recorder {
+		return TokenResult{}, ErrPrivilegedChannelSwitchToken
 	}
 	clone := *m
 	clone.ttl = ttl

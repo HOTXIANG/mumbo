@@ -103,7 +103,7 @@ In OSS `livekit-server` `v1.14.1` (`pkg/service/roommanager.go:949-955`), both `
 - When the SFU returns Twirp `Unimplemented` or OSS's `"not implemented"` stub error, the control plane falls back to **`RoomService.PerformRpc`** (fully implemented in OSS `v1.14.1`) with method **`mumbo.channel.switch`** (`move_mode: "rpc_switch"`).
 - The payload carries a freshly minted, **short-lived target-room JWT (TTL ≤ 60s)** without privileged flags (`hidden`, `agent`, `recorder`). Raw JWTs are strictly redacted from logs, event buffers, error messages, and MCP responses; only `request_id`, `target_channel_id`, and `destination_room` are audited.
 - On the client (`LiveKitVoiceTransport` / `MumboCore`), the handler verifies:
-  1. Server-originated RPC caller (`callerIdentity` matches LiveKit OSS's `requestId` or is empty; rejects local and remote participant identities).
+  1. Server-originated RPC caller (`callerIdentity` matches the non-empty UUID `requestId`; rejects empty `callerIdentity` to block hidden-participant spoofing as well as local and remote participant identities).
   2. Active `source_room` match, WebSocket scheme/origin match, `expires_at - issued_at <= 60s`, expiry window, and bounded `request_id` replay deduplication.
   3. **Generation isolation**: switching increments `connectionGeneration` and rejects stale room callbacks (`sourceRoom === room`) so disconnecting the old room never clobbers the new room's state, while preserving mute/deafen state and avoiding mic activation when muted/deafened.
   4. Configurable **`singlePeerConnection`** (`RoomOptions.singlePeerConnection`, default `true`) for low-latency reconnects on LiveKit OSS `>= 1.9.2`.
@@ -126,3 +126,39 @@ Both the control plane (`server/`) and clients expose native **Model Context Pro
 - **Clients**: Unified **Client MCP Debug Bridge** implemented in `core/crates/mumbo-core` (Rust + loopback HTTP + C-ABI FFI), `clients/apple` (`MumboClientMCPServer` + `Network.framework` loopback bridge + `MumboAppleMCP`), and `clients/web` (`MumboWebClientMCPBridge` + `MumboServerMCPClient`), with architecture contracts ready for Android, Linux, and Windows.
 
 See [`AI_NATIVE.md`](AI_NATIVE.md) and [`adr/0003-ai-native-mcp.md`](adr/0003-ai-native-mcp.md).
+
+---
+
+## 9. Application-Layer SFrame E2EE Architecture
+
+Mumbo supports optional **end-to-end encrypted voice channels** (`e2ee_enabled: true`) backed by LiveKit's relay-transparent **SFrame** encryption contract.
+
+### Zero-Knowledge Relay Boundary
+
+- Channels expose two read-only policy fields in `protocol/openapi.yaml` and the control plane API (`GET /api/v1/channels`, `GET /api/v1/channels/{id}`, `POST /api/v1/channels/{id}/token`):
+  - `e2ee_enabled` (`boolean`, default `false`)
+  - `e2ee_mode` (`none` | `sframe_shared_key` | `sframe_ratchet` reserved)
+- **The Mumbo control plane never accepts, stores, inspects, or logs plaintext E2EE room keys, passphrases, or safety numbers.** Strict JSON decoding (`DisallowUnknownFields`) rejects unexpected key fields on channel creation and token minting endpoints.
+- Client-to-client key exchange uses opaque `E2EEKeyEnvelope` structures (base64 ciphertext + `key_index` + `mode` + sender/recipient identities) exchanged out-of-band or over encrypted Data Channels.
+
+### Transport Layer (DTLS 1.3 PQ) vs. Application Layer (SFrame)
+
+- LiveKit `v1.14.1` OSS provides **DTLS 1.3 with `X25519MLKEM768`** post-quantum key exchange alongside TLS/SRTP for transport security between clients and the SFU.
+- **DTLS 1.3 PQ is complementary to, and must not be represented as a replacement for, application-layer SFrame E2EE.** Transport encryption protects media in transit to/from the SFU, whereas SFrame ensures the SFU itself cannot decrypt audio/video frames, Data Channels, or Data Tracks.
+
+### Cross-Platform SFrame Compatibility
+
+All official LiveKit SDKs share compatible SFrame frame formats and `keyIndex` semantics so encrypted channels can interoperate across native and web clients:
+
+| Platform | LiveKit SDK | SFrame Scope | Interop Contract |
+| --- | --- | --- | --- |
+| iOS / macOS (`clients/apple/`) | LiveKit Swift SDK | Media tracks, Data Channels, Data Tracks (`E2EEOptions`) | Shared `keyIndex` & `sframe_shared_key` (future `sframe_ratchet`) |
+| Android (`clients/android/`) | LiveKit Android SDK | Media tracks, Data Channels, Data Tracks | Same SFrame framing & `keyIndex` semantics |
+| Linux / Windows (`core/`, `clients/linux/`, `clients/windows/`) | LiveKit Rust SDK | Media tracks, Data Channels, Data Tracks | Same SFrame framing & `keyIndex` semantics |
+| Web (`clients/web/`) | LiveKit JS SDK | WebRTC Insertable Streams (Worker-backed SFrame) | Same SFrame framing & `keyIndex` semantics |
+
+### Fail-Closed Mutual Exclusion (Egress / Recording / AI Agents)
+
+- Server-side media consumers (LiveKit **Egress / Recording** and **AI Agents**) cannot decrypt SFrame E2EE payloads.
+- The control plane enforces a **Fail-Closed** guard: `POST /api/v1/admin/channels/{id}/token` rejects requests with `agent: true` or `recorder: true` on any channel where `e2ee_enabled=true`, returning **`409 Conflict`** with `error.code="e2ee_incompatible_grant"`.
+- Future Egress and Agent orchestration APIs must enforce the same check before dispatching jobs into encrypted channels.

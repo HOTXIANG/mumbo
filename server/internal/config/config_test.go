@@ -261,7 +261,7 @@ func TestLoadFromEnvAdminMountPathAndUIDir(t *testing.T) {
 		t.Fatalf("expected AdminUIDir /tmp/admin-dist, got %q", cfg.AdminUIDir)
 	}
 
-	for _, bad := range []string{"/", "admin", "/api", "/api/admin", "/mcp", "/mcp/ui", "/healthz", "/readyz", "/metrics", "/admin/../x", "/admin?x=1"} {
+	for _, bad := range []string{"/", "admin", "/api", "/api/admin", "/mcp", "/mcp/ui", "/healthz", "/readyz", "/metrics", "/admin/../x", "/admin?x=1", "/admin/%2fsub", "/admin%2e%2e/secret", "/admin//nested"} {
 		t.Setenv("MUMBO_ADMIN_MOUNT_PATH", bad)
 		if _, err := LoadFromEnv(); err == nil {
 			t.Fatalf("expected error for invalid MUMBO_ADMIN_MOUNT_PATH=%q", bad)

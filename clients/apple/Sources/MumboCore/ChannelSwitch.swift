@@ -230,18 +230,22 @@ public struct ChannelSwitchValidator: Sendable {
         remoteParticipantIdentities: Set<String>,
         now: Date = Date()
     ) throws -> ChannelSwitchCommand {
-        // LiveKit OSS v1.14.1 sets DataPacket.ParticipantIdentity = requestId for
-        // server-originated RoomService.PerformRpc (pkg/rtc/participant.go:5198-5209).
-        // Some servers/proxies leave callerIdentity empty. Reject any participant identity.
+        // LiveKit OSS v1.14.1 sets DataPacket.ParticipantIdentity = requestId (a UUID)
+        // for server-originated RoomService.PerformRpc (pkg/rtc/participant.go:5164,5198-5209).
+        // Hidden participants sending DataPacket_RpcRequest have ParticipantIdentity rewritten
+        // to "" by the SFU (pkg/rtc/participant.go:2946-2951), so empty callerIdentity MUST be rejected.
         let trimmedCaller = callerIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedRPCID = rpcRequestID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCaller.isEmpty,
+              !trimmedRPCID.isEmpty,
+              trimmedCaller == trimmedRPCID,
+              UUID(uuidString: trimmedRPCID) != nil else {
+            throw ChannelSwitchValidationError.untrustedCaller
+        }
         if let localIdentity, !localIdentity.isEmpty, trimmedCaller == localIdentity {
             throw ChannelSwitchValidationError.untrustedCaller
         }
-        if !trimmedCaller.isEmpty && remoteParticipantIdentities.contains(trimmedCaller) {
-            throw ChannelSwitchValidationError.untrustedCaller
-        }
-        if !trimmedCaller.isEmpty && (trimmedRPCID.isEmpty || trimmedCaller != trimmedRPCID) {
+        if remoteParticipantIdentities.contains(trimmedCaller) {
             throw ChannelSwitchValidationError.untrustedCaller
         }
 

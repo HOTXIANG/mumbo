@@ -78,6 +78,66 @@ pub struct ClientDebugEvent {
     pub data: Option<Value>,
 }
 
+/// Aggregated client media connection quality aligned with `protocol/openapi.yaml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaConnectionQuality {
+    #[default]
+    Unknown,
+    Excellent,
+    Good,
+    Poor,
+    Lost,
+}
+
+/// Coarse media transport type aligned with `protocol/openapi.yaml`.
+/// Never exposes raw candidate IPs, ports, TURN URLs, or credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaTransportType {
+    #[default]
+    Unknown,
+    Udp,
+    Tcp,
+    Turn,
+    Webtransport,
+}
+
+/// W3C ICE transport state (or `unknown`) aligned with `protocol/openapi.yaml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaICEState {
+    #[default]
+    Unknown,
+    New,
+    Checking,
+    Connected,
+    Completed,
+    Disconnected,
+    Failed,
+    Closed,
+}
+
+/// Standardized cross-platform client media QoS snapshot aligned with `protocol/openapi.yaml`.
+/// Contains only aggregated network metrics and coarse transport/ICE state enums.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaQoSSnapshot {
+    pub connection_quality: MediaConnectionQuality,
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
+    #[serde(default)]
+    pub jitter_ms: Option<f64>,
+    #[serde(default)]
+    pub packet_loss_ratio: Option<f64>,
+    #[serde(default)]
+    pub bitrate_kbps: Option<f64>,
+    #[serde(default)]
+    pub audio_codec: Option<String>,
+    pub transport_type: MediaTransportType,
+    pub ice_state: MediaICEState,
+    pub updated_at: String,
+}
+
 /// Snapshot of client session state exposed through `client_get_state` and `mumbo-client://state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientDebugState {
@@ -132,6 +192,7 @@ pub struct ClientMcpServer {
     channels: Vec<Channel>,
     participants: Vec<Participant>,
     events: Vec<ClientDebugEvent>,
+    media_qos: Option<MediaQoSSnapshot>,
     next_event_id: u64,
     handler: Box<dyn ClientActionHandler>,
 }
@@ -158,6 +219,7 @@ impl ClientMcpServer {
             channels: Vec::new(),
             participants: Vec::new(),
             events: Vec::new(),
+            media_qos: None,
             next_event_id: 1,
             handler,
         };
@@ -168,6 +230,17 @@ impl ClientMcpServer {
     /// Sets the advertised control-plane server URL for diagnostic state snapshots.
     pub fn set_server_url(&mut self, url: Option<String>) {
         self.server_url = url;
+    }
+
+    /// Updates the cached sanitized [`MediaQoSSnapshot`] served by `get_media_qos`
+    /// and `mumbo-client://media-qos`.
+    pub fn set_media_qos(&mut self, snapshot: Option<MediaQoSSnapshot>) {
+        self.media_qos = snapshot;
+    }
+
+    /// Returns the currently cached [`MediaQoSSnapshot`], if available.
+    pub fn media_qos(&self) -> Option<&MediaQoSSnapshot> {
+        self.media_qos.as_ref()
     }
 
     /// Returns a serializable snapshot of the current client debug state.
@@ -447,6 +520,7 @@ impl ClientMcpServer {
 
             "client_disconnect" => {
                 self.connection_state = VoiceConnectionState::Disconnected;
+                self.media_qos = None;
                 self.handler.on_disconnect();
                 self.record_event("disconnected", "voice transport disconnected", None);
                 Ok(serde_json::to_value(self.state_snapshot()).unwrap_or(Value::Null))
@@ -615,6 +689,12 @@ impl ClientMcpServer {
                 }
             }
 
+            "get_media_qos" => Ok(json!({
+                "available": self.media_qos.is_some(),
+                "connection_state": self.connection_state,
+                "qos": self.media_qos,
+            })),
+
             _ => return Err((ERR_METHOD_NOT_FOUND, format!("unknown tool: {name}"))),
         };
 
@@ -640,6 +720,11 @@ impl ClientMcpServer {
             "mumbo-client://events" => json!({
                 "count": self.events.len(),
                 "events": self.events,
+            }),
+            "mumbo-client://media-qos" => json!({
+                "available": self.media_qos.is_some(),
+                "connection_state": self.connection_state,
+                "qos": self.media_qos,
             }),
             _ => return Err((ERR_INVALID_PARAMS, format!("unknown resource: {uri}"))),
         };
@@ -786,6 +871,11 @@ fn tool_definitions() -> Value {
                     "talking_state": { "type": "string", "enum": ["passive", "talking"] }
                 }
             }
+        },
+        {
+            "name": "get_media_qos",
+            "description": "Read the client's standardized MediaQoSSnapshot (connection quality, RTT, jitter, packet loss ratio, bitrate, audio codec, transport type, ICE state, updated_at). Read-only, loopback/debug-only, and strictly redacted: never exposes candidate IPs, TURN credentials, or room JWTs.",
+            "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
         }
     ])
 }
@@ -795,7 +885,8 @@ fn resource_definitions() -> Value {
         { "uri": "mumbo-client://state", "name": "Client Session State", "mimeType": "application/json" },
         { "uri": "mumbo-client://channels", "name": "Client Channel Tree", "mimeType": "application/json" },
         { "uri": "mumbo-client://participants", "name": "Client Participants", "mimeType": "application/json" },
-        { "uri": "mumbo-client://events", "name": "Client Debug Events", "mimeType": "application/json" }
+        { "uri": "mumbo-client://events", "name": "Client Debug Events", "mimeType": "application/json" },
+        { "uri": "mumbo-client://media-qos", "name": "Client Media QoS", "mimeType": "application/json" }
     ])
 }
 
@@ -881,7 +972,21 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
         )
         .expect("tools/list");
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 11);
+
+        // Disconnected get_media_qos reports unavailable with null payload.
+        let qos_empty = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": { "name": "get_media_qos", "arguments": {} }
+            }),
+        )
+        .unwrap();
+        assert_eq!(qos_empty["result"]["structuredContent"]["available"], false);
+        assert!(qos_empty["result"]["structuredContent"]["qos"].is_null());
 
         // Sync channels and check tree.
         let sync = rpc(
@@ -988,6 +1093,36 @@ mod tests {
         .unwrap();
         assert!(!events.to_string().contains("secret-jwt-should-not-log"));
 
+        srv.set_media_qos(Some(MediaQoSSnapshot {
+            connection_quality: MediaConnectionQuality::Good,
+            rtt_ms: Some(24.5),
+            jitter_ms: Some(2.1),
+            packet_loss_ratio: Some(0.01),
+            bitrate_kbps: Some(48.0),
+            audio_codec: Some("audio/opus".to_string()),
+            transport_type: MediaTransportType::Turn,
+            ice_state: MediaICEState::Connected,
+            updated_at: "2026-12-24T16:00:00Z".to_string(),
+        }));
+        let qos_live = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": { "name": "get_media_qos", "arguments": {} }
+            }),
+        )
+        .unwrap();
+        let qos_structured = &qos_live["result"]["structuredContent"];
+        assert_eq!(qos_structured["available"], true);
+        assert_eq!(qos_structured["qos"]["transport_type"], "turn");
+        assert_eq!(qos_structured["qos"]["ice_state"], "connected");
+        assert_eq!(qos_structured["qos"]["connection_quality"], "good");
+        let qos_text = qos_live.to_string();
+        assert!(!qos_text.contains("secret-jwt-should-not-log"));
+        assert!(!qos_text.contains("127.0.0.1"));
+
         let disc = rpc(
             &mut srv,
             json!({
@@ -1000,6 +1135,20 @@ mod tests {
             disc["result"]["structuredContent"]["connection_state"]["status"],
             "disconnected"
         );
+        let qos_after_disc = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": { "name": "get_media_qos", "arguments": {} }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            qos_after_disc["result"]["structuredContent"]["available"],
+            false
+        );
 
         // Resources & prompts.
         let res_list = rpc(
@@ -1007,12 +1156,13 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 12, "method": "resources/list" }),
         )
         .unwrap();
-        assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 4);
+        assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 5);
         for uri in [
             "mumbo-client://state",
             "mumbo-client://channels",
             "mumbo-client://participants",
             "mumbo-client://events",
+            "mumbo-client://media-qos",
         ] {
             let rr = rpc(
                 &mut srv,

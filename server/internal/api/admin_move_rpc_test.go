@@ -171,13 +171,34 @@ func TestAdminMoveParticipantOSSRPCFallback(t *testing.T) {
 		t.Fatalf("audit hook leaked raw switch JWT: %s", string(auditJSON))
 	}
 
-	// 2. Client explicitly rejects switch -> 409 Conflict (never silent success).
-	mockRooms.rpcResp = `{"accepted":false,"error_code":"expired"}`
+	// 2. Client explicitly rejects switch -> 409 Conflict (sanitized error_code, never silent success).
+	mockRooms.rpcResp = `{"accepted":false,"error_code":"expired<script>!"}`
 	rec = doAdminRequest(t, h, http.MethodPost, "/api/v1/admin/rooms/mumbo-root/participants/alice/move", "mod-sess", "mod-csrf", map[string]any{
 		"target_channel_id": teamCh.ID,
 	})
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("rejected rpc switch: want 409, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "<script>") || !strings.Contains(rec.Body.String(), "expiredscript") {
+		t.Fatalf("expected sanitized error_code in response, got %s", rec.Body.String())
+	}
+
+	// 2b. Malformed non-empty JSON ack fails closed with 409 Conflict.
+	mockRooms.rpcResp = `{not-json`
+	rec = doAdminRequest(t, h, http.MethodPost, "/api/v1/admin/rooms/mumbo-root/participants/alice/move", "mod-sess", "mod-csrf", map[string]any{
+		"target_channel_id": teamCh.ID,
+	})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("malformed rpc ack: want 409, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 2c. Mismatched request_id on accepted=true ack fails closed with 409 Conflict.
+	mockRooms.rpcResp = `{"accepted":true,"request_id":"sw_wrong_id"}`
+	rec = doAdminRequest(t, h, http.MethodPost, "/api/v1/admin/rooms/mumbo-root/participants/alice/move", "mod-sess", "mod-csrf", map[string]any{
+		"target_channel_id": teamCh.ID,
+	})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("mismatched request_id ack: want 409, got %d (%s)", rec.Code, rec.Body.String())
 	}
 	mockRooms.rpcResp = ""
 

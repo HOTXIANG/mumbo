@@ -476,7 +476,7 @@ func isTwirpCode(err error, code twirp.ErrorCode) bool {
 }
 
 func isRetryableError(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isUnsupportedRPCError(err) {
 		return false
 	}
 	var twErr twirp.Error

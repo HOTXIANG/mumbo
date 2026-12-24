@@ -655,7 +655,7 @@ func (s *Server) handleAdminMoveParticipant(w http.ResponseWriter, r *http.Reque
 	defer cancel()
 	if err := s.rooms.MoveParticipant(ctx, roomName, identity, target.RoomName()); err != nil {
 		if errors.Is(err, livekit.ErrUnsupportedRPC) {
-			s.moveParticipantViaRPC(w, r, ctx, roomName, identity, target, reason)
+			s.moveParticipantViaRPC(w, r, roomName, identity, target, reason)
 			return
 		}
 		writeLiveKitModerationError(w, s.logger, "move", roomName, identity, err)

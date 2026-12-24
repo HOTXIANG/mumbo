@@ -15,10 +15,16 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 )
 
+const (
+	// channelSwitchRPCCallTimeout exceeds DefaultRPCTimeoutMs (5s) so LiveKit's
+	// response timeout reports cleanly without premature HTTP context cancellation.
+	channelSwitchRPCCallTimeout = 6 * time.Second
+	maxAckErrorCodeLen          = 48
+)
+
 func (s *Server) moveParticipantViaRPC(
 	w http.ResponseWriter,
 	r *http.Request,
-	ctx context.Context,
 	sourceRoom, identity string,
 	target channel.Channel,
 	reason string,
@@ -75,8 +81,10 @@ func (s *Server) moveParticipantViaRPC(
 		return
 	}
 
+	rpcCtx, cancel := context.WithTimeout(r.Context(), channelSwitchRPCCallTimeout)
+	defer cancel()
 	ackRaw, err := s.rooms.PerformRpc(
-		ctx,
+		rpcCtx,
 		sourceRoom,
 		identity,
 		livekit.ChannelSwitchRPCMethod,
@@ -154,19 +162,37 @@ func validateChannelSwitchAck(raw, expectedRequestID string) error {
 	}
 	var ack livekit.ChannelSwitchAck
 	if err := json.Unmarshal([]byte(trimmed), &ack); err != nil {
-		// Non-JSON non-empty acks are tolerated only when not explicitly reporting rejection.
-		return nil
+		return errors.New("client returned malformed channel switch acknowledgement")
+	}
+	if ack.RequestID != "" && ack.RequestID != expectedRequestID {
+		return errors.New("client channel switch acknowledgement request_id mismatch")
 	}
 	if !ack.Accepted {
-		if strings.TrimSpace(ack.ErrorCode) != "" {
-			return fmt.Errorf("client rejected channel switch (%s)", strings.TrimSpace(ack.ErrorCode))
-		}
-		if ack.RequestID != "" && ack.RequestID != expectedRequestID {
-			return errors.New("client rejected channel switch (request_id mismatch)")
+		if code := sanitizeAckErrorCode(ack.ErrorCode); code != "" {
+			return fmt.Errorf("client rejected channel switch (%s)", code)
 		}
 		return errors.New("client rejected channel switch")
 	}
 	return nil
+}
+
+func sanitizeAckErrorCode(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if len(trimmed) > maxAckErrorCodeLen {
+		trimmed = trimmed[:maxAckErrorCodeLen]
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for i := range len(trimmed) {
+		ch := trimmed[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' {
+			b.WriteByte(ch)
+		}
+	}
+	return b.String()
 }
 
 func writeChannelSwitchRPCError(

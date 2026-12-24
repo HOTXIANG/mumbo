@@ -47,12 +47,13 @@ final class ChannelSwitchTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_760_000_000)
         var validator = ChannelSwitchValidator()
 
-        // Valid LiveKit OSS v1.14.1 server-originated RPC (callerIdentity == rpcRequestID).
+        // Valid LiveKit OSS v1.14.1 server-originated RPC (callerIdentity == rpcRequestID, valid UUID).
+        let validRPCID = "11111111-1111-4111-8111-111111111111"
         let validPayload = makeCommandJSON(requestID: "sw_valid_1", issuedAt: now, ttl: 60)
         let cmd = try validator.validate(
             payload: validPayload,
-            callerIdentity: "rpc-uuid-1",
-            rpcRequestID: "rpc-uuid-1",
+            callerIdentity: validRPCID,
+            rpcRequestID: validRPCID,
             activeRoomName: "mumbo-root",
             activeServerURL: "ws://localhost:7880",
             localIdentity: "alice",
@@ -63,10 +64,11 @@ final class ChannelSwitchTests: XCTestCase {
         XCTAssertEqual(cmd.targetRoomName, "mumbo-team")
 
         // Duplicate request_id rejected (replay protection).
+        let dupRPCID = "22222222-2222-4222-8222-222222222222"
         XCTAssertThrowsError(try validator.validate(
             payload: validPayload,
-            callerIdentity: "rpc-uuid-2",
-            rpcRequestID: "rpc-uuid-2",
+            callerIdentity: dupRPCID,
+            rpcRequestID: dupRPCID,
             activeRoomName: "mumbo-root",
             activeServerURL: "ws://localhost:7880",
             localIdentity: "alice",
@@ -77,23 +79,11 @@ final class ChannelSwitchTests: XCTestCase {
             XCTAssertFalse(err.localizedDescription.contains(self.sentinelToken))
         }
 
-        // Empty callerIdentity allowed (proxy / alternate LiveKit version).
-        _ = try validator.validate(
-            payload: makeCommandJSON(requestID: "sw_valid_empty_caller", issuedAt: now, ttl: 30),
-            callerIdentity: "",
-            rpcRequestID: "rpc-uuid-3",
-            activeRoomName: "mumbo-root",
-            activeServerURL: "ws://localhost:7880",
-            localIdentity: "alice",
-            remoteParticipantIdentities: ["bob"],
-            now: now
-        )
-
-        // Peer participant spoofing rejected (even if matching rpcRequestID).
+        // Empty callerIdentity MUST be rejected (blocks hidden-participant spoofing in LiveKit OSS v1.14.1).
         XCTAssertThrowsError(try validator.validate(
-            payload: makeCommandJSON(requestID: "sw_spoof_1", issuedAt: now, ttl: 30),
-            callerIdentity: "bob",
-            rpcRequestID: "bob",
+            payload: makeCommandJSON(requestID: "sw_empty_caller", issuedAt: now, ttl: 30),
+            callerIdentity: "",
+            rpcRequestID: "33333333-3333-4333-8333-333333333333",
             activeRoomName: "mumbo-root",
             activeServerURL: "ws://localhost:7880",
             localIdentity: "alice",
@@ -103,11 +93,52 @@ final class ChannelSwitchTests: XCTestCase {
             XCTAssertEqual(err as? ChannelSwitchValidationError, .untrustedCaller)
         }
 
+        // Empty rpcRequestID and non-UUID callerIdentity == rpcRequestID MUST be rejected.
+        XCTAssertThrowsError(try validator.validate(
+            payload: makeCommandJSON(requestID: "sw_empty_rpc_id", issuedAt: now, ttl: 30),
+            callerIdentity: "",
+            rpcRequestID: "",
+            activeRoomName: "mumbo-root",
+            activeServerURL: "ws://localhost:7880",
+            localIdentity: "alice",
+            remoteParticipantIdentities: ["bob"],
+            now: now
+        )) { err in
+            XCTAssertEqual(err as? ChannelSwitchValidationError, .untrustedCaller)
+        }
+        XCTAssertThrowsError(try validator.validate(
+            payload: makeCommandJSON(requestID: "sw_non_uuid_caller", issuedAt: now, ttl: 30),
+            callerIdentity: "bob",
+            rpcRequestID: "bob",
+            activeRoomName: "mumbo-root",
+            activeServerURL: "ws://localhost:7880",
+            localIdentity: "alice",
+            remoteParticipantIdentities: [],
+            now: now
+        )) { err in
+            XCTAssertEqual(err as? ChannelSwitchValidationError, .untrustedCaller)
+        }
+
+        // Peer participant spoofing rejected even when identity is a valid UUID matching rpcRequestID.
+        let peerUUID = "44444444-4444-4444-8444-444444444444"
+        XCTAssertThrowsError(try validator.validate(
+            payload: makeCommandJSON(requestID: "sw_spoof_1", issuedAt: now, ttl: 30),
+            callerIdentity: peerUUID,
+            rpcRequestID: peerUUID,
+            activeRoomName: "mumbo-root",
+            activeServerURL: "ws://localhost:7880",
+            localIdentity: "alice",
+            remoteParticipantIdentities: [peerUUID],
+            now: now
+        )) { err in
+            XCTAssertEqual(err as? ChannelSwitchValidationError, .untrustedCaller)
+        }
+
         // Mismatched callerIdentity != rpcRequestID rejected.
         XCTAssertThrowsError(try validator.validate(
             payload: makeCommandJSON(requestID: "sw_spoof_2", issuedAt: now, ttl: 30),
             callerIdentity: "mallory",
-            rpcRequestID: "rpc-uuid-4",
+            rpcRequestID: "55555555-5555-4555-8555-555555555555",
             activeRoomName: "mumbo-root",
             activeServerURL: "ws://localhost:7880",
             localIdentity: "alice",
@@ -118,10 +149,11 @@ final class ChannelSwitchTests: XCTestCase {
         }
 
         // Expired command rejected.
+        let expRPCID = "66666666-6666-4666-8666-666666666666"
         XCTAssertThrowsError(try validator.validate(
             payload: makeCommandJSON(requestID: "sw_expired", issuedAt: now.addingTimeInterval(-120), ttl: 60),
-            callerIdentity: "rpc-uuid-5",
-            rpcRequestID: "rpc-uuid-5",
+            callerIdentity: expRPCID,
+            rpcRequestID: expRPCID,
             activeRoomName: "mumbo-root",
             activeServerURL: "ws://localhost:7880",
             localIdentity: "alice",
@@ -132,10 +164,11 @@ final class ChannelSwitchTests: XCTestCase {
         }
 
         // TTL > 60s rejected.
+        let ttlRPCID = "77777777-7777-4777-8777-777777777777"
         XCTAssertThrowsError(try validator.validate(
             payload: makeCommandJSON(requestID: "sw_ttl", issuedAt: now, ttl: 90),
-            callerIdentity: "rpc-uuid-6",
-            rpcRequestID: "rpc-uuid-6",
+            callerIdentity: ttlRPCID,
+            rpcRequestID: ttlRPCID,
             activeRoomName: "mumbo-root",
             activeServerURL: "ws://localhost:7880",
             localIdentity: "alice",
@@ -146,10 +179,11 @@ final class ChannelSwitchTests: XCTestCase {
         }
 
         // Source room mismatch rejected.
+        let roomRPCID = "88888888-8888-4888-8888-888888888888"
         XCTAssertThrowsError(try validator.validate(
             payload: makeCommandJSON(requestID: "sw_room", sourceRoom: "mumbo-other", issuedAt: now, ttl: 30),
-            callerIdentity: "rpc-uuid-7",
-            rpcRequestID: "rpc-uuid-7",
+            callerIdentity: roomRPCID,
+            rpcRequestID: roomRPCID,
             activeRoomName: "mumbo-root",
             activeServerURL: "ws://localhost:7880",
             localIdentity: "alice",
@@ -160,10 +194,11 @@ final class ChannelSwitchTests: XCTestCase {
         }
 
         // Untrusted URL origin & invalid scheme rejected.
+        let originRPCID = "99999999-9999-4999-8999-999999999999"
         XCTAssertThrowsError(try validator.validate(
             payload: makeCommandJSON(requestID: "sw_origin", url: "wss://evil.example.com", issuedAt: now, ttl: 30),
-            callerIdentity: "rpc-uuid-8",
-            rpcRequestID: "rpc-uuid-8",
+            callerIdentity: originRPCID,
+            rpcRequestID: originRPCID,
             activeRoomName: "mumbo-root",
             activeServerURL: "ws://localhost:7880",
             localIdentity: "alice",
@@ -173,10 +208,11 @@ final class ChannelSwitchTests: XCTestCase {
             XCTAssertEqual(err as? ChannelSwitchValidationError, .untrustedOrigin)
         }
 
+        let schemeRPCID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
         XCTAssertThrowsError(try validator.validate(
             payload: makeCommandJSON(requestID: "sw_scheme", url: "http://localhost:7880", issuedAt: now, ttl: 30),
-            callerIdentity: "rpc-uuid-9",
-            rpcRequestID: "rpc-uuid-9",
+            callerIdentity: schemeRPCID,
+            rpcRequestID: schemeRPCID,
             activeRoomName: "mumbo-root",
             activeServerURL: "ws://localhost:7880",
             localIdentity: "alice",
@@ -214,8 +250,8 @@ final class ChannelSwitchTests: XCTestCase {
         let switchPayload = makeCommandJSON(requestID: "sw_ctrl_1", issuedAt: now, ttl: 45)
         let ack = await transport.simulateIncomingChannelSwitchRPC(
             payload: switchPayload,
-            callerIdentity: "rpc-100",
-            rpcRequestID: "rpc-100",
+            callerIdentity: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            rpcRequestID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
             now: now
         )
         XCTAssertTrue(ack.accepted)
@@ -232,8 +268,8 @@ final class ChannelSwitchTests: XCTestCase {
         // Replayed command with old source_room is rejected as source_room_mismatch.
         let staleAck = await transport.simulateIncomingChannelSwitchRPC(
             payload: switchPayload,
-            callerIdentity: "rpc-101",
-            rpcRequestID: "rpc-101",
+            callerIdentity: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            rpcRequestID: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
             now: now
         )
         XCTAssertFalse(staleAck.accepted)
@@ -243,8 +279,8 @@ final class ChannelSwitchTests: XCTestCase {
         let dupPayload = makeCommandJSON(requestID: "sw_ctrl_1", sourceRoom: "mumbo-team", targetChannelID: "root", targetRoomName: "mumbo-root", issuedAt: now, ttl: 45)
         let dupAck = await transport.simulateIncomingChannelSwitchRPC(
             payload: dupPayload,
-            callerIdentity: "rpc-102",
-            rpcRequestID: "rpc-102",
+            callerIdentity: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+            rpcRequestID: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
             now: now
         )
         XCTAssertFalse(dupAck.accepted)

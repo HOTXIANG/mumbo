@@ -26,7 +26,10 @@ func TestTwirpRoomManagerPerformRpcAndOSSMoveFallback(t *testing.T) {
 		apiSecret = "super-secret-dev-key-at-least-32-bytes"
 	)
 
-	var rpcCalls atomic.Int32
+	var (
+		moveCalls atomic.Int32
+		rpcCalls  atomic.Int32
+	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hdr := r.Header.Get("Authorization")
@@ -51,6 +54,7 @@ func TestTwirpRoomManagerPerformRpcAndOSSMoveFallback(t *testing.T) {
 
 		switch r.URL.Path {
 		case "/twirp/livekit.RoomService/MoveParticipant":
+			moveCalls.Add(1)
 			// Simulate OSS livekit-server v1.14.1 returning plain errors.New("not implemented").
 			writeTwirpErr(twirp.Internal, "not implemented")
 
@@ -105,9 +109,12 @@ func TestTwirpRoomManagerPerformRpcAndOSSMoveFallback(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	// MoveParticipant maps OSS plain "not implemented" message to ErrUnsupportedRPC.
+	// MoveParticipant maps OSS plain "not implemented" message to ErrUnsupportedRPC without retrying.
 	if err := mgr.MoveParticipant(ctx, "mumbo-root", "alice", "mumbo-team"); !errors.Is(err, ErrUnsupportedRPC) {
 		t.Fatalf("expected ErrUnsupportedRPC for OSS 'not implemented', got %v", err)
+	}
+	if got := moveCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 MoveParticipant attempt on OSS 'not implemented', got %d", got)
 	}
 
 	// PerformRpc success with default timeout (0 -> DefaultRPCTimeoutMs).
@@ -203,6 +210,17 @@ func TestMintJoinTokenWithTTLAndPayloadRedaction(t *testing.T) {
 	}
 	if _, err := minter.MintJoinTokenWithTTL(TokenRequest{Identity: "alice", RoomName: "mumbo-team"}, 61*time.Second); !errors.Is(err, ErrInvalidChannelSwitchTTL) {
 		t.Fatalf("expected ErrInvalidChannelSwitchTTL for 61s, got %v", err)
+	}
+
+	// Reject privileged flags on short-lived channel switch tokens.
+	for _, tc := range []TokenRequest{
+		{Identity: "alice", RoomName: "mumbo-team", Hidden: true},
+		{Identity: "alice", RoomName: "mumbo-team", Agent: true},
+		{Identity: "alice", RoomName: "mumbo-team", Recorder: true},
+	} {
+		if _, err := minter.MintJoinTokenWithTTL(tc, 45*time.Second); !errors.Is(err, ErrPrivilegedChannelSwitchToken) {
+			t.Fatalf("expected ErrPrivilegedChannelSwitchToken for %+v, got %v", tc, err)
+		}
 	}
 
 	res, err := minter.MintJoinTokenWithTTL(TokenRequest{
