@@ -89,18 +89,83 @@ public enum MumboLogoVariant: String {
     case brightGlass = "TransparentLogoBrightGlass"
 }
 
+private final class MumboUIBundleToken {}
+
 public enum MumboAssets {
-    public static func loadLogoImage(_ variant: MumboLogoVariant) -> PlatformImage? {
-        guard let url = Bundle.module.url(forResource: variant.rawValue, withExtension: "png") else {
-            return nil
+    static let resourceBundleName = "MumboApple_MumboUI.bundle"
+
+    /// Candidate locations for `MumboApple_MumboUI.bundle` in priority order:
+    /// macOS `.app/Contents/Resources`, SwiftPM/flat root, and test/build outputs.
+    static func candidateResourceBundleURLs(
+        mainResourceURL: URL? = Bundle.main.resourceURL,
+        mainBundleURL: URL = Bundle.main.bundleURL,
+        mainExecutableURL: URL? = Bundle.main.executableURL,
+        classBundle: Bundle = Bundle(for: MumboUIBundleToken.self),
+        bundleName: String = resourceBundleName
+    ) -> [URL] {
+        var seen = Set<String>()
+        var candidates: [URL] = []
+
+        func append(_ url: URL?) {
+            guard let url else { return }
+            let key = url.standardizedFileURL.path
+            if seen.insert(key).inserted {
+                candidates.append(url)
+            }
         }
-        #if canImport(UIKit)
-        return UIImage(contentsOfFile: url.path)
-        #elseif canImport(AppKit)
-        return NSImage(contentsOf: url)
-        #else
+
+        append(mainResourceURL?.appendingPathComponent(bundleName))
+        append(mainBundleURL.appendingPathComponent(bundleName))
+        append(classBundle.resourceURL?.appendingPathComponent(bundleName))
+        append(classBundle.bundleURL.appendingPathComponent(bundleName))
+        append(
+            classBundle.bundleURL
+                .deletingLastPathComponent()
+                .appendingPathComponent(bundleName)
+        )
+        append(
+            mainExecutableURL?
+                .deletingLastPathComponent()
+                .appendingPathComponent(bundleName)
+        )
+        return candidates
+    }
+
+    static func resolveResourceBundle(
+        candidates: [URL] = candidateResourceBundleURLs()
+    ) -> Bundle? {
+        for candidate in candidates {
+            if let bundle = Bundle(url: candidate) {
+                return bundle
+            }
+        }
         return nil
-        #endif
+    }
+
+    static func loadLogoImage(
+        _ variant: MumboLogoVariant,
+        candidates: [URL]
+    ) -> PlatformImage? {
+        for candidate in candidates {
+            guard let bundle = Bundle(url: candidate),
+                  let url = bundle.url(forResource: variant.rawValue, withExtension: "png") else {
+                continue
+            }
+            #if canImport(UIKit)
+            if let image = UIImage(contentsOfFile: url.path) {
+                return image
+            }
+            #elseif canImport(AppKit)
+            if let image = NSImage(contentsOf: url) {
+                return image
+            }
+            #endif
+        }
+        return nil
+    }
+
+    public static func loadLogoImage(_ variant: MumboLogoVariant) -> PlatformImage? {
+        loadLogoImage(variant, candidates: candidateResourceBundleURLs())
     }
 }
 
