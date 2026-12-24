@@ -213,86 +213,110 @@ public struct E2EESettingsSheet: View {
         }
     }
 
-    private func decodeSecretInput() -> Data? {
+    private func decodeSecretBytes() -> [UInt8]? {
         localValidationError = nil
         let trimmed = secretInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return nil
         }
         if selectedMode == .sframeSharedKey {
-            return Data(trimmed.utf8)
+            return Array(trimmed.utf8)
         }
         switch rawKeyEncoding {
         case .hex:
-            guard let data = Self.decodeHex(trimmed) else {
+            guard var data = Self.decodeHex(trimmed) else {
                 localValidationError = "Invalid hex key. Provide an even number of hexadecimal characters."
                 return nil
             }
-            return data
+            defer { MumboE2EEKeyMaterial.secureZero(&data) }
+            return [UInt8](data)
         case .base64:
-            guard let data = Data(base64Encoded: trimmed), !data.isEmpty else {
+            guard var data = Data(base64Encoded: trimmed), !data.isEmpty else {
                 localValidationError = "Invalid Base64 key material."
                 return nil
             }
-            return data
+            defer { MumboE2EEKeyMaterial.secureZero(&data) }
+            return [UInt8](data)
         }
     }
 
     private func configure() {
         let hadInput = !secretInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        guard let decoded = decodeSecretInput() else {
-            if hadInput {
-                return
-            }
-            wipeSecretInput()
-            isWorking = true
-            let mode = selectedMode
-            let idx = keyIndex
-            Task {
-                defer { isWorking = false }
-                _ = await store.configureE2EE(
-                    mode: mode,
-                    passphraseOrKeyData: nil,
-                    keyIndex: idx
-                )
-            }
+        var rawBytes = decodeSecretBytes()
+        wipeSecretInput()
+        if hadInput && rawBytes == nil {
             return
         }
-        wipeSecretInput()
-        isWorking = true
         let mode = selectedMode
         let idx = keyIndex
-        Task {
-            var mutableCopy = decoded
+        let config = MumboE2EEConfiguration.forMode(mode)
+        var initialKey: MumboE2EEKeyMaterial?
+        if rawBytes != nil {
             defer {
-                MumboE2EEKeyMaterial.secureZero(&mutableCopy)
+                if rawBytes != nil {
+                    var toWipe = rawBytes!
+                    rawBytes = nil
+                    MumboE2EEKeyMaterial.secureZero(&toWipe)
+                }
+            }
+            let required = config.minimumKeyByteCount
+            guard rawBytes!.count >= required else {
+                localValidationError = config.keyDerivationAlgorithm == .pbkdf2
+                    ? "Passphrase must be at least \(required) UTF-8 bytes."
+                    : "Raw HKDF key must be at least \(required) bytes."
+                return
+            }
+            do {
+                initialKey = try MumboE2EEKeyMaterial(
+                    keyBytes: rawBytes!,
+                    keyIndex: idx,
+                    epoch: 0,
+                    mode: config.mode,
+                    keyRingSize: config.keyRingSize
+                )
+            } catch {
+                localValidationError = error.localizedDescription
+                return
+            }
+        }
+        isWorking = true
+        Task {
+            defer {
+                initialKey?.zeroize()
                 isWorking = false
             }
-            _ = await store.configureE2EE(
-                mode: mode,
-                passphraseOrKeyData: mutableCopy,
-                keyIndex: idx
-            )
+            _ = await store.configureE2EE(config, initialKey: initialKey)
         }
     }
 
     private func rotate() {
-        guard let decoded = decodeSecretInput() else {
+        guard var rawBytes = decodeSecretBytes() else {
             if localValidationError == nil {
                 localValidationError = "Enter a passphrase or raw key before rotating."
             }
             return
         }
         wipeSecretInput()
-        isWorking = true
+        let required = store.e2eeStatus.enabled
+            ? MumboE2EEConfiguration.forMode(store.e2eeStatus.mode).minimumKeyByteCount
+            : MumboE2EEConfiguration.forMode(selectedMode).minimumKeyByteCount
+        guard rawBytes.count >= required else {
+            MumboE2EEKeyMaterial.secureZero(&rawBytes)
+            localValidationError = (selectedMode == .sframeSharedKey)
+                ? "Passphrase must be at least \(required) UTF-8 bytes."
+                : "Raw HKDF key must be at least \(required) bytes."
+            return
+        }
         let idx = keyIndex
+        let box = OneShotSecretBuffer(rawBytes)
+        MumboE2EEKeyMaterial.secureZero(&rawBytes)
+        isWorking = true
         Task {
-            var mutableCopy = decoded
             defer {
-                MumboE2EEKeyMaterial.secureZero(&mutableCopy)
+                box.zeroize()
                 isWorking = false
             }
-            _ = await store.rotateE2EEKey(keyData: mutableCopy, keyIndex: idx)
+            _ = await store.rotateE2EEKey(keyData: box.takeAsData(), keyIndex: idx)
         }
     }
 
@@ -331,5 +355,28 @@ public struct E2EESettingsSheet: View {
             idx = next
         }
         return Data(bytes)
+    }
+}
+
+/// Single-owner transient byte buffer wiped deterministically via `memset_s`.
+private final class OneShotSecretBuffer: @unchecked Sendable {
+    private var bytes: [UInt8]
+
+    init(_ bytes: [UInt8]) {
+        self.bytes = bytes
+    }
+
+    func takeAsData() -> Data {
+        defer { zeroize() }
+        return Data(bytes)
+    }
+
+    func zeroize() {
+        MumboE2EEKeyMaterial.secureZero(&bytes)
+        bytes.removeAll(keepingCapacity: false)
+    }
+
+    deinit {
+        zeroize()
     }
 }

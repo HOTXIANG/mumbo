@@ -23,6 +23,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public private(set) var connectionState: VoiceConnectionState = .disconnected {
         didSet { onStateChange?() }
     }
+    public private(set) var mediaPlaneState: MediaPlaneState = .disconnected {
+        didSet { onStateChange?() }
+    }
+    public private(set) var lastDisconnectReason: MumboDisconnectReason?
     public private(set) var isMuted: Bool = false
     public private(set) var isDeafened: Bool = false
     public private(set) var localAudioLevel: Float = 0.0
@@ -65,6 +69,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public var onStateChange: (() -> Void)?
     public var onMediaStateChange: (() -> Void)?
     public var onRecordingStateChange: ((Bool) -> Void)?
+    public var onSDKReconnecting: (() -> Void)?
+    public var onSDKReconnected: (() -> Void)?
+    public var onDisconnectedWithReason: ((MumboDisconnectReason) -> Void)?
     public var onChatMessageReceived: ((MumboChatMessage) -> Void)?
     public var onChannelSwitchRequested: ((ChannelSwitchCommand) -> Void)?
     public var onTextStreamReceived: ((MumboTextMessage) -> Void)?
@@ -315,6 +322,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         self.remoteVideoTracks = []
         self.participants = []
         self.localAudioLevel = 0.0
+        self.lastDisconnectReason = nil
+        self.mediaPlaneState = .connecting
         self.connectionState = .connecting(roomName: joinToken.roomName)
 
         if let previousRoom {
@@ -398,6 +407,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 return
             }
 
+            mediaPlaneState = .connected
             connectionState = .connected(roomName: joinToken.roomName)
             setRecordingState(newRoom.isRecording)
             if effectiveE2EE.enabled {
@@ -453,6 +463,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             self.activeRoomName = ""
             self.activeServerURL = ""
             let mappedError = Self.mapMicrophoneErrorIfNeeded(error)
+            lastDisconnectReason = Self.classifyDisconnectError(error)
+            mediaPlaneState = .disconnected
             connectionState = .failed(mappedError.localizedDescription)
             throw mappedError
         }
@@ -509,6 +521,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
 
         if expectedGeneration == connectionGeneration {
+            lastDisconnectReason = .userInitiated
+            mediaPlaneState = .disconnected
             connectionState = .disconnected
             onMediaStateChange?()
         }
@@ -534,9 +548,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             guard !initialKey.isZeroized else {
                 throw MumboE2EEError.keyZeroized
             }
-            guard initialKey.keyByteCount >= normalized.keySize.byteCount else {
+            guard initialKey.keyByteCount >= normalized.minimumKeyByteCount else {
                 throw MumboE2EEError.invalidKeyLength(
-                    expectedMinimum: normalized.keySize.byteCount,
+                    expectedMinimum: normalized.minimumKeyByteCount,
                     actual: initialKey.keyByteCount
                 )
             }
@@ -569,7 +583,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         guard config.enabled else {
             throw MumboE2EEError.notEnabled
         }
-        let requiredBytes = config.keySize.byteCount
+        let requiredBytes = config.minimumKeyByteCount
         guard keyData.count >= requiredBytes else {
             throw MumboE2EEError.invalidKeyLength(expectedMinimum: requiredBytes, actual: keyData.count)
         }
@@ -2168,12 +2182,101 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         locallyMutedParticipantIDs.removeAll()
         clearE2EEKeysSync()
 
+        let reason = Self.classifyDisconnectReason(error)
+        lastDisconnectReason = reason
+        mediaPlaneState = .disconnected
         if let error {
-            connectionState = .failed(error.localizedDescription)
+            connectionState = .failed(reason.userFacingMessage ?? error.localizedDescription)
         } else {
             connectionState = .disconnected
         }
         onMediaStateChange?()
+        onDisconnectedWithReason?(reason)
+    }
+
+    fileprivate func handleRoomIsReconnecting(sourceRoom: Room?) {
+        // Generation isolation: ignore reconnect callbacks from superseded rooms.
+        guard let room, let sourceRoom, sourceRoom === room else { return }
+        guard mediaPlaneState != .sdkReconnecting else { return }
+        mediaPlaneState = .sdkReconnecting
+        onSDKReconnecting?()
+        onMediaStateChange?()
+    }
+
+    fileprivate func handleRoomDidReconnect(sourceRoom: Room?) {
+        // Generation isolation: ignore reconnect callbacks from superseded rooms.
+        guard let room, let sourceRoom, sourceRoom === room else { return }
+        mediaPlaneState = .connected
+        onSDKReconnected?()
+        rebuildParticipants()
+    }
+
+    static func classifyDisconnectReason(_ error: LiveKitError?) -> MumboDisconnectReason {
+        guard let error else { return .userInitiated }
+        switch error.type {
+        case .cancelled:
+            return .userInitiated
+        case .duplicateIdentity:
+            return .duplicateIdentityRejected
+        case .participantRemoved, .roomDeleted:
+            return .kicked
+        case .serverShutdown:
+            return .serverUnavailable
+        case .serverPingTimedOut, .timedOut:
+            return .transportTimeout
+        case .network, .webRTC:
+            return .networkLoss
+        case .failedToParseUrl, .invalidParameter, .failedToConvertData:
+            return .invalidConfiguration
+        case .insufficientPermissions, .validation:
+            return classifyDisconnectMessage(error.localizedDescription, fallback: .invalidConfiguration)
+        default:
+            return classifyDisconnectMessage(error.localizedDescription, fallback: .unexpectedClose(message: "LiveKit disconnect (\(error.type))"))
+        }
+    }
+
+    static func classifyDisconnectError(_ error: Error) -> MumboDisconnectReason {
+        if let lkError = error as? LiveKitError {
+            return classifyDisconnectReason(lkError)
+        }
+        if let apiError = error as? MumboAPIError,
+           case let .httpError(statusCode, code, message) = apiError {
+            return MumboDisconnectReason.classifyControlPlaneError(
+                statusCode: statusCode,
+                code: code,
+                message: message
+            )
+        }
+        return classifyDisconnectMessage(
+            error.localizedDescription,
+            fallback: .unexpectedClose(message: "connection failed")
+        )
+    }
+
+    private static func classifyDisconnectMessage(
+        _ rawMessage: String,
+        fallback: MumboDisconnectReason
+    ) -> MumboDisconnectReason {
+        let lower = rawMessage.lowercased()
+        if lower.contains("duplicate") || lower.contains("identity_in_use") || lower.contains("identity in use") || lower.contains("409") {
+            return .duplicateIdentityRejected
+        }
+        if lower.contains("expired") || lower.contains("revoked") || lower.contains("unauthorized") || lower.contains("invalid token") || lower.contains("401") {
+            return .tokenExpiredOrRevoked
+        }
+        if lower.contains("full") || lower.contains("max participants") || lower.contains("max_users") {
+            return .channelFull
+        }
+        if lower.contains("kicked") || lower.contains("removed") {
+            return .kicked
+        }
+        if lower.contains("timeout") || lower.contains("timed out") {
+            return .transportTimeout
+        }
+        if lower.contains("network") || lower.contains("offline") || lower.contains("connection reset") {
+            return .networkLoss
+        }
+        return fallback
     }
 
     private func handleIncomingChannelSwitchRPC(
@@ -2878,6 +2981,18 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
     func room(_ room: Room, didUpdateIsRecording isRecording: Bool) {
         Task { @MainActor [weak self, weak sourceRoom = room] in
             self?.owner?.handleRoomDidUpdateIsRecording(sourceRoom: sourceRoom, isRecording: isRecording)
+        }
+    }
+
+    func roomIsReconnecting(_ room: Room) {
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleRoomIsReconnecting(sourceRoom: sourceRoom)
+        }
+    }
+
+    func roomDidReconnect(_ room: Room) {
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleRoomDidReconnect(sourceRoom: sourceRoom)
         }
     }
 

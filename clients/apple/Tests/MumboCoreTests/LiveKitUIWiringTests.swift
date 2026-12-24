@@ -127,6 +127,44 @@ final class LiveKitUIWiringTests: XCTestCase {
         XCTAssertFalse(transport.hasRetainedE2EEKeyMaterial)
     }
 
+    func testE2EEPBKDF2Accepts16To31BytePassphraseWhileHKDFRequires32Bytes() async throws {
+        let transport = MockVoiceTransport()
+        let (store, suite) = makeStore(transport: transport)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let passphrase20 = "1234567890abcdefghij" // 20 bytes (16..31)
+        XCTAssertEqual(passphrase20.utf8.count, 20)
+        let okConfigure = await store.configureE2EE(
+            mode: .sframeSharedKey,
+            passphraseOrKeyData: Data(passphrase20.utf8),
+            keyIndex: 1
+        )
+        XCTAssertTrue(okConfigure)
+        try await transport.connect(using: makeJoinToken(e2eeEnabled: true, e2eeMode: .sframeSharedKey))
+        XCTAssertEqual(store.e2eeStatus.state, .active)
+
+        let rotatedPassphrase24 = "rotate-passphrase-24byte" // 24 bytes (16..31)
+        XCTAssertEqual(rotatedPassphrase24.utf8.count, 24)
+        let okRotate = await store.rotateE2EEKey(keyData: Data(rotatedPassphrase24.utf8), keyIndex: 3)
+        XCTAssertTrue(okRotate)
+        XCTAssertEqual(store.e2eeStatus.keyIndex, 3)
+        XCTAssertEqual(store.e2eeStatus.epoch, 1)
+
+        // HKDF (sframe_ratchet, 256-bit) must still reject 20-byte keys.
+        let hkdfShort = await store.configureE2EE(
+            mode: .sframeRatchet,
+            passphraseOrKeyData: Data(repeating: 0x11, count: 20),
+            keyIndex: 0
+        )
+        XCTAssertFalse(hkdfShort)
+        XCTAssertEqual(store.e2eeStatus.errorCode, "invalid_key_length")
+
+        // Verify secureZero zeroes Data bytes in place.
+        var sensitive = Data("0123456789abcdef".utf8)
+        MumboE2EEKeyMaterial.secureZero(&sensitive)
+        XCTAssertTrue(sensitive.allSatisfy { $0 == 0 })
+    }
+
     func testE2EEShortPassphraseAnd409ConflictCodes() async {
         let transport = MockVoiceTransport()
         let (store, suite) = makeStore(transport: transport)

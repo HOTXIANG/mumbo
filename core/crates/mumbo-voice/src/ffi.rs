@@ -11,7 +11,8 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AudioQoSStats, ParticipantState, VoiceConnectionState, VoiceJoinParams, VoiceMediaOptions,
+    AudioQoSStats, ParticipantState, VadConfig, VoiceConnectionState, VoiceJoinParams,
+    VoiceMediaOptions,
 };
 
 #[cfg(not(feature = "livekit"))]
@@ -61,6 +62,8 @@ struct FfiStateSnapshot {
     muted: bool,
     deafened: bool,
     transmitting: bool,
+    ptt_active: bool,
+    vad_config: VadConfig,
     room_name: Option<String>,
     channel_id: Option<String>,
     identity: Option<String>,
@@ -76,6 +79,8 @@ struct VoiceSession {
     #[cfg(not(feature = "livekit"))]
     transport: Box<dyn VoiceTransport>,
     transmitting: bool,
+    ptt_active: bool,
+    vad_config: VadConfig,
     active_room: Option<String>,
     active_channel_id: Option<String>,
     active_identity: Option<String>,
@@ -89,6 +94,8 @@ impl VoiceSession {
             backend: "mock",
             transport: Box::new(MockVoiceTransport::new()),
             transmitting: false,
+            ptt_active: false,
+            vad_config: VadConfig::default(),
             active_room: None,
             active_channel_id: None,
             active_identity: None,
@@ -105,6 +112,8 @@ impl VoiceSession {
                 runtime_handle,
             ),
             transmitting: false,
+            ptt_active: false,
+            vad_config: VadConfig::default(),
             active_room: None,
             active_channel_id: None,
             active_identity: None,
@@ -126,6 +135,8 @@ impl VoiceSession {
             muted: options.muted,
             deafened: options.deafened,
             transmitting,
+            ptt_active: self.ptt_active,
+            vad_config: self.vad_config,
             room_name: self.active_room.clone(),
             channel_id: self.active_channel_id.clone(),
             identity: self.active_identity.clone(),
@@ -254,6 +265,7 @@ pub unsafe extern "C" fn mumbo_voice_connect(
             session.active_channel_id = Some(channel_id);
             session.active_identity = Some(identity);
             session.transmitting = false;
+            session.ptt_active = false;
             session.last_error = None;
             MUMBO_VOICE_OK
         }
@@ -283,6 +295,7 @@ pub unsafe extern "C" fn mumbo_voice_disconnect(handle: *mut MumboVoiceHandle) -
     match session.transport.disconnect() {
         Ok(()) => {
             session.transmitting = false;
+            session.ptt_active = false;
             session.active_room = None;
             session.active_channel_id = None;
             session.active_identity = None;
@@ -316,6 +329,7 @@ pub unsafe extern "C" fn mumbo_voice_set_muted(handle: *mut MumboVoiceHandle, mu
         Ok(()) => {
             if muted {
                 session.transmitting = false;
+                session.ptt_active = false;
             }
             session.last_error = None;
             MUMBO_VOICE_OK
@@ -350,6 +364,7 @@ pub unsafe extern "C" fn mumbo_voice_set_deafened(
         Ok(()) => {
             if deafened {
                 session.transmitting = false;
+                session.ptt_active = false;
             }
             session.last_error = None;
             MUMBO_VOICE_OK
@@ -408,6 +423,101 @@ pub unsafe extern "C" fn mumbo_voice_set_transmitting(
         session.last_error = None;
         MUMBO_VOICE_OK
     }
+}
+
+/// Updates the dual-threshold VAD hysteresis configuration on `handle`.
+/// Non-finite and out-of-range parameters are safely clamped.
+/// Returns `0` on success.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_set_vad_config(
+    handle: *mut MumboVoiceHandle,
+    lower_threshold: f32,
+    upper_threshold: f32,
+    hold_duration_ms: f64,
+    min_attack_frames: u32,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        let config = VadConfig::new(
+            lower_threshold,
+            upper_threshold,
+            hold_duration_ms,
+            min_attack_frames,
+        );
+        session.vad_config = config;
+        #[cfg(feature = "livekit")]
+        session.transport.set_vad_config(config);
+        session.last_error = None;
+        MUMBO_VOICE_OK
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Updates Push-to-Talk active state on `handle`, enforcing `deafened => muted`
+/// and preventing transmission when disconnected or muted.
+/// Returns `0` on success.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_set_ptt_active(
+    handle: *mut MumboVoiceHandle,
+    active: bool,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+
+        #[cfg(feature = "livekit")]
+        {
+            match session.transport.set_ptt_active(active) {
+                Ok(()) => {
+                    let options = session.transport.media_options();
+                    session.ptt_active = active && !options.muted && !options.deafened;
+                    session.transmitting = session.transport.is_transmitting();
+                    session.last_error = None;
+                    MUMBO_VOICE_OK
+                }
+                Err(err) => {
+                    session.last_error = Some(err.to_string());
+                    MUMBO_VOICE_ERR_TRANSPORT
+                }
+            }
+        }
+
+        #[cfg(not(feature = "livekit"))]
+        {
+            if !matches!(session.transport.state(), VoiceConnectionState::Connected) {
+                session.last_error = Some("voice transport is not connected".to_string());
+                return MUMBO_VOICE_ERR_TRANSPORT;
+            }
+            let options = session.transport.media_options();
+            let effective = active && !options.muted && !options.deafened;
+            session.ptt_active = effective;
+            session.transmitting = effective;
+            session.last_error = None;
+            MUMBO_VOICE_OK
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
 }
 
 /// Returns a heap-allocated NUL-terminated JSON snapshot of the current session
@@ -489,6 +599,14 @@ mod tests {
             );
             assert_eq!(
                 mumbo_voice_set_transmitting(ptr::null_mut(), true),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_set_vad_config(ptr::null_mut(), 0.1, 0.3, 250.0, 2),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_set_ptt_active(ptr::null_mut(), true),
                 MUMBO_VOICE_ERR_NULL
             );
             assert!(mumbo_voice_state_json(ptr::null_mut()).is_null());
@@ -590,11 +708,52 @@ mod tests {
             assert_eq!(state["deafened"], true);
             assert_eq!(state["muted"], true);
 
+            // PTT cannot transmit while deafened.
+            assert_eq!(mumbo_voice_set_ptt_active(handle, true), MUMBO_VOICE_OK);
+            let state = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(state["ptt_active"], false);
+            assert_eq!(state["transmitting"], false);
+
+            // Undeafen + unmute enables PTT toggle.
+            assert_eq!(mumbo_voice_set_deafened(handle, false), MUMBO_VOICE_OK);
+            assert_eq!(mumbo_voice_set_muted(handle, false), MUMBO_VOICE_OK);
+            assert_eq!(mumbo_voice_set_ptt_active(handle, true), MUMBO_VOICE_OK);
+            let state = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(state["ptt_active"], true);
+            assert_eq!(state["transmitting"], true);
+
+            assert_eq!(mumbo_voice_set_ptt_active(handle, false), MUMBO_VOICE_OK);
+            let state = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(state["ptt_active"], false);
+            assert_eq!(state["transmitting"], false);
+
+            // VAD config clamps non-finite/inverted values safely.
+            assert_eq!(
+                mumbo_voice_set_vad_config(handle, 0.8, 0.2, -50.0, 0),
+                MUMBO_VOICE_OK
+            );
+            let state = read_and_free(mumbo_voice_state_json(handle));
+            assert!((state["vad_config"]["lower_threshold"].as_f64().unwrap() - 0.8).abs() < 1e-5);
+            assert!((state["vad_config"]["upper_threshold"].as_f64().unwrap() - 0.8).abs() < 1e-5);
+            assert_eq!(state["vad_config"]["hold_duration_ms"], 0.0);
+            assert_eq!(state["vad_config"]["min_attack_frames"], 1);
+
+            assert_eq!(
+                mumbo_voice_set_vad_config(handle, f32::NAN, f32::INFINITY, f64::NAN, 3),
+                MUMBO_VOICE_OK
+            );
+            let state = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(state["vad_config"]["lower_threshold"], 0.0);
+            assert_eq!(state["vad_config"]["upper_threshold"], 1.0);
+            assert_eq!(state["vad_config"]["hold_duration_ms"], 0.0);
+            assert_eq!(state["vad_config"]["min_attack_frames"], 3);
+
             // Disconnect resets active room and transmitting.
             assert_eq!(mumbo_voice_disconnect(handle), MUMBO_VOICE_OK);
             let state = read_and_free(mumbo_voice_state_json(handle));
             assert_eq!(state["state"], "Disconnected");
             assert_eq!(state["transmitting"], false);
+            assert_eq!(state["ptt_active"], false);
             assert!(state["room_name"].is_null());
 
             mumbo_voice_destroy(handle);

@@ -216,6 +216,8 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var serverParticipants: [PresenceParticipant] = []
     @Published public private(set) var activeChannelID: String?
     @Published public private(set) var connectionState: VoiceConnectionState = .disconnected
+    @Published public private(set) var controlPlaneState: ControlPlaneState = .disconnected
+    @Published public private(set) var mediaPlaneState: MediaPlaneState = .disconnected
     @Published public private(set) var liveParticipants: [MumboParticipant] = []
     @Published public private(set) var localAudioLevel: Float = 0.0
     @Published public private(set) var inputDevices: [MumboAudioDevice] = []
@@ -229,6 +231,8 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var byteStreamsByChannel: [String: [MumboByteStreamMessage]] = [:]
     @Published public private(set) var byteTransferProgress: [MumboByteTransferProgress] = []
     @Published public private(set) var seenMessageIDsByChannel: [String: Set<String>] = [:]
+    private var seenTextStreamKeysByChannel: [String: Set<String>] = [:]
+    private var mediaOperationGeneration: UInt64 = 0
     @Published public private(set) var e2eeStatus: MumboE2EEStatus = .disabled
     @Published public private(set) var channelMediaACL: ChannelMediaACL = .audioOnly
     @Published public private(set) var isScreenShareEnabled: Bool = false
@@ -263,6 +267,21 @@ public final class MumboSessionStore: ObservableObject {
         activeBookmark != nil && serverInfo != nil
     }
 
+    public var isVoiceActive: Bool {
+        mediaPlaneState.isVoiceActive
+    }
+
+    public var isFullyConnected: Bool {
+        controlPlaneState == .connected && mediaPlaneState == .connected
+    }
+
+    public var connectionHealth: DualPlaneConnectionHealth {
+        DualPlaneConnectionHealth(
+            controlPlaneState: controlPlaneState,
+            mediaPlaneState: mediaPlaneState
+        )
+    }
+
     // MARK: - Dependencies
 
     public let voiceTransport: VoiceTransport
@@ -278,9 +297,11 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var apiClient: MumboAPIClient?
     private var preferencesCancellables = Set<AnyCancellable>()
     private var eventStreamTask: Task<Void, Never>?
+    private var controlStreamGeneration: UInt64 = 0
     private var lastEventID: String?
     private var presencePollTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
+    private var toastCooldown = MumboToastCooldown(cooldownSeconds: 4.0)
 
     public var currentServerKey: String? {
         guard let activeBookmark else { return nil }
@@ -805,6 +826,8 @@ public final class MumboSessionStore: ObservableObject {
         liveParticipants = []
         localAudioLevel = 0.0
         connectionState = .disconnected
+        controlPlaneState = .disconnected
+        mediaPlaneState = .disconnected
         channelFilterText = ""
         clearServerScopedState()
         showToast("Disconnected from server", type: .info)
@@ -816,6 +839,7 @@ public final class MumboSessionStore: ObservableObject {
         byteStreamsByChannel = [:]
         byteTransferProgress = []
         seenMessageIDsByChannel = [:]
+        seenTextStreamKeysByChannel = [:]
         participantVolumes = [:]
         locallyMutedParticipantIDs = []
         channelMediaACL = .audioOnly
@@ -1212,9 +1236,7 @@ public final class MumboSessionStore: ObservableObject {
         var keyBytes = [UInt8](rawInput)
         defer { MumboE2EEKeyMaterial.secureZero(&keyBytes) }
 
-        let requiredBytes = (config.keyDerivationAlgorithm == .pbkdf2)
-            ? MumboE2EEKeyMaterial.minimumKeyByteCount
-            : config.keySize.byteCount
+        let requiredBytes = config.minimumKeyByteCount
         guard keyBytes.count >= requiredBytes else {
             let reason = (config.keyDerivationAlgorithm == .pbkdf2)
                 ? "Passphrase must be at least \(requiredBytes) UTF-8 bytes."
@@ -1243,6 +1265,18 @@ public final class MumboSessionStore: ObservableObject {
     public func rotateE2EEKey(keyData: Data, keyIndex: Int32? = nil) async -> Bool {
         var mutableData = keyData
         defer { MumboE2EEKeyMaterial.secureZero(&mutableData) }
+        let config = voiceTransport.e2eeConfiguration.normalized()
+        if config.enabled {
+            let requiredBytes = config.minimumKeyByteCount
+            guard mutableData.count >= requiredBytes else {
+                let reason = (config.keyDerivationAlgorithm == .pbkdf2)
+                    ? "Passphrase must be at least \(requiredBytes) UTF-8 bytes."
+                    : "Raw HKDF key must be at least \(requiredBytes) bytes."
+                setE2EEError(code: "invalid_key_length", message: reason)
+                showToast(reason, type: .error)
+                return false
+            }
+        }
         do {
             _ = try await voiceTransport.rotateE2EEKey(keyData: mutableData, keyIndex: keyIndex)
             syncE2EEFromTransport(clearErrorOnActive: true)
@@ -1349,13 +1383,17 @@ public final class MumboSessionStore: ObservableObject {
                 return false
             }
         }
+        mediaOperationGeneration &+= 1
+        let expectedGeneration = mediaOperationGeneration
         isScreenShareEnabled = enabled
         do {
             try await voiceTransport.setScreenShareEnabled(enabled, includeAppAudio: includeAppAudio)
+            guard expectedGeneration == mediaOperationGeneration else { return false }
             mediaError = nil
             syncMediaFromTransport()
             return true
         } catch {
+            guard expectedGeneration == mediaOperationGeneration else { return false }
             // Roll back optimistically updated UI state to match transport on cancel/denial/error.
             isScreenShareEnabled = previousEnabled && voiceTransport.isScreenShareEnabled
             screenShareCaptureBackend = isScreenShareEnabled ? (voiceTransport.screenShareCaptureBackend ?? previousBackend) : nil
@@ -1386,13 +1424,17 @@ public final class MumboSessionStore: ObservableObject {
                 return false
             }
         }
+        mediaOperationGeneration &+= 1
+        let expectedGeneration = mediaOperationGeneration
         isCameraEnabled = enabled
         do {
             try await voiceTransport.setCameraEnabled(enabled)
+            guard expectedGeneration == mediaOperationGeneration else { return false }
             mediaError = nil
             syncMediaFromTransport()
             return true
         } catch {
+            guard expectedGeneration == mediaOperationGeneration else { return false }
             isCameraEnabled = previousEnabled && voiceTransport.isCameraEnabled
             syncMediaFromTransport()
             mediaError = error.localizedDescription
@@ -1543,10 +1585,11 @@ public final class MumboSessionStore: ObservableObject {
 
     private func appendTextStream(_ message: MumboTextMessage) {
         let targetChannelID = message.channelID.isEmpty ? (activeChannelID ?? "root") : message.channelID
-        if let existing = textStreamEventsByChannel[targetChannelID],
-           existing.contains(where: { $0.id == message.id }) {
+        let dedupKey = MumboChatMessage.makeDeduplicationKey(channelID: targetChannelID, messageID: message.id)
+        if seenTextStreamKeysByChannel[targetChannelID, default: []].contains(dedupKey) {
             return
         }
+        seenTextStreamKeysByChannel[targetChannelID, default: []].insert(dedupKey)
         textStreamEventsByChannel[targetChannelID, default: []].append(message)
     }
 
@@ -1709,6 +1752,7 @@ public final class MumboSessionStore: ObservableObject {
 
     private func syncFromTransport() {
         connectionState = voiceTransport.connectionState
+        mediaPlaneState = voiceTransport.mediaPlaneState
         liveParticipants = voiceTransport.participants
         localAudioLevel = voiceTransport.localAudioLevel
         isMuted = voiceTransport.isMuted
@@ -1720,7 +1764,8 @@ public final class MumboSessionStore: ObservableObject {
         isRecording = voiceTransport.isRecording
         syncMediaFromTransport()
         syncE2EEFromTransport()
-        if case .disconnected = voiceTransport.connectionState {
+        if case .disconnected = voiceTransport.connectionState,
+           voiceTransport.mediaPlaneState == .disconnected {
             if activeChannelID != nil {
                 activeChannelID = nil
             }
@@ -1799,7 +1844,10 @@ public final class MumboSessionStore: ObservableObject {
 
     // MARK: - Toast
 
-    public func showToast(_ message: String, type: MumboToastType = .info) {
+    public func showToast(_ message: String, type: MumboToastType = .info, cooldownKey: String? = nil) {
+        if let cooldownKey, !toastCooldown.shouldEmit(key: cooldownKey, now: Date()) {
+            return
+        }
         toastDismissTask?.cancel()
         let next = MumboToast(type: type, message: message)
         toast = next
@@ -1816,6 +1864,9 @@ public final class MumboSessionStore: ObservableObject {
 
     private func startEventStream(for client: MumboAPIClient) {
         stopEventStream()
+        controlStreamGeneration &+= 1
+        let expectedControlGen = controlStreamGeneration
+        controlPlaneState = .connecting
         let policy = eventReconnectPolicy
         let factory = eventStreamFactory
         eventStreamTask = Task { [weak self] in
@@ -1824,7 +1875,8 @@ public final class MumboSessionStore: ObservableObject {
 
             while !Task.isCancelled {
                 guard let self else { break }
-                guard self.apiClient?.baseURL == client.baseURL else { break }
+                guard self.controlStreamGeneration == expectedControlGen,
+                      self.apiClient?.baseURL == client.baseURL else { break }
 
                 if needsFallbackRefresh {
                     await self.refreshChannelsAndPresence(silent: true)
@@ -1835,8 +1887,12 @@ public final class MumboSessionStore: ObservableObject {
                     let stream = factory(client, self.lastEventID)
                     for try await event in stream {
                         guard !Task.isCancelled else { break }
-                        guard self.apiClient?.baseURL == client.baseURL else { break }
+                        guard self.controlStreamGeneration == expectedControlGen,
+                              self.apiClient?.baseURL == client.baseURL else { break }
                         attempt = 0
+                        if self.controlPlaneState != .connected {
+                            self.controlPlaneState = .connected
+                        }
                         if let eventID = event.id {
                             self.lastEventID = String(eventID)
                         }
@@ -1851,17 +1907,27 @@ public final class MumboSessionStore: ObservableObject {
                     break
                 } catch let MumboAPIError.httpError(statusCode, _, _) where statusCode == 404 {
                     // Older server without GET /api/v1/events; rely on polling fallback cleanly.
+                    if self.controlStreamGeneration == expectedControlGen,
+                       self.apiClient?.baseURL == client.baseURL {
+                        self.controlPlaneState = .disconnected
+                    }
                     break
                 } catch {
                     needsFallbackRefresh = true
                 }
 
-                guard !Task.isCancelled else { break }
+                guard !Task.isCancelled,
+                      self.controlStreamGeneration == expectedControlGen,
+                      self.apiClient?.baseURL == client.baseURL else { break }
                 attempt += 1
                 if policy.maxAttempts > 0, attempt > policy.maxAttempts {
+                    self.controlPlaneState = .disconnected
                     break
                 }
                 let delaySeconds = policy.delay(forAttempt: attempt, jitterUnit: Double.random(in: 0.0...1.0))
+                let nextRetryAt = Date().addingTimeInterval(delaySeconds)
+                // Split-brain A safety: control-plane SSE drop NEVER disconnects LiveKit voice media.
+                self.controlPlaneState = .reconnecting(attempt: attempt, nextRetryAt: nextRetryAt)
                 let delayMs = max(0, Int((delaySeconds * 1000.0).rounded()))
                 if delayMs > 0 {
                     try? await Task.sleep(for: .milliseconds(delayMs))
@@ -1871,6 +1937,7 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     private func stopEventStream() {
+        controlStreamGeneration &+= 1
         eventStreamTask?.cancel()
         eventStreamTask = nil
     }

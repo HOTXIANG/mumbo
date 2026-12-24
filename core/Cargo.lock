@@ -1347,6 +1347,7 @@ name = "mumbo-voice"
 version = "0.1.0"
 dependencies = [
  "livekit",
+ "mumbo-core",
  "serde",
  "serde_json",
  "tokio",

@@ -24,6 +24,168 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub use mumbo_core::vad::{compute_rms_level_i16, VadConfig, VadGate, VadGateState};
+
+/// Local audio transmission mode for microphone gating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransmitMode {
+    #[default]
+    Vad,
+    Ptt,
+}
+
+/// Zero-allocation-per-frame local capture gate combining [`VadGate`], PTT
+/// state, and the `deafened => muted` safety invariant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioTransmitGate {
+    vad_gate: VadGate,
+    mode: TransmitMode,
+    ptt_active: bool,
+    muted: bool,
+    deafened: bool,
+}
+
+impl Default for AudioTransmitGate {
+    fn default() -> Self {
+        Self::new(VadConfig::default())
+    }
+}
+
+impl AudioTransmitGate {
+    /// Creates a new capture gate with the given sanitized [`VadConfig`].
+    pub fn new(vad_config: VadConfig) -> Self {
+        Self {
+            vad_gate: VadGate::new(vad_config),
+            mode: TransmitMode::Vad,
+            ptt_active: false,
+            muted: false,
+            deafened: false,
+        }
+    }
+
+    pub fn vad_config(&self) -> VadConfig {
+        self.vad_gate.configuration()
+    }
+
+    pub fn vad_state(&self) -> VadGateState {
+        self.vad_gate.state()
+    }
+
+    pub fn mode(&self) -> TransmitMode {
+        self.mode
+    }
+
+    pub fn is_ptt_active(&self) -> bool {
+        self.ptt_active
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn is_deafened(&self) -> bool {
+        self.deafened
+    }
+
+    /// Updates the dual-threshold VAD configuration while keeping invariants valid.
+    pub fn set_vad_config(&mut self, config: VadConfig) {
+        self.vad_gate.update_configuration(config);
+    }
+
+    /// Switches between VAD and PTT modes, clearing any latched PTT state.
+    pub fn set_mode(&mut self, mode: TransmitMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.ptt_active = false;
+            self.vad_gate.reset();
+        }
+    }
+
+    /// Updates PTT trigger state. Ignored when muted or deafened.
+    pub fn set_ptt_active(&mut self, active: bool) {
+        if self.deafened || self.muted {
+            self.ptt_active = false;
+        } else {
+            self.ptt_active = active;
+        }
+    }
+
+    /// Updates local mute state. Muting clears PTT and resets the VAD gate.
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        if muted {
+            self.ptt_active = false;
+            self.vad_gate.reset();
+        }
+    }
+
+    /// Updates local deafen state, enforcing `deafened => muted`.
+    pub fn set_deafened(&mut self, deafened: bool) {
+        self.deafened = deafened;
+        if deafened {
+            self.muted = true;
+            self.ptt_active = false;
+            self.vad_gate.reset();
+        }
+    }
+
+    /// Synchronizes mute/deafen flags with zero allocation, enforcing `deafened => muted`.
+    pub fn sync_flags(&mut self, muted: bool, deafened: bool) {
+        self.deafened = deafened;
+        self.muted = muted || deafened;
+        if self.muted {
+            self.ptt_active = false;
+            self.vad_gate.reset();
+        }
+    }
+
+    /// Synchronizes mute/deafen flags from [`VoiceMediaOptions`].
+    pub fn sync_options(&mut self, options: &VoiceMediaOptions) {
+        self.sync_flags(options.muted, options.deafened);
+    }
+
+    /// Clears transient session state on disconnect while preserving `vad_config`.
+    pub fn reset_session(&mut self) {
+        self.ptt_active = false;
+        self.vad_gate.reset();
+    }
+
+    /// Evaluates whether the current audio frame should be transmitted.
+    ///
+    /// Invariants:
+    /// - `deafened || muted` unconditionally returns `false`.
+    /// - In [`TransmitMode::Ptt`], transmission requires `ptt_active`.
+    /// - In [`TransmitMode::Vad`], transmission follows [`VadGate::update`].
+    pub fn evaluate_frame(&mut self, level: f32, delta_ms: f64) -> bool {
+        if self.deafened || self.muted {
+            self.vad_gate.reset();
+            return false;
+        }
+        match self.mode {
+            TransmitMode::Ptt => self.ptt_active,
+            TransmitMode::Vad => self.vad_gate.update(level, delta_ms),
+        }
+    }
+
+    /// Gates a PCM16 capture frame strictly in place with zero heap allocation.
+    ///
+    /// Leaves `samples` intact (passthrough) when transmitting, or fills the
+    /// slice with zeroes (silence) when gated closed.
+    pub fn process_pcm_frame_in_place(&mut self, samples: &mut [i16], delta_ms: f64) -> bool {
+        let level = if self.deafened || self.muted || self.mode == TransmitMode::Ptt {
+            0.0
+        } else {
+            compute_rms_level_i16(samples)
+        };
+        let transmit = self.evaluate_frame(level, delta_ms);
+        if !transmit {
+            samples.fill(0);
+        }
+        transmit
+    }
+}
+
 /// Connection lifecycle state exposed to desktop UI shells.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VoiceConnectionState {
@@ -587,5 +749,67 @@ mod tests {
         assert_eq!(transport.state(), VoiceConnectionState::Disconnected);
         assert!(transport.participants().is_empty());
         assert!(transport.qos_stats().is_none());
+    }
+
+    #[test]
+    fn audio_transmit_gate_in_place_vad_ptt_and_deafen_implies_muted() {
+        let mut gate = AudioTransmitGate::new(VadConfig::new(0.10, 0.25, 100.0, 2));
+
+        // Silent frame is zeroed in place.
+        let mut silent = [500_i16; 160];
+        assert!(!gate.process_pcm_frame_in_place(&mut silent, 20.0));
+        assert!(silent.iter().all(|&s| s == 0));
+
+        // First loud frame attacks (still gated closed and zeroed).
+        let mut loud1 = [16_384_i16; 160];
+        assert!(!gate.process_pcm_frame_in_place(&mut loud1, 20.0));
+        assert_eq!(
+            gate.vad_state(),
+            VadGateState::Attacking {
+                consecutive_frames: 1
+            }
+        );
+        assert!(loud1.iter().all(|&s| s == 0));
+
+        // Second loud frame opens gate and passes audio through unchanged.
+        let mut loud2 = [16_384_i16; 160];
+        assert!(gate.process_pcm_frame_in_place(&mut loud2, 20.0));
+        assert_eq!(gate.vad_state(), VadGateState::Speaking);
+        assert!(loud2.iter().all(|&s| s == 16_384));
+
+        // Low frame enters Hold and still passes through.
+        let mut quiet_hold = [1_000_i16; 160];
+        assert!(gate.process_pcm_frame_in_place(&mut quiet_hold, 40.0));
+        assert_eq!(gate.vad_state(), VadGateState::Hold { elapsed_ms: 40.0 });
+        assert!(quiet_hold.iter().all(|&s| s == 1_000));
+
+        // Deafen implies muted, resets VAD gate, and zeroes frame immediately.
+        gate.set_deafened(true);
+        assert!(gate.is_deafened());
+        assert!(gate.is_muted());
+        assert_eq!(gate.vad_state(), VadGateState::Silent);
+        let mut deaf_frame = [20_000_i16; 160];
+        assert!(!gate.process_pcm_frame_in_place(&mut deaf_frame, 20.0));
+        assert!(deaf_frame.iter().all(|&s| s == 0));
+
+        // Undeafening preserves muted until explicitly unmuted.
+        gate.set_deafened(false);
+        assert!(!gate.is_deafened());
+        assert!(gate.is_muted());
+
+        // PTT mode passes audio only when unmuted, undeafened, and active.
+        gate.set_mode(TransmitMode::Ptt);
+        gate.set_ptt_active(true);
+        assert!(!gate.is_ptt_active());
+        gate.set_muted(false);
+        gate.set_ptt_active(true);
+        let mut ptt_frame = [1_234_i16; 160];
+        assert!(gate.process_pcm_frame_in_place(&mut ptt_frame, 20.0));
+        assert!(ptt_frame.iter().all(|&s| s == 1_234));
+
+        gate.set_ptt_active(false);
+        let mut ptt_off = [1_234_i16; 160];
+        assert!(!gate.process_pcm_frame_in_place(&mut ptt_off, 20.0));
+        assert!(ptt_off.iter().all(|&s| s == 0));
     }
 }

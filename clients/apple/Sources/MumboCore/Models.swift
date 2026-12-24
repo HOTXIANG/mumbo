@@ -390,6 +390,7 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
     public let e2eeEnabled: Bool?
     public let e2eeMode: E2EEMode?
     public let expiresAt: String
+    public let serverTime: String?
 
     public var effectiveAudioProfile: ChannelAudioProfile {
         audioProfile ?? audioPreset?.profile ?? .voice
@@ -415,6 +416,7 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         case e2eeEnabled = "e2ee_enabled"
         case e2eeMode = "e2ee_mode"
         case expiresAt = "expires_at"
+        case serverTime = "server_time"
     }
 
     public init(
@@ -428,7 +430,8 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         audioPreset: AudioProfilePreset? = nil,
         e2eeEnabled: Bool? = nil,
         e2eeMode: E2EEMode? = nil,
-        expiresAt: String
+        expiresAt: String,
+        serverTime: String? = nil
     ) {
         self.url = url
         self.token = token
@@ -441,6 +444,7 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         self.e2eeEnabled = e2eeEnabled
         self.e2eeMode = e2eeMode
         self.expiresAt = expiresAt
+        self.serverTime = serverTime
     }
 }
 
@@ -1532,6 +1536,12 @@ public struct MumboE2EEConfiguration: Equatable, Sendable {
         }
     }
 
+    public var minimumKeyByteCount: Int {
+        keyDerivationAlgorithm == .pbkdf2
+            ? MumboE2EEKeyMaterial.minimumKeyByteCount
+            : keySize.byteCount
+    }
+
     /// Normalizes `(enabled, mode)` consistently with the server's `NormalizeE2EEPolicy`.
     public func normalized() -> MumboE2EEConfiguration {
         guard enabled else { return .disabled }
@@ -1949,7 +1959,14 @@ public final class MumboE2EEKeyMaterial: @unchecked Sendable, CustomStringConver
 
     public static func secureZero(_ data: inout Data) {
         guard !data.isEmpty else { return }
+        #if canImport(Darwin)
+        data.withUnsafeMutableBytes { buffer in
+            guard let baseAddress = buffer.baseAddress, buffer.count > 0 else { return }
+            _ = memset_s(baseAddress, buffer.count, 0, buffer.count)
+        }
+        #else
         data.resetBytes(in: data.startIndex..<data.endIndex)
+        #endif
     }
 
     public var description: String {
