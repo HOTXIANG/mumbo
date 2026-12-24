@@ -474,7 +474,7 @@ fn parse_port(raw: &str) -> Option<u16> {
 pub fn parse_rfc3339_millis(raw: &str) -> Option<i64> {
     let s = raw.trim();
     let bytes = s.as_bytes();
-    if bytes.len() < 20 {
+    if bytes.len() < 20 || !s.is_ascii() {
         return None;
     }
 
@@ -671,6 +671,8 @@ mod tests {
         assert_eq!(parse_rfc3339_millis("2025-02-29T00:00:00Z"), None);
         assert_eq!(parse_rfc3339_millis("not-a-timestamp"), None);
         assert_eq!(parse_rfc3339_millis("2025-10-09T08:53:20"), None);
+        assert_eq!(parse_rfc3339_millis("202é0-10-09T08:53:20Z"), None);
+        assert_eq!(parse_rfc3339_millis("€€00-01-01T00:00:00Z"), None);
     }
 
     #[test]

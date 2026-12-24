@@ -1379,6 +1379,41 @@ mod tests {
             let exp_json: serde_json::Value = serde_json::from_str(&exp_str).unwrap();
             assert_eq!(exp_json["accepted"], false);
             assert_eq!(exp_json["error_code"], "expired");
+
+            // Multibyte UTF-8 timestamps must return redacted invalid_timestamp ack, not panic/NULL.
+            for bad_ts in ["202é0-10-09T08:53:20Z", "€€00-01-01T00:00:00Z"] {
+                let mb_payload = CString::new(
+                    serde_json::json!({
+                        "request_id": "sw_ffi_utf8_ts",
+                        "source_room": "mumbo-root",
+                        "target_channel_id": "team",
+                        "target_room_name": "mumbo-team",
+                        "url": "ws://localhost:7880",
+                        "token": sentinel_jwt,
+                        "issued_at": bad_ts,
+                        "expires_at": "2025-10-09T08:54:05Z"
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                let mb_ptr = ffi::mumbo_core_validate_channel_switch_json(
+                    mb_payload.as_ptr(),
+                    room.as_ptr(),
+                    url.as_ptr(),
+                    now_ms,
+                    std::ptr::null(),
+                );
+                assert!(
+                    !mb_ptr.is_null(),
+                    "multibyte timestamp must not panic/return NULL: {bad_ts}"
+                );
+                let mb_str = CStr::from_ptr(mb_ptr).to_str().unwrap().to_owned();
+                ffi::mumbo_core_free_string(mb_ptr);
+                assert!(!mb_str.contains(sentinel_jwt));
+                let mb_json: serde_json::Value = serde_json::from_str(&mb_str).unwrap();
+                assert_eq!(mb_json["accepted"], false);
+                assert_eq!(mb_json["error_code"], "invalid_timestamp");
+            }
         }
     }
 }

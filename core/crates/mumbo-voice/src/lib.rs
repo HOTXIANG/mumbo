@@ -130,14 +130,19 @@ impl AudioTransmitGate {
         }
     }
 
-    /// Synchronizes mute/deafen flags from [`VoiceMediaOptions`].
-    pub fn sync_options(&mut self, options: &VoiceMediaOptions) {
-        self.deafened = options.deafened;
-        self.muted = options.muted || options.deafened;
+    /// Synchronizes mute/deafen flags with zero allocation, enforcing `deafened => muted`.
+    pub fn sync_flags(&mut self, muted: bool, deafened: bool) {
+        self.deafened = deafened;
+        self.muted = muted || deafened;
         if self.muted {
             self.ptt_active = false;
             self.vad_gate.reset();
         }
+    }
+
+    /// Synchronizes mute/deafen flags from [`VoiceMediaOptions`].
+    pub fn sync_options(&mut self, options: &VoiceMediaOptions) {
+        self.sync_flags(options.muted, options.deafened);
     }
 
     /// Clears transient session state on disconnect while preserving `vad_config`.

@@ -568,8 +568,8 @@ impl LiveKitVoiceAdapter {
             samples.fill(0);
             return false;
         };
-        let options = shared.options.clone();
-        shared.input_gate.sync_options(&options);
+        let (muted, deafened) = (shared.options.muted, shared.options.deafened);
+        shared.input_gate.sync_flags(muted, deafened);
         shared
             .input_gate
             .process_pcm_frame_in_place(samples, delta_ms)
@@ -585,8 +585,8 @@ impl LiveKitVoiceAdapter {
             if !matches!(shared.state, VoiceConnectionState::Connected) {
                 return Err(VoiceError::NotConnected);
             }
-            let options = shared.options.clone();
-            shared.input_gate.sync_options(&options);
+            let (muted, deafened) = (shared.options.muted, shared.options.deafened);
+            shared.input_gate.sync_flags(muted, deafened);
             shared.input_gate.set_ptt_active(active);
             shared.input_gate.is_ptt_active()
         };
