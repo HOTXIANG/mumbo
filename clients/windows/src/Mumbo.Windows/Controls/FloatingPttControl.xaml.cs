@@ -25,6 +25,7 @@ public sealed partial class FloatingPttControl : UserControl
     private static readonly global::Windows.UI.Color DisabledColor = global::Windows.UI.Color.FromArgb(0x80, 0x8E, 0x8E, 0x93);
 
     private bool _isDragging;
+    private bool _isPointerCaptured;
     private Pointer? _capturedPointer;
     private global::Windows.Foundation.Point _dragStartPoint;
     private double _dragStartOffsetX;
@@ -96,7 +97,7 @@ public sealed partial class FloatingPttControl : UserControl
         }
 
         _capturedPointer = e.Pointer;
-        PttCircle.CapturePointer(e.Pointer);
+        _isPointerCaptured = PttCircle.CapturePointer(e.Pointer);
 
         FrameworkElement? parent = Parent as FrameworkElement;
         _dragStartPoint = e.GetCurrentPoint(parent ?? (UIElement)this).Position;
@@ -159,6 +160,7 @@ public sealed partial class FloatingPttControl : UserControl
 
     private void PttCircle_PointerCaptureLost(object sender, PointerRoutedEventArgs e)
     {
+        _isPointerCaptured = false;
         EndInteraction(e.Pointer);
     }
 
@@ -225,9 +227,11 @@ public sealed partial class FloatingPttControl : UserControl
         _isDragging = false;
         _hasParentBoundsOrigin = false;
 
+        bool wasCaptured = _isPointerCaptured;
+        _isPointerCaptured = false;
         Pointer? toRelease = pointer ?? _capturedPointer;
         _capturedPointer = null;
-        if (toRelease is not null)
+        if (wasCaptured && toRelease is not null)
         {
             PttCircle.ReleasePointerCapture(toRelease);
         }

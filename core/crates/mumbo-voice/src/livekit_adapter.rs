@@ -476,6 +476,7 @@ struct SharedRoomState {
     meter_origin: Instant,
     qos: Option<AudioQoSStats>,
     transmitting: bool,
+    recording_active: bool,
     selected_input_device_id: Option<String>,
     selected_output_device_id: Option<String>,
     last_audio_error: Option<String>,
@@ -498,6 +499,7 @@ impl SharedRoomState {
             meter_origin: Instant::now(),
             qos: None,
             transmitting: false,
+            recording_active: false,
             selected_input_device_id: None,
             selected_output_device_id: None,
             last_audio_error: None,
@@ -574,6 +576,7 @@ impl SharedRoomState {
         self.server_speakers.clear();
         self.qos = None;
         self.transmitting = false;
+        self.recording_active = false;
         self.input_gate.reset_session();
         self.e2ee.clear_and_zeroize();
         self.channel_switch_validator.reset();
@@ -1116,6 +1119,33 @@ impl LiveKitVoiceAdapter {
         self.local_meter.reset();
     }
 
+    /// Mutes or unmutes the published local audio track while ensuring a Tokio
+    /// runtime is entered (`livekit::LocalTrackPublication::mute/unmute` spawn
+    /// a signaling task unconditionally via `tokio::spawn`). Skips redundant
+    /// calls when the publication is already in the desired state.
+    fn set_local_pub_muted(&self, muted: bool) {
+        let Some(pub_track) = &self.local_audio_pub else {
+            return;
+        };
+        if pub_track.is_muted() == muted {
+            return;
+        }
+        let handle = self
+            .runtime_handle
+            .as_ref()
+            .or_else(|| self.owned_runtime.as_ref().map(Runtime::handle));
+        let Some(handle) = handle else {
+            eprintln!("[mumbo-voice] skipping local track mute({muted}): no Tokio runtime handle");
+            return;
+        };
+        let _guard = handle.enter();
+        if muted {
+            pub_track.mute();
+        } else {
+            pub_track.unmute();
+        }
+    }
+
     /// Returns a strictly redacted snapshot of the active loopback state.
     pub fn loopback_state(&self) -> LoopbackState {
         self.loopback.snapshot()
@@ -1510,6 +1540,9 @@ impl LiveKitVoiceAdapter {
         }
         if self.loopback.mode == LoopbackMode::Server {
             stop_platform_audio_recording(&self.platform_audio);
+            if let Ok(mut shared) = self.shared.lock() {
+                shared.recording_active = false;
+            }
             // If no normal room is connected, drop PlatformAudio cleanly.
             if self.room.is_none() {
                 take_and_stop_platform_audio(&self.platform_audio);
@@ -1567,12 +1600,11 @@ impl LiveKitVoiceAdapter {
     }
 
     fn pause_normal_uplink_for_loopback(&self) {
-        if let Some(pub_track) = &self.local_audio_pub {
-            pub_track.mute();
-        }
+        self.set_local_pub_muted(true);
         stop_platform_audio_recording(&self.platform_audio);
         if let Ok(mut shared) = self.shared.lock() {
             shared.transmitting = false;
+            shared.recording_active = false;
             shared.sync_local_participant();
         }
         self.sync_local_meter_suppression();
@@ -2165,21 +2197,28 @@ impl LiveKitVoiceAdapter {
         if effective {
             let room = self.room.clone().ok_or(VoiceError::NotConnected)?;
             self.ensure_microphone_published(&room, &options).await?;
-            if let Some(pub_track) = &self.local_audio_pub {
-                pub_track.unmute();
+            let already_recording = self
+                .shared
+                .lock()
+                .map(|s| s.recording_active)
+                .unwrap_or(false);
+            if !already_recording {
+                if let Some(audio) = clone_platform_audio(&self.platform_audio) {
+                    run_on_mta_audio_thread("start_recording", move || {
+                        audio.start_recording().map_err(|e| {
+                            VoiceError::Transport(format!("start_recording failed: {e}"))
+                        })
+                    })?;
+                    if let Ok(mut shared) = self.shared.lock() {
+                        shared.recording_active = true;
+                    }
+                }
             }
-            if let Some(audio) = clone_platform_audio(&self.platform_audio) {
-                run_on_mta_audio_thread("start_recording", move || {
-                    audio
-                        .start_recording()
-                        .map_err(|e| VoiceError::Transport(format!("start_recording failed: {e}")))
-                })?;
-            }
+            self.set_local_pub_muted(false);
         } else {
-            if let Some(pub_track) = &self.local_audio_pub {
-                pub_track.mute();
-            }
-            stop_platform_audio_recording(&self.platform_audio);
+            // Keep WASAPI capture running while published to avoid restart latency,
+            // dropped syllables, and device-open failures on PTT/VAD toggles.
+            self.set_local_pub_muted(true);
         }
 
         if let Ok(mut shared) = self.shared.lock() {
@@ -3180,7 +3219,7 @@ impl VoiceTransport for LiveKitVoiceAdapter {
     }
 
     fn set_muted(&mut self, muted: bool) -> Result<(), VoiceError> {
-        {
+        let should_unmute_pub = {
             let mut shared = self
                 .shared
                 .lock()
@@ -3194,16 +3233,13 @@ impl VoiceTransport for LiveKitVoiceAdapter {
                 shared.transmitting = false;
             }
             shared.sync_local_participant();
-        }
-        if let Some(pub_track) = &self.local_audio_pub {
-            if muted {
-                pub_track.mute();
-            } else {
-                pub_track.unmute();
-            }
-        }
-        if muted {
-            stop_platform_audio_recording(&self.platform_audio);
+            !muted && shared.transmitting && !shared.options.deafened
+        };
+        if self.local_audio_pub.is_some() && (muted || should_unmute_pub) {
+            let _ = self.ensure_runtime_handle()?;
+            // Keep WASAPI capture running while published so unmuting resumes
+            // immediately without sending silence or restarting the OS stream.
+            self.set_local_pub_muted(muted);
         }
         self.sync_local_meter_suppression();
         Ok(())
@@ -3231,11 +3267,10 @@ impl VoiceTransport for LiveKitVoiceAdapter {
             shared.sync_local_participant();
         }
         self.remote_audio.set_deafened(deafened);
-        if deafened {
-            if let Some(pub_track) = &self.local_audio_pub {
-                pub_track.mute();
-            }
-            stop_platform_audio_recording(&self.platform_audio);
+        if deafened && self.local_audio_pub.is_some() {
+            let _ = self.ensure_runtime_handle()?;
+            // Keep WASAPI capture running while published; mute via track state.
+            self.set_local_pub_muted(true);
         }
         self.sync_local_meter_suppression();
         Ok(())

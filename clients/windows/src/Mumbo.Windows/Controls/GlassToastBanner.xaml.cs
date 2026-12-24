@@ -48,6 +48,7 @@ public sealed partial class GlassToastBanner : UserControl
     private static readonly global::Windows.UI.Color DarkGlassFallback = global::Windows.UI.Color.FromArgb(0xE6, 0x1E, 0x1E, 0x22);
     private static readonly global::Windows.UI.Color DarkGlassBorder = global::Windows.UI.Color.FromArgb(0x24, 0xFF, 0xFF, 0xFF);
 
+    private readonly DispatcherQueue? _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
     private DispatcherQueueTimer? _dismissTimer;
 
     public GlassToastBanner()
@@ -78,8 +79,20 @@ public sealed partial class GlassToastBanner : UserControl
     /// <summary>
     /// Displays the glass toast banner with the specified variant, optional title, message,
     /// and auto-dismiss duration (defaults to 3s for system notifications and 6s for chat).
+    /// Safe to invoke from any thread.
     /// </summary>
     public void Show(ToastKind kind, string? title, string message, TimeSpan? duration = null)
+    {
+        if (_dispatcherQueue is { HasThreadAccess: false } dispatcher)
+        {
+            dispatcher.TryEnqueue(() => ShowCore(kind, title, message, duration));
+            return;
+        }
+
+        ShowCore(kind, title, message, duration);
+    }
+
+    private void ShowCore(ToastKind kind, string? title, string message, TimeSpan? duration)
     {
         CurrentKind = kind;
 
@@ -151,9 +164,10 @@ public sealed partial class GlassToastBanner : UserControl
     {
         StopDismissTimer();
 
-        if (_dismissTimer is null && DispatcherQueue is not null)
+        DispatcherQueue? queue = DispatcherQueue ?? _dispatcherQueue;
+        if (_dismissTimer is null && queue is not null)
         {
-            _dismissTimer = DispatcherQueue.CreateTimer();
+            _dismissTimer = queue.CreateTimer();
             _dismissTimer.IsRepeating = false;
             _dismissTimer.Tick += DismissTimer_Tick;
         }

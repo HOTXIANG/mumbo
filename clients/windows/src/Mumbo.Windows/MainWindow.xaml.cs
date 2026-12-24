@@ -1024,12 +1024,18 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            ToastBanner.Show(ToastKind.Error, "Deafen failed", ex.Message);
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "Deafen failed", ex.Message);
+            }
         }
         finally
         {
-            UpdateToolbarState(_session.IsConnected);
-            UpdateFloatingPttState();
+            if (!_isClosed)
+            {
+                UpdateToolbarState(_session.IsConnected);
+                UpdateFloatingPttState();
+            }
         }
     }
 
@@ -1041,12 +1047,18 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            ToastBanner.Show(ToastKind.Error, "Mute failed", ex.Message);
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "Mute failed", ex.Message);
+            }
         }
         finally
         {
-            UpdateToolbarState(_session.IsConnected);
-            UpdateFloatingPttState();
+            if (!_isClosed)
+            {
+                UpdateToolbarState(_session.IsConnected);
+                UpdateFloatingPttState();
+            }
         }
     }
 
@@ -1058,12 +1070,18 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            ToastBanner.Show(ToastKind.Error, "Mode switch failed", ex.Message);
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "Mode switch failed", ex.Message);
+            }
         }
         finally
         {
-            UpdateToolbarState(_session.IsConnected);
-            UpdateFloatingPttState();
+            if (!_isClosed)
+            {
+                UpdateToolbarState(_session.IsConnected);
+                UpdateFloatingPttState();
+            }
         }
     }
 
@@ -1075,12 +1093,18 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            ToastBanner.Show(ToastKind.Error, "Mode switch failed", ex.Message);
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "Mode switch failed", ex.Message);
+            }
         }
         finally
         {
-            UpdateToolbarState(_session.IsConnected);
-            UpdateFloatingPttState();
+            if (!_isClosed)
+            {
+                UpdateToolbarState(_session.IsConnected);
+                UpdateFloatingPttState();
+            }
         }
     }
 
@@ -1134,25 +1158,65 @@ public sealed partial class MainWindow : Window
     private async void LoopbackOffButton_Click(object sender, RoutedEventArgs e)
     {
         if (_session is null || _isClosed) return;
-        await _session.SetLoopbackModeAsync(LoopbackMode.Off);
+        try
+        {
+            await _session.SetLoopbackModeAsync(LoopbackMode.Off);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "Loopback failed", ex.Message);
+            }
+        }
     }
 
     private async void LoopbackLocalButton_Click(object sender, RoutedEventArgs e)
     {
         if (_session is null || _isClosed) return;
-        await _session.SetLoopbackModeAsync(LoopbackMode.Local);
+        try
+        {
+            await _session.SetLoopbackModeAsync(LoopbackMode.Local);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "Loopback failed", ex.Message);
+            }
+        }
     }
 
     private async void LoopbackServerButton_Click(object sender, RoutedEventArgs e)
     {
         if (_session is null || _isClosed) return;
-        await _session.SetLoopbackModeAsync(LoopbackMode.Server);
+        try
+        {
+            await _session.SetLoopbackModeAsync(LoopbackMode.Server);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "Loopback failed", ex.Message);
+            }
+        }
     }
 
     private async void LoopbackStopButton_Click(object sender, RoutedEventArgs e)
     {
         if (_session is null || _isClosed) return;
-        await _session.StopLoopbackAsync();
+        try
+        {
+            await _session.StopLoopbackAsync();
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "Loopback stop failed", ex.Message);
+            }
+        }
     }
 
     private async void LoopbackGainSlider_ValueChanged(
@@ -1164,7 +1228,17 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        await _session.SetLoopbackGainAsync(e.NewValue);
+        try
+        {
+            await _session.SetLoopbackGainAsync(e.NewValue);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "Loopback gain failed", ex.Message);
+            }
+        }
     }
 
     private Brush ResolveThemeBrush(string key, global::Windows.UI.Color fallback)
@@ -1714,6 +1788,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        TransmitMode previous = _session.TransmitMode;
         TransmitMode mapped = mode == PreferencesTransmitMode.PushToTalk
             ? TransmitMode.PushToTalk
             : TransmitMode.VoiceActivity;
@@ -1724,7 +1799,19 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            ToastBanner.Show(ToastKind.Error, "Transmit mode failed", ex.Message);
+            if (!_isClosed)
+            {
+                _preferencesWindow?.View.SetTransmitMode(previous);
+                ToastBanner.Show(ToastKind.Error, "Transmit mode failed", ex.Message);
+            }
+        }
+        finally
+        {
+            if (!_isClosed)
+            {
+                UpdateToolbarState(_session.IsConnected);
+                UpdateFloatingPttState();
+            }
         }
     }
 

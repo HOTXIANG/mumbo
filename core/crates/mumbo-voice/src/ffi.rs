@@ -1906,6 +1906,65 @@ mod tests {
 
     #[cfg(not(feature = "livekit"))]
     #[test]
+    fn ffi_mute_deafen_transmit_cycles_keep_session_unpoisoned() {
+        let handle = mumbo_voice_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            let payload = CString::new(
+                serde_json::json!({
+                    "url": "wss://livekit.example.com",
+                    "token": "test-jwt",
+                    "channel_id": "general",
+                    "room_name": "mumbo-general",
+                    "identity": "alice",
+                    "display_name": "Alice"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_connect(handle, payload.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+
+            for _ in 0..15 {
+                assert_eq!(mumbo_voice_set_transmitting(handle, true), MUMBO_VOICE_OK);
+                assert_eq!(mumbo_voice_set_muted(handle, true), MUMBO_VOICE_OK);
+                let muted = read_and_free(mumbo_voice_state_json(handle));
+                assert_eq!(muted["muted"], true);
+                assert_eq!(muted["transmitting"], false);
+
+                assert_eq!(mumbo_voice_set_muted(handle, false), MUMBO_VOICE_OK);
+                let unmuted = read_and_free(mumbo_voice_state_json(handle));
+                assert_eq!(unmuted["muted"], false);
+                assert_eq!(unmuted["transmitting"], false);
+
+                assert_eq!(mumbo_voice_set_transmitting(handle, true), MUMBO_VOICE_OK);
+                assert_eq!(mumbo_voice_set_deafened(handle, true), MUMBO_VOICE_OK);
+                let deafened = read_and_free(mumbo_voice_state_json(handle));
+                assert_eq!(deafened["deafened"], true);
+                assert_eq!(deafened["muted"], true);
+                assert_eq!(deafened["transmitting"], false);
+
+                assert_eq!(mumbo_voice_set_deafened(handle, false), MUMBO_VOICE_OK);
+                assert_eq!(mumbo_voice_set_muted(handle, false), MUMBO_VOICE_OK);
+                let undeafened = read_and_free(mumbo_voice_state_json(handle));
+                assert_eq!(undeafened["deafened"], false);
+                assert_eq!(undeafened["muted"], false);
+                assert_eq!(undeafened["transmitting"], false);
+            }
+
+            assert_eq!(mumbo_voice_disconnect(handle), MUMBO_VOICE_OK);
+            let final_state = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(final_state["state"], "Disconnected");
+
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[cfg(not(feature = "livekit"))]
+    #[test]
     fn ffi_e2ee_lifecycle_qos_and_channel_switch_rpc_redaction() {
         let handle = mumbo_voice_create();
         assert!(!handle.is_null());

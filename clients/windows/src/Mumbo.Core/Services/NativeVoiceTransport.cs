@@ -698,49 +698,53 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         RaiseStateChanged();
     }
 
-    public Task SetLoopbackLocalAsync(bool enabled, CancellationToken cancellationToken = default)
+    public async Task SetLoopbackLocalAsync(bool enabled, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ThrowIfDisposed();
 
         if (_fallback is not null)
         {
-            return _fallback.SetLoopbackLocalAsync(enabled, cancellationToken);
+            await _fallback.SetLoopbackLocalAsync(enabled, cancellationToken).ConfigureAwait(false);
+            return;
         }
 
-        lock (_sync)
+        await Task.Run(() =>
         {
-            ThrowIfDisposed();
-            int code = MumboVoiceNative.SetLoopbackLocal(_handle, enabled);
-            if (code != 0)
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
             {
-                throw new InvalidOperationException($"mumbo_voice_set_loopback_local failed with code {code}.");
-            }
+                ThrowIfDisposed();
+                int code = MumboVoiceNative.SetLoopbackLocal(_handle, enabled);
+                if (code != 0)
+                {
+                    throw new InvalidOperationException($"mumbo_voice_set_loopback_local failed with code {code}.");
+                }
 
-            if (enabled)
-            {
-                _loopbackMode = LoopbackMode.Local;
-                _loopbackUplinkPaused = true;
-                _isTransmitting = false;
-                _localAudioLevel = 0f;
-                _loopbackTelemetry = null;
-            }
-            else if (_loopbackMode == LoopbackMode.Local)
-            {
-                _loopbackMode = LoopbackMode.Off;
-                _loopbackUplinkPaused = false;
-                _loopbackAudioLevel = 0f;
-                _loopbackTelemetry = null;
-            }
+                if (enabled)
+                {
+                    _loopbackMode = LoopbackMode.Local;
+                    _loopbackUplinkPaused = true;
+                    _isTransmitting = false;
+                    _localAudioLevel = 0f;
+                    _loopbackTelemetry = null;
+                }
+                else if (_loopbackMode == LoopbackMode.Local)
+                {
+                    _loopbackMode = LoopbackMode.Off;
+                    _loopbackUplinkPaused = false;
+                    _loopbackAudioLevel = 0f;
+                    _loopbackTelemetry = null;
+                }
 
-            _lastSnapshotJson = null;
-        }
+                _lastSnapshotJson = null;
+            }
+        }, cancellationToken).ConfigureAwait(false);
 
         RaiseStateChanged();
-        return Task.CompletedTask;
     }
 
-    public Task StartServerLoopbackAsync(LoopbackSessionResponse session, CancellationToken cancellationToken = default)
+    public async Task StartServerLoopbackAsync(LoopbackSessionResponse session, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(session);
         cancellationToken.ThrowIfCancellationRequested();
@@ -748,7 +752,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
 
         if (_fallback is not null)
         {
-            return _fallback.StartServerLoopbackAsync(session, cancellationToken);
+            await _fallback.StartServerLoopbackAsync(session, cancellationToken).ConfigureAwait(false);
+            return;
         }
 
         string paramsJson = JsonSerializer.Serialize(new
@@ -763,89 +768,100 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             audio_profile = session.AudioProfile,
         });
 
-        lock (_sync)
+        await Task.Run(() =>
         {
-            ThrowIfDisposed();
-            int code = MumboVoiceNative.StartServerLoopback(_handle, paramsJson);
-            if (code != 0)
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
             {
-                string? detail = ExtractNativeLastErrorLocked();
-                throw new InvalidOperationException(
-                    string.IsNullOrWhiteSpace(detail)
-                        ? $"mumbo_voice_start_server_loopback failed with code {code}."
-                        : $"mumbo_voice_start_server_loopback failed (code {code}): {detail}");
-            }
+                ThrowIfDisposed();
+                int code = MumboVoiceNative.StartServerLoopback(_handle, paramsJson);
+                if (code != 0)
+                {
+                    string? detail = ExtractNativeLastErrorLocked();
+                    throw new InvalidOperationException(
+                        string.IsNullOrWhiteSpace(detail)
+                            ? $"mumbo_voice_start_server_loopback failed with code {code}."
+                            : $"mumbo_voice_start_server_loopback failed (code {code}): {detail}");
+                }
 
-            _loopbackMode = LoopbackMode.Server;
-            _loopbackUplinkPaused = true;
-            _isTransmitting = false;
-            _localAudioLevel = 0f;
-            _loopbackTelemetry = new LoopbackTelemetry(
-                AudioCodec: "opus",
-                AudioProfile: session.AudioProfile);
-            _lastSnapshotJson = null;
-        }
+                _loopbackMode = LoopbackMode.Server;
+                _loopbackUplinkPaused = true;
+                _isTransmitting = false;
+                _localAudioLevel = 0f;
+                _loopbackTelemetry = new LoopbackTelemetry(
+                    AudioCodec: "opus",
+                    AudioProfile: session.AudioProfile);
+                _lastSnapshotJson = null;
+            }
+        }, cancellationToken).ConfigureAwait(false);
 
         RaiseStateChanged();
-        return Task.CompletedTask;
     }
 
-    public Task StopLoopbackAsync(CancellationToken cancellationToken = default)
+    public async Task StopLoopbackAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ThrowIfDisposed();
 
         if (_fallback is not null)
         {
-            return _fallback.StopLoopbackAsync(cancellationToken);
+            await _fallback.StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
+            return;
         }
 
-        lock (_sync)
+        await Task.Run(() =>
         {
-            ThrowIfDisposed();
-            int code = MumboVoiceNative.StopLoopback(_handle);
-            if (code != 0)
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
             {
-                throw new InvalidOperationException($"mumbo_voice_stop_loopback failed with code {code}.");
-            }
+                ThrowIfDisposed();
+                int code = MumboVoiceNative.StopLoopback(_handle);
+                if (code != 0)
+                {
+                    throw new InvalidOperationException($"mumbo_voice_stop_loopback failed with code {code}.");
+                }
 
-            _loopbackMode = LoopbackMode.Off;
-            _loopbackUplinkPaused = false;
-            _loopbackAudioLevel = 0f;
-            _loopbackTelemetry = null;
-            _lastSnapshotJson = null;
-        }
+                _loopbackMode = LoopbackMode.Off;
+                _loopbackUplinkPaused = false;
+                _loopbackAudioLevel = 0f;
+                _loopbackTelemetry = null;
+                _lastSnapshotJson = null;
+            }
+        }, cancellationToken).ConfigureAwait(false);
 
         RaiseStateChanged();
-        return Task.CompletedTask;
     }
 
-    public Task SetLoopbackGainAsync(double gain, CancellationToken cancellationToken = default)
+    public async Task SetLoopbackGainAsync(double gain, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ThrowIfDisposed();
 
         if (_fallback is not null)
         {
-            return _fallback.SetLoopbackGainAsync(gain, cancellationToken);
+            await _fallback.SetLoopbackGainAsync(gain, cancellationToken).ConfigureAwait(false);
+            return;
         }
 
         double clamped = LoopbackDefaults.ClampGain(gain);
-        lock (_sync)
+        await Task.Run(() =>
         {
-            ThrowIfDisposed();
-            int code = MumboVoiceNative.SetLoopbackGain(_handle, (float)clamped);
-            if (code != 0)
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
             {
-                throw new InvalidOperationException($"mumbo_voice_set_loopback_gain failed with code {code}.");
-            }
+                ThrowIfDisposed();
+                int code = MumboVoiceNative.SetLoopbackGain(_handle, (float)clamped);
+                if (code != 0)
+                {
+                    throw new InvalidOperationException($"mumbo_voice_set_loopback_gain failed with code {code}.");
+                }
 
-            _loopbackGain = clamped;
-            _lastSnapshotJson = null;
-        }
+                _loopbackGain = clamped;
+                _lastSnapshotJson = null;
+            }
+        }, cancellationToken).ConfigureAwait(false);
 
         RaiseStateChanged();
-        return Task.CompletedTask;
     }
 
     public AudioDeviceList ListAudioDevices()
