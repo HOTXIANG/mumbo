@@ -1018,4 +1018,146 @@ final class DualPlaneConnectionRecoveryTests: XCTestCase {
         XCTAssertEqual(store.controlPlaneState, .disconnected)
         XCTAssertEqual(store.mediaPlaneState, .disconnected)
     }
+
+    @MainActor
+    func testRefreshSucceedsButReconnectFailsSchedulesBackoffInsteadOfStuckDisconnected() async throws {
+        final class SleepRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [Duration] = []
+            func append(_ d: Duration) { lock.withLock { values.append(d) } }
+            func contains(_ d: Duration) -> Bool { lock.withLock { values.contains(d) } }
+        }
+        let transport = MockVoiceTransport()
+        let clock = TestClock()
+        let sleeps = SleepRecorder()
+        let controller = MumboSessionController(
+            apiClient: makeStubClient(),
+            transport: transport,
+            nowProvider: { clock.now() },
+            sleepProvider: { duration in
+                sleeps.append(duration)
+                try await Task.sleep(for: .seconds(3600))
+            },
+            jitterProvider: { 0.5 },
+            tokenRefreshProvider: { _, channelID, req in
+                JoinTokenResponse(
+                    url: "wss://livekit.example.com",
+                    token: "refreshed-ok-but-sfu-down",
+                    channelID: channelID,
+                    roomName: "mumbo-\(channelID)",
+                    identity: req.identity,
+                    displayName: req.displayName,
+                    expiresAt: "2099-01-01T02:00:00Z"
+                )
+            }
+        )
+
+        try await controller.connect(using: makeJoinToken())
+        transport.nextConnectError = MumboAPIError.httpError(statusCode: 503, code: "unavailable", message: "SFU down")
+        transport.simulateDisconnect(reason: .tokenExpiredOrRevoked)
+
+        for _ in 0..<100 {
+            if case .reconnecting = controller.mediaPlaneState { break }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+
+        if case let .reconnecting(attempt, _) = controller.mediaPlaneState {
+            XCTAssertEqual(attempt, 1)
+        } else {
+            XCTFail("Expected mediaPlaneState == .reconnecting(attempt: 1, ...), got \(controller.mediaPlaneState)")
+        }
+        XCTAssertNotNil(controller.restoreTarget)
+        XCTAssertTrue(sleeps.contains(.milliseconds(5000)))
+    }
+
+    @MainActor
+    func testChannelFull403DoesNotFallBackToRoot() async throws {
+        var requestedPaths: [String] = []
+        DualPlaneStubURLProtocol.handler = { [self] request in
+            requestedPaths.append(request.url!.path)
+            let err = #"{"error":{"code":"channel_full","message":"channel is full"}}"#
+            return (makeHTTPResponse(for: request, status: 403), Data(err.utf8))
+        }
+
+        let transport = MockVoiceTransport()
+        let controller = MumboSessionController(
+            apiClient: makeStubClient(),
+            transport: transport,
+            sleepProvider: { _ in try await Task.sleep(for: .seconds(3600)) }
+        )
+
+        try await controller.connect(using: makeJoinToken(channelID: "team-full", roomName: "mumbo-team-full"))
+        transport.simulateDisconnect(reason: .tokenExpiredOrRevoked)
+
+        for _ in 0..<100 {
+            if controller.mediaPlaneState == .disconnected && controller.lastNotice == MumboDisconnectReason.channelFull.userFacingMessage {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+
+        XCTAssertEqual(controller.mediaPlaneState, .disconnected)
+        XCTAssertEqual(controller.lastNotice, MumboDisconnectReason.channelFull.userFacingMessage)
+        XCTAssertFalse(requestedPaths.contains(where: { $0.contains("/root/") }), "403 channel_full must not fall back to root")
+        XCTAssertNil(controller.restoreTarget)
+    }
+
+    @MainActor
+    func testSessionStoreSSE404ExitsConnectingCleanlyWithoutDroppingVoice() async throws {
+        let rootChannel = MumboChannel(id: "root", parentID: nil, name: "Root", roomName: "mumbo-root", createdAt: "2026-01-01T00:00:00Z")
+        DualPlaneStubURLProtocol.handler = { [self] request in
+            let path = request.url!.path
+            if path == "/api/v1/server" {
+                let body = #"{"name":"Legacy","version":"0.1.0","protocol_version":"1","livekit_url":"ws://localhost:7880","root_channel_id":"root","channel_count":1}"#
+                return (makeHTTPResponse(for: request, status: 200), Data(body.utf8))
+            }
+            if path == "/api/v1/channels" {
+                let body = #"{"channels":[{"id":"root","parent_id":null,"name":"Root","description":"","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-01-01T00:00:00Z"}]}"#
+                return (makeHTTPResponse(for: request, status: 200), Data(body.utf8))
+            }
+            if path == "/api/v1/presence" {
+                return (makeHTTPResponse(for: request, status: 200), Data(#"{"participants":[]}"#.utf8))
+            }
+            if path == "/api/v1/channels/root/token" {
+                let body = #"{"url":"ws://localhost:7880","token":"legacy-jwt","channel_id":"root","room_name":"mumbo-root","identity":"alice","display_name":"Alice","expires_at":"2099-01-01T00:00:00Z"}"#
+                return (makeHTTPResponse(for: request, status: 200), Data(body.utf8))
+            }
+            return (makeHTTPResponse(for: request, status: 404), Data(#"{"error":{"code":"not_found","message":"no sse"}}"#.utf8))
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [DualPlaneStubURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let transport = MockVoiceTransport()
+
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults,
+            bookmarksStorageKey: "bm404.\(UUID().uuidString)",
+            recentServersStorageKey: "rec404.\(UUID().uuidString)",
+            presencePollInterval: .seconds(60),
+            eventStreamFactory: { _, _ in
+                AsyncThrowingStream { continuation in
+                    continuation.finish(throwing: MumboAPIError.httpError(statusCode: 404, code: "not_found", message: "no sse"))
+                }
+            },
+            apiClientFactory: { MumboAPIClient(baseURL: $0, session: session) }
+        )
+
+        await store.connect(
+            to: MumboServerBookmark(name: "Legacy", baseURLString: "http://127.0.0.1:8080", identity: "alice", displayName: "Alice"),
+            autoJoinRoot: false
+        )
+        await store.joinChannel(rootChannel)
+
+        for _ in 0..<100 {
+            if store.controlPlaneState != .connecting { break }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+
+        XCTAssertEqual(store.controlPlaneState, .disconnected)
+        XCTAssertEqual(store.mediaPlaneState, .connected)
+        XCTAssertTrue(store.isVoiceActive)
+        XCTAssertEqual(store.activeChannelID, "root")
+    }
 }

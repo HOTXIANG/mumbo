@@ -325,17 +325,23 @@ public final class MumboSessionController {
     private func connect(
         using joinToken: JoinTokenResponse,
         requestGeneration: UInt64,
-        isRecovery: Bool = false
+        isRecovery: Bool = false,
+        expectedReconnectGeneration: UInt64? = nil
     ) async throws {
+        let reconnectGen: UInt64
         if isRecovery {
-            // Do not cancel reconnectTask when executing inside it (would cancel Room.connect).
+            // Preserve the active reconnectGeneration and reconnectTask handle so external
+            // cancellation can cancel in-flight connects and caller catch guards stay valid.
             tokenRefreshTask?.cancel()
             tokenRefreshTask = nil
-            reconnectTask = nil
+            reconnectGen = expectedReconnectGeneration ?? generations.reconnectGeneration
+            if Task.isCancelled {
+                throw CancellationError()
+            }
         } else {
             cancelRecoveryTasks()
+            reconnectGen = generations.nextReconnect()
         }
-        let reconnectGen = generations.nextReconnect()
         let mediaGen = generations.nextMediaAttempt()
 
         selectedChannelID = joinToken.channelID
@@ -707,10 +713,17 @@ public final class MumboSessionController {
 
         if let cached = cachedJoinToken {
             do {
-                try await connect(using: cached, requestGeneration: requestGeneration, isRecovery: true)
+                try await connect(
+                    using: cached,
+                    requestGeneration: requestGeneration,
+                    isRecovery: true,
+                    expectedReconnectGeneration: reconnectGeneration
+                )
                 return
             } catch {
-                guard generations.matchesConnectionRequest(requestGeneration) else { return }
+                guard !Task.isCancelled,
+                      generations.matchesConnectionRequest(requestGeneration),
+                      generations.matchesReconnect(reconnectGeneration) else { return }
                 if let apiError = error as? MumboAPIError,
                    case let .httpError(statusCode, code, message) = apiError {
                     let classified = MumboDisconnectReason.classifyControlPlaneError(
@@ -725,7 +738,7 @@ public final class MumboSessionController {
                     if classified.requiresTokenRefresh {
                         await recoverWithTokenRefresh(
                             requestGeneration: requestGeneration,
-                            reconnectGeneration: generations.reconnectGeneration
+                            reconnectGeneration: reconnectGeneration
                         )
                         return
                     }
@@ -735,7 +748,7 @@ public final class MumboSessionController {
 
         await recoverWithTokenRefresh(
             requestGeneration: requestGeneration,
-            reconnectGeneration: generations.reconnectGeneration
+            reconnectGeneration: reconnectGeneration
         )
     }
 
@@ -743,7 +756,8 @@ public final class MumboSessionController {
         requestGeneration: UInt64,
         reconnectGeneration: UInt64
     ) async {
-        guard generations.matchesConnectionRequest(requestGeneration),
+        guard !Task.isCancelled,
+              generations.matchesConnectionRequest(requestGeneration),
               generations.matchesReconnect(reconnectGeneration),
               let apiClient,
               let targetChannelID = restoreTarget?.channelID ?? selectedChannelID,
@@ -758,89 +772,165 @@ public final class MumboSessionController {
             displayName: restoreTarget?.displayName ?? cachedDisplayName
         )
 
+        let tokenToConnect: JoinTokenResponse
+        var fellBackToRoot = false
         do {
-            let refreshed = try await fetchRefreshedToken(
+            tokenToConnect = try await fetchRefreshedToken(
                 client: apiClient,
                 channelID: targetChannelID,
                 request: request
             )
-            guard generations.matchesConnectionRequest(requestGeneration),
-                  generations.matchesReconnect(reconnectGeneration) else {
-                return
-            }
-            try await connect(using: refreshed, requestGeneration: requestGeneration, isRecovery: true)
         } catch let MumboAPIError.httpError(statusCode, code, message) {
-            guard generations.matchesConnectionRequest(requestGeneration),
+            guard !Task.isCancelled,
+                  generations.matchesConnectionRequest(requestGeneration),
                   generations.matchesReconnect(reconnectGeneration) else {
                 return
-            }
-            if statusCode == 409 || code.lowercased().contains("identity_in_use") {
-                handleTransportDisconnected(reason: .duplicateIdentityRejected, expectedGeneration: requestGeneration)
-                return
-            }
-            let rootChannelID = serverInfo?.rootChannelID ?? "root"
-            if (statusCode == 403 || statusCode == 404) && targetChannelID != rootChannelID {
-                do {
-                    let fallback = try await fetchRefreshedToken(
-                        client: apiClient,
-                        channelID: rootChannelID,
-                        request: request
-                    )
-                    guard generations.matchesConnectionRequest(requestGeneration),
-                          generations.matchesReconnect(reconnectGeneration) else {
-                        return
-                    }
-                    try await connect(using: fallback, requestGeneration: requestGeneration, isRecovery: true)
-                    emitNotice(
-                        "Previous channel unavailable; rejoined \(rootChannelID).",
-                        type: .info,
-                        cooldownKey: nil,
-                        bypassCooldown: true
-                    )
-                    return
-                } catch {
-                    guard generations.matchesConnectionRequest(requestGeneration) else { return }
-                }
             }
             let classified = MumboDisconnectReason.classifyControlPlaneError(
                 statusCode: statusCode,
                 code: code,
                 message: message
             )
+            // Classify terminal stops (e.g., 409 identity_in_use, 403 channel_full) before root fallback.
             if classified.isTerminalStop {
                 handleTransportDisconnected(reason: classified, expectedGeneration: requestGeneration)
                 return
             }
-            let nextEffect = recoveryMachine.didDisconnect(
-                reason: classified.isRetryable ? classified : .serverUnavailable,
-                generation: recoveryMachine.currentGeneration,
-                isNetworkAvailable: isNetworkAvailable,
-                jitterUnit: jitterProvider(),
-                disconnectedAt: nowProvider()
-            )
-            applyRecoveryEffect(
-                nextEffect,
-                requestGeneration: requestGeneration,
-                reconnectGeneration: reconnectGeneration
-            )
+            let rootChannelID = serverInfo?.rootChannelID ?? "root"
+            if (statusCode == 403 || statusCode == 404) && targetChannelID != rootChannelID {
+                do {
+                    tokenToConnect = try await fetchRefreshedToken(
+                        client: apiClient,
+                        channelID: rootChannelID,
+                        request: request
+                    )
+                    fellBackToRoot = true
+                } catch let MumboAPIError.httpError(fbStatus, fbCode, fbMessage) {
+                    guard !Task.isCancelled,
+                          generations.matchesConnectionRequest(requestGeneration),
+                          generations.matchesReconnect(reconnectGeneration) else {
+                        return
+                    }
+                    let fbClassified = MumboDisconnectReason.classifyControlPlaneError(
+                        statusCode: fbStatus,
+                        code: fbCode,
+                        message: fbMessage
+                    )
+                    if fbClassified.isTerminalStop {
+                        handleTransportDisconnected(reason: fbClassified, expectedGeneration: requestGeneration)
+                        return
+                    }
+                    scheduleRetryAfterRecoveryFailure(
+                        reason: fbClassified.isRetryable ? fbClassified : .serverUnavailable,
+                        requestGeneration: requestGeneration,
+                        reconnectGeneration: reconnectGeneration
+                    )
+                    return
+                } catch {
+                    guard !Task.isCancelled,
+                          generations.matchesConnectionRequest(requestGeneration),
+                          generations.matchesReconnect(reconnectGeneration) else {
+                        return
+                    }
+                    scheduleRetryAfterRecoveryFailure(
+                        reason: .networkLoss,
+                        requestGeneration: requestGeneration,
+                        reconnectGeneration: reconnectGeneration
+                    )
+                    return
+                }
+            } else {
+                scheduleRetryAfterRecoveryFailure(
+                    reason: classified.isRetryable ? classified : .serverUnavailable,
+                    requestGeneration: requestGeneration,
+                    reconnectGeneration: reconnectGeneration
+                )
+                return
+            }
         } catch {
-            guard generations.matchesConnectionRequest(requestGeneration),
+            guard !Task.isCancelled,
+                  generations.matchesConnectionRequest(requestGeneration),
                   generations.matchesReconnect(reconnectGeneration) else {
                 return
             }
-            let nextEffect = recoveryMachine.didDisconnect(
+            scheduleRetryAfterRecoveryFailure(
                 reason: .networkLoss,
-                generation: recoveryMachine.currentGeneration,
-                isNetworkAvailable: isNetworkAvailable,
-                jitterUnit: jitterProvider(),
-                disconnectedAt: nowProvider()
+                requestGeneration: requestGeneration,
+                reconnectGeneration: reconnectGeneration
             )
-            applyRecoveryEffect(
-                nextEffect,
+            return
+        }
+
+        guard !Task.isCancelled,
+              generations.matchesConnectionRequest(requestGeneration),
+              generations.matchesReconnect(reconnectGeneration) else {
+            return
+        }
+
+        do {
+            try await connect(
+                using: tokenToConnect,
+                requestGeneration: requestGeneration,
+                isRecovery: true,
+                expectedReconnectGeneration: reconnectGeneration
+            )
+            if fellBackToRoot,
+               generations.matchesConnectionRequest(requestGeneration),
+               generations.matchesReconnect(reconnectGeneration) {
+                emitNotice(
+                    "Previous channel unavailable; rejoined \(tokenToConnect.channelID).",
+                    type: .info,
+                    cooldownKey: nil,
+                    bypassCooldown: true
+                )
+            }
+        } catch {
+            guard !Task.isCancelled,
+                  generations.matchesConnectionRequest(requestGeneration),
+                  generations.matchesReconnect(reconnectGeneration) else {
+                return
+            }
+            let retryReason: MumboDisconnectReason
+            if let apiError = error as? MumboAPIError,
+               case let .httpError(statusCode, code, message) = apiError {
+                let classified = MumboDisconnectReason.classifyControlPlaneError(
+                    statusCode: statusCode,
+                    code: code,
+                    message: message
+                )
+                if classified.isTerminalStop {
+                    handleTransportDisconnected(reason: classified, expectedGeneration: requestGeneration)
+                    return
+                }
+                retryReason = classified.isRetryable ? classified : .serverUnavailable
+            } else {
+                retryReason = .networkLoss
+            }
+            scheduleRetryAfterRecoveryFailure(
+                reason: retryReason,
                 requestGeneration: requestGeneration,
                 reconnectGeneration: reconnectGeneration
             )
         }
+    }
+
+    private func scheduleRetryAfterRecoveryFailure(
+        reason: MumboDisconnectReason,
+        requestGeneration: UInt64,
+        reconnectGeneration: UInt64
+    ) {
+        let nextEffect = recoveryMachine.didDisconnect(
+            reason: reason,
+            generation: recoveryMachine.currentGeneration,
+            isNetworkAvailable: isNetworkAvailable,
+            jitterUnit: jitterProvider(),
+            disconnectedAt: nowProvider()
+        )
+        applyRecoveryEffect(
+            nextEffect,
+            requestGeneration: requestGeneration,
+            reconnectGeneration: reconnectGeneration
+        )
     }
 
     private func fetchRefreshedToken(

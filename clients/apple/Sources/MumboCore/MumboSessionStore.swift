@@ -822,6 +822,10 @@ public final class MumboSessionStore: ObservableObject {
                     break
                 } catch let MumboAPIError.httpError(statusCode, _, _) where statusCode == 404 {
                     // Older server without GET /api/v1/events; rely on polling fallback cleanly.
+                    if self.controlStreamGeneration == expectedControlGen,
+                       self.apiClient?.baseURL == client.baseURL {
+                        self.controlPlaneState = .disconnected
+                    }
                     break
                 } catch {
                     needsFallbackRefresh = true

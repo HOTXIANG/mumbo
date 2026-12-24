@@ -428,6 +428,7 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var registeredRPCMethods: [String: MumboRPCHandler] = [:]
     public var mockRPCHandler: ((String, String, String, TimeInterval) async throws -> String)?
     public var mockRPCError: Error?
+    public var nextConnectError: Error?
     public var mockSetMutedError: Error?
     public var mockSetDeafenedError: Error?
 
@@ -436,6 +437,10 @@ public final class MockVoiceTransport: VoiceTransport {
     }
 
     public func connect(using joinToken: JoinTokenResponse) async throws {
+        if let error = nextConnectError {
+            nextConnectError = nil
+            throw error
+        }
         connectionGeneration &+= 1
         connectCallCount += 1
         microphoneCaptureActivatedCount += 1
