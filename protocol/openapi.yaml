@@ -4128,6 +4128,327 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/auth/session:
+    post:
+      operationId: createAuthSession
+      summary: Create a hybrid user session
+      description: |
+        Issues an opaque stable `user_id`, a short-lived opaque access session
+        token (`mbs_...`), and a single-use rotating opaque refresh token (`mbr_...`).
+        Supports guest access (when allowed by policy), PBKDF2-SHA256 instance
+        passphrase, short-lived/one-time invite codes, and optional local accounts.
+        External federation modes (`oidc`, `passkey`) are reserved for Phase 2 and
+        return `501 federation_not_implemented`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AuthSessionRequest"
+      responses:
+        "201":
+          description: Session created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthSessionResponse"
+        "400":
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Invalid local credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Access policy denied (passphrase or invite required/invalid/expired/revoked/exhausted)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Username already taken
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "501":
+          description: External federation provider not yet implemented
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/auth/refresh:
+    post:
+      operationId: refreshAuthSession
+      summary: Rotate a single-use opaque refresh token
+      description: |
+        Exchanges an unconsumed refresh token for a new access session token and
+        new refresh token in the same token family. Reusing an already-consumed
+        refresh token revokes the entire token family and returns `401 refresh_token_reused`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AuthRefreshRequest"
+      responses:
+        "200":
+          description: Tokens rotated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthSessionResponse"
+        "400":
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Invalid, expired, revoked, or reused refresh token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/auth/logout:
+    post:
+      operationId: logoutAuthSession
+      summary: Revoke the current session token family
+      description: "Accepts `Authorization: Bearer <access_token>` and/or a JSON body with `refresh_token`."
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AuthLogoutRequest"
+      responses:
+        "204":
+          description: Session family revoked
+        "400":
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/auth/me:
+    get:
+      operationId: getAuthMe
+      summary: Return the authenticated user identity and session metadata
+      security:
+        - adminBearerAuth: []
+      responses:
+        "200":
+          description: Authenticated session details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthMeResponse"
+        "401":
+          description: Missing, invalid, expired, or revoked access token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/invites:
+    get:
+      operationId: adminListInvites
+      summary: List invite codes (metadata only, never plaintext secrets)
+      security:
+        - adminBearerAuth: []
+        - adminSessionCookie: []
+      parameters:
+        - name: include_revoked
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: true
+      responses:
+        "200":
+          description: Invite code metadata list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminInviteListResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      operationId: adminCreateInvite
+      summary: Create a short-lived or one-time invite code
+      description: Plaintext invite `code` is returned only once on creation; only its SHA-256 hash is stored.
+      security:
+        - adminBearerAuth: []
+        - adminSessionCookie: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminCreateInviteRequest"
+      responses:
+        "201":
+          description: Invite created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminCreateInviteResponse"
+        "400":
+          description: Invalid input
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Admin role required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/invites/{id}:
+    get:
+      operationId: adminGetInvite
+      summary: Get invite code metadata by ID
+      security:
+        - adminBearerAuth: []
+        - adminSessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Invite metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminInvite"
+        "404":
+          description: Invite not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      operationId: adminUpdateInvite
+      summary: Update invite metadata with optional optimistic concurrency
+      security:
+        - adminBearerAuth: []
+        - adminSessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminUpdateInviteRequest"
+      responses:
+        "200":
+          description: Updated invite metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminInvite"
+        "404":
+          description: Invite not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Version conflict
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      operationId: adminDeleteInvite
+      summary: Permanently delete an invite code
+      security:
+        - adminBearerAuth: []
+        - adminSessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Invite deleted
+        "404":
+          description: Invite not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/invites/{id}/revoke:
+    post:
+      operationId: adminRevokeInvite
+      summary: Revoke an invite code immediately
+      security:
+        - adminBearerAuth: []
+        - adminSessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Invite revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminInvite"
+        "404":
+          description: Invite not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+
 components:
   securitySchemes:
     adminSessionCookie:
@@ -7122,6 +7443,236 @@ components:
           type: boolean
         profile:
           $ref: "#/components/schemas/UserProfile"
+
+    AuthIdentityProvider:
+      type: string
+      enum: [guest, passphrase, invite, local, oidc, passkey]
+
+    AuthExternalIdentity:
+      type: object
+      description: Reserved schema fields for Phase 2 OIDC/Passkey external federation.
+      required: [provider, subject]
+      properties:
+        provider:
+          $ref: "#/components/schemas/AuthIdentityProvider"
+        issuer:
+          type: string
+        subject:
+          type: string
+        verified_at:
+          type: string
+          format: date-time
+
+    AuthUser:
+      type: object
+      required: [user_id, display_name, provider, created_at, updated_at, last_seen_at]
+      properties:
+        user_id:
+          type: string
+        display_name:
+          type: string
+        username:
+          type: string
+        provider:
+          $ref: "#/components/schemas/AuthIdentityProvider"
+        external_identities:
+          type: array
+          items:
+            $ref: "#/components/schemas/AuthExternalIdentity"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        last_seen_at:
+          type: string
+          format: date-time
+
+    AuthSessionRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        mode:
+          type: string
+          enum: [guest, passphrase, invite, local_register, local_login, oidc, passkey]
+        display_name:
+          type: string
+          maxLength: 128
+        passphrase:
+          type: string
+          format: password
+          maxLength: 128
+          writeOnly: true
+        invite_code:
+          type: string
+          format: password
+          writeOnly: true
+        username:
+          type: string
+          minLength: 3
+          maxLength: 64
+        password:
+          type: string
+          format: password
+          maxLength: 128
+          writeOnly: true
+
+    AuthSessionResponse:
+      type: object
+      required:
+        - user
+        - access_token
+        - access_expires_at
+        - refresh_token
+        - refresh_expires_at
+        - family_id
+        - auth_method
+      properties:
+        user:
+          $ref: "#/components/schemas/AuthUser"
+        access_token:
+          type: string
+        access_expires_at:
+          type: string
+          format: date-time
+        refresh_token:
+          type: string
+        refresh_expires_at:
+          type: string
+          format: date-time
+        family_id:
+          type: string
+        auth_method:
+          type: string
+
+    AuthRefreshRequest:
+      type: object
+      additionalProperties: false
+      required: [refresh_token]
+      properties:
+        refresh_token:
+          type: string
+          format: password
+          writeOnly: true
+
+    AuthLogoutRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        refresh_token:
+          type: string
+          format: password
+          writeOnly: true
+
+    AuthMeResponse:
+      type: object
+      required: [user, family_id, access_expires_at, auth_method]
+      properties:
+        user:
+          $ref: "#/components/schemas/AuthUser"
+        family_id:
+          type: string
+        access_expires_at:
+          type: string
+          format: date-time
+        auth_method:
+          type: string
+
+    AdminInvite:
+      type: object
+      required: [id, max_uses, uses, created_at, expires_at, updated_at, version, active]
+      properties:
+        id:
+          type: string
+        label:
+          type: string
+        note:
+          type: string
+        max_uses:
+          type: integer
+          minimum: 0
+        uses:
+          type: integer
+          minimum: 0
+        created_by:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: ["string", "null"]
+          format: date-time
+        revoked_at:
+          type: ["string", "null"]
+          format: date-time
+        revoked_by:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+        version:
+          type: integer
+          format: int64
+        active:
+          type: boolean
+
+    AdminInviteListResponse:
+      type: object
+      required: [invites]
+      properties:
+        invites:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminInvite"
+
+    AdminCreateInviteRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        label:
+          type: string
+          maxLength: 128
+        note:
+          type: string
+          maxLength: 512
+        max_uses:
+          type: integer
+          minimum: 0
+        expires_at:
+          type: ["string", "null"]
+          format: date-time
+
+    AdminCreateInviteResponse:
+      type: object
+      required: [invite, code]
+      properties:
+        invite:
+          $ref: "#/components/schemas/AdminInvite"
+        code:
+          type: string
+          description: Plaintext invite code returned only once upon creation.
+
+    AdminUpdateInviteRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        label:
+          type: string
+          maxLength: 128
+        note:
+          type: string
+          maxLength: 512
+        max_uses:
+          type: integer
+          minimum: 0
+        expires_at:
+          type: ["string", "null"]
+          format: date-time
+        version:
+          type: integer
+          format: int64
+
 
     PresetV2TrackSendRoute:
       type: object

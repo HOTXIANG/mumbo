@@ -251,3 +251,41 @@ func TestLogSubscribeCloseConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestLogRedactsPassphraseInviteAndOpaquePrefixes(t *testing.T) {
+	const (
+		rawAccess  = "mbs_abcdefghijklmnopqrstuvwxyz0123456789"
+		rawRefresh = "mbr_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+		rawInvite  = "mbi_1234567890abcdefghijklmnopqrstuvwxyz"
+	)
+	log := NewLog(16)
+	ev := log.Record("auth", "leak "+rawAccess+" "+rawRefresh+" "+rawInvite, map[string]any{
+		"passphrase":    "super-secret-passphrase",
+		"invite_code":   rawInvite,
+		"invite_secret": "another-secret",
+		"refresh_token": rawRefresh,
+		"code_hash":     "abcdef0123456789",
+		"note":          "raw " + rawAccess + " and " + rawRefresh + " and " + rawInvite,
+		"user_id":       "usr_0123456789abcdef",
+		"family_id":     "fam_0123456789abcdef",
+		"invite_id":     "inv_0123456789abcdef",
+	})
+
+	for _, secret := range []string{rawAccess, rawRefresh, rawInvite, "super-secret-passphrase", "another-secret", "abcdef0123456789"} {
+		if contains := (ev.Summary == secret); contains {
+			t.Fatalf("unexpected raw summary: %q", ev.Summary)
+		}
+		if note, _ := ev.Data["note"].(string); note != "raw "+RedactedValue+" and "+RedactedValue+" and "+RedactedValue {
+			t.Fatalf("expected opaque prefixes redacted in note, got %q", note)
+		}
+	}
+	for _, key := range []string{"passphrase", "invite_code", "invite_secret", "refresh_token", "code_hash"} {
+		if ev.Data[key] != RedactedValue {
+			t.Fatalf("expected %q to be redacted, got %#v", key, ev.Data[key])
+		}
+	}
+	// Non-secret identifiers must remain readable for diagnostics.
+	if ev.Data["user_id"] != "usr_0123456789abcdef" || ev.Data["family_id"] != "fam_0123456789abcdef" || ev.Data["invite_id"] != "inv_0123456789abcdef" {
+		t.Fatalf("expected safe IDs preserved, got %+v", ev.Data)
+	}
+}
