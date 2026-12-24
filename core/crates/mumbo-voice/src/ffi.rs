@@ -11,13 +11,15 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    zeroize_string, AudioProfile, AudioQoSStats, ChannelSwitchAck, ChannelSwitchInbox,
-    ChannelSwitchValidator, E2eeConfig, E2eeKeyInputMode, E2eeKeyStatus, E2eeSessionController,
+    zeroize_string, AudioProfile, AudioQoSStats, E2eeConfig, E2eeKeyInputMode, E2eeKeyStatus,
     ParticipantState, VadConfig, VoiceConnectionState, VoiceJoinParams, VoiceMediaOptions,
 };
 
 #[cfg(not(feature = "livekit"))]
-use crate::{MockVoiceTransport, VoiceTransport};
+use crate::{
+    ChannelSwitchAck, ChannelSwitchInbox, ChannelSwitchValidator, E2eeSessionController,
+    MockVoiceTransport, VoiceTransport,
+};
 
 #[cfg(feature = "livekit")]
 use crate::{

@@ -604,6 +604,15 @@ impl E2eeKeyMaterial {
         self.zeroized
     }
 
+    /// Returns the byte length of the stored key material (`0` if zeroized).
+    pub fn byte_len(&self) -> usize {
+        if self.zeroized {
+            0
+        } else {
+            self.bytes.len()
+        }
+    }
+
     /// Returns a cloned copy of the key bytes (caller must volatile-zeroize it).
     pub fn copy_bytes(&self) -> Option<Vec<u8>> {
         if self.zeroized {
@@ -724,7 +733,47 @@ impl E2eeSessionController {
         }
     }
 
+    fn validate_material_against_config(
+        material: &E2eeKeyMaterial,
+        config: &E2eeConfig,
+        slot_label: &str,
+    ) -> Result<(), VoiceError> {
+        if material.is_zeroized() {
+            return Err(VoiceError::Unsupported(format!(
+                "E2EE key material for {slot_label} has been zeroized"
+            )));
+        }
+        let actual_kdf = material.input_mode().key_derivation();
+        if actual_kdf != config.key_derivation {
+            return Err(VoiceError::Unsupported(format!(
+                "E2EE pre-loaded key for {slot_label} uses {:?} ({:?}), but session requires {:?}",
+                material.input_mode(),
+                actual_kdf,
+                config.key_derivation
+            )));
+        }
+        let ring_size = config.key_ring_size.max(1);
+        if material.key_index() < 0 || material.key_index() >= ring_size {
+            return Err(VoiceError::Unsupported(format!(
+                "E2EE pre-loaded key index {} for {slot_label} out of range 0..{ring_size}",
+                material.key_index()
+            )));
+        }
+        if material.input_mode() == E2eeKeyInputMode::RawBytes
+            && material.byte_len() < config.key_size_bytes
+        {
+            return Err(VoiceError::Unsupported(format!(
+                "E2EE pre-loaded raw key for {slot_label} is {} bytes, requires at least {} bytes",
+                material.byte_len(),
+                config.key_size_bytes
+            )));
+        }
+        Ok(())
+    }
+
     /// Applies a validated [`E2eeConfig`]. Disabling E2EE zeroizes all keys.
+    /// When enabling E2EE, fails closed if any pre-loaded key violates the
+    /// target KDF, ring size, or minimum raw key length.
     pub fn configure(&mut self, config: E2eeConfig) -> Result<(), VoiceError> {
         config.validate()?;
         if !config.enabled {
@@ -732,6 +781,12 @@ impl E2eeSessionController {
             self.config = E2eeConfig::disabled();
             self.state = E2eeRuntimeState::Disabled;
             return Ok(());
+        }
+        if let Some(shared) = &self.shared_key {
+            Self::validate_material_against_config(shared, &config, "shared")?;
+        }
+        for (pid, mat) in &self.participant_keys {
+            Self::validate_material_against_config(mat, &config, pid)?;
         }
         self.config = config;
         self.state = if self.has_required_key() {
@@ -743,6 +798,10 @@ impl E2eeSessionController {
     }
 
     /// Stores a key for the shared slot or a specific participant.
+    ///
+    /// When E2EE is not yet configured (`!self.config.enabled`), raw keys accept
+    /// the AES-128 floor (`16` bytes) and full ring range (`0..=255`); exact
+    /// KDF, ring size, and key length are enforced fail-closed by [`Self::configure`].
     pub fn set_key(
         &mut self,
         participant_id: Option<&str>,
@@ -759,18 +818,27 @@ impl E2eeSessionController {
                 self.config.key_derivation
             )));
         }
-        let ring_size = self.config.key_ring_size.max(1);
+        let ring_size = if self.config.enabled {
+            self.config.key_ring_size.max(1)
+        } else {
+            E2EE_MAX_KEY_RING_SIZE
+        };
         if key_index < 0 || key_index >= ring_size {
             zeroize_bytes(&mut key_bytes);
             return Err(VoiceError::Unsupported(format!(
                 "E2EE key_index {key_index} out of range 0..{ring_size}"
             )));
         }
+        let required_key_size = if self.config.enabled {
+            self.config.key_size_bytes
+        } else {
+            E2EE_KEY_SIZE_128_BYTES
+        };
         let material = E2eeKeyMaterial::from_bytes_for_mode(
             key_bytes,
             key_index,
             input_mode,
-            self.config.key_size_bytes,
+            required_key_size,
             self.epoch,
         )?;
         match participant_id.map(str::trim).filter(|id| !id.is_empty()) {
@@ -895,6 +963,97 @@ impl E2eeSessionController {
             ratchet_salt: self.config.ratchet_salt.clone(),
         }
     }
+}
+
+/// Sanitized raw WebRTC audio stats record used to aggregate [`RtcStatsSample`]
+/// with `rtc.id` deduplication across `room.get_stats()` and `track.get_stats()`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AudioRtpStatRecord<'a> {
+    InboundAudio {
+        id: &'a str,
+        bytes_received: u64,
+        packets_received: u64,
+        packets_lost: i64,
+        jitter_secs: f64,
+        frames_dropped: u32,
+    },
+    OutboundAudio {
+        id: &'a str,
+        bytes_sent: u64,
+    },
+    RemoteInboundAudio {
+        id: &'a str,
+        round_trip_time_secs: f64,
+    },
+    CandidatePairRtt {
+        id: &'a str,
+        current_round_trip_time_secs: f64,
+    },
+}
+
+/// Aggregates sanitized audio RTP/RTT records into a single [`RtcStatsSample`],
+/// deduplicating any non-empty `id` so overlapping `room.get_stats()` and
+/// `track.get_stats()` entries are never double-counted.
+pub fn aggregate_audio_qos_sample<'a>(
+    records: impl IntoIterator<Item = AudioRtpStatRecord<'a>>,
+) -> RtcStatsSample {
+    let mut sample = RtcStatsSample::default();
+    let mut seen_ids = std::collections::HashSet::<&'a str>::new();
+
+    for record in records {
+        let id = match record {
+            AudioRtpStatRecord::InboundAudio { id, .. }
+            | AudioRtpStatRecord::OutboundAudio { id, .. }
+            | AudioRtpStatRecord::RemoteInboundAudio { id, .. }
+            | AudioRtpStatRecord::CandidatePairRtt { id, .. } => id,
+        };
+        if !id.is_empty() && !seen_ids.insert(id) {
+            continue;
+        }
+        match record {
+            AudioRtpStatRecord::InboundAudio {
+                bytes_received,
+                packets_received,
+                packets_lost,
+                jitter_secs,
+                frames_dropped,
+                ..
+            } => {
+                sample.bytes_received = sample.bytes_received.saturating_add(bytes_received);
+                sample.packets_received = sample.packets_received.saturating_add(packets_received);
+                sample.packets_lost = sample
+                    .packets_lost
+                    .saturating_add(packets_lost.max(0) as u64);
+                if jitter_secs.is_finite() && jitter_secs > sample.max_jitter_secs {
+                    sample.max_jitter_secs = jitter_secs;
+                }
+                sample.frames_lost = sample.frames_lost.saturating_add(u64::from(frames_dropped));
+            }
+            AudioRtpStatRecord::OutboundAudio { bytes_sent, .. } => {
+                sample.bytes_sent = sample.bytes_sent.saturating_add(bytes_sent);
+            }
+            AudioRtpStatRecord::RemoteInboundAudio {
+                round_trip_time_secs,
+                ..
+            } => {
+                if round_trip_time_secs.is_finite() && round_trip_time_secs > sample.rtt_secs {
+                    sample.rtt_secs = round_trip_time_secs;
+                }
+            }
+            AudioRtpStatRecord::CandidatePairRtt {
+                current_round_trip_time_secs,
+                ..
+            } => {
+                if current_round_trip_time_secs.is_finite()
+                    && current_round_trip_time_secs > 0.0
+                    && sample.rtt_secs == 0.0
+                {
+                    sample.rtt_secs = current_round_trip_time_secs;
+                }
+            }
+        }
+    }
+    sample
 }
 
 /// Sanitized raw WebRTC audio stats counters extracted from `room.get_stats()` /
@@ -2021,6 +2180,109 @@ mod tests {
         assert_eq!(ctrl.status().state, E2eeRuntimeState::KeyMismatch);
         assert_eq!(ctrl.status().epoch, 0);
         assert_eq!(ctrl.status().ratchet_count, 0);
+    }
+
+    #[test]
+    fn e2ee_preloaded_keys_are_validated_fail_closed_on_configure() {
+        // Pre-loaded Passphrase (PBKDF2) must be rejected when configuring sframe_ratchet (HKDF).
+        let mut ctrl = E2eeSessionController::new();
+        ctrl.set_key(
+            None,
+            0,
+            b"valid-passphrase-value".to_vec(),
+            E2eeKeyInputMode::Passphrase,
+        )
+        .unwrap();
+        let ratchet_cfg = E2eeConfig::for_mode("sframe_ratchet").unwrap();
+        assert!(ctrl.configure(ratchet_cfg).is_err());
+        assert!(!ctrl.config().enabled);
+        assert_eq!(ctrl.status().state, E2eeRuntimeState::Disabled);
+
+        // Pre-loaded RawBytes (HKDF) must be rejected when configuring sframe_shared_key (PBKDF2).
+        let mut ctrl2 = E2eeSessionController::new();
+        ctrl2
+            .set_key(None, 0, vec![0x11; 32], E2eeKeyInputMode::RawBytes)
+            .unwrap();
+        let shared_cfg = E2eeConfig::for_mode("sframe_shared_key").unwrap();
+        assert!(ctrl2.configure(shared_cfg).is_err());
+        assert!(!ctrl2.config().enabled);
+
+        // Pre-loaded 16B RawBytes passes AES-128 config but fails closed on AES-256 config.
+        let mut ctrl3 = E2eeSessionController::new();
+        ctrl3
+            .set_key(None, 0, vec![0x22; 16], E2eeKeyInputMode::RawBytes)
+            .unwrap();
+        let aes256_cfg = E2eeConfig::for_mode("sframe_ratchet").unwrap();
+        assert!(ctrl3.configure(aes256_cfg.clone()).is_err());
+        assert!(!ctrl3.config().enabled);
+
+        let mut aes128_cfg = aes256_cfg;
+        aes128_cfg.key_size_bytes = E2EE_KEY_SIZE_128_BYTES;
+        assert!(ctrl3.configure(aes128_cfg).is_ok());
+        assert_eq!(ctrl3.status().state, E2eeRuntimeState::Active);
+
+        // Pre-loaded key index outside configured ring size fails closed.
+        let mut ctrl4 = E2eeSessionController::new();
+        ctrl4
+            .set_key(None, 20, vec![0x33; 32], E2eeKeyInputMode::RawBytes)
+            .unwrap();
+        assert!(ctrl4
+            .configure(E2eeConfig::for_mode("sframe_ratchet").unwrap())
+            .is_err());
+        assert!(!ctrl4.config().enabled);
+    }
+
+    #[test]
+    fn aggregate_audio_qos_sample_deduplicates_overlapping_track_and_room_stats() {
+        let records = [
+            AudioRtpStatRecord::OutboundAudio {
+                id: "OT1",
+                bytes_sent: 10_000,
+            },
+            // Duplicate OutboundAudio from local_audio_track.get_stats() must NOT double count.
+            AudioRtpStatRecord::OutboundAudio {
+                id: "OT1",
+                bytes_sent: 10_000,
+            },
+            AudioRtpStatRecord::InboundAudio {
+                id: "IT1",
+                bytes_received: 5_000,
+                packets_received: 100,
+                packets_lost: 2,
+                jitter_secs: 0.005,
+                frames_dropped: 1,
+            },
+            // Duplicate InboundAudio ignored.
+            AudioRtpStatRecord::InboundAudio {
+                id: "IT1",
+                bytes_received: 5_000,
+                packets_received: 100,
+                packets_lost: 2,
+                jitter_secs: 0.005,
+                frames_dropped: 1,
+            },
+            // Distinct outbound track ID still sums.
+            AudioRtpStatRecord::OutboundAudio {
+                id: "OT2",
+                bytes_sent: 2_000,
+            },
+            AudioRtpStatRecord::CandidatePairRtt {
+                id: "CP1",
+                current_round_trip_time_secs: 0.025,
+            },
+        ];
+        let sample = aggregate_audio_qos_sample(records);
+        assert_eq!(sample.bytes_sent, 12_000);
+        assert_eq!(sample.bytes_received, 5_000);
+        assert_eq!(sample.packets_received, 100);
+        assert_eq!(sample.packets_lost, 2);
+        assert_eq!(sample.frames_lost, 1);
+        assert!((sample.rtt_secs - 0.025).abs() < 1e-6);
+
+        let prev = RtcStatsSample::default();
+        let qos = compute_audio_qos_stats(Some(&prev), &sample, 2.0);
+        // (12_000 + 5_000) * 8 / 2 / 1000 = 68 kbps (not doubled to 128 kbps).
+        assert_eq!(qos.bitrate_kbps, 68);
     }
 
     #[test]

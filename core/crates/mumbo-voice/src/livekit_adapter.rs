@@ -59,12 +59,13 @@ use tokio::task::JoinHandle;
 use tokio_stream::Stream;
 
 use crate::{
-    channel_switch_rpc_error_code, compute_audio_qos_stats, zeroize_bytes, AudioPublishParams,
-    AudioQoSStats, AudioTransmitGate, ChannelSwitchAck, ChannelSwitchInbox, ChannelSwitchValidator,
-    E2eeConfig, E2eeKeyDerivation, E2eeKeyInputMode, E2eeKeyStatus, E2eeSessionController,
-    ParticipantState, ReconnectPolicy, RtcStatsSample, VadConfig, VoiceConnectionState, VoiceError,
-    VoiceJoinParams, VoiceMediaOptions, VoiceTransport, CHANNEL_SWITCH_RPC_METHOD,
-    E2EE_MAX_KEY_RING_SIZE, MAX_OPUS_BITRATE_BPS, MIN_OPUS_BITRATE_BPS,
+    aggregate_audio_qos_sample, channel_switch_rpc_error_code, compute_audio_qos_stats,
+    zeroize_bytes, zeroize_string, AudioPublishParams, AudioQoSStats, AudioRtpStatRecord,
+    AudioTransmitGate, ChannelSwitchAck, ChannelSwitchInbox, ChannelSwitchValidator, E2eeConfig,
+    E2eeKeyDerivation, E2eeKeyInputMode, E2eeKeyStatus, E2eeSessionController, ParticipantState,
+    ReconnectPolicy, RtcStatsSample, VadConfig, VoiceConnectionState, VoiceError, VoiceJoinParams,
+    VoiceMediaOptions, VoiceTransport, CHANNEL_SWITCH_RPC_METHOD, E2EE_MAX_KEY_RING_SIZE,
+    MAX_OPUS_BITRATE_BPS, MIN_OPUS_BITRATE_BPS,
 };
 
 const QOS_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -180,6 +181,22 @@ pub fn build_livekit_key_provider(
                 "E2EE is enabled in shared-key mode but no key material is loaded".to_string(),
             )
         })?;
+        if material.input_mode().key_derivation() != config.key_derivation {
+            return Err(VoiceError::Unsupported(format!(
+                "E2EE shared key KDF mismatch: {:?} vs required {:?}",
+                material.input_mode().key_derivation(),
+                config.key_derivation
+            )));
+        }
+        if material.input_mode() == E2eeKeyInputMode::RawBytes
+            && material.byte_len() < config.key_size_bytes
+        {
+            return Err(VoiceError::Unsupported(format!(
+                "E2EE shared raw key length {} is shorter than required {} bytes",
+                material.byte_len(),
+                config.key_size_bytes
+            )));
+        }
         let mut initial_bytes = material.copy_bytes().ok_or_else(|| {
             VoiceError::Unsupported("E2EE shared key material has been zeroized".to_string())
         })?;
@@ -209,6 +226,22 @@ pub fn build_livekit_key_provider(
         let mut installed = 0usize;
         for pid in participant_ids {
             if let Some(material) = e2ee.participant_key(&pid) {
+                if material.input_mode().key_derivation() != config.key_derivation {
+                    return Err(VoiceError::Unsupported(format!(
+                        "E2EE participant key KDF mismatch for {pid}: {:?} vs required {:?}",
+                        material.input_mode().key_derivation(),
+                        config.key_derivation
+                    )));
+                }
+                if material.input_mode() == E2eeKeyInputMode::RawBytes
+                    && material.byte_len() < config.key_size_bytes
+                {
+                    return Err(VoiceError::Unsupported(format!(
+                        "E2EE participant raw key for {pid} length {} is shorter than required {} bytes",
+                        material.byte_len(),
+                        config.key_size_bytes
+                    )));
+                }
                 if let Some(mut key_bytes) = material.copy_bytes() {
                     let identity = ParticipantIdentity::from(pid);
                     let ok = provider.set_key(&identity, material.key_index(), key_bytes.clone());
@@ -257,60 +290,53 @@ fn zeroize_livekit_key_provider(
 }
 
 /// Extracts sanitized audio RTP/RTT counters from LiveKit `SessionStats` and
-/// optional track-level `RTCStats`. Never reads IP or candidate addresses.
+/// optional track-level `RTCStats`. Deduplicates non-empty `rtc.id` entries via
+/// [`aggregate_audio_qos_sample`] and never reads IP or candidate addresses.
 pub fn extract_audio_qos_sample(
     session_stats: &SessionStats,
     track_stats: &[RtcStats],
 ) -> RtcStatsSample {
-    let mut sample = RtcStatsSample::default();
-    let iter = session_stats
+    let records = session_stats
         .subscriber_stats
         .iter()
         .chain(session_stats.publisher_stats.iter())
-        .chain(track_stats.iter());
-
-    for stat in iter {
-        match stat {
+        .chain(track_stats.iter())
+        .filter_map(|stat| match stat {
             RtcStats::InboundRtp(inbound) if inbound.stream.kind == "audio" => {
-                sample.bytes_received = sample
-                    .bytes_received
-                    .saturating_add(inbound.inbound.bytes_received);
-                sample.packets_received = sample
-                    .packets_received
-                    .saturating_add(inbound.received.packets_received);
-                let lost = inbound.received.packets_lost.max(0) as u64;
-                sample.packets_lost = sample.packets_lost.saturating_add(lost);
-                let jitter = inbound.received.jitter;
-                if jitter.is_finite() && jitter > sample.max_jitter_secs {
-                    sample.max_jitter_secs = jitter;
-                }
-                sample.frames_lost = sample
-                    .frames_lost
-                    .saturating_add(u64::from(inbound.inbound.frames_dropped));
+                Some(AudioRtpStatRecord::InboundAudio {
+                    id: inbound.rtc.id.as_str(),
+                    bytes_received: inbound.inbound.bytes_received,
+                    packets_received: inbound.received.packets_received,
+                    packets_lost: inbound.received.packets_lost,
+                    jitter_secs: inbound.received.jitter,
+                    frames_dropped: inbound.inbound.frames_dropped,
+                })
             }
             RtcStats::OutboundRtp(outbound) if outbound.stream.kind == "audio" => {
-                sample.bytes_sent = sample.bytes_sent.saturating_add(outbound.sent.bytes_sent);
+                Some(AudioRtpStatRecord::OutboundAudio {
+                    id: outbound.rtc.id.as_str(),
+                    bytes_sent: outbound.sent.bytes_sent,
+                })
             }
             RtcStats::RemoteInboundRtp(remote_in) if remote_in.stream.kind == "audio" => {
-                let rtt = remote_in.remote_inbound.round_trip_time;
-                if rtt.is_finite() && rtt > sample.rtt_secs {
-                    sample.rtt_secs = rtt;
-                }
+                Some(AudioRtpStatRecord::RemoteInboundAudio {
+                    id: remote_in.rtc.id.as_str(),
+                    round_trip_time_secs: remote_in.remote_inbound.round_trip_time,
+                })
             }
             RtcStats::CandidatePair(pair)
                 if pair.candidate_pair.nominated
                     || pair.candidate_pair.state == Some(IceCandidatePairState::Succeeded) =>
             {
-                let rtt = pair.candidate_pair.current_round_trip_time;
-                if rtt.is_finite() && rtt > 0.0 && sample.rtt_secs == 0.0 {
-                    sample.rtt_secs = rtt;
-                }
+                Some(AudioRtpStatRecord::CandidatePairRtt {
+                    id: pair.rtc.id.as_str(),
+                    current_round_trip_time_secs: pair.candidate_pair.current_round_trip_time,
+                })
             }
             // Deliberately ignore LocalCandidate / RemoteCandidate / IP addresses.
-            _ => {}
-        }
-    }
-    sample
+            _ => None,
+        });
+    aggregate_audio_qos_sample(records)
 }
 
 fn current_unix_ms() -> i64 {
@@ -493,7 +519,9 @@ impl SharedRoomState {
     fn clear_session(&mut self) {
         self.reconnect_attempt = 0;
         self.state = VoiceConnectionState::Disconnected;
-        self.active_join = None;
+        if let Some(mut join) = self.active_join.take() {
+            zeroize_string(&mut join.token);
+        }
         self.participants.clear();
         self.qos = None;
         self.transmitting = false;
