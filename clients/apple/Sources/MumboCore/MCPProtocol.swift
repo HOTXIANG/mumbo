@@ -173,11 +173,13 @@ public struct MCPResource: Codable, Equatable, Sendable {
     public let uri: String
     public let name: String
     public let mimeType: String
+    public let description: String?
 
-    public init(uri: String, name: String, mimeType: String = "application/json") {
+    public init(uri: String, name: String, mimeType: String = "application/json", description: String? = nil) {
         self.uri = uri
         self.name = name
         self.mimeType = mimeType
+        self.description = description
     }
 }
 

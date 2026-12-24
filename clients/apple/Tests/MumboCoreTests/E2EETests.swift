@@ -418,4 +418,35 @@ final class E2EETests: XCTestCase {
         XCTAssertEqual(transport.e2eeState, .disabled)
         XCTAssertEqual(transport.e2eeConfiguration, .disabled)
     }
+
+    func testDirectChannelSwitchWithoutDisconnectZeroizesKeysAndResetsState() async throws {
+        let transport = MockVoiceTransport()
+
+        // Join encrypted channel A with a key.
+        let keyA = try MumboE2EEKeyMaterial.generate(byteCount: 32, keyIndex: 4, epoch: 1, mode: .sframeRatchet)
+        try await transport.configureE2EE(MumboE2EEConfiguration.forMode(.sframeRatchet), initialKey: keyA)
+        try await transport.connect(using: makeJoinToken(roomName: "mumbo-a", channelID: "a", e2eeEnabled: true, e2eeMode: .sframeRatchet))
+        XCTAssertEqual(transport.e2eeState, .active)
+        XCTAssertTrue(transport.hasRetainedE2EEKeyMaterial)
+
+        // Direct switch to encrypted channel B without staging a new key must NOT reuse keyA.
+        try await transport.connect(using: makeJoinToken(roomName: "mumbo-b", channelID: "b", e2eeEnabled: true, e2eeMode: .sframeRatchet))
+        XCTAssertTrue(keyA.isZeroized)
+        XCTAssertFalse(transport.hasRetainedE2EEKeyMaterial)
+        XCTAssertEqual(transport.e2eeState, .keyMismatch)
+        XCTAssertEqual(transport.e2eeKeyIndex, 0)
+        XCTAssertEqual(transport.e2eeEpoch, 0)
+
+        // Stage keyB, join encrypted channel B, then directly switch to plain channel C without disconnect().
+        let keyB = try MumboE2EEKeyMaterial.generate(byteCount: 32, keyIndex: 2, epoch: 0, mode: .sframeSharedKey)
+        try await transport.configureE2EE(MumboE2EEConfiguration.forMode(.sframeSharedKey), initialKey: keyB)
+        XCTAssertEqual(transport.e2eeState, .active)
+        try await transport.connect(using: makeJoinToken(roomName: "mumbo-plain", channelID: "root", e2eeEnabled: false, e2eeMode: E2EEMode.none))
+        XCTAssertTrue(keyB.isZeroized)
+        XCTAssertFalse(transport.hasRetainedE2EEKeyMaterial)
+        XCTAssertEqual(transport.e2eeState, .disabled)
+        XCTAssertEqual(transport.e2eeConfiguration, .disabled)
+        XCTAssertEqual(transport.e2eeKeyIndex, 0)
+        XCTAssertEqual(transport.e2eeEpoch, 0)
+    }
 }

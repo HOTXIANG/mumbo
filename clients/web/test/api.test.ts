@@ -343,7 +343,9 @@ test("buildChannelTree sorts by position, case-insensitive name, and id, and pro
   const channels: Channel[] = [
     makeChannel({ id: "root", parent_id: null, name: "Root", position: 0 }),
     makeChannel({ id: "z", parent_id: "root", name: "Zulu", position: 1 }),
+    makeChannel({ id: "dup-2", parent_id: "root", name: "Alpha", position: 1 }),
     makeChannel({ id: "b", parent_id: "root", name: "alpha", position: 1 }),
+    makeChannel({ id: "dup-1", parent_id: "root", name: "Alpha", position: 1 }),
     makeChannel({ id: "a", parent_id: "root", name: "Alpha", position: 1 }),
     makeChannel({ id: "first", parent_id: "root", name: "Lobby", position: 0 }),
     makeChannel({ id: "sub", parent_id: "first", name: "Quiet Corner", position: 0 }),
@@ -357,7 +359,7 @@ test("buildChannelTree sorts by position, case-insensitive name, and id, and pro
   );
   assert.deepEqual(
     tree[0].children.map((node) => node.channel.id),
-    ["first", "a", "b", "z"],
+    ["first", "a", "b", "dup-1", "dup-2", "z"],
   );
   assert.deepEqual(
     tree[0].children[0].children.map((node) => node.channel.id),
@@ -365,15 +367,24 @@ test("buildChannelTree sorts by position, case-insensitive name, and id, and pro
   );
 });
 
-test("buildChannelTree guards against parent cycles without infinite recursion", () => {
+test("buildChannelTree promotes cyclic parents deterministically without infinite recursion", () => {
   const selfCycle: Channel[] = [makeChannel({ id: "self", parent_id: "self", name: "Self" })];
-  assert.deepEqual(buildChannelTree(selfCycle), []);
+  assert.deepEqual(
+    flattenChannelTree(buildChannelTree(selfCycle)).map((r) => [r.channel.id, r.depth]),
+    [["self", 0]],
+  );
 
   const pureCycle: Channel[] = [
-    makeChannel({ id: "c1", parent_id: "c2", name: "One" }),
-    makeChannel({ id: "c2", parent_id: "c1", name: "Two" }),
+    makeChannel({ id: "cyc-b", parent_id: "cyc-a", name: "Beta" }),
+    makeChannel({ id: "cyc-a", parent_id: "cyc-b", name: "Alpha" }),
   ];
-  assert.deepEqual(buildChannelTree(pureCycle), []);
+  assert.deepEqual(
+    flattenChannelTree(buildChannelTree(pureCycle)).map((r) => [r.channel.id, r.depth]),
+    [
+      ["cyc-a", 0],
+      ["cyc-b", 1],
+    ],
+  );
 
   const duplicateIdCycle: Channel[] = [
     makeChannel({ id: "root", parent_id: null, name: "Root" }),

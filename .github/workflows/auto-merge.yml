@@ -3,16 +3,18 @@ name: Auto Merge
 on:
   pull_request:
     branches: [main]
-    types: [opened, reopened, ready_for_review, unlabeled]
+    types: [opened, reopened, ready_for_review, unlabeled, closed]
 
 permissions:
   contents: write
   pull-requests: write
+  issues: write
 
 jobs:
   enable-auto-merge:
     name: Enable CI-Gated Squash Auto-Merge
     if: >
+      github.event.action != 'closed' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       !github.event.pull_request.draft &&
       !contains(github.event.pull_request.labels.*.name, 'do-not-merge') &&
@@ -40,3 +42,81 @@ jobs:
           fi
           echo "::error::Failed to enable auto-merge on PR #${PR_NUMBER}: $out"
           exit 1
+
+  close-linked-issues:
+    name: Close Linked Issues After Merge
+    if: >
+      github.event.action == 'closed' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Close linked issues and clean status labels
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          pr_body="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json body --jq '.body // ""')"
+          mapfile -t issue_nums < <(
+            PR_BODY="$pr_body" python3 - <<'PY'
+          import os, re
+
+          body = os.environ.get("PR_BODY", "")
+          # Match GitHub closing keywords only (ignore "Part of #N").
+          pattern = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b")
+          seen = set()
+          for m in pattern.finditer(body):
+              num = m.group(1)
+              if num not in seen:
+                  seen.add(num)
+                  print(num)
+          PY
+          )
+
+          if [[ "${#issue_nums[@]}" -eq 0 ]]; then
+            echo "No closing issue keywords found in PR #${PR_NUMBER}."
+            exit 0
+          fi
+
+          for num in "${issue_nums[@]}"; do
+            echo "Checking linked reference #${num}..."
+            if ! payload="$(gh api "repos/${REPO}/issues/${num}" 2>/dev/null)"; then
+              echo "Skipping #${num}: not found or inaccessible."
+              continue
+            fi
+
+            info="$(ISSUE_JSON="$payload" python3 - <<'PY'
+          import json, os
+
+          data = json.loads(os.environ["ISSUE_JSON"])
+          is_pr = "pull_request" in data
+          state = data.get("state", "")
+          labels = [l.get("name", "") for l in data.get("labels", [])]
+          clean_labels = [l for l in labels if l in ("status:in-progress", "status:needs-spec")]
+          print(f"{'pr' if is_pr else 'issue'}|{state}|{','.join(clean_labels)}")
+          PY
+            )"
+            IFS='|' read -r kind state clean_labels <<<"$info"
+
+            if [[ "$kind" == "pr" ]]; then
+              echo "Skipping #${num}: reference is a pull request."
+              continue
+            fi
+
+            if [[ "$state" == "open" ]]; then
+              echo "Closing issue #${num}..."
+              gh issue close "$num" --repo "$REPO" --comment "Closed automatically upon merge of PR #${PR_NUMBER}."
+            else
+              echo "Issue #${num} is already ${state}."
+            fi
+
+            if [[ -n "$clean_labels" ]]; then
+              IFS=',' read -r -a to_remove <<<"$clean_labels"
+              for lbl in "${to_remove[@]}"; do
+                echo "Removing label ${lbl} from #${num}..."
+                gh issue edit "$num" --repo "$REPO" --remove-label "$lbl" || true
+              done
+            fi
+          done

@@ -412,14 +412,14 @@ public sealed class MumboCoreTests
         ];
 
         string[] expectedRootIds = ["root", "orphan-a", "orphan-b"];
-        string[] expectedRootChildrenIds = ["underscore", "dup-a", "dup-b", "alpha-lower", "zeta"];
+        string[] expectedRootChildrenIds = ["underscore", "alpha-lower", "dup-a", "dup-b", "zeta"];
         (string Id, int Depth)[] expectedFlat =
         [
             ("root", 0),
             ("underscore", 1),
+            ("alpha-lower", 1),
             ("dup-a", 1),
             ("dup-b", 1),
-            ("alpha-lower", 1),
             ("zeta", 1),
             ("orphan-a", 0),
             ("child", 1),
@@ -443,11 +443,18 @@ public sealed class MumboCoreTests
 
         Channel[] cyclic =
         [
-            SampleChannel("a", "b", "A", 0),
-            SampleChannel("b", "a", "B", 0),
+            SampleChannel("cyc-b", "cyc-a", "Beta", 0),
+            SampleChannel("cyc-a", "cyc-b", "Alpha", 0),
         ];
         IReadOnlyList<ChannelNode> cyclicTree = MumboSessionStore.BuildChannelTreeManaged(cyclic);
-        Assert.Empty(cyclicTree);
+        Assert.Equal(
+            [("cyc-a", 0), ("cyc-b", 1)],
+            MumboSessionStore.FlattenChannelTreeManaged(cyclicTree).Select(e => (e.Channel.Id, e.Depth)).ToArray());
+
+        Channel[] selfCyclic = [SampleChannel("self", "self", "Self", 0)];
+        Assert.Equal(
+            ["self"],
+            MumboSessionStore.BuildChannelTreeManaged(selfCyclic).Select(n => n.Channel.Id).ToArray());
 
         Channel[] mixedRootAndCycle =
         [
@@ -458,8 +465,11 @@ public sealed class MumboCoreTests
         ];
         mixedRootAndCycle[1] = mixedRootAndCycle[1] with { ParentId = "c" };
         IReadOnlyList<ChannelNode> mixedTree = MumboSessionStore.BuildChannelTreeManaged(mixedRootAndCycle);
-        Assert.Equal(["root"], mixedTree.Select(n => n.Channel.Id).ToArray());
+        Assert.Equal(["root", "a"], mixedTree.Select(n => n.Channel.Id).ToArray());
         Assert.Empty(mixedTree[0].Children);
+        Assert.Equal(
+            [("root", 0), ("a", 0), ("b", 1), ("c", 2)],
+            MumboSessionStore.FlattenChannelTreeManaged(mixedTree).Select(e => (e.Channel.Id, e.Depth)).ToArray());
     }
 
     [Fact]
@@ -518,6 +528,15 @@ public sealed class MumboCoreTests
         Assert.Equal(
             JsonSerializer.Serialize(nativeFlat),
             JsonSerializer.Serialize(managedFlat));
+
+        Channel[] cyclic =
+        [
+            SampleChannel("cyc-b", "cyc-a", "Beta", 0),
+            SampleChannel("cyc-a", "cyc-b", "Alpha", 0),
+        ];
+        Assert.Equal(
+            JsonSerializer.Serialize(MumboCoreNative.BuildChannelTree(cyclic)),
+            JsonSerializer.Serialize(MumboSessionStore.BuildChannelTreeManaged(cyclic)));
     }
 
     private static HttpResponseMessage JsonResponse<T>(HttpStatusCode statusCode, T payload) =>

@@ -8,7 +8,7 @@ Canonical specification: [`../protocol/mcp.yaml`](../protocol/mcp.yaml) · Archi
 
 | Surface | Tools | Resources | Prompts | Feature Gate |
 | --- | --- | --- | --- | --- |
-| Control plane (`mumbo-server`) | **44** (11 core + 31 admin + 2 debug) | **9** (5 base + 4 admin) | **5** | `MUMBO_MCP_ADMIN_TOOLS`, `MUMBO_MCP_DEBUG_TOOLS` (both default `true` in dev; set `false` in production) |
+| Control plane (`mumbo-server`) | **44** (11 core + 31 admin + 2 debug) | **9** (5 base + 4 admin) | **5** | `MUMBO_MCP_ADMIN_TOOLS` (default `false`, fail-closed), `MUMBO_MCP_DEBUG_TOOLS` (default `true` in dev; set `false` in production) |
 | Client debug bridge (`core`, `apple`, `web`, `linux`, `windows`, `android`) | **19** canonical (+4 optional connected / Apple DAW rack tools) | **7** | **2** | Debug builds only, loopback-only (`127.0.0.1` / `localhost` / `::1`) |
 
 ---
@@ -85,7 +85,7 @@ python3 -B scripts/mcp_agent_e2e.py --skip-apple --json-report /tmp/mcp-e2e.json
 
 ## 4. Security Rules
 
-- Never set `MUMBO_MCP_DEBUG_TOOLS=true` or `MUMBO_MCP_ADMIN_TOOLS=true` in untrusted production deployments.
+- Never set `MUMBO_MCP_DEBUG_TOOLS=true` or `MUMBO_MCP_ADMIN_TOOLS=true` in untrusted production deployments (`MUMBO_MCP_ADMIN_TOOLS` defaults to `false`, fail-closed).
 - Always set `MUMBO_MCP_AUTH_TOKEN` when exposing `/mcp` beyond localhost.
 - Never log or return `LIVEKIT_API_SECRET`, `MUMBO_MCP_AUTH_TOKEN`, `MUMBO_ADMIN_BOOTSTRAP_TOKEN`, S3 credentials, Ingress stream keys, or raw minted JWTs inside diagnostic event buffers, audit logs, or redacted config outputs.
 - Keep client MCP debug bridges bound strictly to loopback (`127.0.0.1`, `localhost`, or `::1`) and disabled in store/production release builds.

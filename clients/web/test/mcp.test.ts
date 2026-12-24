@@ -313,6 +313,126 @@ test("MumboServerMCPClient manages session headers and auth token", async () => 
   assert.equal(seen[3].method, "DELETE");
 });
 
+test("MumboWebClientMCPBridge enforces channel validation, cycle promotion, timestamp, and schema parity", () => {
+  const bridge = new MumboWebClientMCPBridge({ platform: "web" });
+
+  // Zero synced channels allows any non-empty channel_id.
+  const initialSel = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "client_select_channel", arguments: { channel_id: "bootstrap" } },
+  });
+  assert.equal((initialSel?.result as { isError?: boolean }).isError, undefined);
+  assert.equal(bridge.getState().selected_channel_id, "bootstrap");
+
+  // Sync cyclic channels, then unknown channel_id returns isError=true without mutating state.
+  bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: {
+      name: "client_sync_channels",
+      arguments: {
+        channels: [
+          { id: "cyc-b", parent_id: "cyc-a", name: "Beta", room_name: "mumbo-cyc-b" },
+          { id: "cyc-a", parent_id: "cyc-b", name: "Alpha", room_name: "mumbo-cyc-a" },
+        ],
+      },
+    },
+  });
+  const badSel = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: { name: "client_select_channel", arguments: { channel_id: "does-not-exist-999" } },
+  });
+  assert.equal((badSel?.result as { isError?: boolean }).isError, true);
+  assert.equal(bridge.getState().selected_channel_id, "bootstrap");
+
+  const treeResp = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: { name: "client_get_channel_tree", arguments: {} },
+  });
+  const tree = (
+    treeResp?.result as {
+      structuredContent: { tree: Array<{ channel: { id: string }; children: Array<{ channel: { id: string } }> }> };
+    }
+  ).structuredContent.tree;
+  assert.equal(tree[0].channel.id, "cyc-a");
+  assert.equal(tree[0].children[0].channel.id, "cyc-b");
+
+  // Events emit canonical ISO-8601 UTC "timestamp".
+  const eventsResp = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 5,
+    method: "tools/call",
+    params: { name: "client_list_events", arguments: { limit: 5 } },
+  });
+  const ev0 = (
+    eventsResp?.result as { structuredContent: { events: Array<Record<string, unknown>> } }
+  ).structuredContent.events[0];
+  assert.equal(typeof ev0.timestamp, "string");
+  assert.ok(String(ev0.timestamp).includes("T") && String(ev0.timestamp).endsWith("Z"));
+  assert.equal(ev0.timestamp_ms, undefined);
+
+  // tools/list inputSchema parity across the 11 canonical tools aligned by Issue #154.
+  const toolsResp = bridge.handleRequest({ jsonrpc: "2.0", id: 6, method: "tools/list" });
+  const tools = (toolsResp?.result as { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> }).tools;
+  assert.equal(tools.length, 19);
+  const byName = new Map(tools.map((t) => [t.name, t.inputSchema]));
+  for (const toolName of [
+    "client_get_state",
+    "client_get_channel_tree",
+    "client_select_channel",
+    "client_connect",
+    "client_disconnect",
+    "client_set_audio_state",
+    "client_list_participants",
+    "client_list_events",
+    "client_sync_channels",
+    "client_simulate_participant",
+    "get_media_qos",
+  ]) {
+    assert.equal(byName.get(toolName)?.additionalProperties, false, `expected additionalProperties=false for ${toolName}`);
+  }
+  assert.equal(
+    ((byName.get("client_select_channel")?.properties as Record<string, Record<string, unknown>>).channel_id).minLength,
+    1,
+  );
+  for (const field of ["channel_id", "room_name", "url", "token", "identity"]) {
+    assert.equal(
+      ((byName.get("client_connect")?.properties as Record<string, Record<string, unknown>>)[field]).minLength,
+      1,
+    );
+  }
+  assert.equal(
+    ((byName.get("client_simulate_participant")?.properties as Record<string, Record<string, unknown>>).id).minLength,
+    1,
+  );
+  const limitSchema = (byName.get("client_list_events")?.properties as Record<string, Record<string, unknown>>).limit;
+  assert.equal(limitSchema.minimum, 1);
+  assert.equal(limitSchema.maximum, 256);
+  assert.equal(limitSchema.default, 50);
+  const syncItems = (
+    (byName.get("client_sync_channels")?.properties as Record<string, Record<string, unknown>>).channels
+  ).items as Record<string, unknown>;
+  assert.equal(syncItems.type, "object");
+  assert.deepEqual(syncItems.required, ["id", "name", "room_name"]);
+  assert.deepEqual(
+    ((syncItems.properties as Record<string, Record<string, unknown>>).parent_id).type,
+    ["string", "null"],
+  );
+
+  // resources/list includes description on mumbo-client://media-qos.
+  const resResp = bridge.handleRequest({ jsonrpc: "2.0", id: 7, method: "resources/list" });
+  const resources = (resResp?.result as { resources: Array<{ uri: string; description?: string }> }).resources;
+  const mediaQoS = resources.find((r) => r.uri === "mumbo-client://media-qos");
+  assert.ok(mediaQoS?.description && mediaQoS.description.length > 0);
+});
+
 test("client_set_audio_state enforces deafened implies muted across calls", () => {
   const bridge = new MumboWebClientMCPBridge({ platform: "web" });
 

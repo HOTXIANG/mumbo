@@ -128,13 +128,18 @@ public final class MumboSessionController {
         )
     }
 
-    public func selectChannel(id: String) {
+    @discardableResult
+    public func selectChannel(id: String) -> Bool {
+        if !channels.isEmpty, !channels.contains(where: { $0.id == id }) {
+            return false
+        }
         selectedChannelID = id
         recordEvent(
             type: "channel_selected",
             summary: id,
             data: ["channel_id": .string(id)]
         )
+        return true
     }
 
     public func joinChannel(

@@ -571,8 +571,11 @@ public struct MumboChannelNode: Identifiable, Equatable, Sendable {
         self.children = children
     }
 
-    /// Builds a deterministic hierarchical tree sorted by `(position, name)`.
+    /// Builds a deterministic hierarchical tree sorted by `(position, lower(name), id)`.
     /// Channels whose `parentID` is nil or missing from `channels` become top-level roots.
+    /// Cyclic parent graphs (including self-parenting) are not dropped: after building normal
+    /// roots, remaining unplaced cycle members are deterministically promoted as fallback roots
+    /// in `(position, lower(name), id)` order without duplicating channel IDs.
     public static func buildTree(from channels: [MumboChannel]) -> [MumboChannelNode] {
         let knownIDs = Set(channels.map(\.id))
         var grouped: [String?: [MumboChannel]] = [:]
@@ -587,19 +590,40 @@ public struct MumboChannelNode: Identifiable, Equatable, Sendable {
             grouped[parentKey, default: []].append(channel)
         }
 
-        func makeChildren(of parentID: String?) -> [MumboChannelNode] {
-            let items = (grouped[parentID] ?? []).sorted { lhs, rhs in
-                if lhs.position != rhs.position {
-                    return lhs.position < rhs.position
-                }
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        func compareChannels(_ lhs: MumboChannel, _ rhs: MumboChannel) -> Bool {
+            if lhs.position != rhs.position {
+                return lhs.position < rhs.position
             }
-            return items.map { channel in
-                MumboChannelNode(channel: channel, children: makeChildren(of: channel.id))
+            let lhsName = lhs.name.lowercased()
+            let rhsName = rhs.name.lowercased()
+            if lhsName != rhsName {
+                return lhsName.utf8.lexicographicallyPrecedes(rhsName.utf8)
             }
+            return lhs.id.utf8.lexicographicallyPrecedes(rhs.id.utf8)
         }
 
-        return makeChildren(of: nil)
+        var placed = Set<String>()
+
+        func makeSubtree(for channel: MumboChannel) -> MumboChannelNode? {
+            guard placed.insert(channel.id).inserted else {
+                return nil
+            }
+            return MumboChannelNode(channel: channel, children: makeChildren(of: channel.id))
+        }
+
+        func makeChildren(of parentID: String?) -> [MumboChannelNode] {
+            let items = (grouped[parentID] ?? []).sorted(by: compareChannels)
+            return items.compactMap(makeSubtree(for:))
+        }
+
+        var roots = makeChildren(of: nil)
+        let remaining = channels.filter { !placed.contains($0.id) }.sorted(by: compareChannels)
+        for channel in remaining {
+            if let node = makeSubtree(for: channel) {
+                roots.append(node)
+            }
+        }
+        return roots
     }
 
     /// Filters a channel tree by channel name, description, or participant display name/identity.
@@ -1270,14 +1294,14 @@ public final class MumboE2EEKeyMaterial: @unchecked Sendable, CustomStringConver
         #else
         bytes.withUnsafeMutableBytes { buffer in
             guard let baseAddress = buffer.baseAddress else { return }
-            baseAddress.initializeMemory(as: UInt8.self, repeating: 0)
+            baseAddress.initializeMemory(as: UInt8.self, repeating: 0, count: buffer.count)
         }
         #endif
     }
 
     public static func secureZero(_ data: inout Data) {
         guard !data.isEmpty else { return }
-        data.resetBytes(in: 0..<data.count)
+        data.resetBytes(in: data.startIndex..<data.endIndex)
     }
 
     public var description: String {
@@ -1357,7 +1381,8 @@ public enum MumboE2EESafetyNumber {
         let digest = Data(SHA512.hash(data: material))
         return format(fingerprint: digest)
         #else
-        return format(fingerprint: material)
+        // Fail closed rather than formatting unhashed identity/key bytes.
+        return ""
         #endif
     }
 }

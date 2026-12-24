@@ -7,6 +7,147 @@ public enum VoiceConnectionState: Equatable, Sendable {
     case failed(String)
 }
 
+/// Channel-level media publishing ACL aligned with `protocol/openapi.yaml` and
+/// `server/internal/livekit/grants.go` (`PublishSourcesForChannel`).
+/// Defaults strictly to audio-only (`allowScreenShare == false`, `allowVideo == false`).
+public struct ChannelMediaACL: Codable, Equatable, Hashable, Sendable {
+    public let allowScreenShare: Bool
+    public let allowVideo: Bool
+
+    public static let audioOnly = ChannelMediaACL(allowScreenShare: false, allowVideo: false)
+
+    enum CodingKeys: String, CodingKey {
+        case allowScreenShare = "allow_screen_share"
+        case allowVideo = "allow_video"
+    }
+
+    public init(allowScreenShare: Bool = false, allowVideo: Bool = false) {
+        self.allowScreenShare = allowScreenShare
+        self.allowVideo = allowVideo
+    }
+
+    /// Mirrors `VideoGrant.canPublishSources` produced by `mumbo-server`.
+    public var allowedPublishSources: [String] {
+        var sources = ["microphone"]
+        if allowScreenShare {
+            sources.append("screen_share")
+            sources.append("screen_share_audio")
+        }
+        if allowVideo {
+            sources.append("camera")
+        }
+        return sources
+    }
+
+    /// Returns the stricter intersection of two ACLs (defense in depth between
+    /// control-plane channel metadata and live SFU JWT `permissions.canPublishSources`).
+    public func intersecting(with other: ChannelMediaACL) -> ChannelMediaACL {
+        ChannelMediaACL(
+            allowScreenShare: allowScreenShare && other.allowScreenShare,
+            allowVideo: allowVideo && other.allowVideo
+        )
+    }
+}
+
+/// Optional non-audio publish source gated by `ChannelMediaACL`.
+public enum MediaPublishSource: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case camera
+    case screenShare = "screen_share"
+}
+
+/// Platform screen capture backend used when screen sharing is explicitly enabled.
+public enum ScreenShareCaptureBackend: String, Codable, Equatable, Hashable, Sendable {
+    case screenCaptureKit = "screen_capture_kit"
+    case replayKitBroadcast = "replay_kit_broadcast"
+    case replayKitInApp = "replay_kit_in_app"
+    case simulated
+}
+
+/// Bandwidth-efficiency defaults applied to optional camera and screen-share tracks.
+/// Enables Dynacast, AdaptiveStream, and Simulcast by default.
+public struct VideoPublishDefaults: Equatable, Sendable {
+    public var dynacast: Bool
+    public var adaptiveStream: Bool
+    public var simulcast: Bool
+    public var screenShareFPS: Int
+    public var screenShareMaxBitrateBps: Int
+    public var screenShareIncludeAppAudio: Bool
+    public var cameraFPS: Int
+    public var cameraMaxBitrateBps: Int
+
+    public static let `default` = VideoPublishDefaults()
+
+    public init(
+        dynacast: Bool = true,
+        adaptiveStream: Bool = true,
+        simulcast: Bool = true,
+        screenShareFPS: Int = 15,
+        screenShareMaxBitrateBps: Int = 2_500_000,
+        screenShareIncludeAppAudio: Bool = false,
+        cameraFPS: Int = 30,
+        cameraMaxBitrateBps: Int = 1_700_000
+    ) {
+        self.dynacast = dynacast
+        self.adaptiveStream = adaptiveStream
+        self.simulcast = simulcast
+        self.screenShareFPS = max(1, min(60, screenShareFPS))
+        self.screenShareMaxBitrateBps = max(100_000, min(20_000_000, screenShareMaxBitrateBps))
+        self.screenShareIncludeAppAudio = screenShareIncludeAppAudio
+        self.cameraFPS = max(1, min(60, cameraFPS))
+        self.cameraMaxBitrateBps = max(100_000, min(10_000_000, cameraMaxBitrateBps))
+    }
+}
+
+/// LiveKit-independent snapshot of a remote video or screen-share publication.
+public struct RemoteVideoTrackInfo: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let participantID: String
+    public let source: MediaPublishSource
+    public var isSubscribed: Bool
+    public var isMuted: Bool
+
+    public init(
+        id: String,
+        participantID: String,
+        source: MediaPublishSource,
+        isSubscribed: Bool = true,
+        isMuted: Bool = false
+    ) {
+        self.id = id
+        self.participantID = participantID
+        self.source = source
+        self.isSubscribed = isSubscribed
+        self.isMuted = isMuted
+    }
+}
+
+/// Redacted errors thrown when optional screen sharing or video operations fail or violate ACLs.
+public enum MediaPublishError: LocalizedError, Equatable, Sendable {
+    case notConnected
+    case screenShareNotAllowed
+    case videoNotAllowed
+    case sfuPermissionDenied(source: MediaPublishSource)
+    case trackNotFound(trackID: String)
+    case unsupportedPlatform(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .notConnected:
+            return "Not connected to a voice channel."
+        case .screenShareNotAllowed:
+            return "Screen sharing is disabled for this audio-only channel."
+        case .videoNotAllowed:
+            return "Camera video publishing is disabled for this audio-only channel."
+        case let .sfuPermissionDenied(source):
+            return "SFU token permissions do not allow publishing \(source.rawValue)."
+        case let .trackNotFound(trackID):
+            return "Remote video track not found: \(trackID)."
+        case let .unsupportedPlatform(reason):
+            return "Screen sharing is unavailable on this platform: \(reason)."
+        }
+    }
+}
+
 /// Abstraction boundary between Mumbo's SwiftUI client and the underlying voice transport.
 /// `LiveKitVoiceTransport` (in `MumboLiveKit`) conforms to this protocol using `livekit/client-sdk-swift`,
 /// while unit tests and SwiftUI previews use `MockVoiceTransport` offline.
@@ -24,12 +165,19 @@ public protocol VoiceTransport: AnyObject {
     var rackMeterSnapshot: MumboAudioRackMeterSnapshot { get }
     var audioProcessingConfig: AudioProcessingConfig { get }
     var connectionOptions: VoiceConnectionOptions { get set }
+    var videoPublishDefaults: VideoPublishDefaults { get set }
+    var channelMediaACL: ChannelMediaACL { get }
+    var isScreenShareEnabled: Bool { get }
+    var isCameraEnabled: Bool { get }
+    var screenShareCaptureBackend: ScreenShareCaptureBackend? { get }
+    var remoteVideoTracks: [RemoteVideoTrackInfo] { get }
     var currentMediaQoS: MediaQoSSnapshot? { get }
     var e2eeState: MumboE2EEState { get }
     var e2eeConfiguration: MumboE2EEConfiguration { get }
     var e2eeKeyIndex: Int32 { get }
     var e2eeEpoch: UInt64 { get }
     var onStateChange: (() -> Void)? { get set }
+    var onMediaStateChange: (() -> Void)? { get set }
     var onChatMessageReceived: ((MumboChatMessage) -> Void)? { get set }
     var onChannelSwitchRequested: ((ChannelSwitchCommand) -> Void)? { get set }
     var onTextStreamReceived: ((MumboTextMessage) -> Void)? { get set }
@@ -48,6 +196,10 @@ public protocol VoiceTransport: AnyObject {
     func clearE2EEKeys() async
     func setMuted(_ muted: Bool) async throws
     func setDeafened(_ deafened: Bool) async throws
+    func setChannelMediaACL(_ acl: ChannelMediaACL)
+    func setScreenShareEnabled(_ enabled: Bool, includeAppAudio: Bool) async throws
+    func setCameraEnabled(_ enabled: Bool) async throws
+    func setRemoteVideoTrackSubscribed(trackID: String, subscribed: Bool) async throws
     func selectInputDevice(id: String) async throws
     func selectOutputDevice(id: String) async throws
     func setParticipantVolume(id: String, volume: Double) async
@@ -94,6 +246,15 @@ public extension VoiceTransport {
     func ratchetE2EEKey() async throws -> MumboE2EEKeyRotationEvent {
         try await ratchetE2EEKey(participantIdentity: nil, keyIndex: nil)
     }
+
+    func setScreenShareEnabled(_ enabled: Bool) async throws {
+        try await setScreenShareEnabled(enabled, includeAppAudio: videoPublishDefaults.screenShareIncludeAppAudio)
+    }
+
+    func connect(using joinToken: JoinTokenResponse, mediaACL: ChannelMediaACL) async throws {
+        try await connect(using: joinToken)
+        setChannelMediaACL(mediaACL)
+    }
 }
 
 /// In-memory `VoiceTransport` implementation for offline tests and previews.
@@ -132,6 +293,22 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var appliedAudioProcessingConfigs: [AudioProcessingConfig] = []
     public private(set) var microphoneCaptureActivatedCount: Int = 0
     public var connectionOptions: VoiceConnectionOptions = .default
+    public var videoPublishDefaults: VideoPublishDefaults = .default
+    public private(set) var configuredChannelMediaACL: ChannelMediaACL = .audioOnly
+    public private(set) var simulatedSFUMediaACL: ChannelMediaACL?
+    public var channelMediaACL: ChannelMediaACL {
+        if let simulatedSFUMediaACL {
+            return configuredChannelMediaACL.intersecting(with: simulatedSFUMediaACL)
+        }
+        return configuredChannelMediaACL
+    }
+    public private(set) var isScreenShareEnabled: Bool = false
+    public private(set) var isCameraEnabled: Bool = false
+    public private(set) var screenShareCaptureBackend: ScreenShareCaptureBackend?
+    public private(set) var remoteVideoTracks: [RemoteVideoTrackInfo] = []
+    public private(set) var screenShareActivationCount: Int = 0
+    public private(set) var cameraActivationCount: Int = 0
+    public private(set) var lastScreenShareIncludeAppAudio: Bool = false
     public var mockConnectionStats: MumboConnectionStats?
     public var mockMediaQoS: MediaQoSSnapshot?
     public var currentMediaQoS: MediaQoSSnapshot? {
@@ -151,6 +328,7 @@ public final class MockVoiceTransport: VoiceTransport {
         )
     }
     public var onStateChange: (() -> Void)?
+    public var onMediaStateChange: (() -> Void)?
     public var onChatMessageReceived: ((MumboChatMessage) -> Void)?
     public var onChannelSwitchRequested: ((ChannelSwitchCommand) -> Void)?
     public var onTextStreamReceived: ((MumboTextMessage) -> Void)?
@@ -175,6 +353,7 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var e2eeRotationEvents: [MumboE2EEKeyRotationEvent] = []
     public private(set) var e2eeDecryptionFailures: [MumboE2EEDecryptionFailureEvent] = []
     private var activeE2EEKeyMaterial: MumboE2EEKeyMaterial?
+    private var hasStagedE2EEKey: Bool = false
 
     public var hasRetainedE2EEKeyMaterial: Bool {
         guard let material = activeE2EEKeyMaterial else { return false }
@@ -207,11 +386,24 @@ public final class MockVoiceTransport: VoiceTransport {
         connectionGeneration &+= 1
         connectCallCount += 1
         microphoneCaptureActivatedCount += 1
+        configuredChannelMediaACL = .audioOnly
+        simulatedSFUMediaACL = nil
+        isScreenShareEnabled = false
+        isCameraEnabled = false
+        screenShareCaptureBackend = nil
+        lastScreenShareIncludeAppAudio = false
+        remoteVideoTracks.removeAll()
         let resolvedConfig = audioProcessingConfig.resolved(for: joinToken)
         audioProcessingConfig = resolvedConfig
         appliedAudioProcessingConfigs.append(resolvedConfig)
         participantVolumesAtLastConnect = participantVolumes
         locallyMutedParticipantIDsAtLastConnect = locallyMutedParticipantIDs
+        let wasConnected: Bool
+        if case .connected = connectionState {
+            wasConnected = true
+        } else {
+            wasConnected = false
+        }
         connectionState = .connecting(roomName: joinToken.roomName)
         lastJoinToken = joinToken
 
@@ -225,8 +417,15 @@ public final class MockVoiceTransport: VoiceTransport {
         } else {
             effectiveE2EE = .disabled
         }
+        let stagedKeyForConnect = hasStagedE2EEKey
+        hasStagedE2EEKey = false
         e2eeConfiguration = effectiveE2EE
         if effectiveE2EE.enabled {
+            if wasConnected && !stagedKeyForConnect {
+                // Direct room switch without staging a new key: never reuse the prior room's key.
+                activeE2EEKeyMaterial?.zeroize()
+                activeE2EEKeyMaterial = nil
+            }
             if let key = activeE2EEKeyMaterial, !key.isZeroized {
                 e2eeKeyIndex = key.keyIndex
                 e2eeEpoch = key.epoch
@@ -237,12 +436,15 @@ public final class MockVoiceTransport: VoiceTransport {
                 e2eeState = .keyMismatch
             }
         } else {
+            activeE2EEKeyMaterial?.zeroize()
+            activeE2EEKeyMaterial = nil
             e2eeKeyIndex = 0
             e2eeEpoch = 0
             e2eeState = .disabled
         }
 
         connectionState = .connected(roomName: joinToken.roomName)
+        onMediaStateChange?()
     }
 
     public func disconnect() async {
@@ -250,10 +452,18 @@ public final class MockVoiceTransport: VoiceTransport {
         disconnectCallCount += 1
         lastJoinToken = nil
         localAudioLevel = 0.0
+        configuredChannelMediaACL = .audioOnly
+        simulatedSFUMediaACL = nil
+        isScreenShareEnabled = false
+        isCameraEnabled = false
+        screenShareCaptureBackend = nil
+        lastScreenShareIncludeAppAudio = false
+        remoteVideoTracks.removeAll()
         participantVolumes.removeAll()
         locallyMutedParticipantIDs.removeAll()
         await clearE2EEKeys()
         connectionState = .disconnected
+        onMediaStateChange?()
     }
 
     public func configureE2EE(_ configuration: MumboE2EEConfiguration, initialKey: MumboE2EEKeyMaterial?) async throws {
@@ -275,11 +485,13 @@ public final class MockVoiceTransport: VoiceTransport {
             }
             activeE2EEKeyMaterial?.zeroize()
             activeE2EEKeyMaterial = initialKey
+            hasStagedE2EEKey = true
             e2eeKeyIndex = MumboE2EEKeyMaterial.normalizedIndex(initialKey.keyIndex, ringSize: normalized.keyRingSize)
             e2eeEpoch = initialKey.epoch
         }
         e2eeConfiguration = normalized
         if case .connected = connectionState {
+            hasStagedE2EEKey = false
             e2eeState = hasRetainedE2EEKeyMaterial ? .active : .keyMismatch
         } else {
             e2eeState = .disabled
@@ -362,6 +574,7 @@ public final class MockVoiceTransport: VoiceTransport {
     public func clearE2EEKeys() async {
         activeE2EEKeyMaterial?.zeroize()
         activeE2EEKeyMaterial = nil
+        hasStagedE2EEKey = false
         e2eeConfiguration = .disabled
         e2eeKeyIndex = 0
         e2eeEpoch = 0
@@ -481,6 +694,111 @@ public final class MockVoiceTransport: VoiceTransport {
         if deafened {
             isMuted = true
             localAudioLevel = 0.0
+        }
+    }
+
+    public func setChannelMediaACL(_ acl: ChannelMediaACL) {
+        configuredChannelMediaACL = acl
+        enforceActiveMediaACL()
+        onMediaStateChange?()
+        onStateChange?()
+    }
+
+    public func setScreenShareEnabled(_ enabled: Bool, includeAppAudio: Bool = false) async throws {
+        guard enabled else {
+            isScreenShareEnabled = false
+            screenShareCaptureBackend = nil
+            lastScreenShareIncludeAppAudio = false
+            onMediaStateChange?()
+            onStateChange?()
+            return
+        }
+        guard case .connected = connectionState else {
+            throw MediaPublishError.notConnected
+        }
+        guard configuredChannelMediaACL.allowScreenShare else {
+            throw MediaPublishError.screenShareNotAllowed
+        }
+        if let sfuACL = simulatedSFUMediaACL, !sfuACL.allowScreenShare {
+            throw MediaPublishError.sfuPermissionDenied(source: .screenShare)
+        }
+        isScreenShareEnabled = true
+        screenShareCaptureBackend = .simulated
+        lastScreenShareIncludeAppAudio = includeAppAudio
+        screenShareActivationCount += 1
+        onMediaStateChange?()
+        onStateChange?()
+    }
+
+    public func setCameraEnabled(_ enabled: Bool) async throws {
+        guard enabled else {
+            isCameraEnabled = false
+            onMediaStateChange?()
+            onStateChange?()
+            return
+        }
+        guard case .connected = connectionState else {
+            throw MediaPublishError.notConnected
+        }
+        guard configuredChannelMediaACL.allowVideo else {
+            throw MediaPublishError.videoNotAllowed
+        }
+        if let sfuACL = simulatedSFUMediaACL, !sfuACL.allowVideo {
+            throw MediaPublishError.sfuPermissionDenied(source: .camera)
+        }
+        isCameraEnabled = true
+        cameraActivationCount += 1
+        onMediaStateChange?()
+        onStateChange?()
+    }
+
+    public func setRemoteVideoTrackSubscribed(trackID: String, subscribed: Bool) async throws {
+        guard case .connected = connectionState else {
+            throw MediaPublishError.notConnected
+        }
+        guard let idx = remoteVideoTracks.firstIndex(where: { $0.id == trackID }) else {
+            throw MediaPublishError.trackNotFound(trackID: trackID)
+        }
+        remoteVideoTracks[idx].isSubscribed = subscribed
+        onMediaStateChange?()
+        onStateChange?()
+    }
+
+    /// Simulates a live SFU JWT permission update (e.g., revoking screen share/camera mid-call).
+    public func simulateSFUMediaACL(_ acl: ChannelMediaACL?) {
+        simulatedSFUMediaACL = acl
+        enforceActiveMediaACL()
+        onMediaStateChange?()
+        onStateChange?()
+    }
+
+    /// Simulates a remote participant publishing or updating a camera/screen-share track.
+    public func simulateRemoteVideoTrack(_ track: RemoteVideoTrackInfo) {
+        if let idx = remoteVideoTracks.firstIndex(where: { $0.id == track.id }) {
+            remoteVideoTracks[idx] = track
+        } else {
+            remoteVideoTracks.append(track)
+        }
+        onMediaStateChange?()
+        onStateChange?()
+    }
+
+    /// Simulates a remote participant unpublishing a camera/screen-share track.
+    public func simulateRemoteVideoTrackRemoved(id: String) {
+        remoteVideoTracks.removeAll { $0.id == id }
+        onMediaStateChange?()
+        onStateChange?()
+    }
+
+    private func enforceActiveMediaACL() {
+        let effective = channelMediaACL
+        if !effective.allowScreenShare && isScreenShareEnabled {
+            isScreenShareEnabled = false
+            screenShareCaptureBackend = nil
+            lastScreenShareIncludeAppAudio = false
+        }
+        if !effective.allowVideo && isCameraEnabled {
+            isCameraEnabled = false
         }
     }
 
