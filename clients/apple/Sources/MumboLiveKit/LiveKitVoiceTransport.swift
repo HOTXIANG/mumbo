@@ -43,6 +43,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
     public private(set) var isScreenShareEnabled: Bool = false
     public private(set) var isCameraEnabled: Bool = false
+    public private(set) var isRecording: Bool = false
     public private(set) var screenShareCaptureBackend: ScreenShareCaptureBackend?
     public private(set) var remoteVideoTracks: [RemoteVideoTrackInfo] = []
     public private(set) var currentMediaQoS: MediaQoSSnapshot?
@@ -63,6 +64,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public private(set) var e2eeEpoch: UInt64 = 0
     public var onStateChange: (() -> Void)?
     public var onMediaStateChange: (() -> Void)?
+    public var onRecordingStateChange: ((Bool) -> Void)?
     public var onChatMessageReceived: ((MumboChatMessage) -> Void)?
     public var onChannelSwitchRequested: ((ChannelSwitchCommand) -> Void)?
     public var onTextStreamReceived: ((MumboTextMessage) -> Void)?
@@ -397,6 +399,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             }
 
             connectionState = .connected(roomName: joinToken.roomName)
+            setRecordingState(newRoom.isRecording)
             if effectiveE2EE.enabled {
                 if let material = activeE2EEKeyMaterial, !material.isZeroized {
                     e2eeState = .active
@@ -441,6 +444,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             self.sfuChannelMediaACL = nil
             self.isScreenShareEnabled = false
             self.isCameraEnabled = false
+            self.setRecordingState(false)
             self.screenShareCaptureBackend = nil
             self.remoteVideoTracks = []
             self.participants = []
@@ -484,6 +488,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         sfuChannelMediaACL = nil
         isScreenShareEnabled = false
         isCameraEnabled = false
+        setRecordingState(false)
         screenShareCaptureBackend = nil
         remoteVideoTracks = []
         activeChannelID = ""
@@ -2113,6 +2118,18 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         onStateChange?()
     }
 
+    fileprivate func handleRoomDidUpdateIsRecording(sourceRoom: Room?, isRecording: Bool) {
+        guard let room, let sourceRoom, sourceRoom === room else { return }
+        setRecordingState(isRecording)
+    }
+
+    private func setRecordingState(_ next: Bool) {
+        guard isRecording != next else { return }
+        isRecording = next
+        onRecordingStateChange?(next)
+        onStateChange?()
+    }
+
     fileprivate func handleRoomDidDisconnect(sourceRoom: Room?, error: LiveKitError?) {
         // Generation isolation: ignore disconnect callbacks from superseded rooms.
         guard let room, let sourceRoom, sourceRoom === room else { return }
@@ -2139,6 +2156,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         sfuChannelMediaACL = nil
         isScreenShareEnabled = false
         isCameraEnabled = false
+        setRecordingState(false)
         screenShareCaptureBackend = nil
         remoteVideoTracks = []
         participants = []
@@ -2857,6 +2875,12 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
             )
         }
     }
+    func room(_ room: Room, didUpdateIsRecording isRecording: Bool) {
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleRoomDidUpdateIsRecording(sourceRoom: sourceRoom, isRecording: isRecording)
+        }
+    }
+
     func room(_ room: Room, didDisconnectWithError error: LiveKitError?) {
         Task { @MainActor [weak self, weak sourceRoom = room] in
             self?.owner?.handleRoomDidDisconnect(sourceRoom: sourceRoom, error: error)

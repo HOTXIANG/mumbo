@@ -138,6 +138,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
     public let hasPassword: Bool?
     public let audioProfile: ChannelAudioProfile?
     public let roomName: String
+    public let allowScreenShare: Bool?
+    public let allowVideo: Bool?
     public let e2eeEnabled: Bool?
     public let e2eeMode: E2EEMode?
     public let createdAt: String
@@ -152,6 +154,21 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
 
     public var effectiveAudioProfile: ChannelAudioProfile {
         audioProfile ?? .voice
+    }
+
+    public var isScreenShareAllowed: Bool {
+        allowScreenShare ?? false
+    }
+
+    public var isVideoAllowed: Bool {
+        allowVideo ?? false
+    }
+
+    public var mediaACL: ChannelMediaACL {
+        ChannelMediaACL(
+            allowScreenShare: isScreenShareAllowed,
+            allowVideo: isVideoAllowed
+        )
     }
 
     public var isE2EEEnabled: Bool {
@@ -173,6 +190,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         case hasPassword = "has_password"
         case audioProfile = "audio_profile"
         case roomName = "room_name"
+        case allowScreenShare = "allow_screen_share"
+        case allowVideo = "allow_video"
         case e2eeEnabled = "e2ee_enabled"
         case e2eeMode = "e2ee_mode"
         case createdAt = "created_at"
@@ -189,6 +208,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         hasPassword: Bool? = nil,
         audioProfile: ChannelAudioProfile? = nil,
         roomName: String,
+        allowScreenShare: Bool? = nil,
+        allowVideo: Bool? = nil,
         e2eeEnabled: Bool? = nil,
         e2eeMode: E2EEMode? = nil,
         createdAt: String
@@ -203,6 +224,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         self.hasPassword = hasPassword
         self.audioProfile = audioProfile
         self.roomName = roomName
+        self.allowScreenShare = allowScreenShare
+        self.allowVideo = allowVideo
         self.e2eeEnabled = e2eeEnabled
         self.e2eeMode = e2eeMode
         self.createdAt = createdAt
@@ -856,6 +879,16 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
     public let body: String
     public let sentAt: Date
 
+    /// Canonical deduplication key reserved for merging live Text Streams with
+    /// persistent history (#216).
+    public var deduplicationKey: String {
+        Self.makeDeduplicationKey(channelID: channelID, messageID: id)
+    }
+
+    public static func makeDeduplicationKey(channelID: String, messageID: UUID) -> String {
+        "\(channelID)|\(messageID.uuidString.lowercased())"
+    }
+
     public init(
         id: UUID = UUID(),
         senderID: String,
@@ -1238,6 +1271,165 @@ public enum MumboE2EEState: String, Codable, CaseIterable, Equatable, Sendable {
     case active
     case keyMismatch = "key_mismatch"
     case error
+}
+
+/// Redacted UI-safe snapshot of SFrame E2EE status for a session.
+/// Strictly excludes raw key bytes, passphrases, and safety numbers.
+public struct MumboE2EEStatus: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public let enabled: Bool
+    public let state: MumboE2EEState
+    public let mode: E2EEMode
+    public let kdf: MumboE2EEKDF
+    public let keyIndex: Int32
+    public let epoch: UInt64
+    public let errorCode: String?
+    public let error: String?
+
+    public static let disabled = MumboE2EEStatus(
+        enabled: false,
+        state: .disabled,
+        mode: .none,
+        kdf: .hkdf,
+        keyIndex: 0,
+        epoch: 0,
+        errorCode: nil,
+        error: nil
+    )
+
+    public init(
+        enabled: Bool,
+        state: MumboE2EEState,
+        mode: E2EEMode,
+        kdf: MumboE2EEKDF = .pbkdf2,
+        keyIndex: Int32 = 0,
+        epoch: UInt64 = 0,
+        errorCode: String? = nil,
+        error: String? = nil
+    ) {
+        self.enabled = enabled
+        self.state = state
+        self.mode = enabled ? (mode == .none ? .sframeSharedKey : mode) : .none
+        self.kdf = kdf
+        self.keyIndex = keyIndex
+        self.epoch = epoch
+        self.errorCode = errorCode
+        self.error = error
+    }
+
+    public var description: String {
+        "MumboE2EEStatus(enabled: \(enabled), state: \(state.rawValue), mode: \(mode.rawValue), kdf: \(kdf.rawValue), keyIndex: \(keyIndex), epoch: \(epoch), errorCode: \(errorCode ?? "none"))"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(
+            self,
+            children: [
+                "enabled": enabled,
+                "state": state.rawValue,
+                "mode": mode.rawValue,
+                "kdf": kdf.rawValue,
+                "keyIndex": keyIndex,
+                "epoch": epoch,
+                "errorCode": errorCode ?? "",
+                "error": error ?? ""
+            ],
+            displayStyle: .struct
+        )
+    }
+}
+
+/// Maps server 409 fail-closed E2EE policy conflict codes to clear, redacted messages.
+public enum MumboE2EEPolicyError {
+    public static let incompatibleGrantCode = "e2ee_incompatible_grant"
+    public static let agentForbiddenCode = "e2ee_agent_forbidden"
+    public static let recordingForbiddenCode = "e2ee_recording_forbidden"
+
+    public static let allConflictCodes: Set<String> = [
+        incompatibleGrantCode,
+        agentForbiddenCode,
+        recordingForbiddenCode
+    ]
+
+    public static func message(forCode code: String, fallback: String? = nil) -> String? {
+        switch code {
+        case incompatibleGrantCode:
+            return "Privileged agent or recorder tokens cannot join an E2EE-enabled channel (409 \(incompatibleGrantCode))."
+        case agentForbiddenCode:
+            return "Agent dispatch is forbidden on E2EE-enabled channels (409 \(agentForbiddenCode))."
+        case recordingForbiddenCode:
+            return "Egress recording is forbidden on E2EE-enabled channels (409 \(recordingForbiddenCode))."
+        default:
+            return fallback
+        }
+    }
+}
+
+/// Tracks progress for an outgoing or incoming Byte Stream transfer.
+public struct MumboByteTransferProgress: Identifiable, Equatable, Sendable {
+    public enum Direction: String, Codable, Equatable, Sendable {
+        case send
+        case receive
+    }
+
+    public enum State: Equatable, Sendable {
+        case inProgress
+        case completed
+        case failed(String)
+    }
+
+    public let id: String
+    public let topic: String
+    public let name: String
+    public let direction: Direction
+    public var bytesTransferred: Int
+    public let totalBytes: Int
+    public var state: State
+    public var updatedAt: Date
+
+    public var fraction: Double {
+        if state == .completed { return 1.0 }
+        guard totalBytes > 0 else { return 0.0 }
+        return min(1.0, max(0.0, Double(bytesTransferred) / Double(totalBytes)))
+    }
+
+    public init(
+        id: String,
+        topic: String,
+        name: String,
+        direction: Direction,
+        bytesTransferred: Int,
+        totalBytes: Int,
+        state: State = .inProgress,
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.topic = topic
+        self.name = name
+        self.direction = direction
+        self.bytesTransferred = max(0, bytesTransferred)
+        self.totalBytes = max(0, totalBytes)
+        self.state = state
+        self.updatedAt = updatedAt
+    }
+}
+
+/// Pending cross-server `mumbo://` deep-link switch awaiting explicit user confirmation.
+public struct MumboPendingDeepLinkSwitch: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let currentServerURL: String
+    public let target: MumboDeepLink
+
+    public init(
+        id: UUID = UUID(),
+        currentServerURL: String,
+        target: MumboDeepLink
+    ) {
+        self.id = id
+        self.currentServerURL = currentServerURL
+        self.target = target
+    }
 }
 
 /// Key derivation algorithm aligned with LiveKit SDK `KeyDerivationAlgorithm`.

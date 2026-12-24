@@ -35,6 +35,9 @@ struct MumboApp: App {
         WindowGroup("Mumbo") {
             MumboWorkspaceView(store: store, preferences: preferences, rackManager: rackManager)
                 .preferredColorScheme(preferences.colorSchemeOption.preferredColorScheme)
+                .onOpenURL { url in
+                    store.handleDeepLink(url)
+                }
                 #if os(macOS)
                 .frame(minWidth: 480, minHeight: 400)
                 .onAppear {
