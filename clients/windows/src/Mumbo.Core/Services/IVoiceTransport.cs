@@ -20,6 +20,8 @@ public interface IVoiceTransport
 
     bool IsTransmitting { get; }
 
+    float LocalAudioLevel => 0f;
+
     IReadOnlyList<ParticipantState> Participants { get; }
 
     event EventHandler? StateChanged;
@@ -55,6 +57,8 @@ public sealed class MockVoiceTransport : IVoiceTransport
 
     public bool IsTransmitting { get; private set; }
 
+    public float LocalAudioLevel { get; private set; }
+
     public IReadOnlyList<ParticipantState> Participants => _participants.AsReadOnly();
 
     public event EventHandler? StateChanged;
@@ -88,6 +92,7 @@ public sealed class MockVoiceTransport : IVoiceTransport
         ActiveChannelId = null;
         ActiveRoomName = null;
         IsTransmitting = false;
+        LocalAudioLevel = 0f;
         _participants.Clear();
 
         RaiseStateChanged();
@@ -101,6 +106,7 @@ public sealed class MockVoiceTransport : IVoiceTransport
         if (muted)
         {
             IsTransmitting = false;
+            LocalAudioLevel = 0f;
         }
 
         UpdateLocalParticipant();
@@ -116,6 +122,7 @@ public sealed class MockVoiceTransport : IVoiceTransport
         {
             IsMuted = true;
             IsTransmitting = false;
+            LocalAudioLevel = 0f;
         }
 
         UpdateLocalParticipant();
@@ -127,9 +134,23 @@ public sealed class MockVoiceTransport : IVoiceTransport
     {
         cancellationToken.ThrowIfCancellationRequested();
         IsTransmitting = transmitting && !IsMuted && !IsDeafened;
+        if (!IsTransmitting)
+        {
+            LocalAudioLevel = 0f;
+        }
         UpdateLocalParticipant();
         RaiseStateChanged();
         return Task.CompletedTask;
+    }
+
+    public void SetLocalAudioLevel(float level)
+    {
+        float effective = ConnectionState == VoiceConnectionState.Connected && !IsMuted && !IsDeafened && IsTransmitting && float.IsFinite(level)
+            ? Math.Clamp(level, 0f, 1f)
+            : 0f;
+        LocalAudioLevel = effective;
+        UpdateLocalParticipant();
+        RaiseStateChanged();
     }
 
     private void UpdateLocalParticipant()
@@ -139,11 +160,13 @@ public sealed class MockVoiceTransport : IVoiceTransport
             if (_participants[i].IsLocal)
             {
                 ParticipantState local = _participants[i];
+                bool speaking = IsTransmitting && !IsMuted && !IsDeafened;
                 _participants[i] = local with
                 {
                     IsMuted = IsMuted,
                     IsDeafened = IsDeafened,
-                    IsSpeaking = IsTransmitting && !IsMuted,
+                    IsSpeaking = speaking,
+                    AudioLevel = speaking ? LocalAudioLevel : 0f,
                 };
             }
         }

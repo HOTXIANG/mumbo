@@ -223,13 +223,56 @@
                             PointerReleased="PttButton_PointerReleased" />
                 </StackPanel>
 
-                <TextBlock x:Name="VoiceStateText"
-                           Grid.Column="1"
-                           Text="Voice: Disconnected"
-                           VerticalAlignment="Center"
-                           HorizontalAlignment="Center"
-                           Opacity="0.75"
-                           Style="{ThemeResource CaptionTextBlockStyle}" />
+                <StackPanel Grid.Column="1"
+                            Orientation="Horizontal"
+                            Spacing="16"
+                            VerticalAlignment="Center"
+                            HorizontalAlignment="Center">
+                    <TextBlock x:Name="VoiceStateText"
+                               Text="Voice: Disconnected"
+                               VerticalAlignment="Center"
+                               Opacity="0.75"
+                               Style="{ThemeResource CaptionTextBlockStyle}" />
+
+                    <!-- Real-time 20-30 FPS VAD / Mic Audio Level Meter -->
+                    <StackPanel x:Name="VadMeterPanel"
+                                Orientation="Horizontal"
+                                Spacing="8"
+                                VerticalAlignment="Center">
+                        <Grid Width="14" Height="14" VerticalAlignment="Center">
+                            <Ellipse x:Name="LocalSpeakingHalo"
+                                     Width="14"
+                                     Height="14"
+                                     Fill="#5522C55E"
+                                     Opacity="0" />
+                            <Ellipse x:Name="LocalSpeakingDot"
+                                     Width="8"
+                                     Height="8"
+                                     Fill="#6B7280"
+                                     HorizontalAlignment="Center"
+                                     VerticalAlignment="Center" />
+                        </Grid>
+                        <Border x:Name="VadLevelTrack"
+                                Width="120"
+                                Height="8"
+                                CornerRadius="4"
+                                VerticalAlignment="Center"
+                                Background="{ThemeResource ControlStrokeColorDefaultBrush}">
+                            <Border x:Name="VadLevelFill"
+                                    Width="0"
+                                    Height="8"
+                                    CornerRadius="4"
+                                    HorizontalAlignment="Left"
+                                    Background="#22C55E" />
+                        </Border>
+                        <TextBlock x:Name="VadLevelText"
+                                   Text="Off"
+                                   MinWidth="54"
+                                   VerticalAlignment="Center"
+                                   Opacity="0.8"
+                                   Style="{ThemeResource CaptionTextBlockStyle}" />
+                    </StackPanel>
+                </StackPanel>
 
                 <Button x:Name="LeaveChannelButton"
                         Grid.Column="2"

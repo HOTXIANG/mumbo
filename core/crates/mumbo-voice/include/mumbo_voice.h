@@ -98,7 +98,8 @@ int32_t mumbo_voice_set_vad_config(
 int32_t mumbo_voice_set_ptt_active(MumboVoiceHandle *handle, bool active);
 
 /**
- * Returns a heap-allocated NUL-terminated JSON snapshot of the session state.
+ * Returns a heap-allocated NUL-terminated JSON snapshot of the session state,
+ * including local_audio_level (0.0-1.0) and per-participant audio_level / is_speaking.
  * Caller must release the returned pointer with mumbo_voice_free_string.
  * Returns NULL if handle is NULL or serialization fails.
  */

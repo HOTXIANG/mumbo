@@ -20,6 +20,7 @@
 //!   `PerformRpc` channel-switch flow.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -1212,6 +1213,272 @@ impl ChannelSwitchInbox {
     }
 }
 
+/// Default timeout in milliseconds after which a PCM meter with no incoming
+/// frames (e.g., DTX silence) decays to `0.0` / not speaking.
+pub const DEFAULT_PCM_STALE_TIMEOUT_MS: u64 = 500;
+
+/// Computes the normalized peak amplitude in `[0.0, 1.0]` for a slice of PCM16
+/// samples without allocating on the heap.
+pub fn compute_peak_level_i16(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let max_abs = samples
+        .iter()
+        .map(|&s| i32::from(s).unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    ((max_abs as f32) / 32_768.0).clamp(0.0, 1.0)
+}
+
+/// Real-time normalized PCM16 audio level breakdown (`[0.0, 1.0]`).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct PcmAudioLevel {
+    /// Normalized root-mean-square energy in `[0.0, 1.0]`.
+    pub rms: f32,
+    /// Normalized peak amplitude in `[0.0, 1.0]`.
+    pub peak: f32,
+    /// Combined normalized meter level in `[0.0, 1.0]`.
+    pub level: f32,
+}
+
+/// Computes normalized RMS, peak, and combined meter level in `[0.0, 1.0]`
+/// from PCM16 samples with zero heap allocations.
+pub fn compute_pcm_audio_level_i16(samples: &[i16]) -> PcmAudioLevel {
+    if samples.is_empty() {
+        return PcmAudioLevel::default();
+    }
+    let rms = compute_rms_level_i16(samples);
+    let peak = compute_peak_level_i16(samples);
+    let level = rms.max(peak * 0.35).clamp(0.0, 1.0);
+    PcmAudioLevel { rms, peak, level }
+}
+
+/// Configuration for [`PcmSpeakingMeter`] fast attack/release speaking
+/// detection and visual level smoothing.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PcmSpeakingMeterConfig {
+    /// Combined level threshold at or above which attack frames accumulate.
+    pub attack_threshold: f32,
+    /// Combined level threshold below which release hold begins.
+    pub release_threshold: f32,
+    /// Consecutive frames at or above `attack_threshold` required to enter speaking.
+    pub attack_frames: u32,
+    /// Hold duration in milliseconds before `is_speaking` drops to `false`.
+    pub release_hold_ms: f64,
+    /// Exponential smoothing factor for rising levels in `(0.0, 1.0]`.
+    pub level_attack_alpha: f32,
+    /// Exponential smoothing factor for falling levels in `(0.0, 1.0]`.
+    pub level_release_alpha: f32,
+    /// Milliseconds without PCM frames before an [`AtomicAudioMeter`] decays to silent.
+    pub stale_timeout_ms: u64,
+}
+
+impl Default for PcmSpeakingMeterConfig {
+    fn default() -> Self {
+        Self {
+            attack_threshold: 0.04,
+            release_threshold: 0.02,
+            attack_frames: 2,
+            release_hold_ms: 250.0,
+            level_attack_alpha: 0.65,
+            level_release_alpha: 0.25,
+            stale_timeout_ms: DEFAULT_PCM_STALE_TIMEOUT_MS,
+        }
+    }
+}
+
+impl PcmSpeakingMeterConfig {
+    /// Returns a sanitized copy with clamped thresholds and finite smoothing factors.
+    pub fn sanitized(&self) -> Self {
+        let vad = VadConfig::new(
+            self.release_threshold,
+            self.attack_threshold,
+            self.release_hold_ms,
+            self.attack_frames,
+        );
+        let attack_alpha = if self.level_attack_alpha.is_finite() {
+            self.level_attack_alpha.clamp(0.05, 1.0)
+        } else {
+            0.65
+        };
+        let release_alpha = if self.level_release_alpha.is_finite() {
+            self.level_release_alpha.clamp(0.05, 1.0)
+        } else {
+            0.25
+        };
+        Self {
+            attack_threshold: vad.upper_threshold,
+            release_threshold: vad.lower_threshold,
+            attack_frames: vad.min_attack_frames,
+            release_hold_ms: vad.hold_duration_ms,
+            level_attack_alpha: attack_alpha,
+            level_release_alpha: release_alpha,
+            stale_timeout_ms: self.stale_timeout_ms.max(50),
+        }
+    }
+}
+
+/// Zero-allocation-per-frame PCM level smoother and fast attack/release
+/// speaking detector owned by an audio capture or playback task.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PcmSpeakingMeter {
+    config: PcmSpeakingMeterConfig,
+    vad_gate: VadGate,
+    smoothed_level: f32,
+}
+
+impl Default for PcmSpeakingMeter {
+    fn default() -> Self {
+        Self::new(PcmSpeakingMeterConfig::default())
+    }
+}
+
+impl PcmSpeakingMeter {
+    pub fn new(config: PcmSpeakingMeterConfig) -> Self {
+        let cfg = config.sanitized();
+        let vad_cfg = VadConfig::new(
+            cfg.release_threshold,
+            cfg.attack_threshold,
+            cfg.release_hold_ms,
+            cfg.attack_frames,
+        );
+        Self {
+            config: cfg,
+            vad_gate: VadGate::new(vad_cfg),
+            smoothed_level: 0.0,
+        }
+    }
+
+    pub fn config(&self) -> PcmSpeakingMeterConfig {
+        self.config
+    }
+
+    pub fn level(&self) -> f32 {
+        self.smoothed_level
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        self.vad_gate.is_open()
+    }
+
+    pub fn reset(&mut self) {
+        self.smoothed_level = 0.0;
+        self.vad_gate.reset();
+    }
+
+    /// Processes a PCM16 frame in-place with zero allocations and returns
+    /// `(smoothed_level, is_speaking)`.
+    pub fn process_pcm_i16(&mut self, samples: &[i16], delta_ms: f64) -> (f32, bool) {
+        let pcm = compute_pcm_audio_level_i16(samples);
+        self.update_level(pcm.level, delta_ms)
+    }
+
+    /// Advances the level envelope and speaking hysteresis from a precomputed
+    /// normalized level in `[0.0, 1.0]`.
+    pub fn update_level(&mut self, raw_level: f32, delta_ms: f64) -> (f32, bool) {
+        let sanitized = sanitize_audio_level(raw_level);
+        let alpha = if sanitized >= self.smoothed_level {
+            self.config.level_attack_alpha
+        } else {
+            self.config.level_release_alpha
+        };
+        let next =
+            (self.smoothed_level + alpha * (sanitized - self.smoothed_level)).clamp(0.0, 1.0);
+        self.smoothed_level = if next < 0.001 && sanitized == 0.0 {
+            0.0
+        } else {
+            next
+        };
+        let speaking = self.vad_gate.update(sanitized, delta_ms);
+        (self.smoothed_level, speaking)
+    }
+}
+
+/// Lock-free atomic bridge storing the latest PCM-derived `(audio_level, is_speaking)`
+/// written on real-time audio tasks and read by state snapshot pollers.
+#[derive(Debug, Default)]
+pub struct AtomicAudioMeter {
+    level_bits: AtomicU32,
+    is_speaking: AtomicBool,
+    has_pcm_samples: AtomicBool,
+    last_update_ms: AtomicU64,
+}
+
+impl AtomicAudioMeter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Publishes a new PCM-derived level and speaking state without locking or allocating.
+    pub fn store(&self, level: f32, is_speaking: bool, now_ms: u64) {
+        let clamped = sanitize_audio_level(level);
+        self.level_bits.store(clamped.to_bits(), Ordering::Release);
+        self.is_speaking.store(is_speaking, Ordering::Release);
+        self.last_update_ms.store(now_ms, Ordering::Release);
+        self.has_pcm_samples.store(true, Ordering::Release);
+    }
+
+    /// Zeroes level and speaking state (e.g., on mute or deafen) while keeping
+    /// the meter slot alive.
+    pub fn reset_level(&self) {
+        self.level_bits.store(0.0_f32.to_bits(), Ordering::Release);
+        self.is_speaking.store(false, Ordering::Release);
+    }
+
+    /// Clears all state including PCM presence (e.g., on disconnect).
+    pub fn clear(&self) {
+        self.level_bits.store(0.0_f32.to_bits(), Ordering::Release);
+        self.is_speaking.store(false, Ordering::Release);
+        self.last_update_ms.store(0, Ordering::Release);
+        self.has_pcm_samples.store(false, Ordering::Release);
+    }
+
+    /// Reads the latest PCM-derived `(audio_level, is_speaking)` snapshot.
+    ///
+    /// Returns `None` if no PCM samples have been observed yet (signaling the
+    /// caller to fall back to `ActiveSpeakersChanged`). Returns `Some((0.0, false))`
+    /// if PCM frames stopped arriving for longer than `stale_timeout_ms`.
+    pub fn snapshot(&self, now_ms: u64, stale_timeout_ms: u64) -> Option<(f32, bool)> {
+        if !self.has_pcm_samples.load(Ordering::Acquire) {
+            return None;
+        }
+        let last_ms = self.last_update_ms.load(Ordering::Acquire);
+        if now_ms.saturating_sub(last_ms) > stale_timeout_ms {
+            return Some((0.0, false));
+        }
+        let level = sanitize_audio_level(f32::from_bits(self.level_bits.load(Ordering::Acquire)));
+        let speaking = self.is_speaking.load(Ordering::Acquire);
+        Some((level, speaking))
+    }
+}
+
+/// Sanitizes an audio level to `[0.0, 1.0]`, mapping non-finite values to `0.0`.
+pub fn sanitize_audio_level(value: f32) -> f32 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    value.clamp(0.0, 1.0)
+}
+
+/// Fuses PCM-derived `(audio_level, is_speaking)` with `ActiveSpeakersChanged`
+/// fallback while strictly enforcing mute/deafen zeroing invariants.
+pub fn fuse_audio_level_and_speaking(
+    pcm_sample: Option<(f32, bool)>,
+    fallback_level: f32,
+    fallback_speaking: bool,
+    is_muted: bool,
+    is_deafened: bool,
+) -> (f32, bool) {
+    if is_muted || is_deafened {
+        return (0.0, false);
+    }
+    match pcm_sample {
+        Some((level, speaking)) => (sanitize_audio_level(level), speaking),
+        None => (sanitize_audio_level(fallback_level), fallback_speaking),
+    }
+}
+
 /// Local audio transmission mode for microphone gating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1574,6 +1841,11 @@ pub trait VoiceTransport: Send + Sync {
     /// Returns the latest audio QoS metrics when connected.
     fn qos_stats(&self) -> Option<AudioQoSStats>;
 
+    /// Returns the latest normalized local microphone audio level in `[0.0, 1.0]`.
+    fn local_audio_level(&self) -> f32 {
+        0.0
+    }
+
     /// Performs a fast channel switch using newly issued join parameters.
     fn fast_switch_channel(&mut self, params: VoiceJoinParams) -> Result<(), VoiceError>;
 }
@@ -1587,6 +1859,7 @@ pub struct MockVoiceTransport {
     options: VoiceMediaOptions,
     participants: Vec<ParticipantState>,
     qos: Option<AudioQoSStats>,
+    local_audio_level: f32,
     reconnect_policy: ReconnectPolicy,
 }
 
@@ -1605,6 +1878,7 @@ impl MockVoiceTransport {
             options: VoiceMediaOptions::default(),
             participants: Vec::new(),
             qos: None,
+            local_audio_level: 0.0,
             reconnect_policy: ReconnectPolicy::default(),
         }
     }
@@ -1632,6 +1906,29 @@ impl MockVoiceTransport {
         self.qos = Some(stats);
     }
 
+    /// Updates the simulated local microphone audio level, respecting
+    /// disconnected/muted/deafened zeroing invariants.
+    pub fn set_local_audio_level(&mut self, level: f32) {
+        let effective = if matches!(self.state, VoiceConnectionState::Connected)
+            && !self.options.muted
+            && !self.options.deafened
+        {
+            sanitize_audio_level(level)
+        } else {
+            0.0
+        };
+        self.local_audio_level = effective;
+        if let Some(join) = &self.active_join {
+            if let Some(local) = self
+                .participants
+                .iter_mut()
+                .find(|p| p.identity == join.identity)
+            {
+                local.audio_level = effective;
+            }
+        }
+    }
+
     /// Simulates transitioning into a reconnecting state using the configured
     /// [`ReconnectPolicy`]. Returns `None` and transitions to `Failed` when
     /// `max_attempts` is exhausted.
@@ -1657,6 +1954,9 @@ impl MockVoiceTransport {
     }
 
     fn sync_local_participant(&mut self) {
+        if self.options.muted || self.options.deafened {
+            self.local_audio_level = 0.0;
+        }
         let Some(join) = &self.active_join else {
             return;
         };
@@ -1667,7 +1967,7 @@ impl MockVoiceTransport {
         {
             local.is_muted = self.options.muted;
             local.is_deafened = self.options.deafened;
-            if self.options.muted {
+            if self.options.muted || self.options.deafened {
                 local.is_speaking = false;
                 local.audio_level = 0.0;
             }
@@ -1730,6 +2030,7 @@ impl VoiceTransport for MockVoiceTransport {
         self.active_join = None;
         self.participants.clear();
         self.qos = None;
+        self.local_audio_level = 0.0;
         Ok(())
     }
 
@@ -1766,6 +2067,17 @@ impl VoiceTransport for MockVoiceTransport {
         self.qos.clone()
     }
 
+    fn local_audio_level(&self) -> f32 {
+        if matches!(self.state, VoiceConnectionState::Connected)
+            && !self.options.muted
+            && !self.options.deafened
+        {
+            self.local_audio_level
+        } else {
+            0.0
+        }
+    }
+
     fn fast_switch_channel(&mut self, params: VoiceJoinParams) -> Result<(), VoiceError> {
         if !matches!(self.state, VoiceConnectionState::Connected) {
             return Err(VoiceError::NotConnected);
@@ -1786,6 +2098,7 @@ impl VoiceTransport for MockVoiceTransport {
         };
         self.active_join = Some(params);
         self.participants = vec![local];
+        self.local_audio_level = 0.0;
         Ok(())
     }
 }
@@ -2377,5 +2690,155 @@ mod tests {
         assert_eq!(inbox.pop().unwrap().request_id, "req-1");
         inbox.clear();
         assert!(inbox.is_empty());
+    }
+
+    #[test]
+    fn pcm_audio_level_rms_peak_and_edge_cases() {
+        assert_eq!(compute_peak_level_i16(&[]), 0.0);
+        assert_eq!(compute_pcm_audio_level_i16(&[]), PcmAudioLevel::default());
+
+        let silence = [0_i16; 320];
+        let silent_lvl = compute_pcm_audio_level_i16(&silence);
+        assert_eq!(silent_lvl.rms, 0.0);
+        assert_eq!(silent_lvl.peak, 0.0);
+        assert_eq!(silent_lvl.level, 0.0);
+
+        // Handles i16::MIN without overflow.
+        let full_neg = [i16::MIN; 160];
+        let full_lvl = compute_pcm_audio_level_i16(&full_neg);
+        assert!((full_lvl.rms - 1.0).abs() < 1e-5);
+        assert!((full_lvl.peak - 1.0).abs() < 1e-5);
+        assert!((full_lvl.level - 1.0).abs() < 1e-5);
+
+        // Half-scale constant signal.
+        let half = [16_384_i16; 160];
+        let half_lvl = compute_pcm_audio_level_i16(&half);
+        assert!((half_lvl.rms - 0.5).abs() < 1e-4);
+        assert!((half_lvl.peak - 0.5).abs() < 1e-4);
+        assert!((half_lvl.level - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pcm_speaking_meter_fast_attack_release_and_reset() {
+        let mut meter = PcmSpeakingMeter::new(PcmSpeakingMeterConfig {
+            attack_threshold: 0.05,
+            release_threshold: 0.02,
+            attack_frames: 2,
+            release_hold_ms: 100.0,
+            level_attack_alpha: 0.7,
+            level_release_alpha: 0.3,
+            stale_timeout_ms: 400,
+        });
+
+        let quiet = [100_i16; 160];
+        let (lvl0, spk0) = meter.process_pcm_i16(&quiet, 20.0);
+        assert!(lvl0 < 0.02);
+        assert!(!spk0);
+
+        // First loud frame attacks (not yet speaking because attack_frames == 2).
+        let loud = [8_192_i16; 160]; // ~0.25 RMS
+        let (lvl1, spk1) = meter.process_pcm_i16(&loud, 20.0);
+        assert!(lvl1 > 0.10);
+        assert!(!spk1);
+
+        // Second consecutive loud frame opens speaking state.
+        let (lvl2, spk2) = meter.process_pcm_i16(&loud, 20.0);
+        assert!(lvl2 > lvl1);
+        assert!(spk2);
+        assert!(meter.is_speaking());
+
+        // Dropping to silence stays speaking during release_hold_ms (100ms).
+        let silence = [0_i16; 160];
+        let (lvl_hold1, spk_hold1) = meter.process_pcm_i16(&silence, 40.0);
+        assert!(lvl_hold1 < lvl2);
+        assert!(spk_hold1);
+        let (_, spk_hold2) = meter.process_pcm_i16(&silence, 40.0);
+        assert!(spk_hold2);
+
+        // Exhausting release_hold_ms drops speaking back to false.
+        let (_, spk_done) = meter.process_pcm_i16(&silence, 30.0);
+        assert!(!spk_done);
+        assert!(!meter.is_speaking());
+
+        // Reset zeroes level and speaking immediately.
+        let _ = meter.process_pcm_i16(&loud, 20.0);
+        let _ = meter.process_pcm_i16(&loud, 20.0);
+        assert!(meter.is_speaking());
+        meter.reset();
+        assert_eq!(meter.level(), 0.0);
+        assert!(!meter.is_speaking());
+    }
+
+    #[test]
+    fn atomic_audio_meter_fusion_fallback_and_mute_deafen_zeroing() {
+        let atomic = AtomicAudioMeter::new();
+        // Before any PCM samples, snapshot returns None -> falls back to ActiveSpeakersChanged.
+        assert_eq!(atomic.snapshot(100, 500), None);
+        assert_eq!(
+            fuse_audio_level_and_speaking(None, 0.42, true, false, false),
+            (0.42, true)
+        );
+
+        // Once PCM samples arrive, PCM overrides fallback.
+        atomic.store(0.65, true, 100);
+        let snap = atomic.snapshot(250, 500);
+        assert_eq!(snap, Some((0.65, true)));
+        assert_eq!(
+            fuse_audio_level_and_speaking(snap, 0.0, false, false, false),
+            (0.65, true)
+        );
+
+        // Mute or deafen strictly zeroes level and speaking regardless of PCM or fallback.
+        assert_eq!(
+            fuse_audio_level_and_speaking(snap, 0.8, true, true, false),
+            (0.0, false)
+        );
+        assert_eq!(
+            fuse_audio_level_and_speaking(snap, 0.8, true, false, true),
+            (0.0, false)
+        );
+
+        // Stale PCM (DTX silence past timeout) decays to (0.0, false).
+        assert_eq!(atomic.snapshot(700, 500), Some((0.0, false)));
+
+        // Reset zeroes level/speaking; clear reverts to None (fallback mode).
+        atomic.store(0.5, true, 710);
+        atomic.reset_level();
+        assert_eq!(atomic.snapshot(720, 500), Some((0.0, false)));
+        atomic.clear();
+        assert_eq!(atomic.snapshot(720, 500), None);
+    }
+
+    #[test]
+    fn mock_transport_local_audio_level_respects_mute_deafen_and_disconnect() {
+        let mut transport = MockVoiceTransport::new();
+        transport.set_local_audio_level(0.7);
+        assert_eq!(transport.local_audio_level(), 0.0);
+
+        transport
+            .connect(
+                sample_join("general", "mumbo-general"),
+                VoiceMediaOptions::default(),
+            )
+            .expect("connect");
+        transport.set_local_audio_level(0.55);
+        assert!((transport.local_audio_level() - 0.55).abs() < 1e-5);
+        assert!((transport.participants()[0].audio_level - 0.55).abs() < 1e-5);
+
+        transport.set_muted(true).expect("mute");
+        assert_eq!(transport.local_audio_level(), 0.0);
+        assert_eq!(transport.participants()[0].audio_level, 0.0);
+        transport.set_local_audio_level(0.9);
+        assert_eq!(transport.local_audio_level(), 0.0);
+
+        transport.set_muted(false).expect("unmute");
+        transport.set_local_audio_level(0.4);
+        assert!((transport.local_audio_level() - 0.4).abs() < 1e-5);
+
+        transport.set_deafened(true).expect("deafen");
+        assert_eq!(transport.local_audio_level(), 0.0);
+
+        transport.disconnect().expect("disconnect");
+        assert_eq!(transport.local_audio_level(), 0.0);
     }
 }

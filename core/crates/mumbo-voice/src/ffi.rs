@@ -11,8 +11,9 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    zeroize_string, AudioProfile, AudioQoSStats, E2eeConfig, E2eeKeyInputMode, E2eeKeyStatus,
-    ParticipantState, VadConfig, VoiceConnectionState, VoiceJoinParams, VoiceMediaOptions,
+    sanitize_audio_level, zeroize_string, AudioProfile, AudioQoSStats, E2eeConfig,
+    E2eeKeyInputMode, E2eeKeyStatus, ParticipantState, VadConfig, VoiceConnectionState,
+    VoiceJoinParams, VoiceMediaOptions,
 };
 
 #[cfg(not(feature = "livekit"))]
@@ -70,6 +71,7 @@ struct FfiStateSnapshot {
     deafened: bool,
     transmitting: bool,
     ptt_active: bool,
+    local_audio_level: f32,
     vad_config: VadConfig,
     audio_profile: AudioProfile,
     e2ee: E2eeKeyStatus,
@@ -153,6 +155,7 @@ impl VoiceSession {
     }
 
     fn snapshot(&self) -> FfiStateSnapshot {
+        let state = self.transport.state();
         let options = self.transport.media_options();
         #[cfg(feature = "livekit")]
         let transmitting = self.transport.is_transmitting();
@@ -162,15 +165,25 @@ impl VoiceSession {
         let e2ee = self.transport.e2ee_status();
         #[cfg(not(feature = "livekit"))]
         let e2ee = self.e2ee.status();
+        let local_audio_level = if matches!(state, VoiceConnectionState::Connected)
+            && !options.muted
+            && !options.deafened
+            && transmitting
+        {
+            sanitize_audio_level(self.transport.local_audio_level())
+        } else {
+            0.0
+        };
 
         FfiStateSnapshot {
             backend: self.backend,
             version: env!("CARGO_PKG_VERSION"),
-            state: self.transport.state(),
+            state,
             muted: options.muted,
             deafened: options.deafened,
             transmitting,
             ptt_active: self.ptt_active,
+            local_audio_level,
             vad_config: self.vad_config,
             audio_profile: options.audio_profile,
             e2ee,
@@ -1545,6 +1558,55 @@ mod tests {
             assert_eq!(mumbo_voice_disconnect(handle), MUMBO_VOICE_OK);
             assert!(mumbo_voice_qos_json(handle).is_null());
 
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[cfg(not(feature = "livekit"))]
+    #[test]
+    fn ffi_state_json_includes_local_audio_level_and_zeroing_invariants() {
+        let handle = mumbo_voice_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            // Disconnected snapshot exposes local_audio_level == 0.0.
+            let initial = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(initial["local_audio_level"], 0.0);
+
+            let connect_json = CString::new(
+                serde_json::json!({
+                    "url": "ws://127.0.0.1:7880",
+                    "token": "test-jwt",
+                    "channel_id": "general",
+                    "room_name": "mumbo-general",
+                    "identity": "alice",
+                    "display_name": "Alice"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_connect(handle, connect_json.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+
+            // Connected but not transmitting -> local_audio_level == 0.0.
+            let connected = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(connected["state"], "Connected");
+            assert_eq!(connected["local_audio_level"], 0.0);
+            assert_eq!(connected["participants"][0]["audio_level"], 0.0);
+            assert_eq!(connected["participants"][0]["is_speaking"], false);
+
+            // Muted / deafened always keep local_audio_level == 0.0.
+            assert_eq!(mumbo_voice_set_muted(handle, true), MUMBO_VOICE_OK);
+            let muted = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(muted["local_audio_level"], 0.0);
+
+            assert_eq!(mumbo_voice_set_deafened(handle, true), MUMBO_VOICE_OK);
+            let deafened = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(deafened["local_audio_level"], 0.0);
+
+            assert_eq!(mumbo_voice_disconnect(handle), MUMBO_VOICE_OK);
             mumbo_voice_destroy(handle);
         }
     }

@@ -1921,6 +1921,248 @@ public sealed class MumboCoreTests
         Assert.Empty(session.Channels);
     }
 
+    [Fact]
+    public void NativeVoiceTransport_DefaultPollInterval_MeetsHighRateMeteringCadence()
+    {
+        Assert.True(NativeVoiceTransport.DefaultPollInterval > TimeSpan.Zero);
+        Assert.True(NativeVoiceTransport.DefaultPollInterval <= TimeSpan.FromMilliseconds(50));
+    }
+
+    [Fact]
+    public void NativeVoiceTransport_TryParseStateSnapshot_ParsesAudioLevelsAndEnforcesMuteDeafenZeroing()
+    {
+        const string activeJson = """
+            {
+              "backend": "livekit",
+              "version": "0.1.0",
+              "state": "Connected",
+              "muted": false,
+              "deafened": false,
+              "transmitting": true,
+              "local_audio_level": 0.42,
+              "room_name": "mumbo-voice-test",
+              "channel_id": "voice-test",
+              "identity": "alice",
+              "participants": [
+                {
+                  "identity": "alice",
+                  "display_name": "Alice",
+                  "is_muted": false,
+                  "is_speaking": true,
+                  "is_deafened": false,
+                  "audio_level": 0.42
+                },
+                {
+                  "identity": "bob",
+                  "display_name": "Bob",
+                  "is_muted": false,
+                  "is_speaking": true,
+                  "is_deafened": false,
+                  "audio_level": 0.78
+                },
+                {
+                  "identity": "carol",
+                  "display_name": "Carol",
+                  "is_muted": true,
+                  "is_speaking": true,
+                  "is_deafened": false,
+                  "audio_level": 0.9
+                }
+              ]
+            }
+            """;
+
+        Assert.True(NativeVoiceTransport.TryParseStateSnapshot(activeJson, "alice", out var active));
+        Assert.NotNull(active);
+        Assert.InRange(active.LocalAudioLevel, 0.41f, 0.43f);
+
+        ParticipantState alice = active.Participants.Single(p => p.Identity == "alice");
+        Assert.True(alice.IsLocal);
+        Assert.True(alice.IsSpeaking);
+        Assert.InRange(alice.AudioLevel, 0.41f, 0.43f);
+
+        ParticipantState bob = active.Participants.Single(p => p.Identity == "bob");
+        Assert.False(bob.IsLocal);
+        Assert.True(bob.IsSpeaking);
+        Assert.InRange(bob.AudioLevel, 0.77f, 0.79f);
+
+        // Muted remote participant is zeroed when modern metering snapshot is present.
+        ParticipantState carol = active.Participants.Single(p => p.Identity == "carol");
+        Assert.False(carol.IsSpeaking);
+        Assert.Equal(0f, carol.AudioLevel);
+
+        // Muted local user zeroes local_audio_level and local speaking.
+        const string mutedJson = """
+            {
+              "state": "Connected",
+              "muted": true,
+              "deafened": false,
+              "transmitting": true,
+              "local_audio_level": 0.85,
+              "identity": "alice",
+              "participants": [
+                {"identity": "alice", "display_name": "Alice", "is_muted": true, "is_speaking": true, "is_deafened": false, "audio_level": 0.85}
+              ]
+            }
+            """;
+        Assert.True(NativeVoiceTransport.TryParseStateSnapshot(mutedJson, "alice", out var muted));
+        Assert.NotNull(muted);
+        Assert.Equal(0f, muted.LocalAudioLevel);
+        Assert.False(muted.Participants[0].IsSpeaking);
+        Assert.Equal(0f, muted.Participants[0].AudioLevel);
+
+        // Deafened local user zeroes both local and remote audio levels and speaking state.
+        const string deafenedJson = """
+            {
+              "state": "Connected",
+              "muted": true,
+              "deafened": true,
+              "transmitting": false,
+              "local_audio_level": 0.5,
+              "identity": "alice",
+              "participants": [
+                {"identity": "alice", "display_name": "Alice", "is_muted": true, "is_speaking": true, "is_deafened": true, "audio_level": 0.5},
+                {"identity": "bob", "display_name": "Bob", "is_muted": false, "is_speaking": true, "is_deafened": false, "audio_level": 0.65}
+              ]
+            }
+            """;
+        Assert.True(NativeVoiceTransport.TryParseStateSnapshot(deafenedJson, "alice", out var deafened));
+        Assert.NotNull(deafened);
+        Assert.Equal(0f, deafened.LocalAudioLevel);
+        Assert.All(deafened.Participants, p =>
+        {
+            Assert.False(p.IsSpeaking);
+            Assert.Equal(0f, p.AudioLevel);
+        });
+    }
+
+    [Fact]
+    public async Task NativeVoiceTransport_PollsAudioLevels_SuppressesIdleChurnAndPropagatesChanges()
+    {
+        string currentJson = """
+            {
+              "state": "Connected",
+              "muted": false,
+              "deafened": false,
+              "transmitting": true,
+              "local_audio_level": 0.0,
+              "room_name": "mumbo-voice-test",
+              "channel_id": "voice-test",
+              "identity": "alice",
+              "participants": [
+                {"identity": "alice", "display_name": "Alice", "is_muted": false, "is_speaking": false, "is_deafened": false, "audio_level": 0.0},
+                {"identity": "bob", "display_name": "Bob", "is_muted": false, "is_speaking": false, "is_deafened": false, "audio_level": 0.0}
+              ]
+            }
+            """;
+
+        int pollCount = 0;
+        int stateChangedCount = 0;
+        var changedSignal = new SemaphoreSlim(0);
+
+        using var transport = new NativeVoiceTransport(
+            stateJsonProvider: () =>
+            {
+                Interlocked.Increment(ref pollCount);
+                return Volatile.Read(ref currentJson);
+            },
+            pollInterval: TimeSpan.FromMilliseconds(20));
+
+        transport.StateChanged += (_, _) =>
+        {
+            Interlocked.Increment(ref stateChangedCount);
+            changedSignal.Release();
+        };
+
+        await transport.ConnectAsync(new JoinTokenResponse(
+            Url: "ws://127.0.0.1:7880",
+            Token: "fake-jwt",
+            ChannelId: "voice-test",
+            RoomName: "mumbo-voice-test",
+            Identity: "alice",
+            DisplayName: "Alice",
+            ExpiresAt: "2026-12-25T00:00:00Z"));
+        Assert.True(await changedSignal.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Equal(0f, transport.LocalAudioLevel);
+
+        // Idle polls with unchanged 0.0 levels must not churn StateChanged.
+        int pollsIdleStart = Volatile.Read(ref pollCount);
+        int eventsIdleStart = Volatile.Read(ref stateChangedCount);
+        await WaitUntilAsync(() => Volatile.Read(ref pollCount) >= pollsIdleStart + 3);
+        Assert.Equal(eventsIdleStart, Volatile.Read(ref stateChangedCount));
+
+        // Speaking burst updates local_audio_level and remote participant audio_level.
+        Volatile.Write(ref currentJson, """
+            {
+              "state": "Connected",
+              "muted": false,
+              "deafened": false,
+              "transmitting": true,
+              "local_audio_level": 0.52,
+              "room_name": "mumbo-voice-test",
+              "channel_id": "voice-test",
+              "identity": "alice",
+              "participants": [
+                {"identity": "alice", "display_name": "Alice", "is_muted": false, "is_speaking": true, "is_deafened": false, "audio_level": 0.52},
+                {"identity": "bob", "display_name": "Bob", "is_muted": false, "is_speaking": true, "is_deafened": false, "audio_level": 0.31}
+              ]
+            }
+            """);
+        Assert.True(await changedSignal.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.InRange(transport.LocalAudioLevel, 0.51f, 0.53f);
+        Assert.True(transport.Participants.Single(p => p.Identity == "alice").IsSpeaking);
+        Assert.InRange(transport.Participants.Single(p => p.Identity == "bob").AudioLevel, 0.30f, 0.32f);
+
+        // Tiny sub-epsilon jitter should not raise redundant StateChanged notifications.
+        int pollsJitterStart = Volatile.Read(ref pollCount);
+        int eventsJitterStart = Volatile.Read(ref stateChangedCount);
+        Volatile.Write(ref currentJson, """
+            {
+              "state": "Connected",
+              "muted": false,
+              "deafened": false,
+              "transmitting": true,
+              "local_audio_level": 0.523,
+              "room_name": "mumbo-voice-test",
+              "channel_id": "voice-test",
+              "identity": "alice",
+              "participants": [
+                {"identity": "alice", "display_name": "Alice", "is_muted": false, "is_speaking": true, "is_deafened": false, "audio_level": 0.523},
+                {"identity": "bob", "display_name": "Bob", "is_muted": false, "is_speaking": true, "is_deafened": false, "audio_level": 0.312}
+              ]
+            }
+            """);
+        await WaitUntilAsync(() => Volatile.Read(ref pollCount) >= pollsJitterStart + 3);
+        Assert.Equal(eventsJitterStart, Volatile.Read(ref stateChangedCount));
+
+        // Transition back to 0.0 / silent must always propagate cleanly.
+        Volatile.Write(ref currentJson, """
+            {
+              "state": "Connected",
+              "muted": false,
+              "deafened": false,
+              "transmitting": true,
+              "local_audio_level": 0.0,
+              "room_name": "mumbo-voice-test",
+              "channel_id": "voice-test",
+              "identity": "alice",
+              "participants": [
+                {"identity": "alice", "display_name": "Alice", "is_muted": false, "is_speaking": false, "is_deafened": false, "audio_level": 0.0},
+                {"identity": "bob", "display_name": "Bob", "is_muted": false, "is_speaking": false, "is_deafened": false, "audio_level": 0.0}
+              ]
+            }
+            """);
+        Assert.True(await changedSignal.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Equal(0f, transport.LocalAudioLevel);
+        Assert.All(transport.Participants, p =>
+        {
+            Assert.False(p.IsSpeaking);
+            Assert.Equal(0f, p.AudioLevel);
+        });
+
+        await transport.DisconnectAsync();
+    }
+
     private static HttpResponseMessage JsonResponse<T>(HttpStatusCode statusCode, T payload) =>
         new(statusCode)
         {

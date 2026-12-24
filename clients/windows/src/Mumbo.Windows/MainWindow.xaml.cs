@@ -1,12 +1,16 @@
 using System.ComponentModel;
+using System.Text;
+using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
 using Mumbo.Core.Interop;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
 using Mumbo.Windows.Services;
+using Windows.UI;
 using WinRT.Interop;
 
 namespace Mumbo.Windows;
@@ -17,8 +21,17 @@ namespace Mumbo.Windows;
 /// </summary>
 public sealed partial class MainWindow : Window
 {
+    private const double VadMeterMaxWidth = 120.0;
+    private const double ParticipantMeterMaxWidth = 64.0;
+
     private readonly MumboSessionStore _session;
     private readonly Win32HotKeyService _hotKeyService = new();
+    private readonly SpeakingBrushPalette _brushes;
+    private readonly Dictionary<(string ChannelId, string Identity), TreeParticipantVisual> _treeParticipantVisuals = new();
+    private readonly Dictionary<string, ParticipantRowVisual> _participantRowVisuals = new(StringComparer.Ordinal);
+    private readonly List<string> _participantRowIdentities = [];
+    private string _lastTreeStructureSignature = string.Empty;
+    private int _uiUpdatePending;
     private bool _isPttButtonPressed;
     private bool _isHotKeyPttActive;
     private bool _isClosed;
@@ -27,6 +40,7 @@ public sealed partial class MainWindow : Window
     {
         _session = session ?? throw new ArgumentNullException(nameof(session));
         InitializeComponent();
+        _brushes = new SpeakingBrushPalette();
 
         SystemBackdrop = new MicaBackdrop();
         LoadCoreVersionBadge();
@@ -133,13 +147,24 @@ public sealed partial class MainWindow : Window
 
     private void OnSessionPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        DispatcherQueue?.TryEnqueue(() =>
+        if (Interlocked.Exchange(ref _uiUpdatePending, 1) != 0)
         {
+            return;
+        }
+
+        bool enqueued = DispatcherQueue?.TryEnqueue(() =>
+        {
+            Interlocked.Exchange(ref _uiUpdatePending, 0);
             if (!_isClosed)
             {
                 UpdateUi();
             }
-        });
+        }) ?? false;
+
+        if (!enqueued)
+        {
+            Interlocked.Exchange(ref _uiUpdatePending, 0);
+        }
     }
 
     private void UpdateUi()
@@ -163,18 +188,103 @@ public sealed partial class MainWindow : Window
         MuteButton.IsChecked = _session.IsMuted;
         DeafenButton.IsChecked = _session.IsDeafened;
 
-        RebuildChannelTreeView();
+        UpdateVadMeter();
+        SyncChannelTreeView();
         UpdateSelectedChannelDetails();
         UpdateParticipantsList();
         UpdateToastBar();
     }
 
-    private void RebuildChannelTreeView()
+    private void UpdateVadMeter()
     {
-        ChannelTreeView.RootNodes.Clear();
+        bool isVoiceConnected = _session.VoiceState == VoiceConnectionState.Connected;
+        bool isMutedOrDeafened = _session.IsMuted || _session.IsDeafened;
+        bool isLocalSpeaking = isVoiceConnected
+            && !isMutedOrDeafened
+            && _session.Participants.Any(p => p.IsLocal && p.IsSpeaking);
+        float level = isVoiceConnected && !isMutedOrDeafened
+            ? Math.Clamp(_session.LocalAudioLevel, 0f, 1f)
+            : 0f;
+
+        VadLevelFill.Width = Math.Round(level * VadMeterMaxWidth, 1);
+        VadLevelFill.Background = isLocalSpeaking ? _brushes.SpeakingGreen : _brushes.VadActiveBar;
+        LocalSpeakingHalo.Opacity = isLocalSpeaking ? 1.0 : 0.0;
+        LocalSpeakingDot.Fill = !isVoiceConnected
+            ? _brushes.IdleDot
+            : isMutedOrDeafened
+                ? _brushes.MutedRed
+                : isLocalSpeaking
+                    ? _brushes.SpeakingGreen
+                    : _brushes.IdleDot;
+
+        VadLevelText.Text = !isVoiceConnected
+            ? "Off"
+            : _session.IsDeafened
+                ? "Deafened"
+                : _session.IsMuted
+                    ? "Muted"
+                    : isLocalSpeaking
+                        ? "Speaking"
+                        : "Idle";
+    }
+
+    private void SyncChannelTreeView()
+    {
+        string signature = BuildTreeStructureSignature();
+        if (!string.Equals(signature, _lastTreeStructureSignature, StringComparison.Ordinal))
+        {
+            _lastTreeStructureSignature = signature;
+            _treeParticipantVisuals.Clear();
+            ChannelTreeView.RootNodes.Clear();
+            foreach (ChannelNode node in _session.ChannelTree)
+            {
+                ChannelTreeView.RootNodes.Add(BuildTreeNode(node));
+            }
+
+            return;
+        }
+
+        // Fast in-place speaking/level refresh without rebuilding TreeView nodes.
         foreach (ChannelNode node in _session.ChannelTree)
         {
-            ChannelTreeView.RootNodes.Add(BuildTreeNode(node));
+            RefreshTreeParticipantVisuals(node);
+        }
+    }
+
+    private string BuildTreeStructureSignature()
+    {
+        var sb = new StringBuilder();
+        AppendTreeSignature(_session.ChannelTree, sb);
+        return sb.ToString();
+    }
+
+    private void AppendTreeSignature(IReadOnlyList<ChannelNode> nodes, StringBuilder sb)
+    {
+        foreach (ChannelNode node in nodes)
+        {
+            sb.Append('C').Append(':').Append(node.Channel.Id).Append(':').Append(node.Channel.Name).Append('|');
+            foreach (ParticipantState participant in _session.GetParticipantsForChannel(node.Channel.Id))
+            {
+                sb.Append('P').Append(':').Append(participant.Identity).Append('|');
+            }
+
+            AppendTreeSignature(node.Children, sb);
+        }
+    }
+
+    private void RefreshTreeParticipantVisuals(ChannelNode node)
+    {
+        foreach (ParticipantState participant in _session.GetParticipantsForChannel(node.Channel.Id))
+        {
+            if (_treeParticipantVisuals.TryGetValue((node.Channel.Id, participant.Identity), out TreeParticipantVisual? visual))
+            {
+                visual.Update(participant);
+            }
+        }
+
+        foreach (ChannelNode child in node.Children)
+        {
+            RefreshTreeParticipantVisuals(child);
         }
     }
 
@@ -187,9 +297,11 @@ public sealed partial class MainWindow : Window
         };
         foreach (ParticipantState participant in _session.GetParticipantsForChannel(model.Channel.Id))
         {
+            var visual = new TreeParticipantVisual(participant, _brushes);
+            _treeParticipantVisuals[(model.Channel.Id, participant.Identity)] = visual;
             treeNode.Children.Add(new TreeViewNode
             {
-                Content = new ParticipantTreeItem(participant),
+                Content = visual.Root,
             });
         }
 
@@ -234,7 +346,6 @@ public sealed partial class MainWindow : Window
 
     private void UpdateParticipantsList()
     {
-        ParticipantsListView.Items.Clear();
         IReadOnlyList<ParticipantState> participants = _session.SelectedChannelId is string selectedId
             ? _session.GetParticipantsForChannel(selectedId)
             : _session.Participants;
@@ -243,15 +354,46 @@ public sealed partial class MainWindow : Window
             participants = _session.Participants;
         }
 
+        bool rosterMatches = participants.Count == _participantRowIdentities.Count;
+        if (rosterMatches)
+        {
+            for (int i = 0; i < participants.Count; i++)
+            {
+                if (!string.Equals(participants[i].Identity, _participantRowIdentities[i], StringComparison.Ordinal))
+                {
+                    rosterMatches = false;
+                    break;
+                }
+            }
+        }
+
+        if (!rosterMatches)
+        {
+            _participantRowIdentities.Clear();
+            _participantRowVisuals.Clear();
+            ParticipantsListView.Items.Clear();
+            foreach (ParticipantState p in participants)
+            {
+                var visual = new ParticipantRowVisual(p, _brushes);
+                _participantRowIdentities.Add(p.Identity);
+                _participantRowVisuals[p.Identity] = visual;
+                ParticipantsListView.Items.Add(visual.Root);
+            }
+
+            return;
+        }
+
         foreach (ParticipantState p in participants)
         {
-            ParticipantsListView.Items.Add(FormatParticipantLabel(p));
+            if (_participantRowVisuals.TryGetValue(p.Identity, out ParticipantRowVisual? visual))
+            {
+                visual.Update(p);
+            }
         }
     }
 
-    private static string FormatParticipantLabel(ParticipantState participant)
-    {
-        string flags = string.Join(", ", new[]
+    private static string FormatParticipantFlags(ParticipantState participant) =>
+        string.Join(", ", new[]
         {
             participant.IsLocal ? "you" : null,
             participant.IsSpeaking ? "speaking" : null,
@@ -259,9 +401,20 @@ public sealed partial class MainWindow : Window
             participant.IsDeafened ? "deafened" : null,
         }.Where(f => f is not null));
 
+    private static string FormatParticipantLabel(ParticipantState participant)
+    {
+        string flags = FormatParticipantFlags(participant);
         return string.IsNullOrEmpty(flags)
             ? participant.DisplayName
             : $"{participant.DisplayName} ({flags})";
+    }
+
+    private static string ParticipantInitial(ParticipantState participant)
+    {
+        string source = string.IsNullOrWhiteSpace(participant.DisplayName)
+            ? participant.Identity
+            : participant.DisplayName.Trim();
+        return string.IsNullOrEmpty(source) ? "?" : source[..1].ToUpperInvariant();
     }
 
     private void UpdateToastBar()
@@ -471,8 +624,233 @@ public sealed partial class MainWindow : Window
         public override string ToString() => Channel.Name;
     }
 
-    private sealed record ParticipantTreeItem(ParticipantState Participant)
+    private sealed class SpeakingBrushPalette
     {
-        public override string ToString() => FormatParticipantLabel(Participant);
+        public SolidColorBrush SpeakingGreen { get; } = new(Color.FromArgb(0xFF, 0x22, 0xC5, 0x5E));
+        public SolidColorBrush SpeakingHalo { get; } = new(Color.FromArgb(0x55, 0x22, 0xC5, 0x5E));
+        public SolidColorBrush SpeakingAvatarBg { get; } = new(Color.FromArgb(0x33, 0x22, 0xC5, 0x5E));
+        public SolidColorBrush VadActiveBar { get; } = new(Color.FromArgb(0xFF, 0x4A, 0xDE, 0x80));
+        public SolidColorBrush IdleDot { get; } = new(Color.FromArgb(0xFF, 0x6B, 0x72, 0x80));
+        public SolidColorBrush MutedRed { get; } = new(Color.FromArgb(0xFF, 0xEF, 0x44, 0x44));
+        public SolidColorBrush IdleAvatarBg { get; } = new(Color.FromArgb(0x22, 0x80, 0x80, 0x80));
+        public SolidColorBrush IdleAvatarBorder { get; } = new(Color.FromArgb(0x55, 0x80, 0x80, 0x80));
+        public SolidColorBrush MeterTrack { get; } = new(Color.FromArgb(0x33, 0x80, 0x80, 0x80));
+    }
+
+    private sealed class TreeParticipantVisual
+    {
+        private readonly SpeakingBrushPalette _brushes;
+        private readonly Ellipse _glowHalo;
+        private readonly Ellipse _statusDot;
+        private readonly TextBlock _label;
+
+        public StackPanel Root { get; }
+
+        public TreeParticipantVisual(ParticipantState initial, SpeakingBrushPalette brushes)
+        {
+            _brushes = brushes;
+            _glowHalo = new Ellipse
+            {
+                Width = 16,
+                Height = 16,
+                Fill = _brushes.SpeakingHalo,
+                Opacity = 0.0,
+            };
+            _statusDot = new Ellipse
+            {
+                Width = 8,
+                Height = 8,
+                Fill = _brushes.IdleDot,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            var indicatorGrid = new Grid
+            {
+                Width = 16,
+                Height = 16,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            indicatorGrid.Children.Add(_glowHalo);
+            indicatorGrid.Children.Add(_statusDot);
+
+            _label = new TextBlock
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+
+            Root = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 8,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            Root.Children.Add(indicatorGrid);
+            Root.Children.Add(_label);
+
+            Update(initial);
+        }
+
+        public void Update(ParticipantState participant)
+        {
+            bool speaking = participant.IsSpeaking && !participant.IsMuted && !participant.IsDeafened;
+            _glowHalo.Opacity = speaking ? 1.0 : 0.0;
+            _statusDot.Fill = speaking
+                ? _brushes.SpeakingGreen
+                : (participant.IsMuted || participant.IsDeafened)
+                    ? _brushes.MutedRed
+                    : _brushes.IdleDot;
+            _label.Text = FormatParticipantLabel(participant);
+            _label.FontWeight = speaking ? FontWeights.SemiBold : FontWeights.Normal;
+        }
+    }
+
+    private sealed class ParticipantRowVisual
+    {
+        private readonly SpeakingBrushPalette _brushes;
+        private readonly Ellipse _glowRing;
+        private readonly Border _avatarCircle;
+        private readonly TextBlock _initialText;
+        private readonly Ellipse _statusDot;
+        private readonly TextBlock _nameText;
+        private readonly TextBlock _flagsText;
+        private readonly Border _levelFill;
+
+        public Grid Root { get; }
+
+        public ParticipantRowVisual(ParticipantState initial, SpeakingBrushPalette brushes)
+        {
+            _brushes = brushes;
+            _glowRing = new Ellipse
+            {
+                Width = 30,
+                Height = 30,
+                Fill = _brushes.SpeakingHalo,
+                Stroke = _brushes.SpeakingGreen,
+                StrokeThickness = 2.0,
+                Opacity = 0.0,
+            };
+
+            _initialText = new TextBlock
+            {
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+
+            _avatarCircle = new Border
+            {
+                Width = 24,
+                Height = 24,
+                CornerRadius = new CornerRadius(12),
+                BorderThickness = new Thickness(1.5),
+                Background = _brushes.IdleAvatarBg,
+                BorderBrush = _brushes.IdleAvatarBorder,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = _initialText,
+            };
+
+            _statusDot = new Ellipse
+            {
+                Width = 9,
+                Height = 9,
+                Fill = _brushes.IdleDot,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom,
+            };
+
+            var avatarGrid = new Grid
+            {
+                Width = 30,
+                Height = 30,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            avatarGrid.Children.Add(_glowRing);
+            avatarGrid.Children.Add(_avatarCircle);
+            avatarGrid.Children.Add(_statusDot);
+
+            _nameText = new TextBlock
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            _flagsText = new TextBlock
+            {
+                FontSize = 11,
+                Opacity = 0.72,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+
+            var textStack = new StackPanel
+            {
+                Spacing = 1,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            textStack.Children.Add(_nameText);
+            textStack.Children.Add(_flagsText);
+
+            _levelFill = new Border
+            {
+                Width = 0,
+                Height = 5,
+                CornerRadius = new CornerRadius(2.5),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Background = _brushes.SpeakingGreen,
+            };
+            var levelTrack = new Border
+            {
+                Width = ParticipantMeterMaxWidth,
+                Height = 5,
+                CornerRadius = new CornerRadius(2.5),
+                VerticalAlignment = VerticalAlignment.Center,
+                Background = _brushes.MeterTrack,
+                Child = _levelFill,
+            };
+
+            Root = new Grid
+            {
+                ColumnSpacing = 10,
+                Padding = new Thickness(4, 4, 4, 4),
+            };
+            Root.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            Root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            Root.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            Grid.SetColumn(avatarGrid, 0);
+            Grid.SetColumn(textStack, 1);
+            Grid.SetColumn(levelTrack, 2);
+            Root.Children.Add(avatarGrid);
+            Root.Children.Add(textStack);
+            Root.Children.Add(levelTrack);
+
+            Update(initial);
+        }
+
+        public void Update(ParticipantState participant)
+        {
+            bool speaking = participant.IsSpeaking && !participant.IsMuted && !participant.IsDeafened;
+            float level = speaking || participant.AudioLevel > 0f
+                ? Math.Clamp(participant.AudioLevel, 0f, 1f)
+                : 0f;
+
+            _glowRing.Opacity = speaking ? 1.0 : 0.0;
+            _avatarCircle.Background = speaking ? _brushes.SpeakingAvatarBg : _brushes.IdleAvatarBg;
+            _avatarCircle.BorderBrush = speaking ? _brushes.SpeakingGreen : _brushes.IdleAvatarBorder;
+            _initialText.Text = ParticipantInitial(participant);
+            _statusDot.Fill = speaking
+                ? _brushes.SpeakingGreen
+                : (participant.IsMuted || participant.IsDeafened)
+                    ? _brushes.MutedRed
+                    : _brushes.IdleDot;
+
+            _nameText.Text = participant.DisplayName;
+            _nameText.FontWeight = speaking ? FontWeights.SemiBold : FontWeights.Normal;
+            string flags = FormatParticipantFlags(participant);
+            _flagsText.Text = flags;
+            _flagsText.Visibility = string.IsNullOrEmpty(flags) ? Visibility.Collapsed : Visibility.Visible;
+
+            _levelFill.Width = Math.Round(level * ParticipantMeterMaxWidth, 1);
+            _levelFill.Background = speaking ? _brushes.SpeakingGreen : _brushes.VadActiveBar;
+        }
     }
 }
