@@ -49,6 +49,50 @@ public enum MumboColorSchemeOption: String, CaseIterable, Identifiable, Codable,
     }
 }
 
+public struct MumboNotificationPreferences: Codable, Equatable, Sendable {
+    public static let defaults = MumboNotificationPreferences()
+
+    public var userJoinedChannel: Bool
+    public var userLeftChannel: Bool
+    public var userJoinedServer: Bool
+    public var userLeftServer: Bool
+    public var channelMessage: Bool
+    public var directMessage: Bool
+    public var serverDisconnected: Bool
+    public var mutedOrDeafenedByAdmin: Bool
+
+    public init(
+        userJoinedChannel: Bool = true,
+        userLeftChannel: Bool = true,
+        userJoinedServer: Bool = false,
+        userLeftServer: Bool = false,
+        channelMessage: Bool = true,
+        directMessage: Bool = true,
+        serverDisconnected: Bool = true,
+        mutedOrDeafenedByAdmin: Bool = true
+    ) {
+        self.userJoinedChannel = userJoinedChannel
+        self.userLeftChannel = userLeftChannel
+        self.userJoinedServer = userJoinedServer
+        self.userLeftServer = userLeftServer
+        self.channelMessage = channelMessage
+        self.directMessage = directMessage
+        self.serverDisconnected = serverDisconnected
+        self.mutedOrDeafenedByAdmin = mutedOrDeafenedByAdmin
+    }
+
+    public var hasAnyEnabled: Bool {
+        userJoinedChannel
+            || userLeftChannel
+            || userJoinedServer
+            || userLeftServer
+            || channelMessage
+            || directMessage
+            || serverDisconnected
+            || mutedOrDeafenedByAdmin
+    }
+}
+
 @MainActor
 public final class MumboPreferencesStore: ObservableObject {
     nonisolated public static let defaultParticipantAudioStorageKey = "mumbo.prefs.participantAudio.v1"
@@ -64,6 +108,11 @@ public final class MumboPreferencesStore: ObservableObject {
         static let transmitMode = "mumbo.prefs.transmitMode"
         static let prioritySpeakerDuckingEnabled = "mumbo.prefs.prioritySpeakerDuckingEnabled"
         static let prioritySpeakerDuckFactor = "mumbo.prefs.prioritySpeakerDuckFactor"
+        static let showHiddenChannels = "mumbo.prefs.showHiddenChannels"
+        static let notificationsEnabled = "mumbo.prefs.notificationsEnabled"
+        static let notificationPreferences = "mumbo.prefs.notificationPreferences.v1"
+        static let defaultLogLevel = "mumbo.prefs.logging.defaultLevel"
+        static let logCategoryOverrides = "mumbo.prefs.logging.categoryOverrides.v1"
     }
 
     private let userDefaults: UserDefaults
@@ -126,6 +175,26 @@ public final class MumboPreferencesStore: ObservableObject {
         }
     }
 
+    @Published public var showHiddenChannels: Bool {
+        didSet { userDefaults.set(showHiddenChannels, forKey: Keys.showHiddenChannels) }
+    }
+
+    @Published public var notificationsEnabled: Bool {
+        didSet { userDefaults.set(notificationsEnabled, forKey: Keys.notificationsEnabled) }
+    }
+
+    @Published public var notificationPreferences: MumboNotificationPreferences {
+        didSet { persistNotificationPreferences() }
+    }
+
+    @Published public var defaultLogLevel: MumboLogLevel {
+        didSet { userDefaults.set(defaultLogLevel.label, forKey: Keys.defaultLogLevel) }
+    }
+
+    @Published public var logCategoryOverrides: [MumboLogCategory: MumboLogLevel] {
+        didSet { persistLogCategoryOverrides() }
+    }
+
     /// Persisted per-user audio overrides grouped by canonical `serverKey` -> `identity`.
     /// Default entries (`volume == 1.0 && !isLocallyMuted`) and empty server maps are pruned automatically.
     @Published public private(set) var participantAudioPreferencesByServer: [String: [String: ParticipantAudioPreference]]
@@ -168,10 +237,103 @@ public final class MumboPreferencesStore: ObservableObject {
         }()
         self.prioritySpeakerDuckFactor = Self.clampDuckFactor(savedDuckFactor)
 
+        self.showHiddenChannels = userDefaults.object(forKey: Keys.showHiddenChannels) as? Bool ?? false
+        self.notificationsEnabled = userDefaults.object(forKey: Keys.notificationsEnabled) as? Bool ?? false
+        self.notificationPreferences = Self.loadNotificationPreferences(from: userDefaults)
+        self.defaultLogLevel = userDefaults.string(forKey: Keys.defaultLogLevel)
+            .flatMap(MumboLogLevel.init(parsing:)) ?? .info
+        self.logCategoryOverrides = Self.loadLogCategoryOverrides(from: userDefaults)
+
         self.participantAudioPreferencesByServer = Self.loadParticipantAudioPreferences(
             from: userDefaults,
             key: participantAudioStorageKey
         )
+    }
+
+    // MARK: - Notifications & Diagnostics Logging Preferences (Local-Only)
+
+    public func resetNotificationPreferences() {
+        notificationPreferences = .defaults
+    }
+
+    public func setLogCategoryOverride(_ level: MumboLogLevel?, for category: MumboLogCategory) {
+        var next = logCategoryOverrides
+        if let level {
+            next[category] = level
+        } else {
+            next.removeValue(forKey: category)
+        }
+        logCategoryOverrides = next
+    }
+
+    public func resetLoggingPreferences() {
+        defaultLogLevel = .info
+        logCategoryOverrides = [:]
+    }
+
+    public func makeLogPolicy(environment: [String: String] = [:]) -> MumboLogPolicy {
+        MumboLogPolicy(
+            defaultLevel: .info,
+            localDefaultLevel: defaultLogLevel,
+            localCategoryOverrides: logCategoryOverrides,
+            environment: environment
+        )
+    }
+
+    public func effectiveLogLevel(
+        for category: MumboLogCategory,
+        environment: [String: String] = [:]
+    ) -> MumboLogLevel {
+        makeLogPolicy(environment: environment).effectiveLevel(for: category)
+    }
+
+    private func persistNotificationPreferences() {
+        if let data = try? JSONEncoder().encode(notificationPreferences) {
+            userDefaults.set(data, forKey: Keys.notificationPreferences)
+        }
+    }
+
+    private func persistLogCategoryOverrides() {
+        if logCategoryOverrides.isEmpty {
+            userDefaults.removeObject(forKey: Keys.logCategoryOverrides)
+            return
+        }
+        var rawMap: [String: String] = [:]
+        rawMap.reserveCapacity(logCategoryOverrides.count)
+        for (category, level) in logCategoryOverrides {
+            rawMap[category.rawValue] = level.label
+        }
+        if let data = try? JSONEncoder().encode(rawMap) {
+            userDefaults.set(data, forKey: Keys.logCategoryOverrides)
+        }
+    }
+
+    private static func loadNotificationPreferences(
+        from userDefaults: UserDefaults
+    ) -> MumboNotificationPreferences {
+        guard let data = userDefaults.data(forKey: Keys.notificationPreferences),
+              let decoded = try? JSONDecoder().decode(MumboNotificationPreferences.self, from: data) else {
+            return .defaults
+        }
+        return decoded
+    }
+
+    private static func loadLogCategoryOverrides(
+        from userDefaults: UserDefaults
+    ) -> [MumboLogCategory: MumboLogLevel] {
+        guard let data = userDefaults.data(forKey: Keys.logCategoryOverrides),
+              let rawMap = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return [:]
+        }
+        var parsed: [MumboLogCategory: MumboLogLevel] = [:]
+        for (rawCategory, rawLevel) in rawMap {
+            guard let category = MumboLogCategory(parsing: rawCategory),
+                  let level = MumboLogLevel(parsing: rawLevel) else {
+                continue
+            }
+            parsed[category] = level
+        }
+        return parsed
     }
 
     // MARK: - Canonical Per-User Audio Persistence
