@@ -1,0 +1,49 @@
+# Production LiveKit SFU configuration template for Mumbo (weak-network tuned).
+# Replace all placeholder domains, keys, and certificate paths before deployment.
+# NEVER commit real API keys, secrets, or TLS private keys to git.
+
+port: 7880
+log_level: info
+
+rtc:
+  port_range_start: 50000
+  port_range_end: 60000
+  # TCP fallback port for restrictive NATs/firewalls that drop UDP media packets.
+  tcp_port: 7881
+  use_external_ip: true
+  # Allow clients to fall back to TCP when UDP candidates fail.
+  allow_tcp_fallback: true
+  congestion_control:
+    enabled: true
+    allow_pause: true
+
+# Built-in TURN server (recommended for mobile / symmetric NAT / high-loss networks).
+# Terminate TLS with a valid certificate matching `domain`.
+turn:
+  enabled: true
+  domain: turn.example.com
+  tls_port: 443
+  udp_port: 3478
+  cert_file: /etc/livekit/certs/fullchain.pem
+  key_file: /etc/livekit/certs/privkey.pem
+
+# Replace with strong randomly generated credentials injected at deploy time.
+keys:
+  REPLACE_WITH_API_KEY: REPLACE_WITH_STRONG_SECRET
+
+webhook:
+  api_key: REPLACE_WITH_API_KEY
+  urls:
+    - https://mumbo.example.com/api/v1/webhooks/livekit
+
+room:
+  auto_create: true
+  # Keep empty rooms around for 5 minutes before cleanup.
+  empty_timeout: 300
+  # Grace period (seconds) for participants recovering from brief Wi-Fi/cellular drops.
+  departure_timeout: 20
+  max_participants: 100
+  # Voice-first codec baseline: Opus supports in-band FEC, RED, and DTX on LiveKit clients.
+  enabled_codecs:
+    - mime: audio/opus
+    - mime: audio/red
