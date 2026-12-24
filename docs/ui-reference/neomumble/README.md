@@ -88,6 +88,33 @@
 
 ---
 
+## 8. macOS Desktop（macOS 原生窗口参考）
+
+| Welcome (Dark) | Welcome (Light) |
+| :---: | :---: |
+| ![macOS Welcome Dark](screenshots/macos-welcome-dark.png) | ![macOS Welcome Light](screenshots/macos-welcome-light.png) |
+
+| Favourite Servers (Dark) | Favourite Servers (Light) |
+| :---: | :---: |
+| ![macOS Favourites Dark](screenshots/macos-favourites-dark.png) | ![macOS Favourites Light](screenshots/macos-favourites-light.png) |
+
+| Connected Split-View (Dark) | Connected Split-View (Light) |
+| :---: | :---: |
+| ![macOS Channels + Messages Dark](screenshots/macos-channels-messages-split-dark.png) | ![macOS Channels + Messages Light](screenshots/macos-channels-messages-split-light.png) |
+
+| Settings — General (Dark) | Settings — Input Setting (Dark) |
+| :---: | :---: |
+| ![macOS Settings General](screenshots/macos-preferences-general-dark.png) | ![macOS Settings Input](screenshots/macos-preferences-input-dark.png) |
+
+| DAW Audio Plugin Mixer (Dark) | DAW Audio Plugin Mixer (Light) |
+| :---: | :---: |
+| ![macOS Mixer Dark](screenshots/macos-mixer-dark.png) | ![macOS Mixer Light](screenshots/macos-mixer-light.png) |
+
+- **Preserve**：macOS 紧凑行高 `24pt`、默认主窗 `1100×820`（最小 `480×400`）、原生标题栏与右上方 `Deafen / Mute / Disconnect` 胶囊控制组、9 标签页 `Settings` 窗口（含输入设备选择、`Mono / Stereo Pair` 声道映射与 `Show VAD Tutorial Again`）、独立 `960×640` DAW 插件混音器窗口（左侧 `IN`/`MON`/`M1`/`M2` + 底部 `Buffer 256` / `Plugins`，右侧 `Track Sends` 与可变插入槽位）。
+- **Adapt**：移除 X.509 `Certificates` 标签页（`#19`），补齐桌面端输出设备选择器（`#28`）；Windows WinUI 3 与 Linux GTK4/libadwaita 端按各自原生设计语言复用双栏布局与语义色（`#32`）。
+
+---
+
 ## 使用约束
 
 1. 截图均为 NeoMumble 实机/模拟器合成演示数据，不包含个人凭据或私有地址。
