@@ -16,6 +16,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/config"
 	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/mcp"
+	"github.com/HOTXIANG/mumbo/server/internal/policy"
 )
 
 const maxWebhookFailures = 32
@@ -104,6 +105,9 @@ func NewAdminHandlerWithOptions(
 	if s.webhookDiag == nil {
 		s.webhookDiag = NewWebhookDiagnostics()
 	}
+	if s.policy == nil {
+		s.policy = policy.NewMemoryStore()
+	}
 	if s.startedAt.IsZero() {
 		s.startedAt = time.Now().UTC()
 	}
@@ -112,6 +116,7 @@ func NewAdminHandlerWithOptions(
 	}
 	mux := http.NewServeMux()
 	s.registerAdminRoutes(mux)
+	s.registerAdminPolicyRoutes(mux)
 	if ui := s.resolvedAdminUIHandler(); ui != nil {
 		mux.Handle("/", ui)
 	}

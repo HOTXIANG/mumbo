@@ -38,6 +38,35 @@ func TestLoadFromEnvDataPath(t *testing.T) {
 	}
 }
 
+func TestLoadFromEnvPolicyPath(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv default policy path: %v", err)
+	}
+	if cfg.PolicyPath != "" {
+		t.Fatalf("expected empty default PolicyPath, got %q", cfg.PolicyPath)
+	}
+	if cfg.FieldSource("MUMBO_POLICY_PATH") != "default" {
+		t.Fatalf("expected default source, got %q", cfg.FieldSource("MUMBO_POLICY_PATH"))
+	}
+
+	t.Setenv("MUMBO_POLICY_PATH", "/tmp/custom-policy.json")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv custom policy path: %v", err)
+	}
+	if cfg.PolicyPath != "/tmp/custom-policy.json" {
+		t.Fatalf("expected custom PolicyPath, got %q", cfg.PolicyPath)
+	}
+	if cfg.FieldSource("MUMBO_POLICY_PATH") != "env" {
+		t.Fatalf("expected env source, got %q", cfg.FieldSource("MUMBO_POLICY_PATH"))
+	}
+}
+
 func TestLoadFromEnvLiveKitRPCResilience(t *testing.T) {
 	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
 	t.Setenv("LIVEKIT_API_KEY", "devkey")

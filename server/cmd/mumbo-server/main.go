@@ -23,6 +23,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/mcp"
 	"github.com/HOTXIANG/mumbo/server/internal/observability"
+	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
 )
 
@@ -84,6 +85,18 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	tracker := presence.NewTracker()
 	mcpPresence := events.NewPresenceStoreWithBackend(tracker)
 	startedAt := time.Now().UTC()
+
+	var policyStore policy.Store
+	if cfg.PolicyPath != "" {
+		policyStore, err = policy.NewFileStore(cfg.PolicyPath)
+		if err != nil {
+			return err
+		}
+		logger.Info("policy persistence enabled", "policy_path", cfg.PolicyPath)
+	} else {
+		policyStore = policy.NewMemoryStore()
+		logger.Info("policy persistence disabled; using in-memory store")
+	}
 
 	var auditStore audit.Store
 	if cfg.AuditPath != "" {
@@ -174,6 +187,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		api.WithHealthChecker(healthChecker),
 		api.WithMetrics(metrics),
 		api.WithStartedAt(startedAt),
+		api.WithPolicyStore(policyStore),
 		api.WithSharedAdminRoutes(!useDedicatedAdmin),
 	}
 	if mcpServer != nil {
