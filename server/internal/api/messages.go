@@ -1,0 +1,574 @@
+package api
+
+import (
+	"errors"
+	"net/http"
+	"net/netip"
+	"strconv"
+	"strings"
+
+	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
+	"github.com/HOTXIANG/mumbo/server/internal/channel"
+	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+	"github.com/HOTXIANG/mumbo/server/internal/message"
+	"github.com/HOTXIANG/mumbo/server/internal/policy"
+)
+
+// WithMessageStore wires a custom message.MessageStore (for example, JSON file-backed
+// or SQL-backed) for control-plane chat history, tree broadcasts, direct messages, and read cursors.
+func WithMessageStore(store message.MessageStore) Option {
+	return func(s *Server) {
+		s.messages = store
+	}
+}
+
+// WithMessageRateLimiter overrides the per-IP sliding-window limiter for channel
+// and direct message writes. A non-positive limitPerMin disables limiting.
+func WithMessageRateLimiter(limitPerMin int) Option {
+	return func(s *Server) {
+		s.messageLimiter = newClientRateLimiter(limitPerMin, defaultRateLimitWindow, nil)
+	}
+}
+
+// WithTreeBroadcastRateLimiter overrides the per-IP sliding-window limiter for
+// POST /api/v1/channels/{id}/messages/tree. A non-positive limitPerMin disables limiting.
+func WithTreeBroadcastRateLimiter(limitPerMin int) Option {
+	return func(s *Server) {
+		s.treeBroadcastLimiter = newClientRateLimiter(limitPerMin, defaultRateLimitWindow, nil)
+	}
+}
+
+type createMessageRequest struct {
+	ClientMsgID       string         `json:"client_msg_id"`
+	SenderIdentity    string         `json:"sender_identity,omitempty"`
+	SenderDisplayName string         `json:"sender_display_name,omitempty"`
+	Body              string         `json:"body"`
+	Format            message.Format `json:"format,omitempty"`
+	ReplyToID         string         `json:"reply_to_id,omitempty"`
+}
+
+type messageMutationResponse struct {
+	Message      message.Message `json:"message"`
+	Deduplicated bool            `json:"deduplicated"`
+}
+
+type treeBroadcastResponse struct {
+	RootChannelID string            `json:"root_channel_id"`
+	ChannelIDs    []string          `json:"channel_ids"`
+	Messages      []message.Message `json:"messages"`
+	Count         int               `json:"count"`
+	Deduplicated  bool              `json:"deduplicated"`
+}
+
+type messageListResponse struct {
+	Messages   []message.Message   `json:"messages"`
+	NextCursor string              `json:"next_cursor,omitempty"`
+	HasMore    bool                `json:"has_more"`
+	ReadCursor *message.ReadCursor `json:"read_cursor,omitempty"`
+}
+
+type setReadCursorRequest struct {
+	Identity          string `json:"identity,omitempty"`
+	LastReadMessageID string `json:"last_read_message_id"`
+}
+
+// authenticateJoinToken validates Authorization: Bearer <join JWT> and returns
+// the authenticated participant identity. It fails closed with 401 when missing
+// or invalid and never leaks raw tokens in errors or logs.
+func (s *Server) authenticateJoinToken(w http.ResponseWriter, r *http.Request) (string, bool) {
+	rawHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	if rawHeader == "" || !strings.HasPrefix(strings.ToLower(rawHeader), "bearer ") {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "valid bearer join token is required")
+		return "", false
+	}
+	rawToken := strings.TrimSpace(rawHeader[len("bearer "):])
+	if rawToken == "" {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "valid bearer join token is required")
+		return "", false
+	}
+	verifier, ok := s.minter.(livekit.IdentityTokenVerifier)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "auth_unavailable", "token verifier is not configured")
+		return "", false
+	}
+	identity, _, err := verifier.VerifyActiveJoinToken(rawToken)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired bearer join token")
+		return "", false
+	}
+	return identity, true
+}
+
+func (s *Server) optionalJoinTokenIdentity(w http.ResponseWriter, r *http.Request) (string, bool, bool) {
+	rawHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	if rawHeader == "" {
+		return "", false, true
+	}
+	id, ok := s.authenticateJoinToken(w, r)
+	if !ok {
+		return "", false, false
+	}
+	return id, true, true
+}
+
+func (s *Server) enforceMessageAccessPolicy(w http.ResponseWriter, r *http.Request, scope, target, identity string) bool {
+	if s.policy == nil {
+		return true
+	}
+	rawClientIP := adminauth.ClientIP(r, s.cfg.TrustedProxies)
+	var clientAddr netip.Addr
+	if parsed, ok := policy.ParseClientAddr(rawClientIP); ok {
+		clientAddr = parsed
+	}
+	decision, err := s.policy.CheckAccess(r.Context(), identity, clientAddr)
+	if err != nil {
+		s.logger.Error("message access policy check failed", "scope", scope, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to evaluate access policy")
+		return false
+	}
+	if decision.Allowed {
+		return true
+	}
+	if s.eventLog != nil {
+		s.eventLog.Record("message_denied", target, map[string]any{
+			"scope":  scope,
+			"code":   decision.Code,
+			"ban_id": decision.BanID,
+		})
+	}
+	writeError(w, http.StatusForbidden, decision.Code, decision.Reason)
+	return false
+}
+
+// verifyClaimedSenderMatches ensures callers cannot spoof another participant's
+// identity in request bodies, query params, or headers.
+func verifyClaimedSenderMatches(w http.ResponseWriter, authIdentity string, claimed ...string) bool {
+	for _, c := range claimed {
+		trimmed := strings.TrimSpace(c)
+		if trimmed != "" && trimmed != authIdentity {
+			writeError(w, http.StatusForbidden, "forbidden", "authenticated identity does not match requested participant")
+			return false
+		}
+	}
+	return true
+}
+
+// verifyDirectMessageAccess rejects any third-party parameter trying to inspect
+// a direct-message conversation that does not belong to authIdentity.
+func verifyDirectMessageAccess(w http.ResponseWriter, r *http.Request, authIdentity, peerIdentity string, bodySender string) bool {
+	q := r.URL.Query()
+	if !verifyClaimedSenderMatches(
+		w,
+		authIdentity,
+		bodySender,
+		r.Header.Get("X-Mumbo-Identity"),
+		q.Get("sender_identity"),
+		q.Get("from"),
+		q.Get("as"),
+		q.Get("participant"),
+		q.Get("identity"),
+	) {
+		return false
+	}
+	for _, key := range []string{"peer", "other", "with", "conversation_with", "recipient_identity"} {
+		if val := strings.TrimSpace(q.Get(key)); val != "" && val != peerIdentity && val != authIdentity {
+			writeError(w, http.StatusForbidden, "forbidden", "access to third-party direct messages is forbidden")
+			return false
+		}
+	}
+	if hdrPeer := strings.TrimSpace(r.Header.Get("X-Mumbo-Peer")); hdrPeer != "" && hdrPeer != peerIdentity && hdrPeer != authIdentity {
+		writeError(w, http.StatusForbidden, "forbidden", "access to third-party direct messages is forbidden")
+		return false
+	}
+	return true
+}
+
+func parseMessageListOptions(r *http.Request) (message.ListOptions, error) {
+	opts := message.ListOptions{
+		Before: strings.TrimSpace(r.URL.Query().Get("before")),
+		Limit:  message.DefaultListLimit,
+	}
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed < 1 || parsed > message.MaxListLimit {
+			return message.ListOptions{}, message.ErrInvalidInput
+		}
+		opts.Limit = parsed
+	}
+	return opts, nil
+}
+
+func (s *Server) writeMessageError(w http.ResponseWriter, err error, op string) {
+	switch {
+	case errors.Is(err, message.ErrBodyTooLarge):
+		writeError(w, http.StatusRequestEntityTooLarge, "message_too_large", err.Error())
+	case errors.Is(err, message.ErrInvalidCursor):
+		writeError(w, http.StatusBadRequest, "invalid_cursor", err.Error())
+	case errors.Is(err, message.ErrInvalidInput):
+		writeError(w, http.StatusBadRequest, "invalid_message", err.Error())
+	case errors.Is(err, message.ErrIdempotencyConflict):
+		writeError(w, http.StatusConflict, "client_msg_id_conflict", err.Error())
+	case errors.Is(err, message.ErrNotFound):
+		writeError(w, http.StatusNotFound, "message_not_found", err.Error())
+	default:
+		s.logger.Error(op+" failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to "+op)
+	}
+}
+
+func (s *Server) handleListChannelMessages(w http.ResponseWriter, r *http.Request) {
+	channelID := strings.TrimSpace(r.PathValue("id"))
+	if _, err := s.channels.Get(channelID); err != nil {
+		if errors.Is(err, channel.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "channel_not_found", err.Error())
+			return
+		}
+		s.logger.Error("lookup channel failed", "channel_id", channelID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to look up channel")
+		return
+	}
+
+	callerID, hasCaller, ok := s.optionalJoinTokenIdentity(w, r)
+	if !ok {
+		return
+	}
+
+	opts, err := parseMessageListOptions(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_limit", "limit must be an integer between 1 and 100")
+		return
+	}
+
+	res, err := s.messages.ListChannelMessages(channelID, opts)
+	if err != nil {
+		s.writeMessageError(w, err, "list channel messages")
+		return
+	}
+
+	resp := messageListResponse{
+		Messages:   res.Messages,
+		NextCursor: res.NextCursor,
+		HasMore:    res.HasMore,
+	}
+	if hasCaller {
+		if cur, err := s.messages.GetReadCursor(callerID, channelID); err == nil {
+			resp.ReadCursor = &cur
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleCreateChannelMessage(w http.ResponseWriter, r *http.Request) {
+	channelID := strings.TrimSpace(r.PathValue("id"))
+	ch, err := s.channels.Get(channelID)
+	if err != nil {
+		if errors.Is(err, channel.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "channel_not_found", err.Error())
+			return
+		}
+		s.logger.Error("lookup channel failed", "channel_id", channelID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to look up channel")
+		return
+	}
+
+	authIdentity, ok := s.authenticateJoinToken(w, r)
+	if !ok {
+		return
+	}
+
+	var req createMessageRequest
+	if err := decodeJSONLimit(w, r, &req, maxJSONBodyBytes); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if !verifyClaimedSenderMatches(w, authIdentity, req.SenderIdentity) {
+		return
+	}
+	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeChannel), ch.ID, authIdentity) {
+		return
+	}
+
+	msg, dup, err := s.messages.Create(message.CreateInput{
+		ClientMsgID:       req.ClientMsgID,
+		Scope:             message.ScopeChannel,
+		ChannelID:         ch.ID,
+		SenderIdentity:    authIdentity,
+		SenderDisplayName: req.SenderDisplayName,
+		Body:              req.Body,
+		Format:            req.Format,
+		ReplyToID:         req.ReplyToID,
+	})
+	if err != nil {
+		s.writeMessageError(w, err, "create channel message")
+		return
+	}
+
+	if !dup {
+		s.publicEvents.PublishMessageCreated(msg, ch.RoomName())
+		s.eventLog.Record("message_created", ch.ID, map[string]any{
+			"message_id":      msg.ID,
+			"channel_id":      ch.ID,
+			"scope":           string(msg.Scope),
+			"sender_identity": msg.SenderIdentity,
+			"format":          string(msg.Format),
+			"source":          "http",
+		})
+		writeJSON(w, http.StatusCreated, messageMutationResponse{Message: msg, Deduplicated: false})
+		return
+	}
+	writeJSON(w, http.StatusOK, messageMutationResponse{Message: msg, Deduplicated: true})
+}
+
+func (s *Server) handleCreateTreeBroadcastMessage(w http.ResponseWriter, r *http.Request) {
+	rootID := strings.TrimSpace(r.PathValue("id"))
+	if _, err := s.channels.Get(rootID); err != nil {
+		if errors.Is(err, channel.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "channel_not_found", err.Error())
+			return
+		}
+		s.logger.Error("lookup channel failed", "channel_id", rootID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to look up channel")
+		return
+	}
+
+	authIdentity, ok := s.authenticateJoinToken(w, r)
+	if !ok {
+		return
+	}
+
+	var req createMessageRequest
+	if err := decodeJSONLimit(w, r, &req, maxJSONBodyBytes); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if !verifyClaimedSenderMatches(w, authIdentity, req.SenderIdentity) {
+		return
+	}
+	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeTree), rootID, authIdentity) {
+		return
+	}
+
+	targets, roomsByID := collectChannelSubtree(s.channels.List(), rootID)
+	if len(targets) > message.MaxTreeBroadcastChannels {
+		writeError(w, http.StatusRequestEntityTooLarge, "tree_too_large", "target channel subtree exceeds broadcast limit")
+		return
+	}
+
+	msgs, dup, err := s.messages.CreateTreeBroadcast(message.TreeBroadcastInput{
+		ClientMsgID:       req.ClientMsgID,
+		RootChannelID:     rootID,
+		TargetChannelIDs:  targets,
+		SenderIdentity:    authIdentity,
+		SenderDisplayName: req.SenderDisplayName,
+		Body:              req.Body,
+		Format:            req.Format,
+		ReplyToID:         req.ReplyToID,
+	})
+	if err != nil {
+		s.writeMessageError(w, err, "broadcast tree message")
+		return
+	}
+
+	if !dup {
+		for _, m := range msgs {
+			s.publicEvents.PublishMessageCreated(m, roomsByID[m.ChannelID])
+		}
+		s.eventLog.Record("message_created", rootID, map[string]any{
+			"root_channel_id": rootID,
+			"scope":           string(message.ScopeTree),
+			"channel_count":   len(msgs),
+			"sender_identity": authIdentity,
+			"source":          "http",
+		})
+		writeJSON(w, http.StatusCreated, treeBroadcastResponse{
+			RootChannelID: rootID,
+			ChannelIDs:    targets,
+			Messages:      msgs,
+			Count:         len(msgs),
+			Deduplicated:  false,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, treeBroadcastResponse{
+		RootChannelID: rootID,
+		ChannelIDs:    targets,
+		Messages:      msgs,
+		Count:         len(msgs),
+		Deduplicated:  true,
+	})
+}
+
+func (s *Server) handleListDirectMessages(w http.ResponseWriter, r *http.Request) {
+	peerIdentity := strings.TrimSpace(r.PathValue("identity"))
+	if peerIdentity == "" {
+		writeError(w, http.StatusBadRequest, "invalid_identity", "peer identity is required")
+		return
+	}
+	authIdentity, ok := s.authenticateJoinToken(w, r)
+	if !ok {
+		return
+	}
+	if !verifyDirectMessageAccess(w, r, authIdentity, peerIdentity, "") {
+		return
+	}
+	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeDirect), "direct", authIdentity) {
+		return
+	}
+
+	opts, err := parseMessageListOptions(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_limit", "limit must be an integer between 1 and 100")
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	res, err := s.messages.ListDirectMessages(authIdentity, peerIdentity, opts)
+	if err != nil {
+		s.writeMessageError(w, err, "list direct messages")
+		return
+	}
+	writeJSON(w, http.StatusOK, messageListResponse{
+		Messages:   res.Messages,
+		NextCursor: res.NextCursor,
+		HasMore:    res.HasMore,
+	})
+}
+
+func (s *Server) handleCreateDirectMessage(w http.ResponseWriter, r *http.Request) {
+	peerIdentity := strings.TrimSpace(r.PathValue("identity"))
+	if peerIdentity == "" {
+		writeError(w, http.StatusBadRequest, "invalid_identity", "recipient identity is required")
+		return
+	}
+	authIdentity, ok := s.authenticateJoinToken(w, r)
+	if !ok {
+		return
+	}
+
+	var req createMessageRequest
+	if err := decodeJSONLimit(w, r, &req, maxJSONBodyBytes); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if !verifyDirectMessageAccess(w, r, authIdentity, peerIdentity, req.SenderIdentity) {
+		return
+	}
+	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeDirect), "direct", authIdentity) {
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	msg, dup, err := s.messages.Create(message.CreateInput{
+		ClientMsgID:       req.ClientMsgID,
+		Scope:             message.ScopeDirect,
+		SenderIdentity:    authIdentity,
+		SenderDisplayName: req.SenderDisplayName,
+		RecipientIdentity: peerIdentity,
+		Body:              req.Body,
+		Format:            req.Format,
+		ReplyToID:         req.ReplyToID,
+	})
+	if err != nil {
+		s.writeMessageError(w, err, "create direct message")
+		return
+	}
+
+	// Never publish direct message content or private metadata to public SSE or logs.
+	if !dup {
+		writeJSON(w, http.StatusCreated, messageMutationResponse{Message: msg, Deduplicated: false})
+		return
+	}
+	writeJSON(w, http.StatusOK, messageMutationResponse{Message: msg, Deduplicated: true})
+}
+
+func (s *Server) handleGetReadCursor(w http.ResponseWriter, r *http.Request) {
+	channelID := strings.TrimSpace(r.PathValue("id"))
+	if _, err := s.channels.Get(channelID); err != nil {
+		if errors.Is(err, channel.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "channel_not_found", err.Error())
+			return
+		}
+		s.logger.Error("lookup channel failed", "channel_id", channelID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to look up channel")
+		return
+	}
+	authIdentity, ok := s.authenticateJoinToken(w, r)
+	if !ok {
+		return
+	}
+	if !verifyClaimedSenderMatches(w, authIdentity, r.URL.Query().Get("identity"), r.Header.Get("X-Mumbo-Identity")) {
+		return
+	}
+	if !s.enforceMessageAccessPolicy(w, r, "read_cursor", channelID, authIdentity) {
+		return
+	}
+	cur, err := s.messages.GetReadCursor(authIdentity, channelID)
+	if err != nil {
+		s.writeMessageError(w, err, "get read cursor")
+		return
+	}
+	writeJSON(w, http.StatusOK, cur)
+}
+
+func (s *Server) handleSetReadCursor(w http.ResponseWriter, r *http.Request) {
+	channelID := strings.TrimSpace(r.PathValue("id"))
+	if _, err := s.channels.Get(channelID); err != nil {
+		if errors.Is(err, channel.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "channel_not_found", err.Error())
+			return
+		}
+		s.logger.Error("lookup channel failed", "channel_id", channelID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to look up channel")
+		return
+	}
+	authIdentity, ok := s.authenticateJoinToken(w, r)
+	if !ok {
+		return
+	}
+
+	var req setReadCursorRequest
+	if err := decodeJSONLimit(w, r, &req, maxJSONBodyBytes); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if !verifyClaimedSenderMatches(w, authIdentity, req.Identity) {
+		return
+	}
+	if !s.enforceMessageAccessPolicy(w, r, "read_cursor", channelID, authIdentity) {
+		return
+	}
+
+	cur, err := s.messages.SetReadCursor(authIdentity, channelID, req.LastReadMessageID)
+	if err != nil {
+		s.writeMessageError(w, err, "set read cursor")
+		return
+	}
+	writeJSON(w, http.StatusOK, cur)
+}
+
+func collectChannelSubtree(all []channel.Channel, rootID string) ([]string, map[string]string) {
+	children := make(map[string][]channel.Channel)
+	roomsByID := make(map[string]string, len(all))
+	for _, ch := range all {
+		roomsByID[ch.ID] = ch.RoomName()
+		if ch.ParentID != nil && *ch.ParentID != "" {
+			children[*ch.ParentID] = append(children[*ch.ParentID], ch)
+		}
+	}
+
+	var ids []string
+	visited := make(map[string]struct{})
+	var walk func(id string)
+	walk = func(id string) {
+		if _, seen := visited[id]; seen {
+			return
+		}
+		visited[id] = struct{}{}
+		ids = append(ids, id)
+		for _, child := range children[id] {
+			walk(child.ID)
+		}
+	}
+	walk(rootID)
+	return ids, roomsByID
+}

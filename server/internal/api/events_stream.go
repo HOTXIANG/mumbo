@@ -14,6 +14,7 @@ import (
 
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+	"github.com/HOTXIANG/mumbo/server/internal/message"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
 )
 
@@ -29,11 +30,13 @@ const (
 	PublicEventChannelUpdated  = "channel_updated"
 	PublicEventChannelDeleted  = "channel_deleted"
 	PublicEventPresenceUpdated = "presence_updated"
+	PublicEventMessageCreated  = "message_created"
 )
 
 // PublicEvent is the JSON payload emitted for each Server-Sent Event frame on
-// GET /api/v1/events. It intentionally contains only public channel metadata
-// and participant presence snapshots (never secrets, JWTs, or admin telemetry).
+// GET /api/v1/events. It intentionally contains only public channel metadata,
+// public channel/tree messages, and participant presence snapshots (never
+// direct messages, secrets, JWTs, or admin telemetry).
 type PublicEvent struct {
 	ID           uint64                  `json:"id"`
 	Timestamp    time.Time               `json:"timestamp"`
@@ -44,6 +47,7 @@ type PublicEvent struct {
 	Action       string                  `json:"action,omitempty"`
 	Channel      *channel.Channel        `json:"channel,omitempty"`
 	Participants *[]presence.Participant `json:"participants,omitempty"`
+	Message      *message.Message        `json:"message,omitempty"`
 }
 
 type publicEventSub struct {
@@ -125,6 +129,10 @@ func (h *PublicEventHub) Publish(ev PublicEvent) PublicEvent {
 	}
 	ev.Type = sanitizeSSEField(ev.Type)
 	if !isAllowedPublicEventType(ev.Type) {
+		return PublicEvent{}
+	}
+	// Fail closed: private direct messages must never enter the public SSE hub.
+	if ev.Message != nil && (ev.Message.Scope == message.ScopeDirect || ev.Message.RecipientIdentity != "") {
 		return PublicEvent{}
 	}
 
@@ -268,6 +276,22 @@ func (h *PublicEventHub) PublishPresenceChange(ev presence.ChangeEvent) {
 	})
 }
 
+// PublishMessageCreated broadcasts a public channel/tree message on GET /api/v1/events.
+// Direct messages are strictly refused and never emitted publicly.
+func (h *PublicEventHub) PublishMessageCreated(msg message.Message, roomName string) {
+	if h == nil || msg.Scope == message.ScopeDirect || msg.RecipientIdentity != "" {
+		return
+	}
+	copied := msg
+	h.Publish(PublicEvent{
+		Type:      PublicEventMessageCreated,
+		ChannelID: msg.ChannelID,
+		RoomName:  roomName,
+		Identity:  msg.SenderIdentity,
+		Message:   &copied,
+	})
+}
+
 func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 	if s.publicEvents == nil {
 		writeError(w, http.StatusServiceUnavailable, "events_unavailable", "event stream is not configured")
@@ -398,7 +422,7 @@ func writePublicSSEEvent(w io.Writer, ev PublicEvent) error {
 
 func isAllowedPublicEventType(evType string) bool {
 	switch evType {
-	case PublicEventChannelCreated, PublicEventChannelUpdated, PublicEventChannelDeleted, PublicEventPresenceUpdated:
+	case PublicEventChannelCreated, PublicEventChannelUpdated, PublicEventChannelDeleted, PublicEventPresenceUpdated, PublicEventMessageCreated:
 		return true
 	default:
 		return false
@@ -432,6 +456,10 @@ func clonePublicEvent(ev PublicEvent) PublicEvent {
 		list := make([]presence.Participant, len(*ev.Participants))
 		copy(list, *ev.Participants)
 		ev.Participants = &list
+	}
+	if ev.Message != nil {
+		m := *ev.Message
+		ev.Message = &m
 	}
 	return ev
 }

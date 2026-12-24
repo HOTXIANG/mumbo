@@ -150,6 +150,55 @@ server:
             minimum: 1
             maximum: 256
             default: 50
+    - name: list_channel_messages
+      description: List paginated public message history for a channel (newest-first). Never exposes private direct messages.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          before:
+            type: string
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+    - name: send_channel_message
+      description: Post a validated, sanitized message to a public channel with client_msg_id UUID idempotency. Direct messages are forbidden via this tool.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, client_msg_id, sender_identity, body]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          client_msg_id:
+            type: string
+            minLength: 36
+            maxLength: 36
+          sender_identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          sender_display_name:
+            type: string
+            maxLength: 128
+          body:
+            type: string
+            minLength: 1
+            maxLength: 4096
+          format:
+            type: string
+            enum: [plain, markdown]
+            default: plain
+          reply_to_id:
+            type: string
+            maxLength: 128
     - name: list_presence
       description: Inspect active LiveKit rooms and participants reconciled from webhooks.
       input_schema:

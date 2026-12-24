@@ -20,6 +20,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/mcp"
+	"github.com/HOTXIANG/mumbo/server/internal/message"
 	"github.com/HOTXIANG/mumbo/server/internal/observability"
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
@@ -36,6 +37,7 @@ const (
 type Server struct {
 	cfg                     config.Config
 	channels                *channel.Store
+	messages                message.MessageStore
 	minter                  livekit.TokenMinter
 	webhooks                livekit.WebhookVerifier
 	rooms                   livekit.RoomManager
@@ -65,6 +67,8 @@ type Server struct {
 	publicEventSubBuf       int
 	tokenLimiter            *clientRateLimiter
 	channelCreateLimiter    *clientRateLimiter
+	messageLimiter          *clientRateLimiter
+	treeBroadcastLimiter    *clientRateLimiter
 	statusLimiter           *clientRateLimiter
 	loopbackLimiter         *clientRateLimiter
 	loopbackIdentityLimiter *clientRateLimiter
@@ -296,6 +300,9 @@ func NewHandlerWithOptions(
 	if s.policy == nil {
 		s.policy = policy.NewMemoryStore()
 	}
+	if s.messages == nil {
+		s.messages = message.NewMemoryStore()
+	}
 	if s.acl == nil {
 		s.acl = acl.NewMemoryStore()
 	}
@@ -315,6 +322,12 @@ func NewHandlerWithOptions(
 	}
 	if s.channelCreateLimiter == nil && cfg.ChannelCreateRateLimitPerMin > 0 {
 		s.channelCreateLimiter = newClientRateLimiter(cfg.ChannelCreateRateLimitPerMin, defaultRateLimitWindow, nil)
+	}
+	if s.messageLimiter == nil && cfg.MessageRateLimitPerMin > 0 {
+		s.messageLimiter = newClientRateLimiter(cfg.MessageRateLimitPerMin, defaultRateLimitWindow, nil)
+	}
+	if s.treeBroadcastLimiter == nil && cfg.TreeBroadcastRateLimitPerMin > 0 {
+		s.treeBroadcastLimiter = newClientRateLimiter(cfg.TreeBroadcastRateLimitPerMin, defaultRateLimitWindow, nil)
 	}
 	if s.statusLimiter == nil && cfg.StatusRateLimitPerMin > 0 {
 		s.statusLimiter = newClientRateLimiter(cfg.StatusRateLimitPerMin, defaultRateLimitWindow, nil)
@@ -346,6 +359,13 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("DELETE /api/v1/channels/{id}", s.handleDeleteChannel)
 	mux.HandleFunc("POST /api/v1/channels/{id}/token", s.rateLimitMiddleware("token_mint", s.tokenLimiter, s.handleCreateToken))
 	mux.HandleFunc("POST /api/v1/channels/{id}/token/refresh", s.rateLimitMiddleware("token_refresh", s.tokenLimiter, s.handleRefreshToken))
+	mux.HandleFunc("GET /api/v1/channels/{id}/messages", s.handleListChannelMessages)
+	mux.HandleFunc("POST /api/v1/channels/{id}/messages", s.rateLimitMiddleware("message_send", s.messageLimiter, s.handleCreateChannelMessage))
+	mux.HandleFunc("POST /api/v1/channels/{id}/messages/tree", s.rateLimitMiddleware("message_tree_broadcast", s.treeBroadcastLimiter, s.handleCreateTreeBroadcastMessage))
+	mux.HandleFunc("GET /api/v1/channels/{id}/read-cursor", s.handleGetReadCursor)
+	mux.HandleFunc("PUT /api/v1/channels/{id}/read-cursor", s.handleSetReadCursor)
+	mux.HandleFunc("GET /api/v1/direct-messages/{identity}", s.handleListDirectMessages)
+	mux.HandleFunc("POST /api/v1/direct-messages/{identity}", s.rateLimitMiddleware("direct_message_send", s.messageLimiter, s.handleCreateDirectMessage))
 	mux.HandleFunc("POST /api/v1/loopback/session", s.rateLimitMiddleware("loopback_session", s.loopbackLimiter, s.handleCreateLoopbackSession))
 	mux.HandleFunc("DELETE /api/v1/loopback/session/{session_id}", s.handleDeleteLoopbackSession)
 	mux.HandleFunc("GET /api/v1/presence", s.handleListPresence)
@@ -378,8 +398,14 @@ func NewHandlerWithOptions(
 			Audit:           s.auditStore,
 			Health:          s.health,
 			PresenceTracker: s.presence,
-			WebhookDiag:     webhookDiagFn,
-			StartedAt:       s.startedAt,
+			Messages:        s.messages,
+			OnMessageCreated: func(msg message.Message) {
+				if ch, err := s.channels.Get(msg.ChannelID); err == nil {
+					s.publicEvents.PublishMessageCreated(msg, ch.RoomName())
+				}
+			},
+			WebhookDiag: webhookDiagFn,
+			StartedAt:   s.startedAt,
 		})
 		mcpHTTP := s.mcpServer.HTTPHandler(cfg.MCPAuthToken)
 		mux.Handle("POST "+mcpPath, mcpHTTP)

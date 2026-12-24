@@ -212,6 +212,112 @@ pub struct ApiErrorEnvelope {
     pub error: ApiErrorDetail,
 }
 
+/// Delivery and visibility scope of a control-plane text message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageScope {
+    Channel,
+    Direct,
+    Tree,
+}
+
+/// Safe text rendering format of a control-plane message body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageFormat {
+    Plain,
+    Markdown,
+}
+
+fn default_message_format() -> MessageFormat {
+    MessageFormat::Plain
+}
+
+/// Persisted control-plane chat message aligned with `protocol/openapi.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: String,
+    pub seq: u64,
+    pub client_msg_id: String,
+    pub scope: MessageScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    pub sender_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_identity: Option<String>,
+    pub body: String,
+    #[serde(default = "default_message_format")]
+    pub format: MessageFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_root_id: Option<String>,
+    pub created_at: String,
+}
+
+/// Request payload for channel, tree broadcast, and direct message POST routes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateMessageRequest {
+    pub client_msg_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_display_name: Option<String>,
+    pub body: String,
+    #[serde(default = "default_message_format")]
+    pub format: MessageFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_id: Option<String>,
+}
+
+/// Response payload from posting a channel or direct message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageMutationResponse {
+    pub message: ChatMessage,
+    pub deduplicated: bool,
+}
+
+/// Response payload from `POST /api/v1/channels/{id}/messages/tree`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeBroadcastResponse {
+    pub root_channel_id: String,
+    pub channel_ids: Vec<String>,
+    pub messages: Vec<ChatMessage>,
+    pub count: usize,
+    pub deduplicated: bool,
+}
+
+/// Per-user channel read cursor and unread message count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadCursor {
+    pub identity: String,
+    pub channel_id: String,
+    pub last_read_message_id: String,
+    pub unread_count: usize,
+    pub updated_at: String,
+}
+
+/// Request payload for `PUT /api/v1/channels/{id}/read-cursor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetReadCursorRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    pub last_read_message_id: String,
+}
+
+/// Paginated response payload for channel and direct-message history endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageListResponse {
+    pub messages: Vec<ChatMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_cursor: Option<ReadCursor>,
+}
+
 /// Recursive channel tree node derived from a flat channel list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelNode {
@@ -1544,5 +1650,52 @@ mod tests {
         assert_eq!(encoded["clear_password"], true);
         assert!(encoded.get("password").is_none());
         assert!(encoded.get("name").is_none());
+    }
+
+    #[test]
+    fn deserializes_message_and_read_cursor_dtos() {
+        let list_json = r#"{
+            "messages": [
+                {
+                    "id": "msg-000000000001-abcd1234",
+                    "seq": 1,
+                    "client_msg_id": "11111111-2222-4333-8444-555555555555",
+                    "scope": "channel",
+                    "channel_id": "root",
+                    "sender_identity": "alice",
+                    "body": "hello",
+                    "format": "markdown",
+                    "created_at": "2026-12-25T00:00:00Z"
+                }
+            ],
+            "next_cursor": "msg-000000000001-abcd1234",
+            "has_more": true,
+            "read_cursor": {
+                "identity": "alice",
+                "channel_id": "root",
+                "last_read_message_id": "msg-000000000001-abcd1234",
+                "unread_count": 0,
+                "updated_at": "2026-12-25T00:00:01Z"
+            }
+        }"#;
+        let list: MessageListResponse =
+            serde_json::from_str(list_json).expect("valid MessageListResponse");
+        assert!(list.has_more);
+        assert_eq!(list.messages.len(), 1);
+        assert_eq!(list.messages[0].scope, MessageScope::Channel);
+        assert_eq!(list.messages[0].format, MessageFormat::Markdown);
+        assert_eq!(list.read_cursor.unwrap().unread_count, 0);
+
+        let req = CreateMessageRequest {
+            client_msg_id: "11111111-2222-4333-8444-555555555555".to_string(),
+            sender_identity: None,
+            sender_display_name: None,
+            body: "hi".to_string(),
+            format: MessageFormat::Plain,
+            reply_to_id: None,
+        };
+        let v = serde_json::to_value(&req).expect("serialize CreateMessageRequest");
+        assert_eq!(v["format"], "plain");
+        assert!(v.get("sender_identity").is_none());
     }
 }

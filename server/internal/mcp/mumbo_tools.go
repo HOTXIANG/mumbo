@@ -16,6 +16,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/config"
 	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+	"github.com/HOTXIANG/mumbo/server/internal/message"
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
 )
 
@@ -440,6 +441,117 @@ func registerMumboTools(
 	})
 
 	srv.RegisterTool(Tool{
+		Name:        "list_channel_messages",
+		Description: "List paginated public message history for a channel (newest-first). Never exposes private direct messages.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"channel_id"},
+			"properties": map[string]any{
+				"channel_id": map[string]any{"type": "string", "minLength": 1},
+				"before":     map[string]any{"type": "string"},
+				"limit":      map[string]any{"type": "integer", "minimum": 1, "maximum": message.MaxListLimit, "default": message.DefaultListLimit},
+			},
+		},
+	}, func(_ context.Context, args json.RawMessage) (CallToolResult, error) {
+		var in struct {
+			ChannelID string `json:"channel_id"`
+			Before    string `json:"before"`
+			Limit     int    `json:"limit"`
+		}
+		if err := decodeToolArgs(args, &in); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		cid := strings.TrimSpace(in.ChannelID)
+		if _, err := store.Get(cid); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		deps := srv.dependencies()
+		if deps.Messages == nil {
+			return ToolErrorResult("message store is not configured"), nil
+		}
+		res, err := deps.Messages.ListChannelMessages(cid, message.ListOptions{
+			Before: in.Before,
+			Limit:  in.Limit,
+		})
+		if err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		return ToolJSONResult(res)
+	})
+
+	srv.RegisterTool(Tool{
+		Name:        "send_channel_message",
+		Description: "Post a validated, sanitized message to a public channel with client_msg_id UUID idempotency. Direct messages are forbidden via this tool.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"channel_id", "client_msg_id", "sender_identity", "body"},
+			"properties": map[string]any{
+				"channel_id":          map[string]any{"type": "string", "minLength": 1},
+				"client_msg_id":       map[string]any{"type": "string", "minLength": 36, "maxLength": 36},
+				"sender_identity":     map[string]any{"type": "string", "minLength": 1, "maxLength": maxIdentityLength},
+				"sender_display_name": map[string]any{"type": "string", "maxLength": maxDisplayNameLen},
+				"body":                map[string]any{"type": "string", "minLength": 1, "maxLength": message.MaxBodyBytes},
+				"format":              map[string]any{"type": "string", "enum": []string{"plain", "markdown"}, "default": "plain"},
+				"reply_to_id":         map[string]any{"type": "string", "maxLength": message.MaxReplyToIDLength},
+			},
+		},
+	}, func(_ context.Context, args json.RawMessage) (CallToolResult, error) {
+		var in struct {
+			ChannelID         string         `json:"channel_id"`
+			ClientMsgID       string         `json:"client_msg_id"`
+			SenderIdentity    string         `json:"sender_identity"`
+			SenderDisplayName string         `json:"sender_display_name"`
+			Body              string         `json:"body"`
+			Format            message.Format `json:"format"`
+			ReplyToID         string         `json:"reply_to_id"`
+		}
+		if err := decodeToolArgs(args, &in); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		cid := strings.TrimSpace(in.ChannelID)
+		if _, err := store.Get(cid); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		deps := srv.dependencies()
+		if deps.Messages == nil {
+			return ToolErrorResult("message store is not configured"), nil
+		}
+		msg, dup, err := deps.Messages.Create(message.CreateInput{
+			ClientMsgID:       in.ClientMsgID,
+			Scope:             message.ScopeChannel,
+			ChannelID:         cid,
+			SenderIdentity:    in.SenderIdentity,
+			SenderDisplayName: in.SenderDisplayName,
+			Body:              in.Body,
+			Format:            in.Format,
+			ReplyToID:         in.ReplyToID,
+		})
+		if err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		if !dup {
+			if deps.OnMessageCreated != nil {
+				deps.OnMessageCreated(msg)
+			}
+			// Never log message body text in diagnostic event logs.
+			eventLog.Record("message_created", cid, map[string]any{
+				"message_id":      msg.ID,
+				"channel_id":      cid,
+				"scope":           string(msg.Scope),
+				"sender_identity": msg.SenderIdentity,
+				"format":          string(msg.Format),
+				"source":          "mcp",
+			})
+		}
+		return ToolJSONResult(map[string]any{
+			"message":      msg,
+			"deduplicated": dup,
+		})
+	})
+
+	srv.RegisterTool(Tool{
 		Name:        "list_presence",
 		Description: "Inspect active LiveKit rooms and participants reconciled from webhooks.",
 		InputSchema: map[string]any{
@@ -788,6 +900,13 @@ func registerMumboResources(
 				{"method": "DELETE", "path": "/api/v1/channels/{id}", "summary": "Delete leaf channel"},
 				{"method": "POST", "path": "/api/v1/channels/{id}/token", "summary": "Issue LiveKit join token"},
 				{"method": "POST", "path": "/api/v1/channels/{id}/token/refresh", "summary": "Refresh LiveKit join token"},
+				{"method": "GET", "path": "/api/v1/channels/{id}/messages", "summary": "List paginated channel message history"},
+				{"method": "POST", "path": "/api/v1/channels/{id}/messages", "summary": "Post idempotent channel message"},
+				{"method": "POST", "path": "/api/v1/channels/{id}/messages/tree", "summary": "Broadcast message to channel subtree"},
+				{"method": "GET", "path": "/api/v1/channels/{id}/read-cursor", "summary": "Get caller channel read cursor and unread count"},
+				{"method": "PUT", "path": "/api/v1/channels/{id}/read-cursor", "summary": "Persist caller channel read cursor"},
+				{"method": "GET", "path": "/api/v1/direct-messages/{identity}", "summary": "List direct messages with peer (strict bidirectional auth)"},
+				{"method": "POST", "path": "/api/v1/direct-messages/{identity}", "summary": "Send cross-channel direct message (strict bidirectional auth)"},
 				{"method": "POST", "path": "/api/v1/loopback/session", "summary": "Create private server loopback audio monitoring session"},
 				{"method": "DELETE", "path": "/api/v1/loopback/session/{session_id}", "summary": "Idempotently delete private server loopback session"},
 				{"method": "GET", "path": "/api/v1/presence", "summary": "List active participants"},
