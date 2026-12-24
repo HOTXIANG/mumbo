@@ -30,6 +30,10 @@ pub struct ServerInfo {
     pub mcp_endpoint: Option<String>,
 }
 
+fn default_e2ee_mode() -> String {
+    "none".to_string()
+}
+
 /// Channel model matching `protocol/openapi.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
@@ -42,7 +46,15 @@ pub struct Channel {
     pub position: i32,
     #[serde(default)]
     pub max_users: i32,
+    #[serde(default)]
+    pub allow_screen_share: bool,
+    #[serde(default)]
+    pub allow_video: bool,
     pub room_name: String,
+    #[serde(default)]
+    pub e2ee_enabled: bool,
+    #[serde(default = "default_e2ee_mode")]
+    pub e2ee_mode: String,
     pub created_at: String,
 }
 
@@ -63,6 +75,14 @@ pub struct CreateChannelRequest {
     pub position: i32,
     #[serde(default)]
     pub max_users: i32,
+    #[serde(default)]
+    pub allow_screen_share: bool,
+    #[serde(default)]
+    pub allow_video: bool,
+    #[serde(default)]
+    pub e2ee_enabled: bool,
+    #[serde(default = "default_e2ee_mode")]
+    pub e2ee_mode: String,
 }
 
 /// Request payload for `POST /api/v1/channels/{id}/token`.
@@ -84,6 +104,14 @@ pub struct JoinTokenResponse {
     pub room_name: String,
     pub identity: String,
     pub display_name: String,
+    #[serde(default)]
+    pub allow_screen_share: bool,
+    #[serde(default)]
+    pub allow_video: bool,
+    #[serde(default)]
+    pub e2ee_enabled: bool,
+    #[serde(default = "default_e2ee_mode")]
+    pub e2ee_mode: String,
     pub expires_at: String,
 }
 
@@ -369,7 +397,11 @@ mod tests {
             description: String::new(),
             position,
             max_users: 0,
+            allow_screen_share: false,
+            allow_video: false,
             room_name: format!("mumbo-{id}"),
+            e2ee_enabled: false,
+            e2ee_mode: default_e2ee_mode(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
         }
     }
@@ -557,5 +589,86 @@ mod tests {
         }"#;
         let info: ServerInfo = serde_json::from_str(with_mcp).expect("valid ServerInfo with mcp");
         assert_eq!(info.mcp_endpoint.as_deref(), Some("/mcp"));
+    }
+
+    #[test]
+    fn deserializes_legacy_and_extended_channel_dtos() {
+        let legacy_channel = r#"{
+            "id": "general",
+            "parent_id": "root",
+            "name": "General",
+            "room_name": "mumbo-general",
+            "created_at": "2026-01-01T00:00:00Z"
+        }"#;
+        let ch: Channel = serde_json::from_str(legacy_channel).expect("valid legacy Channel");
+        assert!(!ch.e2ee_enabled);
+        assert_eq!(ch.e2ee_mode, "none");
+        assert!(!ch.allow_screen_share);
+        assert!(!ch.allow_video);
+
+        let extended_channel = r#"{
+            "id": "secure",
+            "parent_id": "root",
+            "name": "Secure",
+            "allow_screen_share": true,
+            "allow_video": true,
+            "room_name": "mumbo-secure",
+            "e2ee_enabled": true,
+            "e2ee_mode": "sframe_shared_key",
+            "created_at": "2026-01-01T00:00:00Z"
+        }"#;
+        let ch_ext: Channel =
+            serde_json::from_str(extended_channel).expect("valid extended Channel");
+        assert!(ch_ext.e2ee_enabled);
+        assert_eq!(ch_ext.e2ee_mode, "sframe_shared_key");
+        assert!(ch_ext.allow_screen_share);
+        assert!(ch_ext.allow_video);
+
+        let legacy_create = r#"{
+            "parent_id": "root",
+            "name": "Lobby"
+        }"#;
+        let req: CreateChannelRequest =
+            serde_json::from_str(legacy_create).expect("valid legacy CreateChannelRequest");
+        assert!(!req.e2ee_enabled);
+        assert_eq!(req.e2ee_mode, "none");
+        assert!(!req.allow_screen_share);
+        assert!(!req.allow_video);
+
+        let legacy_token = r#"{
+            "url": "ws://localhost:7880",
+            "token": "jwt",
+            "channel_id": "root",
+            "room_name": "mumbo-root",
+            "identity": "bob",
+            "display_name": "Bob",
+            "expires_at": "2026-12-25T00:00:00Z"
+        }"#;
+        let token: JoinTokenResponse =
+            serde_json::from_str(legacy_token).expect("valid legacy JoinTokenResponse");
+        assert!(!token.e2ee_enabled);
+        assert_eq!(token.e2ee_mode, "none");
+        assert!(!token.allow_screen_share);
+        assert!(!token.allow_video);
+
+        let extended_token = r#"{
+            "url": "ws://localhost:7880",
+            "token": "jwt",
+            "channel_id": "secure",
+            "room_name": "mumbo-secure",
+            "identity": "bob",
+            "display_name": "Bob",
+            "allow_screen_share": true,
+            "allow_video": false,
+            "e2ee_enabled": true,
+            "e2ee_mode": "sframe_ratchet",
+            "expires_at": "2026-12-25T00:00:00Z"
+        }"#;
+        let token_ext: JoinTokenResponse =
+            serde_json::from_str(extended_token).expect("valid extended JoinTokenResponse");
+        assert!(token_ext.e2ee_enabled);
+        assert_eq!(token_ext.e2ee_mode, "sframe_ratchet");
+        assert!(token_ext.allow_screen_share);
+        assert!(!token_ext.allow_video);
     }
 }
