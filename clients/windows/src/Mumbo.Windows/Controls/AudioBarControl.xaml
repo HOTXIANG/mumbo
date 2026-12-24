@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Mumbo.Windows.Controls.AudioBarControl"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    MinHeight="8"
+    Height="24">
+
+    <Border x:Name="RootBorder"
+            CornerRadius="4"
+            BorderThickness="1"
+            BorderBrush="#338E8E93"
+            Background="#1A8E8E93">
+        <Grid x:Name="MeterHost"
+              SizeChanged="MeterHost_SizeChanged">
+            <Canvas x:Name="MeterCanvas">
+                <!-- 3-Zone NeoMumble VAD Background Bands (20% opacity) -->
+                <Rectangle x:Name="RedZoneTrack"
+                           Fill="#33FF453A"
+                           Width="0"
+                           Height="22" />
+                <Rectangle x:Name="YellowZoneTrack"
+                           Fill="#33FFD60A"
+                           Width="0"
+                           Height="22" />
+                <Rectangle x:Name="GreenZoneTrack"
+                           Fill="#3330D158"
+                           Width="0"
+                           Height="22" />
+
+                <!-- Neutral Track (shown when VAD threshold zones are hidden) -->
+                <Rectangle x:Name="NeutralTrack"
+                           Fill="#228E8E93"
+                           Width="0"
+                           Height="22"
+                           Visibility="Collapsed" />
+
+                <!-- 3-Zone Active Level Fill (NeoMumble AudioBarView mode) -->
+                <Rectangle x:Name="RedFillRect"
+                           Fill="#FFFF453A"
+                           Width="0"
+                           Height="22" />
+                <Rectangle x:Name="YellowFillRect"
+                           Fill="#FFFFD60A"
+                           Width="0"
+                           Height="22" />
+                <Rectangle x:Name="GreenFillRect"
+                           Fill="#FF30D158"
+                           Width="0"
+                           Height="22" />
+
+                <!-- Continuous Green/Yellow/Red Gradient VU Bar (compact / non-VAD mode) -->
+                <Rectangle x:Name="GradientFillRect"
+                           Width="0"
+                           Height="22"
+                           Visibility="Collapsed">
+                    <Rectangle.Fill>
+                        <LinearGradientBrush StartPoint="0,0.5" EndPoint="1,0.5">
+                            <GradientStop Color="#FF30D158" Offset="0.0" />
+                            <GradientStop Color="#FF30D158" Offset="0.60" />
+                            <GradientStop Color="#FFFFD60A" Offset="0.82" />
+                            <GradientStop Color="#FFFF453A" Offset="1.0" />
+                        </LinearGradientBrush>
+                    </Rectangle.Fill>
+                </Rectangle>
+
+                <!-- VAD Lower / Upper Threshold Marker Lines (2px, primary @ 50%) -->
+                <Rectangle x:Name="LowerMarkerRect"
+                           Width="2"
+                           Height="22"
+                           Fill="{ThemeResource TextFillColorPrimaryBrush}"
+                           Opacity="0.50" />
+                <Rectangle x:Name="UpperMarkerRect"
+                           Width="2"
+                           Height="22"
+                           Fill="{ThemeResource TextFillColorPrimaryBrush}"
+                           Opacity="0.50" />
+
+                <!-- Peak Hold Tick Mark -->
+                <Rectangle x:Name="PeakTickRect"
+                           Width="2"
+                           Height="22"
+                           RadiusX="1"
+                           RadiusY="1"
+                           Fill="{ThemeResource TextFillColorPrimaryBrush}"
+                           Opacity="0.90"
+                           Visibility="Collapsed" />
+            </Canvas>
+        </Grid>
+    </Border>
+</UserControl>
