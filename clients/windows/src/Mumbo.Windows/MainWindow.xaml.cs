@@ -19,6 +19,7 @@ public sealed partial class MainWindow : Window
 {
     private readonly MumboSessionStore _session;
     private readonly Win32HotKeyService _hotKeyService = new();
+    private bool _isClosed;
 
     public MainWindow(MumboSessionStore session)
     {
@@ -64,13 +65,20 @@ public sealed partial class MainWindow : Window
 
     private void MainWindow_Closed(object sender, WindowEventArgs args)
     {
+        _isClosed = true;
         _session.PropertyChanged -= OnSessionPropertyChanged;
         _hotKeyService.Dispose();
     }
 
     private void OnSessionPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        DispatcherQueue.TryEnqueue(UpdateUi);
+        DispatcherQueue?.TryEnqueue(() =>
+        {
+            if (!_isClosed)
+            {
+                UpdateUi();
+            }
+        });
     }
 
     private void UpdateUi()
@@ -109,13 +117,21 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private static TreeViewNode BuildTreeNode(ChannelNode model)
+    private TreeViewNode BuildTreeNode(ChannelNode model)
     {
         var treeNode = new TreeViewNode
         {
             Content = new ChannelTreeItem(model.Channel),
             IsExpanded = true,
         };
+        foreach (ParticipantState participant in _session.GetParticipantsForChannel(model.Channel.Id))
+        {
+            treeNode.Children.Add(new TreeViewNode
+            {
+                Content = new ParticipantTreeItem(participant),
+            });
+        }
+
         foreach (ChannelNode child in model.Children)
         {
             treeNode.Children.Add(BuildTreeNode(child));
@@ -158,19 +174,33 @@ public sealed partial class MainWindow : Window
     private void UpdateParticipantsList()
     {
         ParticipantsListView.Items.Clear();
-        foreach (ParticipantState p in _session.Participants)
+        IReadOnlyList<ParticipantState> participants = _session.SelectedChannelId is string selectedId
+            ? _session.GetParticipantsForChannel(selectedId)
+            : _session.Participants;
+        if (participants.Count == 0 && _session.SelectedChannelId == _session.ActiveChannelId)
         {
-            string flags = string.Join(", ", new[]
-            {
-                p.IsLocal ? "you" : null,
-                p.IsSpeaking ? "speaking" : null,
-                p.IsMuted ? "muted" : null,
-                p.IsDeafened ? "deafened" : null,
-            }.Where(f => f is not null));
-
-            string label = string.IsNullOrEmpty(flags) ? p.DisplayName : $"{p.DisplayName} ({flags})";
-            ParticipantsListView.Items.Add(label);
+            participants = _session.Participants;
         }
+
+        foreach (ParticipantState p in participants)
+        {
+            ParticipantsListView.Items.Add(FormatParticipantLabel(p));
+        }
+    }
+
+    private static string FormatParticipantLabel(ParticipantState participant)
+    {
+        string flags = string.Join(", ", new[]
+        {
+            participant.IsLocal ? "you" : null,
+            participant.IsSpeaking ? "speaking" : null,
+            participant.IsMuted ? "muted" : null,
+            participant.IsDeafened ? "deafened" : null,
+        }.Where(f => f is not null));
+
+        return string.IsNullOrEmpty(flags)
+            ? participant.DisplayName
+            : $"{participant.DisplayName} ({flags})";
     }
 
     private void UpdateToastBar()
@@ -353,5 +383,10 @@ public sealed partial class MainWindow : Window
     private sealed record ChannelTreeItem(Channel Channel)
     {
         public override string ToString() => Channel.Name;
+    }
+
+    private sealed record ParticipantTreeItem(ParticipantState Participant)
+    {
+        public override string ToString() => FormatParticipantLabel(Participant);
     }
 }

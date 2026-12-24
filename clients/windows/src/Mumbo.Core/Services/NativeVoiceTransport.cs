@@ -14,14 +14,29 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     public const string NativeBackendName = "mumbo-voice-native";
     public const string FallbackBackendName = "mock-fallback";
 
+    internal static readonly TimeSpan DefaultPollInterval = TimeSpan.FromMilliseconds(250);
+
+    private static readonly AsyncLocal<bool> InPollCallback = new();
+
     private readonly object _sync = new();
     private readonly IVoiceTransport? _fallback;
-    private readonly List<ParticipantState> _nativeParticipants = [];
+    private readonly Func<string?>? _stateJsonProvider;
+    private readonly Func<JoinTokenResponse, int>? _connectHandler;
+    private readonly Func<int>? _disconnectHandler;
+    private readonly Func<bool, int>? _setMutedHandler;
+    private readonly Func<bool, int>? _setDeafenedHandler;
+    private readonly Func<bool, int>? _setTransmittingHandler;
+    private readonly TimeSpan _pollInterval;
+
+    private IReadOnlyList<ParticipantState> _nativeParticipants = [];
+    private CancellationTokenSource? _pollCts;
+    private Task? _pollTask;
     private nint _handle;
     private bool _disposed;
     private VoiceConnectionState _connectionState = VoiceConnectionState.Disconnected;
     private string? _activeChannelId;
     private string? _activeRoomName;
+    private string? _localIdentity;
     private bool _isMuted;
     private bool _isDeafened;
     private bool _isTransmitting;
@@ -29,12 +44,38 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private NativeVoiceTransport(nint handle)
     {
         _handle = handle;
+        _pollInterval = DefaultPollInterval;
     }
 
     private NativeVoiceTransport(IVoiceTransport fallback)
     {
         _fallback = fallback;
+        _pollInterval = DefaultPollInterval;
         _fallback.StateChanged += OnFallbackStateChanged;
+    }
+
+    internal NativeVoiceTransport(
+        Func<string?> stateJsonProvider,
+        TimeSpan? pollInterval = null,
+        Func<JoinTokenResponse, int>? connectHandler = null,
+        Func<int>? disconnectHandler = null,
+        Func<bool, int>? setMutedHandler = null,
+        Func<bool, int>? setDeafenedHandler = null,
+        Func<bool, int>? setTransmittingHandler = null)
+    {
+        _stateJsonProvider = stateJsonProvider ?? throw new ArgumentNullException(nameof(stateJsonProvider));
+        TimeSpan resolvedInterval = pollInterval ?? DefaultPollInterval;
+        if (resolvedInterval <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(pollInterval), "Poll interval must be positive.");
+        }
+
+        _pollInterval = resolvedInterval;
+        _connectHandler = connectHandler ?? (_ => 0);
+        _disconnectHandler = disconnectHandler ?? (() => 0);
+        _setMutedHandler = setMutedHandler ?? (_ => 0);
+        _setDeafenedHandler = setDeafenedHandler ?? (_ => 0);
+        _setTransmittingHandler = setTransmittingHandler ?? (_ => 0);
     }
 
     ~NativeVoiceTransport()
@@ -51,20 +92,117 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     /// <summary>Whether the transport is actively backed by the native <c>mumbo_voice</c> handle.</summary>
     public bool IsUsingNativeBackend => _fallback is null;
 
-    public VoiceConnectionState ConnectionState => _fallback?.ConnectionState ?? _connectionState;
+    public VoiceConnectionState ConnectionState
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.ConnectionState;
+            }
 
-    public string? ActiveChannelId => _fallback?.ActiveChannelId ?? _activeChannelId;
+            lock (_sync)
+            {
+                return _connectionState;
+            }
+        }
+    }
 
-    public string? ActiveRoomName => _fallback?.ActiveRoomName ?? _activeRoomName;
+    public string? ActiveChannelId
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.ActiveChannelId;
+            }
 
-    public bool IsMuted => _fallback?.IsMuted ?? _isMuted;
+            lock (_sync)
+            {
+                return _activeChannelId;
+            }
+        }
+    }
 
-    public bool IsDeafened => _fallback?.IsDeafened ?? _isDeafened;
+    public string? ActiveRoomName
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.ActiveRoomName;
+            }
 
-    public bool IsTransmitting => _fallback?.IsTransmitting ?? _isTransmitting;
+            lock (_sync)
+            {
+                return _activeRoomName;
+            }
+        }
+    }
 
-    public IReadOnlyList<ParticipantState> Participants =>
-        _fallback?.Participants ?? _nativeParticipants.AsReadOnly();
+    public bool IsMuted
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.IsMuted;
+            }
+
+            lock (_sync)
+            {
+                return _isMuted;
+            }
+        }
+    }
+
+    public bool IsDeafened
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.IsDeafened;
+            }
+
+            lock (_sync)
+            {
+                return _isDeafened;
+            }
+        }
+    }
+
+    public bool IsTransmitting
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.IsTransmitting;
+            }
+
+            lock (_sync)
+            {
+                return _isTransmitting;
+            }
+        }
+    }
+
+    public IReadOnlyList<ParticipantState> Participants
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.Participants;
+            }
+
+            lock (_sync)
+            {
+                return _nativeParticipants;
+            }
+        }
+    }
 
     public event EventHandler? StateChanged;
 
@@ -109,11 +247,15 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             return _fallback.ConnectAsync(token, cancellationToken);
         }
 
+        CancellationTokenSource? previousCts;
+        Task? previousTask;
         string tokenJson = JsonSerializer.Serialize(token);
         lock (_sync)
         {
             ThrowIfDisposed();
-            int code = MumboVoiceNative.Connect(_handle, tokenJson);
+            int code = _connectHandler is not null
+                ? _connectHandler(token)
+                : MumboVoiceNative.Connect(_handle, tokenJson);
             if (code != 0)
             {
                 throw new InvalidOperationException($"mumbo_voice_connect failed with code {code}.");
@@ -122,43 +264,57 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             _connectionState = VoiceConnectionState.Connected;
             _activeChannelId = token.ChannelId;
             _activeRoomName = token.RoomName;
-            _nativeParticipants.Clear();
-            _nativeParticipants.Add(new ParticipantState(
-                Identity: token.Identity,
-                DisplayName: string.IsNullOrWhiteSpace(token.DisplayName) ? token.Identity : token.DisplayName,
-                IsSpeaking: _isTransmitting && !_isMuted,
-                IsMuted: _isMuted,
-                IsDeafened: _isDeafened,
-                IsLocal: true));
+            _localIdentity = token.Identity;
+            _nativeParticipants =
+            [
+                new ParticipantState(
+                    Identity: token.Identity,
+                    DisplayName: string.IsNullOrWhiteSpace(token.DisplayName) ? token.Identity : token.DisplayName,
+                    IsSpeaking: _isTransmitting && !_isMuted,
+                    IsMuted: _isMuted,
+                    IsDeafened: _isDeafened,
+                    IsLocal: true),
+            ];
+
+            TrySyncFromNativeStateLocked(allowDisconnect: false, out _, out _);
+            (previousCts, previousTask) = StartPollingLocked();
         }
 
+        CancelAndDisposeWhenDone(previousCts, previousTask);
         RaiseStateChanged();
         return Task.CompletedTask;
     }
 
-    public Task DisconnectAsync(CancellationToken cancellationToken = default)
+    public async Task DisconnectAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ThrowIfDisposed();
 
         if (_fallback is not null)
         {
-            return _fallback.DisconnectAsync(cancellationToken);
+            await _fallback.DisconnectAsync(cancellationToken).ConfigureAwait(false);
+            return;
         }
 
+        CancellationTokenSource? pollCts;
+        Task? pollTask;
         lock (_sync)
         {
             ThrowIfDisposed();
-            _ = MumboVoiceNative.Disconnect(_handle);
+            (pollCts, pollTask) = DetachPollingLocked();
+            _ = _disconnectHandler is not null
+                ? _disconnectHandler()
+                : MumboVoiceNative.Disconnect(_handle);
             _connectionState = VoiceConnectionState.Disconnected;
             _activeChannelId = null;
             _activeRoomName = null;
+            _localIdentity = null;
             _isTransmitting = false;
-            _nativeParticipants.Clear();
+            _nativeParticipants = [];
         }
 
+        await StopPollingAsync(pollCts, pollTask).ConfigureAwait(false);
         RaiseStateChanged();
-        return Task.CompletedTask;
     }
 
     public Task SetMutedAsync(bool muted, CancellationToken cancellationToken = default)
@@ -174,7 +330,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         lock (_sync)
         {
             ThrowIfDisposed();
-            int code = MumboVoiceNative.SetMuted(_handle, muted);
+            int code = _setMutedHandler is not null
+                ? _setMutedHandler(muted)
+                : MumboVoiceNative.SetMuted(_handle, muted);
             if (code != 0)
             {
                 throw new InvalidOperationException($"mumbo_voice_set_muted failed with code {code}.");
@@ -186,7 +344,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 _isTransmitting = false;
             }
 
-            UpdateLocalParticipant();
+            UpdateLocalParticipantLocked();
         }
 
         RaiseStateChanged();
@@ -206,7 +364,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         lock (_sync)
         {
             ThrowIfDisposed();
-            int code = MumboVoiceNative.SetDeafened(_handle, deafened);
+            int code = _setDeafenedHandler is not null
+                ? _setDeafenedHandler(deafened)
+                : MumboVoiceNative.SetDeafened(_handle, deafened);
             if (code != 0)
             {
                 throw new InvalidOperationException($"mumbo_voice_set_deafened failed with code {code}.");
@@ -219,7 +379,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 _isTransmitting = false;
             }
 
-            UpdateLocalParticipant();
+            UpdateLocalParticipantLocked();
         }
 
         RaiseStateChanged();
@@ -240,14 +400,16 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         {
             ThrowIfDisposed();
             bool effective = transmitting && !_isMuted;
-            int code = MumboVoiceNative.SetTransmitting(_handle, effective);
+            int code = _setTransmittingHandler is not null
+                ? _setTransmittingHandler(effective)
+                : MumboVoiceNative.SetTransmitting(_handle, effective);
             if (code != 0)
             {
                 throw new InvalidOperationException($"mumbo_voice_set_transmitting failed with code {code}.");
             }
 
             _isTransmitting = effective;
-            UpdateLocalParticipant();
+            UpdateLocalParticipantLocked();
         }
 
         RaiseStateChanged();
@@ -262,12 +424,157 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     {
         lock (_sync)
         {
-            if (_disposed || _fallback is not null || _handle == nint.Zero)
+            if (_disposed || _fallback is not null)
             {
                 return null;
             }
 
-            return MumboVoiceNative.GetStateJson(_handle);
+            return ReadNativeStateJsonLocked();
+        }
+    }
+
+    /// <summary>
+    /// Synchronizes connection state and participants from the native state JSON snapshot.
+    /// Returns <see langword="true"/> when observable state changed.
+    /// </summary>
+    internal bool SyncFromNativeState() => SyncFromNativeState(CancellationToken.None, out _);
+
+    private bool SyncFromNativeState(CancellationToken cancellationToken, out bool remoteDisconnected)
+    {
+        bool changed;
+        bool shouldStopPolling;
+        CancellationTokenSource? pollCts = null;
+        Task? pollTask = null;
+
+        lock (_sync)
+        {
+            if (_disposed || _fallback is not null || cancellationToken.IsCancellationRequested)
+            {
+                remoteDisconnected = false;
+                return false;
+            }
+
+            TrySyncFromNativeStateLocked(allowDisconnect: true, out changed, out shouldStopPolling);
+            remoteDisconnected = shouldStopPolling && changed;
+            if (shouldStopPolling)
+            {
+                (pollCts, pollTask) = DetachPollingLocked();
+            }
+        }
+
+        if (shouldStopPolling)
+        {
+            CancelAndDisposeWhenDone(pollCts, pollTask);
+        }
+
+        return changed;
+    }
+
+    /// <summary>
+    /// Parses a JSON snapshot produced by <c>mumbo_voice_state_json</c> without throwing on
+    /// malformed or unexpected payloads.
+    /// </summary>
+    internal static bool TryParseStateSnapshot(
+        string? json,
+        string? fallbackLocalIdentity,
+        out NativeVoiceStateSnapshot? snapshot)
+    {
+        snapshot = null;
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return false;
+        }
+
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(json);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        using (document)
+        {
+            JsonElement root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            if (!root.TryGetProperty("state", out JsonElement stateElement)
+                || !TryParseConnectionState(stateElement, out VoiceConnectionState connectionState))
+            {
+                return false;
+            }
+
+            string? roomName = ReadOptionalString(root, "room_name");
+            string? channelId = ReadOptionalString(root, "channel_id");
+            string? snapshotIdentity = ReadOptionalString(root, "identity");
+            bool muted = ReadOptionalBool(root, "muted");
+            bool deafened = ReadOptionalBool(root, "deafened");
+            bool transmitting = ReadOptionalBool(root, "transmitting");
+            string? localIdentity = !string.IsNullOrWhiteSpace(snapshotIdentity)
+                ? snapshotIdentity
+                : fallbackLocalIdentity;
+
+            var participantsByIdentity = new Dictionary<string, ParticipantState>(StringComparer.Ordinal);
+            if (root.TryGetProperty("participants", out JsonElement participantsElement)
+                && participantsElement.ValueKind != JsonValueKind.Null)
+            {
+                if (participantsElement.ValueKind != JsonValueKind.Array)
+                {
+                    return false;
+                }
+
+                foreach (JsonElement item in participantsElement.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    string? identity = ReadOptionalString(item, "identity");
+                    if (string.IsNullOrWhiteSpace(identity))
+                    {
+                        continue;
+                    }
+
+                    string? rawDisplayName = ReadOptionalString(item, "display_name");
+                    string displayName = string.IsNullOrWhiteSpace(rawDisplayName) ? identity : rawDisplayName;
+                    bool isMuted = ReadOptionalBool(item, "is_muted");
+                    bool isDeafened = ReadOptionalBool(item, "is_deafened");
+                    bool isLocal = !string.IsNullOrWhiteSpace(localIdentity)
+                        && string.Equals(identity, localIdentity, StringComparison.Ordinal);
+                    bool isSpeaking = ReadOptionalBool(item, "is_speaking")
+                        || (isLocal && transmitting && !isMuted && !isDeafened);
+
+                    participantsByIdentity[identity] = new ParticipantState(
+                        Identity: identity,
+                        DisplayName: displayName,
+                        IsSpeaking: isSpeaking,
+                        IsMuted: isMuted,
+                        IsDeafened: isDeafened,
+                        IsLocal: isLocal);
+                }
+            }
+
+            ParticipantState[] sorted = participantsByIdentity.Values
+                .OrderBy(p => p.DisplayName, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(p => p.Identity, StringComparer.Ordinal)
+                .ToArray();
+
+            snapshot = new NativeVoiceStateSnapshot(
+                ConnectionState: connectionState,
+                RoomName: roomName,
+                ChannelId: channelId,
+                Identity: snapshotIdentity,
+                Muted: muted,
+                Deafened: deafened,
+                Transmitting: transmitting,
+                Participants: sorted);
+            return true;
         }
     }
 
@@ -280,6 +587,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private void Dispose(bool disposing)
     {
         nint handleToDestroy;
+        CancellationTokenSource? pollCts = null;
+        Task? pollTask = null;
+
         lock (_sync)
         {
             if (_disposed)
@@ -290,14 +600,28 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             _disposed = true;
             handleToDestroy = _handle;
             _handle = nint.Zero;
+            if (disposing)
+            {
+                (pollCts, pollTask) = DetachPollingLocked();
+                _connectionState = VoiceConnectionState.Disconnected;
+                _activeChannelId = null;
+                _activeRoomName = null;
+                _localIdentity = null;
+                _isTransmitting = false;
+                _nativeParticipants = [];
+            }
         }
 
-        if (disposing && _fallback is not null)
+        if (disposing)
         {
-            _fallback.StateChanged -= OnFallbackStateChanged;
-            if (_fallback is IDisposable disposableFallback)
+            CancelAndDisposeWhenDone(pollCts, pollTask);
+            if (_fallback is not null)
             {
-                disposableFallback.Dispose();
+                _fallback.StateChanged -= OnFallbackStateChanged;
+                if (_fallback is IDisposable disposableFallback)
+                {
+                    disposableFallback.Dispose();
+                }
             }
         }
 
@@ -307,21 +631,317 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         }
     }
 
-    private void UpdateLocalParticipant()
+    private string? ReadNativeStateJsonLocked()
     {
+        if (_stateJsonProvider is not null)
+        {
+            return _stateJsonProvider();
+        }
+
+        return _handle == nint.Zero ? null : MumboVoiceNative.GetStateJson(_handle);
+    }
+
+    private void TrySyncFromNativeStateLocked(
+        bool allowDisconnect,
+        out bool changed,
+        out bool shouldStopPolling)
+    {
+        changed = false;
+        shouldStopPolling = false;
+
+        string? json = ReadNativeStateJsonLocked();
+        if (!TryParseStateSnapshot(json, _localIdentity, out NativeVoiceStateSnapshot? snapshot)
+            || snapshot is null)
+        {
+            return;
+        }
+
+        if (snapshot.ConnectionState == VoiceConnectionState.Disconnected)
+        {
+            if (!allowDisconnect)
+            {
+                return;
+            }
+
+            changed = _connectionState != VoiceConnectionState.Disconnected
+                || _activeChannelId is not null
+                || _activeRoomName is not null
+                || _localIdentity is not null
+                || _isTransmitting
+                || _nativeParticipants.Count > 0;
+            _connectionState = VoiceConnectionState.Disconnected;
+            _activeChannelId = null;
+            _activeRoomName = null;
+            _localIdentity = null;
+            _isTransmitting = false;
+            _nativeParticipants = [];
+            shouldStopPolling = true;
+            return;
+        }
+
+        string? nextChannelId = !string.IsNullOrWhiteSpace(snapshot.ChannelId)
+            ? snapshot.ChannelId
+            : _activeChannelId;
+        string? nextRoomName = !string.IsNullOrWhiteSpace(snapshot.RoomName)
+            ? snapshot.RoomName
+            : _activeRoomName;
+        string? nextIdentity = !string.IsNullOrWhiteSpace(snapshot.Identity)
+            ? snapshot.Identity
+            : _localIdentity;
+
+        if (_connectionState != snapshot.ConnectionState
+            || !string.Equals(_activeChannelId, nextChannelId, StringComparison.Ordinal)
+            || !string.Equals(_activeRoomName, nextRoomName, StringComparison.Ordinal)
+            || !string.Equals(_localIdentity, nextIdentity, StringComparison.Ordinal)
+            || _isMuted != snapshot.Muted
+            || _isDeafened != snapshot.Deafened
+            || _isTransmitting != snapshot.Transmitting
+            || !ParticipantsEqual(_nativeParticipants, snapshot.Participants))
+        {
+            _connectionState = snapshot.ConnectionState;
+            _activeChannelId = nextChannelId;
+            _activeRoomName = nextRoomName;
+            _localIdentity = nextIdentity;
+            _isMuted = snapshot.Muted;
+            _isDeafened = snapshot.Deafened;
+            _isTransmitting = snapshot.Transmitting;
+            _nativeParticipants = snapshot.Participants;
+            changed = true;
+        }
+    }
+
+    private (CancellationTokenSource? PreviousCts, Task? PreviousTask) StartPollingLocked()
+    {
+        (CancellationTokenSource? previousCts, Task? previousTask) = DetachPollingLocked();
+        var cts = new CancellationTokenSource();
+        CancellationToken token = cts.Token;
+        _pollCts = cts;
+        _pollTask = Task.Run(() => PollLoopAsync(token), CancellationToken.None);
+        return (previousCts, previousTask);
+    }
+
+    private (CancellationTokenSource? Cts, Task? Task) DetachPollingLocked()
+    {
+        CancellationTokenSource? cts = _pollCts;
+        Task? task = _pollTask;
+        _pollCts = null;
+        _pollTask = null;
+        return (cts, task);
+    }
+
+    private async Task PollLoopAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(_pollInterval);
+            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                bool changed = SyncFromNativeState(cancellationToken, out bool remoteDisconnected);
+                if (changed
+                    && (remoteDisconnected || !cancellationToken.IsCancellationRequested)
+                    && !IsDisposed())
+                {
+                    bool previous = InPollCallback.Value;
+                    InPollCallback.Value = true;
+                    try
+                    {
+                        RaiseStateChanged();
+                    }
+                    finally
+                    {
+                        InPollCallback.Value = previous;
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected on disconnect or Dispose.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Expected if disposed concurrently.
+        }
+    }
+
+    private bool IsDisposed()
+    {
+        lock (_sync)
+        {
+            return _disposed;
+        }
+    }
+
+    private static async Task StopPollingAsync(CancellationTokenSource? cts, Task? task)
+    {
+        if (cts is null && task is null)
+        {
+            return;
+        }
+
+        TryCancel(cts);
+        if (task is not null && !InPollCallback.Value)
+        {
+            try
+            {
+                await task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        if (task is null || task.IsCompleted)
+        {
+            cts?.Dispose();
+        }
+        else if (cts is not null)
+        {
+            _ = task.ContinueWith(
+                static (_, state) => ((CancellationTokenSource)state!).Dispose(),
+                cts,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+    }
+
+    private static void CancelAndDisposeWhenDone(CancellationTokenSource? cts, Task? task)
+    {
+        if (cts is null && task is null)
+        {
+            return;
+        }
+
+        TryCancel(cts);
+        if (task is null || task.IsCompleted)
+        {
+            cts?.Dispose();
+            return;
+        }
+
+        if (cts is not null)
+        {
+            _ = task.ContinueWith(
+                static (_, state) => ((CancellationTokenSource)state!).Dispose(),
+                cts,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+    }
+
+    private static void TryCancel(CancellationTokenSource? cts)
+    {
+        if (cts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private static bool TryParseConnectionState(JsonElement element, out VoiceConnectionState state)
+    {
+        if (element.ValueKind == JsonValueKind.String)
+        {
+            string? value = element.GetString();
+            if (string.Equals(value, "Disconnected", StringComparison.OrdinalIgnoreCase))
+            {
+                state = VoiceConnectionState.Disconnected;
+                return true;
+            }
+
+            if (string.Equals(value, "Connecting", StringComparison.OrdinalIgnoreCase))
+            {
+                state = VoiceConnectionState.Connecting;
+                return true;
+            }
+
+            if (string.Equals(value, "Connected", StringComparison.OrdinalIgnoreCase))
+            {
+                state = VoiceConnectionState.Connected;
+                return true;
+            }
+        }
+        else if (element.ValueKind == JsonValueKind.Object)
+        {
+            if (element.TryGetProperty("Reconnecting", out _))
+            {
+                state = VoiceConnectionState.Reconnecting;
+                return true;
+            }
+
+            if (element.TryGetProperty("Failed", out _))
+            {
+                state = VoiceConnectionState.Disconnected;
+                return true;
+            }
+        }
+
+        state = VoiceConnectionState.Disconnected;
+        return false;
+    }
+
+    private static string? ReadOptionalString(JsonElement obj, string propertyName) =>
+        obj.TryGetProperty(propertyName, out JsonElement element) && element.ValueKind == JsonValueKind.String
+            ? element.GetString()
+            : null;
+
+    private static bool ReadOptionalBool(JsonElement obj, string propertyName) =>
+        obj.TryGetProperty(propertyName, out JsonElement element) && element.ValueKind == JsonValueKind.True;
+
+    private static bool ParticipantsEqual(
+        IReadOnlyList<ParticipantState> left,
+        IReadOnlyList<ParticipantState> right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < left.Count; i++)
+        {
+            if (left[i] != right[i])
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private void UpdateLocalParticipantLocked()
+    {
+        var updated = new ParticipantState[_nativeParticipants.Count];
         for (int i = 0; i < _nativeParticipants.Count; i++)
         {
-            if (_nativeParticipants[i].IsLocal)
-            {
-                ParticipantState local = _nativeParticipants[i];
-                _nativeParticipants[i] = local with
+            ParticipantState current = _nativeParticipants[i];
+            updated[i] = current.IsLocal
+                ? current with
                 {
                     IsMuted = _isMuted,
                     IsDeafened = _isDeafened,
                     IsSpeaking = _isTransmitting && !_isMuted,
-                };
-            }
+                }
+                : current;
         }
+
+        _nativeParticipants = updated;
     }
 
     private void OnFallbackStateChanged(object? sender, EventArgs e) => RaiseStateChanged();
@@ -329,4 +949,14 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private void RaiseStateChanged() => StateChanged?.Invoke(this, EventArgs.Empty);
 
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
+
+    internal sealed record NativeVoiceStateSnapshot(
+        VoiceConnectionState ConnectionState,
+        string? RoomName,
+        string? ChannelId,
+        string? Identity,
+        bool Muted,
+        bool Deafened,
+        bool Transmitting,
+        IReadOnlyList<ParticipantState> Participants);
 }

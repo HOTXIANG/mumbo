@@ -539,6 +539,447 @@ public sealed class MumboCoreTests
             JsonSerializer.Serialize(MumboSessionStore.BuildChannelTreeManaged(cyclic)));
     }
 
+    [Fact]
+    public void NativeVoiceTransport_TryParseStateSnapshot_ParsesRemoteLocalFlagsAndRejectsMalformedJson()
+    {
+        const string validJson = """
+            {
+              "backend": "livekit",
+              "version": "0.1.0",
+              "state": "Connected",
+              "muted": false,
+              "deafened": false,
+              "transmitting": true,
+              "room_name": "mumbo-voice-test",
+              "channel_id": "voice-test",
+              "identity": "alice",
+              "participants": [
+                {
+                  "identity": "alice",
+                  "display_name": "Alice",
+                  "is_muted": false,
+                  "is_speaking": false,
+                  "is_deafened": false,
+                  "audio_level": 0.0
+                },
+                {
+                  "identity": "bob",
+                  "display_name": "Bob",
+                  "is_muted": true,
+                  "is_speaking": true,
+                  "is_deafened": true,
+                  "audio_level": 0.65
+                },
+                {
+                  "identity": "carol",
+                  "display_name": "   ",
+                  "is_muted": false,
+                  "is_speaking": false,
+                  "is_deafened": false
+                },
+                "skip-non-object",
+                {
+                  "display_name": "No Identity"
+                }
+              ]
+            }
+            """;
+
+        Assert.True(NativeVoiceTransport.TryParseStateSnapshot(validJson, "fallback-id", out var snapshot));
+        Assert.NotNull(snapshot);
+        Assert.Equal(VoiceConnectionState.Connected, snapshot.ConnectionState);
+        Assert.Equal("mumbo-voice-test", snapshot.RoomName);
+        Assert.Equal("voice-test", snapshot.ChannelId);
+        Assert.Equal("alice", snapshot.Identity);
+        Assert.True(snapshot.Transmitting);
+        Assert.Equal(3, snapshot.Participants.Count);
+
+        ParticipantState alice = snapshot.Participants.Single(p => p.Identity == "alice");
+        Assert.Equal("Alice", alice.DisplayName);
+        Assert.True(alice.IsLocal);
+        Assert.True(alice.IsSpeaking);
+        Assert.False(alice.IsMuted);
+        Assert.False(alice.IsDeafened);
+
+        ParticipantState bob = snapshot.Participants.Single(p => p.Identity == "bob");
+        Assert.Equal("Bob", bob.DisplayName);
+        Assert.False(bob.IsLocal);
+        Assert.True(bob.IsSpeaking);
+        Assert.True(bob.IsMuted);
+        Assert.True(bob.IsDeafened);
+
+        ParticipantState carol = snapshot.Participants.Single(p => p.Identity == "carol");
+        Assert.Equal("carol", carol.DisplayName);
+        Assert.False(carol.IsLocal);
+
+        Assert.True(NativeVoiceTransport.TryParseStateSnapshot(
+            """{"state":{"Reconnecting":{"attempt":2,"delay_ms":1000}},"participants":[]}""",
+            "alice",
+            out var reconnecting));
+        Assert.Equal(VoiceConnectionState.Reconnecting, reconnecting!.ConnectionState);
+
+        Assert.True(NativeVoiceTransport.TryParseStateSnapshot(
+            """{"state":{"Failed":{"reason":"network dropped"}},"participants":[]}""",
+            "alice",
+            out var failed));
+        Assert.Equal(VoiceConnectionState.Disconnected, failed!.ConnectionState);
+
+        string?[] malformedInputs =
+        [
+            null,
+            "",
+            "   ",
+            "{invalid json",
+            "[]",
+            "\"string\"",
+            "{}",
+            """{"state":123}""",
+            """{"state":"Connected","participants":"not-an-array"}""",
+        ];
+        foreach (string? bad in malformedInputs)
+        {
+            Assert.False(NativeVoiceTransport.TryParseStateSnapshot(bad, "alice", out var badSnapshot));
+            Assert.Null(badSnapshot);
+        }
+    }
+
+    [Fact]
+    public async Task NativeVoiceTransport_PollsStateJson_SyncsRosterHandlesMalformedJsonAndCleansUp()
+    {
+        string currentJson = """
+            {
+              "state": "Connected",
+              "muted": false,
+              "deafened": false,
+              "transmitting": false,
+              "room_name": "mumbo-voice-test",
+              "channel_id": "voice-test",
+              "identity": "alice",
+              "participants": [
+                {"identity": "alice", "display_name": "Alice", "is_muted": false, "is_speaking": false, "is_deafened": false},
+                {"identity": "bob", "display_name": "Bob", "is_muted": false, "is_speaking": false, "is_deafened": false}
+              ]
+            }
+            """;
+        int pollCount = 0;
+        int stateChangedCount = 0;
+        var changedSignal = new SemaphoreSlim(0);
+
+        using var transport = new NativeVoiceTransport(
+            stateJsonProvider: () =>
+            {
+                Interlocked.Increment(ref pollCount);
+                return Volatile.Read(ref currentJson);
+            },
+            pollInterval: TimeSpan.FromMilliseconds(20));
+
+        transport.StateChanged += (_, _) =>
+        {
+            Interlocked.Increment(ref stateChangedCount);
+            changedSignal.Release();
+        };
+
+        var token = new JoinTokenResponse(
+            Url: "ws://127.0.0.1:7880",
+            Token: "fake-jwt",
+            ChannelId: "voice-test",
+            RoomName: "mumbo-voice-test",
+            Identity: "alice",
+            DisplayName: "Alice",
+            ExpiresAt: "2026-12-25T00:00:00Z");
+
+        await transport.ConnectAsync(token);
+        Assert.Equal(2, transport.Participants.Count);
+        Assert.Contains(transport.Participants, p => p.Identity == "alice" && p.IsLocal);
+        Assert.Contains(transport.Participants, p => p.Identity == "bob" && !p.IsLocal);
+        Assert.True(await changedSignal.WaitAsync(TimeSpan.FromSeconds(2)));
+
+        // Unchanged snapshots should not raise duplicate StateChanged notifications.
+        int pollsBeforeUnchanged = Volatile.Read(ref pollCount);
+        int eventsBeforeUnchanged = Volatile.Read(ref stateChangedCount);
+        await WaitUntilAsync(() => Volatile.Read(ref pollCount) >= pollsBeforeUnchanged + 3);
+        Assert.Equal(eventsBeforeUnchanged, Volatile.Read(ref stateChangedCount));
+
+        // Malformed JSON must not crash or overwrite the current roster.
+        Volatile.Write(ref currentJson, "{corrupt-json");
+        int pollsBeforeMalformed = Volatile.Read(ref pollCount);
+        await WaitUntilAsync(() => Volatile.Read(ref pollCount) >= pollsBeforeMalformed + 2);
+        Assert.Equal(2, transport.Participants.Count);
+        Assert.Equal(eventsBeforeUnchanged, Volatile.Read(ref stateChangedCount));
+
+        // Remote speaking flag update and new remote participant join.
+        Volatile.Write(ref currentJson, """
+            {
+              "state": "Connected",
+              "muted": false,
+              "deafened": false,
+              "transmitting": false,
+              "room_name": "mumbo-voice-test",
+              "channel_id": "voice-test",
+              "identity": "alice",
+              "participants": [
+                {"identity": "alice", "display_name": "Alice", "is_muted": false, "is_speaking": false, "is_deafened": false},
+                {"identity": "bob", "display_name": "Bob", "is_muted": false, "is_speaking": true, "is_deafened": false},
+                {"identity": "charlie", "display_name": "Charlie", "is_muted": true, "is_speaking": false, "is_deafened": false}
+              ]
+            }
+            """);
+        Assert.True(await changedSignal.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Equal(3, transport.Participants.Count);
+        Assert.True(transport.Participants.Single(p => p.Identity == "bob").IsSpeaking);
+        Assert.True(transport.Participants.Single(p => p.Identity == "charlie").IsMuted);
+
+        // Disconnect cancels polling and clears remote + local participants promptly.
+        await transport.DisconnectAsync();
+        Assert.Equal(VoiceConnectionState.Disconnected, transport.ConnectionState);
+        Assert.Empty(transport.Participants);
+        int pollsAfterDisconnect = Volatile.Read(ref pollCount);
+        await Task.Delay(80);
+        Assert.Equal(pollsAfterDisconnect, Volatile.Read(ref pollCount));
+
+        // Reconnect and ensure Dispose() stops polling cleanly without deadlocks.
+        await transport.ConnectAsync(token);
+        Assert.Equal(3, transport.Participants.Count);
+        transport.Dispose();
+        transport.Dispose();
+        Assert.Empty(transport.Participants);
+        int pollsAfterDispose = Volatile.Read(ref pollCount);
+        await Task.Delay(80);
+        Assert.Equal(pollsAfterDispose, Volatile.Read(ref pollCount));
+    }
+
+    [Fact]
+    public async Task NativeVoiceTransport_RemoteDisconnectAndReentrantDisposeDoNotDeadlock()
+    {
+        string currentJson = """
+            {
+              "state": "Connected",
+              "room_name": "mumbo-voice-test",
+              "channel_id": "voice-test",
+              "identity": "alice",
+              "participants": [
+                {"identity": "alice", "display_name": "Alice"},
+                {"identity": "bob", "display_name": "Bob"}
+              ]
+            }
+            """;
+        var disconnectedSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var transport = new NativeVoiceTransport(
+            stateJsonProvider: () => Volatile.Read(ref currentJson),
+            pollInterval: TimeSpan.FromMilliseconds(20));
+
+        transport.StateChanged += (_, _) =>
+        {
+            if (transport.ConnectionState == VoiceConnectionState.Disconnected)
+            {
+                disconnectedSignal.TrySetResult();
+                transport.Dispose();
+            }
+        };
+
+        await transport.ConnectAsync(new JoinTokenResponse(
+            Url: "ws://127.0.0.1:7880",
+            Token: "fake-jwt",
+            ChannelId: "voice-test",
+            RoomName: "mumbo-voice-test",
+            Identity: "alice",
+            DisplayName: "Alice",
+            ExpiresAt: "2026-12-25T00:00:00Z"));
+        Assert.Equal(2, transport.Participants.Count);
+
+        Volatile.Write(ref currentJson, """{"state":"Disconnected","participants":[]}""");
+        await disconnectedSignal.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(VoiceConnectionState.Disconnected, transport.ConnectionState);
+        Assert.Empty(transport.Participants);
+    }
+
+    [Fact]
+    public async Task ApiClient_ListPresence_ParsesSnakeCaseAndHandlesEmptyOrNullParticipants()
+    {
+        int mode = 0;
+        var handler = new StubHttpMessageHandler(request =>
+        {
+            Assert.Equal("GET", request.Method.Method);
+            Assert.Equal("/api/v1/presence", request.RequestUri?.AbsolutePath);
+            string body = mode switch
+            {
+                0 => """
+                    {
+                      "participants": [
+                        {
+                          "identity": "bob",
+                          "display_name": "Bob",
+                          "channel_id": "voice-test",
+                          "room_name": "mumbo-voice-test",
+                          "is_muted": true,
+                          "metadata": "desk",
+                          "attributes": {"role": "mod"},
+                          "hidden": false,
+                          "agent": false,
+                          "recorder": false,
+                          "joined_at": "2026-12-24T12:00:00Z"
+                        }
+                      ]
+                    }
+                    """,
+                1 => """{"participants":[]}""",
+                _ => """{"participants":null}""",
+            };
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json"),
+            };
+        });
+
+        using var http = new HttpClient(handler);
+        var client = new MumboApiClient("http://127.0.0.1:8080", http);
+
+        IReadOnlyList<PresenceParticipant> populated = await client.ListPresenceAsync();
+        Assert.Single(populated);
+        Assert.Equal("bob", populated[0].Identity);
+        Assert.Equal("Bob", populated[0].DisplayName);
+        Assert.Equal("voice-test", populated[0].ChannelId);
+        Assert.Equal("mumbo-voice-test", populated[0].RoomName);
+        Assert.True(populated[0].IsMuted);
+        Assert.Equal("desk", populated[0].Metadata);
+        Assert.Equal("mod", populated[0].Attributes!["role"]);
+        Assert.False(populated[0].Hidden);
+        Assert.Equal("2026-12-24T12:00:00Z", populated[0].JoinedAt);
+
+        mode = 1;
+        Assert.Empty(await client.ListPresenceAsync());
+
+        mode = 2;
+        Assert.Empty(await client.ListPresenceAsync());
+    }
+
+    [Fact]
+    public async Task SessionStore_MergesServerPresenceWithLiveRoomPollsSafelyAndCleansUp()
+    {
+        var channels = new List<Channel>
+        {
+            SampleChannel("root", null, "Root", 0),
+            SampleChannel("general", "root", "General", 1),
+            SampleChannel("music", "root", "Music", 2),
+        };
+        int presenceRequests = 0;
+        string presenceJson = """
+            {
+              "participants": [
+                {"identity":"alice","display_name":"Alice","channel_id":"general","room_name":"mumbo-general","is_muted":false,"joined_at":"2026-12-24T12:00:00Z"},
+                {"identity":"bob","display_name":"Bob","channel_id":"general","room_name":"mumbo-general","is_muted":true,"joined_at":"2026-12-24T12:01:00Z"},
+                {"identity":"charlie","display_name":"Charlie","channel_id":"music","room_name":"mumbo-music","is_muted":false,"joined_at":"2026-12-24T12:02:00Z"}
+              ]
+            }
+            """;
+
+        var handler = new StubHttpMessageHandler(request =>
+        {
+            return (request.Method.Method, request.RequestUri?.AbsolutePath) switch
+            {
+                ("GET", "/healthz") => JsonResponse(HttpStatusCode.OK, new HealthResponse("ok")),
+                ("GET", "/api/v1/server") => JsonResponse(
+                    HttpStatusCode.OK,
+                    new ServerInfo("Mumbo", "0.1.0", "1", "ws://127.0.0.1:7880", "root", channels.Count)),
+                ("GET", "/api/v1/channels") => JsonResponse(HttpStatusCode.OK, new ChannelsResponse(channels)),
+                ("GET", "/api/v1/presence") => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        Interlocked.Increment(ref presenceRequests) >= 1 ? Volatile.Read(ref presenceJson) : "{}",
+                        Encoding.UTF8,
+                        "application/json"),
+                },
+                ("POST", "/api/v1/channels/general/token") => JsonResponse(
+                    HttpStatusCode.OK,
+                    new JoinTokenResponse(
+                        Url: "ws://127.0.0.1:7880",
+                        Token: "fake-jwt",
+                        ChannelId: "general",
+                        RoomName: "mumbo-general",
+                        Identity: "alice",
+                        DisplayName: "Alice",
+                        ExpiresAt: "2026-12-25T00:00:00Z")),
+                _ => new HttpResponseMessage(HttpStatusCode.NotFound),
+            };
+        });
+
+        using var http = new HttpClient(handler);
+        var transport = new MockVoiceTransport();
+        using var session = new MumboSessionStore(
+            transport,
+            new InMemoryBookmarkStore(),
+            url => new MumboApiClient(url, http),
+            presencePollInterval: TimeSpan.FromMilliseconds(25));
+
+        var bookmark = new ServerBookmark("dev", "Dev", "http://127.0.0.1:8080", "alice", "Alice");
+        await session.ConnectAsync(bookmark);
+
+        Assert.Equal(3, session.ServerParticipants.Count);
+        Assert.Equal(["alice", "bob"], session.GetParticipantsForChannel("general").Select(p => p.Identity).ToArray());
+        Assert.Equal(["charlie"], session.GetParticipantsForChannel("music").Select(p => p.Identity).ToArray());
+        Assert.True(session.GetParticipantsForChannel("general").Single(p => p.Identity == "alice").IsLocal);
+
+        // When joined to general, live room state overrides server presence for general only.
+        await session.JoinChannelAsync("general");
+        await session.SetPushToTalkActiveAsync(true);
+        Assert.Single(session.GetParticipantsForChannel("general"));
+        Assert.True(session.GetParticipantsForChannel("general")[0].IsSpeaking);
+        Assert.Equal(["charlie"], session.GetParticipantsForChannel("music").Select(p => p.Identity).ToArray());
+
+        // Malformed presence JSON from polling must not crash or wipe existing presence.
+        Volatile.Write(ref presenceJson, "{broken-presence");
+        int countBeforeBroken = Volatile.Read(ref presenceRequests);
+        await WaitUntilAsync(() => Volatile.Read(ref presenceRequests) >= countBeforeBroken + 2);
+        Assert.Equal(3, session.ServerParticipants.Count);
+        Assert.Equal(["charlie"], session.GetParticipantsForChannel("music").Select(p => p.Identity).ToArray());
+
+        // Valid update picked up by background polling.
+        Volatile.Write(ref presenceJson, """
+            {
+              "participants": [
+                {"identity":"charlie","display_name":"Charlie","channel_id":"music","room_name":"mumbo-music","is_muted":false,"joined_at":"2026-12-24T12:02:00Z"},
+                {"identity":"dana","display_name":"Dana","channel_id":"music","room_name":"mumbo-music","is_muted":true,"joined_at":"2026-12-24T12:03:00Z"}
+              ]
+            }
+            """);
+        await WaitUntilAsync(() => session.GetParticipantsForChannel("music").Count == 2);
+        Assert.Equal(["charlie", "dana"], session.GetParticipantsForChannel("music").Select(p => p.Identity).ToArray());
+        Assert.True(session.GetParticipantsForChannel("music").Single(p => p.Identity == "dana").IsMuted);
+
+        // Disconnect clears presence and stops polling promptly.
+        await session.DisconnectAsync();
+        Assert.Empty(session.ServerParticipants);
+        Assert.Empty(session.ParticipantsByChannel);
+        int requestsAfterDisconnect = Volatile.Read(ref presenceRequests);
+        await Task.Delay(90);
+        Assert.Equal(requestsAfterDisconnect, Volatile.Read(ref presenceRequests));
+
+        // Reconnect and verify Dispose() stops polling and clears state.
+        await session.ConnectAsync(bookmark);
+        Assert.Equal(2, session.ServerParticipants.Count);
+        session.Dispose();
+        session.Dispose();
+        Assert.Empty(session.ServerParticipants);
+        Assert.Empty(session.ParticipantsByChannel);
+        int requestsAfterDispose = Volatile.Read(ref presenceRequests);
+        await Task.Delay(90);
+        Assert.Equal(requestsAfterDispose, Volatile.Read(ref presenceRequests));
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> predicate, int timeoutMs = 2000)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (!predicate())
+        {
+            if (DateTime.UtcNow >= deadline)
+            {
+                throw new TimeoutException($"Condition was not met within {timeoutMs} ms.");
+            }
+
+            await Task.Delay(10);
+        }
+    }
+
     private static HttpResponseMessage JsonResponse<T>(HttpStatusCode statusCode, T payload) =>
         new(statusCode)
         {

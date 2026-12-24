@@ -72,6 +72,15 @@ public sealed class MumboApiClient
         return payload.Channels;
     }
 
+    public async Task<IReadOnlyList<PresenceParticipant>> ListPresenceAsync(CancellationToken cancellationToken = default)
+    {
+        using HttpResponseMessage response = await _httpClient.GetAsync(
+            BuildUri("api/v1/presence"), cancellationToken).ConfigureAwait(false);
+        PresenceResponse payload = await ReadJsonOrThrowAsync<PresenceResponse>(response, cancellationToken)
+            .ConfigureAwait(false);
+        return payload.Participants ?? [];
+    }
+
     public async Task<Channel> CreateChannelAsync(
         CreateChannelRequest request,
         CancellationToken cancellationToken = default)

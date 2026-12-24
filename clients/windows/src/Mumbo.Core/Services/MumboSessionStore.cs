@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using Mumbo.Core.Interop;
 using Mumbo.Core.Models;
 
@@ -25,17 +26,29 @@ public interface IBookmarkStore
 /// </summary>
 public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 {
+    internal static readonly TimeSpan DefaultPresencePollInterval = TimeSpan.FromSeconds(5);
+
+    private static readonly AsyncLocal<bool> InPresencePoll = new();
+
+    private readonly object _stateSync = new();
     private readonly IVoiceTransport _transport;
     private readonly IBookmarkStore? _bookmarkStore;
     private readonly Func<string, MumboApiClient> _clientFactory;
+    private readonly TimeSpan _presencePollInterval;
     private readonly List<ServerBookmark> _bookmarks = [];
 
     private MumboApiClient? _apiClient;
+    private CancellationTokenSource? _presencePollCts;
+    private Task? _presencePollTask;
+    private bool _disposed;
     private ServerBookmark? _activeBookmark;
     private ServerInfo? _serverInfo;
     private IReadOnlyList<Channel> _channels = [];
     private IReadOnlyList<ChannelNode> _channelTree = [];
     private IReadOnlyList<FlatChannelEntry> _flatChannels = [];
+    private IReadOnlyList<PresenceParticipant> _serverParticipants = [];
+    private IReadOnlyDictionary<string, IReadOnlyList<ParticipantState>> _participantsByChannel =
+        new Dictionary<string, IReadOnlyList<ParticipantState>>(StringComparer.Ordinal);
     private string _searchQuery = string.Empty;
     private string? _selectedChannelId;
     private long? _latencyMs;
@@ -47,12 +60,19 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     public MumboSessionStore(
         IVoiceTransport transport,
         IBookmarkStore? bookmarkStore = null,
-        Func<string, MumboApiClient>? clientFactory = null)
+        Func<string, MumboApiClient>? clientFactory = null,
+        TimeSpan? presencePollInterval = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _bookmarkStore = bookmarkStore;
         _clientFactory = clientFactory ?? (url => new MumboApiClient(url));
+        TimeSpan resolvedInterval = presencePollInterval ?? DefaultPresencePollInterval;
+        if (resolvedInterval <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(presencePollInterval), "Presence poll interval must be positive.");
+        }
 
+        _presencePollInterval = resolvedInterval;
         _transport.StateChanged += OnTransportStateChanged;
 
         IReadOnlyList<ServerBookmark>? loaded = _bookmarkStore?.Load();
@@ -160,6 +180,43 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     public IReadOnlyList<ParticipantState> Participants => _transport.Participants;
 
+    public IReadOnlyList<PresenceParticipant> ServerParticipants
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _serverParticipants;
+            }
+        }
+    }
+
+    public IReadOnlyDictionary<string, IReadOnlyList<ParticipantState>> ParticipantsByChannel
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _participantsByChannel;
+            }
+        }
+    }
+
+    public IReadOnlyList<ParticipantState> GetParticipantsForChannel(string channelId)
+    {
+        if (string.IsNullOrEmpty(channelId))
+        {
+            return [];
+        }
+
+        lock (_stateSync)
+        {
+            return _participantsByChannel.TryGetValue(channelId, out IReadOnlyList<ParticipantState>? participants)
+                ? participants
+                : [];
+        }
+    }
+
     public void AddOrUpdateBookmark(ServerBookmark bookmark)
     {
         ArgumentNullException.ThrowIfNull(bookmark);
@@ -200,6 +257,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             ServerInfo info = await client.GetServerInfoAsync(cancellationToken).ConfigureAwait(false);
             IReadOnlyList<Channel> channels = await client.ListChannelsAsync(cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<PresenceParticipant>? presence = await TryListPresenceAsync(client, cancellationToken)
+                .ConfigureAwait(false);
 
             _apiClient = client;
             ActiveBookmark = bookmark;
@@ -207,8 +266,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             LatencyMs = stopwatch.ElapsedMilliseconds;
             IsConnected = true;
 
+            ApplyServerParticipants(presence ?? []);
             ApplyChannels(channels);
             SelectedChannelId ??= info.RootChannelId;
+            StartPresencePolling(client);
             PushToast("Connected", $"Connected to {info.Name} ({LatencyMs} ms).", ToastSeverity.Success);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -225,6 +286,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     public async Task DisconnectAsync(CancellationToken cancellationToken = default)
     {
+        await StopPresencePollingAsync().ConfigureAwait(false);
         await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
         _apiClient = null;
         ActiveBookmark = null;
@@ -232,6 +294,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         LatencyMs = null;
         IsConnected = false;
         SelectedChannelId = null;
+        ApplyServerParticipants([]);
         ApplyChannels([]);
         PushToast("Disconnected", "Disconnected from server.", ToastSeverity.Info);
     }
@@ -243,7 +306,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         try
         {
             IReadOnlyList<Channel> channels = await client.ListChannelsAsync(cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<PresenceParticipant>? presence = await TryListPresenceAsync(client, cancellationToken)
+                .ConfigureAwait(false);
             ApplyChannels(channels);
+            if (presence is not null)
+            {
+                ApplyServerParticipants(presence);
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -355,7 +424,125 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     public void Dispose()
     {
+        CancellationTokenSource? pollCts;
+        Task? pollTask;
+        lock (_stateSync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            pollCts = _presencePollCts;
+            pollTask = _presencePollTask;
+            _presencePollCts = null;
+            _presencePollTask = null;
+            _serverParticipants = [];
+            _participantsByChannel = new Dictionary<string, IReadOnlyList<ParticipantState>>(StringComparer.Ordinal);
+        }
+
+        CancelAndDisposeWhenDone(pollCts, pollTask);
         _transport.StateChanged -= OnTransportStateChanged;
+    }
+
+    public async Task RefreshPresenceAsync(CancellationToken cancellationToken = default)
+    {
+        MumboApiClient client = RequireClient();
+        IReadOnlyList<PresenceParticipant>? presence = await TryListPresenceAsync(client, cancellationToken)
+            .ConfigureAwait(false);
+        if (presence is not null && ReferenceEquals(_apiClient, client))
+        {
+            ApplyServerParticipants(presence);
+        }
+    }
+
+    /// <summary>
+    /// Merges server-wide channel presence with live active-room participant state,
+    /// matching <c>clients/apple/Sources/MumboCore/MumboSessionStore.swift</c>.
+    /// </summary>
+    internal static IReadOnlyDictionary<string, IReadOnlyList<ParticipantState>> MergeParticipantsByChannel(
+        IReadOnlyList<PresenceParticipant> serverParticipants,
+        IReadOnlyList<ParticipantState> liveParticipants,
+        VoiceConnectionState voiceState,
+        string? activeChannelId,
+        string? localIdentity)
+    {
+        ArgumentNullException.ThrowIfNull(serverParticipants);
+        ArgumentNullException.ThrowIfNull(liveParticipants);
+
+        bool hasLiveRoom = voiceState == VoiceConnectionState.Connected
+            && !string.IsNullOrWhiteSpace(activeChannelId);
+
+        var grouped = new Dictionary<string, Dictionary<string, ParticipantState>>(StringComparer.Ordinal);
+
+        foreach (PresenceParticipant participant in serverParticipants)
+        {
+            if (string.IsNullOrWhiteSpace(participant.ChannelId)
+                || string.IsNullOrWhiteSpace(participant.Identity))
+            {
+                continue;
+            }
+
+            if (hasLiveRoom && string.Equals(participant.ChannelId, activeChannelId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (!grouped.TryGetValue(participant.ChannelId, out Dictionary<string, ParticipantState>? bucket))
+            {
+                bucket = new Dictionary<string, ParticipantState>(StringComparer.Ordinal);
+                grouped[participant.ChannelId] = bucket;
+            }
+
+            bool isLocal = !string.IsNullOrWhiteSpace(localIdentity)
+                && string.Equals(participant.Identity, localIdentity, StringComparison.Ordinal);
+            bucket[participant.Identity] = new ParticipantState(
+                Identity: participant.Identity,
+                DisplayName: string.IsNullOrWhiteSpace(participant.DisplayName)
+                    ? participant.Identity
+                    : participant.DisplayName,
+                IsSpeaking: false,
+                IsMuted: participant.IsMuted,
+                IsDeafened: false,
+                IsLocal: isLocal);
+        }
+
+        if (hasLiveRoom && activeChannelId is not null)
+        {
+            var bucket = new Dictionary<string, ParticipantState>(StringComparer.Ordinal);
+            foreach (ParticipantState participant in liveParticipants)
+            {
+                if (string.IsNullOrWhiteSpace(participant.Identity))
+                {
+                    continue;
+                }
+
+                bool isLocal = participant.IsLocal
+                    || (!string.IsNullOrWhiteSpace(localIdentity)
+                        && string.Equals(participant.Identity, localIdentity, StringComparison.Ordinal));
+                bucket[participant.Identity] = participant with
+                {
+                    DisplayName = string.IsNullOrWhiteSpace(participant.DisplayName)
+                        ? participant.Identity
+                        : participant.DisplayName,
+                    IsLocal = isLocal,
+                };
+            }
+
+            grouped[activeChannelId] = bucket;
+        }
+
+        var result = new Dictionary<string, IReadOnlyList<ParticipantState>>(grouped.Count, StringComparer.Ordinal);
+        foreach ((string channelId, Dictionary<string, ParticipantState> bucket) in grouped)
+        {
+            result[channelId] = bucket.Values
+                .OrderBy(p => p.DisplayName, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(p => p.Identity, StringComparer.Ordinal)
+                .ToArray();
+        }
+
+        return result;
     }
 
     private void ApplyChannels(IReadOnlyList<Channel> channels)
@@ -564,12 +751,306 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     private void OnTransportStateChanged(object? sender, EventArgs e)
     {
+        RebuildParticipantsByChannel();
         OnPropertyChanged(nameof(VoiceState));
         OnPropertyChanged(nameof(ActiveChannelId));
         OnPropertyChanged(nameof(IsMuted));
         OnPropertyChanged(nameof(IsDeafened));
         OnPropertyChanged(nameof(IsTransmitting));
         OnPropertyChanged(nameof(Participants));
+    }
+
+    private void ApplyServerParticipants(IReadOnlyList<PresenceParticipant> participants)
+    {
+        bool serverChanged;
+        lock (_stateSync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            serverChanged = !PresenceListsEqual(_serverParticipants, participants);
+            if (serverChanged)
+            {
+                _serverParticipants = participants.ToArray();
+            }
+        }
+
+        if (serverChanged)
+        {
+            OnPropertyChanged(nameof(ServerParticipants));
+        }
+
+        RebuildParticipantsByChannel();
+    }
+
+    private void RebuildParticipantsByChannel()
+    {
+        IReadOnlyList<PresenceParticipant> serverSnapshot;
+        string? localIdentity;
+        lock (_stateSync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            serverSnapshot = _serverParticipants;
+            localIdentity = _activeBookmark?.Identity;
+        }
+
+        IReadOnlyDictionary<string, IReadOnlyList<ParticipantState>> merged = MergeParticipantsByChannel(
+            serverSnapshot,
+            _transport.Participants,
+            _transport.ConnectionState,
+            _transport.ActiveChannelId,
+            localIdentity);
+
+        bool changed;
+        lock (_stateSync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            changed = !ParticipantDictionariesEqual(_participantsByChannel, merged);
+            if (changed)
+            {
+                _participantsByChannel = merged;
+            }
+        }
+
+        if (changed)
+        {
+            OnPropertyChanged(nameof(ParticipantsByChannel));
+        }
+    }
+
+    private void StartPresencePolling(MumboApiClient client)
+    {
+        CancellationTokenSource? previousCts;
+        Task? previousTask;
+        lock (_stateSync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            previousCts = _presencePollCts;
+            previousTask = _presencePollTask;
+            var cts = new CancellationTokenSource();
+            CancellationToken token = cts.Token;
+            _presencePollCts = cts;
+            _presencePollTask = Task.Run(() => PollPresenceLoopAsync(client, token), CancellationToken.None);
+        }
+
+        CancelAndDisposeWhenDone(previousCts, previousTask);
+    }
+
+    private async Task StopPresencePollingAsync()
+    {
+        CancellationTokenSource? cts;
+        Task? task;
+        lock (_stateSync)
+        {
+            cts = _presencePollCts;
+            task = _presencePollTask;
+            _presencePollCts = null;
+            _presencePollTask = null;
+        }
+
+        TryCancel(cts);
+        if (task is not null && !InPresencePoll.Value)
+        {
+            try
+            {
+                await task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        if (task is null || task.IsCompleted)
+        {
+            cts?.Dispose();
+        }
+        else if (cts is not null)
+        {
+            _ = task.ContinueWith(
+                static (_, state) => ((CancellationTokenSource)state!).Dispose(),
+                cts,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+    }
+
+    private async Task PollPresenceLoopAsync(MumboApiClient client, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(_presencePollInterval);
+            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (cancellationToken.IsCancellationRequested || IsDisposed() || !ReferenceEquals(_apiClient, client))
+                {
+                    break;
+                }
+
+                IReadOnlyList<PresenceParticipant>? presence = await TryListPresenceAsync(client, cancellationToken)
+                    .ConfigureAwait(false);
+                if (presence is null
+                    || cancellationToken.IsCancellationRequested
+                    || IsDisposed()
+                    || !ReferenceEquals(_apiClient, client))
+                {
+                    continue;
+                }
+
+                bool previous = InPresencePoll.Value;
+                InPresencePoll.Value = true;
+                try
+                {
+                    ApplyServerParticipants(presence);
+                }
+                finally
+                {
+                    InPresencePoll.Value = previous;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected on disconnect or Dispose.
+        }
+        catch (ObjectDisposedException)
+        {
+            // Expected if disposed concurrently.
+        }
+    }
+
+    private static async Task<IReadOnlyList<PresenceParticipant>?> TryListPresenceAsync(
+        MumboApiClient client,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await client.ListPresenceAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is MumboApiException or HttpRequestException or JsonException or InvalidOperationException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    private bool IsDisposed()
+    {
+        lock (_stateSync)
+        {
+            return _disposed;
+        }
+    }
+
+    private static void CancelAndDisposeWhenDone(CancellationTokenSource? cts, Task? task)
+    {
+        if (cts is null && task is null)
+        {
+            return;
+        }
+
+        TryCancel(cts);
+        if (task is null || task.IsCompleted)
+        {
+            cts?.Dispose();
+            return;
+        }
+
+        if (cts is not null)
+        {
+            _ = task.ContinueWith(
+                static (_, state) => ((CancellationTokenSource)state!).Dispose(),
+                cts,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+    }
+
+    private static void TryCancel(CancellationTokenSource? cts)
+    {
+        if (cts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private static bool PresenceListsEqual(
+        IReadOnlyList<PresenceParticipant> left,
+        IReadOnlyList<PresenceParticipant> right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < left.Count; i++)
+        {
+            if (left[i].Identity != right[i].Identity
+                || left[i].DisplayName != right[i].DisplayName
+                || left[i].ChannelId != right[i].ChannelId
+                || left[i].RoomName != right[i].RoomName
+                || left[i].IsMuted != right[i].IsMuted
+                || left[i].JoinedAt != right[i].JoinedAt)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool ParticipantDictionariesEqual(
+        IReadOnlyDictionary<string, IReadOnlyList<ParticipantState>> left,
+        IReadOnlyDictionary<string, IReadOnlyList<ParticipantState>> right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        foreach ((string key, IReadOnlyList<ParticipantState> leftItems) in left)
+        {
+            if (!right.TryGetValue(key, out IReadOnlyList<ParticipantState>? rightItems)
+                || leftItems.Count != rightItems.Count)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < leftItems.Count; i++)
+            {
+                if (leftItems[i] != rightItems[i])
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     private bool SetProperty<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)
