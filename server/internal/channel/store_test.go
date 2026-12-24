@@ -146,3 +146,29 @@ func TestStoreConcurrentAccess(t *testing.T) {
 		t.Fatalf("expected %d channels, got %d", workers+1, got)
 	}
 }
+
+func TestStoreReset(t *testing.T) {
+	store := NewStore()
+	if _, err := store.Create(CreateRequest{Name: "General"}); err != nil {
+		t.Fatalf("Create General: %v", err)
+	}
+	if _, err := store.Create(CreateRequest{Name: "Music"}); err != nil {
+		t.Fatalf("Create Music: %v", err)
+	}
+	if store.Count() != 3 {
+		t.Fatalf("expected 3 channels before reset, got %d", store.Count())
+	}
+
+	store.Reset()
+
+	if store.Count() != 1 {
+		t.Fatalf("expected 1 channel after reset, got %d", store.Count())
+	}
+	root, err := store.Get(RootChannelID)
+	if err != nil {
+		t.Fatalf("Get(root) after reset: %v", err)
+	}
+	if root.RoomName() != "mumbo-root" {
+		t.Fatalf("expected room mumbo-root, got %q", root.RoomName())
+	}
+}

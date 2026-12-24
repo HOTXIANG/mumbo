@@ -7,7 +7,19 @@ LIVEKIT_SRC_DIR="${LIVEKIT_SRC_DIR:-/Users/hotxiang/Coding/livekit}"
 
 if [[ -d "${LIVEKIT_SRC_DIR}/cmd/server" ]]; then
   echo "Starting LiveKit SFU from source: ${LIVEKIT_SRC_DIR}"
+  has_config=0
+  for arg in "$@"; do
+    case "${arg}" in
+      --config|--config=*)
+        has_config=1
+        break
+        ;;
+    esac
+  done
   cd "${LIVEKIT_SRC_DIR}"
+  if [[ "${has_config}" -eq 0 && -f "${REPO_ROOT}/deploy/livekit.local.yaml" ]]; then
+    exec go run ./cmd/server --dev --config "${REPO_ROOT}/deploy/livekit.local.yaml" "$@"
+  fi
   exec go run ./cmd/server --dev "$@"
 fi
 

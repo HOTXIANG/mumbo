@@ -4,8 +4,12 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+
+pub mod mcp;
+pub mod mcp_http;
 
 /// Response payload from `GET /healthz`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +26,8 @@ pub struct ServerInfo {
     pub livekit_url: String,
     pub root_channel_id: String,
     pub channel_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_endpoint: Option<String>,
 }
 
 /// Channel model matching `protocol/openapi.yaml`.
@@ -79,6 +85,23 @@ pub struct JoinTokenResponse {
     pub identity: String,
     pub display_name: String,
     pub expires_at: String,
+}
+
+/// Active participant entry from `GET /api/v1/presence`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceParticipant {
+    pub identity: String,
+    pub display_name: String,
+    pub channel_id: String,
+    pub room_name: String,
+    pub is_muted: bool,
+    pub joined_at: String,
+}
+
+/// Response payload from `GET /api/v1/presence`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceResponse {
+    pub participants: Vec<PresenceParticipant>,
 }
 
 /// Error detail inside [`ApiErrorEnvelope`].
@@ -215,6 +238,35 @@ pub mod ffi {
         into_raw_json(&tree)
     }
 
+    /// Parses a JSON [`ChannelsResponse`] string, builds the hierarchical tree,
+    /// flattens it in pre-order traversal with depth information, and returns a
+    /// heap-allocated JSON array of [`FlatChannelEntry`] objects.
+    ///
+    /// Returns null on invalid UTF-8 or malformed JSON. Free non-null results
+    /// with [`mumbo_core_free_string`].
+    ///
+    /// # Safety
+    ///
+    /// `channels_response_json` must be either null or a valid pointer to a
+    /// NUL-terminated UTF-8 C string for the duration of the call.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_flatten_channel_tree_json(
+        channels_response_json: *const c_char,
+    ) -> *mut c_char {
+        if channels_response_json.is_null() {
+            return std::ptr::null_mut();
+        }
+        let Ok(raw) = CStr::from_ptr(channels_response_json).to_str() else {
+            return std::ptr::null_mut();
+        };
+        let Ok(payload) = serde_json::from_str::<ChannelsResponse>(raw) else {
+            return std::ptr::null_mut();
+        };
+        let tree = build_channel_tree(&payload.channels);
+        let flat = flatten_channel_tree(&tree);
+        into_raw_json(&flat)
+    }
+
     /// Frees a string previously returned by a `mumbo_core_*` function.
     ///
     /// # Safety
@@ -225,6 +277,82 @@ pub mod ffi {
     pub unsafe extern "C" fn mumbo_core_free_string(ptr: *mut c_char) {
         if !ptr.is_null() {
             drop(CString::from_raw(ptr));
+        }
+    }
+
+    /// Opaque handle owning a thread-safe [`mcp::ClientMcpServer`] instance.
+    pub struct ClientMcpHandle(Mutex<mcp::ClientMcpServer>);
+
+    /// Creates a new client MCP debug bridge handle for the given platform label.
+    ///
+    /// Returns a heap-allocated handle that must be destroyed with
+    /// [`mumbo_core_mcp_destroy`].
+    ///
+    /// # Safety
+    ///
+    /// `platform` must be either null (defaults to `"desktop"`) or a valid
+    /// pointer to a NUL-terminated UTF-8 C string for the duration of the call.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_mcp_create(
+        platform: *const c_char,
+    ) -> *mut ClientMcpHandle {
+        let label = if platform.is_null() {
+            "desktop"
+        } else {
+            match CStr::from_ptr(platform).to_str() {
+                Ok(s) if !s.trim().is_empty() => s.trim(),
+                _ => "desktop",
+            }
+        };
+        let handle = Box::new(ClientMcpHandle(Mutex::new(mcp::ClientMcpServer::new(
+            label,
+        ))));
+        Box::into_raw(handle)
+    }
+
+    /// Dispatches a JSON-RPC 2.0 MCP request string against `handle`.
+    ///
+    /// Returns null for null pointers, invalid UTF-8, or JSON-RPC notifications
+    /// that require no reply. Free non-null results with [`mumbo_core_free_string`].
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be null or a live pointer returned by [`mumbo_core_mcp_create`].
+    /// `request_json` must be null or a valid pointer to a NUL-terminated UTF-8
+    /// C string for the duration of the call.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_mcp_handle_json(
+        handle: *mut ClientMcpHandle,
+        request_json: *const c_char,
+    ) -> *mut c_char {
+        if handle.is_null() || request_json.is_null() {
+            return std::ptr::null_mut();
+        }
+        let Ok(raw) = CStr::from_ptr(request_json).to_str() else {
+            return std::ptr::null_mut();
+        };
+        let Ok(mut guard) = (*handle).0.lock() else {
+            return std::ptr::null_mut();
+        };
+        let Some(response) = guard.handle_json(raw) else {
+            return std::ptr::null_mut();
+        };
+        match CString::new(response) {
+            Ok(cstr) => cstr.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }
+
+    /// Destroys a handle previously returned by [`mumbo_core_mcp_create`].
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be null or a valid pointer returned by
+    /// [`mumbo_core_mcp_create`], and must not be destroyed more than once.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_mcp_destroy(handle: *mut ClientMcpHandle) {
+        if !handle.is_null() {
+            drop(Box::from_raw(handle));
         }
     }
 }
@@ -273,6 +401,32 @@ mod tests {
             serde_json::from_str(token_json).expect("valid JoinTokenResponse");
         assert_eq!(token.room_name, "mumbo-root");
         assert_eq!(token.identity, "alice");
+
+        let presence_json = r#"{
+            "participants": [
+                {
+                    "identity": "alice",
+                    "display_name": "Alice",
+                    "channel_id": "root",
+                    "room_name": "mumbo-root",
+                    "is_muted": false,
+                    "joined_at": "2026-12-24T12:00:00Z"
+                }
+            ]
+        }"#;
+        let presence: PresenceResponse =
+            serde_json::from_str(presence_json).expect("valid PresenceResponse");
+        assert_eq!(presence.participants.len(), 1);
+        assert_eq!(presence.participants[0].identity, "alice");
+        assert_eq!(presence.participants[0].display_name, "Alice");
+        assert_eq!(presence.participants[0].channel_id, "root");
+        assert_eq!(presence.participants[0].room_name, "mumbo-root");
+        assert!(!presence.participants[0].is_muted);
+        assert_eq!(presence.participants[0].joined_at, "2026-12-24T12:00:00Z");
+
+        let empty_presence: PresenceResponse =
+            serde_json::from_str(r#"{"participants":[]}"#).expect("valid empty PresenceResponse");
+        assert!(empty_presence.participants.is_empty());
     }
 
     #[test]
@@ -339,6 +493,69 @@ mod tests {
 
             let version = CStr::from_ptr(ffi::mumbo_core_version()).to_str().unwrap();
             assert_eq!(version, "0.1.0");
+
+            assert!(ffi::mumbo_core_flatten_channel_tree_json(std::ptr::null()).is_null());
+            let bad_json = CString::new("{invalid").unwrap();
+            assert!(ffi::mumbo_core_flatten_channel_tree_json(bad_json.as_ptr()).is_null());
+
+            let flat_ptr = ffi::mumbo_core_flatten_channel_tree_json(input.as_ptr());
+            assert!(!flat_ptr.is_null());
+            let flat_str = CStr::from_ptr(flat_ptr).to_str().unwrap().to_owned();
+            ffi::mumbo_core_free_string(flat_ptr);
+
+            let flat_entries: Vec<FlatChannelEntry> = serde_json::from_str(&flat_str).unwrap();
+            assert_eq!(flat_entries.len(), 2);
+            assert_eq!(flat_entries[0].channel.id, "root");
+            assert_eq!(flat_entries[0].depth, 0);
+            assert_eq!(flat_entries[1].channel.id, "general");
+            assert_eq!(flat_entries[1].depth, 1);
         }
+    }
+
+    #[test]
+    fn ffi_mcp_handle_roundtrip_and_null_safety() {
+        unsafe {
+            assert!(
+                ffi::mumbo_core_mcp_handle_json(std::ptr::null_mut(), std::ptr::null()).is_null()
+            );
+            ffi::mumbo_core_mcp_destroy(std::ptr::null_mut());
+
+            let platform = CString::new("windows").unwrap();
+            let handle = ffi::mumbo_core_mcp_create(platform.as_ptr());
+            assert!(!handle.is_null());
+
+            // Notification returns null.
+            let notif =
+                CString::new(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).unwrap();
+            assert!(ffi::mumbo_core_mcp_handle_json(handle, notif.as_ptr()).is_null());
+
+            // Request returns JSON-RPC response containing platform label.
+            let req = CString::new(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"client_get_state","arguments":{}}}"#,
+            )
+            .unwrap();
+            let out_ptr = ffi::mumbo_core_mcp_handle_json(handle, req.as_ptr());
+            assert!(!out_ptr.is_null());
+            let out_str = CStr::from_ptr(out_ptr).to_str().unwrap().to_owned();
+            ffi::mumbo_core_free_string(out_ptr);
+            assert!(out_str.contains("windows"));
+
+            ffi::mumbo_core_mcp_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn deserializes_server_info_with_optional_mcp_endpoint() {
+        let with_mcp = r#"{
+            "name": "Mumbo",
+            "version": "0.1.0",
+            "protocol_version": "1",
+            "livekit_url": "ws://localhost:7880",
+            "root_channel_id": "root",
+            "channel_count": 1,
+            "mcp_endpoint": "/mcp"
+        }"#;
+        let info: ServerInfo = serde_json::from_str(with_mcp).expect("valid ServerInfo with mcp");
+        assert_eq!(info.mcp_endpoint.as_deref(), Some("/mcp"));
     }
 }

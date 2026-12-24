@@ -8,11 +8,14 @@ See [../../docs/architecture/neomumble-ui-migration.md](../../docs/architecture/
 
 - `Sources/MumboCore/`:
   - `Models.swift` — DTOs aligned 1:1 with `protocol/openapi.yaml` (`MumboServerInfo`, `MumboChannel`, `JoinTokenResponse`, `PresenceResponse`, `PresenceParticipant`, `MumboChannelNode.buildTree`, `MumboChannelNode.filter`), plus client models (`MumboServerBookmark`, `MumboRecentServer`, `MumboAudioDevice`, `MumboChatMessage`, `MumboToast`, `MumboTransmitMode`).
-  - `MumboAPIClient.swift` — `URLSession` `async`/`await` REST client including `fetchPresence()`.
+  - `MumboAPIClient.swift` — `URLSession` `async`/`await` REST client including `fetchPresence()` and structured error envelope decoding.
   - `VoiceTransport.swift` — Protocol abstraction boundary (audio level metering, input/output devices, per-user volume/local mute, Data Channel chat, `onStateChange`) for `livekit/client-sdk-swift`, plus `MockVoiceTransport` for offline tests & SwiftUI previews.
   - `MumboSessionStore.swift` — `@MainActor ObservableObject` managing server connection (auto-joining root by default), bookmarks & recent servers persistence, channel CRUD, presence polling + live LiveKit participant merging, mute/deafen/PTT controls, device switching, per-user volume/local mute, channel chat, and toast notifications.
+  - `MumboSessionController.swift` — `@MainActor` session controller decoupling UI and MCP tooling from concrete voice transports.
+  - `MCPProtocol.swift`, `MumboClientMCPServer.swift`, `MCPHTTPBridge.swift` — Native Swift MCP (`2025-03-26`) debug bridge and `Network.framework` loopback-only Streamable HTTP server.
 - `Sources/MumboLiveKit/`:
   - `LiveKitVoiceTransport.swift` — `VoiceTransport` implementation backed by `livekit/client-sdk-swift` v2 (`LiveKit.Room` + `RoomDelegate`, `AudioManager.shared` macOS device switching, ~80ms level metering, reliable Data Channel chat on topic `mumbo.chat`).
+- `Sources/MumboAppleMCP/` — Standalone CLI supporting `--stdio`, `--http <port>`, and `--server-url <url>`.
 - `Sources/MumboUI/`:
   - `Resources/` — Bundled NeoMumble glass logo PNGs loaded via `Bundle.module` (with SF Symbol fallback).
   - `PlatformTypes.swift` & `PlatformHaptics.swift` — Cross-platform helpers, haptics, `MumboLogoView`, NeoMumble channel layout metrics, and cross-SDK safe Liquid Glass / Material modifiers.

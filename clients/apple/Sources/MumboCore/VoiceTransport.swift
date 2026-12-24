@@ -77,6 +77,8 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var disconnectCallCount: Int = 0
     public private(set) var participantVolumes: [String: Double] = [:]
     public private(set) var locallyMutedParticipantIDs: Set<String> = []
+    public private(set) var participantVolumesAtLastConnect: [String: Double] = [:]
+    public private(set) var locallyMutedParticipantIDsAtLastConnect: Set<String> = []
     public private(set) var sentChatMessages: [String] = []
 
     public init(participants: [MumboParticipant] = []) {
@@ -85,6 +87,8 @@ public final class MockVoiceTransport: VoiceTransport {
 
     public func connect(using joinToken: JoinTokenResponse) async throws {
         connectCallCount += 1
+        participantVolumesAtLastConnect = participantVolumes
+        locallyMutedParticipantIDsAtLastConnect = locallyMutedParticipantIDs
         connectionState = .connecting(roomName: joinToken.roomName)
         lastJoinToken = joinToken
         connectionState = .connected(roomName: joinToken.roomName)
@@ -94,6 +98,8 @@ public final class MockVoiceTransport: VoiceTransport {
         disconnectCallCount += 1
         lastJoinToken = nil
         localAudioLevel = 0.0
+        participantVolumes.removeAll()
+        locallyMutedParticipantIDs.removeAll()
         connectionState = .disconnected
     }
 

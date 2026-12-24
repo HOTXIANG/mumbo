@@ -23,8 +23,12 @@ tags:
     description: Hierarchical channel tree management
   - name: tokens
     description: LiveKit room join token minting
+  - name: presence
+    description: Live participant presence across channels
   - name: webhooks
     description: Inbound LiveKit webhook events
+  - name: mcp
+    description: AI-native Model Context Protocol (MCP) Streamable HTTP endpoint
 
 paths:
   /healthz:
@@ -63,6 +67,7 @@ paths:
                 livekit_url: ws://localhost:7880
                 root_channel_id: root
                 channel_count: 1
+                mcp_endpoint: /mcp
 
   /api/v1/channels:
     get:
@@ -210,12 +215,43 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Channel has reached its configured max_users capacity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "500":
           description: Token minting failed
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/presence:
+    get:
+      tags: [presence]
+      operationId: listPresence
+      summary: List active participants
+      description: |
+        Returns all active participants across channels, sorted deterministically by
+        (channel_id, lowercase display_name, identity). Always returns a JSON array
+        (empty `[]` when no participants are connected).
+      responses:
+        "200":
+          description: Active participants list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PresenceResponse"
+              example:
+                participants:
+                  - identity: alice
+                    display_name: Alice
+                    channel_id: root
+                    room_name: mumbo-root
+                    is_muted: false
+                    joined_at: "2026-12-24T12:00:00Z"
 
   /api/v1/webhooks/livekit:
     post:
@@ -261,6 +297,91 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /mcp:
+    post:
+      tags: [mcp]
+      operationId: handleMCPRequest
+      summary: Model Context Protocol (MCP) Streamable HTTP endpoint
+      description: |
+        Accepts JSON-RPC 2.0 MCP requests, notifications, and batches (protocol version
+        `2025-03-26`). See `protocol/mcp.yaml` for the full tool, resource, and prompt
+        catalog. Rejects non-loopback `Origin` headers with `403` and enforces
+        `Authorization: Bearer <MUMBO_MCP_AUTH_TOKEN>` when configured.
+      parameters:
+        - name: Mcp-Session-Id
+          in: header
+          required: false
+          description: Optional MCP session identifier echoed back in responses.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: "#/components/schemas/JsonRpcRequest"
+                - type: array
+                  items:
+                    $ref: "#/components/schemas/JsonRpcRequest"
+      responses:
+        "200":
+          description: JSON-RPC 2.0 response or batch response
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/JsonRpcResponse"
+                  - type: array
+                    items:
+                      $ref: "#/components/schemas/JsonRpcResponse"
+        "202":
+          description: JSON-RPC 2.0 notification accepted with no response body
+        "400":
+          description: Invalid request body or JSON
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid bearer token when MUMBO_MCP_AUTH_TOKEN is set
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Disallowed Origin header
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      tags: [mcp]
+      operationId: deleteMCPSession
+      summary: Close an MCP Streamable HTTP session
+      parameters:
+        - name: Mcp-Session-Id
+          in: header
+          required: false
+          description: Optional MCP session identifier to close.
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Session closed
+        "401":
+          description: Missing or invalid bearer token when MUMBO_MCP_AUTH_TOKEN is set
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Disallowed Origin header
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
 components:
   schemas:
     HealthResponse:
@@ -297,6 +418,9 @@ components:
         channel_count:
           type: integer
           minimum: 1
+        mcp_endpoint:
+          type: string
+          description: Optional path to the Streamable HTTP MCP endpoint (e.g. `/mcp`) when enabled
 
     Channel:
       type: object
@@ -415,6 +539,41 @@ components:
           type: string
           format: date-time
 
+    PresenceParticipant:
+      type: object
+      additionalProperties: false
+      required:
+        - identity
+        - display_name
+        - channel_id
+        - room_name
+        - is_muted
+        - joined_at
+      properties:
+        identity:
+          type: string
+        display_name:
+          type: string
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        is_muted:
+          type: boolean
+        joined_at:
+          type: string
+          format: date-time
+
+    PresenceResponse:
+      type: object
+      additionalProperties: false
+      required: [participants]
+      properties:
+        participants:
+          type: array
+          items:
+            $ref: "#/components/schemas/PresenceParticipant"
+
     LiveKitWebhookEvent:
       type: object
       properties:
@@ -457,3 +616,47 @@ components:
       properties:
         error:
           $ref: "#/components/schemas/ErrorDetail"
+
+    JsonRpcRequest:
+      type: object
+      required: [jsonrpc, method]
+      properties:
+        jsonrpc:
+          type: string
+          const: "2.0"
+        id:
+          oneOf:
+            - type: string
+            - type: number
+            - type: "null"
+        method:
+          type: string
+        params:
+          type: object
+          additionalProperties: true
+
+    JsonRpcError:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: integer
+        message:
+          type: string
+        data: {}
+
+    JsonRpcResponse:
+      type: object
+      required: [jsonrpc]
+      properties:
+        jsonrpc:
+          type: string
+          const: "2.0"
+        id:
+          oneOf:
+            - type: string
+            - type: number
+            - type: "null"
+        result: {}
+        error:
+          $ref: "#/components/schemas/JsonRpcError"

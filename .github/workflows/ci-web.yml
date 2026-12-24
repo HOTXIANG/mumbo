@@ -1,16 +1,7 @@
 name: CI Web
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "clients/web/**"
-      - ".github/workflows/ci-web.yml"
-  pull_request:
-    branches: [main]
-    paths:
-      - "clients/web/**"
-      - ".github/workflows/ci-web.yml"
+  workflow_call:
   workflow_dispatch:
 
 permissions:

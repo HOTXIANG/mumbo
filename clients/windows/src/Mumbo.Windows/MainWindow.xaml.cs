@@ -1,0 +1,346 @@
+using System.ComponentModel;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Mumbo.Core.Interop;
+using Mumbo.Core.Models;
+using Mumbo.Core.Services;
+using Mumbo.Windows.Services;
+using WinRT.Interop;
+
+namespace Mumbo.Windows;
+
+/// <summary>
+/// Primary WinUI 3 window hosting the hierarchical channel tree, server connection
+/// panel, participant list, and bottom audio control bar.
+/// </summary>
+public sealed partial class MainWindow : Window
+{
+    private readonly MumboSessionStore _session;
+    private readonly Win32HotKeyService _hotKeyService = new();
+
+    public MainWindow(MumboSessionStore session)
+    {
+        _session = session ?? throw new ArgumentNullException(nameof(session));
+        InitializeComponent();
+
+        SystemBackdrop = new MicaBackdrop();
+        LoadCoreVersionBadge();
+        SeedBookmarkInputs();
+        RegisterDefaultPttHotKey();
+
+        _session.PropertyChanged += OnSessionPropertyChanged;
+        Closed += MainWindow_Closed;
+        UpdateUi();
+    }
+
+    private void LoadCoreVersionBadge()
+    {
+        try
+        {
+            string version = MumboCoreNative.GetVersion();
+            CoreVersionText.Text = $"core v{version}";
+        }
+        catch (DllNotFoundException)
+        {
+            CoreVersionText.Text = "core DLL not found";
+        }
+    }
+
+    private void SeedBookmarkInputs()
+    {
+        ServerBookmark bookmark = _session.Bookmarks.FirstOrDefault() ?? ServerBookmark.CreateDefault();
+        ServerUrlBox.Text = bookmark.BaseUrl;
+        IdentityBox.Text = bookmark.Identity;
+        DisplayNameBox.Text = bookmark.DisplayName;
+    }
+
+    private void RegisterDefaultPttHotKey()
+    {
+        nint hwnd = WindowNative.GetWindowHandle(this);
+        _hotKeyService.Register(hwnd, GlobalHotkeyConfig.DefaultPtt());
+    }
+
+    private void MainWindow_Closed(object sender, WindowEventArgs args)
+    {
+        _session.PropertyChanged -= OnSessionPropertyChanged;
+        _hotKeyService.Dispose();
+    }
+
+    private void OnSessionPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        DispatcherQueue.TryEnqueue(UpdateUi);
+    }
+
+    private void UpdateUi()
+    {
+        bool connected = _session.IsConnected;
+        WelcomePanel.Visibility = connected ? Visibility.Collapsed : Visibility.Visible;
+        DetailsPanel.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
+        DisconnectButton.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
+        RefreshButton.IsEnabled = connected && !_session.IsBusy;
+        NewChannelButton.IsEnabled = connected && !_session.IsBusy;
+        LeaveChannelButton.IsEnabled = _session.VoiceState != VoiceConnectionState.Disconnected;
+
+        ConnectionStatusText.Text = connected && _session.ServerInfo is not null
+            ? $"{_session.ServerInfo.Name} ({_session.LatencyMs ?? 0} ms)"
+            : "Disconnected";
+
+        VoiceStateText.Text = _session.ActiveChannelId is not null
+            ? $"Voice: {_session.VoiceState} ({_session.ActiveChannelId})"
+            : $"Voice: {_session.VoiceState}";
+
+        MuteButton.IsChecked = _session.IsMuted;
+        DeafenButton.IsChecked = _session.IsDeafened;
+
+        RebuildChannelTreeView();
+        UpdateSelectedChannelDetails();
+        UpdateParticipantsList();
+        UpdateToastBar();
+    }
+
+    private void RebuildChannelTreeView()
+    {
+        ChannelTreeView.RootNodes.Clear();
+        foreach (ChannelNode node in _session.ChannelTree)
+        {
+            ChannelTreeView.RootNodes.Add(BuildTreeNode(node));
+        }
+    }
+
+    private static TreeViewNode BuildTreeNode(ChannelNode model)
+    {
+        var treeNode = new TreeViewNode
+        {
+            Content = new ChannelTreeItem(model.Channel),
+            IsExpanded = true,
+        };
+        foreach (ChannelNode child in model.Children)
+        {
+            treeNode.Children.Add(BuildTreeNode(child));
+        }
+
+        return treeNode;
+    }
+
+    private void UpdateSelectedChannelDetails()
+    {
+        Channel? selected = _session.Channels.FirstOrDefault(c => c.Id == _session.SelectedChannelId);
+        if (selected is null)
+        {
+            SelectedChannelNameText.Text = "Select a channel";
+            SelectedChannelMetaText.Text = string.Empty;
+            SelectedChannelDescText.Text = string.Empty;
+            JoinChannelButton.IsEnabled = false;
+            DeleteChannelButton.IsEnabled = false;
+            return;
+        }
+
+        SelectedChannelNameText.Text = selected.Name;
+        SelectedChannelMetaText.Text = $"ID: {selected.Id}  |  Room: {selected.RoomName}";
+        SelectedChannelDescText.Text = selected.Description;
+        JoinChannelButton.IsEnabled = !_session.IsBusy;
+        DeleteChannelButton.IsEnabled = !_session.IsBusy && selected.ParentId is not null;
+    }
+
+    private void UpdateParticipantsList()
+    {
+        ParticipantsListView.Items.Clear();
+        foreach (ParticipantState p in _session.Participants)
+        {
+            string flags = string.Join(", ", new[]
+            {
+                p.IsLocal ? "you" : null,
+                p.IsSpeaking ? "speaking" : null,
+                p.IsMuted ? "muted" : null,
+                p.IsDeafened ? "deafened" : null,
+            }.Where(f => f is not null));
+
+            string label = string.IsNullOrEmpty(flags) ? p.DisplayName : $"{p.DisplayName} ({flags})";
+            ParticipantsListView.Items.Add(label);
+        }
+    }
+
+    private void UpdateToastBar()
+    {
+        ToastMessage? toast = _session.LatestToast;
+        if (toast is null)
+        {
+            StatusInfoBar.IsOpen = false;
+            return;
+        }
+
+        StatusInfoBar.Title = toast.Title;
+        StatusInfoBar.Message = toast.Message;
+        StatusInfoBar.Severity = toast.Severity switch
+        {
+            ToastSeverity.Success => InfoBarSeverity.Success,
+            ToastSeverity.Warning => InfoBarSeverity.Warning,
+            ToastSeverity.Error => InfoBarSeverity.Error,
+            _ => InfoBarSeverity.Informational,
+        };
+        StatusInfoBar.IsOpen = true;
+    }
+
+    private async void ConnectButton_Click(object sender, RoutedEventArgs e)
+    {
+        string baseUrl = ServerUrlBox.Text.Trim();
+        string identity = string.IsNullOrWhiteSpace(IdentityBox.Text) ? Environment.UserName : IdentityBox.Text.Trim();
+        string displayName = string.IsNullOrWhiteSpace(DisplayNameBox.Text) ? identity : DisplayNameBox.Text.Trim();
+
+        var bookmark = new ServerBookmark(
+            Id: "active",
+            Name: baseUrl,
+            BaseUrl: baseUrl,
+            Identity: identity,
+            DisplayName: displayName);
+        _session.AddOrUpdateBookmark(bookmark);
+
+        try
+        {
+            await _session.ConnectAsync(bookmark);
+        }
+        catch
+        {
+            // Error toast is already surfaced by MumboSessionStore.
+        }
+    }
+
+    private async void DisconnectButton_Click(object sender, RoutedEventArgs e)
+    {
+        await _session.DisconnectAsync();
+    }
+
+    private async void RefreshButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await _session.RefreshChannelsAsync();
+        }
+        catch
+        {
+            // Error toast is already surfaced by MumboSessionStore.
+        }
+    }
+
+    private async void NewChannelButton_Click(object sender, RoutedEventArgs e)
+    {
+        var nameBox = new TextBox { Header = "Channel name", PlaceholderText = "General" };
+        var descBox = new TextBox { Header = "Description", PlaceholderText = "Optional description" };
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(nameBox);
+        panel.Children.Add(descBox);
+
+        var dialog = new ContentDialog
+        {
+            Title = "Create Channel",
+            PrimaryButtonText = "Create",
+            CloseButtonText = "Cancel",
+            Content = panel,
+            XamlRoot = RootGrid.XamlRoot,
+        };
+
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary || string.IsNullOrWhiteSpace(nameBox.Text))
+        {
+            return;
+        }
+
+        string parentId = _session.SelectedChannelId
+            ?? _session.ServerInfo?.RootChannelId
+            ?? "root";
+        try
+        {
+            await _session.CreateChannelAsync(new CreateChannelRequest(
+                ParentId: parentId,
+                Name: nameBox.Text.Trim(),
+                Description: descBox.Text.Trim()));
+        }
+        catch
+        {
+            // Error toast is already surfaced by MumboSessionStore.
+        }
+    }
+
+    private async void JoinChannelButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_session.SelectedChannelId is not string channelId)
+        {
+            return;
+        }
+
+        try
+        {
+            await _session.JoinChannelAsync(channelId);
+        }
+        catch
+        {
+            // Error toast is already surfaced by MumboSessionStore.
+        }
+    }
+
+    private async void DeleteChannelButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_session.SelectedChannelId is not string channelId)
+        {
+            return;
+        }
+
+        try
+        {
+            await _session.DeleteChannelAsync(channelId);
+        }
+        catch
+        {
+            // Error toast is already surfaced by MumboSessionStore.
+        }
+    }
+
+    private async void LeaveChannelButton_Click(object sender, RoutedEventArgs e)
+    {
+        await _session.LeaveChannelAsync();
+    }
+
+    private async void MuteButton_Click(object sender, RoutedEventArgs e)
+    {
+        await _session.ToggleMuteAsync();
+    }
+
+    private async void DeafenButton_Click(object sender, RoutedEventArgs e)
+    {
+        await _session.ToggleDeafenAsync();
+    }
+
+    private async void PttButton_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        await _session.SetPushToTalkActiveAsync(true);
+    }
+
+    private async void PttButton_PointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        await _session.SetPushToTalkActiveAsync(false);
+    }
+
+    private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        _session.SearchQuery = SearchBox.Text;
+    }
+
+    private void ChannelTreeView_ItemInvoked(TreeView sender, TreeViewItemInvokedEventArgs args)
+    {
+        if (args.InvokedItem is TreeViewNode { Content: ChannelTreeItem item })
+        {
+            _session.SelectedChannelId = item.Channel.Id;
+        }
+    }
+
+    private void StatusInfoBar_Closed(InfoBar sender, InfoBarClosedEventArgs args)
+    {
+        _session.DismissToast();
+    }
+
+    private sealed record ChannelTreeItem(Channel Channel)
+    {
+        public override string ToString() => Channel.Name;
+    }
+}

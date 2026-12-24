@@ -1,0 +1,270 @@
+name: CI Gate
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-gate-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  detect-changes:
+    name: Detect Changed Modules
+    runs-on: ubuntu-latest
+    outputs:
+      server: ${{ steps.filter.outputs.server }}
+      apple: ${{ steps.filter.outputs.apple }}
+      desktop: ${{ steps.filter.outputs.desktop }}
+      android: ${{ steps.filter.outputs.android }}
+      web: ${{ steps.filter.outputs.web }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Compute affected modules
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+
+          event = os.environ["EVENT_NAME"]
+          output_path = os.environ["GITHUB_OUTPUT"]
+
+          modules = {
+              "server": re.compile(r"^(server/|protocol/|\.github/workflows/ci-server\.yml$)"),
+              "apple": re.compile(r"^(clients/apple/|\.github/workflows/ci-apple\.yml$)"),
+              "desktop": re.compile(r"^(core/|clients/linux/|clients/windows/|\.github/workflows/ci-desktop\.yml$)"),
+              "android": re.compile(r"^(clients/android/|\.github/workflows/ci-android\.yml$)"),
+              "web": re.compile(r"^(clients/web/|\.github/workflows/ci-web\.yml$)"),
+          }
+
+          def git_diff(a: str, b: str, triple: bool) -> list[str]:
+              sep = "..." if triple else ".."
+              res = subprocess.run(
+                  ["git", "diff", "--name-only", f"{a}{sep}{b}"],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              )
+              return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
+          run_all = False
+          changed: list[str] = []
+
+          if event == "pull_request":
+              base = os.environ["BASE_SHA"]
+              head = os.environ["HEAD_SHA"]
+              subprocess.run(["git", "fetch", "origin", base, head, "--quiet"], check=False)
+              changed = git_diff(base, head, triple=True)
+          elif event == "push":
+              before = os.environ["BEFORE_SHA"]
+              curr = os.environ["CURRENT_SHA"]
+              if not before or set(before) == {"0"}:
+                  run_all = True
+              else:
+                  try:
+                      changed = git_diff(before, curr, triple=False)
+                  except subprocess.CalledProcessError:
+                      run_all = True
+          else:
+              run_all = True
+
+          print(f"event={event} run_all={run_all} changed_count={len(changed)}")
+          for f in changed:
+              print(f"  changed: {f}")
+
+          with open(output_path, "a", encoding="utf-8") as out:
+              for name, pat in modules.items():
+                  hit = run_all or any(pat.search(f) for f in changed)
+                  val = "true" if hit else "false"
+                  out.write(f"{name}={val}\n")
+                  print(f"module {name}: {val}")
+          PY
+
+  pr-governance:
+    name: PR Governance
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Validate PR title, Issue link, verification evidence, and diff hygiene
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys, tempfile
+
+          base = os.environ["BASE_SHA"]
+          head = os.environ["HEAD_SHA"]
+          subprocess.run(["git", "fetch", "origin", base, head, "--quiet"], check=False)
+
+          diff_proc = subprocess.run(
+              ["git", "diff", "--name-only", f"{base}...{head}"],
+              check=True,
+              capture_output=True,
+              text=True,
+          )
+
+          with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as bf, \
+               tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as cf:
+              bf.write(os.environ.get("PR_BODY") or "")
+              cf.write(diff_proc.stdout)
+              body_path = bf.name
+              changed_path = cf.name
+
+          res = subprocess.run(
+              [
+                  "python3",
+                  "scripts/validate_governance.py",
+                  "check-pr",
+                  "--title",
+                  os.environ["PR_TITLE"],
+                  "--body-file",
+                  body_path,
+                  "--changed-files-file",
+                  changed_path,
+                  "--json",
+              ],
+              capture_output=True,
+              text=True,
+          )
+          print(res.stdout)
+          if res.stderr:
+              print(res.stderr, file=sys.stderr)
+          if res.returncode != 0:
+              sys.exit(res.returncode)
+
+          data = json.loads(res.stdout)
+          issue_nums = data.get("issue_numbers", [])
+          repo = os.environ["REPO"]
+          real_issues = []
+          for num in issue_nums:
+              api = subprocess.run(
+                  ["gh", "api", f"repos/{repo}/issues/{num}"],
+                  capture_output=True,
+                  text=True,
+              )
+              if api.returncode != 0:
+                  print(f"::warning::Referenced #{num} could not be fetched from {repo}")
+                  continue
+              obj = json.loads(api.stdout)
+              if obj.get("pull_request") is None:
+                  real_issues.append(num)
+              else:
+                  print(f"Note: #{num} is a Pull Request, not an Issue.")
+
+          if not real_issues:
+              print(
+                  f"::error::At least one linked number must be a real GitHub Issue "
+                  f"(checked: {issue_nums}).",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          print(f"Verified linked Issue(s): {real_issues}")
+          PY
+
+  server:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.server == 'true'
+    uses: ./.github/workflows/ci-server.yml
+
+  apple:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.apple == 'true'
+    uses: ./.github/workflows/ci-apple.yml
+
+  desktop:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.desktop == 'true'
+    uses: ./.github/workflows/ci-desktop.yml
+
+  android:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.android == 'true'
+    uses: ./.github/workflows/ci-android.yml
+
+  web:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.web == 'true'
+    uses: ./.github/workflows/ci-web.yml
+
+  ci-gate:
+    name: CI Gate
+    if: always()
+    needs: [detect-changes, pr-governance, server, apple, desktop, android, web]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate aggregated CI results
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DETECT_RESULT: ${{ needs.detect-changes.result }}
+          GOV_RESULT: ${{ needs.pr-governance.result }}
+          SERVER_RESULT: ${{ needs.server.result }}
+          APPLE_RESULT: ${{ needs.apple.result }}
+          DESKTOP_RESULT: ${{ needs.desktop.result }}
+          ANDROID_RESULT: ${{ needs.android.result }}
+          WEB_RESULT: ${{ needs.web.result }}
+        run: |
+          python3 - <<'PY'
+          import os, sys
+
+          event = os.environ["EVENT_NAME"]
+          detect = os.environ["DETECT_RESULT"]
+          gov = os.environ["GOV_RESULT"]
+          mods = {
+              "server": os.environ["SERVER_RESULT"],
+              "apple": os.environ["APPLE_RESULT"],
+              "desktop": os.environ["DESKTOP_RESULT"],
+              "android": os.environ["ANDROID_RESULT"],
+              "web": os.environ["WEB_RESULT"],
+          }
+
+          print(f"detect-changes: {detect}")
+          print(f"pr-governance:  {gov}")
+          for k, v in mods.items():
+              print(f"{k:15s} {v}")
+
+          errors = []
+          if detect != "success":
+              errors.append(f"detect-changes={detect}")
+          if event == "pull_request" and gov != "success":
+              errors.append(f"pr-governance={gov}")
+          for k, v in mods.items():
+              if v not in ("success", "skipped"):
+                  errors.append(f"{k}={v}")
+
+          if errors:
+              print("CI Gate FAILED: " + ", ".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print("CI Gate PASSED")
+          PY

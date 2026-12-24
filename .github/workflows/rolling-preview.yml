@@ -1,0 +1,299 @@
+name: Rolling Preview Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/rolling-preview.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rolling-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Build Windows Preview (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Configure LF line endings on Windows
+        run: git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Build mumbo-core native library
+        working-directory: core
+        run: cargo build --release -p mumbo-core
+
+      - name: Build mumbo-server (windows/amd64)
+        working-directory: server
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path ../dist | Out-Null
+          $env:CGO_ENABLED = "0"
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          go build -trimpath -ldflags "-s -w" -o ../dist/mumbo-server-windows-amd64.exe ./cmd/mumbo-server
+
+      - name: Package Windows client or core bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $csproj = "clients/windows/src/Mumbo.Windows/Mumbo.Windows.csproj"
+          if (Test-Path $csproj) {
+            $outDir = "dist/mumbo-windows-x64"
+            New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+            dotnet publish $csproj `
+              -c Release `
+              -r win-x64 `
+              -p:Platform=x64 `
+              --self-contained true `
+              -o $outDir
+            Copy-Item "core/target/release/mumbo_core.dll" -Destination $outDir -Force
+            Compress-Archive -Path "$outDir/*" -DestinationPath "dist/mumbo-windows-x64.zip" -Force
+            Remove-Item -Recurse -Force $outDir
+          } else {
+            Write-Host "Mumbo.Windows.csproj not present on this branch; packaging mumbo_core.dll fallback."
+            $outDir = "dist/mumbo-core-windows-x64"
+            New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+            Copy-Item "core/target/release/mumbo_core.dll" -Destination $outDir -Force
+            if (Test-Path "core/crates/mumbo-core/include/mumbo_core.h") {
+              Copy-Item "core/crates/mumbo-core/include/mumbo_core.h" -Destination $outDir -Force
+            }
+            Compress-Archive -Path "$outDir/*" -DestinationPath "dist/mumbo-core-windows-x64.zip" -Force
+            Remove-Item -Recurse -Force $outDir
+          }
+          Get-ChildItem dist
+
+      - name: Upload Windows preview artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: rolling-windows
+          path: |
+            dist/*.zip
+            dist/*.exe
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS Preview (arm64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Build mumbo-server (darwin/arm64)
+        working-directory: server
+        env:
+          CGO_ENABLED: "0"
+          GOOS: darwin
+          GOARCH: arm64
+        run: |
+          mkdir -p ../dist
+          go build -trimpath -ldflags "-s -w" -o ../dist/mumbo-server-darwin-arm64 ./cmd/mumbo-server
+
+      - name: Build Apple package (release)
+        working-directory: clients/apple
+        run: |
+          swift --version
+          swift build -c release
+
+      - name: Package macOS app or CLI bundle
+        run: |
+          mkdir -p dist
+          if [[ -x "clients/apple/.build/release/MumboApp" ]]; then
+            APP="dist/Mumbo.app"
+            mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
+            cp "clients/apple/.build/release/MumboApp" "${APP}/Contents/MacOS/MumboApp"
+            cat > "${APP}/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key>
+            <string>MumboApp</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.mumbo.apple.preview</string>
+            <key>CFBundleName</key>
+            <string>Mumbo</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.1.0-preview</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>14.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>NSMicrophoneUsageDescription</key>
+            <string>Mumbo requires microphone access for real-time voice communication.</string>
+          </dict>
+          </plist>
+          PLIST
+            codesign --force --deep --sign - "${APP}"
+            ditto -c -k --sequesterRsrc --keepParent "${APP}" "dist/mumbo-macos-arm64.zip"
+            rm -rf "${APP}"
+          elif [[ -x "clients/apple/.build/release/MumboAppleMCP" ]]; then
+            mkdir -p dist/mumbo-apple-mcp-macos-arm64
+            cp "clients/apple/.build/release/MumboAppleMCP" dist/mumbo-apple-mcp-macos-arm64/
+            ditto -c -k --sequesterRsrc --keepParent dist/mumbo-apple-mcp-macos-arm64 "dist/mumbo-apple-mcp-macos-arm64.zip"
+            rm -rf dist/mumbo-apple-mcp-macos-arm64
+          else
+            echo "::error::No macOS release binary found under clients/apple/.build/release/"
+            exit 1
+          fi
+          ls -lh dist
+
+      - name: Upload macOS preview artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: rolling-macos
+          path: |
+            dist/*.zip
+            dist/mumbo-server-darwin-arm64
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux Preview (x64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Build mumbo-core native library and MCP CLI
+        working-directory: core
+        run: cargo build --release -p mumbo-core
+
+      - name: Build mumbo-server (linux/amd64)
+        working-directory: server
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          mkdir -p ../dist
+          go build -trimpath -ldflags "-s -w" -o ../dist/mumbo-server-linux-amd64 ./cmd/mumbo-server
+
+      - name: Package Linux client or core bundle
+        run: |
+          mkdir -p dist
+          if [[ -f "clients/linux/Cargo.toml" ]]; then
+            cargo build --release --manifest-path clients/linux/Cargo.toml
+            mkdir -p dist/mumbo-linux-x64
+            cp core/target/release/libmumbo_core.so dist/mumbo-linux-x64/
+            if [[ -f "core/crates/mumbo-core/include/mumbo_core.h" ]]; then
+              cp core/crates/mumbo-core/include/mumbo_core.h dist/mumbo-linux-x64/
+            fi
+            find clients/linux/target/release -maxdepth 1 -type f -executable ! -name '*.so' -exec cp {} dist/mumbo-linux-x64/ \;
+            tar -czf dist/mumbo-linux-x64.tar.gz -C dist mumbo-linux-x64
+            rm -rf dist/mumbo-linux-x64
+          else
+            mkdir -p dist/mumbo-core-linux-x64
+            cp core/target/release/libmumbo_core.so dist/mumbo-core-linux-x64/
+            if [[ -f "core/target/release/mumbo-client-mcp" ]]; then
+              cp core/target/release/mumbo-client-mcp dist/mumbo-core-linux-x64/
+            fi
+            if [[ -f "core/crates/mumbo-core/include/mumbo_core.h" ]]; then
+              cp core/crates/mumbo-core/include/mumbo_core.h dist/mumbo-core-linux-x64/
+            fi
+            tar -czf dist/mumbo-core-linux-x64.tar.gz -C dist mumbo-core-linux-x64
+            rm -rf dist/mumbo-core-linux-x64
+          fi
+          ls -lh dist
+
+      - name: Upload Linux preview artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: rolling-linux
+          path: |
+            dist/*.tar.gz
+            dist/mumbo-server-linux-amd64
+          if-no-files-found: error
+
+  publish-rolling:
+    name: Publish Rolling Preview Release
+    needs: [build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download preview artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload combined preview bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: mumbo-rolling-preview-bundle
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Build release notes
+        id: notes
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          {
+            echo "## Mumbo Rolling Preview (\`${SHORT_SHA}\`)"
+            echo ""
+            echo "Built automatically at \`${BUILD_TIME}\` from commit \`${GITHUB_SHA}\`."
+            echo ""
+            echo "> **Unsigned test build**: Intended for internal MVP testing on Windows, macOS, and Linux."
+            echo ""
+            echo "### Artifacts"
+            for f in dist/*; do
+              echo "- \`$(basename "$f")\`"
+            done
+          } > release-notes.md
+
+      - name: Update rolling preview GitHub Release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: preview
+          name: Rolling Preview (Windows, macOS & Linux)
+          prerelease: true
+          make_latest: "false"
+          body_path: release-notes.md
+          files: dist/*

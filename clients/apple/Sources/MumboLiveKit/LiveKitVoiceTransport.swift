@@ -35,6 +35,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var activeRoomName: String = ""
     private var participantVolumes: [String: Double] = [:]
     private var locallyMutedParticipantIDs: Set<String> = []
+    private var volumeGeneration: UInt64 = 0
+    private var latestVolumeGenerationByTrack: [ObjectIdentifier: UInt64] = [:]
+    private var volumeUpdateTask: Task<Void, Never>?
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -75,6 +78,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             LiveKitAudioRackBridge.shared.detachProcessors()
             stopMeteringLoop()
             stopObservingAudioDevices()
+            resetRemoteVolumeQueue()
             newRoom.remove(delegate: proxy)
             await newRoom.disconnect()
             self.room = nil
@@ -92,6 +96,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         LiveKitAudioRackBridge.shared.detachProcessors()
         stopMeteringLoop()
         stopObservingAudioDevices()
+        resetRemoteVolumeQueue()
 
         let existingRoom = room
         let existingProxy = delegateProxy
@@ -102,6 +107,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         activeRoomName = ""
         participants = []
         localAudioLevel = 0.0
+        participantVolumes.removeAll()
+        locallyMutedParticipantIDs.removeAll()
 
         if let existingRoom {
             if let existingProxy {
@@ -318,8 +325,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     private func pollAudioLevels(in room: Room) {
-        let rawLocal = (isMuted || isDeafened) ? Float(0.0) : max(0.0, min(1.0, room.localParticipant.audioLevel))
-        var changed = abs(rawLocal - localAudioLevel) > 0.015
+        let unclampedLocal = (isMuted || isDeafened) ? Float(0.0) : max(0.0, min(1.0, room.localParticipant.audioLevel))
+        let rawLocal: Float = unclampedLocal < 0.015 ? 0.0 : unclampedLocal
+        var changed = abs(rawLocal - localAudioLevel) > 0.015 || (rawLocal == 0.0 && localAudioLevel != 0.0)
         if changed {
             localAudioLevel = rawLocal
         }
@@ -331,15 +339,20 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         for idx in updated.indices {
             if updated[idx].id == localID {
                 let nextState: MumboTalkingState = (isMuted || isDeafened) ? .passive : (currentLocalTalking ? .talking : .passive)
-                if updated[idx].talkingState != nextState || abs(updated[idx].audioLevel - rawLocal) > 0.015 {
+                if updated[idx].talkingState != nextState
+                    || abs(updated[idx].audioLevel - rawLocal) > 0.015
+                    || (rawLocal == 0.0 && updated[idx].audioLevel != 0.0) {
                     updated[idx].talkingState = nextState
                     updated[idx].audioLevel = rawLocal
                     changed = true
                 }
             } else if let remote = room.remoteParticipants.values.first(where: { $0.identity?.stringValue == updated[idx].id }) {
-                let rawRemote = max(0.0, min(1.0, remote.audioLevel))
+                let unclampedRemote = max(0.0, min(1.0, remote.audioLevel))
+                let rawRemote: Float = unclampedRemote < 0.015 ? 0.0 : unclampedRemote
                 let nextState: MumboTalkingState = (remote.isSpeaking || rawRemote > 0.05) ? .talking : .passive
-                if updated[idx].talkingState != nextState || abs(updated[idx].audioLevel - rawRemote) > 0.015 {
+                if updated[idx].talkingState != nextState
+                    || abs(updated[idx].audioLevel - rawRemote) > 0.015
+                    || (rawRemote == 0.0 && updated[idx].audioLevel != 0.0) {
                     updated[idx].talkingState = nextState
                     updated[idx].audioLevel = rawRemote
                     changed = true
@@ -366,16 +379,29 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         if publication.kind == .audio, let audioTrack = publication.track as? RemoteAudioTrack {
             let remoteID = participant.identity?.stringValue ?? ""
             let targetVolume = effectiveVolume(for: remoteID)
-            Task.detached(priority: .userInitiated) {
-                audioTrack.volume = targetVolume
-            }
+            enqueueRemoteVolumeUpdates([(audioTrack, targetVolume)])
         }
         rebuildParticipants()
     }
 
-    fileprivate func handleRoomDidReceiveData(_ data: Data, topic: String) {
-        guard topic == Self.chatTopic else { return }
-        guard let message = try? decoder.decode(MumboChatMessage.self, from: data) else { return }
+    fileprivate func handleRoomDidReceiveData(
+        _ data: Data,
+        topic: String,
+        sourceRoom: Room?,
+        senderIdentity: String?,
+        senderName: String?
+    ) {
+        guard topic == Self.chatTopic, let room, let sourceRoom, sourceRoom === room else { return }
+        guard let message = MumboChatMessage.decodeRemote(
+            data: data,
+            senderIdentity: senderIdentity,
+            senderName: senderName,
+            activeChannelID: activeChannelID,
+            localIdentity: room.localParticipant.identity?.stringValue,
+            decoder: decoder
+        ) else {
+            return
+        }
         onChatMessageReceived?(message)
     }
 
@@ -384,12 +410,15 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         LiveKitAudioRackBridge.shared.detachProcessors()
         stopMeteringLoop()
         stopObservingAudioDevices()
+        resetRemoteVolumeQueue()
         room = nil
         delegateProxy = nil
         participants = []
         localAudioLevel = 0.0
         activeChannelID = ""
         activeRoomName = ""
+        participantVolumes.removeAll()
+        locallyMutedParticipantIDs.removeAll()
 
         if let error {
             connectionState = .failed(error.localizedDescription)
@@ -474,12 +503,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 return (track, volume)
             }
         }
-        guard !updates.isEmpty else { return }
-        Task.detached(priority: .userInitiated) {
-            for (track, volume) in updates {
-                track.volume = volume
-            }
-        }
+        enqueueRemoteVolumeUpdates(updates)
     }
 
     private func applyRemoteAudioVolume(for participantID: String, in room: Room) {
@@ -487,16 +511,50 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             $0.identity?.stringValue == participantID
         }) else { return }
         let volume = effectiveVolume(for: participantID)
-        let tracks = participant.trackPublications.values.compactMap { publication -> RemoteAudioTrack? in
-            guard publication.kind == .audio else { return nil }
-            return publication.track as? RemoteAudioTrack
+        let updates = participant.trackPublications.values.compactMap { publication -> (RemoteAudioTrack, Double)? in
+            guard publication.kind == .audio,
+                  let track = publication.track as? RemoteAudioTrack else { return nil }
+            return (track, volume)
         }
-        guard !tracks.isEmpty else { return }
-        Task.detached(priority: .userInitiated) {
-            for track in tracks {
-                track.volume = volume
+        enqueueRemoteVolumeUpdates(updates)
+    }
+
+    private func enqueueRemoteVolumeUpdates(_ updates: [(RemoteAudioTrack, Double)]) {
+        guard !updates.isEmpty else { return }
+        var stamped: [(trackID: ObjectIdentifier, generation: UInt64, track: RemoteAudioTrack, volume: Double)] = []
+        stamped.reserveCapacity(updates.count)
+        for (track, volume) in updates {
+            let trackID = ObjectIdentifier(track)
+            volumeGeneration &+= 1
+            let generation = volumeGeneration
+            latestVolumeGenerationByTrack[trackID] = generation
+            stamped.append((trackID, generation, track, volume))
+        }
+
+        let previousTask = volumeUpdateTask
+        volumeUpdateTask = Task { @MainActor [weak self] in
+            await previousTask?.value
+            guard !Task.isCancelled, let self else { return }
+            let tracksAndVolumes = stamped.compactMap { item -> (RemoteAudioTrack, Double)? in
+                guard self.latestVolumeGenerationByTrack[item.trackID] == item.generation else {
+                    return nil
+                }
+                return (item.track, item.volume)
             }
+            guard !tracksAndVolumes.isEmpty else { return }
+            await Task.detached(priority: .userInitiated) {
+                for (track, volume) in tracksAndVolumes {
+                    track.volume = volume
+                }
+            }.value
         }
+    }
+
+    private func resetRemoteVolumeQueue() {
+        volumeUpdateTask?.cancel()
+        volumeUpdateTask = nil
+        volumeGeneration &+= 1
+        latestVolumeGenerationByTrack.removeAll()
     }
 }
 
@@ -569,8 +627,16 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
         forTopic topic: String,
         encryptionType: EncryptionType
     ) {
-        Task { @MainActor [weak self] in
-            self?.owner?.handleRoomDidReceiveData(data, topic: topic)
+        let senderIdentity = participant?.identity?.stringValue
+        let senderName = participant?.name
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleRoomDidReceiveData(
+                data,
+                topic: topic,
+                sourceRoom: sourceRoom,
+                senderIdentity: senderIdentity,
+                senderName: senderName
+            )
         }
     }
 

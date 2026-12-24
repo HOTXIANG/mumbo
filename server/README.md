@@ -16,6 +16,15 @@ Contract specification: [`../protocol/openapi.yaml`](../protocol/openapi.yaml).
 | `LIVEKIT_URL` | `ws://localhost:7880` | LiveKit SFU WebSocket URL advertised to clients |
 | `LIVEKIT_API_KEY` | `devkey` | LiveKit API key for signing tokens and verifying webhooks |
 | `LIVEKIT_API_SECRET` | `secret` | LiveKit API secret (use a strong secret in production) |
+| `LIVEKIT_RPC_TIMEOUT` | `5s` | Per-attempt HTTP timeout for LiveKit Twirp RoomService RPC calls |
+| `LIVEKIT_RPC_MAX_ATTEMPTS` | `3` | Maximum attempts for retryable LiveKit Twirp RPC calls |
+| `LIVEKIT_RPC_RETRY_BASE_DELAY` | `100ms` | Initial exponential backoff delay before applying full jitter |
+| `LIVEKIT_RPC_RETRY_MAX_DELAY` | `2s` | Maximum backoff delay cap between LiveKit Twirp RPC retries |
+| `MUMBO_MCP_ENABLED` | `true` | Enable native Streamable HTTP MCP endpoint |
+| `MUMBO_MCP_PATH` | `/mcp` | HTTP path for the MCP endpoint |
+| `MUMBO_MCP_AUTH_TOKEN` | _(empty)_ | Optional `Authorization: Bearer` token protecting `/mcp` |
+| `MUMBO_MCP_DEBUG_TOOLS` | `true` | Enable synthetic `simulate_webhook` and `reset_dev_state` tools (set `false` in production) |
+| `MUMBO_MCP_STDIO` | `false` | Serve MCP over stdin/stdout (logs redirected to stderr) |
 
 ## Endpoints
 
@@ -26,6 +35,10 @@ Contract specification: [`../protocol/openapi.yaml`](../protocol/openapi.yaml).
 - `DELETE /api/v1/channels/{id}` — delete a leaf channel (`root` is protected)
 - `POST /api/v1/channels/{id}/token` — mint a signed LiveKit JWT for the channel's room
 - `POST /api/v1/webhooks/livekit` — receive and verify LiveKit webhook events
+- `POST /mcp` — native MCP (`2025-03-26`) Streamable HTTP JSON-RPC 2.0 endpoint
+- `DELETE /mcp` — close an MCP Streamable HTTP session
+
+See [`../protocol/mcp.yaml`](../protocol/mcp.yaml) and [`../docs/AI_NATIVE.md`](../docs/AI_NATIVE.md) for tools, resources, prompts, `--mcp-stdio`, and the `cmd/mumbo-mcp` proxy CLI.
 
 ## Local Development
 

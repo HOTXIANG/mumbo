@@ -36,3 +36,4 @@ clients/linux/
 1. **Zero FFI Overhead**: Linux consumes `mumbo-core` as a native Rust crate, guaranteeing exact DTO/tree parity with Windows.
 2. **Wayland-first**: Use XDG Desktop Portals for notifications, background status, and future global shortcuts (PTT via `GlobalShortcuts` portal).
 3. **CI Independence**: `clients/linux` stays outside `core/Cargo.toml` until GTK4 system libraries are added to CI, keeping `core/` fast and cross-platform on Ubuntu & Windows.
+4. **AI-Native Debug Bridge**: Debug builds embed `mumbo_core::mcp::ClientMcpServer` with `mumbo_core::mcp_http::spawn_loopback_http_bridge("127.0.0.1:8082", ...)` and a `ClientActionHandler` forwarding updates onto the GTK4 `glib::MainContext`.

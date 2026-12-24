@@ -17,6 +17,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
     public let livekitURL: String
     public let rootChannelID: String
     public let channelCount: Int
+    public let mcpEndpoint: String?
 
     enum CodingKeys: String, CodingKey {
         case name
@@ -25,6 +26,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         case livekitURL = "livekit_url"
         case rootChannelID = "root_channel_id"
         case channelCount = "channel_count"
+        case mcpEndpoint = "mcp_endpoint"
     }
 
     public init(
@@ -33,7 +35,8 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         protocolVersion: String,
         livekitURL: String,
         rootChannelID: String,
-        channelCount: Int
+        channelCount: Int,
+        mcpEndpoint: String? = nil
     ) {
         self.name = name
         self.version = version
@@ -41,6 +44,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         self.livekitURL = livekitURL
         self.rootChannelID = rootChannelID
         self.channelCount = channelCount
+        self.mcpEndpoint = mcpEndpoint
     }
 }
 
@@ -366,6 +370,42 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
         self.body = body
         self.sentAt = sentAt
     }
+
+    /// Decodes a remote chat Data Channel payload and rebuilds it using SFU-verified
+    /// sender identity/name and the client's active channel ID to prevent sender
+    /// spoofing (including self-spoofing) and cross-channel injection.
+    public static func decodeRemote(
+        data: Data,
+        senderIdentity: String?,
+        senderName: String?,
+        activeChannelID: String,
+        localIdentity: String? = nil,
+        decoder: JSONDecoder = JSONDecoder()
+    ) -> MumboChatMessage? {
+        let verifiedSenderID = senderIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let verifiedChannelID = activeChannelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !verifiedSenderID.isEmpty, !verifiedChannelID.isEmpty else {
+            return nil
+        }
+        if let local = localIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !local.isEmpty,
+           verifiedSenderID == local {
+            return nil
+        }
+        guard let decoded = try? decoder.decode(MumboChatMessage.self, from: data) else {
+            return nil
+        }
+        let trimmedName = senderName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let verifiedSenderName = trimmedName.isEmpty ? verifiedSenderID : trimmedName
+        return MumboChatMessage(
+            id: decoded.id,
+            senderID: verifiedSenderID,
+            senderName: verifiedSenderName,
+            channelID: verifiedChannelID,
+            body: decoded.body,
+            sentAt: decoded.sentAt
+        )
+    }
 }
 
 public struct MumboConnectionStats: Equatable, Sendable {
@@ -501,12 +541,12 @@ public struct MumboChannelNode: Identifiable, Equatable, Sendable {
     }
 }
 
-public enum MumboTalkingState: Equatable, Sendable {
+public enum MumboTalkingState: String, Codable, Equatable, Sendable {
     case passive
     case talking
 }
 
-public struct MumboParticipant: Identifiable, Equatable, Sendable {
+public struct MumboParticipant: Identifiable, Codable, Equatable, Sendable {
     public let id: String
     public let displayName: String
     public let channelID: String
