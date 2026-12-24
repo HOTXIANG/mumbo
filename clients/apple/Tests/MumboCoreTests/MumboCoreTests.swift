@@ -931,4 +931,67 @@ final class MumboCoreTests: XCTestCase {
         XCTAssertTrue(transport.participantVolumesAtLastConnect.isEmpty)
         XCTAssertTrue(transport.locallyMutedParticipantIDsAtLastConnect.isEmpty)
     }
+
+    func testParticipantAttributesRoleFlagsAndRoomMetadataDTOs() throws {
+        // Backward-compatible decoding when new fields are omitted.
+        let legacyJSON = """
+        {
+          "identity": "alice",
+          "display_name": "Alice",
+          "channel_id": "root",
+          "room_name": "mumbo-root",
+          "is_muted": false,
+          "joined_at": "2026-12-24T12:00:00Z"
+        }
+        """.data(using: .utf8)!
+        let legacy = try JSONDecoder().decode(PresenceParticipant.self, from: legacyJSON)
+        XCTAssertEqual(legacy.identity, "alice")
+        XCTAssertNil(legacy.metadata)
+        XCTAssertNil(legacy.attributes)
+        XCTAssertNil(legacy.hidden)
+        XCTAssertNil(legacy.agent)
+        XCTAssertNil(legacy.recorder)
+
+        // Decoding with attributes, metadata, and role flags.
+        let enrichedJSON = """
+        {
+          "identity": "bot-1",
+          "display_name": "Bot",
+          "channel_id": "root",
+          "room_name": "mumbo-root",
+          "is_muted": true,
+          "metadata": "{\\"svc\\":\\"agent\\"}",
+          "attributes": {"role": "assistant"},
+          "hidden": true,
+          "agent": true,
+          "recorder": false,
+          "joined_at": "2026-12-24T12:00:00Z"
+        }
+        """.data(using: .utf8)!
+        let enriched = try JSONDecoder().decode(PresenceParticipant.self, from: enrichedJSON)
+        XCTAssertEqual(enriched.metadata, #"{"svc":"agent"}"#)
+        XCTAssertEqual(enriched.attributes?["role"], "assistant")
+        XCTAssertEqual(enriched.hidden, true)
+        XCTAssertEqual(enriched.agent, true)
+        XCTAssertEqual(enriched.recorder, false)
+
+        // JoinTokenRequest encodes optional attributes only when provided.
+        let plainReqData = try JSONEncoder().encode(JoinTokenRequest(identity: "alice"))
+        let plainObj = try JSONSerialization.jsonObject(with: plainReqData) as? [String: Any]
+        XCTAssertNil(plainObj?["attributes"])
+
+        let attrReq = JoinTokenRequest(identity: "alice", attributes: ["role": "speaker"])
+        let attrReqData = try JSONEncoder().encode(attrReq)
+        let decodedReq = try JSONDecoder().decode(JoinTokenRequest.self, from: attrReqData)
+        XCTAssertEqual(decodedReq.attributes, ["role": "speaker"])
+
+        // Room metadata and subscription update DTO round-trips.
+        let roomMeta = MumboRoomMetadata(roomName: "mumbo-root", metadata: #"{"topic":"lobby"}"#)
+        let roomMetaData = try JSONEncoder().encode(roomMeta)
+        XCTAssertEqual(try JSONDecoder().decode(MumboRoomMetadata.self, from: roomMetaData), roomMeta)
+
+        let subReq = MumboSubscriptionUpdateRequest(trackSIDs: ["TR_1", "TR_2"], subscribe: false, reason: "mute video")
+        let subReqData = try JSONEncoder().encode(subReq)
+        XCTAssertEqual(try JSONDecoder().decode(MumboSubscriptionUpdateRequest.self, from: subReqData), subReq)
+    }
 }

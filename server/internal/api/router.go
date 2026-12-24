@@ -28,7 +28,6 @@ const (
 	maxJSONBodyBytes  = 1 << 20 // 1 MiB
 	maxIdentityLength = 128
 	maxDisplayNameLen = 128
-	maxMetadataLength = 2048
 	roomCallTimeout   = 5 * time.Second
 )
 
@@ -345,9 +344,10 @@ type presenceResponse struct {
 }
 
 type createTokenRequest struct {
-	Identity    string `json:"identity"`
-	DisplayName string `json:"display_name"`
-	Metadata    string `json:"metadata"`
+	Identity    string            `json:"identity"`
+	DisplayName string            `json:"display_name"`
+	Metadata    string            `json:"metadata"`
+	Attributes  map[string]string `json:"attributes,omitempty"`
 }
 
 type joinTokenResponse struct {
@@ -532,8 +532,13 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_display_name", "display_name exceeds maximum length")
 		return
 	}
-	if utf8.RuneCountInString(req.Metadata) > maxMetadataLength {
-		writeError(w, http.StatusBadRequest, "invalid_metadata", "metadata exceeds maximum length")
+	if err := livekit.ValidateMetadata(req.Metadata); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_metadata", err.Error())
+		return
+	}
+	attrs, err := livekit.ValidateAttributes(req.Attributes)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_attributes", err.Error())
 		return
 	}
 
@@ -554,11 +559,19 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		DisplayName: displayName,
 		RoomName:    ch.RoomName(),
 		Metadata:    req.Metadata,
+		Attributes:  attrs,
 	})
 	if err != nil {
 		s.metrics.RecordTokenMint(false)
-		s.logger.Error("mint livekit token failed", "channel_id", ch.ID, "error", err)
-		writeError(w, http.StatusInternalServerError, "token_mint_failed", "failed to issue join token")
+		switch {
+		case errors.Is(err, livekit.ErrInvalidMetadata):
+			writeError(w, http.StatusBadRequest, "invalid_metadata", err.Error())
+		case errors.Is(err, livekit.ErrInvalidAttributes):
+			writeError(w, http.StatusBadRequest, "invalid_attributes", err.Error())
+		default:
+			s.logger.Error("mint livekit token failed", "channel_id", ch.ID, "error", err)
+			writeError(w, http.StatusInternalServerError, "token_mint_failed", "failed to issue join token")
+		}
 		return
 	}
 

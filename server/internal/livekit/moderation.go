@@ -257,9 +257,35 @@ func participantSnapshotFromProto(roomName string, p *lkproto.ParticipantInfo) P
 	}
 	canSubscribe := true
 	canPublish := true
+	canPublishData := true
+	var canPublishSources []string
+	var canUpdateMetadata bool
+	var canSubscribeMetrics bool
+	var hidden bool
+	var agent bool
+	var recorder bool
 	if perm := p.GetPermission(); perm != nil {
 		canSubscribe = perm.GetCanSubscribe()
 		canPublish = perm.GetCanPublish()
+		canPublishData = perm.GetCanPublishData()
+		if rawSources := perm.GetCanPublishSources(); len(rawSources) > 0 {
+			canPublishSources = make([]string, 0, len(rawSources))
+			for _, src := range rawSources {
+				canPublishSources = append(canPublishSources, strings.ToLower(src.String()))
+			}
+		}
+		canUpdateMetadata = perm.GetCanUpdateMetadata()
+		canSubscribeMetrics = perm.GetCanSubscribeMetrics()
+		hidden = perm.GetHidden()
+		agent = perm.GetAgent()       //nolint:staticcheck // preserve legacy LiveKit permission flag alongside ParticipantInfo.kind
+		recorder = perm.GetRecorder() //nolint:staticcheck // preserve legacy LiveKit permission flag
+	}
+	if p.GetKind() == lkproto.ParticipantInfo_AGENT {
+		agent = true
+	}
+	var attrs map[string]string
+	if rawAttrs := p.GetAttributes(); len(rawAttrs) > 0 {
+		attrs = maps.Clone(rawAttrs)
 	}
 	var audioTracks []TrackSnapshot
 	for _, t := range p.GetTracks() {
@@ -275,13 +301,22 @@ func participantSnapshotFromProto(roomName string, p *lkproto.ParticipantInfo) P
 		}
 	}
 	return ParticipantSnapshot{
-		Identity:     p.GetIdentity(),
-		Name:         displayName,
-		RoomName:     roomName,
-		IsMuted:      participantAudioMuted(p),
-		CanSubscribe: canSubscribe,
-		CanPublish:   canPublish,
-		AudioTracks:  audioTracks,
-		JoinedAt:     participantJoinedAt(p),
+		Identity:            p.GetIdentity(),
+		Name:                displayName,
+		RoomName:            roomName,
+		Metadata:            p.GetMetadata(),
+		Attributes:          attrs,
+		IsMuted:             participantAudioMuted(p),
+		CanSubscribe:        canSubscribe,
+		CanPublish:          canPublish,
+		CanPublishData:      canPublishData,
+		CanPublishSources:   canPublishSources,
+		CanUpdateMetadata:   canUpdateMetadata,
+		CanSubscribeMetrics: canSubscribeMetrics,
+		Hidden:              hidden,
+		Agent:               agent,
+		Recorder:            recorder,
+		AudioTracks:         audioTracks,
+		JoinedAt:            participantJoinedAt(p),
 	}
 }

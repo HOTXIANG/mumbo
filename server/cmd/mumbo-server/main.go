@@ -178,6 +178,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 
 	opts := []api.Option{
 		api.WithChannelStore(store),
+		api.WithTokenMinter(minter),
 		api.WithRoomManager(roomManager),
 		api.WithPresenceTracker(tracker),
 		api.WithEventLog(eventLog),
