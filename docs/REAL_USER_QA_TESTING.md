@@ -1,0 +1,85 @@
+# Real-User QA Release Testing Runbook
+
+Before sharing a rolling preview or release build with human testers, run the **5-Gate Real-User Release Gate** in addition to unit tests and MCP contract suites. Both scripts use Python 3 stdlib only, bypass local HTTP proxies (`ProxyHandler({})`), and accept all hosts, URLs, credentials, and artifact paths via CLI flags.
+
+> **Security Rule:** Never hardcode or commit private LAN IP addresses, hostnames, usernames, SSH targets, or bearer tokens into scripts, tests, docs, Issues, or PRs.
+
+## The 5-Gate Release Gate
+
+| Gate | Tier | Tool | What It Verifies |
+|---|---|---|---|
+| **1. Launch (macOS)** | Tier A | `scripts/qa_real_user_gate.py` | Launches packaged `Mumbo.app` for 4s, asserts no early exit (`dyld`, `Fatal error:`, `SIGTRAP`), and terminates cleanly. |
+| **2. Real-Time Channel Sync** | Tier A | `scripts/qa_real_user_gate.py` | Opens `GET /api/v1/events` (`text/event-stream`), waits for `: connected`, creates and deletes a throwaway channel (cleaned up in `finally`), and asserts `channel_created` and `channel_deleted` arrive within 3s. |
+| **3. Presence Reconciliation** | Tier A | `scripts/qa_real_user_gate.py` | Checks `GET /readyz` (`livekit`, `redis`, `persistence`) and validates `GET /api/v1/presence` JSON schema. |
+| **4. Remote Audio Playback** | Tier A | `scripts/qa_real_user_gate.py` | Performs a comment-stripped audit of `core/crates/mumbo-voice/src/livekit_adapter.rs` (`RoomEvent::TrackSubscribed`, `RoomEvent::TrackUnsubscribed`, and a remote playback sink such as `NativeAudioStream`), and optionally checks live `AUDIO`/`MICROPHONE` tracks via LiveKit Twirp `ListParticipants`. |
+| **5. LiveKit SFU Ready** | Tier A | `scripts/qa_real_user_gate.py` | Mints an HMAC-SHA256 admin JWT (`roomAdmin`, `roomList`) and verifies `POST /twirp/livekit.RoomService/ListRooms`. |
+| **Linux Runtime Compat** | Tier B | `scripts/qa_real_user_gate.py` | Optional `--linux-tarball` check inspecting `GLIBC_x.y` requirements inside `libmumbo_voice.so`, `libmumbo_core.so`, and `mumbo-linux` (`<= GLIBC_2.35` for Ubuntu 22.04 LTS compatibility). |
+
+### Tier Policy
+
+- **Tier A (`Launch`, `Real-Time Channel Sync`, `Presence Reconciliation`, `Remote Audio Playback`, `LiveKit SFU Ready`):** Release blockers. Any Tier A failure prints `VERDICT: BLOCKED (DO NOT HAND TO HUMANS)` and exits with status `1`.
+- **Tier B (`Linux Runtime Compat`):** Compatibility warning/report. Reported in the scorecard without flipping a passing Tier A verdict to blocked.
+
+## Runnable Commands
+
+### 1. Offline Unit Tests (CI / Local)
+
+```bash
+make test-real-user-gate
+# Equivalent:
+python3 -B -m unittest scripts/test_qa_real_user_gate.py -v
+```
+
+### 2. Core Real-User Release Gate (macOS / Linux)
+
+Against a local dev stack (`http://127.0.0.1:8080` + `http://127.0.0.1:7880`):
+
+```bash
+python3 -B scripts/qa_real_user_gate.py \
+  --server-url http://127.0.0.1:8080 \
+  --livekit-url http://127.0.0.1:7880 \
+  --skip-release-binaries
+```
+
+Against a staged preview server and release artifacts:
+
+```bash
+python3 -B scripts/qa_real_user_gate.py \
+  --server-url http://<SERVER_HOST>:8080 \
+  --livekit-url http://<SERVER_HOST>:7880 \
+  --livekit-key <LIVEKIT_API_KEY> \
+  --livekit-secret <LIVEKIT_API_SECRET> \
+  --macos-app /path/to/Mumbo.app \
+  --linux-tarball /path/to/mumbo-linux-x64.tar.gz \
+  --check-room mumbo-root
+```
+
+### 3. Remote Windows 2-Client Real-User Probe
+
+Builds and runs a temporary `.NET 8` probe directly against the **shipped** Windows preview binaries (`Mumbo.Core.dll`, `mumbo_core.dll`, `mumbo_voice.dll`) with two live `MumboSessionStore` + `NativeVoiceTransport` instances:
+
+- **W-U0:** Native backend health + executable presence + recent Windows Application EventLog crash count.
+- **W-U1:** Real-time channel auto-sync (Client B sees Client A's new channel within 3s without manual refresh).
+- **W-U2:** Direct channel switch (`JoinChannelAsync` without manual `LeaveChannelAsync`).
+- **W-U3:** Mutual 2-user participant visibility (both clients see each other by identity).
+- **W-M1:** LiveKit SFU Twirp `ListParticipants` confirms Client A is `ACTIVE` with a published `AUDIO`/`MICROPHONE` track in default `VoiceActivity` mode.
+
+```bash
+python3 -B scripts/qa_win_real_user.py \
+  --win-host <WIN_SSH_TARGET> \
+  --win-dir 'C:\path\to\extracted\Mumbo-preview' \
+  --server-url http://<SERVER_HOST>:8080 \
+  --livekit-url http://<SERVER_HOST>:7880 \
+  --livekit-key <LIVEKIT_API_KEY> \
+  --livekit-secret <LIVEKIT_API_SECRET>
+```
+
+Temporary probe directories on the remote host and throwaway sync channels on the server are cleaned up automatically in `finally`.
+
+## Rolling-Release Checklist
+
+1. Verify CI build artifacts and `SHA256SUMS` match the target commit SHA.
+2. Run `make test-real-user-gate` locally.
+3. Run `scripts/qa_real_user_gate.py` against the deployed preview server and staged macOS/Linux artifacts; require exit code `0` (`VERDICT: PASS (READY FOR HUMAN TESTING)`).
+4. When validating Windows preview builds, run `scripts/qa_win_real_user.py` against the extracted release directory; require all 5 checks (`W-U0`, `W-U1`, `W-U2`, `W-U3`, `W-M1`) to pass.
+5. Confirm no throwaway QA channels or stray client processes remain before handing builds to human testers.

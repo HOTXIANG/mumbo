@@ -44,6 +44,8 @@ Run only the checks relevant to your change (or `make test-all` when changing sh
   `node --test clients/web/test/mcp.test.ts` (and `cd clients/web && npx tsc --noEmit` when dependencies are installed)
 - **Full-feature AI-agent MCP E2E**:
   `make test-mcp-agent` (`python3 -B scripts/mcp_agent_e2e.py`; CI runs with `--skip-apple`)
+- **Real-user 5-gate release testing**:
+  `make test-real-user-gate` (offline unit tests). See [`docs/REAL_USER_QA_TESTING.md`](docs/REAL_USER_QA_TESTING.md) for live release gating via `scripts/qa_real_user_gate.py` and remote Windows 2-client verification via `scripts/qa_win_real_user.py`.
 - **Repo / YAML / Shell / Governance**:
   `make test-governance` (`python3 -m unittest discover -s scripts -p 'test_*.py' -v && for f in scripts/*.sh; do test -x "$f" && bash -n "$f"; done`)
   `ruby -ryaml -e 'Dir[".github/**/*.yml",".github/**/*.yaml","deploy/*.yml","protocol/*.yaml"].each { |f| YAML.load_file(f) }'`
