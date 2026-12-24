@@ -300,29 +300,56 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+fn is_valid_origin_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && matches!(port.parse::<u16>(), Ok(p) if p > 0)
+}
+
 fn is_allowed_origin(origin: &str) -> bool {
     let trimmed = origin.trim();
     if trimmed.is_empty() {
         return true;
     }
-    let rest = if let Some(s) = trimmed.strip_prefix("http://") {
-        s
-    } else if let Some(s) = trimmed.strip_prefix("https://") {
-        s
-    } else {
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
         return false;
     };
-    let host_port = rest.split('/').next().unwrap_or(rest);
-    let host = if host_port.starts_with('[') {
-        host_port
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('[')
-    } else {
-        host_port.split(':').next().unwrap_or(host_port)
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if authority.is_empty()
+        || authority.contains(['@', '?', '#', '\\'])
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((host, after_bracket)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if host != "::1" {
+            return false;
+        }
+        return match after_bracket {
+            "" => true,
+            _ => after_bracket
+                .strip_prefix(':')
+                .is_some_and(is_valid_origin_port),
+        };
+    }
+    let (host, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
     };
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+    if let Some(port) = port_opt {
+        if !is_valid_origin_port(port) {
+            return false;
+        }
+    }
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
 }
 
 fn write_http_response(
@@ -376,6 +403,132 @@ mod tests {
         assert!(is_loopback_bind_addr("[::1]:8082"));
         assert!(!is_loopback_bind_addr("0.0.0.0:8082"));
         assert!(!is_loopback_bind_addr("192.168.1.5:8082"));
+    }
+
+    #[test]
+    fn is_allowed_origin_accepts_valid_loopback_and_empty_origins() {
+        for origin in [
+            "",
+            "   ",
+            "http://localhost",
+            "http://localhost:5173",
+            "http://LOCALHOST:5173",
+            "HTTP://localhost:5173",
+            "https://localhost:8443",
+            "http://127.0.0.1",
+            "http://127.0.0.1:3000",
+            "https://127.0.0.1:8443",
+            "http://127.0.0.1:3000/",
+            "http://[::1]",
+            "http://[::1]:8080",
+            "https://[::1]:8443",
+        ] {
+            assert!(
+                is_allowed_origin(origin),
+                "expected origin to be allowed: {origin:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_allowed_origin_rejects_userinfo_and_malformed_authorities() {
+        for origin in [
+            // Userinfo bypasses
+            "http://localhost:8080@evil.example",
+            "http://127.0.0.1:8080@evil.example",
+            "http://[::1]:8080@evil.example",
+            "http://127.0.0.1@evil.example",
+            "http://localhost@evil.example",
+            "http://user:pass@localhost:8080",
+            "https://evil.example@127.0.0.1:8080",
+            // Query / fragment / backslash / whitespace before authority end
+            "http://localhost:8080?@evil.example",
+            "http://localhost:8080#@evil.example",
+            "http://localhost?foo=bar",
+            "http://localhost#frag",
+            "http://localhost\\evil.example",
+            "http://localhost:8080 /evil",
+            // Malformed ports / brackets / percent-encoding
+            "http://localhost:abc",
+            "http://localhost:99999",
+            "http://localhost:0",
+            "http://localhost:",
+            "http://localhost:80:90",
+            "http://localhost:+8080",
+            "http://[::1]:abc",
+            "http://[::1]:",
+            "http://[::1]extra",
+            "http://[::1",
+            "http://::1:8080",
+            "http://[127.0.0.1]:8080",
+            "http://localhost:8080%40evil.example",
+            "http://",
+            "http:///",
+            // Non-loopback hosts and disallowed schemes
+            "null",
+            "http://localhost.evil.example",
+            "http://127.0.0.1.evil.example",
+            "http://[fe80::1]:8080",
+            "https://evil.example.com",
+            "ws://localhost:8080",
+            "file:///tmp/test.html",
+        ] {
+            assert!(
+                !is_allowed_origin(origin),
+                "expected origin to be rejected: {origin:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_bridge_rejects_origin_userinfo_bypass_and_allows_loopback() {
+        let server = Arc::new(Mutex::new(ClientMcpServer::new("linux")));
+        let handle = spawn_loopback_http_bridge("127.0.0.1:0", server).expect("spawn bridge");
+        let addr = handle.addr();
+
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+        for bad_origin in [
+            "http://localhost:8080@evil.example",
+            "http://127.0.0.1:8080@evil.example",
+            "http://[::1]:8080@evil.example",
+            "http://127.0.0.1@evil.example",
+        ] {
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {bad_origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let resp = send_raw(addr, &req);
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+                "origin {bad_origin} got: {resp}"
+            );
+            assert!(
+                resp.contains(
+                    r#"{"error":{"code":"forbidden_origin","message":"Origin header is not allowed"}}"#
+                ),
+                "origin {bad_origin} missing expected error body: {resp}"
+            );
+        }
+
+        for good_origin in [
+            "http://127.0.0.1:3000",
+            "http://localhost:5173",
+            "http://[::1]:8080",
+            "https://localhost:8443",
+        ] {
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {good_origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let resp = send_raw(addr, &req);
+            assert!(
+                resp.starts_with("HTTP/1.1 200 OK\r\n"),
+                "origin {good_origin} got: {resp}"
+            );
+        }
+
+        handle.shutdown();
     }
 
     #[test]
