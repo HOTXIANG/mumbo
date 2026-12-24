@@ -339,6 +339,16 @@ public struct MumboWorkspaceView: View {
                     onOpenAudioMixer: { _ in
                         showingAudioMixer = true
                     },
+                    socialPreferences: store.participantSocialPreferences,
+                    onSetParticipantFriend: { id, isFriend in
+                        store.setParticipantFriend(id: id, isFriend: isFriend)
+                    },
+                    onSetParticipantIgnored: { id, isIgnored in
+                        Task { await store.setParticipantIgnored(id: id, isIgnored: isIgnored) }
+                    },
+                    onSetParticipantNote: { id, note in
+                        store.setParticipantNote(id: id, note: note)
+                    },
                     isPriorityDuckingEnabled: preferences.prioritySpeakerDuckingEnabled,
                     serverLatencyMs: store.serverLatencyMs,
                     serverLatencyTier: store.activeServerLatencyTier
@@ -604,6 +614,7 @@ public struct MumboWorkspaceView: View {
                     messages: store.chatMessages(for: channel.id),
                     isJoined: isJoined,
                     localIdentity: store.activeBookmark?.identity,
+                    socialPreferences: store.participantSocialPreferences,
                     onSendMessage: { text in
                         await store.sendChatMessage(text)
                     }
