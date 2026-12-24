@@ -188,6 +188,49 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
     }
 }
 
+public struct PresenceParticipant: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { identity }
+    public let identity: String
+    public let displayName: String
+    public let channelID: String
+    public let roomName: String
+    public let isMuted: Bool
+    public let joinedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case identity
+        case displayName = "display_name"
+        case channelID = "channel_id"
+        case roomName = "room_name"
+        case isMuted = "is_muted"
+        case joinedAt = "joined_at"
+    }
+
+    public init(
+        identity: String,
+        displayName: String,
+        channelID: String,
+        roomName: String,
+        isMuted: Bool = false,
+        joinedAt: String
+    ) {
+        self.identity = identity
+        self.displayName = displayName
+        self.channelID = channelID
+        self.roomName = roomName
+        self.isMuted = isMuted
+        self.joinedAt = joinedAt
+    }
+}
+
+public struct PresenceResponse: Codable, Equatable, Sendable {
+    public let participants: [PresenceParticipant]
+
+    public init(participants: [PresenceParticipant]) {
+        self.participants = participants
+    }
+}
+
 public struct MumboAPIErrorEnvelope: Codable, Equatable, Sendable {
     public struct Detail: Codable, Equatable, Sendable {
         public let code: String
@@ -204,6 +247,61 @@ public struct MumboAPIErrorEnvelope: Codable, Equatable, Sendable {
     public init(error: Detail) {
         self.error = error
     }
+}
+
+// MARK: - Client UI & Bookmark Models
+
+public struct MumboServerBookmark: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public var name: String
+    public var baseURLString: String
+    public var identity: String
+    public var displayName: String
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        baseURLString: String,
+        identity: String,
+        displayName: String
+    ) {
+        self.id = id
+        self.name = name
+        self.baseURLString = baseURLString
+        self.identity = identity
+        self.displayName = displayName
+    }
+
+    public static let localDevDefault = MumboServerBookmark(
+        id: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!,
+        name: "Local Dev",
+        baseURLString: "http://127.0.0.1:8080",
+        identity: "mumbo-user",
+        displayName: "Mumbo User"
+    )
+}
+
+public enum MumboToastType: String, Codable, Equatable, Sendable {
+    case info
+    case success
+    case error
+}
+
+public struct MumboToast: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let type: MumboToastType
+    public let message: String
+
+    public init(id: UUID = UUID(), type: MumboToastType, message: String) {
+        self.id = id
+        self.type = type
+        self.message = message
+    }
+}
+
+public enum MumboTransmitMode: String, Codable, CaseIterable, Equatable, Sendable {
+    case vad
+    case ptt
 }
 
 // MARK: - Channel Tree & Participant Models
@@ -247,6 +345,34 @@ public struct MumboChannelNode: Identifiable, Equatable, Sendable {
         }
 
         return makeChildren(of: nil)
+    }
+
+    /// Filters a channel tree by channel name, description, or participant display name/identity.
+    /// Ancestor channels are preserved when any descendant channel or participant matches.
+    public static func filter(
+        _ nodes: [MumboChannelNode],
+        participantsByChannel: [String: [MumboParticipant]],
+        query: String
+    ) -> [MumboChannelNode] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nodes }
+
+        func filterNode(_ node: MumboChannelNode) -> MumboChannelNode? {
+            let filteredChildren = node.children.compactMap(filterNode)
+            let channelMatches = node.channel.name.localizedCaseInsensitiveContains(trimmed)
+                || node.channel.description.localizedCaseInsensitiveContains(trimmed)
+            let participantMatches = (participantsByChannel[node.id] ?? []).contains { participant in
+                participant.displayName.localizedCaseInsensitiveContains(trimmed)
+                    || participant.id.localizedCaseInsensitiveContains(trimmed)
+            }
+
+            if channelMatches || participantMatches || !filteredChildren.isEmpty {
+                return MumboChannelNode(channel: node.channel, children: filteredChildren)
+            }
+            return nil
+        }
+
+        return nodes.compactMap(filterNode)
     }
 
     /// Flattens the tree into `(channel, depth)` pairs for list/outline rendering.

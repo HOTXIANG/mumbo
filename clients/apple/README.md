@@ -7,30 +7,38 @@ See [../../docs/architecture/neomumble-ui-migration.md](../../docs/architecture/
 ## Package Structure
 
 - `Sources/MumboCore/`:
-  - `Models.swift` — DTOs aligned 1:1 with `protocol/openapi.yaml` (`MumboServerInfo`, `MumboChannel`, `JoinTokenResponse`, `MumboChannelNode.buildTree`).
-  - `MumboAPIClient.swift` — `URLSession` `async`/`await` REST client with structured error envelope decoding.
-  - `VoiceTransport.swift` — Protocol abstraction boundary for `livekit/client-sdk-swift`, plus `MockVoiceTransport` for offline tests & SwiftUI previews.
+  - `Models.swift` — DTOs aligned 1:1 with `protocol/openapi.yaml` (`MumboServerInfo`, `MumboChannel`, `JoinTokenResponse`, `PresenceResponse`, `PresenceParticipant`, `MumboChannelNode.buildTree`, `MumboChannelNode.filter`), plus client models (`MumboServerBookmark`, `MumboToast`, `MumboTransmitMode`).
+  - `MumboAPIClient.swift` — `URLSession` `async`/`await` REST client including `fetchPresence()` and structured error envelope decoding.
+  - `VoiceTransport.swift` — Protocol abstraction boundary (with `onStateChange`) for `livekit/client-sdk-swift`, plus `MockVoiceTransport` for offline tests & SwiftUI previews.
+  - `MumboSessionStore.swift` — `@MainActor ObservableObject` managing server connection, bookmarks persistence, channel CRUD, presence polling + live LiveKit participant merging, mute/deafen/PTT controls, and toast notifications.
   - `MumboSessionController.swift` — `@MainActor` session controller decoupling UI and MCP tooling from concrete voice transports.
   - `MCPProtocol.swift`, `MumboClientMCPServer.swift`, `MCPHTTPBridge.swift` — Native Swift MCP (`2025-03-26`) debug bridge and `Network.framework` loopback-only Streamable HTTP server.
+- `Sources/MumboLiveKit/`:
+  - `LiveKitVoiceTransport.swift` — `VoiceTransport` implementation backed by `livekit/client-sdk-swift` v2 (`LiveKit.Room` + `RoomDelegate`).
 - `Sources/MumboAppleMCP/` — Standalone CLI supporting `--stdio`, `--http <port>`, and `--server-url <url>`.
 - `Sources/MumboUI/`:
-  - `PlatformTypes.swift` — Cross-platform iOS/macOS helpers & NeoMumble channel layout metrics.
-  - `ChannelTreeView.swift` — Collapsible hierarchical channel tree with active speaker indicators.
-  - `MumboRootView.swift` — Adaptive `NavigationSplitView` shell with mute/deafen controls.
-- `Tests/MumboCoreTests/` — Offline unit tests for JSON decoding, tree building, API client behavior, and `VoiceTransport`.
+  - `PlatformTypes.swift` & `PlatformHaptics.swift` — Cross-platform iOS/macOS helpers, haptics, and NeoMumble channel layout metrics.
+  - `ToastView.swift` — Glass banner toast (max width 620pt on macOS/iPad).
+  - `PTTButton.swift` — Draggable floating Push-to-Talk button and macOS `PTTKeyboardMonitor`.
+  - `WelcomeView.swift` & `ServerBookmarkEditorView.swift` — Quick Connect (`http://127.0.0.1:8080`), `/healthz` latency check, and saved bookmarks CRUD. Never activates the microphone on the Welcome screen.
+  - `ChannelEditSheet.swift` — Create sub-channel modal.
+  - `ChannelTreeView.swift` — Hierarchical channel tree with search/filter, participant counts, green talking indicators, mute/deafen badges, and context menu actions.
+  - `MumboRootView.swift` — Adaptive stateless `MumboRootView` plus stateful `MumboWorkspaceView`.
+- `Sources/MumboApp/`:
+  - `MumboApp.swift` — Pure SwiftUI macOS 14+ / iOS 17+ executable entrypoint wired to `LiveKitVoiceTransport`.
+- `Tests/MumboCoreTests/` — Offline unit tests (zero LiveKit import) for JSON decoding, presence API, tree building/filtering, and `MumboSessionStore` lifecycle.
 
-## Quick Verification
+## Commands
 
 ```bash
 cd clients/apple
+
+# Run offline MumboCore unit tests
 swift test
+
+# Build all libraries and the MumboApp executable
+swift build
+
+# Launch the interactive macOS client window
+swift run MumboApp
 ```
-
-## Snapping In LiveKit Swift SDK (M2)
-
-1. Uncomment the dependency in `Package.swift`:
-   ```swift
-   .package(url: "https://github.com/livekit/client-sdk-swift.git", from: "2.0.0")
-   ```
-2. Add `LiveKitVoiceTransport: VoiceTransport` wrapping `LiveKit.Room`, mapping `connect(using:)` to `room.connect(url: joinToken.url, token: joinToken.token)` and active speaker events to `participants`.
-3. Port remaining NeoMumble views (`WelcomeView`, `PTTButton`, `ToastView`, and the DAW-style `AudioPluginMixerView`) onto `MumboSessionStore`.
