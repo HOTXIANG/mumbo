@@ -8,6 +8,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.Socket
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -103,14 +106,20 @@ class LoopbackMcpHttpServerTest {
             val forbiddenResp = httpClient.send(forbiddenReq, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
             assertEquals(403, forbiddenResp.statusCode())
 
-            // 4. Oversized body (> 1 MiB) is rejected with 413 Payload Too Large.
-            val oversized = "a".repeat(MAX_MCP_HTTP_BODY_BYTES + 128)
-            val oversizedReq = HttpRequest.newBuilder(URI.create(endpoint))
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(oversized))
-                .build()
-            val oversizedResp = httpClient.send(oversizedReq, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
-            assertEquals(413, oversizedResp.statusCode())
+            // 4. Oversized Content-Length (> 1 MiB) is rejected with 413 Payload Too Large + Connection: close.
+            // Use a raw socket sending only headers so Linux kernels do not raise IOException on write-after-RST.
+            val oversizedResp = sendRawHttp(
+                port = server.boundPort,
+                rawRequest = buildString {
+                    append("POST /mcp HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:${server.boundPort}\r\n")
+                    append("Content-Type: application/json\r\n")
+                    append("Content-Length: ${MAX_MCP_HTTP_BODY_BYTES + 1}\r\n")
+                    append("\r\n")
+                },
+            )
+            assertTrue("expected 413 status line, got: $oversizedResp", oversizedResp.statusLine.contains(" 413 "))
+            assertEquals("close", oversizedResp.headers["connection"]?.lowercase())
 
             // 5. Unknown path returns 404.
             val notFoundReq = HttpRequest.newBuilder(URI.create("http://127.0.0.1:${server.boundPort}/other"))
@@ -132,6 +141,56 @@ class LoopbackMcpHttpServerTest {
             val deleteResp = httpClient.send(deleteReq, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
             assertEquals(204, deleteResp.statusCode())
             assertFalse(server.activeSessionIds().contains(issuedSession))
+        }
+    }
+
+    @Test
+    fun `rejects oversized chunked streaming body with 413 and Connection close`() {
+        val bridge = ClientMcpBridge(platform = "android")
+        LoopbackMcpHttpServer(bridge, host = "127.0.0.1", port = 0, maxBodyBytes = 256).use { server ->
+            server.start()
+            val body = "a".repeat(512)
+            val chunkSizeHex = body.length.toString(16)
+            val resp = sendRawHttp(
+                port = server.boundPort,
+                rawRequest = buildString {
+                    append("POST /mcp HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:${server.boundPort}\r\n")
+                    append("Content-Type: application/json\r\n")
+                    append("Transfer-Encoding: chunked\r\n")
+                    append("\r\n")
+                    append("$chunkSizeHex\r\n$body\r\n0\r\n\r\n")
+                },
+            )
+            assertTrue("expected 413 status line, got: $resp", resp.statusLine.contains(" 413 "))
+            assertEquals("close", resp.headers["connection"]?.lowercase())
+        }
+    }
+
+    private data class RawHttpResponse(
+        val statusLine: String,
+        val headers: Map<String, String>,
+    )
+
+    private fun sendRawHttp(port: Int, rawRequest: String): RawHttpResponse {
+        Socket("127.0.0.1", port).use { socket ->
+            socket.soTimeout = 5000
+            val out = socket.getOutputStream()
+            out.write(rawRequest.toByteArray(StandardCharsets.UTF_8))
+            out.flush()
+
+            val reader = BufferedReader(InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8))
+            val statusLine = reader.readLine() ?: ""
+            val headers = mutableMapOf<String, String>()
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+                val colon = line.indexOf(':')
+                if (colon > 0) {
+                    headers[line.substring(0, colon).trim().lowercase()] = line.substring(colon + 1).trim()
+                }
+            }
+            return RawHttpResponse(statusLine, headers)
         }
     }
 }

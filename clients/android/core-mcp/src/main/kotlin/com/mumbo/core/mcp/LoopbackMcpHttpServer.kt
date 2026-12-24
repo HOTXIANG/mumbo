@@ -35,6 +35,7 @@ class LoopbackMcpHttpServer(
     private val bridge: ClientMcpBridge,
     val host: String = "127.0.0.1",
     val port: Int = DEFAULT_ANDROID_DEBUG_HTTP_PORT,
+    val maxBodyBytes: Int = MAX_MCP_HTTP_BODY_BYTES,
 ) : Closeable {
 
     private val running = AtomicBoolean(false)
@@ -48,6 +49,9 @@ class LoopbackMcpHttpServer(
         }
         require(port in 0..65535) {
             "Port must be in 0..65535, got: $port"
+        }
+        require(maxBodyBytes > 0) {
+            "maxBodyBytes must be positive, got: $maxBodyBytes"
         }
     }
 
@@ -192,22 +196,24 @@ class LoopbackMcpHttpServer(
                 )
                 return
             }
-            if (declaredLength > MAX_MCP_HTTP_BODY_BYTES.toLong()) {
+            if (declaredLength > maxBodyBytes.toLong()) {
+                exchange.responseHeaders.set("Connection", "close")
                 sendJson(
                     exchange,
                     413,
-                    """{"error":{"code":"payload_too_large","message":"request body exceeds 1 MiB limit"}}""",
+                    """{"error":{"code":"payload_too_large","message":"request body exceeds limit"}}""",
                 )
                 return
             }
         }
 
-        val bodyBytes = readBoundedBody(exchange, MAX_MCP_HTTP_BODY_BYTES)
+        val bodyBytes = readBoundedBody(exchange, maxBodyBytes)
         if (bodyBytes == null) {
+            exchange.responseHeaders.set("Connection", "close")
             sendJson(
                 exchange,
                 413,
-                """{"error":{"code":"payload_too_large","message":"request body exceeds 1 MiB limit"}}""",
+                """{"error":{"code":"payload_too_large","message":"request body exceeds limit"}}""",
             )
             return
         }
