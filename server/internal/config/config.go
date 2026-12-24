@@ -49,6 +49,14 @@ const (
 	DefaultAuditPath = ""
 	// DefaultMessagePath keeps message storage derived from DataPath (or memory when DataPath is empty).
 	DefaultMessagePath = ""
+	// DefaultProfilePath keeps user profile storage derived from DataPath (or memory when DataPath is empty).
+	DefaultProfilePath = ""
+	// DefaultAvatarDir keeps avatar object storage derived from DataPath (or memory when DataPath is empty).
+	DefaultAvatarDir = ""
+	// DefaultAvatarMaxBytes is the default maximum avatar upload size (2 MiB).
+	DefaultAvatarMaxBytes int64 = 2 << 20
+	// MaxAllowedAvatarMaxBytes is the upper bound for MUMBO_AVATAR_MAX_BYTES (10 MiB).
+	MaxAllowedAvatarMaxBytes int64 = 10 << 20
 	// DefaultMessageRateLimitPerMin is the default per-IP rate limit for sending messages.
 	DefaultMessageRateLimitPerMin = 60
 	// DefaultTreeBroadcastRateLimitPerMin is the default per-IP rate limit for tree broadcasts.
@@ -113,6 +121,8 @@ const (
 	DefaultChannelCreateRateLimitPerMin = 30
 	// DefaultPublicStatsEnabled controls whether GET /api/v1/status exposes active_users.
 	DefaultPublicStatsEnabled = true
+	// DefaultStatusExposeCounts controls whether GET /api/v1/status exposes active_users and max_users.
+	DefaultStatusExposeCounts = true
 	// DefaultServerLoopbackEnabled controls whether private server loopback audio
 	// monitoring sessions (POST /api/v1/loopback/session) are enabled.
 	DefaultServerLoopbackEnabled = true
@@ -154,6 +164,9 @@ type Config struct {
 	ACLPath                         string
 	AuditPath                       string
 	MessagePath                     string
+	ProfilePath                     string
+	AvatarDir                       string
+	AvatarMaxBytes                  int64
 	AttachmentDir                   string
 	AttachmentS3Bucket              string
 	AttachmentS3Endpoint            string
@@ -194,6 +207,7 @@ type Config struct {
 	MessageRateLimitPerMin          int
 	TreeBroadcastRateLimitPerMin    int
 	PublicStatsEnabled              bool
+	StatusExposeCounts              bool
 	ServerLoopbackEnabled           bool
 	StatusRateLimitPerMin           int
 	PresenceReconcileInterval       time.Duration
@@ -325,6 +339,20 @@ func LoadFromEnv() (Config, error) {
 		sources["MUMBO_MESSAGE_PATH"] = "env"
 	}
 
+	profilePath := DefaultProfilePath
+	sources["MUMBO_PROFILE_PATH"] = "default"
+	if raw, ok := os.LookupEnv("MUMBO_PROFILE_PATH"); ok {
+		profilePath = strings.TrimSpace(raw)
+		sources["MUMBO_PROFILE_PATH"] = "env"
+	}
+
+	avatarDir := DefaultAvatarDir
+	sources["MUMBO_AVATAR_DIR"] = "default"
+	if raw, ok := os.LookupEnv("MUMBO_AVATAR_DIR"); ok {
+		avatarDir = strings.TrimSpace(raw)
+		sources["MUMBO_AVATAR_DIR"] = "env"
+	}
+
 	attachmentDir := DefaultAttachmentDir
 	sources["MUMBO_ATTACHMENT_DIR"] = "default"
 	if raw, ok := os.LookupEnv("MUMBO_ATTACHMENT_DIR"); ok {
@@ -364,6 +392,9 @@ func LoadFromEnv() (Config, error) {
 		ACLPath:                         aclPath,
 		AuditPath:                       auditPath,
 		MessagePath:                     messagePath,
+		ProfilePath:                     profilePath,
+		AvatarDir:                       avatarDir,
+		AvatarMaxBytes:                  DefaultAvatarMaxBytes,
 		AttachmentDir:                   attachmentDir,
 		AttachmentS3Bucket:              getStr("MUMBO_ATTACHMENT_S3_BUCKET", ""),
 		AttachmentS3Endpoint:            getStr("MUMBO_ATTACHMENT_S3_ENDPOINT", ""),
@@ -401,6 +432,7 @@ func LoadFromEnv() (Config, error) {
 		MessageRateLimitPerMin:          DefaultMessageRateLimitPerMin,
 		TreeBroadcastRateLimitPerMin:    DefaultTreeBroadcastRateLimitPerMin,
 		PublicStatsEnabled:              DefaultPublicStatsEnabled,
+		StatusExposeCounts:              DefaultStatusExposeCounts,
 		ServerLoopbackEnabled:           DefaultServerLoopbackEnabled,
 		StatusRateLimitPerMin:           DefaultStatusRateLimitPerMin,
 		PresenceReconcileInterval:       DefaultPresenceReconcileInterval,
@@ -410,12 +442,25 @@ func LoadFromEnv() (Config, error) {
 	}
 	sources["MUMBO_TEMP_CHANNEL_GRACE_PERIOD"] = "default"
 	sources["MUMBO_IDENTITY_CONFLICT_POLICY"] = "default"
+	sources["MUMBO_AVATAR_MAX_BYTES"] = "default"
 	sources["MUMBO_ATTACHMENT_MAX_BYTES"] = "default"
 	sources["MUMBO_ATTACHMENT_ORPHAN_TTL"] = "default"
 	sources["MUMBO_ATTACHMENT_RETENTION_TTL"] = "default"
 	sources["MUMBO_ATTACHMENT_CLEANUP_INTERVAL"] = "default"
 	sources["MUMBO_ATTACHMENT_UPLOAD_RATE_LIMIT_PER_MIN"] = "default"
 	sources["MUMBO_ATTACHMENT_THUMB_MAX_DIM"] = "default"
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_AVATAR_MAX_BYTES")); raw != "" {
+		limit, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_AVATAR_MAX_BYTES %q: %w", raw, err)
+		}
+		if limit <= 0 || limit > MaxAllowedAvatarMaxBytes {
+			return Config{}, fmt.Errorf("invalid MUMBO_AVATAR_MAX_BYTES %q: must be between 1 and %d", raw, MaxAllowedAvatarMaxBytes)
+		}
+		cfg.AvatarMaxBytes = limit
+		sources["MUMBO_AVATAR_MAX_BYTES"] = "env"
+	}
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_ATTACHMENT_MAX_BYTES")); raw != "" {
 		maxBytes, err := strconv.ParseInt(raw, 10, 64)
@@ -664,6 +709,16 @@ func LoadFromEnv() (Config, error) {
 		sources["MUMBO_PUBLIC_STATS_ENABLED"] = "env"
 	}
 
+	sources["MUMBO_STATUS_EXPOSE_COUNTS"] = "default"
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_STATUS_EXPOSE_COUNTS")); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_STATUS_EXPOSE_COUNTS %q: %w", raw, err)
+		}
+		cfg.StatusExposeCounts = enabled
+		sources["MUMBO_STATUS_EXPOSE_COUNTS"] = "env"
+	}
+
 	sources["MUMBO_SERVER_LOOPBACK_ENABLED"] = "default"
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_SERVER_LOOPBACK_ENABLED")); raw != "" {
 		enabled, err := strconv.ParseBool(raw)
@@ -815,6 +870,9 @@ func (c Config) Validate() error {
 	}
 	if c.TempChannelGracePeriod < 0 {
 		return errors.New("MUMBO_TEMP_CHANNEL_GRACE_PERIOD must be non-negative")
+	}
+	if c.AvatarMaxBytes < 0 || c.AvatarMaxBytes > MaxAllowedAvatarMaxBytes {
+		return fmt.Errorf("MUMBO_AVATAR_MAX_BYTES must be between 0 and %d", MaxAllowedAvatarMaxBytes)
 	}
 	if strings.TrimSpace(c.DBDriver) != "" && !IsValidDBDriver(c.DBDriver) {
 		return fmt.Errorf(

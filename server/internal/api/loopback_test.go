@@ -92,6 +92,7 @@ func newLoopbackTestHandler(t *testing.T, enabled bool, rateLimit int, nowFn fun
 		MCPAllowDebugTools:    true,
 		MCPAllowAdminTools:    true,
 		PublicStatsEnabled:    true,
+		StatusExposeCounts:    true,
 		ServerLoopbackEnabled: enabled,
 		AdminEnabled:          true,
 		AdminBootstrapToken:   "test-loopback-admin-token",

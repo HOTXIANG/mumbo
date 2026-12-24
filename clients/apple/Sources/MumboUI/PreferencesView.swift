@@ -323,16 +323,15 @@ public struct PreferencesView: View {
                 }
 
                 if preferences.transmitMode == .ptt {
+                    #if os(macOS)
+                    PTTKeyRecorderRow(binding: $preferences.pttBinding)
+                    PTTPermissionGuidanceBanner()
+                    #else
                     Picker(l10n("PTT Hotkey"), selection: $preferences.pttHotkeyCode) {
                         ForEach(MumboPTTHotkeyOption.allCases) { option in
                             Text(option.displayName).tag(option.rawValue)
                         }
                     }
-
-                    #if os(macOS)
-                    Text(l10n("PTT hotkey is in-app focus only and works while Mumbo is the active window."))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                     #endif
 
                     Toggle(l10n("Show Floating PTT Button"), isOn: $preferences.showPTTButton)
@@ -344,6 +343,40 @@ public struct PreferencesView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+            }
+
+            Section("Output") {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Output Volume")
+                        Spacer()
+                        Text("\(Int((preferences.globalOutputVolume * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(
+                                MumboPreferencesStore.isGlobalOutputVolumeAtUnityDetent(preferences.globalOutputVolume)
+                                    ? Color.accentColor
+                                    : .secondary
+                            )
+                        if !MumboPreferencesStore.isGlobalOutputVolumeAtUnityDetent(preferences.globalOutputVolume) {
+                            Button("Reset") {
+                                preferences.globalOutputVolume = MumboPreferencesStore.globalOutputVolumeDefault
+                            }
+                            .font(.caption)
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                    Slider(
+                        value: $preferences.globalOutputVolume,
+                        in: MumboPreferencesStore.globalOutputVolumeRange
+                    )
+                    Text("Snaps automatically to 100% (±2.5% detent).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                #if os(iOS)
+                Toggle("Speakerphone", isOn: $preferences.speakerOutputPreferred)
+                #endif
             }
 
             Section("Sidetone") {
@@ -397,11 +430,16 @@ public struct PreferencesView: View {
             }
 
             Section(l10n("Plugin Host")) {
+                LabeledContent("Sample Rate") {
+                    Text("\(MumboPreferencesStore.lockedSampleRateHz / 1000) kHz (locked)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
                 Picker(l10n("Target Buffer Size"), selection: $preferences.pluginHostBufferFrames) {
-                    Text("240 frames (5 ms)").tag(240)
-                    Text("480 frames (10 ms)").tag(480)
-                    Text("960 frames (20 ms)").tag(960)
-                    Text("1024 frames").tag(1024)
+                    ForEach(MumboPreferencesStore.supportedBufferFrameTiers, id: \.self) { tier in
+                        Text(MumboPreferencesStore.bufferTierLabel(for: tier)).tag(tier)
+                    }
                 }
 
                 Button {
@@ -897,3 +935,213 @@ public struct PreferencesView: View {
     limitations under the License.
     """
 }
+
+#if os(macOS)
+/// Interactive macOS Push-to-Talk binding recorder supporting arbitrary keys (with modifiers),
+/// standalone modifier keys, and mouse side/extra buttons with inline conflict validation.
+private struct PTTKeyRecorderRow: View {
+    @Binding var binding: MumboPTTBinding
+
+    @State private var recorder = MumboPTTKeyRecorderState()
+    @State private var localMonitor: Any?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Text("PTT Binding")
+                Spacer()
+
+                Text(recorder.phase == .recording ? recordingPrompt : binding.displayName)
+                    .font(.system(.callout, design: .rounded).weight(.medium))
+                    .foregroundStyle(recorder.phase == .recording ? Color.accentColor : Color.primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(recorder.phase == .recording ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.12))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(
+                                recorder.phase == .recording ? Color.accentColor : Color.secondary.opacity(0.28),
+                                lineWidth: recorder.phase == .recording ? 1.5 : 1
+                            )
+                    )
+                    .accessibilityLabel("Current Push to Talk binding: \(binding.displayName)")
+
+                if recorder.phase == .recording {
+                    Button("Cancel") {
+                        stopRecording()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                } else {
+                    Button("Record") {
+                        startRecording()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityHint("Press a key, modifier, or mouse side button to bind Push to Talk")
+
+                    Menu("Presets") {
+                        ForEach(MumboPTTHotkeyOption.allCases) { option in
+                            Button(option.displayName) {
+                                let next = MumboPTTBinding.fromLegacyKeyCode(option.rawValue)
+                                recorder.clearError()
+                                binding = next
+                            }
+                        }
+                        Divider()
+                        Button("Mouse 4 (Back)") {
+                            recorder.clearError()
+                            binding = MumboPTTBinding(kind: .mouseButton, code: 3)
+                        }
+                        Button("Mouse 5 (Forward)") {
+                            recorder.clearError()
+                            binding = MumboPTTBinding(kind: .mouseButton, code: 4)
+                        }
+                    }
+                    .controlSize(.small)
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
+            }
+
+            if recorder.phase == .recording {
+                Text("Press any key combination, tap a modifier key, or click a side mouse button. Press Escape to cancel.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Supports keyboard keys, modifiers (left/right), and side mouse buttons.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let error = recorder.lastError {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .onDisappear {
+            stopRecording()
+        }
+    }
+
+    private var recordingPrompt: String {
+        if !recorder.activeModifiers.isEmpty {
+            return "\(recorder.activeModifiers.symbolPrefix)…"
+        }
+        return "Press key…"
+    }
+
+    private func startRecording() {
+        recorder.startRecording()
+        guard localMonitor == nil else { return }
+        let mask: NSEvent.EventTypeMask = [.keyDown, .flagsChanged, .otherMouseDown]
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { event in
+            guard recorder.phase == .recording else { return event }
+            if let normalized = MacOSPTTEventConverter.inputEvent(from: event) {
+                if let committed = recorder.handleEvent(normalized) {
+                    binding = committed
+                    stopRecording()
+                } else if recorder.phase == .idle {
+                    // User cancelled with Escape.
+                    stopRecording()
+                }
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func stopRecording() {
+        recorder.cancelRecording()
+        if let localMonitor {
+            NSEvent.removeMonitor(localMonitor)
+            self.localMonitor = nil
+        }
+    }
+}
+
+/// Surfaces macOS Input Monitoring permission state with clear fallback status and recovery actions.
+private struct PTTPermissionGuidanceBanner: View {
+    @State private var permissionStatus: MumboPTTPermissionStatus = MacOSInputMonitoringPermissions.currentStatus()
+    @State private var activeObserver: NSObjectProtocol?
+
+    var body: some View {
+        Group {
+            if permissionStatus == .granted {
+                Label("Global Push-to-Talk active — works while Mumbo is unfocused.", systemImage: "checkmark.shield.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .foregroundStyle(.orange)
+                            .font(.callout)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Global PTT requires Input Monitoring permission")
+                                .font(.caption.weight(.semibold))
+                            Text("Currently falling back to in-app window monitoring (works only while Mumbo is focused).")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Button("Request Permission") {
+                            _ = MacOSInputMonitoringPermissions.requestAccess()
+                            permissionStatus = MacOSInputMonitoringPermissions.currentStatus()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+
+                        Button("Open System Settings") {
+                            MacOSInputMonitoringPermissions.openInputMonitoringSettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("Retry") {
+                            permissionStatus = MacOSInputMonitoringPermissions.currentStatus()
+                        }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.orange.opacity(0.10))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.30), lineWidth: 1)
+                )
+            }
+        }
+        .onAppear {
+            permissionStatus = MacOSInputMonitoringPermissions.currentStatus()
+            guard activeObserver == nil else { return }
+            activeObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                Task { @MainActor in
+                    permissionStatus = MacOSInputMonitoringPermissions.currentStatus()
+                }
+            }
+        }
+        .onDisappear {
+            if let activeObserver {
+                NotificationCenter.default.removeObserver(activeObserver)
+                self.activeObserver = nil
+            }
+        }
+    }
+}
+#endif

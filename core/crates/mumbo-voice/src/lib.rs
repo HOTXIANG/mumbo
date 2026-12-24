@@ -1427,7 +1427,456 @@ pub struct VoiceStateSnapshot {
     pub transmitting: bool,
     #[serde(default)]
     pub local_audio_level: f32,
+    #[serde(default)]
+    pub loopback_mode: LoopbackMode,
+    #[serde(default = "default_loopback_gain")]
+    pub loopback_gain: f32,
     pub participants: Vec<ParticipantState>,
+}
+
+/// Default loopback monitoring gain (`0.8` = 80%) aligned with Apple benchmark.
+pub const LOOPBACK_DEFAULT_GAIN: f32 = 0.8;
+/// Minimum loopback monitoring gain.
+pub const LOOPBACK_MIN_GAIN: f32 = 0.0;
+/// Maximum loopback monitoring gain.
+pub const LOOPBACK_MAX_GAIN: f32 = 1.0;
+
+fn default_loopback_gain() -> f32 {
+    LOOPBACK_DEFAULT_GAIN
+}
+
+/// Clamps loopback monitoring gain into `[0.0, 1.0]`, falling back to
+/// [`LOOPBACK_DEFAULT_GAIN`] (`0.8`) for `NaN`.
+#[inline]
+pub fn clamp_loopback_gain(raw: f32) -> f32 {
+    if raw.is_nan() {
+        return LOOPBACK_DEFAULT_GAIN;
+    }
+    if !raw.is_finite() {
+        return if raw.is_sign_positive() {
+            LOOPBACK_MAX_GAIN
+        } else {
+            LOOPBACK_MIN_GAIN
+        };
+    }
+    raw.clamp(LOOPBACK_MIN_GAIN, LOOPBACK_MAX_GAIN)
+}
+
+/// Mutually exclusive audio loopback monitoring mode aligned with
+/// `MumboLoopbackMode` in `clients/apple/Sources/MumboCore/Models.swift`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopbackMode {
+    #[default]
+    Off,
+    Local,
+    Server,
+}
+
+impl LoopbackMode {
+    /// Returns `true` when either `Local` or `Server` loopback monitoring is active.
+    pub fn is_active(self) -> bool {
+        self != Self::Off
+    }
+
+    /// Only `Local` mode zeroes the shared capture path in place.
+    /// `Server` mode releases normal channel mic capture and publishes from its own
+    /// dedicated `Room`, so global capture zeroing must not silence `pub_room`.
+    pub fn pauses_global_capture_uplink(self) -> bool {
+        self == Self::Local
+    }
+
+    /// Returns the wire identifier matching Apple/OpenAPI naming.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Local => "local",
+            Self::Server => "server",
+        }
+    }
+}
+
+/// Dual-identity LiveKit SFU loopback parameters mapped from
+/// `POST /api/v1/loopback/session` (`LoopbackSessionResponse`).
+///
+/// Redaction invariant: [`fmt::Debug`] strictly omits `publisher_token`,
+/// `subscriber_token`, and `room_name`. [`Drop`] volatile-zeroizes sensitive fields.
+#[derive(Clone, Deserialize)]
+pub struct ServerLoopbackParams {
+    pub session_id: String,
+    pub room_name: String,
+    pub url: String,
+    pub publisher_token: String,
+    pub subscriber_token: String,
+    #[serde(default)]
+    pub publisher_identity: String,
+    #[serde(default)]
+    pub subscriber_identity: String,
+    #[serde(default)]
+    pub audio_profile: AudioProfile,
+}
+
+impl fmt::Debug for ServerLoopbackParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerLoopbackParams")
+            .field("session_id", &self.session_id)
+            .field("room_name", &"[REDACTED]")
+            .field("url", &self.url)
+            .field("publisher_token", &"[REDACTED]")
+            .field("subscriber_token", &"[REDACTED]")
+            .field("publisher_identity", &self.publisher_identity)
+            .field("subscriber_identity", &self.subscriber_identity)
+            .field("audio_profile", &self.audio_profile)
+            .finish()
+    }
+}
+
+impl Drop for ServerLoopbackParams {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.publisher_token);
+        zeroize_string(&mut self.subscriber_token);
+        zeroize_string(&mut self.room_name);
+    }
+}
+
+/// Validates [`ServerLoopbackParams`] without ever echoing tokens or `room_name`
+/// in returned error messages.
+pub fn validate_server_loopback_params(params: &ServerLoopbackParams) -> Result<(), VoiceError> {
+    if params.session_id.trim().is_empty() {
+        return Err(VoiceError::InvalidEndpoint(
+            "loopback session_id must be non-empty".to_string(),
+        ));
+    }
+    let url = params.url.trim();
+    if !(url.starts_with("ws://") || url.starts_with("wss://")) {
+        return Err(VoiceError::InvalidEndpoint(
+            "loopback url must start with ws:// or wss://".to_string(),
+        ));
+    }
+    if params.room_name.trim().is_empty() {
+        return Err(VoiceError::InvalidEndpoint(
+            "loopback room_name must be non-empty".to_string(),
+        ));
+    }
+    if params.publisher_token.trim().is_empty() {
+        return Err(VoiceError::InvalidEndpoint(
+            "loopback publisher_token must be non-empty".to_string(),
+        ));
+    }
+    if params.subscriber_token.trim().is_empty() {
+        return Err(VoiceError::InvalidEndpoint(
+            "loopback subscriber_token must be non-empty".to_string(),
+        ));
+    }
+    if params.publisher_token == params.subscriber_token {
+        return Err(VoiceError::InvalidEndpoint(
+            "loopback publisher_token and subscriber_token must be distinct".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Strictly redacted SFU round-trip telemetry for Server Loopback mode.
+/// Never carries candidate IPs, room names, or tokens.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct LoopbackTelemetry {
+    pub rtt_ms: Option<u32>,
+    pub jitter_ms: Option<f32>,
+    pub packet_loss_pct: Option<f32>,
+    pub bitrate_kbps: Option<u32>,
+    pub audio_codec: Option<String>,
+    pub audio_profile: Option<AudioProfile>,
+}
+
+/// Lock-free single-producer / single-consumer PCM16 ring buffer for local
+/// audio loopback monitoring.
+///
+/// Safety invariants:
+/// - Single producer calls [`Self::push`] (advances `write_idx`).
+/// - Single consumer calls [`Self::pop`] (advances `read_idx`).
+/// - Control threads call [`Self::request_reset`], which only sets an atomic
+///   generation flag; the consumer drains cleanly on its next `pop()` without
+///   cross-thread mutation of `read_idx`.
+pub struct LockFreeSpscRingBuffer {
+    buffer: Box<[std::sync::atomic::AtomicI16]>,
+    mask: usize,
+    write_idx: std::sync::atomic::AtomicUsize,
+    read_idx: std::sync::atomic::AtomicUsize,
+    reset_epoch: std::sync::atomic::AtomicU64,
+    reset_target_write: std::sync::atomic::AtomicUsize,
+    consumer_epoch: std::sync::atomic::AtomicU64,
+}
+
+impl LockFreeSpscRingBuffer {
+    /// Creates a new ring buffer rounded up to a power-of-two capacity (minimum 2).
+    pub fn new(requested_capacity: usize) -> Self {
+        let capacity = requested_capacity.max(2).next_power_of_two();
+        let mut vec = Vec::with_capacity(capacity);
+        for _ in 0..capacity {
+            vec.push(std::sync::atomic::AtomicI16::new(0));
+        }
+        Self {
+            buffer: vec.into_boxed_slice(),
+            mask: capacity - 1,
+            write_idx: std::sync::atomic::AtomicUsize::new(0),
+            read_idx: std::sync::atomic::AtomicUsize::new(0),
+            reset_epoch: std::sync::atomic::AtomicU64::new(0),
+            reset_target_write: std::sync::atomic::AtomicUsize::new(0),
+            consumer_epoch: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.buffer.len()
+    }
+
+    /// Requests a thread-safe logical reset without touching `read_idx` from the
+    /// control thread while a render callback may be active. Discards only samples
+    /// written prior to this call so fresh samples written after entering a new
+    /// session are preserved.
+    pub fn request_reset(&self) {
+        use std::sync::atomic::Ordering;
+        let snapshot_write = self.write_idx.load(Ordering::Acquire);
+        self.reset_target_write
+            .store(snapshot_write, Ordering::Release);
+        self.reset_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// Writes as many samples from `input` as fit without blocking.
+    /// Returns the number of samples written.
+    pub fn push(&self, input: &[i16]) -> usize {
+        use std::sync::atomic::Ordering;
+        let write = self.write_idx.load(Ordering::Relaxed);
+        let read = self.read_idx.load(Ordering::Acquire);
+        let used = write.wrapping_sub(read);
+        let free = self.buffer.len().saturating_sub(used);
+        let count = input.len().min(free);
+        for (i, &sample) in input.iter().take(count).enumerate() {
+            self.buffer[(write.wrapping_add(i)) & self.mask].store(sample, Ordering::Relaxed);
+        }
+        self.write_idx
+            .store(write.wrapping_add(count), Ordering::Release);
+        count
+    }
+
+    /// Reads up to `output.len()` samples into `output`, applying `gain` and
+    /// silencing immediately if `muted` is `true`. Pending reset epochs advance
+    /// `read_idx` safely from the consumer side up to the pre-reset write cursor.
+    /// Remaining slots in `output` are filled with zeroes.
+    pub fn pop_scaled(&self, output: &mut [i16], gain: f32, muted: bool) -> usize {
+        use std::sync::atomic::Ordering;
+        let mut read = self.read_idx.load(Ordering::Relaxed);
+        // Load `target_epoch` BEFORE `reset_target_write` and `write_idx` so any
+        // observed reset cursor is strictly `<= write` under concurrent push/reset.
+        let target_epoch = self.reset_epoch.load(Ordering::Acquire);
+        let current_epoch = self.consumer_epoch.load(Ordering::Relaxed);
+        let (target_read_opt, next_epoch) = if target_epoch != current_epoch {
+            (
+                Some(self.reset_target_write.load(Ordering::Acquire)),
+                target_epoch,
+            )
+        } else {
+            (None, current_epoch)
+        };
+        let write = self.write_idx.load(Ordering::Acquire);
+        if let Some(target_read) = target_read_opt {
+            let available = write.wrapping_sub(read);
+            let skip = target_read.wrapping_sub(read);
+            if skip > 0 && skip <= available {
+                read = target_read;
+                self.read_idx.store(read, Ordering::Release);
+            }
+            self.consumer_epoch.store(next_epoch, Ordering::Release);
+        }
+
+        let available = write.wrapping_sub(read);
+        let count = output.len().min(available);
+        let clamped_gain = if muted {
+            0.0
+        } else {
+            clamp_loopback_gain(gain)
+        };
+
+        if clamped_gain == 0.0 {
+            output.fill(0);
+        } else {
+            for (i, slot) in output.iter_mut().take(count).enumerate() {
+                let sample =
+                    self.buffer[(read.wrapping_add(i)) & self.mask].load(Ordering::Relaxed);
+                let scaled = (sample as f32 * clamped_gain)
+                    .round()
+                    .clamp(-32_768.0, 32_767.0);
+                *slot = scaled as i16;
+            }
+            if count < output.len() {
+                output[count..].fill(0);
+            }
+        }
+
+        self.read_idx
+            .store(read.wrapping_add(count), Ordering::Release);
+        count
+    }
+}
+
+/// Strictly redacted loopback state snapshot shared between Rust transports and C ABI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopbackState {
+    pub mode: LoopbackMode,
+    pub gain: f32,
+    pub uplink_paused: bool,
+    pub audio_level: f32,
+    pub active_session_id: Option<String>,
+    pub telemetry: Option<LoopbackTelemetry>,
+}
+
+impl Default for LoopbackState {
+    fn default() -> Self {
+        Self {
+            mode: LoopbackMode::Off,
+            gain: LOOPBACK_DEFAULT_GAIN,
+            uplink_paused: false,
+            audio_level: 0.0,
+            active_session_id: None,
+            telemetry: None,
+        }
+    }
+}
+
+/// Pure SDK-independent loopback state machine & local SPSC ring-buffer controller.
+/// Enforces mutual exclusivity, gain clamping, deafen silencing, and zero token retention.
+pub struct LoopbackController {
+    mode: LoopbackMode,
+    gain: f32,
+    uplink_paused: bool,
+    active_session_id: Option<String>,
+    telemetry: Option<LoopbackTelemetry>,
+    ring: LockFreeSpscRingBuffer,
+    meter: AtomicAudioMeter,
+}
+
+impl Default for LoopbackController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LoopbackController {
+    pub fn new() -> Self {
+        Self {
+            mode: LoopbackMode::Off,
+            gain: LOOPBACK_DEFAULT_GAIN,
+            uplink_paused: false,
+            active_session_id: None,
+            telemetry: None,
+            ring: LockFreeSpscRingBuffer::new(4096),
+            meter: AtomicAudioMeter::new(),
+        }
+    }
+
+    pub fn mode(&self) -> LoopbackMode {
+        self.mode
+    }
+
+    pub fn gain(&self) -> f32 {
+        self.gain
+    }
+
+    pub fn is_uplink_paused(&self) -> bool {
+        self.uplink_paused
+    }
+
+    pub fn set_gain(&mut self, gain: f32) -> f32 {
+        self.gain = clamp_loopback_gain(gain);
+        self.gain
+    }
+
+    pub fn set_local(&mut self, enabled: bool) {
+        if enabled {
+            // Transition cleanly from any prior mode (avoids dual-producer race).
+            self.stop();
+            self.mode = LoopbackMode::Local;
+            self.uplink_paused = true;
+            self.active_session_id = None;
+            self.telemetry = None;
+            self.ring.request_reset();
+            self.meter.reset();
+        } else if self.mode == LoopbackMode::Local {
+            self.stop();
+        }
+    }
+
+    pub fn start_server(&mut self, mut params: ServerLoopbackParams) -> Result<(), VoiceError> {
+        validate_server_loopback_params(&params)?;
+        // Transition cleanly from any prior mode before entering Server loopback.
+        self.stop();
+        let session_id = std::mem::take(&mut params.session_id);
+        let audio_profile = params.audio_profile;
+        // Explicitly zeroize sensitive fields immediately after validation.
+        zeroize_string(&mut params.publisher_token);
+        zeroize_string(&mut params.subscriber_token);
+        zeroize_string(&mut params.room_name);
+        self.mode = LoopbackMode::Server;
+        self.uplink_paused = true;
+        self.active_session_id = Some(session_id);
+        self.telemetry = Some(LoopbackTelemetry {
+            rtt_ms: None,
+            jitter_ms: None,
+            packet_loss_pct: None,
+            bitrate_kbps: None,
+            audio_codec: Some("opus".to_string()),
+            audio_profile: Some(audio_profile),
+        });
+        self.meter.reset();
+        Ok(())
+    }
+
+    pub fn stop(&mut self) {
+        self.mode = LoopbackMode::Off;
+        self.uplink_paused = false;
+        self.active_session_id = None;
+        self.telemetry = None;
+        self.ring.request_reset();
+        self.meter.reset();
+    }
+
+    pub fn push_local_pcm(&self, samples: &[i16], now_ms: u64) -> usize {
+        if self.mode != LoopbackMode::Local {
+            return 0;
+        }
+        let written = self.ring.push(samples);
+        if written > 0 {
+            self.meter.observe_pcm_i16(&samples[..written], now_ms);
+        }
+        written
+    }
+
+    pub fn pop_local_pcm(&self, output: &mut [i16], deafened: bool) -> usize {
+        if self.mode != LoopbackMode::Local {
+            output.fill(0);
+            return 0;
+        }
+        if deafened {
+            self.meter.reset();
+        }
+        self.ring.pop_scaled(output, self.gain, deafened)
+    }
+
+    pub fn snapshot(&self, deafened: bool) -> LoopbackState {
+        let level = if !self.mode.is_active() || deafened {
+            0.0
+        } else {
+            self.meter.snapshot().level
+        };
+        LoopbackState {
+            mode: self.mode,
+            gain: self.gain,
+            uplink_paused: self.uplink_paused,
+            audio_level: level,
+            active_session_id: self.active_session_id.clone(),
+            telemetry: self.telemetry.clone(),
+        }
+    }
 }
 
 /// Smoothing coefficient for fast rising audio-level attack.
@@ -3272,5 +3721,116 @@ mod tests {
             compute_local_audio_level(&participants, Some("alice"), true, false, false, false),
             0.0
         );
+    }
+
+    #[test]
+    fn loopback_gain_clamping_and_mode_invariants() {
+        assert_eq!(LOOPBACK_DEFAULT_GAIN, 0.8);
+        assert_eq!(clamp_loopback_gain(f32::NAN), 0.8);
+        assert_eq!(clamp_loopback_gain(-2.0), 0.0);
+        assert_eq!(clamp_loopback_gain(f32::NEG_INFINITY), 0.0);
+        assert_eq!(clamp_loopback_gain(1.5), 1.0);
+        assert_eq!(clamp_loopback_gain(f32::INFINITY), 1.0);
+        assert!((clamp_loopback_gain(0.42) - 0.42).abs() < 1e-6);
+
+        assert!(!LoopbackMode::Off.is_active());
+        assert!(LoopbackMode::Local.is_active());
+        assert!(LoopbackMode::Server.is_active());
+        assert!(LoopbackMode::Local.pauses_global_capture_uplink());
+        assert!(!LoopbackMode::Server.pauses_global_capture_uplink());
+    }
+
+    #[test]
+    fn lock_free_spsc_ring_buffer_scales_mutes_and_resets_safely() {
+        let ring = LockFreeSpscRingBuffer::new(8);
+        assert_eq!(ring.capacity(), 8);
+        let input = [1000i16, -1000, 2000, -2000];
+        assert_eq!(ring.push(&input), 4);
+
+        let mut out = [0i16; 4];
+        assert_eq!(ring.pop_scaled(&mut out, 0.5, false), 4);
+        assert_eq!(out, [500, -500, 1000, -1000]);
+
+        // Muted output zeroes immediately.
+        assert_eq!(ring.push(&[4000i16, -4000]), 2);
+        let mut muted_out = [1i16; 2];
+        assert_eq!(ring.pop_scaled(&mut muted_out, 1.0, true), 2);
+        assert_eq!(muted_out, [0, 0]);
+
+        // Control-thread reset drains on next consumer pop without mutating read_idx directly.
+        assert_eq!(ring.push(&[3000i16, -3000]), 2);
+        ring.request_reset();
+        let mut reset_out = [9i16; 2];
+        assert_eq!(ring.pop_scaled(&mut reset_out, 0.8, false), 0);
+        assert_eq!(reset_out, [0, 0]);
+
+        // Regression: preempted request_reset() whose snapshot_write falls behind read_idx
+        // must NOT underflow into skipping newly written samples.
+        let r2 = LockFreeSpscRingBuffer::new(8);
+        assert_eq!(r2.push(&[100, 200, 300, 400]), 4);
+        let mut pre = [0i16; 4];
+        assert_eq!(r2.pop_scaled(&mut pre, 1.0, false), 4);
+        // Simulate stale reset target behind current read_idx (read_idx=4, target=2).
+        r2.reset_target_write
+            .store(2, std::sync::atomic::Ordering::Release);
+        r2.reset_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert_eq!(r2.push(&[500, 600]), 2);
+        let mut fresh = [0i16; 2];
+        assert_eq!(r2.pop_scaled(&mut fresh, 1.0, false), 2);
+        assert_eq!(fresh, [500, 600]);
+    }
+
+    #[test]
+    fn loopback_controller_transitions_deafen_and_token_redaction() {
+        let mut ctrl = LoopbackController::new();
+        assert_eq!(ctrl.mode(), LoopbackMode::Off);
+        assert!((ctrl.gain() - 0.8).abs() < 1e-6);
+        assert!(!ctrl.is_uplink_paused());
+
+        ctrl.set_local(true);
+        assert_eq!(ctrl.mode(), LoopbackMode::Local);
+        assert!(ctrl.is_uplink_paused());
+        assert_eq!(ctrl.push_local_pcm(&[10_000i16; 16], 100), 16);
+        assert!(ctrl.snapshot(false).audio_level > 0.0);
+        assert_eq!(ctrl.snapshot(true).audio_level, 0.0);
+
+        let mut out = [1i16; 16];
+        assert_eq!(ctrl.pop_local_pcm(&mut out, true), 16);
+        assert!(out.iter().all(|&s| s == 0));
+
+        let params = ServerLoopbackParams {
+            session_id: "sess-123".to_string(),
+            room_name: "mumbo-loopback-secret-room".to_string(),
+            url: "wss://livekit.example.com".to_string(),
+            publisher_token: "pub-secret-jwt-token".to_string(),
+            subscriber_token: "sub-secret-jwt-token".to_string(),
+            publisher_identity: "pub-alice".to_string(),
+            subscriber_identity: "sub-alice".to_string(),
+            audio_profile: AudioProfile::MusicHiFi,
+        };
+        let debug_text = format!("{params:?}");
+        assert!(!debug_text.contains("pub-secret-jwt-token"));
+        assert!(!debug_text.contains("sub-secret-jwt-token"));
+        assert!(!debug_text.contains("mumbo-loopback-secret-room"));
+        assert!(debug_text.contains("[REDACTED]"));
+
+        ctrl.start_server(params).expect("start server loopback");
+        let snap = ctrl.snapshot(false);
+        assert_eq!(snap.mode, LoopbackMode::Server);
+        assert!(snap.uplink_paused);
+        assert_eq!(snap.active_session_id.as_deref(), Some("sess-123"));
+        assert_eq!(
+            snap.telemetry.as_ref().and_then(|t| t.audio_profile),
+            Some(AudioProfile::MusicHiFi)
+        );
+        let serialized = serde_json::to_string(&snap).expect("serialize loopback snapshot");
+        assert!(!serialized.contains("pub-secret-jwt-token"));
+        assert!(!serialized.contains("sub-secret-jwt-token"));
+        assert!(!serialized.contains("mumbo-loopback-secret-room"));
+
+        ctrl.stop();
+        assert_eq!(ctrl.mode(), LoopbackMode::Off);
+        assert!(!ctrl.is_uplink_paused());
     }
 }

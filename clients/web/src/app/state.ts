@@ -18,6 +18,8 @@ import type {
 } from "../index.ts";
 import type { WebTransmitMode } from "../session.ts";
 import { buildChannelTree, filterChannelTree } from "../index.ts";
+import { INITIAL_LOOPBACK_STATE } from "../loopback.ts";
+import type { LoopbackStateSnapshot } from "../loopback.ts";
 
 export type ThemePreference = "system" | "light" | "dark";
 export type LatencyTone = "good" | "warn" | "bad" | "unknown";
@@ -96,6 +98,7 @@ export interface WebAppViewState {
   collapsedChannelIds: string[];
   messagesByChannel: Record<string, ChatMessageEntry[]>;
   participantAudio: Record<string, ParticipantAudioPreference>;
+  loopback: LoopbackStateSnapshot;
   toasts: ToastNotice[];
 }
 
@@ -142,6 +145,7 @@ export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   collapsedChannelIds: [],
   messagesByChannel: {},
   participantAudio: {},
+  loopback: { ...INITIAL_LOOPBACK_STATE },
   toasts: [],
 };
 

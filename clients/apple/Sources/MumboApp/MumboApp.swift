@@ -176,6 +176,9 @@ struct MumboApp: App {
         rackManager.onSyncSendRoutes = { routes in
             LiveKitAudioRackBridge.shared.syncRoutes(routes)
         }
+        rackManager.onSyncSidechainDucking = { config in
+            LiveKitAudioRackBridge.shared.syncDuckingConfig(config)
+        }
         rackManager.onSafeModeChanged = { enabled in
             LiveKitAudioRackBridge.shared.isSafeModeEnabled = enabled
         }

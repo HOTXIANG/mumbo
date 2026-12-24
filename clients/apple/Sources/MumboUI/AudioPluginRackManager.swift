@@ -61,11 +61,15 @@ public final class AudioPluginRackManager: ObservableObject {
     private static let sendRoutesKey = "mumbo.audioRack.sendRoutes.v1"
     private static let presetsKey = "mumbo.audioRack.presets.v1"
     private static let previousChainsKey = "mumbo.audioRack.previousChains.v1"
+    private static let pluginCategoriesKey = "mumbo.audioRack.pluginCategories.v1"
+    private static let duckingConfigKey = "mumbo.audioRack.duckingConfig.v1"
 
     @Published public var pluginChainByTrack: [String: [MumboTrackPlugin]] = [:]
     @Published public private(set) var slotCountByTrack: [String: Int] = [:]
     @Published public private(set) var sendRoutes: [TrackSendRoute] = []
     @Published public private(set) var previousChainByTrack: [String: MumboTrackChainUndoSnapshot] = [:]
+    @Published public private(set) var categoryStore: MumboPluginCategoryStore = MumboPluginCategoryStore()
+    @Published public private(set) var sidechainDuckingConfig: MumboSidechainDuckingConfig = .default
     @Published public private(set) var loadedAudioUnits: [String: AVAudioUnit] = [:]
     @Published public private(set) var loadingPluginIDs: Set<String> = []
     @Published public private(set) var lastLoadErrorByPlugin: [String: String] = [:]
@@ -82,12 +86,15 @@ public final class AudioPluginRackManager: ObservableObject {
     public var onSyncTrackAudioUnitsWithMix: ((String, [AVAudioUnit], [Float], [String], [Float]) -> Void)?
     /// Wired by `MumboApp` to `LiveKitAudioRackBridge.shared.syncRoutes(...)`.
     public var onSyncSendRoutes: (([TrackSendRoute]) -> Void)?
+    /// Wired by `MumboApp` to `LiveKitAudioRackBridge.shared.syncDuckingConfig(...)`.
+    public var onSyncSidechainDucking: ((MumboSidechainDuckingConfig) -> Void)?
     public var onSafeModeChanged: ((Bool) -> Void)?
 
     public let recoveryStore: MumboSafeModeRecoveryStore
     private let userDefaults: UserDefaults
     private let verificationDelay: Duration
     private var verificationTask: Task<Void, Never>?
+    private var undoHistory = MumboTrackChainUndoHistory()
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -120,6 +127,7 @@ public final class AudioPluginRackManager: ObservableObject {
             // Preserve all saved chains/routes/presets intact so the user can edit them,
             // while clearing live DSP chains so crashing plugins are never loaded.
             recoveryStore.markVerificationSucceeded()
+            onSyncSidechainDucking?(.disabled)
             onSyncSendRoutes?([])
             syncAllTracks()
             return
@@ -131,6 +139,7 @@ public final class AudioPluginRackManager: ObservableObject {
             recoveryStore.beginVerification(for: nonEmptyTracks)
         }
 
+        onSyncSidechainDucking?(sidechainDuckingConfig)
         onSyncSendRoutes?(sendRoutes)
 
         for trackKey in nonEmptyTracks {
@@ -228,6 +237,48 @@ public final class AudioPluginRackManager: ObservableObject {
             let mfg = $0.manufacturer.localizedCaseInsensitiveCompare($1.manufacturer)
             if mfg != .orderedSame { return mfg == .orderedAscending }
             return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    // MARK: - Plugin Categories (Built-In Auto + Custom Overrides)
+
+    public var availableCategories: [String] {
+        categoryStore.allAvailableCategories()
+    }
+
+    public func category(for plugin: MumboDiscoveredPlugin) -> String {
+        categoryStore.resolvedCategory(
+            identifier: plugin.id,
+            name: plugin.name,
+            subtitle: plugin.subtitle,
+            typeLabel: plugin.typeLabel
+        )
+    }
+
+    public func category(for plugin: MumboTrackPlugin) -> String {
+        categoryStore.resolvedCategory(
+            identifier: plugin.identifier,
+            name: plugin.name,
+            subtitle: plugin.subtitle
+        )
+    }
+
+    public func isCustomCategory(for identifier: String) -> Bool {
+        categoryStore.isCustomOverride(for: identifier)
+    }
+
+    public func setCategoryOverride(_ category: String?, for identifier: String) {
+        categoryStore.setOverride(category, for: identifier)
+        savePluginCategories()
+    }
+
+    public func discoveredPlugins(in category: String?) -> [MumboDiscoveredPlugin] {
+        guard let category = category?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !category.isEmpty else {
+            return discoveredPlugins
+        }
+        return discoveredPlugins.filter {
+            self.category(for: $0).localizedCaseInsensitiveCompare(category) == .orderedSame
         }
     }
 
@@ -369,6 +420,33 @@ public final class AudioPluginRackManager: ObservableObject {
         return sendRoutes.filter { $0.destinationKey == key }
     }
 
+    /// Evaluates incoming `.sidechain` routes targeting `trackKey`, surfacing placeholder statuses
+    /// for unavailable or unsupported sources (e.g., `remote:<identity>` in post-mix Option B mode).
+    public func incomingSidechainStatuses(
+        for trackKey: String,
+        availableRemoteIdentities: Set<String> = [],
+        supportsRemotePreMix: Bool = false
+    ) -> [MumboSidechainSourceStatus] {
+        let key = MumboTrackKey.migrateRawKey(trackKey)
+        return MumboTrackSendRouter.effectiveSidechainSends(for: key, routes: sendRoutes).map {
+            MumboTrackSendRouter.sidechainSourceStatus(
+                for: $0,
+                availableRemoteIdentities: availableRemoteIdentities,
+                supportsRemotePreMix: supportsRemotePreMix
+            )
+        }
+    }
+
+    /// Updates and persists built-in pre-fader `input -> masterBus1/2` sidechain ducking settings.
+    public func updateSidechainDuckingConfig(_ config: MumboSidechainDuckingConfig) {
+        let sanitized = config.sanitized
+        sidechainDuckingConfig = sanitized
+        saveDuckingConfig()
+        if !isSafeModeActive {
+            onSyncSidechainDucking?(sanitized)
+        }
+    }
+
     @discardableResult
     public func addSendRoute(
         sourceKey: String,
@@ -473,20 +551,15 @@ public final class AudioPluginRackManager: ObservableObject {
     }
 
     public func canRestorePreviousChain(for trackKey: String) -> Bool {
-        let key = MumboTrackKey.migrateRawKey(trackKey)
-        return previousChainByTrack[key] != nil
+        undoHistory.canRestore(for: trackKey)
     }
 
     public func applyPreset(_ preset: MumboAudioPluginChainPreset, to trackKey: String) async {
         let key = MumboTrackKey.migrateRawKey(trackKey)
 
         // Capture exact previous chain snapshot BEFORE replacing so user can undo in one click.
-        let snapshot = MumboTrackChainUndoSnapshot(
-            trackKey: key,
-            slotCount: slotCount(for: key),
-            plugins: plugins(for: key)
-        )
-        previousChainByTrack[key] = snapshot
+        undoHistory.capture(trackKey: key, slotCount: slotCount(for: key), plugins: plugins(for: key))
+        previousChainByTrack = undoHistory.snapshotsByTrack
         savePreviousChains()
 
         // Detach existing units from the live DSP chain before deallocating render resources.
@@ -516,9 +589,10 @@ public final class AudioPluginRackManager: ObservableObject {
     @discardableResult
     public func restorePreviousChain(for trackKey: String) async -> Bool {
         let key = MumboTrackKey.migrateRawKey(trackKey)
-        guard let snapshot = previousChainByTrack.removeValue(forKey: key) else {
+        guard let snapshot = undoHistory.pop(for: key) else {
             return false
         }
+        previousChainByTrack = undoHistory.snapshotsByTrack
         savePreviousChains()
 
         let removedUnits = detachUnits(for: key)
@@ -699,17 +773,16 @@ public final class AudioPluginRackManager: ObservableObject {
         }
         if let data = userDefaults.data(forKey: Self.previousChainsKey),
            let decoded = try? decoder.decode([String: MumboTrackChainUndoSnapshot].self, from: data) {
-            var migrated: [String: MumboTrackChainUndoSnapshot] = [:]
-            for (rawKey, snap) in decoded {
-                let key = MumboTrackKey.migrateRawKey(rawKey)
-                migrated[key] = MumboTrackChainUndoSnapshot(
-                    trackKey: key,
-                    slotCount: snap.slotCount,
-                    plugins: snap.plugins,
-                    capturedAt: snap.capturedAt
-                )
-            }
-            previousChainByTrack = migrated
+            undoHistory = MumboTrackChainUndoHistory(snapshotsByTrack: decoded)
+            previousChainByTrack = undoHistory.snapshotsByTrack
+        }
+        if let data = userDefaults.data(forKey: Self.pluginCategoriesKey),
+           let decoded = try? decoder.decode(MumboPluginCategoryStore.self, from: data) {
+            categoryStore = decoded
+        }
+        if let data = userDefaults.data(forKey: Self.duckingConfigKey),
+           let decoded = try? decoder.decode(MumboSidechainDuckingConfig.self, from: data) {
+            sidechainDuckingConfig = decoded.sanitized
         }
     }
 
@@ -740,6 +813,18 @@ public final class AudioPluginRackManager: ObservableObject {
     private func savePreviousChains() {
         if let data = try? encoder.encode(previousChainByTrack) {
             userDefaults.set(data, forKey: Self.previousChainsKey)
+        }
+    }
+
+    private func savePluginCategories() {
+        if let data = try? encoder.encode(categoryStore) {
+            userDefaults.set(data, forKey: Self.pluginCategoriesKey)
+        }
+    }
+
+    private func saveDuckingConfig() {
+        if let data = try? encoder.encode(sidechainDuckingConfig) {
+            userDefaults.set(data, forKey: Self.duckingConfigKey)
         }
     }
 }

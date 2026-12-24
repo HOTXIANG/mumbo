@@ -13,7 +13,8 @@ public sealed record ServerInfo(
     [property: JsonPropertyName("protocol_version")] string ProtocolVersion,
     [property: JsonPropertyName("livekit_url")] string LiveKitUrl,
     [property: JsonPropertyName("root_channel_id")] string RootChannelId,
-    [property: JsonPropertyName("channel_count")] int ChannelCount);
+    [property: JsonPropertyName("channel_count")] int ChannelCount,
+    [property: JsonPropertyName("server_loopback_enabled")] bool? ServerLoopbackEnabled = null);
 
 /// <summary>Channel model matching protocol/openapi.yaml and core/mumbo-core.</summary>
 public sealed record Channel(
@@ -442,3 +443,84 @@ public sealed record AudioDeviceList(
 public sealed record AudioDevicePreferences(
     [property: JsonPropertyName("input_device_id")] string? InputDeviceId = null,
     [property: JsonPropertyName("output_device_id")] string? OutputDeviceId = null);
+
+/// <summary>Mutually exclusive audio loopback monitoring mode aligned with Apple benchmark.</summary>
+public enum LoopbackMode
+{
+    Off = 0,
+    Local = 1,
+    Server = 2,
+}
+
+/// <summary>Safe default constants and clamping utilities for loopback playback gain.</summary>
+public static class LoopbackDefaults
+{
+    public const double DefaultGain = 0.8;
+    public const double MinGain = 0.0;
+    public const double MaxGain = 1.0;
+
+    public static double ClampGain(double raw)
+    {
+        if (double.IsNaN(raw))
+        {
+            return DefaultGain;
+        }
+
+        if (double.IsInfinity(raw))
+        {
+            return raw > 0 ? MaxGain : MinGain;
+        }
+
+        return Math.Clamp(raw, MinGain, MaxGain);
+    }
+
+    public static string ToWireName(LoopbackMode mode) => mode switch
+    {
+        LoopbackMode.Local => "local",
+        LoopbackMode.Server => "server",
+        _ => "off",
+    };
+
+    public static LoopbackMode ParseWireName(string? value) =>
+        value?.Trim().ToLowerInvariant() switch
+        {
+            "local" => LoopbackMode.Local,
+            "server" => LoopbackMode.Server,
+            _ => LoopbackMode.Off,
+        };
+}
+
+/// <summary>Request payload for POST /api/v1/loopback/session.</summary>
+public sealed record CreateLoopbackSessionRequest(
+    [property: JsonPropertyName("identity")] string Identity,
+    [property: JsonPropertyName("display_name")] string? DisplayName = null,
+    [property: JsonPropertyName("channel_id")] string? ChannelId = null);
+
+/// <summary>
+/// Ephemeral dual-identity loopback session response from POST /api/v1/loopback/session.
+/// <see cref="ToString"/> strictly redacts tokens and room name.
+/// </summary>
+public sealed record LoopbackSessionResponse(
+    [property: JsonPropertyName("session_id")] string SessionId,
+    [property: JsonPropertyName("room_name")] string RoomName,
+    [property: JsonPropertyName("url")] string Url,
+    [property: JsonPropertyName("audio_profile")] string AudioProfile,
+    [property: JsonPropertyName("publisher_identity")] string PublisherIdentity,
+    [property: JsonPropertyName("subscriber_identity")] string SubscriberIdentity,
+    [property: JsonPropertyName("publisher_token")] string PublisherToken,
+    [property: JsonPropertyName("subscriber_token")] string SubscriberToken,
+    [property: JsonPropertyName("token_ttl_seconds")] int TokenTtlSeconds,
+    [property: JsonPropertyName("expires_at")] string ExpiresAt)
+{
+    public override string ToString() =>
+        $"LoopbackSessionResponse(SessionId={SessionId}, AudioProfile={AudioProfile}, TokenTtlSeconds={TokenTtlSeconds}, ExpiresAt={ExpiresAt}, PublisherToken=[REDACTED], SubscriberToken=[REDACTED], RoomName=[REDACTED])";
+}
+
+/// <summary>Strictly redacted SFU round-trip telemetry for Server Loopback mode.</summary>
+public sealed record LoopbackTelemetry(
+    [property: JsonPropertyName("rtt_ms")] uint? RttMs = null,
+    [property: JsonPropertyName("jitter_ms")] float? JitterMs = null,
+    [property: JsonPropertyName("packet_loss_pct")] float? PacketLossPct = null,
+    [property: JsonPropertyName("bitrate_kbps")] uint? BitrateKbps = null,
+    [property: JsonPropertyName("audio_codec")] string? AudioCodec = null,
+    [property: JsonPropertyName("audio_profile")] string? AudioProfile = null);

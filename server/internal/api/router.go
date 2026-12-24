@@ -25,6 +25,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/observability"
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
+	"github.com/HOTXIANG/mumbo/server/internal/profile"
 )
 
 const (
@@ -39,6 +40,8 @@ type Server struct {
 	cfg                     config.Config
 	channels                *channel.Store
 	messages                message.MessageStore
+	profiles                profile.ProfileStore
+	avatars                 profile.AvatarStorage
 	attachments             attachments.Store
 	minter                  livekit.TokenMinter
 	webhooks                livekit.WebhookVerifier
@@ -306,6 +309,12 @@ func NewHandlerWithOptions(
 	if s.messages == nil {
 		s.messages = message.NewMemoryStore()
 	}
+	if s.profiles == nil {
+		s.profiles = profile.NewMemoryProfileStore()
+	}
+	if s.avatars == nil {
+		s.avatars = profile.NewMemoryAvatarStorage(s.effectiveAvatarMaxBytes())
+	}
 	if s.attachments == nil {
 		s.attachments = attachments.NewMemoryStore(attachments.StoreOptions{
 			OrphanTTL:    cfg.AttachmentOrphanTTL,
@@ -382,6 +391,11 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("GET /api/v1/attachments/{id}", s.handleDownloadAttachment)
 	mux.HandleFunc("POST /api/v1/loopback/session", s.rateLimitMiddleware("loopback_session", s.loopbackLimiter, s.handleCreateLoopbackSession))
 	mux.HandleFunc("DELETE /api/v1/loopback/session/{session_id}", s.handleDeleteLoopbackSession)
+	mux.HandleFunc("GET /api/v1/users/{id}/profile", s.handleGetUserProfile)
+	mux.HandleFunc("PATCH /api/v1/users/{id}/profile", s.handlePatchUserProfile)
+	mux.HandleFunc("GET /api/v1/users/{id}/avatar", s.handleGetUserAvatar)
+	mux.HandleFunc("PUT /api/v1/users/{id}/avatar", s.handlePutUserAvatar)
+	mux.HandleFunc("DELETE /api/v1/users/{id}/avatar", s.handleDeleteUserAvatar)
 	mux.HandleFunc("GET /api/v1/presence", s.handleListPresence)
 	mux.HandleFunc("GET /api/v1/events", s.handleEventsStream)
 	mux.HandleFunc("POST /api/v1/webhooks/livekit", s.handleLiveKitWebhook)
@@ -511,7 +525,7 @@ type publicStatusResponse struct {
 	Version               string `json:"version"`
 	ChannelCount          int    `json:"channel_count"`
 	ActiveUsers           *int   `json:"active_users,omitempty"`
-	MaxUsers              int    `json:"max_users"`
+	MaxUsers              *int   `json:"max_users,omitempty"`
 	AllowAnonymous        bool   `json:"allow_anonymous"`
 	ServerLoopbackEnabled bool   `json:"server_loopback_enabled"`
 	ServerTime            string `json:"server_time"`
@@ -626,9 +640,13 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var activeUsers *int
-	if s.cfg.PublicStatsEnabled {
-		_, _, activeParticipants := s.operationalCounts()
-		activeUsers = &activeParticipants
+	var maxUsersPtr *int
+	if s.cfg.StatusExposeCounts {
+		maxUsersPtr = &maxUsers
+		if s.cfg.PublicStatsEnabled {
+			_, _, activeParticipants := s.operationalCounts()
+			activeUsers = &activeParticipants
+		}
 	}
 
 	allowAnonymous := true
@@ -646,7 +664,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Version:               s.cfg.ServerVersion,
 		ChannelCount:          channelCount,
 		ActiveUsers:           activeUsers,
-		MaxUsers:              maxUsers,
+		MaxUsers:              maxUsersPtr,
 		AllowAnonymous:        allowAnonymous,
 		ServerLoopbackEnabled: s.cfg.ServerLoopbackEnabled,
 		ServerTime:            time.Now().UTC().Format(time.RFC3339),

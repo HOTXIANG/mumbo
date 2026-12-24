@@ -1,3 +1,4 @@
+import CMumboAtomics
 import Darwin
 import Foundation
 
@@ -867,6 +868,487 @@ public enum MumboAudioDSPHelpers {
         }
         let total = max(1, totalSamples)
         return (Float((sumSquares / Double(total)).squareRoot()), peak)
+    }
+}
+
+// MARK: - Lock-Free Pre-Fader Sidechain Envelope Bus (Option B / ADR 0005)
+
+/// Wait-free, zero-allocation atomic envelope bus shared between the capture (`input`) and
+/// render (`masterBus1` / `masterBus2`) real-time audio threads.
+/// Uses C11 relaxed atomics via `CMumboAtomics` — zero locks, zero CAS loops, zero ObjC.
+public final class MumboSidechainEnvelopeBus: @unchecked Sendable {
+    public enum Slot: Int, CaseIterable, Sendable {
+        case input = 0
+        case sidetone = 1
+        case masterBus1 = 2
+        case masterBus2 = 3
+    }
+
+    private let preFaderRMS: [MumboAtomicU32]
+    private let duckGains: [MumboAtomicU32]
+
+    public init() {
+        let zeroBits = Float(0.0).bitPattern
+        let oneBits = Float(1.0).bitPattern
+        self.preFaderRMS = Slot.allCases.map { _ in MumboAtomicU32(zeroBits) }
+        self.duckGains = Slot.allCases.map { _ in MumboAtomicU32(oneBits) }
+    }
+
+    @inline(__always)
+    public func publishPreFaderRMS(_ rms: Float, for slot: Slot = .input) {
+        let clamped = rms.isFinite ? max(0.0, min(1.0, rms)) : 0.0
+        preFaderRMS[slot.rawValue].storeRelaxed(clamped.bitPattern)
+    }
+
+    @inline(__always)
+    public func loadPreFaderRMS(for slot: Slot = .input) -> Float {
+        let value = Float(bitPattern: preFaderRMS[slot.rawValue].loadRelaxed())
+        return value.isFinite ? max(0.0, min(1.0, value)) : 0.0
+    }
+
+    @inline(__always)
+    public func publishDuckGain(_ gain: Float, for slot: Slot) {
+        let clamped = gain.isFinite ? max(0.0, min(1.0, gain)) : 1.0
+        duckGains[slot.rawValue].storeRelaxed(clamped.bitPattern)
+    }
+
+    @inline(__always)
+    public func loadDuckGain(for slot: Slot) -> Float {
+        let value = Float(bitPattern: duckGains[slot.rawValue].loadRelaxed())
+        return value.isFinite ? max(0.0, min(1.0, value)) : 1.0
+    }
+
+    public func reset(slot: Slot? = nil) {
+        let zeroBits = Float(0.0).bitPattern
+        let oneBits = Float(1.0).bitPattern
+        if let slot {
+            preFaderRMS[slot.rawValue].storeRelaxed(zeroBits)
+            duckGains[slot.rawValue].storeRelaxed(oneBits)
+        } else {
+            for s in Slot.allCases {
+                preFaderRMS[s.rawValue].storeRelaxed(zeroBits)
+                duckGains[s.rawValue].storeRelaxed(oneBits)
+            }
+        }
+    }
+}
+
+/// Configuration for the built-in feed-forward sidechain ducker on `masterBus1` / `masterBus2`.
+public struct MumboSidechainDuckingConfig: Codable, Equatable, Sendable {
+    public static let `default` = MumboSidechainDuckingConfig()
+    public static let disabled = MumboSidechainDuckingConfig(enabled: false)
+
+    public var enabled: Bool
+    /// Normalized RMS threshold (`0.001...0.95`) above which ducking engages.
+    public var thresholdLinear: Float
+    /// Compression ratio (`1.0...20.0`). Default `6:1` gives >16 dB ducking at 0.5 RMS.
+    public var ratio: Float
+    /// Envelope attack time in seconds (`0.001...0.250`).
+    public var attackSeconds: Float
+    /// Envelope release time in seconds (`0.010...1.500`).
+    public var releaseSeconds: Float
+    /// Multiplier applied to the sidechain key RMS (`0.0...2.0`).
+    public var sendGain: Float
+    /// Maximum attenuation floor in dB (`0.0...48.0`).
+    public var maxReductionDB: Float
+
+    public init(
+        enabled: Bool = true,
+        thresholdLinear: Float = 0.05,
+        ratio: Float = 6.0,
+        attackSeconds: Float = 0.005,
+        releaseSeconds: Float = 0.120,
+        sendGain: Float = 1.0,
+        maxReductionDB: Float = 24.0
+    ) {
+        self.enabled = enabled
+        self.thresholdLinear = Self.clamp(thresholdLinear, min: 0.001, max: 0.95, fallback: 0.05)
+        self.ratio = Self.clamp(ratio, min: 1.0, max: 20.0, fallback: 6.0)
+        self.attackSeconds = Self.clamp(attackSeconds, min: 0.001, max: 0.250, fallback: 0.005)
+        self.releaseSeconds = Self.clamp(releaseSeconds, min: 0.010, max: 1.500, fallback: 0.120)
+        self.sendGain = Self.clamp(sendGain, min: 0.0, max: 2.0, fallback: 1.0)
+        self.maxReductionDB = Self.clamp(maxReductionDB, min: 0.0, max: 48.0, fallback: 24.0)
+    }
+
+    public var sanitized: MumboSidechainDuckingConfig {
+        MumboSidechainDuckingConfig(
+            enabled: enabled,
+            thresholdLinear: thresholdLinear,
+            ratio: ratio,
+            attackSeconds: attackSeconds,
+            releaseSeconds: releaseSeconds,
+            sendGain: sendGain,
+            maxReductionDB: maxReductionDB
+        )
+    }
+
+    public static func gainToDB(_ linearGain: Float) -> Float {
+        guard linearGain.isFinite, linearGain > 0.0001 else { return -80.0 }
+        return 20.0 * log10f(min(1.0, linearGain))
+    }
+
+    private static func clamp(_ value: Float, min lo: Float, max hi: Float, fallback: Float) -> Float {
+        guard value.isFinite else { return fallback }
+        return Swift.max(lo, Swift.min(hi, value))
+    }
+}
+
+/// Lock-free, wait-free, zero-allocation feed-forward sidechain ducker.
+///
+/// Control thread updates parameters via C11 atomics; the single real-time render thread
+/// owns the smoothed envelope state exclusively and multiplies samples in place (scale-invariant
+/// for both normalized `[-1, 1]` and Int16-scaled `[-32768, 32767]` Float32 buffers).
+public final class MumboSidechainDucker: @unchecked Sendable {
+    // Control-plane -> RT thread atomics.
+    private let enabledAtomic: MumboAtomicU32
+    private let thresholdBits: MumboAtomicU32
+    private let ratioBits: MumboAtomicU32
+    private let attackSecondsBits: MumboAtomicU32
+    private let releaseSecondsBits: MumboAtomicU32
+    private let sendGainBits: MumboAtomicU32
+    private let maxReductionDBBits: MumboAtomicU32
+    private let resetEpoch = MumboAtomicU32(0)
+
+    // RT thread -> Control-plane telemetry atomics.
+    private let lastGainBits = MumboAtomicU32(Float(1.0).bitPattern)
+    private let lastEnvelopeBits = MumboAtomicU32(Float(0.0).bitPattern)
+
+    // RT-thread exclusive state (never accessed from control thread).
+    private var rtEnv: Float = 0.0
+    private var rtLastGain: Float = 1.0
+    private var rtLastResetEpoch: UInt32 = 0
+    private var rtCachedRate: Int = 0
+    private var rtCachedAttack: Float = -1.0
+    private var rtCachedRelease: Float = -1.0
+    private var rtCachedMaxReductionDB: Float = -1.0
+    private var rtAttackCoeff: Float = 0.0
+    private var rtReleaseCoeff: Float = 0.0
+    private var rtMinGain: Float = 0.063095734 // -24 dB
+
+    public init(config: MumboSidechainDuckingConfig = .disabled) {
+        let s = config.sanitized
+        enabledAtomic = MumboAtomicU32(s.enabled ? 1 : 0)
+        thresholdBits = MumboAtomicU32(s.thresholdLinear.bitPattern)
+        ratioBits = MumboAtomicU32(s.ratio.bitPattern)
+        attackSecondsBits = MumboAtomicU32(s.attackSeconds.bitPattern)
+        releaseSecondsBits = MumboAtomicU32(s.releaseSeconds.bitPattern)
+        sendGainBits = MumboAtomicU32(s.sendGain.bitPattern)
+        maxReductionDBBits = MumboAtomicU32(s.maxReductionDB.bitPattern)
+    }
+
+    public func updateConfig(_ config: MumboSidechainDuckingConfig) {
+        let s = config.sanitized
+        thresholdBits.storeRelaxed(s.thresholdLinear.bitPattern)
+        ratioBits.storeRelaxed(s.ratio.bitPattern)
+        attackSecondsBits.storeRelaxed(s.attackSeconds.bitPattern)
+        releaseSecondsBits.storeRelaxed(s.releaseSeconds.bitPattern)
+        sendGainBits.storeRelaxed(s.sendGain.bitPattern)
+        maxReductionDBBits.storeRelaxed(s.maxReductionDB.bitPattern)
+        enabledAtomic.storeRelease(s.enabled ? 1 : 0)
+    }
+
+    public func setEnabled(_ enabled: Bool, sendGain: Float? = nil) {
+        if let sendGain {
+            let safe = sendGain.isFinite ? max(0.0, min(2.0, sendGain)) : 1.0
+            sendGainBits.storeRelaxed(safe.bitPattern)
+        }
+        enabledAtomic.storeRelease(enabled ? 1 : 0)
+    }
+
+    public func requestReset() {
+        let next = resetEpoch.loadRelaxed() &+ 1
+        resetEpoch.storeRelease(next)
+        lastGainBits.storeRelaxed(Float(1.0).bitPattern)
+        lastEnvelopeBits.storeRelaxed(Float(0.0).bitPattern)
+    }
+
+    public var currentGain: Float {
+        let value = Float(bitPattern: lastGainBits.loadRelaxed())
+        return value.isFinite ? max(0.0, min(1.0, value)) : 1.0
+    }
+
+    public var currentEnvelope: Float {
+        let value = Float(bitPattern: lastEnvelopeBits.loadRelaxed())
+        return value.isFinite ? max(0.0, min(1.0, value)) : 0.0
+    }
+
+    public var isEnabled: Bool {
+        enabledAtomic.loadAcquire() != 0
+    }
+
+    /// Applies per-sample smoothed sidechain ducking gain in place across `channels`.
+    /// Strictly zero locks, zero heap allocations, zero ObjC messaging.
+    /// Returns the ending linear gain applied to this block (`0.0...1.0`).
+    @discardableResult
+    public func processNonInterleavedInPlace(
+        channels: UnsafePointer<UnsafeMutablePointer<Float>>,
+        channelCount: Int,
+        frameCount: Int,
+        sampleRateHz: Int,
+        keyRMS: Float
+    ) -> Float {
+        guard channelCount > 0, frameCount > 0 else { return rtLastGain }
+
+        let epoch = resetEpoch.loadAcquire()
+        if epoch != rtLastResetEpoch {
+            rtLastResetEpoch = epoch
+            rtEnv = 0.0
+            rtLastGain = 1.0
+        }
+
+        let enabled = enabledAtomic.loadAcquire() != 0
+        let sendGain = Float(bitPattern: sendGainBits.loadRelaxed())
+        let safeSendGain = sendGain.isFinite ? max(0.0, min(2.0, sendGain)) : 0.0
+        let active = enabled && safeSendGain > 0.0001
+
+        // Fast-path: completely inactive and fully recovered -> zero buffer writes.
+        if !active && rtLastGain >= 0.9999 && rtEnv <= 0.0001 {
+            rtEnv = 0.0
+            rtLastGain = 1.0
+            lastGainBits.storeRelaxed(Float(1.0).bitPattern)
+            lastEnvelopeBits.storeRelaxed(Float(0.0).bitPattern)
+            return 1.0
+        }
+
+        let safeRate = max(8_000, sampleRateHz)
+        let attack = Float(bitPattern: attackSecondsBits.loadRelaxed())
+        let release = Float(bitPattern: releaseSecondsBits.loadRelaxed())
+        let safeAttack = attack.isFinite ? max(0.001, min(0.250, attack)) : 0.005
+        let safeRelease = release.isFinite ? max(0.010, min(1.500, release)) : 0.120
+        if safeRate != rtCachedRate || safeAttack != rtCachedAttack || safeRelease != rtCachedRelease {
+            rtCachedRate = safeRate
+            rtCachedAttack = safeAttack
+            rtCachedRelease = safeRelease
+            let sr = Float(safeRate)
+            rtAttackCoeff = expf(-1.0 / (safeAttack * sr))
+            rtReleaseCoeff = expf(-1.0 / (safeRelease * sr))
+        }
+
+        let maxRedDB = Float(bitPattern: maxReductionDBBits.loadRelaxed())
+        let safeMaxRedDB = maxRedDB.isFinite ? max(0.0, min(48.0, maxRedDB)) : 24.0
+        if safeMaxRedDB != rtCachedMaxReductionDB {
+            rtCachedMaxReductionDB = safeMaxRedDB
+            rtMinGain = powf(10.0, -safeMaxRedDB / 20.0)
+        }
+
+        let rawThreshold = Float(bitPattern: thresholdBits.loadRelaxed())
+        let threshold = rawThreshold.isFinite ? max(0.001, min(0.95, rawThreshold)) : 0.05
+        let rawRatio = Float(bitPattern: ratioBits.loadRelaxed())
+        let ratio = rawRatio.isFinite ? max(1.0, min(20.0, rawRatio)) : 6.0
+        let slope = 1.0 - (1.0 / ratio)
+
+        let keyedLevel: Float
+        if active {
+            let safeKey = keyRMS.isFinite ? max(0.0, min(1.0, keyRMS)) : 0.0
+            keyedLevel = min(1.0, safeKey * safeSendGain)
+        } else {
+            keyedLevel = 0.0
+        }
+
+        let atk = rtAttackCoeff
+        let rel = rtReleaseCoeff
+        let minGain = rtMinGain
+        var localEnv = rtEnv
+        var endGain: Float = 1.0
+
+        // Single-pass per-frame envelope update applied coherently across all channels.
+        for i in 0..<frameCount {
+            let coeff = keyedLevel > localEnv ? atk : rel
+            localEnv = coeff * localEnv + (1.0 - coeff) * keyedLevel
+
+            let compGain: Float
+            if localEnv > threshold && slope > 0.0 {
+                let overRatio = localEnv / threshold
+                compGain = max(minGain, powf(overRatio, -slope))
+            } else {
+                compGain = 1.0
+            }
+
+            if compGain < 0.99999 {
+                for ch in 0..<channelCount {
+                    let s = channels[ch][i]
+                    channels[ch][i] = s.isFinite ? (s * compGain) : 0.0
+                }
+            } else {
+                for ch in 0..<channelCount where !channels[ch][i].isFinite {
+                    channels[ch][i] = 0.0
+                }
+            }
+            endGain = compGain
+        }
+
+        if !active && localEnv < 0.0001 {
+            localEnv = 0.0
+            endGain = 1.0
+        }
+
+        rtEnv = localEnv
+        rtLastGain = endGain
+        lastGainBits.storeRelaxed(endGain.bitPattern)
+        lastEnvelopeBits.storeRelaxed(localEnv.bitPattern)
+        return endGain
+    }
+}
+
+// MARK: - Lock-Free SPSC PCM Ring Buffer (Audible Sidetone Monitor)
+
+/// Wait-free, zero-allocation single-producer / single-consumer Float32 PCM ring buffer.
+/// Producer writes normalized unit `[-1.0, 1.0]` samples from the capture monitor tap;
+/// consumer pulls samples inside a local `AVAudioSourceNode` render callback without touching
+/// the uplink capture buffer.
+public final class MumboLockFreePCMRingBuffer: @unchecked Sendable {
+    public let maxChannels: Int
+    public let capacityFrames: Int
+
+    private let capacityU32: UInt32
+    private let mask: UInt32
+    private let storage: UnsafeMutablePointer<UnsafeMutablePointer<Float>>
+    private let writeIndex = MumboAtomicU32(0)
+    private let readIndex = MumboAtomicU32(0)
+    private let activeSourceChannels = MumboAtomicU32(1)
+
+    /// Rounds `capacityFrames` up to a power of two (minimum 256) for branchless index masking.
+    public init(maxChannels: Int = 2, capacityFrames: Int = 16_384) {
+        let clampedCh = max(1, min(MumboAudioDSPHelpers.maxSupportedChannels, maxChannels))
+        let requested = max(256, capacityFrames)
+        var pow2 = 256
+        while pow2 < requested && pow2 < (1 << 20) {
+            pow2 <<= 1
+        }
+        self.maxChannels = clampedCh
+        self.capacityFrames = pow2
+        self.capacityU32 = UInt32(pow2)
+        self.mask = UInt32(pow2 - 1)
+
+        storage = .allocate(capacity: clampedCh)
+        for ch in 0..<clampedCh {
+            let buf = UnsafeMutablePointer<Float>.allocate(capacity: pow2)
+            buf.initialize(repeating: 0.0, count: pow2)
+            storage.advanced(by: ch).initialize(to: buf)
+        }
+    }
+
+    deinit {
+        for ch in 0..<maxChannels {
+            let buf = storage[ch]
+            buf.deinitialize(count: capacityFrames)
+            buf.deallocate()
+        }
+        storage.deinitialize(count: maxChannels)
+        storage.deallocate()
+    }
+
+    /// Number of readable frames currently queued (approximate cross-thread snapshot).
+    public var availableFrames: Int {
+        let w = writeIndex.loadAcquire()
+        let r = readIndex.loadAcquire()
+        let used = w &- r
+        return Int(min(used, capacityU32))
+    }
+
+    /// Consumer-only drain: discards queued frames by advancing `readIndex` to the current
+    /// `writeIndex` without mutating `writeIndex`, `activeSourceChannels`, or `storage`.
+    /// Safe to call after stopping the consumer render callback even while the producer may still run.
+    public func drain() {
+        let w = writeIndex.loadAcquire()
+        readIndex.storeRelease(w)
+    }
+
+    /// Full reset when both producer and consumer are confirmed completely stopped and detached.
+    /// Never call concurrently with an active producer (`writeNonInterleaved`) or consumer (`readNonInterleaved`).
+    public func reset() {
+        readIndex.storeRelease(0)
+        writeIndex.storeRelease(0)
+        activeSourceChannels.storeRelaxed(1)
+        for ch in 0..<maxChannels {
+            storage[ch].initialize(repeating: 0.0, count: capacityFrames)
+        }
+    }
+
+    /// Producer API (real-time capture monitor tap): copies read-only unit `[-1, 1]` samples into ring.
+    /// Returns the number of frames written; drops excess frames safely if consumer falls behind.
+    @discardableResult
+    public func writeNonInterleaved(
+        channels: UnsafePointer<UnsafeMutablePointer<Float>>,
+        channelCount: Int,
+        frameCount: Int
+    ) -> Int {
+        guard channelCount > 0, frameCount > 0 else { return 0 }
+
+        let w = writeIndex.loadRelaxed()
+        let r = readIndex.loadAcquire()
+        let used = w &- r
+        let freeFrames = used <= capacityU32 ? (capacityU32 - used) : 0
+        let count = Int(min(UInt32(clamping: frameCount), freeFrames))
+        guard count > 0 else { return 0 }
+
+        let srcChannels = min(channelCount, maxChannels)
+        for i in 0..<count {
+            let slot = Int((w &+ UInt32(i)) & mask)
+            for ch in 0..<srcChannels {
+                storage[ch][slot] = MumboAudioDSPHelpers.sanitizeUnitSample(channels[ch][i])
+            }
+            if srcChannels == 1 && maxChannels >= 2 {
+                storage[1][slot] = storage[0][slot]
+            }
+        }
+
+        activeSourceChannels.storeRelaxed(UInt32(srcChannels))
+        writeIndex.storeRelease(w &+ UInt32(count))
+        return count
+    }
+
+    /// Consumer API (real-time local playback render callback): reads queued frames into `channels`,
+    /// zero-filling any underrun tail so output stays click-free.
+    @discardableResult
+    public func readNonInterleaved(
+        channels: UnsafePointer<UnsafeMutablePointer<Float>>,
+        channelCount: Int,
+        frameCount: Int
+    ) -> Int {
+        guard channelCount > 0, frameCount > 0 else { return 0 }
+
+        let r = readIndex.loadRelaxed()
+        let w = writeIndex.loadAcquire()
+        let available = w &- r
+        let count = Int(min(UInt32(clamping: frameCount), min(available, capacityU32)))
+        let srcChannels = Int(max(1, min(UInt32(maxChannels), activeSourceChannels.loadRelaxed())))
+
+        if count > 0 {
+            if srcChannels == 1 && channelCount >= 2 {
+                let dstL = channels[0]
+                let dstR = channels[1]
+                for i in 0..<count {
+                    let slot = Int((r &+ UInt32(i)) & mask)
+                    let sample = storage[0][slot]
+                    dstL[i] = sample
+                    dstR[i] = sample
+                }
+            } else if srcChannels >= 2 && channelCount == 1 {
+                let dst = channels[0]
+                for i in 0..<count {
+                    let slot = Int((r &+ UInt32(i)) & mask)
+                    dst[i] = (storage[0][slot] + storage[1][slot]) * 0.5
+                }
+            } else {
+                let copyCh = min(srcChannels, channelCount)
+                for i in 0..<count {
+                    let slot = Int((r &+ UInt32(i)) & mask)
+                    for ch in 0..<copyCh {
+                        channels[ch][i] = storage[ch][slot]
+                    }
+                }
+            }
+            readIndex.storeRelease(r &+ UInt32(count))
+        }
+
+        if count < frameCount {
+            let zeroCount = frameCount - count
+            for ch in 0..<channelCount {
+                channels[ch].advanced(by: count).initialize(repeating: 0.0, count: zeroCount)
+            }
+        }
+        return count
     }
 }
 

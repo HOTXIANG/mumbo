@@ -67,6 +67,41 @@ func TestLoadFromEnvPolicyPath(t *testing.T) {
 	}
 }
 
+func TestLoadFromEnvProfileAndAvatarConfig(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv defaults: %v", err)
+	}
+	if cfg.AvatarMaxBytes != DefaultAvatarMaxBytes {
+		t.Fatalf("expected default AvatarMaxBytes %d, got %d", DefaultAvatarMaxBytes, cfg.AvatarMaxBytes)
+	}
+
+	t.Setenv("MUMBO_PROFILE_PATH", "/tmp/profiles.json")
+	t.Setenv("MUMBO_AVATAR_DIR", "/tmp/avatars")
+	t.Setenv("MUMBO_AVATAR_MAX_BYTES", "524288")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv custom avatar config: %v", err)
+	}
+	if cfg.ProfilePath != "/tmp/profiles.json" || cfg.AvatarDir != "/tmp/avatars" || cfg.AvatarMaxBytes != 524288 {
+		t.Fatalf("unexpected profile/avatar config: %+v", cfg)
+	}
+
+	t.Setenv("MUMBO_AVATAR_MAX_BYTES", "0")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for MUMBO_AVATAR_MAX_BYTES=0")
+	}
+
+	t.Setenv("MUMBO_AVATAR_MAX_BYTES", "999999999")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for MUMBO_AVATAR_MAX_BYTES exceeding ceiling")
+	}
+}
+
 func TestLoadFromEnvLiveKitRPCResilience(t *testing.T) {
 	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
 	t.Setenv("LIVEKIT_API_KEY", "devkey")
@@ -432,6 +467,7 @@ func TestLoadFromEnvPublicStatsAndStatusRateLimit(t *testing.T) {
 	t.Setenv("LIVEKIT_API_KEY", "devkey")
 	t.Setenv("LIVEKIT_API_SECRET", "secret")
 	t.Setenv("MUMBO_PUBLIC_STATS_ENABLED", "")
+	t.Setenv("MUMBO_STATUS_EXPOSE_COUNTS", "")
 	t.Setenv("MUMBO_STATUS_RATE_LIMIT_PER_MIN", "")
 
 	cfg, err := LoadFromEnv()
@@ -441,11 +477,18 @@ func TestLoadFromEnvPublicStatsAndStatusRateLimit(t *testing.T) {
 	if !cfg.PublicStatsEnabled {
 		t.Fatal("expected PublicStatsEnabled true by default")
 	}
+	if !cfg.StatusExposeCounts {
+		t.Fatal("expected StatusExposeCounts true by default")
+	}
+	if cfg.FieldSource("MUMBO_STATUS_EXPOSE_COUNTS") != "default" {
+		t.Fatalf("expected default source for MUMBO_STATUS_EXPOSE_COUNTS, got %q", cfg.FieldSource("MUMBO_STATUS_EXPOSE_COUNTS"))
+	}
 	if cfg.StatusRateLimitPerMin != DefaultStatusRateLimitPerMin {
 		t.Fatalf("expected default StatusRateLimitPerMin=%d, got %d", DefaultStatusRateLimitPerMin, cfg.StatusRateLimitPerMin)
 	}
 
 	t.Setenv("MUMBO_PUBLIC_STATS_ENABLED", "false")
+	t.Setenv("MUMBO_STATUS_EXPOSE_COUNTS", "false")
 	t.Setenv("MUMBO_STATUS_RATE_LIMIT_PER_MIN", "30")
 	cfg, err = LoadFromEnv()
 	if err != nil {
@@ -454,11 +497,17 @@ func TestLoadFromEnvPublicStatsAndStatusRateLimit(t *testing.T) {
 	if cfg.PublicStatsEnabled {
 		t.Fatal("expected PublicStatsEnabled false")
 	}
+	if cfg.StatusExposeCounts {
+		t.Fatal("expected StatusExposeCounts false")
+	}
 	if cfg.StatusRateLimitPerMin != 30 {
 		t.Fatalf("expected StatusRateLimitPerMin=30, got %d", cfg.StatusRateLimitPerMin)
 	}
 	if cfg.FieldSource("MUMBO_PUBLIC_STATS_ENABLED") != "env" {
 		t.Fatalf("expected env source for MUMBO_PUBLIC_STATS_ENABLED, got %q", cfg.FieldSource("MUMBO_PUBLIC_STATS_ENABLED"))
+	}
+	if cfg.FieldSource("MUMBO_STATUS_EXPOSE_COUNTS") != "env" {
+		t.Fatalf("expected env source for MUMBO_STATUS_EXPOSE_COUNTS, got %q", cfg.FieldSource("MUMBO_STATUS_EXPOSE_COUNTS"))
 	}
 
 	t.Setenv("MUMBO_PUBLIC_STATS_ENABLED", "maybe")
@@ -467,6 +516,12 @@ func TestLoadFromEnvPublicStatsAndStatusRateLimit(t *testing.T) {
 	}
 
 	t.Setenv("MUMBO_PUBLIC_STATS_ENABLED", "true")
+	t.Setenv("MUMBO_STATUS_EXPOSE_COUNTS", "maybe")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for invalid MUMBO_STATUS_EXPOSE_COUNTS")
+	}
+
+	t.Setenv("MUMBO_STATUS_EXPOSE_COUNTS", "true")
 	t.Setenv("MUMBO_STATUS_RATE_LIMIT_PER_MIN", "-1")
 	if _, err := LoadFromEnv(); err == nil {
 		t.Fatal("expected error for negative MUMBO_STATUS_RATE_LIMIT_PER_MIN")
