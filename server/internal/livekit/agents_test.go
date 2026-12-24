@@ -200,3 +200,181 @@ func TestTwirpRoomManagerAgentDispatchLifecycleAndRetry(t *testing.T) {
 		t.Fatalf("expected ErrInvalidAgentDispatchRequest on empty id, got %v", err)
 	}
 }
+
+func TestTwirpRoomManagerListDispatchUncreatedRoomAndErrors(t *testing.T) {
+	const (
+		apiKey    = "devkey"
+		apiSecret = "super-secret-dev-key-at-least-32-bytes"
+	)
+
+	cases := []struct {
+		name         string
+		handler      func(w http.ResponseWriter)
+		wantEmpty    bool
+		wantErr      bool
+		wantAttempts int32
+	}{
+		{
+			name: "twirp NotFound returns empty without retry",
+			handler: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(twirp.ServerHTTPStatusFromErrorCode(twirp.NotFound))
+				_, _ = w.Write([]byte(`{"code":"not_found","msg":"room not found"}`))
+			},
+			wantEmpty:    true,
+			wantAttempts: 1,
+		},
+		{
+			name: "livekit v1.14.1 unavailable no response from servers returns empty without retry",
+			handler: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(twirp.ServerHTTPStatusFromErrorCode(twirp.Unavailable))
+				_, _ = w.Write([]byte(`{"code":"unavailable","msg":"no response from servers"}`))
+			},
+			wantEmpty:    true,
+			wantAttempts: 1,
+		},
+		{
+			name: "livekit unavailable signature tolerates case and whitespace",
+			handler: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(twirp.ServerHTTPStatusFromErrorCode(twirp.Unavailable))
+				_, _ = w.Write([]byte(`{"code":"unavailable","msg":"  No response from servers  "}`))
+			},
+			wantEmpty:    true,
+			wantAttempts: 1,
+		},
+		{
+			name: "generic twirp unavailable retries and returns error",
+			handler: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(twirp.ServerHTTPStatusFromErrorCode(twirp.Unavailable))
+				_, _ = w.Write([]byte(`{"code":"unavailable","msg":"service unavailable"}`))
+			},
+			wantErr:      true,
+			wantAttempts: 3,
+		},
+		{
+			name: "unavailable with extended msg does not match uncreated room signature",
+			handler: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(twirp.ServerHTTPStatusFromErrorCode(twirp.Unavailable))
+				_, _ = w.Write([]byte(`{"code":"unavailable","msg":"no response from servers after timeout"}`))
+			},
+			wantErr:      true,
+			wantAttempts: 3,
+		},
+		{
+			name: "non-unavailable twirp code with matching msg still errors",
+			handler: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(twirp.ServerHTTPStatusFromErrorCode(twirp.Internal))
+				_, _ = w.Write([]byte(`{"code":"internal","msg":"no response from servers"}`))
+			},
+			wantErr:      true,
+			wantAttempts: 3,
+		},
+		{
+			name: "intermediary plain 503 retries and returns error",
+			handler: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("Service Unavailable"))
+			},
+			wantErr:      true,
+			wantAttempts: 3,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/twirp/livekit.AgentDispatchService/ListDispatch" {
+					t.Fatalf("unexpected path: %s", r.URL.Path)
+				}
+				attempts.Add(1)
+				tc.handler(w)
+			}))
+			defer srv.Close()
+
+			mgr, err := NewTwirpRoomManager(
+				"ws://"+strings.TrimPrefix(srv.URL, "http://"),
+				apiKey,
+				apiSecret,
+				WithMaxAttempts(3),
+				WithRetryBaseDelay(time.Millisecond),
+			)
+			if err != nil {
+				t.Fatalf("NewTwirpRoomManager: %v", err)
+			}
+
+			got, err := mgr.ListDispatch(context.Background(), "mumbo-idle")
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil (dispatches=%+v)", got)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.wantEmpty {
+				if got == nil || len(got) != 0 {
+					t.Fatalf("expected non-nil empty slice, got %#v", got)
+				}
+			}
+			if attempts.Load() != tc.wantAttempts {
+				t.Fatalf("expected %d attempt(s), got %d", tc.wantAttempts, attempts.Load())
+			}
+		})
+	}
+
+	t.Run("transport connection refused returns error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		addr := srv.URL
+		srv.Close()
+
+		mgr, err := NewTwirpRoomManager(
+			"ws://"+strings.TrimPrefix(addr, "http://"),
+			apiKey,
+			apiSecret,
+			WithMaxAttempts(2),
+			WithRetryBaseDelay(time.Millisecond),
+		)
+		if err != nil {
+			t.Fatalf("NewTwirpRoomManager: %v", err)
+		}
+
+		if _, err := mgr.ListDispatch(context.Background(), "mumbo-idle"); err == nil {
+			t.Fatal("expected transport error for closed server, got nil")
+		}
+	})
+
+	t.Run("context deadline exceeded returns error", func(t *testing.T) {
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		defer srv.Close()
+		defer close(release)
+
+		mgr, err := NewTwirpRoomManager(
+			"ws://"+strings.TrimPrefix(srv.URL, "http://"),
+			apiKey,
+			apiSecret,
+			WithMaxAttempts(3),
+			WithRetryBaseDelay(time.Millisecond),
+		)
+		if err != nil {
+			t.Fatalf("NewTwirpRoomManager: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		if _, err := mgr.ListDispatch(ctx, "mumbo-idle"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+	})
+}

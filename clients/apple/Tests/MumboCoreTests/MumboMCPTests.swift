@@ -432,6 +432,46 @@ final class MumboMCPTests: XCTestCase {
         XCTAssertFalse((mediaQoSRes?["description"]?.stringValue ?? "").isEmpty)
     }
 
+    @MainActor
+    func testClientSetAudioStateEnforcesDeafenedImpliesMutedAcrossCalls() async throws {
+        let transport = MockVoiceTransport()
+        try await transport.setDeafened(true)
+        transport.localAudioLevel = 0.5
+        try await transport.setMuted(false)
+        XCTAssertTrue(transport.isDeafened)
+        XCTAssertTrue(transport.isMuted)
+        XCTAssertEqual(transport.localAudioLevel, 0.0)
+
+        let session = MumboSessionController(platform: "macos", transport: MockVoiceTransport())
+        let server = MumboClientMCPServer(session: session)
+
+        let deafen = await sendRPC(server, #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"client_set_audio_state","arguments":{"deafened":true}}}"#)
+        let deafenObj = deafen?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue
+        XCTAssertEqual(deafenObj?["is_deafened"]?.boolValue, true)
+        XCTAssertEqual(deafenObj?["is_muted"]?.boolValue, true)
+
+        let unmuteWhileDeafened = await sendRPC(server, #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"client_set_audio_state","arguments":{"muted":false}}}"#)
+        let unmuteObj = unmuteWhileDeafened?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue
+        XCTAssertEqual(unmuteObj?["is_deafened"]?.boolValue, true)
+        XCTAssertEqual(unmuteObj?["is_muted"]?.boolValue, true)
+
+        let bothConflict = await sendRPC(server, #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"client_set_audio_state","arguments":{"deafened":true,"muted":false}}}"#)
+        let conflictObj = bothConflict?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue
+        XCTAssertEqual(conflictObj?["is_deafened"]?.boolValue, true)
+        XCTAssertEqual(conflictObj?["is_muted"]?.boolValue, true)
+
+        let undeafenOnly = await sendRPC(server, #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"client_set_audio_state","arguments":{"deafened":false}}}"#)
+        let undeafenObj = undeafenOnly?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue
+        XCTAssertEqual(undeafenObj?["is_deafened"]?.boolValue, false)
+        XCTAssertEqual(undeafenObj?["is_muted"]?.boolValue, true)
+
+        _ = await sendRPC(server, #"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"client_set_audio_state","arguments":{"deafened":true}}}"#)
+        let clearBoth = await sendRPC(server, #"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"client_set_audio_state","arguments":{"deafened":false,"muted":false}}}"#)
+        let clearObj = clearBoth?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue
+        XCTAssertEqual(clearObj?["is_deafened"]?.boolValue, false)
+        XCTAssertEqual(clearObj?["is_muted"]?.boolValue, false)
+    }
+
     #if canImport(Network)
     func testLoopbackHTTPBridgeEndToEnd() async throws {
         let server = await MainActor.run {

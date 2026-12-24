@@ -534,11 +534,9 @@ export class MumboWebClientMCPBridge {
         return jsonToolResult(this.getState());
 
       case "client_set_audio_state": {
+        if (typeof args.deafened === "boolean") this.isDeafened = args.deafened;
         if (typeof args.muted === "boolean") this.isMuted = args.muted;
-        if (typeof args.deafened === "boolean") {
-          this.isDeafened = args.deafened;
-          if (args.deafened) this.isMuted = true;
-        }
+        if (this.isDeafened) this.isMuted = true;
         this.recordEvent("audio_state_changed", "updated mute/deafen state", {
           is_muted: this.isMuted,
           is_deafened: this.isDeafened,
