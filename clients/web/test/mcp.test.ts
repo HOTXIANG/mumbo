@@ -241,3 +241,25 @@ test("MumboServerMCPClient manages session headers and auth token", async () => 
   assert.equal(client.currentSessionId, null);
   assert.equal(seen[3].method, "DELETE");
 });
+
+test("client_set_audio_state enforces deafened implies muted across calls", () => {
+  const bridge = new MumboWebClientMCPBridge({ platform: "web" });
+
+  const call = (id: number, args: Record<string, unknown>) => {
+    const res = bridge.handleRequest({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name: "client_set_audio_state", arguments: args },
+    });
+    return (res?.result as { structuredContent: { is_muted: boolean; is_deafened: boolean } })
+      .structuredContent;
+  };
+
+  assert.deepEqual(call(1, { deafened: true }), { is_muted: true, is_deafened: true });
+  assert.deepEqual(call(2, { muted: false }), { is_muted: true, is_deafened: true });
+  assert.deepEqual(call(3, { deafened: true, muted: false }), { is_muted: true, is_deafened: true });
+  assert.deepEqual(call(4, { deafened: false }), { is_muted: true, is_deafened: false });
+  assert.deepEqual(call(5, { deafened: true }), { is_muted: true, is_deafened: true });
+  assert.deepEqual(call(6, { deafened: false, muted: false }), { is_muted: false, is_deafened: false });
+});

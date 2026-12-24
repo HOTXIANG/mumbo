@@ -223,11 +223,11 @@ public final class MumboClientMCPServer {
 
         case "client_set_audio_state":
             do {
-                if let muted = args["muted"]?.boolValue {
-                    try await session.setMuted(muted)
-                }
                 if let deafened = args["deafened"]?.boolValue {
                     try await session.setDeafened(deafened)
+                }
+                if let muted = args["muted"]?.boolValue {
+                    try await session.setMuted(session.isDeafened ? true : muted)
                 }
                 toolResult = .json(.object([
                     "is_muted": .bool(session.isMuted),
