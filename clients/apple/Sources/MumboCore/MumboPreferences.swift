@@ -53,6 +53,7 @@ public enum MumboColorSchemeOption: String, CaseIterable, Identifiable, Codable,
 public final class MumboPreferencesStore: ObservableObject {
     nonisolated public static let defaultParticipantAudioStorageKey = "mumbo.prefs.participantAudio.v1"
     nonisolated public static let defaultChannelDisplayStorageKey = "mumbo.prefs.channelDisplay.v1"
+    nonisolated public static let defaultIgnoredParticipantsStorageKey = "mumbo.prefs.ignoredParticipants.v1"
 
     private enum Keys {
         static let colorSchemeOption = "mumbo.prefs.colorSchemeOption"
@@ -76,6 +77,7 @@ public final class MumboPreferencesStore: ObservableObject {
     private let userDefaults: UserDefaults
     private let participantAudioStorageKey: String
     private let channelDisplayStorageKey: String
+    private let ignoredParticipantsStorageKey: String
 
     @Published public var colorSchemeOption: MumboColorSchemeOption {
         didSet { userDefaults.set(colorSchemeOption.rawValue, forKey: Keys.colorSchemeOption) }
@@ -197,14 +199,19 @@ public final class MumboPreferencesStore: ObservableObject {
     /// Persisted per-server channel pin & hide sets keyed by canonical server URL (`scheme://host[:port][/path]`).
     @Published public private(set) var channelDisplayPreferencesByServer: [String: ChannelDisplayPreferences]
 
+    /// Persisted per-server locally ignored participant identities keyed by canonical `serverKey`.
+    @Published public private(set) var ignoredParticipantIDsByServer: [String: Set<String>]
+
     public init(
         userDefaults: UserDefaults = .standard,
         participantAudioStorageKey: String = MumboPreferencesStore.defaultParticipantAudioStorageKey,
-        channelDisplayStorageKey: String = MumboPreferencesStore.defaultChannelDisplayStorageKey
+        channelDisplayStorageKey: String = MumboPreferencesStore.defaultChannelDisplayStorageKey,
+        ignoredParticipantsStorageKey: String = MumboPreferencesStore.defaultIgnoredParticipantsStorageKey
     ) {
         self.userDefaults = userDefaults
         self.participantAudioStorageKey = participantAudioStorageKey
         self.channelDisplayStorageKey = channelDisplayStorageKey
+        self.ignoredParticipantsStorageKey = ignoredParticipantsStorageKey
 
         self.colorSchemeOption = userDefaults.string(forKey: Keys.colorSchemeOption)
             .flatMap(MumboColorSchemeOption.init(rawValue:)) ?? .system
@@ -271,6 +278,74 @@ public final class MumboPreferencesStore: ObservableObject {
             from: userDefaults,
             key: channelDisplayStorageKey
         )
+        self.ignoredParticipantIDsByServer = Self.loadIgnoredParticipantIDs(
+            from: userDefaults,
+            key: ignoredParticipantsStorageKey
+        )
+    }
+
+    // MARK: - Canonical Server-Scoped Ignored Users
+
+    public func ignoredParticipants(forServerKey serverKey: String) -> Set<String> {
+        guard let normalizedServer = Self.normalizedComponent(serverKey) else { return [] }
+        return ignoredParticipantIDsByServer[normalizedServer] ?? []
+    }
+
+    public func isParticipantIgnored(serverKey: String, identity: String) -> Bool {
+        guard let normalizedIdentity = Self.normalizedComponent(identity) else { return false }
+        return ignoredParticipants(forServerKey: serverKey).contains(normalizedIdentity)
+    }
+
+    public func setParticipantIgnored(serverKey: String, identity: String, ignored: Bool) {
+        guard let normalizedServer = Self.normalizedComponent(serverKey),
+              let normalizedIdentity = Self.normalizedComponent(identity) else {
+            return
+        }
+        var current = ignoredParticipantIDsByServer[normalizedServer] ?? []
+        if ignored {
+            current.insert(normalizedIdentity)
+        } else {
+            current.remove(normalizedIdentity)
+        }
+        if current.isEmpty {
+            ignoredParticipantIDsByServer.removeValue(forKey: normalizedServer)
+        } else {
+            ignoredParticipantIDsByServer[normalizedServer] = current
+        }
+        persistIgnoredParticipantIDs()
+    }
+
+    private func persistIgnoredParticipantIDs() {
+        let encodable = ignoredParticipantIDsByServer.mapValues { $0.sorted() }
+        if encodable.isEmpty {
+            userDefaults.removeObject(forKey: ignoredParticipantsStorageKey)
+            return
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: encodable, options: [.sortedKeys]) {
+            userDefaults.set(data, forKey: ignoredParticipantsStorageKey)
+        }
+    }
+
+    private static func loadIgnoredParticipantIDs(
+        from userDefaults: UserDefaults,
+        key: String
+    ) -> [String: Set<String>] {
+        guard let data = userDefaults.data(forKey: key),
+              let raw = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            return [:]
+        }
+        var result: [String: Set<String>] = [:]
+        for (rawServer, value) in raw {
+            guard let serverKey = normalizedComponent(rawServer),
+                  let list = value as? [String] else {
+                continue
+            }
+            let cleaned = Set(list.compactMap(normalizedComponent))
+            if !cleaned.isEmpty {
+                result[serverKey] = cleaned
+            }
+        }
+        return result
     }
 
     // MARK: - Canonical Server-URL-Scoped Channel Pin & Hide Persistence

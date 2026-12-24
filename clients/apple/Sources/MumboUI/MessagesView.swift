@@ -1,80 +1,587 @@
 import MumboCore
 import SwiftUI
+import UniformTypeIdentifiers
+#if canImport(AppKit)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
 
-/// Live per-channel text chat over LiveKit Data Channels.
+/// Persistent control-plane + live LiveKit chat view with sender grouping, sticky headers,
+/// 24pt bottom-lock auto-scroll, optimistic send / `Not sent` retry, cross-channel PM cards,
+/// system-event pills, restricted Markdown + safe auto-links, and image attachment gallery.
 public struct MessagesView: View {
+    public struct DirectMessageTarget: Equatable, Sendable {
+        public let identity: String
+        public let displayName: String
+
+        public init(identity: String, displayName: String) {
+            self.identity = identity
+            self.displayName = displayName
+        }
+    }
+
     public let channel: MumboChannel
     public let messages: [MumboChatMessage]
     public let isJoined: Bool
     public let localIdentity: String?
+    public let hasMoreHistory: Bool
+    public let isLoadingHistory: Bool
+    public let attachmentsByID: [String: MumboAttachment]
+    public let directMessageTarget: DirectMessageTarget?
+    public let onClearDirectMessageTarget: (() -> Void)?
+    public let onLoadMoreHistory: (() async -> Void)?
     public let onSendMessage: (String) async -> Bool
+    public let onSendMessageWithAttachments: ((String, [String]) async -> Bool)?
+    public let onSendDirectMessage: ((DirectMessageTarget, String, [String]) async -> Bool)?
+    public let onRetryMessage: ((MumboChatMessage) async -> Bool)?
+    public let onUploadImage: ((Data, String, String, String?) async throws -> MumboAttachment)?
+    public let onLoadAttachmentData: ((String, MumboAttachmentVariant) async throws -> Data)?
+    public let onCleanupGalleryPreviews: (() -> Void)?
 
     @State private var draftText: String = ""
     @State private var isSending: Bool = false
+    @State private var isLockedToBottom: Bool = true
+    @State private var hasUnseenBelow: Bool = false
+    @State private var scrollViewportHeight: CGFloat = 0
+    @State private var pendingAttachments: [PendingAttachment] = []
+    @State private var isCompressingImage: Bool = false
+    @State private var uploadError: String?
+    @State private var showingFileImporter: Bool = false
+    @State private var galleryPresentation: MumboGalleryPresentation?
+    @State private var isDropTargeted: Bool = false
+
+    private static let bottomLockThreshold: CGFloat = 24.0
+    private static let bottomAnchorID = "mumbo-chat-bottom-anchor"
+
+    private struct PendingAttachment: Identifiable, Equatable {
+        let id: String
+        let preview: PlatformImage?
+        let attachment: MumboAttachment
+    }
 
     public init(
         channel: MumboChannel,
         messages: [MumboChatMessage],
         isJoined: Bool,
         localIdentity: String?,
-        onSendMessage: @escaping (String) async -> Bool
+        hasMoreHistory: Bool = false,
+        isLoadingHistory: Bool = false,
+        attachmentsByID: [String: MumboAttachment] = [:],
+        directMessageTarget: DirectMessageTarget? = nil,
+        onClearDirectMessageTarget: (() -> Void)? = nil,
+        onLoadMoreHistory: (() async -> Void)? = nil,
+        onSendMessage: @escaping (String) async -> Bool,
+        onSendMessageWithAttachments: ((String, [String]) async -> Bool)? = nil,
+        onSendDirectMessage: ((DirectMessageTarget, String, [String]) async -> Bool)? = nil,
+        onRetryMessage: ((MumboChatMessage) async -> Bool)? = nil,
+        onUploadImage: ((Data, String, String, String?) async throws -> MumboAttachment)? = nil,
+        onLoadAttachmentData: ((String, MumboAttachmentVariant) async throws -> Data)? = nil,
+        onCleanupGalleryPreviews: (() -> Void)? = nil
     ) {
         self.channel = channel
         self.messages = messages
         self.isJoined = isJoined
         self.localIdentity = localIdentity
+        self.hasMoreHistory = hasMoreHistory
+        self.isLoadingHistory = isLoadingHistory
+        self.attachmentsByID = attachmentsByID
+        self.directMessageTarget = directMessageTarget
+        self.onClearDirectMessageTarget = onClearDirectMessageTarget
+        self.onLoadMoreHistory = onLoadMoreHistory
         self.onSendMessage = onSendMessage
+        self.onSendMessageWithAttachments = onSendMessageWithAttachments
+        self.onSendDirectMessage = onSendDirectMessage
+        self.onRetryMessage = onRetryMessage
+        self.onUploadImage = onUploadImage
+        self.onLoadAttachmentData = onLoadAttachmentData
+        self.onCleanupGalleryPreviews = onCleanupGalleryPreviews
     }
 
     public var body: some View {
+        let timeline = MumboMessageGrouper.group(messages)
+
         VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    if messages.isEmpty {
-                        VStack(spacing: 8) {
-                            Image(systemName: "bubble.left.and.bubble.right")
-                                .font(.title2)
-                                .foregroundStyle(.tertiary)
-                            Text(isJoined
-                                ? "No messages in #\(channel.name) yet."
-                                : "Join #\(channel.name) to chat with participants in this room.")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
+            ZStack(alignment: .bottom) {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 10, pinnedViews: [.sectionHeaders]) {
+                            if hasMoreHistory {
+                                loadEarlierHeader
+                            }
+
+                            if timeline.isEmpty {
+                                emptyStateView
+                            } else {
+                                ForEach(timeline) { item in
+                                    switch item {
+                                    case let .systemEvent(event):
+                                        systemEventPill(event)
+                                            .id(event.id)
+                                    case let .group(group):
+                                        Section {
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                ForEach(group.messages) { message in
+                                                    messageRow(message)
+                                                        .id(message.id)
+                                                }
+                                            }
+                                            .padding(.bottom, 4)
+                                        } header: {
+                                            stickyGroupHeader(group)
+                                        }
+                                    }
+                                }
+                            }
+
+                            Color.clear
+                                .frame(height: 1)
+                                .id(Self.bottomAnchorID)
+                                .background(
+                                    GeometryReader { geo in
+                                        Color.clear.preference(
+                                            key: BottomAnchorOffsetKey.self,
+                                            value: geo.frame(in: .named("mumbo-chat-scroll")).maxY
+                                        )
+                                    }
+                                )
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 48)
-                        .padding(.horizontal, 24)
-                    } else {
-                        LazyVStack(alignment: .leading, spacing: 10) {
-                            ForEach(messages) { message in
-                                messageBubble(message)
-                                    .id(message.id)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                    }
+                    .coordinateSpace(name: "mumbo-chat-scroll")
+                    .background(
+                        GeometryReader { geo in
+                            Color.clear
+                                .onAppear { scrollViewportHeight = geo.size.height }
+                                .onChange(of: geo.size.height) { _, newHeight in
+                                    scrollViewportHeight = newHeight
+                                }
+                        }
+                    )
+                    .onPreferenceChange(BottomAnchorOffsetKey.self) { bottomMaxY in
+                        guard scrollViewportHeight > 0 else { return }
+                        let distanceFromBottom = bottomMaxY - scrollViewportHeight
+                        let locked = distanceFromBottom <= Self.bottomLockThreshold
+                        if locked != isLockedToBottom {
+                            isLockedToBottom = locked
+                            if locked {
+                                hasUnseenBelow = false
                             }
                         }
-                        .padding(16)
+                    }
+                    .onChange(of: messages.count) { _, _ in
+                        guard let last = messages.last else { return }
+                        let isMine = (last.senderID == localIdentity)
+                        if isLockedToBottom || isMine {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                            }
+                            hasUnseenBelow = false
+                        } else {
+                            hasUnseenBelow = true
+                        }
+                    }
+                    .overlay(alignment: .bottom) {
+                        if hasUnseenBelow && !isLockedToBottom {
+                            Button {
+                                hasUnseenBelow = false
+                                isLockedToBottom = true
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                                }
+                            } label: {
+                                Label("New messages", systemImage: "arrow.down")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(.regularMaterial, in: Capsule())
+                                    .shadow(color: .black.opacity(0.15), radius: 6, y: 2)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.bottom, 10)
+                            .accessibilityLabel("Jump to latest messages")
+                        }
                     }
                 }
-                .onChange(of: messages.count) { _, _ in
-                    if let lastID = messages.last?.id {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            proxy.scrollTo(lastID, anchor: .bottom)
+            }
+            .overlay {
+                if isDropTargeted {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                        .background(Color.accentColor.opacity(0.08))
+                        .overlay {
+                            Label("Drop image to attach", systemImage: "photo.badge.plus")
+                                .font(.headline)
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .padding(8)
+                        .allowsHitTesting(false)
+                }
+            }
+            .onDrop(of: [.image, .fileURL], isTargeted: $isDropTargeted) { providers in
+                handleDroppedProviders(providers)
+            }
+
+            Divider()
+
+            composerArea
+        }
+        .fileImporter(
+            isPresented: $showingFileImporter,
+            allowedContentTypes: [.image],
+            allowsMultipleSelection: true
+        ) { result in
+            if case let .success(urls) = result {
+                Task {
+                    for url in urls {
+                        await ingestFileURL(url)
+                    }
+                }
+            }
+        }
+        .sheet(item: $galleryPresentation) { presentation in
+            FullScreenImageGalleryView(
+                attachmentIDs: presentation.attachmentIDs,
+                initialIndex: presentation.initialIndex,
+                metadataByID: attachmentsByID,
+                loadData: { id, variant in
+                    guard let onLoadAttachmentData else {
+                        throw MumboAPIError.invalidResponse
+                    }
+                    return try await onLoadAttachmentData(id, variant)
+                },
+                onCleanup: {
+                    onCleanupGalleryPreviews?()
+                }
+            )
+        }
+    }
+
+    // MARK: - Timeline Components
+
+    private var loadEarlierHeader: some View {
+        HStack {
+            Spacer()
+            Button {
+                Task { await onLoadMoreHistory?() }
+            } label: {
+                if isLoadingHistory {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Label("Load earlier messages", systemImage: "clock.arrow.circlepath")
+                        .font(.caption.weight(.medium))
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(isLoadingHistory)
+            Spacer()
+        }
+        .padding(.vertical, 6)
+    }
+
+    private var emptyStateView: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "bubble.left.and.bubble.right")
+                .font(.title2)
+                .foregroundStyle(.tertiary)
+            Text(isJoined
+                ? "No messages in #\(channel.name) yet."
+                : "Join #\(channel.name) to chat with participants in this room.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 48)
+        .padding(.horizontal, 24)
+    }
+
+    private func systemEventPill(_ event: MumboChatMessage) -> some View {
+        HStack {
+            Spacer()
+            HStack(spacing: 5) {
+                Image(systemName: systemEventIcon(event.systemEventKey))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(event.body)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Text(event.sentAt, style: .time)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.06), lineWidth: 1))
+            Spacer()
+        }
+        .padding(.vertical, 2)
+        .accessibilityLabel(event.body)
+    }
+
+    private func systemEventIcon(_ key: String?) -> String {
+        guard let key else { return "info.circle" }
+        if key.hasPrefix("join:") { return "person.badge.plus" }
+        if key.hasPrefix("leave:") { return "person.badge.minus" }
+        return "arrow.left.arrow.right"
+    }
+
+    private func stickyGroupHeader(_ group: MumboMessageGroup) -> some View {
+        let isMine = (group.senderID == localIdentity)
+        let isPM = (group.kind == .directMessage)
+        return HStack(spacing: 8) {
+            if isMine && !isPM { Spacer(minLength: 48) }
+
+            HStack(spacing: 6) {
+                if isPM {
+                    Image(systemName: "envelope.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.purple)
+                    Text(isMine ? "PM to \(group.recipientName ?? group.recipientID ?? "user")" : "PM from \(group.senderName)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.purple)
+                } else {
+                    avatarInitial(name: group.senderName, isMine: isMine)
+                    Text(group.senderName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isMine ? Color.accentColor : .primary)
+                }
+                Text(group.startedAt, style: .time)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(.ultraThinMaterial, in: Capsule())
+
+            if !isMine || isPM { Spacer(minLength: 48) }
+        }
+        .padding(.top, 2)
+    }
+
+    private func avatarInitial(name: String, isMine: Bool) -> some View {
+        let initial = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)).uppercased()
+        return Text(initial.isEmpty ? "?" : initial)
+            .font(.system(size: 9, weight: .bold))
+            .foregroundStyle(.white)
+            .frame(width: 18, height: 18)
+            .background(isMine ? Color.accentColor : Color.secondary, in: Circle())
+    }
+
+    private func messageRow(_ message: MumboChatMessage) -> some View {
+        let isMine = (message.senderID == localIdentity)
+        let isPM = (message.kind == .directMessage)
+        return HStack(alignment: .bottom, spacing: 6) {
+            if isMine && !isPM { Spacer(minLength: 48) }
+
+            VStack(alignment: isMine && !isPM ? .trailing : .leading, spacing: 4) {
+                if !message.body.isEmpty {
+                    RestrictedMessageBodyView(
+                        text: message.body,
+                        isMarkdown: message.format == .markdown || message.body.contains("http") || message.body.contains("mumbo://") || message.body.contains("mailto:")
+                    )
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(bubbleBackground(isMine: isMine, isPM: isPM, isFailed: message.deliveryState == .failed), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(bubbleBorder(isPM: isPM, isFailed: message.deliveryState == .failed), lineWidth: isPM || message.deliveryState == .failed ? 1 : 0)
+                    )
+                }
+
+                if !message.attachmentIDs.isEmpty {
+                    HStack(spacing: 8) {
+                        ForEach(Array(message.attachmentIDs.enumerated()), id: \.offset) { index, attID in
+                            if let onLoadAttachmentData {
+                                ImageAttachmentCardView(
+                                    attachmentID: attID,
+                                    loadData: onLoadAttachmentData,
+                                    onTap: {
+                                        galleryPresentation = MumboGalleryPresentation(
+                                            attachmentIDs: message.attachmentIDs,
+                                            initialIndex: index
+                                        )
+                                    }
+                                )
+                            } else {
+                                Label("Image attachment", systemImage: "photo")
+                                    .font(.caption)
+                                    .padding(8)
+                                    .background(Color.systemGray5, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                        }
+                    }
+                }
+
+                deliveryStatusRow(for: message)
+            }
+
+            if !isMine || isPM { Spacer(minLength: 48) }
+        }
+    }
+
+    private func bubbleBackground(isMine: Bool, isPM: Bool, isFailed: Bool) -> Color {
+        if isFailed { return Color.red.opacity(0.12) }
+        if isPM { return Color.purple.opacity(0.16) }
+        return isMine ? Color.accentColor.opacity(0.20) : Color.systemGray5
+    }
+
+    private func bubbleBorder(isPM: Bool, isFailed: Bool) -> Color {
+        if isFailed { return Color.red.opacity(0.45) }
+        if isPM { return Color.purple.opacity(0.40) }
+        return .clear
+    }
+
+    @ViewBuilder
+    private func deliveryStatusRow(for message: MumboChatMessage) -> some View {
+        switch message.deliveryState {
+        case .sent:
+            EmptyView()
+        case .sending:
+            HStack(spacing: 4) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("Sending…")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        case .failed:
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                Text(message.failureReason ?? "Not sent")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.red)
+                if let onRetryMessage {
+                    Button("Retry") {
+                        Task { _ = await onRetryMessage(message) }
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .buttonStyle(.borderless)
+                }
+            }
+        }
+    }
+
+    // MARK: - Composer & Image Intake
+
+    private var composerArea: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let pmTarget = directMessageTarget {
+                HStack(spacing: 6) {
+                    Image(systemName: "envelope.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.purple)
+                    Text("PM to \(pmTarget.displayName)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.purple)
+                    Spacer()
+                    Button {
+                        onClearDirectMessageTarget?()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Cancel direct message")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.purple.opacity(0.12), in: Capsule())
+            }
+
+            if !pendingAttachments.isEmpty || isCompressingImage || uploadError != nil {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(pendingAttachments) { item in
+                            ZStack(alignment: .topTrailing) {
+                                if let img = item.preview {
+                                    Image(platformImage: img)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 56, height: 56)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                } else {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(Color.systemGray5)
+                                        .frame(width: 56, height: 56)
+                                        .overlay { Image(systemName: "photo") }
+                                }
+                                Button {
+                                    pendingAttachments.removeAll { $0.id == item.id }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.white, .black.opacity(0.65))
+                                }
+                                .buttonStyle(.plain)
+                                .offset(x: 4, y: -4)
+                                .accessibilityLabel("Remove attachment")
+                            }
+                        }
+                        if isCompressingImage {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("Compressing…")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 8)
+                        }
+                        if let uploadError {
+                            Label(uploadError, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                                .lineLimit(1)
                         }
                     }
                 }
             }
 
-            Divider()
+            HStack(alignment: .bottom, spacing: 8) {
+                if onUploadImage != nil {
+                    Button {
+                        showingFileImporter = true
+                    } label: {
+                        Image(systemName: "photo.badge.plus")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!isJoined || isSending || isCompressingImage)
+                    .help("Attach image")
+                    .accessibilityLabel("Attach image")
 
-            HStack(spacing: 10) {
+                    Button {
+                        pasteImageFromClipboard()
+                    } label: {
+                        Image(systemName: "doc.on.clipboard")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!isJoined || isSending || isCompressingImage)
+                    .help("Paste image from clipboard")
+                    .accessibilityLabel("Paste image from clipboard")
+                }
+
                 TextField(
-                    isJoined ? "Message #\(channel.name)" : "Join channel to send messages…",
-                    text: $draftText
+                    composerPlaceholder,
+                    text: $draftText,
+                    axis: .vertical
                 )
                 .textFieldStyle(.roundedBorder)
+                .lineLimit(1...5)
                 .disabled(!isJoined || isSending)
-                .onSubmit {
+                .onKeyPress(keys: [.return]) { press in
+                    if press.modifiers.contains(.shift) || press.modifiers.contains(.option) {
+                        draftText.append("\n")
+                        return .handled
+                    }
                     submit()
+                    return .handled
                 }
 
                 Button {
@@ -83,54 +590,141 @@ public struct MessagesView: View {
                     Image(systemName: "paperplane.fill")
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!isJoined || isSending || draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!canSubmit)
+                .accessibilityLabel("Send message")
             }
-            .padding(12)
-            .background(.ultraThinMaterial)
         }
+        .padding(12)
+        .background(.ultraThinMaterial)
     }
 
-    private func messageBubble(_ message: MumboChatMessage) -> some View {
-        let isMine = (message.senderID == localIdentity)
-        return HStack {
-            if isMine { Spacer(minLength: 48) }
+    private var composerPlaceholder: String {
+        if !isJoined { return "Join channel to send messages…" }
+        if let pm = directMessageTarget { return "PM to \(pm.displayName) (Shift+Return for newline)" }
+        return "Message #\(channel.name) (Shift+Return for newline)"
+    }
 
-            VStack(alignment: isMine ? .trailing : .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(message.senderName)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(isMine ? Color.cyan : .secondary)
-                    Text(message.sentAt, style: .time)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-
-                Text(message.body)
-                    .font(.body)
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(
-                        isMine ? Color.accentColor.opacity(0.20) : Color.systemGray5,
-                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    )
-            }
-
-            if !isMine { Spacer(minLength: 48) }
-        }
+    private var canSubmit: Bool {
+        guard isJoined, !isSending, !isCompressingImage else { return false }
+        return !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty
     }
 
     private func submit() {
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, isJoined, !isSending else { return }
+        let attachments = pendingAttachments.map(\.id)
+        guard (!text.isEmpty || !attachments.isEmpty), isJoined, !isSending else { return }
         isSending = true
+        let savedDraft = draftText
+        let savedPending = pendingAttachments
         draftText = ""
+        pendingAttachments = []
+        uploadError = nil
+
         Task {
-            let sent = await onSendMessage(text)
+            let sent: Bool
+            if let pmTarget = directMessageTarget, let onSendDirectMessage {
+                sent = await onSendDirectMessage(pmTarget, text, attachments)
+            } else if let onSendMessageWithAttachments {
+                sent = await onSendMessageWithAttachments(text, attachments)
+            } else {
+                sent = await onSendMessage(text)
+            }
             if !sent {
-                draftText = text
+                draftText = savedDraft
+                pendingAttachments = savedPending
             }
             isSending = false
         }
+    }
+
+    private func ingestFileURL(_ url: URL) async {
+        let didAccess = url.startAccessingSecurityScopedResource()
+        defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url) else {
+            uploadError = "Could not read image file."
+            return
+        }
+        await compressAndUpload(data: data, filename: url.lastPathComponent)
+    }
+
+    private func compressAndUpload(data: Data, filename: String) async {
+        guard let onUploadImage else { return }
+        isCompressingImage = true
+        uploadError = nil
+        defer { isCompressingImage = false }
+        do {
+            let compressed = try await MumboImageCompressor.compressOffMainThread(
+                data: data,
+                filename: filename
+            )
+            let uploaded = try await onUploadImage(
+                compressed.data,
+                compressed.mimeType,
+                compressed.filename,
+                directMessageTarget?.identity
+            )
+            let preview = MumboImageCompressor.decodePlatformImage(from: compressed.data)
+            pendingAttachments.append(PendingAttachment(id: uploaded.id, preview: preview, attachment: uploaded))
+        } catch {
+            uploadError = error.localizedDescription
+        }
+    }
+
+    private func pasteImageFromClipboard() {
+        #if canImport(AppKit)
+        let pb = NSPasteboard.general
+        if let tiff = pb.data(forType: .tiff) {
+            Task { await compressAndUpload(data: tiff, filename: "pasted-image.jpg") }
+            return
+        }
+        if let png = pb.data(forType: .png) {
+            Task { await compressAndUpload(data: png, filename: "pasted-image.png") }
+            return
+        }
+        #elseif canImport(UIKit)
+        if let image = UIPasteboard.general.image, let jpeg = image.jpegData(compressionQuality: 0.9) {
+            Task { await compressAndUpload(data: jpeg, filename: "pasted-image.jpg") }
+            return
+        }
+        #endif
+        uploadError = "No image in clipboard."
+    }
+
+    private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {
+        guard onUploadImage != nil else { return false }
+        var accepted = false
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                accepted = true
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    guard let data else { return }
+                    Task { @MainActor in
+                        await compressAndUpload(data: data, filename: "dropped-image.jpg")
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                accepted = true
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    let url: URL?
+                    if let data = item as? Data {
+                        url = URL(dataRepresentation: data, relativeTo: nil)
+                    } else {
+                        url = item as? URL
+                    }
+                    guard let url else { return }
+                    Task { @MainActor in
+                        await ingestFileURL(url)
+                    }
+                }
+            }
+        }
+        return accepted
+    }
+}
+
+private struct BottomAnchorOffsetKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
     }
 }
