@@ -13,6 +13,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,11 +24,11 @@ use libadwaita as adw;
 use mumbo_core::mcp::VoiceConnectionState;
 use mumbo_core::{CreateChannelRequest, JoinTokenRequest};
 
-use crate::api::MumboApiClient;
+use crate::api::{should_clear_last_event_id, DecodedSseEvent, MumboApiClient, StdSseTransport};
 use crate::state::{
     MumboSessionState, ServerBookmark, SessionError, SessionSnapshot, ToastMessage, ToastSeverity,
 };
-use crate::voice::MockVoiceTransport;
+use crate::voice::{default_voice_transport, ReconnectPolicy};
 
 #[derive(Debug)]
 struct UiUpdate {
@@ -64,13 +65,14 @@ struct UiContext {
     widgets: Widgets,
     latest_snapshot: RefCell<SessionSnapshot>,
     syncing_audio: RefCell<bool>,
+    sse_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     #[cfg(debug_assertions)]
     _mcp_bridge: RefCell<Option<mumbo_core::mcp_http::McpHttpBridgeHandle>>,
 }
 
 /// Builds and presents the primary Mumbo GTK4 / libadwaita window.
 pub fn build_main_window(app: &adw::Application) {
-    let initial_session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+    let initial_session = MumboSessionState::new(default_voice_transport());
     let initial_snapshot = initial_session.snapshot();
     let default_bookmark = initial_session
         .bookmarks()
@@ -289,17 +291,41 @@ pub fn build_main_window(app: &adw::Application) {
         widgets,
         latest_snapshot: RefCell::new(initial_snapshot),
         syncing_audio: RefCell::new(false),
+        sse_stop: Arc::new(Mutex::new(None)),
         #[cfg(debug_assertions)]
         _mcp_bridge: RefCell::new(mcp_bridge),
     });
 
     wire_signals(&ctx, &connect_button, &create_button, &search_entry);
 
-    // Poll background updates onto the GTK main thread.
+    // Poll background updates and async voice backend snapshots onto the GTK main thread.
     let ctx_poll = Rc::clone(&ctx);
     glib::timeout_add_local(Duration::from_millis(50), move || {
         while let Ok(update) = rx.try_recv() {
             apply_update(&ctx_poll, update);
+        }
+        let maybe_voice_snapshot = if let Ok(mut guard) = ctx_poll.session.try_lock() {
+            if guard.is_connected() {
+                guard.sync_voice_state();
+                let next = guard.snapshot();
+                let prev = ctx_poll.latest_snapshot.borrow();
+                if next.voice_state != prev.voice_state
+                    || next.active_channel_id != prev.active_channel_id
+                    || next.local_participants != prev.local_participants
+                    || next.is_transmitting != prev.is_transmitting
+                {
+                    Some(next)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(snapshot) = maybe_voice_snapshot {
+            apply_snapshot(&ctx_poll, snapshot);
         }
         glib::ControlFlow::Continue
     });
@@ -338,7 +364,9 @@ fn wire_signals(
             identity: display_name.clone(),
             display_name,
         };
+        let sse_slot = Arc::clone(&ctx_c.sse_stop);
         spawn_background_task(&ctx_c, move |session, tx| {
+            let mut connected_sse: Option<(MumboApiClient, u64)> = None;
             let result = (|| -> Result<(), SessionError> {
                 let client = MumboApiClient::new(&bookmark.base_url)?;
                 let start = Instant::now();
@@ -352,17 +380,29 @@ fn wire_signals(
                     Ok(g) => g,
                     Err(_) => return Ok(()),
                 };
-                guard.apply_connected(client, bookmark, info, channels, presence, elapsed_ms)?;
+                guard.apply_connected(
+                    client.clone(),
+                    bookmark,
+                    info,
+                    channels,
+                    presence,
+                    elapsed_ms,
+                )?;
                 guard.set_channel_capabilities(capabilities);
+                connected_sse = Some((client, guard.connection_epoch()));
                 Ok(())
             })();
             send_result(&session, &tx, result);
+            if let Some((client, epoch)) = connected_sse {
+                start_sse_loop(session, tx, sse_slot, client, epoch);
+            }
         });
     });
 
     // Disconnect button.
     let ctx_c = Rc::clone(ctx);
     ctx.widgets.disconnect_button.connect_clicked(move |_| {
+        stop_active_sse(&ctx_c.sse_stop);
         spawn_session_task(&ctx_c, |state| state.disconnect());
     });
 
@@ -780,7 +820,7 @@ fn apply_snapshot(ctx: &UiContext, snapshot: SessionSnapshot) {
     let in_voice = matches!(snapshot.voice_state, VoiceConnectionState::Connected { .. });
     ctx.widgets.leave_button.set_sensitive(in_voice);
 
-    // Rebuild participants list combining server presence and local mock participants.
+    // Rebuild participants list combining server presence and local voice transport participants.
     ctx.widgets.participants_list.remove_all();
     let selected_id = snapshot.selected_channel_id.as_deref();
     let mut shown = 0usize;
@@ -830,6 +870,150 @@ fn apply_snapshot(ctx: &UiContext, snapshot: SessionSnapshot) {
             .build();
         ctx.widgets.participants_list.append(&row);
     }
+}
+
+fn stop_active_sse(slot: &Arc<Mutex<Option<Arc<AtomicBool>>>>) {
+    if let Ok(mut guard) = slot.lock() {
+        if let Some(flag) = guard.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn start_sse_loop(
+    session: Arc<Mutex<MumboSessionState>>,
+    tx: mpsc::Sender<UiUpdate>,
+    slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    client: MumboApiClient,
+    epoch: u64,
+) {
+    let stop = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = slot.lock() {
+        if let Some(prev) = guard.replace(Arc::clone(&stop)) {
+            prev.store(true, Ordering::Release);
+        }
+    }
+
+    std::thread::spawn(move || {
+        let transport = StdSseTransport::new(Duration::from_secs(5), Duration::from_secs(35));
+        let policy = ReconnectPolicy::default();
+        let mut last_event_id: Option<String> = None;
+        let mut attempt: u32 = 0;
+
+        while !stop.load(Ordering::Acquire) {
+            if !epoch_is_current(&session, epoch) {
+                break;
+            }
+            match client.open_events_stream_with(&transport, last_event_id.as_deref()) {
+                Ok(mut reader) => {
+                    attempt = 0;
+                    loop {
+                        if stop.load(Ordering::Acquire) || !epoch_is_current(&session, epoch) {
+                            return;
+                        }
+                        match reader.next_event() {
+                            Ok(Some(event)) => {
+                                last_event_id = reader.last_event_id().map(str::to_string);
+                                if matches!(event, DecodedSseEvent::Lag { .. }) {
+                                    fallback_poll_sync(&session, &tx, &client, epoch);
+                                } else {
+                                    apply_sse_event_and_emit(&session, &tx, epoch, &event);
+                                }
+                            }
+                            Ok(None) | Err(_) => {
+                                last_event_id = reader.last_event_id().map(str::to_string);
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    if should_clear_last_event_id(&err) {
+                        last_event_id = None;
+                    }
+                }
+            }
+
+            if stop.load(Ordering::Acquire) || !epoch_is_current(&session, epoch) {
+                break;
+            }
+            // Fall back to REST polling while disconnected before reconnecting SSE.
+            fallback_poll_sync(&session, &tx, &client, epoch);
+
+            let delay = policy
+                .delay_for_attempt(attempt, 0.0)
+                .unwrap_or(policy.max_delay);
+            attempt = attempt.saturating_add(1).min(policy.max_attempts);
+            let deadline = Instant::now() + delay;
+            while Instant::now() < deadline {
+                if stop.load(Ordering::Acquire) || !epoch_is_current(&session, epoch) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    });
+}
+
+fn epoch_is_current(session: &Arc<Mutex<MumboSessionState>>, epoch: u64) -> bool {
+    session
+        .lock()
+        .map(|g| g.is_connected() && g.connection_epoch() == epoch)
+        .unwrap_or(false)
+}
+
+fn apply_sse_event_and_emit(
+    session: &Arc<Mutex<MumboSessionState>>,
+    tx: &mpsc::Sender<UiUpdate>,
+    epoch: u64,
+    event: &DecodedSseEvent,
+) {
+    let snapshot = match session.lock() {
+        Ok(mut guard) => {
+            if !guard.is_connected() || guard.connection_epoch() != epoch {
+                return;
+            }
+            if !guard.apply_sse_event(event) {
+                return;
+            }
+            guard.snapshot()
+        }
+        Err(_) => return,
+    };
+    let _ = tx.send(UiUpdate {
+        snapshot,
+        toast: None,
+    });
+}
+
+fn fallback_poll_sync(
+    session: &Arc<Mutex<MumboSessionState>>,
+    tx: &mpsc::Sender<UiUpdate>,
+    client: &MumboApiClient,
+    epoch: u64,
+) {
+    let Ok((channels, capabilities)) = client.list_channels_with_capabilities() else {
+        return;
+    };
+    let presence = client.list_presence().ok();
+    let snapshot = match session.lock() {
+        Ok(mut guard) => {
+            if !guard.is_connected() || guard.connection_epoch() != epoch {
+                return;
+            }
+            guard.apply_refreshed_channels(channels);
+            guard.set_channel_capabilities(capabilities);
+            if let Some(p) = presence {
+                guard.apply_refreshed_presence(p);
+            }
+            guard.snapshot()
+        }
+        Err(_) => return,
+    };
+    let _ = tx.send(UiUpdate {
+        snapshot,
+        toast: None,
+    });
 }
 
 #[cfg(debug_assertions)]

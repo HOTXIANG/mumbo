@@ -9,10 +9,11 @@ clients/linux/
 ├── Cargo.toml            # Standalone crate (kept out of core/Cargo.toml so core stays GTK-free)
 └── src/
     ├── lib.rs            # Headless exports (api, state, voice) + feature-gated gui module (views)
-    ├── api.rs            # HttpTransport trait, StdHttpTransport (http://), typed MumboApiClient
-    ├── voice.rs          # VoiceTransport trait & offline MockVoiceTransport
-    ├── state.rs          # MumboSessionState (mumbo-core tree/flatten, search, bookmarks, toasts)
-    ├── views.rs          # GTK4 / libadwaita AdwNavigationSplitView UI (feature = "gui")
+    ├── api.rs            # HttpTransport, StdHttpTransport, SSE /api/v1/events client & parser
+    ├── voice.rs          # VoiceTransport trait, MockVoiceTransport & livekit-voice DesktopVoiceAdapter
+    ├── state.rs          # MumboSessionState (mumbo-core tree/flatten, SSE sync, search, bookmarks, toasts)
+    ├── mcp_bridge.rs     # Zero-new-dep ClientMcpServer adapter & sanitized voice state snapshot
+    ├── views.rs          # GTK4 / libadwaita AdwNavigationSplitView UI + SSE background sync (feature = "gui")
     └── main.rs           # AdwApplication entrypoint (org.mumbo.LinuxClient)
 ```
 
@@ -50,6 +51,31 @@ cargo run
 
 In debug builds, the app spawns the loopback-only MCP debug bridge (`mumbo_core::mcp_http::spawn_loopback_http_bridge`) on `127.0.0.1:8082` (override via `MUMBO_CLIENT_MCP_ADDR`).
 
+### Optional Real LiveKit Voice Backend (`--features livekit-voice`)
+
+Enabling `--features livekit-voice` switches `DesktopVoiceAdapter` from the offline mock to `mumbo_voice::livekit_adapter::LiveKitVoiceAdapter` (backed by the LiveKit Rust SDK `livekit` crate / `libwebrtc`).
+
+Default builds (`cargo test --no-default-features` and `cargo build` without `livekit-voice`) do **not** pull in `libwebrtc` or audio device libraries.
+
+System prerequisites for Linux builds with `--features livekit-voice`:
+
+- **Audio & TLS/build toolchain (voice-only runtime):**
+  - **Ubuntu 24.04+ / Debian**: `sudo apt-get install -y libasound2-dev libpulse-dev libssl-dev cmake clang pkg-config`
+  - **Fedora**: `sudo dnf install alsa-lib-devel pulseaudio-libs-devel openssl-devel cmake clang pkgconf-pkg-config`
+  - **Arch**: `sudo pacman -S alsa-lib libpulse openssl cmake clang pkgconf`
+- **Additional X11/DRM/GBM libraries required by `libwebrtc` desktop capture/rendering paths** (when linking full `livekit`/`libwebrtc` prebuilts or enabling future screen-share features):
+  - **Ubuntu 24.04+ / Debian**: `sudo apt-get install -y libxfixes-dev libxdamage-dev libxrandr-dev libxcomposite-dev libgbm-dev libdrm-dev`
+  - **Fedora**: `sudo dnf install libXfixes-devel libXdamage-devel libXrandr-devel libXcomposite-devel mesa-libgbm-devel libdrm-devel`
+  - **Arch**: `sudo pacman -S libxfixes libxdamage libxrandr libxcomposite mesa libdrm`
+
+```bash
+cd clients/linux
+cargo check --features livekit-voice
+cargo build --features livekit-voice
+```
+
+> **Audio lifecycle guarantee:** `DesktopVoiceAdapter::new()` performs zero microphone or speaker initialization on cold start. Speaker playout is acquired lazily only after a remote audio track is subscribed, microphone capture starts only when transmitting is enabled inside a connected room, and `disconnect()` stops recording and cancels all remote `NativeAudioStream` tasks.
+
 ## Key Dependencies
 
 - **`core/crates/mumbo-core`** (Cargo path dependency, zero FFI overhead) — OpenAPI-aligned DTOs, deterministic channel tree builder/flattener, and client MCP debug bridge.
@@ -58,5 +84,5 @@ In debug builds, the app spawns the loopback-only MCP debug bridge (`mumbo_core:
 
 ## Status & Next Steps
 
-- Implemented: Standalone Cargo crate reusing `mumbo-core`, typed `MumboApiClient` covering all control-plane endpoints (`healthz`, `server`, `channels`, `token`, `presence`), decoupled `VoiceTransport` trait + offline `MockVoiceTransport`, `MumboSessionState` with ancestor-preserving search and bookmark management, GTK4/libadwaita `AdwNavigationSplitView` UI shell, and offline unit + loopback integration tests.
-- Follow-up: Wire LiveKit Rust SDK (`livekit = "0.7"`) behind `VoiceTransport` for live WebRTC/SFU audio, add a TLS-capable `HttpTransport` (for `https://` control planes), wire PipeWire device selection, XDG Desktop Portal `GlobalShortcuts` PTT, and LV2/CLAP plugin rack support (M4).
+- Implemented: Standalone Cargo crate reusing `mumbo-core`, typed `MumboApiClient` covering all control-plane endpoints (`healthz`, `server`, `channels`, `token`, `presence`) plus streaming `GET /api/v1/events` SSE parsing/reconnect/fallback polling (`channel_created`, `channel_updated`, `channel_deleted`, `presence_updated`, `lag`), decoupled `VoiceTransport` trait with offline `MockVoiceTransport` and feature-gated `livekit-voice` `DesktopVoiceAdapter` wrapping `mumbo_voice::livekit_adapter::LiveKitVoiceAdapter`, `MumboSessionState` with incremental SSE updates, ancestor-preserving search and bookmark management, sanitized MCP voice snapshot helper, GTK4/libadwaita `AdwNavigationSplitView` UI shell, and offline unit + loopback integration tests.
+- Follow-up: Add a TLS-capable `HttpTransport`/`SseTransport` (for `https://` control planes), wire PipeWire device selection, XDG Desktop Portal `GlobalShortcuts` PTT, and LV2/CLAP plugin rack support (M4).

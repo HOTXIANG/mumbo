@@ -1,8 +1,109 @@
 //! Reusable Linux desktop MCP debug bridge adapter backed by `mumbo_core::mcp`.
 //!
 //! Compiles and runs offline tests without requiring a live GTK4 display.
+//! Never serializes JWTs, join tokens, API secrets, or raw credentials.
 
-use mumbo_core::mcp::{ClientActionHandler, ClientMcpServer, SimulatedRpcEvent};
+use mumbo_core::mcp::{
+    ClientActionHandler, ClientMcpServer, SimulatedRpcEvent, VoiceConnectionState,
+};
+use serde::Serialize;
+
+use crate::state::SessionSnapshot;
+use crate::voice::{voice_backend_name, TransmitMode};
+
+/// Sanitized snapshot of the Linux client session and active voice backend
+/// (`"mock"` or `"mumbo-voice-livekit"`). Deliberately omits all tokens,
+/// secrets, and credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LinuxMcpVoiceParticipant {
+    pub identity: String,
+    pub display_name: String,
+    pub is_speaking: bool,
+    pub is_muted: bool,
+    pub is_deafened: bool,
+    pub is_local: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LinuxMcpStateSnapshot {
+    pub platform: &'static str,
+    pub voice_backend: String,
+    pub is_connected: bool,
+    pub server_name: Option<String>,
+    pub latency_ms: Option<u64>,
+    pub voice_state: VoiceConnectionState,
+    pub selected_channel_id: Option<String>,
+    pub active_channel_id: Option<String>,
+    pub is_muted: bool,
+    pub is_deafened: bool,
+    pub is_transmitting: bool,
+    pub transmit_mode: &'static str,
+    pub channel_count: usize,
+    pub presence_count: usize,
+    pub local_participants: Vec<LinuxMcpVoiceParticipant>,
+}
+
+/// Projects a [`SessionSnapshot`] into a sanitized [`LinuxMcpStateSnapshot`]
+/// reflecting the active voice backend (`LiveKitVoiceAdapter` when compiled
+/// with `--features livekit-voice`).
+pub fn snapshot_from_session(
+    snapshot: &SessionSnapshot,
+    voice_backend: impl Into<String>,
+) -> LinuxMcpStateSnapshot {
+    LinuxMcpStateSnapshot {
+        platform: "linux",
+        voice_backend: voice_backend.into(),
+        is_connected: snapshot.is_connected,
+        server_name: snapshot.server_info.as_ref().map(|s| s.name.clone()),
+        latency_ms: snapshot.latency_ms,
+        voice_state: snapshot.voice_state.clone(),
+        selected_channel_id: snapshot.selected_channel_id.clone(),
+        active_channel_id: snapshot.active_channel_id.clone(),
+        is_muted: snapshot.is_muted,
+        is_deafened: snapshot.is_deafened,
+        is_transmitting: snapshot.is_transmitting,
+        transmit_mode: match snapshot.transmit_mode {
+            TransmitMode::VoiceActivity => "vad",
+            TransmitMode::PushToTalk => "ptt",
+        },
+        channel_count: snapshot.flat_channels.len(),
+        presence_count: snapshot.presence.len(),
+        local_participants: snapshot
+            .local_participants
+            .iter()
+            .map(|p| LinuxMcpVoiceParticipant {
+                identity: p.identity.clone(),
+                display_name: p.display_name.clone(),
+                is_speaking: p.is_speaking,
+                is_muted: p.is_muted,
+                is_deafened: p.is_deafened,
+                is_local: p.is_local,
+            })
+            .collect(),
+    }
+}
+
+/// Projects a [`SessionSnapshot`] using the active compile-time voice backend name.
+pub fn current_snapshot_from_session(snapshot: &SessionSnapshot) -> LinuxMcpStateSnapshot {
+    snapshot_from_session(snapshot, voice_backend_name())
+}
+
+/// Records a sanitized voice/session snapshot onto a [`ClientMcpServer`] without
+/// ever writing JWTs, tokens, or credentials to its event ring buffer.
+pub fn record_session_snapshot_event(
+    server: &mut ClientMcpServer,
+    server_url: Option<String>,
+    snapshot: &SessionSnapshot,
+) {
+    server.set_server_url(server_url);
+    let sanitized = current_snapshot_from_session(snapshot);
+    let data = serde_json::to_value(&sanitized).ok();
+    server.record_event(
+        "linux_voice_snapshot",
+        sanitized.voice_backend.as_str(),
+        data,
+    );
+}
 
 /// Creates a [`ClientMcpServer`] labeled `"linux"` with an optional action handler.
 pub fn new_linux_mcp_server(handler: Option<Box<dyn ClientActionHandler>>) -> ClientMcpServer {
@@ -38,6 +139,8 @@ impl ClientActionHandler for LinuxMcpEventRecorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voice::ParticipantState;
+    use std::collections::HashMap;
 
     #[test]
     fn linux_mcp_bridge_reports_platform_and_extended_tools() {
@@ -54,5 +157,71 @@ mod tests {
             )
             .expect("state response");
         assert!(state.contains("\"linux\""));
+    }
+
+    #[test]
+    fn snapshot_from_session_reflects_livekit_voice_state_without_secrets() {
+        let session_snap = SessionSnapshot {
+            is_connected: true,
+            server_info: Some(mumbo_core::ServerInfo {
+                name: "Mumbo Dev".to_string(),
+                version: "0.1.0".to_string(),
+                protocol_version: "1".to_string(),
+                livekit_url: "ws://127.0.0.1:7880".to_string(),
+                root_channel_id: "root".to_string(),
+                channel_count: 1,
+                mcp_endpoint: Some("/mcp".to_string()),
+            }),
+            latency_ms: Some(12),
+            flat_channels: Vec::new(),
+            channel_capabilities: HashMap::new(),
+            selected_channel_id: Some("general".to_string()),
+            active_channel_id: Some("general".to_string()),
+            voice_state: VoiceConnectionState::Connected {
+                room_name: "mumbo-general".to_string(),
+            },
+            is_muted: false,
+            is_deafened: false,
+            is_transmitting: true,
+            transmit_mode: TransmitMode::PushToTalk,
+            presence: Vec::new(),
+            local_participants: vec![ParticipantState {
+                identity: "alice".to_string(),
+                display_name: "Alice".to_string(),
+                is_speaking: true,
+                is_muted: false,
+                is_deafened: false,
+                is_local: true,
+            }],
+        };
+
+        let mcp_snap = snapshot_from_session(&session_snap, "mumbo-voice-livekit");
+        assert_eq!(mcp_snap.platform, "linux");
+        assert_eq!(mcp_snap.voice_backend, "mumbo-voice-livekit");
+        assert_eq!(mcp_snap.transmit_mode, "ptt");
+        assert!(mcp_snap.is_transmitting);
+        assert_eq!(mcp_snap.active_channel_id.as_deref(), Some("general"));
+        assert_eq!(mcp_snap.local_participants.len(), 1);
+
+        let json = serde_json::to_string(&mcp_snap).expect("serialize");
+        assert!(json.contains("\"mumbo-voice-livekit\""));
+        assert!(json.contains("\"mumbo-general\""));
+        assert!(!json.contains("token"));
+        assert!(!json.contains("secret"));
+
+        let mut srv = new_linux_mcp_server(None);
+        record_session_snapshot_event(
+            &mut srv,
+            Some("http://127.0.0.1:8080".to_string()),
+            &session_snap,
+        );
+        let events = srv
+            .handle_json(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"client_list_events","arguments":{}}}"#,
+            )
+            .expect("events response");
+        assert!(events.contains("linux_voice_snapshot"));
+        assert!(events.contains(voice_backend_name()));
+        assert!(!events.contains("token"));
     }
 }
