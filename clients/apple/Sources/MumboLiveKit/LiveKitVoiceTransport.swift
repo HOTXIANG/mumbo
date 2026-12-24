@@ -36,7 +36,6 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var meteringTask: Task<Void, Never>?
     private var qosSamplingTask: Task<Void, Never>?
     private var lastQoSSampleUptime: UInt64 = 0
-    private var latestConnectionQuality: MediaConnectionQuality = .unknown
     private var activeChannelID: String = ""
     private var activeRoomName: String = ""
     private var participantVolumes: [String: Double] = [:]
@@ -299,7 +298,6 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private func startQoSSamplingLoop() {
         stopQoSSamplingLoop()
         guard let room, case .connected = connectionState else { return }
-        latestConnectionQuality = Self.mapConnectionQuality(room.localParticipant.connectionQuality)
         _ = sampleAndStoreMediaQoS(in: room)
         qosSamplingTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -320,13 +318,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         qosSamplingTask?.cancel()
         qosSamplingTask = nil
         currentMediaQoS = nil
-        latestConnectionQuality = .unknown
         lastQoSSampleUptime = 0
     }
 
     private func sampleAndStoreMediaQoS(in room: Room) -> MediaQoSSnapshot {
         let quality = Self.mapConnectionQuality(room.localParticipant.connectionQuality)
-        latestConnectionQuality = quality
 
         var outboundBps: UInt64 = 0
         var inboundBps: UInt64 = 0
@@ -583,7 +579,6 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             return
         }
         let mapped = Self.mapConnectionQuality(quality)
-        latestConnectionQuality = mapped
         if let existing = currentMediaQoS {
             currentMediaQoS = MediaQoSSnapshot(
                 connectionQuality: mapped,

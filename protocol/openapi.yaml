@@ -3092,16 +3092,60 @@ components:
           format: date-time
           description: RFC3339 timestamp when this snapshot was sampled.
 
+    VoiceConnectionState:
+      type: object
+      description: |
+        Client voice transport connection state aligned across Apple
+        `MumboSessionController`, Rust `VoiceConnectionState`, and Web
+        `WebConnectionState`.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [status]
+          properties:
+            status:
+              type: string
+              const: disconnected
+        - type: object
+          additionalProperties: false
+          required: [status, room_name]
+          properties:
+            status:
+              type: string
+              const: connecting
+            room_name:
+              type: string
+        - type: object
+          additionalProperties: false
+          required: [status, room_name]
+          properties:
+            status:
+              type: string
+              const: connected
+            room_name:
+              type: string
+        - type: object
+          additionalProperties: false
+          required: [status, message]
+          properties:
+            status:
+              type: string
+              const: failed
+            message:
+              type: string
+
     MediaQoSResponse:
       type: object
       additionalProperties: false
-      required: [available, qos]
+      required: [available, connection_state, qos]
       description: |
         Client MCP debug bridge envelope returned by `get_media_qos` and
         `mumbo-client://media-qos`.
       properties:
         available:
           type: boolean
+        connection_state:
+          $ref: "#/components/schemas/VoiceConnectionState"
         qos:
           oneOf:
             - $ref: "#/components/schemas/MediaQoSSnapshot"
