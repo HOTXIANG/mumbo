@@ -367,6 +367,7 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
     public let e2eeEnabled: Bool?
     public let e2eeMode: E2EEMode?
     public let expiresAt: String
+    public let serverTime: String?
 
     public var effectiveAudioProfile: ChannelAudioProfile {
         audioProfile ?? audioPreset?.profile ?? .voice
@@ -392,6 +393,7 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         case e2eeEnabled = "e2ee_enabled"
         case e2eeMode = "e2ee_mode"
         case expiresAt = "expires_at"
+        case serverTime = "server_time"
     }
 
     public init(
@@ -405,7 +407,8 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         audioPreset: AudioProfilePreset? = nil,
         e2eeEnabled: Bool? = nil,
         e2eeMode: E2EEMode? = nil,
-        expiresAt: String
+        expiresAt: String,
+        serverTime: String? = nil
     ) {
         self.url = url
         self.token = token
@@ -418,6 +421,7 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         self.e2eeEnabled = e2eeEnabled
         self.e2eeMode = e2eeMode
         self.expiresAt = expiresAt
+        self.serverTime = serverTime
     }
 }
 
