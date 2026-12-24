@@ -142,6 +142,36 @@
                             <TextBlock x:Name="SelectedChannelMetaText"
                                        Opacity="0.7"
                                        Style="{ThemeResource CaptionTextBlockStyle}" />
+                            <StackPanel x:Name="ChannelPolicyBadgesPanel"
+                                        Orientation="Horizontal"
+                                        Spacing="6"
+                                        Margin="0,4,0,2"
+                                        Visibility="Collapsed">
+                                <Border Padding="8,2"
+                                        CornerRadius="4"
+                                        Background="{ThemeResource ControlFillColorDefaultBrush}"
+                                        BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}"
+                                        BorderThickness="1">
+                                    <TextBlock x:Name="E2eeBadgeText"
+                                               Style="{ThemeResource CaptionTextBlockStyle}" />
+                                </Border>
+                                <Border Padding="8,2"
+                                        CornerRadius="4"
+                                        Background="{ThemeResource ControlFillColorDefaultBrush}"
+                                        BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}"
+                                        BorderThickness="1">
+                                    <TextBlock x:Name="ScreenShareBadgeText"
+                                               Style="{ThemeResource CaptionTextBlockStyle}" />
+                                </Border>
+                                <Border Padding="8,2"
+                                        CornerRadius="4"
+                                        Background="{ThemeResource ControlFillColorDefaultBrush}"
+                                        BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}"
+                                        BorderThickness="1">
+                                    <TextBlock x:Name="VideoBadgeText"
+                                               Style="{ThemeResource CaptionTextBlockStyle}" />
+                                </Border>
+                            </StackPanel>
                             <TextBlock x:Name="SelectedChannelDescText"
                                        TextWrapping="Wrap"
                                        Opacity="0.85" />
