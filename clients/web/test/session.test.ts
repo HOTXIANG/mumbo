@@ -115,6 +115,14 @@ class FakeWebVoiceTransport implements WebVoiceTransport {
     this.emit();
   }
 
+  emitSnapshot(snapshot: WebVoiceSessionSnapshot): void {
+    this.snapshot = {
+      ...snapshot,
+      connection_state: { ...snapshot.connection_state },
+    };
+    this.emit();
+  }
+
   private emit(): void {
     const snap = this.getSnapshot();
     for (const listener of this.listeners) {
@@ -276,6 +284,235 @@ test("MumboWebSessionController gates mic state across VAD and PTT transitions",
   controller.dispose();
 });
 
+test("MumboWebSessionController isolates stale connect, disconnect, and subscribe races", async () => {
+  class ControlledTransport implements WebVoiceTransport {
+    private readonly listeners = new Set<(snapshot: WebVoiceSessionSnapshot) => void>();
+    private snapshot: WebVoiceSessionSnapshot = {
+      connection_state: { status: "disconnected" },
+      channel_id: null,
+      room_name: null,
+      identity: null,
+      display_name: null,
+      is_muted: false,
+      is_deafened: false,
+      transmit_mode: "vad",
+      is_ptt_pressed: false,
+    };
+    connectHandler: (params: WebVoiceJoinParams) => Promise<void> = async () => {};
+    disconnectHandler: () => Promise<void> = async () => {};
+    deafenHandler: (deafened: boolean) => Promise<void> = async () => {};
+    muteCalls: boolean[] = [];
+
+    async connect(params: WebVoiceJoinParams): Promise<void> {
+      await this.connectHandler(params);
+    }
+
+    async disconnect(): Promise<void> {
+      await this.disconnectHandler();
+    }
+
+    async setMuted(muted: boolean): Promise<void> {
+      this.muteCalls.push(muted);
+      this.snapshot = { ...this.snapshot, is_muted: muted };
+    }
+
+    async setDeafened(deafened: boolean): Promise<void> {
+      await this.deafenHandler(deafened);
+      this.snapshot = { ...this.snapshot, is_deafened: deafened };
+    }
+
+    getSnapshot(): WebVoiceSessionSnapshot {
+      return {
+        ...this.snapshot,
+        connection_state: { ...this.snapshot.connection_state },
+      };
+    }
+
+    subscribe(listener: (snapshot: WebVoiceSessionSnapshot) => void): () => void {
+      this.listeners.add(listener);
+      return () => {
+        this.listeners.delete(listener);
+      };
+    }
+
+    emitRaw(snapshot: WebVoiceSessionSnapshot): void {
+      this.snapshot = {
+        ...snapshot,
+        connection_state: { ...snapshot.connection_state },
+      };
+      for (const listener of this.listeners) {
+        listener(this.getSnapshot());
+      }
+    }
+  }
+
+  const transport = new ControlledTransport();
+  const controller = new MumboWebSessionController(transport);
+
+  // 1) Stale disconnect() resolving after newer connect(room-b) must not clobber room-b.
+  let resolveStaleDisconnect!: () => void;
+  transport.disconnectHandler = () =>
+    new Promise<void>((resolve) => {
+      resolveStaleDisconnect = resolve;
+    });
+  const staleDisconnect = controller.disconnect();
+  transport.connectHandler = async (params) => {
+    transport.emitRaw({
+      ...transport.getSnapshot(),
+      connection_state: { status: "connected", room_name: params.room_name },
+      channel_id: params.channel_id,
+      room_name: params.room_name,
+    });
+  };
+  await controller.connect({ ...SAMPLE_JOIN, channel_id: "b", room_name: "room-b" });
+  assert.deepEqual(controller.getSnapshot().connection_state, {
+    status: "connected",
+    room_name: "room-b",
+  });
+  transport.emitRaw({
+    ...transport.getSnapshot(),
+    connection_state: { status: "disconnected" },
+    channel_id: null,
+    room_name: null,
+  });
+  resolveStaleDisconnect();
+  await staleDisconnect;
+  assert.deepEqual(controller.getSnapshot().connection_state, {
+    status: "connected",
+    room_name: "room-b",
+  });
+  assert.equal(controller.getSnapshot().room_name, "room-b");
+
+  // 2) Stale subscribe `failed` and `connected` events for room-a must be ignored.
+  transport.emitRaw({
+    ...transport.getSnapshot(),
+    connection_state: { status: "failed", message: "stale room-a failure" },
+    channel_id: "a",
+    room_name: "room-a",
+  });
+  transport.emitRaw({
+    ...transport.getSnapshot(),
+    connection_state: { status: "connected", room_name: "room-a" },
+    channel_id: "a",
+    room_name: "room-a",
+  });
+  assert.deepEqual(controller.getSnapshot().connection_state, {
+    status: "connected",
+    room_name: "room-b",
+  });
+
+  // 3) Stale connect(room-a) pending while room-b connects ignores untagged failed snapshot.
+  let rejectStaleConnect!: (err: Error) => void;
+  transport.connectHandler = (params) => {
+    if (params.room_name === "room-a") {
+      return new Promise<void>((_resolve, reject) => {
+        rejectStaleConnect = reject;
+      });
+    }
+    transport.emitRaw({
+      ...transport.getSnapshot(),
+      connection_state: { status: "connected", room_name: params.room_name },
+      channel_id: params.channel_id,
+      room_name: params.room_name,
+    });
+    return Promise.resolve();
+  };
+  const staleConnect = controller.connect({ ...SAMPLE_JOIN, channel_id: "a", room_name: "room-a" });
+  await controller.connect({ ...SAMPLE_JOIN, channel_id: "b", room_name: "room-b" });
+  transport.emitRaw({
+    ...transport.getSnapshot(),
+    connection_state: { status: "failed", message: "stale untagged error" },
+    channel_id: null,
+    room_name: null,
+  });
+  rejectStaleConnect(new Error("late room-a failure"));
+  await assert.rejects(() => staleConnect, /late room-a failure/);
+  assert.deepEqual(controller.getSnapshot().connection_state, {
+    status: "connected",
+    room_name: "room-b",
+  });
+
+  // 4) connect() recomputes effective mute after awaiting setDeafened().
+  transport.deafenHandler = async () => {};
+  await controller.setTransmitMode("vad");
+  await controller.setMuted(false);
+  await controller.setDeafened(true);
+  let flippedOnce = false;
+  transport.deafenHandler = async (deafened) => {
+    if (deafened && !flippedOnce) {
+      flippedOnce = true;
+      await controller.setDeafened(false);
+    }
+  };
+  transport.muteCalls = [];
+  transport.connectHandler = async (params) => {
+    transport.emitRaw({
+      ...transport.getSnapshot(),
+      is_deafened: false,
+      is_muted: true,
+      connection_state: { status: "connected", room_name: params.room_name },
+      channel_id: params.channel_id,
+      room_name: params.room_name,
+    });
+  };
+  await controller.connect({ ...SAMPLE_JOIN, channel_id: "c", room_name: "room-c" });
+  assert.equal(flippedOnce, true);
+  assert.equal(controller.getSnapshot().is_deafened, false);
+  assert.equal(controller.getSnapshot().is_muted, false);
+  assert.equal(transport.getSnapshot().is_muted, false);
+
+  controller.dispose();
+});
+
+test("MumboWebSessionController redacts extended secret keys and edge-case JWT formats", async () => {
+  const transport = new FakeWebVoiceTransport();
+  const controller = new MumboWebSessionController(transport);
+  const emitted: string[] = [];
+  controller.subscribe((snap) => emitted.push(JSON.stringify(snap)));
+
+  const emptySigJwt = "eyJhbGci.eyJzdWI.";
+  const trailingDashJwt = "eyJhbGci.eyJzdWI.abc-";
+  transport.failNextConnectWith = new Error(
+    `err access_token=acc999 api_secret=sec999 client_secret=cs999 secret=s999 jwt=${emptySigJwt} other=${trailingDashJwt}`,
+  );
+  await assert.rejects(
+    () => controller.connect(SAMPLE_JOIN),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      for (const leaked of ["acc999", "sec999", "cs999", "s999", emptySigJwt, trailingDashJwt]) {
+        assert.ok(!err.message.includes(leaked), `unexpected leak of ${leaked} in: ${err.message}`);
+      }
+      return true;
+    },
+  );
+
+  // Also check async subscribe snapshot redaction without an in-flight connect().
+  transport.emitSnapshot({
+    ...transport.getSnapshot(),
+    connection_state: {
+      status: "failed",
+      message: "api_secret=mysecret123 access_token=acc123 password=pw123 api_key=ak123",
+    },
+  });
+
+  const combined = emitted.join("\n");
+  for (const leaked of [
+    "acc999",
+    "sec999",
+    "cs999",
+    "s999",
+    emptySigJwt,
+    trailingDashJwt,
+    "mysecret123",
+    "acc123",
+    "pw123",
+    "ak123",
+  ]) {
+    assert.ok(!combined.includes(leaked), `unexpected leak of ${leaked} in subscribe snapshots`);
+  }
+  controller.dispose();
+});
+
 test("MumboWebSessionController syncs external disconnect from transport subscribe", async () => {
   const transport = new FakeWebVoiceTransport();
   const controller = new MumboWebSessionController(transport);
@@ -367,6 +604,12 @@ test("parseMumboInviteUrl and buildMumboInviteUrl roundtrip and reject unsafe li
     "https://app.mumbo.example/?server=https://voice.example.com&channel=gen&token=jwt123",
     "https://app.mumbo.example/?server=https://voice.example.com&channel=gen&TOKEN=jwt123",
     "https://app.mumbo.example/?server=https://voice.example.com&channel=gen#token=jwt123",
+    "https://app.mumbo.example/?server=https://voice.example.com&channel=gen#/join?token=jwt123",
+    "https://app.mumbo.example/?server=https://voice.example.com&channel=gen#/join?foo=1&TOKEN=jwt123",
+    "https://app.mumbo.example/?server=https://voice.example.com&channel=gen#/join;token=jwt123",
+    "https://app.mumbo.example/?server=https://voice.example.com&channel=gen#/join?a=1;api_secret=xyz",
+    "https://app.mumbo.example/?server=https://voice.example.com&channel=gen#/join?%74oken=jwt123",
+    "https://app.mumbo.example/?server=https://voice.example.com&channel=gen&foo=1;token=jwt123",
     "https://app.mumbo.example/?server=https://voice.example.com?token=jwt123&channel=gen",
     "https://app.mumbo.example/?server=https://voice.example.com",
     "https://app.mumbo.example/?channel=gen",
@@ -387,6 +630,27 @@ test("parseMumboInviteUrl and buildMumboInviteUrl roundtrip and reject unsafe li
       channel: "gen",
     }),
   );
+  assert.throws(
+    () =>
+      buildMumboInviteUrl("https://app.mumbo.example/#/join?token=supersecretjwt", {
+        server: "https://voice.example.com",
+        channel: "gen",
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.ok(!err.message.includes("supersecretjwt"));
+      return true;
+    },
+  );
+  // Benign hash-router paths without forbidden params remain allowed.
+  const benignHash = buildMumboInviteUrl("https://app.mumbo.example/#/join?view=compact", {
+    server: "https://voice.example.com",
+    channel: "gen",
+  });
+  assert.deepEqual(parseMumboInviteUrl(benignHash), {
+    server: "https://voice.example.com",
+    channel: "gen",
+  });
   assert.throws(() =>
     buildMumboInviteUrl("https://app.mumbo.example/", {
       server: "https://user:pass@voice.example.com",

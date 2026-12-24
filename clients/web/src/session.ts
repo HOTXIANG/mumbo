@@ -73,9 +73,11 @@ const MAX_CHANNEL_LENGTH = 128;
 const MAX_INVITE_NAME_LENGTH = 128;
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 const USERINFO_IN_AUTHORITY_RE = /:\/\/[^/?#]*@/;
-const JWT_TOKEN_RE = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*\b/g;
+const JWT_TOKEN_RE =
+  /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*(?=$|[^A-Za-z0-9_-])/g;
 const BEARER_TOKEN_RE = /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi;
-const TOKEN_KV_RE = /(["']?\btoken\b["']?\s*[:=]\s*["']?)([^\s&"',;]+)/gi;
+const TOKEN_KV_RE =
+  /((?:^|[\s?&;,{"'(])["']?(?:access_token|refresh_token|id_token|client_secret|api_secret|api_key|token|jwt|secret|password)["']?\s*[:=]\s*["']?)([^\s&"',;})]+)/gi;
 const FORBIDDEN_INVITE_PARAMS = new Set([
   "token",
   "access_token",
@@ -155,6 +157,7 @@ export class MumboWebSessionController {
   private isPttPressed = false;
   private connectGeneration = 0;
   private readonly inFlightSecrets = new Map<number, readonly string[]>();
+  private readonly inFlightDisconnects = new Set<number>();
 
   constructor(transport: WebVoiceTransport) {
     this.transport = transport;
@@ -219,8 +222,10 @@ export class MumboWebSessionController {
           return this.getSnapshot();
         }
       }
-      if (this.transport.getSnapshot().is_muted !== effectiveMuted) {
-        await this.transport.setMuted(effectiveMuted);
+      const refreshedMuted = this.computeEffectiveMuted();
+      this.isMuted = refreshedMuted;
+      if (this.transport.getSnapshot().is_muted !== refreshedMuted) {
+        await this.transport.setMuted(refreshedMuted);
         if (generation !== this.connectGeneration) {
           return this.getSnapshot();
         }
@@ -243,15 +248,23 @@ export class MumboWebSessionController {
   }
 
   async disconnect(): Promise<WebVoiceSessionSnapshot> {
-    this.connectGeneration += 1;
-    await this.transport.disconnect();
-    this.connectionState = { status: "disconnected" };
-    this.channelId = null;
-    this.roomName = null;
-    this.isPttPressed = false;
-    this.isMuted = this.computeEffectiveMuted();
-    this.emit();
-    return this.getSnapshot();
+    const generation = ++this.connectGeneration;
+    this.inFlightDisconnects.add(generation);
+    try {
+      await this.transport.disconnect();
+      if (generation !== this.connectGeneration) {
+        return this.getSnapshot();
+      }
+      this.connectionState = { status: "disconnected" };
+      this.channelId = null;
+      this.roomName = null;
+      this.isPttPressed = false;
+      this.isMuted = this.computeEffectiveMuted();
+      this.emit();
+      return this.getSnapshot();
+    } finally {
+      this.inFlightDisconnects.delete(generation);
+    }
   }
 
   async setMuted(muted: boolean): Promise<WebVoiceSessionSnapshot> {
@@ -318,6 +331,38 @@ export class MumboWebSessionController {
             ),
           }
         : cloneConnectionState(snapshot.connection_state);
+
+    // Ignore stale transport events explicitly tagged for a different room.
+    if (
+      this.roomName !== null &&
+      snapshot.room_name !== null &&
+      snapshot.room_name !== this.roomName
+    ) {
+      return;
+    }
+    if (
+      (incomingState.status === "connecting" || incomingState.status === "connected") &&
+      this.roomName !== null &&
+      incomingState.room_name !== this.roomName
+    ) {
+      return;
+    }
+    // Ignore `disconnected` events emitted by a superseded disconnect() call.
+    if (incomingState.status === "disconnected") {
+      for (const disconnectGen of this.inFlightDisconnects) {
+        if (disconnectGen < this.connectGeneration) {
+          return;
+        }
+      }
+    }
+    // Ignore untagged `failed` events from superseded connect() calls.
+    if (incomingState.status === "failed" && snapshot.room_name === null) {
+      for (const secretGen of this.inFlightSecrets.keys()) {
+        if (secretGen < this.connectGeneration) {
+          return;
+        }
+      }
+    }
 
     const stateChanged =
       incomingState.status !== this.connectionState.status ||
@@ -415,12 +460,32 @@ export function computeReconnectDelayMs(
 
   const rawSample = randomFn();
   if (!Number.isFinite(rawSample)) {
-    throw new RangeError("randomFn must return a finite number in [0, 1]");
+    throw new RangeError("randomFn must return a finite number");
   }
   const sample = Math.min(1, Math.max(0, rawSample));
   const jitterFactor = 1 + (sample * 2 - 1) * resolved.jitterRatio;
   const jittered = cappedDelay * jitterFactor;
   return Math.min(resolved.maxDelayMs, Math.max(0, Math.round(jittered)));
+}
+
+function hasForbiddenKeyInDelimitedParams(raw: string): boolean {
+  for (const part of raw.split(/[?&;]/)) {
+    if (part.length === 0) continue;
+    const eqIdx = part.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const rawKey = part.slice(0, eqIdx).trim();
+    if (rawKey.length === 0) continue;
+    let decodedKey = rawKey;
+    try {
+      decodedKey = decodeURIComponent(rawKey.replace(/\+/g, " "));
+    } catch {
+      // Keep rawKey when percent-encoding is malformed.
+    }
+    if (FORBIDDEN_INVITE_PARAMS.has(decodedKey.trim().toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function hasForbiddenQueryOrHashParam(parsed: URL): boolean {
@@ -429,16 +494,11 @@ function hasForbiddenQueryOrHashParam(parsed: URL): boolean {
       return true;
     }
   }
-  if (parsed.hash.length > 1) {
-    const fragment = parsed.hash.slice(1);
-    if (fragment.includes("=")) {
-      const hashParams = new URLSearchParams(fragment);
-      for (const key of hashParams.keys()) {
-        if (FORBIDDEN_INVITE_PARAMS.has(key.toLowerCase())) {
-          return true;
-        }
-      }
-    }
+  if (parsed.search.length > 1 && hasForbiddenKeyInDelimitedParams(parsed.search.slice(1))) {
+    return true;
+  }
+  if (parsed.hash.length > 1 && hasForbiddenKeyInDelimitedParams(parsed.hash.slice(1))) {
+    return true;
   }
   return false;
 }
