@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"strings"
+	"time"
 
 	"github.com/livekit/protocol/auth"
 	lkproto "github.com/livekit/protocol/livekit"
@@ -63,6 +64,39 @@ func (m *TwirpRoomManager) RemoveParticipant(ctx context.Context, roomName, iden
 		}
 		return err
 	})
+}
+
+// TakeoverParticipant disconnects an existing participant session from roomName
+// prior to issuing a replacement join token. When revokeBefore is non-zero,
+// LiveKit's revoke_token_ts cutoff is also applied so superseded JWTs cannot
+// reconnect. Missing participants or uncreated rooms are treated as success.
+func (m *TwirpRoomManager) TakeoverParticipant(ctx context.Context, roomName, identity string, revokeBefore time.Time) error {
+	roomName = strings.TrimSpace(roomName)
+	identity = strings.TrimSpace(identity)
+	if roomName == "" {
+		return errors.New("room name must not be empty")
+	}
+	if identity == "" {
+		return errors.New("participant identity must not be empty")
+	}
+
+	if !revokeBefore.IsZero() {
+		err := m.RevokeParticipantTokens(ctx, TokenRevocationRequest{
+			RoomName:     roomName,
+			Identity:     identity,
+			RevokeBefore: revokeBefore,
+		})
+		if IsUncreatedRoomError(err) || errors.Is(err, ErrParticipantNotFound) {
+			return nil
+		}
+		return err
+	}
+
+	err := m.RemoveParticipant(ctx, roomName, identity)
+	if errors.Is(err, ErrParticipantNotFound) || IsUncreatedRoomError(err) {
+		return nil
+	}
+	return err
 }
 
 // MutePublishedTrack mutes or unmutes a specific published track via RoomService.MutePublishedTrack.

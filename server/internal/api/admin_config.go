@@ -40,6 +40,7 @@ type adminConfigResponse struct {
 	ListenAddr               adminStringField  `json:"listen_addr"`
 	DataPath                 adminStringField  `json:"data_path"`
 	TokenTTLSeconds          adminIntField     `json:"token_ttl_seconds"`
+	IdentityConflictPolicy   adminStringField  `json:"identity_conflict_policy"`
 	ShutdownTimeoutSeconds   adminIntField     `json:"shutdown_timeout_seconds"`
 	LiveKitURL               adminStringField  `json:"livekit_url"`
 	LiveKitAPIKey            adminSecretField  `json:"livekit_api_key"`
@@ -97,6 +98,10 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, _ *http.Request) {
 		TokenTTLSeconds: adminIntField{
 			Value:  int64(cfg.TokenTTL.Seconds()),
 			Source: cfg.FieldSource("MUMBO_TOKEN_TTL"),
+		},
+		IdentityConflictPolicy: adminStringField{
+			Value:  cfg.EffectiveIdentityConflictPolicy(),
+			Source: cfg.FieldSource("MUMBO_IDENTITY_CONFLICT_POLICY"),
 		},
 		ShutdownTimeoutSeconds: adminIntField{
 			Value:  int64(cfg.ShutdownTimeout.Seconds()),

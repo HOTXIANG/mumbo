@@ -2,9 +2,11 @@ package livekit
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -26,7 +28,15 @@ var (
 	ErrInvalidRevocationRequest = errors.New("room name and identity are required")
 	// ErrInvalidRevokeTokenTs indicates revoke_token_ts falls outside LiveKit's ±60s window.
 	ErrInvalidRevokeTokenTs = errors.New("revoke_token_ts must be within 60 seconds of current time")
+	// ErrInvalidPreviousToken indicates a supplied previous_token failed signature, binding, or grace-window checks.
+	ErrInvalidPreviousToken = errors.New("invalid previous join token")
 )
+
+// DefaultPreviousTokenGraceWindow is the maximum duration after JWT expiry during
+// which a validly signed previous_token is still accepted on /token/refresh.
+const DefaultPreviousTokenGraceWindow = 24 * time.Hour
+
+const previousTokenClockSkew = 60 * time.Second
 
 // MaxRevokeTokenSkew is the maximum offset accepted by LiveKit v1.14.1 for
 // RoomParticipantIdentity.revoke_token_ts relative to the SFU server clock.
@@ -106,6 +116,15 @@ type TokenResult struct {
 	DisplayName string
 	RoomName    string
 	ExpiresAt   time.Time
+	IssuedAt    time.Time
+	TTLSeconds  int64
+}
+
+// PreviousTokenVerifier optionally validates a previously issued join token
+// supplied during POST /api/v1/channels/{id}/token/refresh. Implementations
+// must never include raw JWTs in returned errors.
+type PreviousTokenVerifier interface {
+	VerifyPreviousJoinToken(rawToken, expectedIdentity, expectedRoom string) error
 }
 
 // TokenMinter mints LiveKit room join tokens.
@@ -218,13 +237,102 @@ func (m *Minter) MintJoinToken(req TokenRequest) (TokenResult, error) {
 		return TokenResult{}, fmt.Errorf("sign livekit join token: %w", err)
 	}
 
+	issuedAt := m.now().UTC()
+	ttlSeconds := int64(m.ttl / time.Second)
+	if ttlSeconds <= 0 && m.ttl > 0 {
+		ttlSeconds = 1
+	}
+
 	return TokenResult{
 		Token:       token,
 		Identity:    identity,
 		DisplayName: displayName,
 		RoomName:    roomName,
-		ExpiresAt:   m.now().UTC().Add(m.ttl),
+		ExpiresAt:   issuedAt.Add(m.ttl),
+		IssuedAt:    issuedAt,
+		TTLSeconds:  ttlSeconds,
 	}, nil
+}
+
+// VerifyPreviousJoinToken verifies that rawToken is an HS256 LiveKit join JWT
+// signed by this Minter's API key/secret for expectedIdentity and expectedRoom.
+// Expired tokens remain accepted within DefaultPreviousTokenGraceWindow so
+// long-sleeping clients can safely refresh without exposing raw tokens in errors.
+func (m *Minter) VerifyPreviousJoinToken(rawToken, expectedIdentity, expectedRoom string) error {
+	raw := strings.TrimSpace(rawToken)
+	if strings.HasPrefix(strings.ToLower(raw), "bearer ") {
+		raw = strings.TrimSpace(raw[len("bearer "):])
+	}
+	expectedIdentity = strings.TrimSpace(expectedIdentity)
+	expectedRoom = strings.TrimSpace(expectedRoom)
+	if raw == "" || expectedIdentity == "" || expectedRoom == "" {
+		return ErrInvalidPreviousToken
+	}
+
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return ErrInvalidPreviousToken
+	}
+
+	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return ErrInvalidPreviousToken
+	}
+	var header struct {
+		Alg string `json:"alg"`
+	}
+	if err := json.Unmarshal(headerBytes, &header); err != nil || header.Alg != "HS256" {
+		return ErrInvalidPreviousToken
+	}
+
+	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return ErrInvalidPreviousToken
+	}
+	mac := hmac.New(sha256.New, []byte(m.apiSecret))
+	_, _ = mac.Write([]byte(parts[0]))
+	_, _ = mac.Write([]byte("."))
+	_, _ = mac.Write([]byte(parts[1]))
+	expectedSig := mac.Sum(nil)
+	if subtle.ConstantTimeCompare(sigBytes, expectedSig) != 1 {
+		return ErrInvalidPreviousToken
+	}
+
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ErrInvalidPreviousToken
+	}
+	var claims struct {
+		Iss   string `json:"iss"`
+		Sub   string `json:"sub"`
+		Exp   int64  `json:"exp"`
+		Nbf   int64  `json:"nbf"`
+		Video *struct {
+			Room     string `json:"room"`
+			RoomJoin bool   `json:"roomJoin"`
+		} `json:"video"`
+	}
+	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+		return ErrInvalidPreviousToken
+	}
+	if subtle.ConstantTimeCompare([]byte(claims.Iss), []byte(m.apiKey)) != 1 {
+		return ErrInvalidPreviousToken
+	}
+	if claims.Sub != expectedIdentity {
+		return ErrInvalidPreviousToken
+	}
+	if claims.Video == nil || !claims.Video.RoomJoin || claims.Video.Room != expectedRoom {
+		return ErrInvalidPreviousToken
+	}
+
+	now := m.now().UTC()
+	if claims.Nbf > 0 && time.Unix(claims.Nbf, 0).UTC().After(now.Add(previousTokenClockSkew)) {
+		return ErrInvalidPreviousToken
+	}
+	if claims.Exp > 0 && now.After(time.Unix(claims.Exp, 0).UTC().Add(DefaultPreviousTokenGraceWindow)) {
+		return ErrInvalidPreviousToken
+	}
+	return nil
 }
 
 // Verify checks a LiveKit webhook Authorization header JWT against the configured

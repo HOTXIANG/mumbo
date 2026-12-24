@@ -39,6 +39,12 @@ func TestMintJoinToken(t *testing.T) {
 	if res.RoomName != "mumbo-root" || res.Identity != "alice" || res.DisplayName != "Alice" {
 		t.Fatalf("unexpected result metadata: %+v", res)
 	}
+	if res.TTLSeconds != 3600 {
+		t.Fatalf("expected TTLSeconds 3600, got %d", res.TTLSeconds)
+	}
+	if res.IssuedAt.IsZero() {
+		t.Fatal("expected non-zero IssuedAt")
+	}
 	if time.Until(res.ExpiresAt) <= 50*time.Minute {
 		t.Fatalf("expected ExpiresAt ~1h in future, got %v", res.ExpiresAt)
 	}
@@ -213,5 +219,80 @@ func TestIsTokenRevoked(t *testing.T) {
 	}
 	if IsTokenRevoked(cutoff.Add(time.Second), cutoff) {
 		t.Fatal("token issued after cutoff must not be revoked")
+	}
+}
+
+func TestVerifyPreviousJoinToken(t *testing.T) {
+	const (
+		apiKey    = "devkey"
+		apiSecret = "super-secret-dev-key-at-least-32-bytes"
+	)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	minter, err := NewMinter(apiKey, apiSecret, 10*time.Minute)
+	if err != nil {
+		t.Fatalf("NewMinter: %v", err)
+	}
+	minter.now = func() time.Time { return now }
+
+	res, err := minter.MintJoinToken(TokenRequest{
+		Identity:    "alice",
+		DisplayName: "Alice",
+		RoomName:    "mumbo-root",
+	})
+	if err != nil {
+		t.Fatalf("MintJoinToken: %v", err)
+	}
+
+	if err := minter.VerifyPreviousJoinToken(res.Token, "alice", "mumbo-root"); err != nil {
+		t.Fatalf("expected valid previous token, got %v", err)
+	}
+	if err := minter.VerifyPreviousJoinToken("Bearer "+res.Token, "alice", "mumbo-root"); err != nil {
+		t.Fatalf("expected Bearer-prefixed previous token to pass, got %v", err)
+	}
+
+	// Expired within grace window (e.g. 2 hours after expiry) should still be accepted.
+	minter.now = func() time.Time { return now.Add(2 * time.Hour) }
+	if err := minter.VerifyPreviousJoinToken(res.Token, "alice", "mumbo-root"); err != nil {
+		t.Fatalf("expected expired token within grace window to pass, got %v", err)
+	}
+
+	// Expired beyond grace window must fail.
+	minter.now = func() time.Time { return now.Add(DefaultPreviousTokenGraceWindow + time.Hour) }
+	if err := minter.VerifyPreviousJoinToken(res.Token, "alice", "mumbo-root"); !errors.Is(err, ErrInvalidPreviousToken) {
+		t.Fatalf("expected ErrInvalidPreviousToken beyond grace window, got %v", err)
+	}
+
+	minter.now = func() time.Time { return now }
+	// Identity mismatch, room mismatch, wrong secret, wrong key, malformed.
+	cases := []struct {
+		name  string
+		token string
+		id    string
+		room  string
+	}{
+		{"wrong_identity", res.Token, "bob", "mumbo-root"},
+		{"wrong_room", res.Token, "alice", "mumbo-other"},
+		{"tampered_sig", res.Token + "x", "alice", "mumbo-root"},
+		{"malformed", "not-a-jwt", "alice", "mumbo-root"},
+		{"empty", "", "alice", "mumbo-root"},
+	}
+	for _, tc := range cases {
+		err := minter.VerifyPreviousJoinToken(tc.token, tc.id, tc.room)
+		if !errors.Is(err, ErrInvalidPreviousToken) {
+			t.Fatalf("%s: expected ErrInvalidPreviousToken, got %v", tc.name, err)
+		}
+		if tc.token != "" && strings.Contains(err.Error(), tc.token) {
+			t.Fatalf("%s: error leaked raw token", tc.name)
+		}
+	}
+
+	wrongSecret, _ := NewMinter(apiKey, "different-secret-at-least-32-bytes-long", 10*time.Minute)
+	if err := wrongSecret.VerifyPreviousJoinToken(res.Token, "alice", "mumbo-root"); !errors.Is(err, ErrInvalidPreviousToken) {
+		t.Fatalf("wrong secret: expected ErrInvalidPreviousToken, got %v", err)
+	}
+	wrongKey, _ := NewMinter("otherkey", apiSecret, 10*time.Minute)
+	if err := wrongKey.VerifyPreviousJoinToken(res.Token, "alice", "mumbo-root"); !errors.Is(err, ErrInvalidPreviousToken) {
+		t.Fatalf("wrong key: expected ErrInvalidPreviousToken, got %v", err)
 	}
 }
