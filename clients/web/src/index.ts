@@ -14,6 +14,7 @@ export interface ServerInfo {
   livekit_url: string;
   root_channel_id: string;
   channel_count: number;
+  mcp_endpoint?: string;
 }
 
 export interface Channel {
@@ -172,3 +173,29 @@ export class MumboAPIClient {
     return (await res.json()) as T;
   }
 }
+
+export {
+  JSONRPC_VERSION,
+  MCP_PROTOCOL_VERSION,
+  MumboServerMCPClient,
+  MumboWebClientMCPBridge,
+} from "./mcp.ts";
+export type {
+  JsonRpcError,
+  JsonRpcId,
+  JsonRpcRequest,
+  JsonRpcResponse,
+  McpContentBlock,
+  McpInitializeResult,
+  McpPromptArgument,
+  McpPromptDefinition,
+  McpResourceDefinition,
+  McpToolDefinition,
+  McpToolResult,
+  MumboServerMCPClientOptions,
+  TalkingState,
+  WebClientDebugEvent,
+  WebClientDebugState,
+  WebConnectionState,
+  WebParticipant,
+} from "./mcp.ts";

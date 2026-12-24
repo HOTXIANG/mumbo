@@ -25,15 +25,18 @@ const (
 func newTestHandler(t *testing.T) http.Handler {
 	t.Helper()
 	cfg := config.Config{
-		ListenAddr:       ":0",
-		LiveKitURL:       "ws://localhost:7880",
-		LiveKitAPIKey:    testAPIKey,
-		LiveKitAPISecret: testAPISecret,
-		ServerName:       "Mumbo Test",
-		ServerVersion:    "0.1.0",
-		ProtocolVersion:  "1",
-		TokenTTL:         time.Hour,
-		ShutdownTimeout:  5 * time.Second,
+		ListenAddr:         ":0",
+		LiveKitURL:         "ws://localhost:7880",
+		LiveKitAPIKey:      testAPIKey,
+		LiveKitAPISecret:   testAPISecret,
+		ServerName:         "Mumbo Test",
+		ServerVersion:      "0.1.0",
+		ProtocolVersion:    "1",
+		TokenTTL:           time.Hour,
+		ShutdownTimeout:    5 * time.Second,
+		MCPEnabled:         true,
+		MCPPath:            "/mcp",
+		MCPAllowDebugTools: true,
 	}
 	store := channel.NewStore()
 	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
@@ -92,6 +95,9 @@ func TestHealthAndServerInfo(t *testing.T) {
 	}
 	if info.LiveKitURL != "ws://localhost:7880" || info.ProtocolVersion != "1" {
 		t.Fatalf("unexpected server info metadata: %+v", info)
+	}
+	if info.MCPEndpoint != "/mcp" {
+		t.Fatalf("expected mcp_endpoint /mcp, got %q", info.MCPEndpoint)
 	}
 }
 
@@ -283,5 +289,54 @@ func TestLiveKitWebhook(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("tampered webhook: want 401, got %d", rec.Code)
+	}
+}
+
+func TestMCPEndpointAndWebhookPresenceIntegration(t *testing.T) {
+	h := newTestHandler(t)
+
+	// Initialize over HTTP /mcp.
+	initBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"router-test","version":"1.0"}}}`)
+	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(initBody))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /mcp initialize: want 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Mcp-Session-Id") == "" {
+		t.Fatalf("expected Mcp-Session-Id response header")
+	}
+
+	// Send signed participant_joined webhook and inspect it via MCP list_presence.
+	whBody := []byte(`{"event":"participant_joined","room":{"name":"mumbo-root"},"participant":{"identity":"alice","name":"Alice"}}`)
+	sum := sha256.Sum256(whBody)
+	digest := base64.StdEncoding.EncodeToString(sum[:])
+	token, err := auth.NewAccessToken(testAPIKey, testAPISecret).
+		SetValidFor(5 * time.Minute).
+		SetSha256(digest).
+		ToJWT()
+	if err != nil {
+		t.Fatalf("sign webhook token: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/livekit", bytes.NewReader(whBody))
+	req.Header.Set("Authorization", token)
+	req.Header.Set("Content-Type", "application/webhook+json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST webhook: want 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	callBody := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_presence","arguments":{}}}`)
+	req = httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(callBody))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /mcp list_presence: want 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if !bytes.Contains(rec.Body.Bytes(), []byte("alice")) || !bytes.Contains(rec.Body.Bytes(), []byte("mumbo-root")) {
+		t.Fatalf("expected alice in mumbo-root via MCP list_presence, got %s", rec.Body.String())
 	}
 }

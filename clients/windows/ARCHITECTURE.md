@@ -23,3 +23,4 @@ flowchart LR
 1. Rust owns heap allocations returned to C#; callers release strings with `mumbo_core_free_string` (never `CoTaskMemFree` or `free`).
 2. Asynchronous callbacks dispatch back onto the WinUI 3 `DispatcherQueue`.
 3. Every FFI function accepts explicit length/null checks and returns structured error codes or JSON error envelopes.
+4. Debug builds expose the canonical Client MCP Debug Bridge (`protocol/mcp.yaml`) via `mumbo_core_mcp_create`, `mumbo_core_mcp_handle_json`, and `mumbo_core_mcp_destroy`, marshaling UI state updates onto `DispatcherQueue`.

@@ -32,4 +32,5 @@ flowchart TD
 - `app/` — Application shell & dependency wiring
 - `core-network/` — DTOs & HTTP client for Mumbo REST API
 - `core-voice/` — `VoiceTransport` contract & LiveKit adapter
+- `core-mcp/` — Debug-only loopback MCP debug bridge (`127.0.0.1:8083`, `adb forward tcp:8083 tcp:8083`)
 - `feature-channels/` — Channel tree, in-channel controls, PTT button
