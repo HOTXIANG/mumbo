@@ -12,14 +12,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AudioQoSStats, ParticipantState, VoiceConnectionState, VoiceJoinParams, VoiceMediaOptions,
-    VoiceTransport,
 };
 
 #[cfg(not(feature = "livekit"))]
-use crate::MockVoiceTransport;
+use crate::{MockVoiceTransport, VoiceTransport};
 
 #[cfg(feature = "livekit")]
-use crate::livekit_adapter::LiveKitVoiceAdapter;
+use crate::{
+    livekit_adapter::{LiveKitAdapterConfig, LiveKitVoiceAdapter},
+    VoiceTransport,
+};
 
 /// Return code indicating success.
 pub const MUMBO_VOICE_OK: i32 = 0;
@@ -69,6 +71,9 @@ struct FfiStateSnapshot {
 
 struct VoiceSession {
     backend: &'static str,
+    #[cfg(feature = "livekit")]
+    transport: LiveKitVoiceAdapter,
+    #[cfg(not(feature = "livekit"))]
     transport: Box<dyn VoiceTransport>,
     transmitting: bool,
     active_room: Option<String>,
@@ -78,18 +83,27 @@ struct VoiceSession {
 }
 
 impl VoiceSession {
+    #[cfg(not(feature = "livekit"))]
     fn new() -> Self {
-        #[cfg(feature = "livekit")]
-        let (backend, transport): (&'static str, Box<dyn VoiceTransport>) =
-            ("livekit", Box::new(LiveKitVoiceAdapter::default()));
-
-        #[cfg(not(feature = "livekit"))]
-        let (backend, transport): (&'static str, Box<dyn VoiceTransport>) =
-            ("mock", Box::new(MockVoiceTransport::new()));
-
         Self {
-            backend,
-            transport,
+            backend: "mock",
+            transport: Box::new(MockVoiceTransport::new()),
+            transmitting: false,
+            active_room: None,
+            active_channel_id: None,
+            active_identity: None,
+            last_error: None,
+        }
+    }
+
+    #[cfg(feature = "livekit")]
+    fn new(runtime_handle: tokio::runtime::Handle) -> Self {
+        Self {
+            backend: "livekit",
+            transport: LiveKitVoiceAdapter::with_runtime_handle(
+                LiveKitAdapterConfig::default(),
+                runtime_handle,
+            ),
             transmitting: false,
             active_room: None,
             active_channel_id: None,
@@ -100,13 +114,18 @@ impl VoiceSession {
 
     fn snapshot(&self) -> FfiStateSnapshot {
         let options = self.transport.media_options();
+        #[cfg(feature = "livekit")]
+        let transmitting = self.transport.is_transmitting();
+        #[cfg(not(feature = "livekit"))]
+        let transmitting = self.transmitting;
+
         FfiStateSnapshot {
             backend: self.backend,
             version: env!("CARGO_PKG_VERSION"),
             state: self.transport.state(),
             muted: options.muted,
             deafened: options.deafened,
-            transmitting: self.transmitting,
+            transmitting,
             room_name: self.active_room.clone(),
             channel_id: self.active_channel_id.clone(),
             identity: self.active_identity.clone(),
@@ -120,6 +139,10 @@ impl VoiceSession {
 /// Opaque handle owning a `mumbo-voice` transport session.
 pub struct MumboVoiceHandle {
     session: Mutex<VoiceSession>,
+    // Declared after `session` so `LiveKitVoiceAdapter::drop` runs while the
+    // Tokio runtime is still alive.
+    #[cfg(feature = "livekit")]
+    _runtime: tokio::runtime::Runtime,
 }
 
 /// Returns a static NUL-terminated crate version string.
@@ -135,10 +158,31 @@ pub extern "C" fn mumbo_voice_version() -> *const c_char {
 /// it with [`mumbo_voice_destroy`].
 #[no_mangle]
 pub extern "C" fn mumbo_voice_create() -> *mut MumboVoiceHandle {
-    let handle = Box::new(MumboVoiceHandle {
-        session: Mutex::new(VoiceSession::new()),
-    });
-    Box::into_raw(handle)
+    #[cfg(feature = "livekit")]
+    {
+        let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .thread_name("mumbo-voice-ffi")
+            .build()
+        else {
+            return ptr::null_mut();
+        };
+        let rt_handle = runtime.handle().clone();
+        let handle = Box::new(MumboVoiceHandle {
+            session: Mutex::new(VoiceSession::new(rt_handle)),
+            _runtime: runtime,
+        });
+        Box::into_raw(handle)
+    }
+
+    #[cfg(not(feature = "livekit"))]
+    {
+        let handle = Box::new(MumboVoiceHandle {
+            session: Mutex::new(VoiceSession::new()),
+        });
+        Box::into_raw(handle)
+    }
 }
 
 /// Destroys a handle created by [`mumbo_voice_create`]. Safe to call with NULL.
@@ -337,15 +381,33 @@ pub unsafe extern "C" fn mumbo_voice_set_transmitting(
         Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
     };
 
-    if !matches!(session.transport.state(), VoiceConnectionState::Connected) {
-        session.last_error = Some("voice transport is not connected".to_string());
-        return MUMBO_VOICE_ERR_TRANSPORT;
+    #[cfg(feature = "livekit")]
+    {
+        match session.transport.set_transmitting(transmitting) {
+            Ok(()) => {
+                session.transmitting = session.transport.is_transmitting();
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
     }
 
-    let options = session.transport.media_options();
-    session.transmitting = transmitting && !options.muted && !options.deafened;
-    session.last_error = None;
-    MUMBO_VOICE_OK
+    #[cfg(not(feature = "livekit"))]
+    {
+        if !matches!(session.transport.state(), VoiceConnectionState::Connected) {
+            session.last_error = Some("voice transport is not connected".to_string());
+            return MUMBO_VOICE_ERR_TRANSPORT;
+        }
+
+        let options = session.transport.media_options();
+        session.transmitting = transmitting && !options.muted && !options.deafened;
+        session.last_error = None;
+        MUMBO_VOICE_OK
+    }
 }
 
 /// Returns a heap-allocated NUL-terminated JSON snapshot of the current session
@@ -469,6 +531,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "livekit"))]
     #[test]
     fn ffi_full_roundtrip_connect_media_transmit_and_disconnect() {
         let handle = mumbo_voice_create();
@@ -512,9 +575,6 @@ mod tests {
             assert_eq!(state["room_name"], "mumbo-general");
             assert_eq!(state["identity"], "alice");
             assert_eq!(state["version"], env!("CARGO_PKG_VERSION"));
-            #[cfg(feature = "livekit")]
-            assert_eq!(state["backend"], "livekit");
-            #[cfg(not(feature = "livekit"))]
             assert_eq!(state["backend"], "mock");
 
             // Muting clears transmitting.
@@ -536,6 +596,49 @@ mod tests {
             assert_eq!(state["state"], "Disconnected");
             assert_eq!(state["transmitting"], false);
             assert!(state["room_name"].is_null());
+
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[cfg(feature = "livekit")]
+    #[test]
+    fn ffi_livekit_cold_start_stays_disconnected_and_validates_endpoint() {
+        let handle = mumbo_voice_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            let state = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(state["backend"], "livekit");
+            assert_eq!(state["state"], "Disconnected");
+            assert_eq!(state["transmitting"], false);
+
+            assert_eq!(mumbo_voice_disconnect(handle), MUMBO_VOICE_ERR_TRANSPORT);
+            assert_eq!(
+                mumbo_voice_set_muted(handle, true),
+                MUMBO_VOICE_ERR_TRANSPORT
+            );
+            assert_eq!(
+                mumbo_voice_set_transmitting(handle, true),
+                MUMBO_VOICE_ERR_TRANSPORT
+            );
+
+            let invalid_payload = CString::new(
+                serde_json::json!({
+                    "url": "https://not-websocket.example.com",
+                    "token": "test-jwt",
+                    "channel_id": "general",
+                    "room_name": "mumbo-general",
+                    "identity": "alice",
+                    "display_name": "Alice"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_connect(handle, invalid_payload.as_ptr()),
+                MUMBO_VOICE_ERR_TRANSPORT
+            );
 
             mumbo_voice_destroy(handle);
         }
