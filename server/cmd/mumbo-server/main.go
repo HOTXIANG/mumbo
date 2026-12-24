@@ -125,7 +125,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	reconcileInitialPresence(reconcileCtx, roomManager, store, tracker, logger)
 	cancelReconcile()
 
-	useDedicatedAdmin := cfg.AdminReady() && cfg.AdminListenAddr != "" && cfg.AdminListenAddr != cfg.ListenAddr
+	useDedicatedAdmin := cfg.AdminReady() && strings.TrimSpace(cfg.AdminMountPath) == "" && cfg.AdminListenAddr != "" && cfg.AdminListenAddr != cfg.ListenAddr
 	var adminSvc *adminauth.Service
 	if cfg.AdminReady() {
 		cookiePath := adminauth.SharedCookiePath
@@ -239,6 +239,7 @@ func serveHTTPServers(ctx context.Context, cfg config.Config, srv, adminSrv *htt
 			"mcp_enabled", cfg.MCPEnabled,
 			"mcp_path", cfg.MCPPath,
 			"admin_enabled", cfg.AdminReady(),
+			"admin_mount_path", cfg.AdminMountPath,
 			"metrics_addr", cfg.MetricsAddr,
 		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

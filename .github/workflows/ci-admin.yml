@@ -1,0 +1,82 @@
+name: CI Admin
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  admin-ui:
+    name: Admin UI Check, Lint, Test & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: admin/package-lock.json
+
+      - name: Install dependencies
+        working-directory: admin
+        run: npm ci --no-audit --no-fund
+
+      - name: Type-check, lint, test, and build
+        working-directory: admin
+        run: |
+          npm run check
+          npm run lint
+          npm run test
+          npm run build
+
+      - name: Verify zero external CDN URLs in built HTML
+        working-directory: admin
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const html = fs.readFileSync("dist/index.html", "utf8");
+            if (/https?:\/\//i.test(html)) {
+              console.error("admin/dist/index.html contains forbidden external http(s) URL");
+              process.exit(1);
+            }
+            console.log("Zero-CDN HTML check OK");
+          '
+
+      - name: Upload built admin UI artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: admin-dist
+          path: admin/dist
+          if-no-files-found: error
+
+  embed-smoke:
+    name: Go Embed Smoke Test (-tags adminui)
+    needs: admin-ui
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Download built admin UI artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: admin-dist
+          path: server/internal/adminui/dist
+
+      - name: Run embedded adminui tests and build
+        working-directory: server
+        run: |
+          go test -race -tags adminui ./internal/adminui/...
+          CGO_ENABLED=0 go build -tags adminui -o mumbo-server-adminui ./cmd/mumbo-server
+          rm -f mumbo-server-adminui

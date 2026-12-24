@@ -1,0 +1,24 @@
+# Example Caddy reverse-proxy configuration for the Mumbo Admin Ops Panel.
+# Replace admin.example.com and the allowlist CIDRs before deploying.
+# Keep mumbo-server's admin listener bound to loopback (127.0.0.1:8090) and
+# configure MUMBO_ADMIN_COOKIE_SECURE=true and MUMBO_TRUSTED_PROXIES accordingly.
+
+admin.example.com {
+	@denied not remote_ip 127.0.0.1/32 ::1/128 192.0.2.0/24 2001:db8::/32
+	respond @denied 403
+
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	reverse_proxy 127.0.0.1:8090 {
+		flush_interval -1
+	}
+}

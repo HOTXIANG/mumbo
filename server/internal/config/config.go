@@ -52,6 +52,11 @@ const (
 	DefaultAdminListenAddr = "127.0.0.1:8090"
 	// DefaultAdminCookieSecure controls the Secure attribute on admin cookies when not over TLS.
 	DefaultAdminCookieSecure = false
+	// DefaultAdminMountPath keeps the shared-listener admin UI mount disabled by default.
+	// Set to e.g. "/admin" to opt in to serving the admin UI on the main HTTP listener.
+	DefaultAdminMountPath = ""
+	// DefaultAdminUIDir keeps the disk override directory disabled by default.
+	DefaultAdminUIDir = ""
 	// DefaultMetricsAddr keeps the dedicated Prometheus metrics listener disabled by default.
 	DefaultMetricsAddr = ""
 	// DefaultRedisAddr keeps the optional Redis readiness probe disabled by default.
@@ -86,6 +91,8 @@ type Config struct {
 	MCPAllowDebugTools       bool
 	AdminEnabled             bool
 	AdminListenAddr          string
+	AdminMountPath           string
+	AdminUIDir               string
 	AdminBootstrapToken      string
 	AdminBootstrapTokenFile  string
 	AdminCookieSecure        bool
@@ -180,6 +187,8 @@ func LoadFromEnv() (Config, error) {
 		MCPAllowDebugTools:       DefaultMCPAllowDebugTools,
 		AdminEnabled:             DefaultAdminEnabled,
 		AdminListenAddr:          adminListenAddr,
+		AdminMountPath:           DefaultAdminMountPath,
+		AdminUIDir:               DefaultAdminUIDir,
 		AdminCookieSecure:        DefaultAdminCookieSecure,
 		MetricsAddr:              getStr("MUMBO_METRICS_ADDR", DefaultMetricsAddr),
 		RedisAddr:                getStr("MUMBO_REDIS_ADDR", DefaultRedisAddr),
@@ -265,6 +274,16 @@ func LoadFromEnv() (Config, error) {
 		}
 		cfg.AdminEnabled = enabled
 		sources["MUMBO_ADMIN_ENABLED"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_ADMIN_MOUNT_PATH")); raw != "" {
+		cfg.AdminMountPath = normalizeAdminMountPath(raw)
+		sources["MUMBO_ADMIN_MOUNT_PATH"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_ADMIN_UI_DIR")); raw != "" {
+		cfg.AdminUIDir = raw
+		sources["MUMBO_ADMIN_UI_DIR"] = "env"
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_ADMIN_COOKIE_SECURE")); raw != "" {
@@ -357,9 +376,43 @@ func (c Config) Validate() error {
 	if c.AdminEnabled && strings.TrimSpace(c.AdminBootstrapToken) == "" {
 		return errors.New("MUMBO_ADMIN_BOOTSTRAP_TOKEN or MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE must be set when MUMBO_ADMIN_ENABLED=true")
 	}
+	if err := validateAdminMountPath(c.AdminMountPath); err != nil {
+		return err
+	}
 	for _, p := range c.TrustedProxies {
 		if !p.IsValid() {
 			return errors.New("MUMBO_TRUSTED_PROXIES contains an invalid CIDR prefix")
+		}
+	}
+	return nil
+}
+
+func normalizeAdminMountPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "/" {
+		return trimmed
+	}
+	return strings.TrimRight(trimmed, "/")
+}
+
+func validateAdminMountPath(mountPath string) error {
+	trimmed := strings.TrimSpace(mountPath)
+	if trimmed == "" {
+		return nil
+	}
+	if !strings.HasPrefix(trimmed, "/") {
+		return fmt.Errorf("invalid MUMBO_ADMIN_MOUNT_PATH %q: must start with /", mountPath)
+	}
+	if trimmed == "/" {
+		return errors.New("invalid MUMBO_ADMIN_MOUNT_PATH \"/\": root mount is not allowed on shared listener; use MUMBO_ADMIN_LISTEN_ADDR instead")
+	}
+	if strings.ContainsAny(trimmed, "\\?# \t\r\n") || strings.Contains(trimmed, "..") || strings.Contains(trimmed, "//") {
+		return fmt.Errorf("invalid MUMBO_ADMIN_MOUNT_PATH %q: contains disallowed characters", mountPath)
+	}
+	normalized := strings.TrimRight(trimmed, "/")
+	for _, reserved := range []string{"/api", "/mcp", "/healthz", "/readyz", "/metrics"} {
+		if normalized == reserved || strings.HasPrefix(normalized, reserved+"/") {
+			return fmt.Errorf("invalid MUMBO_ADMIN_MOUNT_PATH %q: conflicts with reserved prefix %s", mountPath, reserved)
 		}
 	}
 	return nil

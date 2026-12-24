@@ -203,3 +203,42 @@ func TestLoadFromEnvAuditPath(t *testing.T) {
 		t.Fatalf("unexpected AuditPath config: %q (%s)", cfg.AuditPath, cfg.FieldSource("MUMBO_AUDIT_PATH"))
 	}
 }
+
+func TestLoadFromEnvAdminMountPathAndUIDir(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+	t.Setenv("MUMBO_ADMIN_MOUNT_PATH", "")
+	t.Setenv("MUMBO_ADMIN_UI_DIR", "")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv defaults: %v", err)
+	}
+	if cfg.AdminMountPath != "" || cfg.AdminUIDir != "" {
+		t.Fatalf("expected empty defaults, got mount=%q ui_dir=%q", cfg.AdminMountPath, cfg.AdminUIDir)
+	}
+
+	t.Setenv("MUMBO_ADMIN_MOUNT_PATH", "/admin/")
+	t.Setenv("MUMBO_ADMIN_UI_DIR", "/tmp/mumbo-admin-dist")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv valid mount path: %v", err)
+	}
+	if cfg.AdminMountPath != "/admin" {
+		t.Fatalf("expected normalized AdminMountPath /admin, got %q", cfg.AdminMountPath)
+	}
+	if cfg.AdminUIDir != "/tmp/mumbo-admin-dist" {
+		t.Fatalf("unexpected AdminUIDir %q", cfg.AdminUIDir)
+	}
+	if cfg.FieldSource("MUMBO_ADMIN_MOUNT_PATH") != "env" || cfg.FieldSource("MUMBO_ADMIN_UI_DIR") != "env" {
+		t.Fatalf("expected env sources for admin mount/ui dir")
+	}
+
+	for _, bad := range []string{"admin", "/", "/api", "/api/admin", "/mcp", "/mcp/ui", "/healthz", "/readyz", "/metrics", "/admin/../x", "/admin//sub", "/admin?x=1", "/admin\\sub"} {
+		t.Setenv("MUMBO_ADMIN_MOUNT_PATH", bad)
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected error for invalid MUMBO_ADMIN_MOUNT_PATH=%q", bad)
+		}
+	}
+}

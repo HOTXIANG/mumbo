@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
+	"github.com/HOTXIANG/mumbo/server/internal/adminui"
 	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
@@ -256,6 +257,15 @@ func NewHandlerWithOptions(
 			}
 		}
 		s.registerAdminRoutes(mux)
+		if mountPath := strings.TrimRight(strings.TrimSpace(cfg.AdminMountPath), "/"); mountPath != "" {
+			uiHandler := adminui.NewHandler(cfg.AdminUIDir)
+			mux.HandleFunc(mountPath, func(w http.ResponseWriter, r *http.Request) {
+				adminui.ApplySecurityHeaders(w.Header())
+				w.Header().Set("Cache-Control", adminui.CacheControlNoStore)
+				http.Redirect(w, r, mountPath+"/", http.StatusTemporaryRedirect)
+			})
+			mux.Handle(mountPath+"/", http.StripPrefix(mountPath, uiHandler))
+		}
 	}
 
 	return s.loggingMiddleware(s.metricsMiddleware(mux))

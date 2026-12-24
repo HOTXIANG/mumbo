@@ -11,7 +11,7 @@ This guide covers running the LiveKit SFU, the Mumbo Go control plane (`server/`
 - **LiveKit CLI (`lk`)**: `brew install livekit-cli` (optional, useful for testing rooms/tokens)
 - **Rust**: `rustup` with `cargo`, `rustfmt`, and `clippy` (for `core/` and `clients/linux/`)
 - **Swift / Xcode**: Xcode 15+ or Swift 5.9+ (for `clients/apple/` on macOS)
-- **Node.js / pnpm**: optional (only if working on `clients/web/`)
+- **Node.js 22+**: optional (for `admin/` and `clients/web/`; default Go server builds remain Node-free)
 - **Docker**: optional (for Option B below, or Redis 7)
 
 ---
@@ -91,6 +91,39 @@ Verify server tests and lint:
 make test-server
 make lint
 ```
+
+### Admin Ops Panel (`admin/`)
+
+Admin endpoints and UI are **disabled by default** (fail-closed) and never bind to ports `8081`–`8083` (reserved for client MCP debug bridges).
+
+Four local development and packaging topologies are supported:
+
+1. **Offline Mock UI (`make dev-admin-mock`)** — starts Vite on `http://localhost:5174` without a running backend; toggle **Mock Mode** in the UI (demo token: `mock-admin-token`).
+2. **Vite Proxy to Local Server (`make dev-admin`)** — proxies `/api`, `/readyz`, and `/healthz` to `MUMBO_ADMIN_API_TARGET` (default `http://127.0.0.1:8080`). Start `mumbo-server` with:
+   ```bash
+   cd server && \
+     MUMBO_ADMIN_ENABLED=true \
+     MUMBO_ADMIN_BOOTSTRAP_TOKEN=dev-admin-token \
+     MUMBO_ADMIN_MOUNT_PATH=/admin \
+     go run ./cmd/mumbo-server
+   ```
+3. **Dedicated Loopback Admin Listener (`127.0.0.1:8090`, default when enabled)** — keeps admin API and UI isolated from `:8080`:
+   ```bash
+   cd server && \
+     MUMBO_ADMIN_ENABLED=true \
+     MUMBO_ADMIN_LISTEN_ADDR=127.0.0.1:8090 \
+     MUMBO_ADMIN_BOOTSTRAP_TOKEN=dev-admin-token \
+     MUMBO_ADMIN_UI_DIR=../admin/dist \
+     go run ./cmd/mumbo-server
+   ```
+   For production TLS and IP allowlisting in front of `127.0.0.1:8090`, see [`deploy/Caddyfile.admin.example`](../deploy/Caddyfile.admin.example).
+4. **Single-Binary Embedded Build (`-tags adminui`)** — builds `admin/dist/`, copies it to `server/internal/adminui/dist/` (gitignored), and embeds it via `embed.FS`:
+   ```bash
+   make test-admin
+   make build-admin-embedded
+   cd server && go test -race -tags adminui ./internal/adminui/...
+   ```
+   Default `go build ./cmd/mumbo-server` uses the `!adminui` stub and requires no Node toolchain.
 
 ### AI-Native MCP Servers
 

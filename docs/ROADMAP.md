@@ -38,6 +38,7 @@ Milestones align with GitHub Milestones on `HOTXIANG/mumbo` (`M0`–`M3` seeded 
 - **Acceptance**: Real-time EQ/gate/compressor insert chain runs with low latency and zero dropouts in sustained voice calls; failing plugins auto-bypass gracefully.
 
 ## M5: Production Hardening & Release
+- [x] Standalone Admin Ops Panel (`admin/`) with optional `-tags adminui` `embed.FS` packaging, strict CSP/hardening headers, dedicated `127.0.0.1:8090` listener (and opt-in `MUMBO_ADMIN_MOUNT_PATH=/admin`), multi-stage distroless Docker build, `ci-admin.yml` CI gate, and reverse-proxy example (`deploy/Caddyfile.admin.example`).
 - TLS termination, TURN/coturn deployment guide, HA Redis 7 topology, and production Helm/Compose manifests.
 - Security audit of JWT scopes, webhook replay protection, and Rust FFI safety.
 - Observability (Prometheus metrics, OpenTelemetry traces, structured logs).

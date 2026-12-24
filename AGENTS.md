@@ -15,6 +15,7 @@ Every AI agent and human contributor **MUST** follow [`docs/DEVELOPMENT_RULES.md
 ## Repository Layout
 
 - `server/` — Go control plane (`github.com/HOTXIANG/mumbo/server`). Entrypoint: `cmd/mumbo-server`.
+- `admin/` — Standalone TypeScript + Vite + Preact operations panel (optionally embedded into `mumbo-server` via `-tags adminui`).
 - `protocol/` — OpenAPI 3.1 contract (`protocol/openapi.yaml`).
 - `core/` — Shared Rust workspace (`core/crates/mumbo-core`) for desktop FFI & tree/protocol models.
 - `clients/apple/` — Swift Package (`MumboCore`, `MumboUI`) for macOS 14+ / iOS 17+ using SwiftUI + LiveKit Swift SDK.
@@ -32,6 +33,9 @@ Run only the checks relevant to your change (or `make test-all` when changing sh
 
 - **Go server (`server/`)**:
   `cd server && go vet ./... && go test -race ./... && go build -o mumbo-server ./cmd/mumbo-server && go build -o mumbo-mcp ./cmd/mumbo-mcp && rm -f mumbo-server mumbo-mcp && golangci-lint run`
+- **Admin Ops Panel (`admin/` + `-tags adminui` embed)**:
+  `cd admin && npm ci --no-audit --no-fund && npm run check && npm run lint && npm run test && npm run build`
+  `make build-admin-embedded && cd server && go test -race -tags adminui ./internal/adminui/... && rm -f mumbo-server`
 - **Apple (`clients/apple/`)**:
   `cd clients/apple && swift test && swift build --product MumboAppleMCP`
 - **Rust core (`core/`)**:

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
+	"github.com/HOTXIANG/mumbo/server/internal/adminui"
 	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
 	"github.com/HOTXIANG/mumbo/server/internal/events"
@@ -112,6 +113,7 @@ func NewAdminHandlerWithOptions(
 	}
 	mux := http.NewServeMux()
 	s.registerAdminRoutes(mux)
+	mux.Handle("/", adminui.NewHandler(cfg.AdminUIDir))
 	return s.loggingMiddleware(s.metricsMiddleware(mux))
 }
 
