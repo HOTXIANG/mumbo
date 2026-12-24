@@ -200,3 +200,77 @@ func TestTwirpRoomManagerAgentDispatchLifecycleAndRetry(t *testing.T) {
 		t.Fatalf("expected ErrInvalidAgentDispatchRequest on empty id, got %v", err)
 	}
 }
+
+func TestTwirpRoomManagerListDispatchUncreatedRoomUnavailable(t *testing.T) {
+	const (
+		apiKey    = "devkey"
+		apiSecret = "super-secret-dev-key-at-least-32-bytes"
+	)
+
+	var uncreatedAttempts, outageAttempts atomic.Int32
+
+	writeTwirpError := func(w http.ResponseWriter, code twirp.ErrorCode, msg string) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(twirp.ServerHTTPStatusFromErrorCode(code))
+		_, _ = w.Write([]byte(`{"code":"` + string(code) + `","msg":"` + msg + `"}`))
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path != "/twirp/livekit.AgentDispatchService/ListDispatch" {
+			t.Fatalf("unexpected Twirp path: %s", r.URL.Path)
+		}
+		var req lkproto.ListAgentDispatchRequest
+		if err := proto.Unmarshal(body, &req); err != nil {
+			t.Fatalf("unmarshal ListAgentDispatchRequest: %v", err)
+		}
+		switch req.GetRoom() {
+		case "mumbo-uncreated":
+			// LiveKit v1.14.1 response for a room that has not been allocated yet.
+			uncreatedAttempts.Add(1)
+			writeTwirpError(w, twirp.Unavailable, "no response from servers")
+		case "mumbo-outage":
+			// Genuine unavailable error without the uncreated-room signature.
+			outageAttempts.Add(1)
+			writeTwirpError(w, twirp.Unavailable, "temporary outage")
+		default:
+			t.Fatalf("unexpected room: %q", req.GetRoom())
+		}
+	}))
+	defer srv.Close()
+
+	mgr, err := NewTwirpRoomManager(
+		"ws://"+strings.TrimPrefix(srv.URL, "http://"),
+		apiKey,
+		apiSecret,
+		WithMaxAttempts(3),
+		WithRetryBaseDelay(time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("NewTwirpRoomManager: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// Uncreated room: empty slice, no error, and no retry backoff (single attempt).
+	list, err := mgr.ListDispatch(ctx, "mumbo-uncreated")
+	if err != nil {
+		t.Fatalf("ListDispatch uncreated room: %v", err)
+	}
+	if list == nil || len(list) != 0 {
+		t.Fatalf("expected empty non-nil slice, got %#v", list)
+	}
+	if got := uncreatedAttempts.Load(); got != 1 {
+		t.Fatalf("expected 1 attempt for uncreated room, got %d", got)
+	}
+
+	// Genuine unavailable error still retries up to max attempts and propagates.
+	if _, err := mgr.ListDispatch(ctx, "mumbo-outage"); err == nil {
+		t.Fatal("expected error for genuine unavailable response, got nil")
+	} else if !isTwirpCode(err, twirp.Unavailable) {
+		t.Fatalf("expected twirp Unavailable error, got %v", err)
+	}
+	if got := outageAttempts.Load(); got != 3 {
+		t.Fatalf("expected 3 attempts for genuine outage, got %d", got)
+	}
+}

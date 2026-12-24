@@ -96,8 +96,26 @@ func (m *TwirpRoomManager) CreateDispatch(ctx context.Context, req AgentDispatch
 	return snapshot, nil
 }
 
+// uncreatedRoomUnavailableMsg is the message LiveKit v1.14.1 returns with
+// twirp.Unavailable when AgentDispatchService.ListDispatch is called for a room
+// that has not been allocated yet.
+const uncreatedRoomUnavailableMsg = "no response from servers"
+
+// isUncreatedRoomUnavailable reports whether err is the LiveKit v1.14.1 response
+// for a room that has not been created yet: twirp.Unavailable with the exact
+// "no response from servers" message. Any other unavailable or transport error
+// is not matched so that genuine SFU outages still retry and propagate.
+func isUncreatedRoomUnavailable(err error) bool {
+	var twErr twirp.Error
+	if !errors.As(err, &twErr) {
+		return false
+	}
+	return twErr.Code() == twirp.Unavailable && twErr.Msg() == uncreatedRoomUnavailableMsg
+}
+
 // ListDispatch returns all agent dispatches associated with a LiveKit room.
-// A missing room is returned as an empty slice without error.
+// A missing room is returned as an empty slice without error, including the
+// LiveKit v1.14.1 uncreated-room response (twirp.Unavailable "no response from servers").
 func (m *TwirpRoomManager) ListDispatch(ctx context.Context, roomName string) ([]AgentDispatchSnapshot, error) {
 	roomName = strings.TrimSpace(roomName)
 	if roomName == "" {
@@ -114,7 +132,7 @@ func (m *TwirpRoomManager) ListDispatch(ctx context.Context, roomName string) ([
 			Room: roomName,
 		})
 		if err != nil {
-			if isTwirpCode(err, twirp.NotFound) {
+			if isTwirpCode(err, twirp.NotFound) || isUncreatedRoomUnavailable(err) {
 				snapshots = []AgentDispatchSnapshot{}
 				return nil
 			}
