@@ -247,13 +247,30 @@
                     </Button>
                 </StackPanel>
 
-                <TextBlock x:Name="VoiceStateText"
-                           Grid.Column="1"
-                           Text="Voice: Disconnected"
-                           VerticalAlignment="Center"
-                           HorizontalAlignment="Center"
-                           Opacity="0.75"
-                           Style="{ThemeResource CaptionTextBlockStyle}" />
+                <StackPanel Grid.Column="1"
+                            Orientation="Horizontal"
+                            Spacing="8"
+                            VerticalAlignment="Center"
+                            HorizontalAlignment="Center">
+                    <Ellipse x:Name="LocalSpeakingDot"
+                             Width="10"
+                             Height="10"
+                             Fill="#FF6B7280"
+                             VerticalAlignment="Center" />
+                    <ProgressBar x:Name="LocalVadLevelBar"
+                                 Width="110"
+                                 Height="6"
+                                 Minimum="0"
+                                 Maximum="100"
+                                 Value="0"
+                                 Foreground="#FF22C55E"
+                                 VerticalAlignment="Center" />
+                    <TextBlock x:Name="VoiceStateText"
+                               Text="Voice: Disconnected"
+                               VerticalAlignment="Center"
+                               Opacity="0.75"
+                               Style="{ThemeResource CaptionTextBlockStyle}" />
+                </StackPanel>
 
                 <Button x:Name="LeaveChannelButton"
                         Grid.Column="2"

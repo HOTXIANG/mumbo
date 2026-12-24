@@ -70,6 +70,7 @@ struct FfiStateSnapshot {
     deafened: bool,
     transmitting: bool,
     ptt_active: bool,
+    local_audio_level: f32,
     vad_config: VadConfig,
     audio_profile: AudioProfile,
     e2ee: E2eeKeyStatus,
@@ -154,6 +155,8 @@ impl VoiceSession {
 
     fn snapshot(&self) -> FfiStateSnapshot {
         let options = self.transport.media_options();
+        let state = self.transport.state();
+        let participants = self.transport.participants();
         #[cfg(feature = "livekit")]
         let transmitting = self.transport.is_transmitting();
         #[cfg(not(feature = "livekit"))]
@@ -162,22 +165,34 @@ impl VoiceSession {
         let e2ee = self.transport.e2ee_status();
         #[cfg(not(feature = "livekit"))]
         let e2ee = self.e2ee.status();
+        #[cfg(feature = "livekit")]
+        let local_audio_level = self.transport.local_audio_level();
+        #[cfg(not(feature = "livekit"))]
+        let local_audio_level = crate::compute_local_audio_level(
+            &participants,
+            self.active_identity.as_deref(),
+            transmitting,
+            options.muted,
+            options.deafened,
+            matches!(state, VoiceConnectionState::Connected),
+        );
 
         FfiStateSnapshot {
             backend: self.backend,
             version: env!("CARGO_PKG_VERSION"),
-            state: self.transport.state(),
+            state,
             muted: options.muted,
             deafened: options.deafened,
             transmitting,
             ptt_active: self.ptt_active,
+            local_audio_level,
             vad_config: self.vad_config,
             audio_profile: options.audio_profile,
             e2ee,
             room_name: self.active_room.clone(),
             channel_id: self.active_channel_id.clone(),
             identity: self.active_identity.clone(),
-            participants: self.transport.participants(),
+            participants,
             qos: self.transport.qos_stats(),
             last_error: self.last_error.clone(),
         }
@@ -1439,6 +1454,8 @@ mod tests {
             assert_eq!(state["transmitting"], true);
             assert_eq!(state["muted"], false);
             assert_eq!(state["deafened"], false);
+            assert_eq!(state["local_audio_level"], 0.0);
+            assert!(state["participants"][0]["audio_level"].is_number());
             assert_eq!(state["room_name"], "mumbo-general");
             assert_eq!(state["identity"], "alice");
             assert_eq!(state["version"], env!("CARGO_PKG_VERSION"));
@@ -1449,6 +1466,7 @@ mod tests {
             let state = read_and_free(mumbo_voice_state_json(handle));
             assert_eq!(state["muted"], true);
             assert_eq!(state["transmitting"], false);
+            assert_eq!(state["local_audio_level"], 0.0);
 
             // Deafening implies muted.
             assert_eq!(mumbo_voice_set_muted(handle, false), MUMBO_VOICE_OK);
@@ -1503,6 +1521,7 @@ mod tests {
             assert_eq!(state["state"], "Disconnected");
             assert_eq!(state["transmitting"], false);
             assert_eq!(state["ptt_active"], false);
+            assert_eq!(state["local_audio_level"], 0.0);
             assert!(state["room_name"].is_null());
 
             mumbo_voice_destroy(handle);
@@ -1769,6 +1788,7 @@ mod tests {
             assert_eq!(state["backend"], "livekit");
             assert_eq!(state["state"], "Disconnected");
             assert_eq!(state["transmitting"], false);
+            assert_eq!(state["local_audio_level"], 0.0);
 
             assert_eq!(mumbo_voice_disconnect(handle), MUMBO_VOICE_ERR_TRANSPORT);
             assert_eq!(

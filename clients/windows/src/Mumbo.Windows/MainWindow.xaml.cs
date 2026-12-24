@@ -1,12 +1,15 @@
 using System.ComponentModel;
+using System.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
 using Mumbo.Core.Interop;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
 using Mumbo.Windows.Services;
+using Windows.UI;
 using WinRT.Interop;
 
 namespace Mumbo.Windows;
@@ -19,6 +22,21 @@ public sealed partial class MainWindow : Window
 {
     private readonly MumboSessionStore _session;
     private readonly Win32HotKeyService _hotKeyService = new();
+    private readonly Dictionary<string, ParticipantIndicatorVisual> _treeParticipantVisuals =
+        new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ParticipantIndicatorVisual> _listParticipantVisuals =
+        new(StringComparer.Ordinal);
+    private readonly SolidColorBrush _speakingBrush;
+    private readonly SolidColorBrush _speakingHaloBrush;
+    private readonly SolidColorBrush _idleDotBrush;
+    private readonly SolidColorBrush _mutedDotBrush;
+    private readonly SolidColorBrush _transparentBrush;
+    private string _lastTreeSignature = string.Empty;
+    private string _lastParticipantsSignature = string.Empty;
+    private double _lastLocalVadPercent = -1;
+    private bool? _lastLocalSpeaking;
+    private bool? _lastLocalMuted;
+    private int _uiUpdatePending;
     private bool _isPttButtonPressed;
     private bool _isHotKeyPttActive;
     private bool _isUpdatingAudioDevicePickers;
@@ -28,6 +46,12 @@ public sealed partial class MainWindow : Window
     {
         _session = session ?? throw new ArgumentNullException(nameof(session));
         InitializeComponent();
+
+        _speakingBrush = new SolidColorBrush(Color.FromArgb(255, 34, 197, 94));
+        _speakingHaloBrush = new SolidColorBrush(Color.FromArgb(72, 34, 197, 94));
+        _idleDotBrush = new SolidColorBrush(Color.FromArgb(180, 128, 128, 128));
+        _mutedDotBrush = new SolidColorBrush(Color.FromArgb(220, 239, 68, 68));
+        _transparentBrush = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
 
         SystemBackdrop = new MicaBackdrop();
         LoadCoreVersionBadge();
@@ -94,6 +118,8 @@ public sealed partial class MainWindow : Window
         PttButton.PointerCanceled -= PttButton_PointerEnded;
         _hotKeyService.HotKeyPressed -= OnHotKeyPressed;
         _hotKeyService.HotKeyReleased -= OnHotKeyReleased;
+        _treeParticipantVisuals.Clear();
+        _listParticipantVisuals.Clear();
 
         bool hadActivePtt = _isPttButtonPressed || _isHotKeyPttActive;
         _isPttButtonPressed = false;
@@ -147,13 +173,22 @@ public sealed partial class MainWindow : Window
 
     private void OnSessionPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        DispatcherQueue?.TryEnqueue(() =>
+        if (_isClosed || Interlocked.Exchange(ref _uiUpdatePending, 1) != 0)
         {
-            if (!_isClosed)
+            return;
+        }
+
+        if (DispatcherQueue is null || !DispatcherQueue.TryEnqueue(() =>
             {
-                UpdateUi();
-            }
-        });
+                Interlocked.Exchange(ref _uiUpdatePending, 0);
+                if (!_isClosed)
+                {
+                    UpdateUi();
+                }
+            }))
+        {
+            Interlocked.Exchange(ref _uiUpdatePending, 0);
+        }
     }
 
     private void UpdateUi()
@@ -177,11 +212,42 @@ public sealed partial class MainWindow : Window
         MuteButton.IsChecked = _session.IsMuted;
         DeafenButton.IsChecked = _session.IsDeafened;
 
+        UpdateLocalVadMeter();
         RebuildChannelTreeView();
         UpdateSelectedChannelDetails();
         UpdateParticipantsList();
         UpdateAudioDevicePickers();
         UpdateToastBar();
+    }
+
+    private void UpdateLocalVadMeter()
+    {
+        bool connected = _session.VoiceState == VoiceConnectionState.Connected;
+        bool mutedOrDeafened = _session.IsMuted || _session.IsDeafened;
+        double levelPercent = !connected || mutedOrDeafened || !_session.IsTransmitting
+            ? 0d
+            : Math.Clamp(_session.LocalAudioLevel * 100d, 0d, 100d);
+        bool localParticipantSpeaking = _session.Participants.Any(p => p.IsLocal && p.IsSpeaking);
+        bool isSpeaking = connected && !mutedOrDeafened && _session.IsTransmitting
+            && (levelPercent >= 4.5d || localParticipantSpeaking);
+
+        if (Math.Abs(levelPercent - _lastLocalVadPercent) >= 0.5d
+            || (levelPercent == 0d && _lastLocalVadPercent != 0d))
+        {
+            LocalVadLevelBar.Value = levelPercent;
+            _lastLocalVadPercent = levelPercent;
+        }
+
+        if (_lastLocalSpeaking != isSpeaking || _lastLocalMuted != mutedOrDeafened)
+        {
+            LocalSpeakingDot.Fill = isSpeaking
+                ? _speakingBrush
+                : mutedOrDeafened
+                    ? _mutedDotBrush
+                    : _idleDotBrush;
+            _lastLocalSpeaking = isSpeaking;
+            _lastLocalMuted = mutedOrDeafened;
+        }
     }
 
     private void UpdateAudioDevicePickers()
@@ -247,10 +313,59 @@ public sealed partial class MainWindow : Window
 
     private void RebuildChannelTreeView()
     {
-        ChannelTreeView.RootNodes.Clear();
-        foreach (ChannelNode node in _session.ChannelTree)
+        string signature = BuildChannelTreeSignature(_session.ChannelTree);
+        if (!string.Equals(signature, _lastTreeSignature, StringComparison.Ordinal))
         {
-            ChannelTreeView.RootNodes.Add(BuildTreeNode(node));
+            _lastTreeSignature = signature;
+            _treeParticipantVisuals.Clear();
+            ChannelTreeView.RootNodes.Clear();
+            foreach (ChannelNode node in _session.ChannelTree)
+            {
+                ChannelTreeView.RootNodes.Add(BuildTreeNode(node));
+            }
+
+            return;
+        }
+
+        UpdateTreeParticipantVisuals(_session.ChannelTree);
+    }
+
+    private string BuildChannelTreeSignature(IReadOnlyList<ChannelNode> nodes)
+    {
+        var sb = new StringBuilder();
+        AppendTreeSignature(sb, nodes);
+        return sb.ToString();
+    }
+
+    private void AppendTreeSignature(StringBuilder sb, IReadOnlyList<ChannelNode> nodes)
+    {
+        foreach (ChannelNode node in nodes)
+        {
+            sb.Append("C:").Append(node.Channel.Id).Append('=').Append(node.Channel.Name).Append('[');
+            foreach (ParticipantState participant in _session.GetParticipantsForChannel(node.Channel.Id))
+            {
+                sb.Append("P:").Append(participant.Identity).Append('=').Append(participant.DisplayName).Append(';');
+            }
+
+            AppendTreeSignature(sb, node.Children);
+            sb.Append(']');
+        }
+    }
+
+    private void UpdateTreeParticipantVisuals(IReadOnlyList<ChannelNode> nodes)
+    {
+        foreach (ChannelNode node in nodes)
+        {
+            foreach (ParticipantState participant in _session.GetParticipantsForChannel(node.Channel.Id))
+            {
+                string key = $"{node.Channel.Id}\u001F{participant.Identity}";
+                if (_treeParticipantVisuals.TryGetValue(key, out ParticipantIndicatorVisual? visual))
+                {
+                    ApplyParticipantVisual(visual, participant);
+                }
+            }
+
+            UpdateTreeParticipantVisuals(node.Children);
         }
     }
 
@@ -263,9 +378,12 @@ public sealed partial class MainWindow : Window
         };
         foreach (ParticipantState participant in _session.GetParticipantsForChannel(model.Channel.Id))
         {
+            ParticipantIndicatorVisual visual = CreateParticipantVisual(levelBarWidth: 48d);
+            ApplyParticipantVisual(visual, participant);
+            _treeParticipantVisuals[$"{model.Channel.Id}\u001F{participant.Identity}"] = visual;
             treeNode.Children.Add(new TreeViewNode
             {
-                Content = new ParticipantTreeItem(participant),
+                Content = visual.Root,
             });
         }
 
@@ -310,7 +428,6 @@ public sealed partial class MainWindow : Window
 
     private void UpdateParticipantsList()
     {
-        ParticipantsListView.Items.Clear();
         IReadOnlyList<ParticipantState> participants = _session.SelectedChannelId is string selectedId
             ? _session.GetParticipantsForChannel(selectedId)
             : _session.Participants;
@@ -319,9 +436,132 @@ public sealed partial class MainWindow : Window
             participants = _session.Participants;
         }
 
+        string signature = BuildParticipantsListSignature(participants);
+        if (!string.Equals(signature, _lastParticipantsSignature, StringComparison.Ordinal))
+        {
+            _lastParticipantsSignature = signature;
+            _listParticipantVisuals.Clear();
+            ParticipantsListView.Items.Clear();
+            foreach (ParticipantState p in participants)
+            {
+                ParticipantIndicatorVisual visual = CreateParticipantVisual(levelBarWidth: 88d);
+                ApplyParticipantVisual(visual, p);
+                _listParticipantVisuals[p.Identity] = visual;
+                ParticipantsListView.Items.Add(visual.Root);
+            }
+
+            return;
+        }
+
         foreach (ParticipantState p in participants)
         {
-            ParticipantsListView.Items.Add(FormatParticipantLabel(p));
+            if (_listParticipantVisuals.TryGetValue(p.Identity, out ParticipantIndicatorVisual? visual))
+            {
+                ApplyParticipantVisual(visual, p);
+            }
+        }
+    }
+
+    private static string BuildParticipantsListSignature(IReadOnlyList<ParticipantState> participants)
+    {
+        var sb = new StringBuilder();
+        foreach (ParticipantState p in participants)
+        {
+            sb.Append(p.Identity).Append('=').Append(p.DisplayName).Append(';');
+        }
+
+        return sb.ToString();
+    }
+
+    private ParticipantIndicatorVisual CreateParticipantVisual(double levelBarWidth)
+    {
+        var dot = new Ellipse
+        {
+            Width = 10,
+            Height = 10,
+            Fill = _idleDotBrush,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var haloRing = new Border
+        {
+            Width = 18,
+            Height = 18,
+            CornerRadius = new CornerRadius(9),
+            BorderThickness = new Thickness(2),
+            BorderBrush = _transparentBrush,
+            Background = _transparentBrush,
+            Child = dot,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var label = new TextBlock
+        {
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var levelBar = new ProgressBar
+        {
+            Width = levelBarWidth,
+            Height = 4,
+            Minimum = 0,
+            Maximum = 100,
+            Value = 0,
+            Foreground = _speakingBrush,
+            Visibility = Visibility.Collapsed,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var root = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        root.Children.Add(haloRing);
+        root.Children.Add(label);
+        root.Children.Add(levelBar);
+        return new ParticipantIndicatorVisual(root, haloRing, dot, label, levelBar);
+    }
+
+    private void ApplyParticipantVisual(ParticipantIndicatorVisual visual, ParticipantState participant)
+    {
+        bool mutedOrDeafened = participant.IsMuted || participant.IsDeafened;
+        bool isSpeaking = participant.IsSpeaking && !mutedOrDeafened;
+        double levelPercent = mutedOrDeafened
+            ? 0d
+            : Math.Clamp(participant.AudioLevel * 100d, 0d, 100d);
+
+        if (visual.LastIsSpeaking != isSpeaking || visual.LastIsMuted != mutedOrDeafened)
+        {
+            visual.HaloRing.BorderBrush = isSpeaking ? _speakingBrush : _transparentBrush;
+            visual.HaloRing.Background = isSpeaking ? _speakingHaloBrush : _transparentBrush;
+            visual.Dot.Fill = isSpeaking
+                ? _speakingBrush
+                : mutedOrDeafened
+                    ? _mutedDotBrush
+                    : _idleDotBrush;
+            visual.LastIsSpeaking = isSpeaking;
+            visual.LastIsMuted = mutedOrDeafened;
+        }
+
+        string labelText = FormatParticipantLabel(participant);
+        if (!string.Equals(labelText, visual.LastLabelText, StringComparison.Ordinal))
+        {
+            visual.Label.Text = labelText;
+            visual.LastLabelText = labelText;
+        }
+
+        if (Math.Abs(levelPercent - visual.LastLevelPercent) >= 0.5d
+            || (levelPercent == 0d && visual.LastLevelPercent != 0d))
+        {
+            visual.LevelBar.Value = levelPercent;
+            visual.LastLevelPercent = levelPercent;
+        }
+
+        Visibility targetVisibility = isSpeaking || levelPercent > 0.5d
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        if (visual.LevelBar.Visibility != targetVisibility)
+        {
+            visual.LevelBar.Visibility = targetVisibility;
         }
     }
 
@@ -614,8 +854,29 @@ public sealed partial class MainWindow : Window
         public override string ToString() => Channel.Name;
     }
 
-    private sealed record ParticipantTreeItem(ParticipantState Participant)
+    private sealed class ParticipantIndicatorVisual(
+        StackPanel root,
+        Border haloRing,
+        Ellipse dot,
+        TextBlock label,
+        ProgressBar levelBar)
     {
-        public override string ToString() => FormatParticipantLabel(Participant);
+        public StackPanel Root { get; } = root;
+
+        public Border HaloRing { get; } = haloRing;
+
+        public Ellipse Dot { get; } = dot;
+
+        public TextBlock Label { get; } = label;
+
+        public ProgressBar LevelBar { get; } = levelBar;
+
+        public string LastLabelText { get; set; } = string.Empty;
+
+        public bool? LastIsSpeaking { get; set; }
+
+        public bool? LastIsMuted { get; set; }
+
+        public double LastLevelPercent { get; set; } = -1;
     }
 }

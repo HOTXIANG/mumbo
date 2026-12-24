@@ -140,7 +140,8 @@ public sealed record ParticipantState(
     bool IsSpeaking,
     bool IsMuted,
     bool IsDeafened,
-    bool IsLocal);
+    bool IsLocal,
+    float AudioLevel = 0f);
 
 /// <summary>Voice transmission mode.</summary>
 public enum TransmitMode
