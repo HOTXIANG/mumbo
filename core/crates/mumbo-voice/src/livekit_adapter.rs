@@ -11,36 +11,46 @@
 //!   -> update `ParticipantState::is_speaking` and `ParticipantState::audio_level`.
 //! - `RoomEvent::TrackMuted` / `RoomEvent::TrackUnmuted` (audio tracks only)
 //!   -> update `ParticipantState::is_muted`.
+//! - `RoomEvent::TrackSubscribed` / `RoomEvent::TrackUnsubscribed` (remote audio tracks)
+//!   -> lazily enable platform speaker playout (`PlatformAudio`), start/stop a
+//!      bounded per-track `NativeAudioStream` task, and honor deafen gating.
+//! - `RoomEvent::ParticipantDisconnected` / `RoomEvent::Disconnected`
+//!   -> cancel and drop affected per-track remote audio playback tasks and clear state.
 //! - `RoomEvent::Reconnecting`
 //!   -> transition [`VoiceConnectionState`] to `Reconnecting { attempt, delay_ms }`
 //!      using [`ReconnectPolicy::delay_for_attempt`].
 //! - `RoomEvent::Reconnected`
 //!   -> transition [`VoiceConnectionState`] back to `Connected`.
-//! - `RoomEvent::Disconnected`
-//!   -> clear roster/QoS and transition to `Disconnected`.
 //! - Fast channel switch (`VoiceTransport::fast_switch_channel`)
 //!   -> invoke `local_participant().perform_rpc(...)` with method
 //!      [`LiveKitAdapterConfig::fast_switch_rpc_method`].
 //!
-//! ## Microphone Lifecycle
+//! ## Audio Device Lifecycle
 //!
-//! Microphone capture (`PlatformAudio`) is **never** initialized on cold start,
-//! handle creation, or before a room connection succeeds. Audio capture is
-//! started lazily only when transmitting is enabled inside a connected room.
+//! `PlatformAudio` is **never** initialized on cold start, handle creation, or
+//! before a room connection succeeds. Playout is acquired lazily when a remote
+//! audio track is subscribed (so WebRTC switches its `AdmProxy` from synthetic
+//! mode to the OS playout device: WASAPI on Windows, PulseAudio/ALSA on Linux,
+//! CoreAudio on macOS). Microphone capture (`start_recording`) is started lazily
+//! only when transmitting is enabled inside a connected room.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::future::poll_fn;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use livekit::prelude::{
     AudioProcessingOptions, LocalAudioTrack, LocalTrack, LocalTrackPublication, Participant,
-    PerformRpcData, PlatformAudio, Room, RoomEvent, RoomOptions, TrackKind, TrackPublishOptions,
-    TrackSource,
+    PerformRpcData, PlatformAudio, RemoteAudioTrack, RemoteTrack, Room, RoomEvent, RoomOptions,
+    TrackKind, TrackPublishOptions, TrackSource,
 };
+use livekit::webrtc::audio_stream::native::{NativeAudioStream, NativeAudioStreamOptions};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::{Handle, Runtime};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio_stream::Stream;
 
 use crate::{
     AudioQoSStats, ParticipantState, ReconnectPolicy, VoiceConnectionState, VoiceError,
@@ -201,15 +211,276 @@ impl SharedRoomState {
     }
 }
 
+const REMOTE_AUDIO_SAMPLE_RATE_HZ: i32 = 48_000;
+const REMOTE_AUDIO_CHANNELS: i32 = 1;
+const REMOTE_AUDIO_QUEUE_FRAMES: usize = 16;
+
+/// Control handle for a subscribed remote audio track, abstracted for offline testing.
+trait RemoteAudioTrackControl: Send + Sync {
+    fn set_enabled(&self, enabled: bool);
+}
+
+impl RemoteAudioTrackControl for RemoteAudioTrack {
+    fn set_enabled(&self, enabled: bool) {
+        if enabled {
+            self.enable();
+        } else {
+            self.disable();
+        }
+    }
+}
+
+struct RemoteAudioEntry {
+    participant_identity: String,
+    track: Arc<dyn RemoteAudioTrackControl>,
+    cancel_tx: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl RemoteAudioEntry {
+    fn stop(self, disable_track: bool) {
+        if disable_track {
+            self.track.set_enabled(false);
+        }
+        let _ = self.cancel_tx.send(true);
+        self.task.abort();
+    }
+}
+
+struct RemoteAudioRegistryInner {
+    active: bool,
+    entries: HashMap<String, RemoteAudioEntry>,
+}
+
+/// Manages per-track remote audio playback tasks and linearizable deafen gating.
+///
+/// Lock ordering (strictly acyclic, never held across `.await`):
+/// - `track_enable_mu` -> `inner`
+/// - `inner` never acquires `track_enable_mu`
+/// - Neither lock ever acquires `SharedRoomState` or `platform_audio`
+struct RemoteAudioRegistry {
+    deafened: Arc<AtomicBool>,
+    track_enable_mu: Mutex<()>,
+    frames_processed: Arc<AtomicU64>,
+    inner: Mutex<RemoteAudioRegistryInner>,
+}
+
+impl RemoteAudioRegistry {
+    fn new() -> Self {
+        Self {
+            deafened: Arc::new(AtomicBool::new(false)),
+            track_enable_mu: Mutex::new(()),
+            frames_processed: Arc::new(AtomicU64::new(0)),
+            inner: Mutex::new(RemoteAudioRegistryInner {
+                active: false,
+                entries: HashMap::new(),
+            }),
+        }
+    }
+
+    fn reset_for_session(&self, deafened: bool) {
+        let stale = {
+            let _gate = self.track_enable_mu.lock().ok();
+            self.deafened.store(deafened, Ordering::Release);
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            inner.active = true;
+            inner
+                .entries
+                .drain()
+                .map(|(_, entry)| entry)
+                .collect::<Vec<_>>()
+        };
+        for entry in stale {
+            entry.stop(true);
+        }
+    }
+
+    fn subscribe_track<F>(
+        &self,
+        track_sid: String,
+        participant_identity: String,
+        track: Arc<dyn RemoteAudioTrackControl>,
+        spawn_task: F,
+    ) -> bool
+    where
+        F: FnOnce(watch::Receiver<bool>, Arc<AtomicBool>, Arc<AtomicU64>) -> JoinHandle<()>,
+    {
+        let is_active = self.inner.lock().map(|inner| inner.active).unwrap_or(false);
+        if !is_active {
+            return false;
+        }
+
+        // Apply initial deafen state before attaching/spawning the playback task.
+        if let Ok(_gate) = self.track_enable_mu.lock() {
+            track.set_enabled(!self.deafened.load(Ordering::Acquire));
+        }
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let task = spawn_task(
+            cancel_rx,
+            Arc::clone(&self.deafened),
+            Arc::clone(&self.frames_processed),
+        );
+
+        let entry = RemoteAudioEntry {
+            participant_identity,
+            track: Arc::clone(&track),
+            cancel_tx,
+            task,
+        };
+
+        let (accepted, replaced) = match self.inner.lock() {
+            Ok(mut inner) => {
+                if !inner.active {
+                    (false, Some(entry))
+                } else {
+                    (true, inner.entries.insert(track_sid.clone(), entry))
+                }
+            }
+            Err(_) => (false, Some(entry)),
+        };
+
+        if let Some(old_or_rejected) = replaced {
+            // Do not disable the underlying track when replacing a duplicate TrackSid,
+            // since `old` and `new` may refer to the same WebRTC RemoteAudioTrack.
+            old_or_rejected.stop(!accepted);
+        }
+
+        if !accepted {
+            return false;
+        }
+
+        // Re-sync track enablement under `track_enable_mu` to linearize with any
+        // concurrent `set_deafened` call that occurred during registration.
+        if let Ok(_gate) = self.track_enable_mu.lock() {
+            let still_present = self
+                .inner
+                .lock()
+                .map(|inner| {
+                    inner.active
+                        && inner
+                            .entries
+                            .get(&track_sid)
+                            .map(|entry| Arc::ptr_eq(&entry.track, &track))
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if still_present {
+                track.set_enabled(!self.deafened.load(Ordering::Acquire));
+            }
+        }
+        true
+    }
+
+    fn unsubscribe_track(&self, track_sid: &str) -> bool {
+        let removed = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|mut inner| inner.entries.remove(track_sid));
+        if let Some(entry) = removed {
+            entry.stop(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove_participant_tracks(&self, participant_identity: &str) -> usize {
+        let removed = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return 0;
+            };
+            let sids: Vec<String> = inner
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry.participant_identity == participant_identity)
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            let mut entries = Vec::with_capacity(sids.len());
+            for sid in sids {
+                if let Some(entry) = inner.entries.remove(&sid) {
+                    entries.push(entry);
+                }
+            }
+            entries
+        };
+        let count = removed.len();
+        for entry in removed {
+            entry.stop(true);
+        }
+        count
+    }
+
+    fn clear_all(&self, deactivate: bool) -> usize {
+        let removed = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return 0;
+            };
+            if deactivate {
+                inner.active = false;
+            }
+            inner
+                .entries
+                .drain()
+                .map(|(_, entry)| entry)
+                .collect::<Vec<_>>()
+        };
+        let count = removed.len();
+        for entry in removed {
+            entry.stop(true);
+        }
+        count
+    }
+
+    fn set_deafened(&self, deafened: bool) {
+        let Ok(_gate) = self.track_enable_mu.lock() else {
+            return;
+        };
+        self.deafened.store(deafened, Ordering::Release);
+        let tracks: Vec<Arc<dyn RemoteAudioTrackControl>> = self
+            .inner
+            .lock()
+            .map(|inner| {
+                inner
+                    .entries
+                    .values()
+                    .map(|e| Arc::clone(&e.track))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for track in tracks {
+            track.set_enabled(!deafened);
+        }
+    }
+
+    #[cfg(test)]
+    fn active_track_count(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|inner| inner.entries.len())
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn frames_processed(&self) -> u64 {
+        self.frames_processed.load(Ordering::Acquire)
+    }
+}
+
 /// Real LiveKit Rust SDK voice transport adapter backed by `livekit::Room`.
 pub struct LiveKitVoiceAdapter {
     config: LiveKitAdapterConfig,
     shared: Arc<Mutex<SharedRoomState>>,
+    session_active: Arc<AtomicBool>,
+    remote_audio: Arc<RemoteAudioRegistry>,
     runtime_handle: Option<Handle>,
     owned_runtime: Option<Runtime>,
     room: Option<Arc<Room>>,
     event_task: Option<JoinHandle<()>>,
-    platform_audio: Option<PlatformAudio>,
+    platform_audio: Arc<Mutex<Option<PlatformAudio>>>,
     local_audio_pub: Option<LocalTrackPublication>,
 }
 
@@ -223,16 +494,18 @@ impl LiveKitVoiceAdapter {
     /// Creates a disconnected adapter using the supplied configuration.
     ///
     /// Does not start a Tokio runtime, connect to LiveKit, or open any
-    /// microphone device.
+    /// audio device.
     pub fn new(config: LiveKitAdapterConfig) -> Self {
         Self {
             config,
             shared: Arc::new(Mutex::new(SharedRoomState::new(ReconnectPolicy::default()))),
+            session_active: Arc::new(AtomicBool::new(false)),
+            remote_audio: Arc::new(RemoteAudioRegistry::new()),
             runtime_handle: None,
             owned_runtime: None,
             room: None,
             event_task: None,
-            platform_audio: None,
+            platform_audio: Arc::new(Mutex::new(None)),
             local_audio_pub: None,
         }
     }
@@ -361,7 +634,10 @@ impl LiveKitVoiceAdapter {
 
         let room = Arc::new(room);
 
-        // Seed participant roster from the joined room snapshot.
+        let mut initial_remote_audio = Vec::new();
+
+        // Seed participant roster and already-subscribed remote audio tracks
+        // from the joined room snapshot.
         {
             let mut shared = self
                 .shared
@@ -388,16 +664,26 @@ impl LiveKitVoiceAdapter {
                 audio_level: 0.0,
             });
             for (_, remote) in room.remote_participants() {
+                let remote_id = remote.identity().0;
                 shared.upsert_participant(ParticipantState {
-                    identity: remote.identity().0,
+                    identity: remote_id.clone(),
                     display_name: remote.name(),
                     is_muted: false,
                     is_speaking: remote.is_speaking(),
                     is_deafened: false,
                     audio_level: remote.audio_level(),
                 });
+                for (sid, publication) in remote.track_publications() {
+                    if let Some(RemoteTrack::Audio(audio_track)) = publication.track() {
+                        initial_remote_audio.push((
+                            sid.to_string(),
+                            remote_id.clone(),
+                            audio_track,
+                        ));
+                    }
+                }
             }
-            shared.options = options;
+            shared.options = options.clone();
             shared.active_join = Some(params);
             shared.qos = Some(AudioQoSStats::default());
             shared.reconnect_attempt = 0;
@@ -405,16 +691,40 @@ impl LiveKitVoiceAdapter {
             shared.state = VoiceConnectionState::Connected;
         }
 
+        self.session_active.store(true, Ordering::Release);
+        self.remote_audio.reset_for_session(options.deafened);
+
+        for (track_sid, participant_id, audio_track) in initial_remote_audio {
+            subscribe_livekit_audio_track(
+                track_sid,
+                participant_id,
+                audio_track,
+                &self.shared,
+                &self.session_active,
+                &self.platform_audio,
+                &self.remote_audio,
+            );
+        }
+
         let shared_for_task = Arc::clone(&self.shared);
-        let event_task = tokio::spawn(run_room_event_loop(events, shared_for_task));
+        let session_active_for_task = Arc::clone(&self.session_active);
+        let platform_audio_for_task = Arc::clone(&self.platform_audio);
+        let remote_audio_for_task = Arc::clone(&self.remote_audio);
+        let event_task = tokio::spawn(run_room_event_loop(
+            events,
+            shared_for_task,
+            session_active_for_task,
+            platform_audio_for_task,
+            remote_audio_for_task,
+        ));
 
         self.room = Some(room);
         self.event_task = Some(event_task);
         Ok(())
     }
 
-    /// Disconnects from the active LiveKit room and releases microphone capture
-    /// if it was lazily started.
+    /// Disconnects from the active LiveKit room and releases audio playback and
+    /// microphone capture resources.
     pub async fn disconnect_async(&mut self) -> Result<(), VoiceError> {
         let is_disconnected = self
             .shared
@@ -425,11 +735,11 @@ impl LiveKitVoiceAdapter {
             return Err(VoiceError::NotConnected);
         }
 
+        self.session_active.store(false, Ordering::Release);
+        let _ = self.remote_audio.clear_all(true);
+
         // Stop recording and drop local audio resources before closing the room.
-        if let Some(audio) = self.platform_audio.take() {
-            let _ = audio.stop_recording();
-            drop(audio);
-        }
+        take_and_stop_platform_audio(&self.platform_audio);
 
         if let Some(pub_track) = self.local_audio_pub.take() {
             if let Some(room) = &self.room {
@@ -442,6 +752,7 @@ impl LiveKitVoiceAdapter {
 
         if let Some(task) = self.event_task.take() {
             task.abort();
+            let _ = task.await;
         }
 
         if let Some(room) = self.room.take() {
@@ -481,7 +792,7 @@ impl LiveKitVoiceAdapter {
             if let Some(pub_track) = &self.local_audio_pub {
                 pub_track.unmute();
             }
-            if let Some(audio) = &self.platform_audio {
+            if let Some(audio) = clone_platform_audio(&self.platform_audio) {
                 audio
                     .start_recording()
                     .map_err(|e| VoiceError::Transport(format!("start_recording failed: {e}")))?;
@@ -490,9 +801,7 @@ impl LiveKitVoiceAdapter {
             if let Some(pub_track) = &self.local_audio_pub {
                 pub_track.mute();
             }
-            if let Some(audio) = &self.platform_audio {
-                let _ = audio.stop_recording();
-            }
+            stop_platform_audio_recording(&self.platform_audio);
         }
 
         if let Ok(mut shared) = self.shared.lock() {
@@ -515,22 +824,14 @@ impl LiveKitVoiceAdapter {
         if self.local_audio_pub.is_some() {
             return Ok(());
         }
-        let audio = match self.platform_audio.clone() {
-            Some(existing) => existing,
-            None => {
-                let created = PlatformAudio::new().map_err(|e| {
-                    VoiceError::Transport(format!("PlatformAudio::new failed: {e}"))
-                })?;
-                let _ = created.configure_audio_processing(AudioProcessingOptions {
-                    echo_cancellation: options.echo_cancellation,
-                    noise_suppression: options.noise_suppression,
-                    auto_gain_control: options.auto_gain_control,
-                    prefer_hardware_processing: false,
-                });
-                self.platform_audio = Some(created.clone());
-                created
-            }
-        };
+        let audio =
+            get_or_init_platform_audio(&self.platform_audio, &self.session_active, Some(options))?;
+        let _ = audio.configure_audio_processing(AudioProcessingOptions {
+            echo_cancellation: options.echo_cancellation,
+            noise_suppression: options.noise_suppression,
+            auto_gain_control: options.auto_gain_control,
+            prefer_hardware_processing: false,
+        });
 
         let track = LocalAudioTrack::create_audio_track("microphone", audio.rtc_source());
         let publish_options = TrackPublishOptions {
@@ -598,10 +899,9 @@ impl LiveKitVoiceAdapter {
 
 impl Drop for LiveKitVoiceAdapter {
     fn drop(&mut self) {
-        if let Some(audio) = self.platform_audio.take() {
-            let _ = audio.stop_recording();
-            drop(audio);
-        }
+        self.session_active.store(false, Ordering::Release);
+        let _ = self.remote_audio.clear_all(true);
+        take_and_stop_platform_audio(&self.platform_audio);
         if let Some(task) = self.event_task.take() {
             task.abort();
         }
@@ -611,24 +911,169 @@ impl Drop for LiveKitVoiceAdapter {
                 .as_ref()
                 .or_else(|| self.owned_runtime.as_ref().map(Runtime::handle))
             {
-                let _ = handle.spawn(async move {
+                drop(handle.spawn(async move {
                     let _ = room.close().await;
-                });
+                }));
             }
         }
     }
 }
 
+fn clone_platform_audio(slot: &Arc<Mutex<Option<PlatformAudio>>>) -> Option<PlatformAudio> {
+    slot.lock().ok().and_then(|guard| guard.clone())
+}
+
+fn stop_platform_audio_recording(slot: &Arc<Mutex<Option<PlatformAudio>>>) {
+    if let Some(audio) = clone_platform_audio(slot) {
+        let _ = audio.stop_recording();
+    }
+}
+
+fn take_and_stop_platform_audio(slot: &Arc<Mutex<Option<PlatformAudio>>>) {
+    let taken = slot.lock().ok().and_then(|mut guard| guard.take());
+    if let Some(audio) = taken {
+        let _ = audio.stop_recording();
+        drop(audio);
+    }
+}
+
+fn get_or_init_platform_audio(
+    slot: &Arc<Mutex<Option<PlatformAudio>>>,
+    session_active: &AtomicBool,
+    options: Option<&VoiceMediaOptions>,
+) -> Result<PlatformAudio, VoiceError> {
+    if !session_active.load(Ordering::Acquire) {
+        return Err(VoiceError::NotConnected);
+    }
+    if let Some(existing) = clone_platform_audio(slot) {
+        return Ok(existing);
+    }
+
+    let created = PlatformAudio::new()
+        .map_err(|e| VoiceError::Transport(format!("PlatformAudio::new failed: {e}")))?;
+    if let Some(opts) = options {
+        let _ = created.configure_audio_processing(AudioProcessingOptions {
+            echo_cancellation: opts.echo_cancellation,
+            noise_suppression: opts.noise_suppression,
+            auto_gain_control: opts.auto_gain_control,
+            prefer_hardware_processing: false,
+        });
+    }
+
+    let stored = match slot.lock() {
+        Ok(mut guard) => {
+            if !session_active.load(Ordering::Acquire) {
+                None
+            } else if let Some(existing) = guard.as_ref() {
+                Some(existing.clone())
+            } else {
+                *guard = Some(created.clone());
+                Some(created.clone())
+            }
+        }
+        Err(_) => None,
+    };
+
+    match stored {
+        Some(audio) => Ok(audio),
+        None => {
+            drop(created);
+            Err(VoiceError::NotConnected)
+        }
+    }
+}
+
+fn subscribe_livekit_audio_track(
+    track_sid: String,
+    participant_identity: String,
+    audio_track: RemoteAudioTrack,
+    shared: &Arc<Mutex<SharedRoomState>>,
+    session_active: &Arc<AtomicBool>,
+    platform_audio: &Arc<Mutex<Option<PlatformAudio>>>,
+    remote_audio: &Arc<RemoteAudioRegistry>,
+) {
+    if !session_active.load(Ordering::Acquire) {
+        return;
+    }
+
+    // Lazily acquire PlatformAudio so WebRTC's AdmProxy switches from synthetic
+    // mode to real OS speaker playout without enabling microphone recording.
+    let options = shared.lock().ok().map(|s| s.options.clone());
+    if let Err(_err) = get_or_init_platform_audio(platform_audio, session_active, options.as_ref())
+    {
+        // Headless environments without audio hardware still keep track
+        // subscription lifecycle and deafen gating intact.
+    }
+
+    let track_for_stream = audio_track.clone();
+    let track_control: Arc<dyn RemoteAudioTrackControl> = Arc::new(audio_track);
+    remote_audio.subscribe_track(
+        track_sid,
+        participant_identity,
+        track_control,
+        move |cancel_rx, deafened, frames_processed| {
+            let stream = NativeAudioStream::with_options(
+                track_for_stream.rtc_track(),
+                REMOTE_AUDIO_SAMPLE_RATE_HZ,
+                REMOTE_AUDIO_CHANNELS,
+                NativeAudioStreamOptions {
+                    queue_size_frames: Some(REMOTE_AUDIO_QUEUE_FRAMES),
+                },
+            );
+            tokio::spawn(run_remote_audio_stream_task(
+                stream,
+                cancel_rx,
+                deafened,
+                frames_processed,
+            ))
+        },
+    );
+}
+
+async fn run_remote_audio_stream_task(
+    mut stream: NativeAudioStream,
+    mut cancel_rx: watch::Receiver<bool>,
+    deafened: Arc<AtomicBool>,
+    frames_processed: Arc<AtomicU64>,
+) {
+    loop {
+        if *cancel_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
+                    break;
+                }
+            }
+            maybe_frame = poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)) => {
+                let Some(_frame) = maybe_frame else {
+                    break;
+                };
+                if deafened.load(Ordering::Acquire) {
+                    continue;
+                }
+                frames_processed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    stream.close();
+}
+
 async fn run_room_event_loop(
     mut events: mpsc::UnboundedReceiver<RoomEvent>,
     shared: Arc<Mutex<SharedRoomState>>,
+    session_active: Arc<AtomicBool>,
+    platform_audio: Arc<Mutex<Option<PlatformAudio>>>,
+    remote_audio: Arc<RemoteAudioRegistry>,
 ) {
     while let Some(event) = events.recv().await {
-        let Ok(mut state) = shared.lock() else {
-            break;
-        };
         match event {
             RoomEvent::ParticipantConnected(participant) => {
+                let Ok(mut state) = shared.lock() else {
+                    break;
+                };
                 state.upsert_participant(ParticipantState {
                     identity: participant.identity().0,
                     display_name: participant.name(),
@@ -639,9 +1084,41 @@ async fn run_room_event_loop(
                 });
             }
             RoomEvent::ParticipantDisconnected(participant) => {
-                state.remove_participant(&participant.identity().0);
+                let identity = participant.identity().0;
+                {
+                    let Ok(mut state) = shared.lock() else {
+                        break;
+                    };
+                    state.remove_participant(&identity);
+                }
+                let _ = remote_audio.remove_participant_tracks(&identity);
+            }
+            RoomEvent::TrackSubscribed {
+                track: RemoteTrack::Audio(audio_track),
+                publication,
+                participant,
+            } => {
+                subscribe_livekit_audio_track(
+                    publication.sid().to_string(),
+                    participant.identity().0,
+                    audio_track,
+                    &shared,
+                    &session_active,
+                    &platform_audio,
+                    &remote_audio,
+                );
+            }
+            RoomEvent::TrackUnsubscribed {
+                track: RemoteTrack::Audio(_),
+                publication,
+                ..
+            } => {
+                let _ = remote_audio.unsubscribe_track(&publication.sid().to_string());
             }
             RoomEvent::ActiveSpeakersChanged { speakers } => {
+                let Ok(mut state) = shared.lock() else {
+                    break;
+                };
                 let speaker_ids: HashSet<String> =
                     speakers.iter().map(|s| s.identity().0).collect();
                 for p in &mut state.participants {
@@ -658,6 +1135,9 @@ async fn run_room_event_loop(
                 participant,
                 publication,
             } if publication.kind() == TrackKind::Audio => {
+                let Ok(mut state) = shared.lock() else {
+                    break;
+                };
                 let id = participant_identity(&participant);
                 if let Some(p) = state.participants.iter_mut().find(|p| p.identity == id) {
                     p.is_muted = true;
@@ -669,22 +1149,36 @@ async fn run_room_event_loop(
                 participant,
                 publication,
             } if publication.kind() == TrackKind::Audio => {
+                let Ok(mut state) = shared.lock() else {
+                    break;
+                };
                 let id = participant_identity(&participant);
                 if let Some(p) = state.participants.iter_mut().find(|p| p.identity == id) {
                     p.is_muted = false;
                 }
             }
             RoomEvent::Reconnecting => {
+                let Ok(mut state) = shared.lock() else {
+                    break;
+                };
                 let attempt = state.reconnect_attempt;
                 state.reconnect_attempt = state.reconnect_attempt.saturating_add(1);
                 let _ = state.apply_reconnecting(attempt, 0.0);
             }
             RoomEvent::Reconnected => {
+                let Ok(mut state) = shared.lock() else {
+                    break;
+                };
                 state.reconnect_attempt = 0;
                 state.state = VoiceConnectionState::Connected;
             }
             RoomEvent::Disconnected { .. } => {
-                state.clear_session();
+                session_active.store(false, Ordering::Release);
+                let _ = remote_audio.clear_all(true);
+                take_and_stop_platform_audio(&platform_audio);
+                if let Ok(mut state) = shared.lock() {
+                    state.clear_session();
+                }
                 break;
             }
             _ => {}
@@ -741,9 +1235,7 @@ impl VoiceTransport for LiveKitVoiceAdapter {
             }
         }
         if muted {
-            if let Some(audio) = &self.platform_audio {
-                let _ = audio.stop_recording();
-            }
+            stop_platform_audio_recording(&self.platform_audio);
         }
         Ok(())
     }
@@ -764,13 +1256,12 @@ impl VoiceTransport for LiveKitVoiceAdapter {
             }
             shared.sync_local_participant();
         }
+        self.remote_audio.set_deafened(deafened);
         if deafened {
             if let Some(pub_track) = &self.local_audio_pub {
                 pub_track.mute();
             }
-            if let Some(audio) = &self.platform_audio {
-                let _ = audio.stop_recording();
-            }
+            stop_platform_audio_recording(&self.platform_audio);
         }
         Ok(())
     }
@@ -880,7 +1371,8 @@ mod tests {
         assert_eq!(adapter.disconnect(), Err(VoiceError::NotConnected));
         assert_eq!(adapter.on_reconnected(), Err(VoiceError::NotConnected));
         assert!(!adapter.is_transmitting());
-        assert!(adapter.platform_audio.is_none());
+        assert!(clone_platform_audio(&adapter.platform_audio).is_none());
+        assert_eq!(adapter.remote_audio.active_track_count(), 0);
 
         assert_eq!(
             adapter.on_reconnecting(0, 0.0),
@@ -905,5 +1397,293 @@ mod tests {
             adapter.state(),
             VoiceConnectionState::Failed { .. }
         ));
+    }
+
+    struct FakeRemoteTrack {
+        enabled: AtomicBool,
+    }
+
+    impl FakeRemoteTrack {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                enabled: AtomicBool::new(true),
+            })
+        }
+
+        fn is_enabled(&self) -> bool {
+            self.enabled.load(Ordering::Acquire)
+        }
+    }
+
+    impl RemoteAudioTrackControl for FakeRemoteTrack {
+        fn set_enabled(&self, enabled: bool) {
+            self.enabled.store(enabled, Ordering::Release);
+        }
+    }
+
+    struct DropFlagGuard(Arc<AtomicBool>);
+
+    impl Drop for DropFlagGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    fn spawn_fake_pump(
+        mut frame_rx: mpsc::UnboundedReceiver<i16>,
+        dropped: Arc<AtomicBool>,
+    ) -> impl FnOnce(watch::Receiver<bool>, Arc<AtomicBool>, Arc<AtomicU64>) -> JoinHandle<()> {
+        move |mut cancel_rx, deafened, frames_processed| {
+            let guard = DropFlagGuard(dropped);
+            tokio::spawn(async move {
+                let _guard = guard;
+                loop {
+                    if *cancel_rx.borrow() {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        changed = cancel_rx.changed() => {
+                            if changed.is_err() || *cancel_rx.borrow() {
+                                break;
+                            }
+                        }
+                        frame = frame_rx.recv() => {
+                            let Some(_sample) = frame else {
+                                break;
+                            };
+                            if deafened.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            frames_processed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_audio_subscribe_deafen_unsubscribe_and_cleanup() {
+        let registry = Arc::new(RemoteAudioRegistry::new());
+        // Inactive session rejects subscriptions cleanly without spawning tasks.
+        let rejected_track = FakeRemoteTrack::new();
+        let (_, rejected_rx) = mpsc::unbounded_channel();
+        let rejected_dropped = Arc::new(AtomicBool::new(false));
+        assert!(!registry.subscribe_track(
+            "TR_inactive".to_string(),
+            "bob".to_string(),
+            rejected_track,
+            spawn_fake_pump(rejected_rx, Arc::clone(&rejected_dropped)),
+        ));
+        assert_eq!(registry.active_track_count(), 0);
+        assert!(!rejected_dropped.load(Ordering::Acquire));
+
+        registry.reset_for_session(false);
+
+        let track_bob_1 = FakeRemoteTrack::new();
+        let (tx_bob_1, rx_bob_1) = mpsc::unbounded_channel();
+        let dropped_bob_1 = Arc::new(AtomicBool::new(false));
+        assert!(registry.subscribe_track(
+            "TR_bob_1".to_string(),
+            "bob".to_string(),
+            Arc::clone(&track_bob_1) as Arc<dyn RemoteAudioTrackControl>,
+            spawn_fake_pump(rx_bob_1, Arc::clone(&dropped_bob_1)),
+        ));
+        assert!(track_bob_1.is_enabled());
+        assert_eq!(registry.active_track_count(), 1);
+
+        tx_bob_1.send(42).expect("send frame");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(registry.frames_processed(), 1);
+
+        // Deafen silences all active tracks and suppresses incoming frames.
+        registry.set_deafened(true);
+        assert!(!track_bob_1.is_enabled());
+        tx_bob_1.send(99).expect("send suppressed frame");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(registry.frames_processed(), 1);
+
+        // New track subscribed while deafened starts disabled and drops frames.
+        let track_carol = FakeRemoteTrack::new();
+        let (tx_carol, rx_carol) = mpsc::unbounded_channel();
+        let dropped_carol = Arc::new(AtomicBool::new(false));
+        assert!(registry.subscribe_track(
+            "TR_carol".to_string(),
+            "carol".to_string(),
+            Arc::clone(&track_carol) as Arc<dyn RemoteAudioTrackControl>,
+            spawn_fake_pump(rx_carol, Arc::clone(&dropped_carol)),
+        ));
+        assert!(!track_carol.is_enabled());
+        tx_carol.send(7).expect("send suppressed carol frame");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(registry.frames_processed(), 1);
+
+        // Undeafen resumes all still-subscribed tracks.
+        registry.set_deafened(false);
+        assert!(track_bob_1.is_enabled());
+        assert!(track_carol.is_enabled());
+        tx_carol.send(8).expect("send resumed carol frame");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(registry.frames_processed(), 2);
+
+        // Duplicate TrackSid replaces and drops old task without leaking.
+        let track_bob_1_new = FakeRemoteTrack::new();
+        let (_tx_bob_1_new, rx_bob_1_new) = mpsc::unbounded_channel();
+        let dropped_bob_1_new = Arc::new(AtomicBool::new(false));
+        assert!(registry.subscribe_track(
+            "TR_bob_1".to_string(),
+            "bob".to_string(),
+            Arc::clone(&track_bob_1_new) as Arc<dyn RemoteAudioTrackControl>,
+            spawn_fake_pump(rx_bob_1_new, Arc::clone(&dropped_bob_1_new)),
+        ));
+        assert_eq!(registry.active_track_count(), 2);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(dropped_bob_1.load(Ordering::Acquire));
+        assert!(!dropped_bob_1_new.load(Ordering::Acquire));
+
+        // Add a second track for bob, then remove all bob tracks on ParticipantDisconnected.
+        let track_bob_2 = FakeRemoteTrack::new();
+        let (_tx_bob_2, rx_bob_2) = mpsc::unbounded_channel();
+        let dropped_bob_2 = Arc::new(AtomicBool::new(false));
+        assert!(registry.subscribe_track(
+            "TR_bob_2".to_string(),
+            "bob".to_string(),
+            Arc::clone(&track_bob_2) as Arc<dyn RemoteAudioTrackControl>,
+            spawn_fake_pump(rx_bob_2, Arc::clone(&dropped_bob_2)),
+        ));
+        assert_eq!(registry.active_track_count(), 3);
+        assert_eq!(registry.remove_participant_tracks("bob"), 2);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!track_bob_1_new.is_enabled());
+        assert!(!track_bob_2.is_enabled());
+        assert!(dropped_bob_1_new.load(Ordering::Acquire));
+        assert!(dropped_bob_2.load(Ordering::Acquire));
+        assert!(track_carol.is_enabled());
+        assert!(!dropped_carol.load(Ordering::Acquire));
+        assert_eq!(registry.active_track_count(), 1);
+
+        // Unsubscribe carol cleanly.
+        assert!(registry.unsubscribe_track("TR_carol"));
+        assert!(!registry.unsubscribe_track("TR_carol"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!track_carol.is_enabled());
+        assert!(dropped_carol.load(Ordering::Acquire));
+        assert_eq!(registry.active_track_count(), 0);
+
+        // Disconnected clears remaining tracks and rejects new subscriptions.
+        let track_eve = FakeRemoteTrack::new();
+        let (_tx_eve, rx_eve) = mpsc::unbounded_channel();
+        let dropped_eve = Arc::new(AtomicBool::new(false));
+        assert!(registry.subscribe_track(
+            "TR_eve".to_string(),
+            "eve".to_string(),
+            Arc::clone(&track_eve) as Arc<dyn RemoteAudioTrackControl>,
+            spawn_fake_pump(rx_eve, Arc::clone(&dropped_eve)),
+        ));
+        assert_eq!(registry.clear_all(true), 1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!track_eve.is_enabled());
+        assert!(dropped_eve.load(Ordering::Acquire));
+        assert_eq!(registry.active_track_count(), 0);
+        let track_post = FakeRemoteTrack::new();
+        let (_tx_post, rx_post) = mpsc::unbounded_channel();
+        assert!(!registry.subscribe_track(
+            "TR_post".to_string(),
+            "eve".to_string(),
+            track_post,
+            spawn_fake_pump(rx_post, Arc::new(AtomicBool::new(false))),
+        ));
+    }
+
+    #[tokio::test]
+    async fn remote_audio_concurrent_deafen_disconnect_and_drop_cleanup() {
+        let registry = Arc::new(RemoteAudioRegistry::new());
+        registry.reset_for_session(false);
+
+        let mut handles = Vec::new();
+        let mut dropped_flags = Vec::new();
+        for i in 0..16usize {
+            let reg = Arc::clone(&registry);
+            let dropped = Arc::new(AtomicBool::new(false));
+            dropped_flags.push(Arc::clone(&dropped));
+            handles.push(tokio::spawn(async move {
+                let sid = format!("TR_{i}");
+                let pid = format!("user_{}", i % 3);
+                let track = FakeRemoteTrack::new();
+                let (tx, rx) = mpsc::unbounded_channel();
+                let _ = reg.subscribe_track(
+                    sid.clone(),
+                    pid,
+                    Arc::clone(&track) as Arc<dyn RemoteAudioTrackControl>,
+                    spawn_fake_pump(rx, dropped),
+                );
+                let _ = tx.send(i as i16);
+                reg.set_deafened(i % 2 == 0);
+                tokio::task::yield_now().await;
+                let _ = reg.unsubscribe_track(&sid);
+            }));
+        }
+
+        for handle in handles {
+            handle.await.expect("concurrent task must not panic");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(registry.active_track_count(), 0);
+        assert!(dropped_flags.iter().all(|f| f.load(Ordering::Acquire)));
+
+        // VoiceTransport::set_deafened and disconnect_async drive remote audio gating/cleanup.
+        let mut adapter = LiveKitVoiceAdapter::default();
+        if let Ok(mut shared) = adapter.shared.lock() {
+            shared.state = VoiceConnectionState::Connected;
+        }
+        adapter.session_active.store(true, Ordering::Release);
+        adapter.remote_audio.reset_for_session(false);
+        let track_disc = FakeRemoteTrack::new();
+        let (_tx_disc, rx_disc) = mpsc::unbounded_channel();
+        let dropped_disc = Arc::new(AtomicBool::new(false));
+        let remote_audio_ref = Arc::clone(&adapter.remote_audio);
+        assert!(adapter.remote_audio.subscribe_track(
+            "TR_disc".to_string(),
+            "frank".to_string(),
+            Arc::clone(&track_disc) as Arc<dyn RemoteAudioTrackControl>,
+            spawn_fake_pump(rx_disc, Arc::clone(&dropped_disc)),
+        ));
+        adapter.set_deafened(true).expect("deafen succeeds");
+        assert!(!track_disc.is_enabled());
+        assert!(adapter.media_options().deafened);
+        assert!(adapter.media_options().muted);
+        adapter.set_deafened(false).expect("undeafen succeeds");
+        assert!(track_disc.is_enabled());
+        assert!(!adapter.media_options().deafened);
+        adapter
+            .disconnect_async()
+            .await
+            .expect("disconnect succeeds");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(remote_audio_ref.active_track_count(), 0);
+        assert!(!track_disc.is_enabled());
+        assert!(dropped_disc.load(Ordering::Acquire));
+
+        // Adapter Drop cleanly deactivates and drains active tracks.
+        let adapter = LiveKitVoiceAdapter::default();
+        adapter.session_active.store(true, Ordering::Release);
+        adapter.remote_audio.reset_for_session(false);
+        let track = FakeRemoteTrack::new();
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let remote_audio_ref = Arc::clone(&adapter.remote_audio);
+        assert!(adapter.remote_audio.subscribe_track(
+            "TR_drop".to_string(),
+            "dave".to_string(),
+            Arc::clone(&track) as Arc<dyn RemoteAudioTrackControl>,
+            spawn_fake_pump(rx, Arc::clone(&dropped)),
+        ));
+        assert_eq!(remote_audio_ref.active_track_count(), 1);
+        drop(adapter);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(remote_audio_ref.active_track_count(), 0);
+        assert!(!track.is_enabled());
+        assert!(dropped.load(Ordering::Acquire));
     }
 }
