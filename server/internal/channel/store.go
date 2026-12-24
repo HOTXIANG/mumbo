@@ -78,12 +78,15 @@ func NormalizeE2EEPolicy(enabled bool, mode E2EEMode) (bool, E2EEMode, error) {
 
 // Channel represents a node in Mumbo's hierarchical channel tree.
 type Channel struct {
-	ID               string       `json:"id"`
-	ParentID         *string      `json:"parent_id"`
-	Name             string       `json:"name"`
-	Description      string       `json:"description"`
-	Position         int          `json:"position"`
-	MaxUsers         int          `json:"max_users"`
+	ID               string  `json:"id"`
+	ParentID         *string `json:"parent_id"`
+	Name             string  `json:"name"`
+	Description      string  `json:"description"`
+	Position         int     `json:"position"`
+	MaxUsers         int     `json:"max_users"`
+	Temporary        bool    `json:"temporary"`
+	HasPassword      bool    `json:"has_password"`
+	passwordHash     string
 	AudioProfile     AudioProfile `json:"audio_profile,omitempty"`
 	AllowScreenShare bool         `json:"allow_screen_share"`
 	AllowVideo       bool         `json:"allow_video"`
@@ -105,6 +108,8 @@ type CreateRequest struct {
 	Description      string   `json:"description"`
 	Position         int      `json:"position"`
 	MaxUsers         int      `json:"max_users"`
+	Temporary        bool     `json:"temporary,omitempty"`
+	Password         string   `json:"password,omitempty"`
 	AudioProfile     string   `json:"audio_profile,omitempty"`
 	AllowScreenShare bool     `json:"allow_screen_share,omitempty"`
 	AllowVideo       bool     `json:"allow_video,omitempty"`
@@ -113,13 +118,18 @@ type CreateRequest struct {
 }
 
 // UpdateRequest describes an atomic partial update to an existing channel.
-// Nil fields are left unchanged.
+// Nil fields are left unchanged. For password updates: omitted keeps the
+// existing password, "" or clear_password=true clears it, and a non-empty
+// string replaces it with a new salted hash.
 type UpdateRequest struct {
 	ParentID         *string `json:"parent_id,omitempty"`
 	Name             *string `json:"name,omitempty"`
 	Description      *string `json:"description,omitempty"`
 	Position         *int    `json:"position,omitempty"`
 	MaxUsers         *int    `json:"max_users,omitempty"`
+	Temporary        *bool   `json:"temporary,omitempty"`
+	Password         *string `json:"password,omitempty"`
+	ClearPassword    *bool   `json:"clear_password,omitempty"`
 	AudioProfile     *string `json:"audio_profile,omitempty"`
 	E2EEEnabled      *bool   `json:"e2ee_enabled,omitempty"`
 	AllowScreenShare *bool   `json:"allow_screen_share,omitempty"`
@@ -259,6 +269,7 @@ func NewPersistentStore(p Persistence) (*Store, error) {
 		}
 		cloned.E2EEEnabled = e2eeEnabled
 		cloned.E2EEMode = e2eeMode
+		cloned.HasPassword = cloned.passwordHash != ""
 		channels[id] = cloned
 	}
 
@@ -393,6 +404,13 @@ func (s *Store) Create(req CreateRequest) (Channel, error) {
 	if err != nil {
 		return Channel{}, err
 	}
+	var passwordHash string
+	if req.Password != "" {
+		passwordHash, err = hashPassword(req.Password)
+		if err != nil {
+			return Channel{}, err
+		}
+	}
 
 	s.mu.Lock()
 	if _, ok := s.channels[parentID]; !ok {
@@ -420,6 +438,9 @@ func (s *Store) Create(req CreateRequest) (Channel, error) {
 		Description:      description,
 		Position:         req.Position,
 		MaxUsers:         req.MaxUsers,
+		Temporary:        req.Temporary,
+		HasPassword:      passwordHash != "",
+		passwordHash:     passwordHash,
 		AudioProfile:     audioProfile,
 		AllowScreenShare: req.AllowScreenShare,
 		AllowVideo:       req.AllowVideo,
@@ -549,6 +570,31 @@ func (s *Store) Update(id string, req UpdateRequest) (Channel, error) {
 
 		if req.AllowVideo != nil && *req.AllowVideo != prev.AllowVideo {
 			next.AllowVideo = *req.AllowVideo
+			changed = true
+		}
+
+		if req.Temporary != nil && *req.Temporary != prev.Temporary {
+			next.Temporary = *req.Temporary
+			changed = true
+		}
+
+		clearPassword := req.ClearPassword != nil && *req.ClearPassword
+		if clearPassword && req.Password != nil && *req.Password != "" {
+			return fmt.Errorf("%w: cannot set password and clear_password simultaneously", ErrInvalidInput)
+		}
+		if clearPassword || (req.Password != nil && *req.Password == "") {
+			if prev.passwordHash != "" || prev.HasPassword {
+				next.passwordHash = ""
+				next.HasPassword = false
+				changed = true
+			}
+		} else if req.Password != nil {
+			hashed, err := hashPassword(*req.Password)
+			if err != nil {
+				return err
+			}
+			next.passwordHash = hashed
+			next.HasPassword = true
 			changed = true
 		}
 

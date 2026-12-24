@@ -139,6 +139,18 @@ public struct MumboAPIClient: Sendable {
         try await send(method: "POST", path: "api/v1/channels", body: request)
     }
 
+    public func updateChannel(
+        id: String,
+        request: UpdateChannelRequest
+    ) async throws -> MumboChannel {
+        let encodedID = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        return try await send(
+            method: "PATCH",
+            path: "api/v1/channels/\(encodedID)",
+            body: request
+        )
+    }
+
     public func deleteChannel(id: String) async throws {
         let encodedID = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
         _ = try await perform(method: "DELETE", path: "api/v1/channels/\(encodedID)")
