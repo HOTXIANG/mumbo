@@ -18,6 +18,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
 	"github.com/HOTXIANG/mumbo/server/internal/adminui"
 	"github.com/HOTXIANG/mumbo/server/internal/api"
+	"github.com/HOTXIANG/mumbo/server/internal/attachments"
 	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
@@ -139,6 +140,27 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		logger.Info("avatar file storage disabled; using in-memory storage", "max_bytes", cfg.AvatarMaxBytes)
 	}
 
+	var attachmentStore attachments.Store
+	attachmentDir := strings.TrimSpace(cfg.AttachmentDir)
+	if attachmentDir == "" && cfg.DataPath != "" {
+		attachmentDir = filepath.Join(filepath.Dir(cfg.DataPath), "attachments")
+	}
+	attachmentOpts := attachments.StoreOptions{
+		OrphanTTL:    cfg.AttachmentOrphanTTL,
+		RetentionTTL: cfg.AttachmentRetentionTTL,
+	}
+	if attachmentDir != "" {
+		diskAttachments, err := attachments.NewLocalDiskStore(attachmentDir, attachmentOpts)
+		if err != nil {
+			return err
+		}
+		attachmentStore = diskAttachments
+		logger.Info("attachment persistence enabled", "attachment_dir", attachmentDir)
+	} else {
+		attachmentStore = attachments.NewMemoryStore(attachmentOpts)
+		logger.Info("attachment persistence disabled; using in-memory store")
+	}
+
 	var policyStore policy.Store
 	if cfg.PolicyPath != "" {
 		policyStore, err = policy.NewFileStore(cfg.PolicyPath)
@@ -245,6 +267,24 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		logger.Info("temporary channel reaper disabled")
 	}
 
+	if cfg.AttachmentCleanupInterval > 0 {
+		attachmentCleaner := attachments.NewCleaner(attachmentStore, cfg.AttachmentCleanupInterval, logger)
+		cleanerCtx, cancelCleaner := context.WithCancel(ctx)
+		cleanerDone := make(chan struct{})
+		go func() {
+			defer close(cleanerDone)
+			attachmentCleaner.Run(cleanerCtx)
+		}()
+		defer func() {
+			cancelCleaner()
+			<-cleanerDone
+		}()
+		logger.Info("attachment orphan cleaner enabled",
+			"interval", cfg.AttachmentCleanupInterval.String(),
+			"orphan_ttl", cfg.AttachmentOrphanTTL.String(),
+		)
+	}
+
 	reconciler := presence.NewReconciler(presence.ReconcilerOptions{
 		Tracker: tracker,
 		Rooms:   roomManager,
@@ -328,6 +368,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		api.WithMessageStore(messageStore),
 		api.WithProfileStore(profileStore),
 		api.WithAvatarStorage(avatarStorage),
+		api.WithAttachmentStore(attachmentStore),
 		api.WithTokenMinter(minter),
 		api.WithRoomManager(roomManager),
 		api.WithAgentDispatcher(roomManager),
