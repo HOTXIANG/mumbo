@@ -177,9 +177,75 @@ jobs:
             dist/mumbo-server-darwin-arm64
           if-no-files-found: error
 
+  build-linux:
+    name: Build Linux Preview (x64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Build mumbo-core native library and MCP CLI
+        working-directory: core
+        run: cargo build --release -p mumbo-core
+
+      - name: Build mumbo-server (linux/amd64)
+        working-directory: server
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          mkdir -p ../dist
+          go build -trimpath -ldflags "-s -w" -o ../dist/mumbo-server-linux-amd64 ./cmd/mumbo-server
+
+      - name: Package Linux client or core bundle
+        run: |
+          mkdir -p dist
+          if [[ -f "clients/linux/Cargo.toml" ]]; then
+            cargo build --release --manifest-path clients/linux/Cargo.toml
+            mkdir -p dist/mumbo-linux-x64
+            cp core/target/release/libmumbo_core.so dist/mumbo-linux-x64/
+            if [[ -f "core/crates/mumbo-core/include/mumbo_core.h" ]]; then
+              cp core/crates/mumbo-core/include/mumbo_core.h dist/mumbo-linux-x64/
+            fi
+            find clients/linux/target/release -maxdepth 1 -type f -executable ! -name '*.so' -exec cp {} dist/mumbo-linux-x64/ \;
+            tar -czf dist/mumbo-linux-x64.tar.gz -C dist mumbo-linux-x64
+            rm -rf dist/mumbo-linux-x64
+          else
+            mkdir -p dist/mumbo-core-linux-x64
+            cp core/target/release/libmumbo_core.so dist/mumbo-core-linux-x64/
+            if [[ -f "core/target/release/mumbo-client-mcp" ]]; then
+              cp core/target/release/mumbo-client-mcp dist/mumbo-core-linux-x64/
+            fi
+            if [[ -f "core/crates/mumbo-core/include/mumbo_core.h" ]]; then
+              cp core/crates/mumbo-core/include/mumbo_core.h dist/mumbo-core-linux-x64/
+            fi
+            tar -czf dist/mumbo-core-linux-x64.tar.gz -C dist mumbo-core-linux-x64
+            rm -rf dist/mumbo-core-linux-x64
+          fi
+          ls -lh dist
+
+      - name: Upload Linux preview artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: rolling-linux
+          path: |
+            dist/*.tar.gz
+            dist/mumbo-server-linux-amd64
+          if-no-files-found: error
+
   publish-rolling:
     name: Publish Rolling Preview Release
-    needs: [build-windows, build-macos]
+    needs: [build-windows, build-macos, build-linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -213,7 +279,7 @@ jobs:
             echo ""
             echo "Built automatically at \`${BUILD_TIME}\` from commit \`${GITHUB_SHA}\`."
             echo ""
-            echo "> **Unsigned test build**: Intended for internal MVP testing on Windows and macOS."
+            echo "> **Unsigned test build**: Intended for internal MVP testing on Windows, macOS, and Linux."
             echo ""
             echo "### Artifacts"
             for f in dist/*; do
@@ -226,7 +292,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: preview
-          name: Rolling Preview (Windows & macOS)
+          name: Rolling Preview (Windows, macOS & Linux)
           prerelease: true
           make_latest: "false"
           body_path: release-notes.md
