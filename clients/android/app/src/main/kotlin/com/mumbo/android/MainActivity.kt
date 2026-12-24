@@ -84,6 +84,14 @@ class MainActivity : ComponentActivity() {
                         onConnectServer = viewModel::connectToServer,
                         onAddServer = viewModel::addBookmark,
                         onRemoveServer = viewModel::removeBookmark,
+                        onDismissFeedback = viewModel::dismissFeedback,
+                        onTransmitModeChange = viewModel::setTransmitMode,
+                        onVadModeChange = viewModel::updateVadDetectionMode,
+                        onVadThresholdsChange = viewModel::updateVadThresholds,
+                        onSilenceHoldChange = viewModel::updateSilenceHoldMs,
+                        onMicVolumeChange = viewModel::updateMicVolume,
+                        onStereoInputChange = viewModel::setStereoInput,
+                        onSelectAudioDevice = viewModel::selectAudioDevice,
                     )
                 } else {
                     ChannelTreeScreen(
@@ -105,13 +113,36 @@ class MainActivity : ComponentActivity() {
                         onToggleDeafen = viewModel::toggleDeafen,
                         onTransmitModeChange = viewModel::setTransmitMode,
                         onPttPressedChange = viewModel::setPttPressed,
+                        onSelectAudioDevice = viewModel::selectAudioDevice,
+                        onSelectTab = viewModel::setActiveTab,
+                        onSendChatMessage = viewModel::sendChatMessage,
+                        onDismissFeedback = viewModel::dismissFeedback,
+                        onVadModeChange = viewModel::updateVadDetectionMode,
+                        onVadThresholdsChange = viewModel::updateVadThresholds,
+                        onSilenceHoldChange = viewModel::updateSilenceHoldMs,
+                        onMicVolumeChange = viewModel::updateMicVolume,
+                        onStereoInputChange = viewModel::setStereoInput,
+                        onUserVolumeChange = viewModel::setUserVolume,
+                        onUserLocalMuteChange = viewModel::setUserLocallyMuted,
+                        onResetUserAudio = viewModel::resetUserAudio,
                     )
                 }
             }
         }
     }
 
+    override fun onPause() {
+        viewModel.releasePtt()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        viewModel.releasePtt()
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        viewModel.releasePtt()
         if (VoiceForegroundService.actionListener === notificationActionListener) {
             VoiceForegroundService.actionListener = null
         }

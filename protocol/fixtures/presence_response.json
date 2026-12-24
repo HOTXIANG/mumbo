@@ -1,0 +1,24 @@
+{
+  "participants": [
+    {
+      "identity": "alice",
+      "display_name": "Alice",
+      "channel_id": "general",
+      "room_name": "mumbo-general",
+      "is_muted": false,
+      "server_muted": false,
+      "server_deafened": false,
+      "joined_at": "2026-12-24T12:05:00Z"
+    },
+    {
+      "identity": "bob",
+      "display_name": "Bob",
+      "channel_id": "general",
+      "room_name": "mumbo-general",
+      "is_muted": true,
+      "server_muted": true,
+      "server_deafened": false,
+      "joined_at": "2026-12-24T12:06:00Z"
+    }
+  ]
+}
