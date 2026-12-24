@@ -462,7 +462,7 @@ final class ModerationTests: XCTestCase {
             case ("GET", "/api/v1/channels"):
                 return jsonResponse(for: request, json: #"{"channels":[{"id":"root","name":"Root","room_name":"mumbo-root","description":"","position":0,"max_users":0,"created_at":"2026-12-24T00:00:00Z"},{"id":"ops","parent_id":"root","name":"Ops","room_name":"mumbo-ops","description":"","position":1,"max_users":0,"created_at":"2026-12-24T00:00:00Z"}]}"#)
             case ("GET", "/api/v1/presence"):
-                return jsonResponse(for: request, json: #"{"participants":[{"identity":"bob","display_name":"Bob","channel_id":"root"}]}"#)
+                return jsonResponse(for: request, json: #"{"participants":[{"identity":"bob","display_name":"Bob","channel_id":"root","room_name":"mumbo-root","is_muted":false,"joined_at":"2026-12-24T00:00:00Z"}]}"#)
             case ("POST", "/api/v1/admin/rooms/mumbo-root/participants/bob/move"):
                 if let body = requestBodyData(request),
                    let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
