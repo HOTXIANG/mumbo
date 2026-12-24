@@ -361,14 +361,16 @@ public struct ChannelInfoSheet: View {
 /// Raw HTML tags remain escaped plain text and unsafe link schemes are stripped.
 public struct RestrictedMarkdownView: View {
     public let markdown: String
+    public let detectAutoLinks: Bool
 
-    public init(markdown: String) {
+    public init(markdown: String, detectAutoLinks: Bool = false) {
         self.markdown = markdown
+        self.detectAutoLinks = detectAutoLinks
     }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(MumboRestrictedMarkdown.parse(markdown).enumerated()), id: \.offset) { _, block in
+            ForEach(Array(MumboRestrictedMarkdown.parse(markdown, detectAutoLinks: detectAutoLinks).enumerated()), id: \.offset) { _, block in
                 switch block {
                 case let .heading(level, runs):
                     Text(Self.attributedString(from: runs))

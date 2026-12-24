@@ -560,6 +560,217 @@ public struct MumboAPIClient: Sendable {
         return .data(data, mimeType: mimeType, eTag: eTag)
     }
 
+    // MARK: - User profiles, avatars & moderator bio reset (#327 / #350)
+
+    /// Fetches a user's profile via `GET /api/v1/users/{id}/profile`.
+    public func fetchUserProfile(
+        userID: String,
+        bearerToken: String
+    ) async throws -> MumboUserProfile {
+        let encodedID = try Self.encodedUserIDPathSegment(userID)
+        let trimmedToken = try Self.requireBearerToken(bearerToken)
+        var request = URLRequest(url: try makeURL(path: "api/v1/users/\(encodedID)/profile"))
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(Self.bearerHeaderValue(trimmedToken), forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw MumboAPIError.invalidResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw makeHTTPError(statusCode: http.statusCode, data: data, bearerToken: trimmedToken)
+        }
+        return try decode(MumboUserProfile.self, from: data)
+    }
+
+    /// Updates the authenticated user's own profile via `PATCH /api/v1/users/{id}/profile`.
+    public func updateUserProfile(
+        userID: String,
+        request payload: MumboUpdateUserProfileRequest,
+        bearerToken: String
+    ) async throws -> MumboUserProfile {
+        let encodedID = try Self.encodedUserIDPathSegment(userID)
+        let trimmedToken = try Self.requireBearerToken(bearerToken)
+        guard payload.displayName != nil || payload.bio != nil else {
+            throw MumboProfileValidationError.emptyUpdate
+        }
+        var request = URLRequest(url: try makeURL(path: "api/v1/users/\(encodedID)/profile"))
+        request.httpMethod = "PATCH"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(Self.bearerHeaderValue(trimmedToken), forHTTPHeaderField: "Authorization")
+        request.httpBody = try encoder.encode(payload)
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw MumboAPIError.invalidResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw makeHTTPError(statusCode: http.statusCode, data: data, bearerToken: trimmedToken)
+        }
+        return try decode(MumboUserProfile.self, from: data)
+    }
+
+    /// Uploads raw validated avatar bytes via `PUT /api/v1/users/{id}/avatar`.
+    public func uploadUserAvatar(
+        userID: String,
+        data: Data,
+        contentType: String,
+        bearerToken: String
+    ) async throws -> MumboAvatarUploadResponse {
+        let encodedID = try Self.encodedUserIDPathSegment(userID)
+        let trimmedToken = try Self.requireBearerToken(bearerToken)
+        let safeContentType = try MumboProfileValidation.validateAvatarUpload(data: data, contentType: contentType)
+
+        var request = URLRequest(url: try makeURL(path: "api/v1/users/\(encodedID)/avatar"))
+        request.httpMethod = "PUT"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(safeContentType, forHTTPHeaderField: "Content-Type")
+        request.setValue(Self.bearerHeaderValue(trimmedToken), forHTTPHeaderField: "Authorization")
+        request.httpBody = data
+
+        let (respData, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw MumboAPIError.invalidResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw makeHTTPError(statusCode: http.statusCode, data: respData, bearerToken: trimmedToken)
+        }
+        return try decode(MumboAvatarUploadResponse.self, from: respData)
+    }
+
+    /// Downloads a user's avatar via `GET /api/v1/users/{id}/avatar` with optional `If-None-Match`
+    /// ETag revalidation (`304 Not Modified` returns `.notModified`).
+    public func downloadUserAvatar(
+        userID: String,
+        bearerToken: String,
+        ifNoneMatch: String? = nil
+    ) async throws -> MumboAvatarDownloadResult {
+        let encodedID = try Self.encodedUserIDPathSegment(userID)
+        let trimmedToken = try Self.requireBearerToken(bearerToken)
+
+        var request = URLRequest(url: try makeURL(path: "api/v1/users/\(encodedID)/avatar"))
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue(Self.bearerHeaderValue(trimmedToken), forHTTPHeaderField: "Authorization")
+        if let ifNoneMatch {
+            guard !ifNoneMatch.unicodeScalars.contains(where: { $0 == "\r" || $0 == "\n" }) else {
+                throw MumboAPIError.httpError(
+                    statusCode: 400,
+                    code: "invalid_header",
+                    message: "If-None-Match header contains disallowed control characters"
+                )
+            }
+            let trimmedETag = ifNoneMatch.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedETag.isEmpty {
+                request.setValue(trimmedETag, forHTTPHeaderField: "If-None-Match")
+            }
+        }
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw MumboAPIError.invalidResponse
+        }
+        if http.statusCode == 304 {
+            return .notModified
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw makeHTTPError(statusCode: http.statusCode, data: data, bearerToken: trimmedToken)
+        }
+        let mimeType = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
+        let eTag = http.value(forHTTPHeaderField: "ETag")
+        return .data(data, mimeType: mimeType, eTag: eTag)
+    }
+
+    /// Deletes the authenticated user's own avatar via `DELETE /api/v1/users/{id}/avatar`.
+    public func deleteUserAvatar(
+        userID: String,
+        bearerToken: String
+    ) async throws {
+        let encodedID = try Self.encodedUserIDPathSegment(userID)
+        let trimmedToken = try Self.requireBearerToken(bearerToken)
+
+        var request = URLRequest(url: try makeURL(path: "api/v1/users/\(encodedID)/avatar"))
+        request.httpMethod = "DELETE"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue(Self.bearerHeaderValue(trimmedToken), forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw MumboAPIError.invalidResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw makeHTTPError(statusCode: http.statusCode, data: data, bearerToken: trimmedToken)
+        }
+    }
+
+    /// Moderator/admin reset of a target user's bio via `DELETE /api/v1/admin/users/{id}/bio`.
+    /// Requires an explicit moderator/admin bearer token; never falls back to a regular join JWT.
+    public func adminResetUserBio(
+        userID: String,
+        reason: String? = nil,
+        adminBearerToken: String
+    ) async throws -> MumboAdminResetUserBioResponse {
+        let encodedID = try Self.encodedUserIDPathSegment(userID)
+        let trimmedToken = try Self.requireBearerToken(adminBearerToken)
+
+        var request = URLRequest(url: try makeURL(path: "api/v1/admin/users/\(encodedID)/bio"))
+        request.httpMethod = "DELETE"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(Self.bearerHeaderValue(trimmedToken), forHTTPHeaderField: "Authorization")
+        if let reason = reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try encoder.encode(MumboAdminResetUserBioRequest(reason: reason))
+        }
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw MumboAPIError.invalidResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw makeHTTPError(statusCode: http.statusCode, data: data, bearerToken: trimmedToken)
+        }
+        return try decode(MumboAdminResetUserBioResponse.self, from: data)
+    }
+
+    private static func encodedUserIDPathSegment(_ userID: String) throws -> String {
+        let validated = try MumboProfileValidation.validateUserID(userID)
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/\\")
+        guard let encoded = validated.addingPercentEncoding(withAllowedCharacters: allowed), !encoded.isEmpty else {
+            throw MumboAPIError.invalidURL("invalid user id")
+        }
+        return encoded
+    }
+
+    private static func requireBearerToken(_ token: String) throws -> String {
+        guard !token.unicodeScalars.contains(where: { $0 == "\r" || $0 == "\n" }) else {
+            throw MumboAPIError.httpError(
+                statusCode: 401,
+                code: "unauthorized",
+                message: "valid bearer token is required"
+            )
+        }
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw MumboAPIError.httpError(
+                statusCode: 401,
+                code: "unauthorized",
+                message: "valid bearer token is required"
+            )
+        }
+        return trimmed
+    }
+
+    private static func bearerHeaderValue(_ trimmedToken: String) -> String {
+        trimmedToken.lowercased().hasPrefix("bearer ") ? trimmedToken : "Bearer \(trimmedToken)"
+    }
+
     private func makeHTTPError(statusCode: Int, data: Data, bearerToken: String?) -> MumboAPIError {
         let rawToken = bearerToken.map {
             let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)

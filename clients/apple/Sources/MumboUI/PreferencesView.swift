@@ -131,6 +131,9 @@ public struct PreferencesView: View {
         Group {
             #if os(macOS)
             TabView {
+                profileTab
+                    .tabItem { Label(l10n("Profile"), systemImage: "person.crop.circle") }
+
                 audioTab
                     .tabItem { Label(l10n("Audio"), systemImage: "waveform") }
 
@@ -156,6 +159,12 @@ public struct PreferencesView: View {
             #else
             NavigationStack {
                 List {
+                    NavigationLink {
+                        profileTab.navigationTitle(l10n("Profile"))
+                    } label: {
+                        Label(l10n("Profile"), systemImage: "person.crop.circle")
+                    }
+
                     NavigationLink {
                         audioTab.navigationTitle(l10n("Audio"))
                     } label: {
@@ -255,6 +264,12 @@ public struct PreferencesView: View {
             get: { Double(preferences.vadSilenceHoldMs) },
             set: { preferences.vadSilenceHoldMs = MumboVADConfiguration.snapSilenceHoldMs(Int($0.rounded())) }
         )
+    }
+
+    // MARK: - Profile
+
+    private var profileTab: some View {
+        SelfProfilePreferencesSection(store: store)
     }
 
     // MARK: - Audio
