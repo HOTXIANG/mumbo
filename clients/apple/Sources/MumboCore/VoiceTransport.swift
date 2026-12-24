@@ -90,6 +90,8 @@ public final class MockVoiceTransport: VoiceTransport {
         disconnectCallCount += 1
         lastJoinToken = nil
         localAudioLevel = 0.0
+        participantVolumes.removeAll()
+        locallyMutedParticipantIDs.removeAll()
         connectionState = .disconnected
     }
 

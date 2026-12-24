@@ -262,9 +262,19 @@ public final class MumboSessionStore: ObservableObject {
                 )
             )
 
+            let isSwitchingServer: Bool = {
+                guard let previous = activeBookmark else { return false }
+                return previous.baseURLString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    != normalizedBookmark.baseURLString.lowercased()
+            }()
+
             if activeChannelID != nil || connectionState != .disconnected {
                 await voiceTransport.disconnect()
                 activeChannelID = nil
+            }
+
+            if isSwitchingServer {
+                clearServerScopedState()
             }
 
             apiClient = client
@@ -313,7 +323,14 @@ public final class MumboSessionStore: ObservableObject {
         localAudioLevel = 0.0
         connectionState = .disconnected
         channelFilterText = ""
+        clearServerScopedState()
         showToast("Disconnected from server", type: .info)
+    }
+
+    private func clearServerScopedState() {
+        chatMessagesByChannel = [:]
+        participantVolumes = [:]
+        locallyMutedParticipantIDs = []
     }
 
     // MARK: - Voice Channel Actions

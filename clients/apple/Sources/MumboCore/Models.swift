@@ -370,6 +370,42 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
         self.body = body
         self.sentAt = sentAt
     }
+
+    /// Decodes a remote chat Data Channel payload and rebuilds it using SFU-verified
+    /// sender identity/name and the client's active channel ID to prevent sender
+    /// spoofing (including self-spoofing) and cross-channel injection.
+    public static func decodeRemote(
+        data: Data,
+        senderIdentity: String?,
+        senderName: String?,
+        activeChannelID: String,
+        localIdentity: String? = nil,
+        decoder: JSONDecoder = JSONDecoder()
+    ) -> MumboChatMessage? {
+        let verifiedSenderID = senderIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let verifiedChannelID = activeChannelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !verifiedSenderID.isEmpty, !verifiedChannelID.isEmpty else {
+            return nil
+        }
+        if let local = localIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !local.isEmpty,
+           verifiedSenderID == local {
+            return nil
+        }
+        guard let decoded = try? decoder.decode(MumboChatMessage.self, from: data) else {
+            return nil
+        }
+        let trimmedName = senderName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let verifiedSenderName = trimmedName.isEmpty ? verifiedSenderID : trimmedName
+        return MumboChatMessage(
+            id: decoded.id,
+            senderID: verifiedSenderID,
+            senderName: verifiedSenderName,
+            channelID: verifiedChannelID,
+            body: decoded.body,
+            sentAt: decoded.sentAt
+        )
+    }
 }
 
 public enum MumboTransmitMode: String, Codable, CaseIterable, Equatable, Sendable {
