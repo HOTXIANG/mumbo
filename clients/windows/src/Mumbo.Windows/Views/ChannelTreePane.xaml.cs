@@ -1,0 +1,938 @@
+using System.Globalization;
+using System.Text;
+using Microsoft.UI;
+using Microsoft.UI.Text;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
+using Mumbo.Core.Models;
+
+namespace Mumbo.Windows.Views;
+
+/// <summary>
+/// NeoMumble-aligned hierarchical channel tree pane for WinUI 3.
+/// Replicates NeoMumble's compact macOS <c>ChannelView.swift</c> and <c>ChannelListView.swift</c>
+/// with live channel/participant search filtering, expand/collapse chevrons, semantic green active
+/// channel highlight pills, inline participant rows with speaking rings and status badges,
+/// and native <see cref="MenuFlyout"/> context menus.
+/// </summary>
+public sealed partial class ChannelTreePane : UserControl
+{
+    private const double DesktopIndentUnit = 12.0;
+    private const double ParticipantExtraIndent = 18.0;
+    private const int MaxVisualIndentDepth = 6;
+    private const double RowCornerRadius = 12.0;
+    private const double RowMinHeight = 24.0;
+
+    // NeoMumble Apple HIG Dark semantic palette (ARGB)
+    private static readonly SolidColorBrush BrushGreen = BrushFromArgb(0xFF, 0x30, 0xD1, 0x58);
+    private static readonly SolidColorBrush BrushYellow = BrushFromArgb(0xFF, 0xFF, 0xD6, 0x0A);
+    private static readonly SolidColorBrush BrushOrange = BrushFromArgb(0xFF, 0xFF, 0x9F, 0x0A);
+    private static readonly SolidColorBrush BrushRed = BrushFromArgb(0xFF, 0xFF, 0x45, 0x3A);
+    private static readonly SolidColorBrush BrushBlue = BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF);
+    private static readonly SolidColorBrush BrushIndigo = BrushFromArgb(0xFF, 0x5E, 0x5C, 0xE6);
+    private static readonly SolidColorBrush BrushCyan = BrushFromArgb(0xFF, 0x64, 0xD2, 0xFF);
+    private static readonly SolidColorBrush BrushPrimaryText = BrushFromArgb(0xFF, 0xF5, 0xF5, 0xF7);
+    private static readonly SolidColorBrush BrushMuted = BrushFromArgb(0xFF, 0x8E, 0x8E, 0x93);
+
+    // Tinted glass pill surfaces matching NeoMumble TintedGlassRowModifier
+    private static readonly SolidColorBrush BrushIdleRowBg = BrushFromArgb(0x18, 0xFF, 0xFF, 0xFF);
+    private static readonly SolidColorBrush BrushIdleRowBorder = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
+    private static readonly SolidColorBrush BrushActiveChannelBg = BrushFromArgb(0x2E, 0x30, 0xD1, 0x58);
+    private static readonly SolidColorBrush BrushActiveChannelBorder = BrushFromArgb(0x80, 0x30, 0xD1, 0x58);
+    private static readonly SolidColorBrush BrushSelectedChannelBg = BrushFromArgb(0x2E, 0x0A, 0x84, 0xFF);
+    private static readonly SolidColorBrush BrushSelectedChannelBorder = BrushFromArgb(0x73, 0x0A, 0x84, 0xFF);
+
+    private static readonly SolidColorBrush BrushLocalUserBg = BrushFromArgb(0x2E, 0x5E, 0x5C, 0xE6);
+    private static readonly SolidColorBrush BrushLocalUserBorder = BrushFromArgb(0x66, 0x5E, 0x5C, 0xE6);
+    private static readonly SolidColorBrush BrushSpeakingUserBg = BrushFromArgb(0x24, 0x30, 0xD1, 0x58);
+    private static readonly SolidColorBrush BrushSpeakingUserBorder = BrushFromArgb(0x66, 0x30, 0xD1, 0x58);
+    private static readonly SolidColorBrush BrushLocalTagBg = BrushFromArgb(0x28, 0x64, 0xD2, 0xFF);
+
+    private static readonly SolidColorBrush BrushPillBg = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
+    private static readonly SolidColorBrush BrushAvatarBg = BrushFromArgb(0xFF, 0x32, 0x34, 0x3A);
+    private static readonly SolidColorBrush BrushSubtleBorder = BrushFromArgb(0x26, 0xFF, 0xFF, 0xFF);
+    private static readonly SolidColorBrush BrushTransparent = new(Colors.Transparent);
+
+    private static readonly IReadOnlyList<ParticipantState> EmptyParticipants = [];
+
+    private readonly HashSet<string> _collapsedChannelIds = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string ChannelId, string Identity), ParticipantRowVisual> _participantVisuals = new();
+
+    private IReadOnlyList<ChannelNode> _channelTree = [];
+    private IReadOnlyDictionary<string, IReadOnlyList<ParticipantState>> _participantsByChannel =
+        new Dictionary<string, IReadOnlyList<ParticipantState>>(StringComparer.Ordinal);
+    private string _searchQuery = string.Empty;
+    private string _lastStructuralSignature = string.Empty;
+    private bool _isUpdatingSearchBox;
+    private int _openFlyoutCount;
+    private bool _pendingRebuild;
+
+    public ChannelTreePane()
+    {
+        InitializeComponent();
+        UpdateEmptyState(visibleChannelCount: 0);
+    }
+
+    /// <summary>Raised when a channel row is single-clicked to select it.</summary>
+    public event EventHandler<Channel>? ChannelSelected;
+
+    /// <summary>Raised when the user double-clicks a channel or picks Join from its context menu.</summary>
+    public event EventHandler<Channel>? ChannelJoinRequested;
+
+    /// <summary>Raised when the user picks Edit Channel from a channel's context menu.</summary>
+    public event EventHandler<Channel>? ChannelEditRequested;
+
+    /// <summary>Raised when the user picks Create Subchannel from a channel's context menu.</summary>
+    public event EventHandler<Channel>? ChannelCreateRequested;
+
+    /// <summary>Raised when the user picks Audio Settings from a participant's context menu.</summary>
+    public event EventHandler<ParticipantState>? ParticipantAudioSettingsRequested;
+
+    /// <summary>Raised when the user picks Local Mute / Local Unmute from a participant's context menu.</summary>
+    public event EventHandler<ParticipantState>? ParticipantMuteToggleRequested;
+
+    /// <summary>Currently active voice channel ID highlighted in semantic green.</summary>
+    public string? ActiveChannelId { get; private set; }
+
+    /// <summary>Currently selected channel ID highlighted in subtle accent tint.</summary>
+    public string? SelectedChannelId { get; private set; }
+
+    /// <summary>Gets or sets the live case-insensitive search/filter query.</summary>
+    public string SearchQuery
+    {
+        get => _searchQuery;
+        set
+        {
+            string normalized = value ?? string.Empty;
+            if (string.Equals(_searchQuery, normalized, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _searchQuery = normalized;
+            if (!string.Equals(SearchBox.Text, normalized, StringComparison.Ordinal))
+            {
+                _isUpdatingSearchBox = true;
+                try
+                {
+                    SearchBox.Text = normalized;
+                }
+                finally
+                {
+                    _isUpdatingSearchBox = false;
+                }
+            }
+
+            RebuildOrUpdateInPlace(forceRebuild: true);
+        }
+    }
+
+    /// <summary>
+    /// Updates the rendered channel tree, inline participants, and active/selected channel highlights.
+    /// Automatically performs in-place speaking visual updates when only speaking state changes,
+    /// avoiding unnecessary visual rebuilds or context menu dismissal during active voice updates.
+    /// </summary>
+    public void UpdateTree(
+        IReadOnlyList<ChannelNode> channelTree,
+        IReadOnlyDictionary<string, IReadOnlyList<ParticipantState>>? participantsByChannel = null,
+        string? activeChannelId = null,
+        string? selectedChannelId = null)
+    {
+        ArgumentNullException.ThrowIfNull(channelTree);
+
+        _channelTree = channelTree;
+        _participantsByChannel = participantsByChannel
+            ?? new Dictionary<string, IReadOnlyList<ParticipantState>>(StringComparer.Ordinal);
+        ActiveChannelId = activeChannelId;
+        SelectedChannelId = selectedChannelId;
+
+        if (_openFlyoutCount > 0)
+        {
+            _pendingRebuild = true;
+            UpdateSpeakingVisualsInPlace();
+            return;
+        }
+
+        RebuildOrUpdateInPlace(forceRebuild: false);
+    }
+
+    /// <summary>Clears the active search filter.</summary>
+    public void ClearSearch() => SearchQuery = string.Empty;
+
+    /// <summary>Expands all nested channels in the tree.</summary>
+    public void ExpandAll()
+    {
+        if (_collapsedChannelIds.Count == 0)
+        {
+            return;
+        }
+
+        _collapsedChannelIds.Clear();
+        RebuildOrUpdateInPlace(forceRebuild: true);
+    }
+
+    /// <summary>Collapses all channels that have child subchannels.</summary>
+    public void CollapseAll()
+    {
+        bool changed = false;
+        CollectParentChannelIds(_channelTree, ref changed);
+        if (changed)
+        {
+            RebuildOrUpdateInPlace(forceRebuild: true);
+        }
+    }
+
+    private void CollectParentChannelIds(IReadOnlyList<ChannelNode> nodes, ref bool changed)
+    {
+        foreach (ChannelNode node in nodes)
+        {
+            if (node.Children.Count > 0)
+            {
+                if (_collapsedChannelIds.Add(node.Channel.Id))
+                {
+                    changed = true;
+                }
+
+                CollectParentChannelIds(node.Children, ref changed);
+            }
+        }
+    }
+
+    private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_isUpdatingSearchBox)
+        {
+            return;
+        }
+
+        _searchQuery = SearchBox.Text ?? string.Empty;
+        RebuildOrUpdateInPlace(forceRebuild: true);
+    }
+
+    private void RebuildOrUpdateInPlace(bool forceRebuild)
+    {
+        string signature = BuildStructuralSignature();
+        if (!forceRebuild && string.Equals(signature, _lastStructuralSignature, StringComparison.Ordinal))
+        {
+            UpdateSpeakingVisualsInPlace();
+            return;
+        }
+
+        _lastStructuralSignature = signature;
+        RebuildTreeVisuals();
+    }
+
+    private string BuildStructuralSignature()
+    {
+        var sb = new StringBuilder(256);
+        sb.Append(ActiveChannelId ?? string.Empty).Append('|')
+            .Append(SelectedChannelId ?? string.Empty).Append('|')
+            .Append(_searchQuery.Trim()).Append('|');
+
+        foreach (ChannelNode root in _channelTree)
+        {
+            AppendNodeSignature(root, depth: 0, sb);
+        }
+
+        return sb.ToString();
+    }
+
+    private void AppendNodeSignature(ChannelNode node, int depth, StringBuilder sb)
+    {
+        Channel ch = node.Channel;
+        bool collapsed = _collapsedChannelIds.Contains(ch.Id);
+        sb.Append("C:").Append(depth).Append(':').Append(ch.Id).Append(':')
+            .Append(ch.Name).Append(':').Append(ch.Description).Append(':')
+            .Append(ch.MaxUsers).Append(':')
+            .Append(ch.E2eeEnabled ? '1' : '0')
+            .Append(ch.AllowScreenShare ? '1' : '0')
+            .Append(ch.AllowVideo ? '1' : '0')
+            .Append(collapsed ? '1' : '0').Append(';');
+
+        foreach (ParticipantState p in GetParticipants(ch.Id))
+        {
+            sb.Append("P:").Append(p.Identity).Append(':').Append(p.DisplayName).Append(':')
+                .Append(p.IsLocal ? '1' : '0')
+                .Append(p.IsMuted ? '1' : '0')
+                .Append(p.IsDeafened ? '1' : '0')
+                .Append(p.IsServerMuted ? '1' : '0')
+                .Append(p.IsServerDeafened ? '1' : '0')
+                .Append(p.IsLocalMuted ? '1' : '0')
+                .Append(':').Append((int)Math.Round(p.LocalVolume * 100.0)).Append(';');
+        }
+
+        if (!collapsed || !string.IsNullOrWhiteSpace(_searchQuery))
+        {
+            foreach (ChannelNode child in node.Children)
+            {
+                AppendNodeSignature(child, depth + 1, sb);
+            }
+        }
+    }
+
+    private void UpdateSpeakingVisualsInPlace()
+    {
+        foreach (((string channelId, string identity), ParticipantRowVisual visual) in _participantVisuals)
+        {
+            ParticipantState? participant = GetParticipants(channelId)
+                .FirstOrDefault(p => string.Equals(p.Identity, identity, StringComparison.Ordinal));
+            if (participant is null)
+            {
+                continue;
+            }
+
+            bool speaking = IsEffectivelySpeaking(participant);
+            if (visual.LastSpeaking == speaking)
+            {
+                continue;
+            }
+
+            visual.LastSpeaking = speaking;
+            ApplyParticipantSpeakingStyle(visual, participant, speaking);
+        }
+    }
+
+    private void RebuildTreeVisuals()
+    {
+        _participantVisuals.Clear();
+        TreeItemsPanel.Children.Clear();
+
+        string query = _searchQuery.Trim();
+        bool isFiltering = query.Length > 0;
+        int visibleChannelCount = 0;
+
+        foreach (ChannelNode root in _channelTree)
+        {
+            AppendFilteredNode(root, depth: 0, query, isFiltering, ref visibleChannelCount);
+        }
+
+        ChannelCountText.Text = visibleChannelCount.ToString(CultureInfo.InvariantCulture);
+        UpdateEmptyState(visibleChannelCount);
+    }
+
+    private void UpdateEmptyState(int visibleChannelCount)
+    {
+        if (visibleChannelCount > 0)
+        {
+            EmptyStateText.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        string query = _searchQuery.Trim();
+        EmptyStateText.Text = query.Length > 0
+            ? $"No channels or participants match \"{query}\"."
+            : "No channels available.";
+        EmptyStateText.Visibility = Visibility.Visible;
+    }
+
+    private bool AppendFilteredNode(
+        ChannelNode node,
+        int depth,
+        string query,
+        bool isFiltering,
+        ref int visibleChannelCount)
+    {
+        Channel channel = node.Channel;
+        IReadOnlyList<ParticipantState> allParticipants = GetParticipants(channel.Id);
+
+        bool channelMatches = !isFiltering
+            || channel.Name.Contains(query, StringComparison.OrdinalIgnoreCase)
+            || (!string.IsNullOrEmpty(channel.Description)
+                && channel.Description.Contains(query, StringComparison.OrdinalIgnoreCase));
+
+        List<ParticipantState> visibleParticipants;
+        if (!isFiltering || channelMatches)
+        {
+            visibleParticipants = new List<ParticipantState>(allParticipants);
+        }
+        else
+        {
+            visibleParticipants = allParticipants
+                .Where(p => ParticipantMatchesQuery(p, query))
+                .ToList();
+        }
+
+        bool anyDescendantMatches = isFiltering && HasMatchingDescendant(node.Children, query);
+        if (isFiltering && !channelMatches && visibleParticipants.Count == 0 && !anyDescendantMatches)
+        {
+            return false;
+        }
+
+        visibleChannelCount++;
+        bool isCollapsed = !isFiltering && _collapsedChannelIds.Contains(channel.Id);
+
+        Border channelRow = BuildChannelRow(node, depth, allParticipants.Count, isCollapsed);
+        TreeItemsPanel.Children.Add(channelRow);
+
+        foreach (ParticipantState participant in visibleParticipants)
+        {
+            TreeItemsPanel.Children.Add(BuildParticipantRow(channel.Id, participant, depth));
+        }
+
+        if (!isCollapsed)
+        {
+            foreach (ChannelNode child in node.Children)
+            {
+                AppendFilteredNode(child, depth + 1, query, isFiltering, ref visibleChannelCount);
+            }
+        }
+
+        return true;
+    }
+
+    private bool HasMatchingDescendant(IReadOnlyList<ChannelNode> children, string query)
+    {
+        foreach (ChannelNode child in children)
+        {
+            Channel ch = child.Channel;
+            if (ch.Name.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || (!string.IsNullOrEmpty(ch.Description)
+                    && ch.Description.Contains(query, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+
+            foreach (ParticipantState p in GetParticipants(ch.Id))
+            {
+                if (ParticipantMatchesQuery(p, query))
+                {
+                    return true;
+                }
+            }
+
+            if (HasMatchingDescendant(child.Children, query))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ParticipantMatchesQuery(ParticipantState participant, string query) =>
+        participant.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)
+        || participant.Identity.Contains(query, StringComparison.OrdinalIgnoreCase);
+
+    private Border BuildChannelRow(ChannelNode node, int depth, int participantCount, bool isCollapsed)
+    {
+        Channel channel = node.Channel;
+        bool isActive = string.Equals(channel.Id, ActiveChannelId, StringComparison.Ordinal);
+        bool isSelected = string.Equals(channel.Id, SelectedChannelId, StringComparison.Ordinal);
+        double leftIndent = Math.Min(depth, MaxVisualIndentDepth) * DesktopIndentUnit;
+
+        var card = new Border
+        {
+            Margin = new Thickness(leftIndent, 0, 0, 0),
+            Padding = new Thickness(8, 4, 8, 4),
+            MinHeight = RowMinHeight,
+            CornerRadius = new CornerRadius(RowCornerRadius),
+            Background = isActive
+                ? BrushActiveChannelBg
+                : (isSelected ? BrushSelectedChannelBg : BrushIdleRowBg),
+            BorderBrush = isActive
+                ? BrushActiveChannelBorder
+                : (isSelected ? BrushSelectedChannelBorder : BrushIdleRowBorder),
+            BorderThickness = new Thickness(1),
+        };
+
+        var grid = new Grid { ColumnSpacing = 4 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        // Column 0: Expand/collapse chevron (14px width)
+        if (node.Children.Count > 0)
+        {
+            var chevronBtn = new Button
+            {
+                Width = 16,
+                Height = 20,
+                MinWidth = 16,
+                MinHeight = 20,
+                Padding = new Thickness(0),
+                Background = BrushTransparent,
+                BorderThickness = new Thickness(0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Content = new FontIcon
+                {
+                    Glyph = isCollapsed ? "\uE76C" : "\uE70D",
+                    FontSize = 9,
+                    Foreground = isActive ? BrushGreen : BrushIndigo,
+                },
+            };
+            AutomationProperties.SetName(
+                chevronBtn,
+                isCollapsed ? $"Expand {channel.Name}" : $"Collapse {channel.Name}");
+
+            string channelId = channel.Id;
+            chevronBtn.Click += (_, _) =>
+            {
+                if (!_collapsedChannelIds.Remove(channelId))
+                {
+                    _collapsedChannelIds.Add(channelId);
+                }
+
+                RebuildOrUpdateInPlace(forceRebuild: true);
+            };
+            Grid.SetColumn(chevronBtn, 0);
+            grid.Children.Add(chevronBtn);
+        }
+        else
+        {
+            var spacer = new Border { Width = 14 };
+            Grid.SetColumn(spacer, 0);
+            grid.Children.Add(spacer);
+        }
+
+        // Column 1: Channel '#' glyph (16px width)
+        var hashText = new TextBlock
+        {
+            Text = "#",
+            Width = 14,
+            TextAlignment = TextAlignment.Center,
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = isActive ? BrushGreen : BrushMuted,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(hashText, 1);
+        grid.Children.Add(hashText);
+
+        // Column 2: Channel name (13px desktop body)
+        var nameText = new TextBlock
+        {
+            Text = channel.Name,
+            FontSize = 13,
+            FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Medium,
+            Foreground = isActive ? BrushGreen : BrushPrimaryText,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(nameText, 2);
+        grid.Children.Add(nameText);
+
+        // Column 3: E2EE lock, media policy badges, and user count / max users capsule
+        var badges = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 4,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        if (channel.E2eeEnabled)
+        {
+            var lockIcon = new FontIcon
+            {
+                Glyph = "\uE72E",
+                FontSize = 10,
+                Foreground = BrushGreen,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            ToolTipService.SetToolTip(lockIcon, WorkspaceFormatting.GetE2eeStatusLabel(channel));
+            badges.Children.Add(lockIcon);
+        }
+
+        if (channel.AllowScreenShare)
+        {
+            var shareIcon = new FontIcon
+            {
+                Glyph = "\uE7F4",
+                FontSize = 10,
+                Foreground = BrushMuted,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            ToolTipService.SetToolTip(shareIcon, "Screen sharing enabled");
+            badges.Children.Add(shareIcon);
+        }
+
+        if (channel.AllowVideo)
+        {
+            var videoIcon = new FontIcon
+            {
+                Glyph = "\uE714",
+                FontSize = 10,
+                Foreground = BrushMuted,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            ToolTipService.SetToolTip(videoIcon, "Camera video enabled");
+            badges.Children.Add(videoIcon);
+        }
+
+        string pillLabel = WorkspaceFormatting.FormatUserCountPill(participantCount, channel.MaxUsers);
+        if (!string.IsNullOrEmpty(pillLabel))
+        {
+            bool isFull = WorkspaceFormatting.IsChannelFull(participantCount, channel.MaxUsers);
+            badges.Children.Add(new Border
+            {
+                Padding = new Thickness(6, 1, 6, 1),
+                MinHeight = 20,
+                CornerRadius = new CornerRadius(10),
+                Background = BrushPillBg,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = pillLabel,
+                    FontSize = 10,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = isFull ? BrushRed : BrushMuted,
+                    VerticalAlignment = VerticalAlignment.Center,
+                },
+            });
+        }
+
+        Grid.SetColumn(badges, 3);
+        grid.Children.Add(badges);
+
+        card.Child = grid;
+        card.ContextFlyout = BuildChannelContextFlyout(channel, isActive);
+        card.Tapped += (_, _) =>
+        {
+            if (!string.Equals(SelectedChannelId, channel.Id, StringComparison.Ordinal))
+            {
+                SelectedChannelId = channel.Id;
+                RebuildOrUpdateInPlace(forceRebuild: true);
+            }
+
+            ChannelSelected?.Invoke(this, channel);
+        };
+        card.DoubleTapped += (_, _) => ChannelJoinRequested?.Invoke(this, channel);
+
+        string tooltip = string.IsNullOrWhiteSpace(channel.Description)
+            ? channel.Name
+            : $"{channel.Name}\n{channel.Description}";
+        ToolTipService.SetToolTip(card, tooltip);
+        AutomationProperties.SetName(card, $"Channel {channel.Name}");
+
+        return card;
+    }
+
+    private MenuFlyout BuildChannelContextFlyout(Channel channel, bool isActive)
+    {
+        var flyout = new MenuFlyout();
+        AttachFlyoutLifecycle(flyout);
+
+        var joinItem = new MenuFlyoutItem
+        {
+            Text = isActive ? "Rejoin Channel" : "Join",
+            Icon = new FontIcon { Glyph = "\uE717" },
+        };
+        joinItem.Click += (_, _) => ChannelJoinRequested?.Invoke(this, channel);
+        flyout.Items.Add(joinItem);
+
+        var editItem = new MenuFlyoutItem
+        {
+            Text = "Edit Channel",
+            Icon = new FontIcon { Glyph = "\uE70F" },
+        };
+        editItem.Click += (_, _) => ChannelEditRequested?.Invoke(this, channel);
+        flyout.Items.Add(editItem);
+
+        var createSubItem = new MenuFlyoutItem
+        {
+            Text = "Create Subchannel",
+            Icon = new FontIcon { Glyph = "\uE710" },
+        };
+        createSubItem.Click += (_, _) => ChannelCreateRequested?.Invoke(this, channel);
+        flyout.Items.Add(createSubItem);
+
+        flyout.Items.Add(new MenuFlyoutSeparator());
+
+        var copyIdItem = new MenuFlyoutItem
+        {
+            Text = "Copy Channel ID",
+            Icon = new FontIcon { Glyph = "\uE8C8" },
+        };
+        copyIdItem.Click += (_, _) => CopyTextToClipboard(channel.Id);
+        flyout.Items.Add(copyIdItem);
+
+        return flyout;
+    }
+
+    private Border BuildParticipantRow(string channelId, ParticipantState participant, int channelDepth)
+    {
+        bool speaking = IsEffectivelySpeaking(participant);
+        double leftIndent = Math.Min(channelDepth, MaxVisualIndentDepth) * DesktopIndentUnit + ParticipantExtraIndent;
+
+        var rowBorder = new Border
+        {
+            Margin = new Thickness(leftIndent, 0, 2, 0),
+            Padding = new Thickness(8, 3, 8, 3),
+            MinHeight = RowMinHeight,
+            CornerRadius = new CornerRadius(RowCornerRadius),
+            BorderThickness = new Thickness(1),
+        };
+
+        var grid = new Grid { ColumnSpacing = 6 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        // Column 0: Compact avatar with speaking ring
+        var initialText = new TextBlock
+        {
+            Text = WorkspaceFormatting.GetAvatarInitial(participant.DisplayName, participant.Identity),
+            FontSize = 10,
+            FontWeight = FontWeights.Bold,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var avatar = new Border
+        {
+            Width = 20,
+            Height = 20,
+            CornerRadius = new CornerRadius(10),
+            Background = BrushAvatarBg,
+            Child = initialText,
+        };
+        Grid.SetColumn(avatar, 0);
+        grid.Children.Add(avatar);
+
+        // Column 1: Participant display name + optional local user tag & volume pill
+        var namePanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 5,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        var nameText = new TextBlock
+        {
+            Text = participant.DisplayName,
+            FontSize = 13,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        namePanel.Children.Add(nameText);
+
+        if (participant.IsLocal)
+        {
+            namePanel.Children.Add(new Border
+            {
+                Padding = new Thickness(5, 0, 5, 1),
+                CornerRadius = new CornerRadius(6),
+                Background = BrushLocalTagBg,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = "you",
+                    FontSize = 9,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = BrushCyan,
+                },
+            });
+        }
+        else if (Math.Abs(participant.LocalVolume - ParticipantAudioPreference.DefaultVolume) > 0.01)
+        {
+            namePanel.Children.Add(new Border
+            {
+                Padding = new Thickness(5, 0, 5, 1),
+                CornerRadius = new CornerRadius(6),
+                Background = BrushPillBg,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = WorkspaceFormatting.FormatVolumePercent(participant.LocalVolume),
+                    FontSize = 9,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = participant.LocalVolume > 1.0 ? BrushOrange : BrushMuted,
+                },
+            });
+        }
+
+        Grid.SetColumn(namePanel, 1);
+        grid.Children.Add(namePanel);
+
+        // Column 2: Speaking dot + mute/deafen status glyphs
+        var statusIcons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 4,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        var speakingDot = new Ellipse
+        {
+            Width = 6,
+            Height = 6,
+            Fill = BrushGreen,
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = speaking ? Visibility.Visible : Visibility.Collapsed,
+        };
+        statusIcons.Children.Add(speakingDot);
+
+        if (participant.IsLocalMuted)
+        {
+            var localMuteIcon = new FontIcon
+            {
+                Glyph = "\uE74F",
+                FontSize = 11,
+                Foreground = BrushYellow,
+            };
+            ToolTipService.SetToolTip(localMuteIcon, "Locally muted");
+            statusIcons.Children.Add(localMuteIcon);
+        }
+
+        if (participant.IsServerDeafened)
+        {
+            statusIcons.Children.Add(new FontIcon { Glyph = "\uE74F", FontSize = 11, Foreground = BrushBlue });
+            statusIcons.Children.Add(new FontIcon { Glyph = "\uEC54", FontSize = 11, Foreground = BrushBlue });
+        }
+        else if (participant.IsServerMuted)
+        {
+            if (participant.IsDeafened)
+            {
+                statusIcons.Children.Add(new FontIcon { Glyph = "\uE74F", FontSize = 11, Foreground = BrushRed });
+            }
+
+            statusIcons.Children.Add(new FontIcon { Glyph = "\uEC54", FontSize = 11, Foreground = BrushBlue });
+        }
+        else if (participant.IsDeafened)
+        {
+            statusIcons.Children.Add(new FontIcon { Glyph = "\uE74F", FontSize = 11, Foreground = BrushRed });
+        }
+        else if (participant.IsMuted)
+        {
+            statusIcons.Children.Add(new FontIcon { Glyph = "\uEC54", FontSize = 11, Foreground = BrushOrange });
+        }
+
+        Grid.SetColumn(statusIcons, 2);
+        grid.Children.Add(statusIcons);
+
+        var visual = new ParticipantRowVisual(rowBorder, avatar, initialText, nameText, speakingDot)
+        {
+            LastSpeaking = speaking,
+        };
+        ApplyParticipantSpeakingStyle(visual, participant, speaking);
+        _participantVisuals[(channelId, participant.Identity)] = visual;
+
+        rowBorder.Child = grid;
+        rowBorder.ContextFlyout = BuildParticipantContextFlyout(participant);
+        string statusLabel = WorkspaceFormatting.FormatParticipantStatusLabel(participant);
+        ToolTipService.SetToolTip(rowBorder, statusLabel);
+        AutomationProperties.SetName(rowBorder, statusLabel);
+
+        return rowBorder;
+    }
+
+    private MenuFlyout BuildParticipantContextFlyout(ParticipantState participant)
+    {
+        var flyout = new MenuFlyout();
+        AttachFlyoutLifecycle(flyout);
+
+        var audioSettingsItem = new MenuFlyoutItem
+        {
+            Text = "Audio Settings",
+            Icon = new FontIcon { Glyph = "\uE9D9" },
+            IsEnabled = !participant.IsLocal,
+        };
+        audioSettingsItem.Click += (_, _) => ParticipantAudioSettingsRequested?.Invoke(this, participant);
+        flyout.Items.Add(audioSettingsItem);
+
+        var localMuteItem = new MenuFlyoutItem
+        {
+            Text = participant.IsLocalMuted ? "Unmute Locally" : "Local Mute",
+            Icon = new FontIcon { Glyph = "\uE74F" },
+            IsEnabled = !participant.IsLocal,
+        };
+        localMuteItem.Click += (_, _) => ParticipantMuteToggleRequested?.Invoke(this, participant);
+        flyout.Items.Add(localMuteItem);
+
+        return flyout;
+    }
+
+    private void AttachFlyoutLifecycle(MenuFlyout flyout)
+    {
+        flyout.Opened += (_, _) => _openFlyoutCount++;
+        flyout.Closed += (_, _) =>
+        {
+            _openFlyoutCount = Math.Max(0, _openFlyoutCount - 1);
+            if (_openFlyoutCount == 0 && _pendingRebuild)
+            {
+                _pendingRebuild = false;
+                RebuildOrUpdateInPlace(forceRebuild: false);
+            }
+        };
+    }
+
+    private IReadOnlyList<ParticipantState> GetParticipants(string channelId) =>
+        _participantsByChannel.TryGetValue(channelId, out IReadOnlyList<ParticipantState>? list) && list is not null
+            ? list
+            : EmptyParticipants;
+
+    private static bool IsEffectivelySpeaking(ParticipantState participant) =>
+        participant.IsSpeaking
+        && !participant.IsMuted
+        && !participant.IsServerMuted
+        && !participant.IsServerDeafened;
+
+    private static void ApplyParticipantSpeakingStyle(
+        ParticipantRowVisual visual,
+        ParticipantState participant,
+        bool speaking)
+    {
+        if (speaking)
+        {
+            visual.RowBorder.Background = BrushSpeakingUserBg;
+            visual.RowBorder.BorderBrush = BrushSpeakingUserBorder;
+        }
+        else if (participant.IsLocal)
+        {
+            visual.RowBorder.Background = BrushLocalUserBg;
+            visual.RowBorder.BorderBrush = BrushLocalUserBorder;
+        }
+        else
+        {
+            visual.RowBorder.Background = BrushTransparent;
+            visual.RowBorder.BorderBrush = BrushTransparent;
+        }
+
+        visual.Avatar.BorderBrush = speaking ? BrushGreen : BrushSubtleBorder;
+        visual.Avatar.BorderThickness = new Thickness(speaking ? 2 : 1);
+        visual.InitialText.Foreground = speaking
+            ? BrushGreen
+            : (participant.IsLocal ? BrushCyan : BrushPrimaryText);
+        visual.NameText.FontWeight = participant.IsLocal || speaking
+            ? FontWeights.SemiBold
+            : FontWeights.Medium;
+        visual.NameText.Foreground = participant.IsLocal
+            ? BrushCyan
+            : (speaking ? BrushGreen : BrushPrimaryText);
+        visual.SpeakingDot.Visibility = speaking ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private static void CopyTextToClipboard(string text)
+    {
+        try
+        {
+            var package = new global::Windows.ApplicationModel.DataTransfer.DataPackage();
+            package.SetText(text);
+            global::Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
+        }
+        catch
+        {
+            // Clipboard access can fail in restricted/headless sessions; ignore gracefully.
+        }
+    }
+
+    private static SolidColorBrush BrushFromArgb(byte a, byte r, byte g, byte b) =>
+        new(global::Windows.UI.Color.FromArgb(a, r, g, b));
+
+    private sealed class ParticipantRowVisual(
+        Border rowBorder,
+        Border avatar,
+        TextBlock initialText,
+        TextBlock nameText,
+        Ellipse speakingDot)
+    {
+        public Border RowBorder { get; } = rowBorder;
+        public Border Avatar { get; } = avatar;
+        public TextBlock InitialText { get; } = initialText;
+        public TextBlock NameText { get; } = nameText;
+        public Ellipse SpeakingDot { get; } = speakingDot;
+        public bool LastSpeaking { get; set; }
+    }
+}

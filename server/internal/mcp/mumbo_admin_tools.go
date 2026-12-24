@@ -277,6 +277,9 @@ func registerMumboAdminTools(
 			}
 		}
 		for _, rp := range mcpPresence.Snapshot() {
+			if livekit.IsLoopbackRoom(rp.RoomName) {
+				continue
+			}
 			entry, ok := byRoom[rp.RoomName]
 			if !ok {
 				entry = &roomSummary{RoomName: rp.RoomName}
@@ -303,7 +306,7 @@ func registerMumboAdminTools(
 				liveNames := make(map[string]struct{}, len(liveRooms))
 				for _, lr := range liveRooms {
 					rn := strings.TrimSpace(lr.Name)
-					if rn == "" {
+					if rn == "" || livekit.IsLoopbackRoom(rn) {
 						continue
 					}
 					liveNames[rn] = struct{}{}
