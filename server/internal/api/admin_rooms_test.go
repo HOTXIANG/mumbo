@@ -22,15 +22,17 @@ import (
 )
 
 type mockModerationRoomManager struct {
-	mu           sync.Mutex
-	rooms        []livekit.RoomSnapshot
-	participants map[string][]livekit.ParticipantSnapshot
-	listRoomsErr error
-	listPartErr  error
-	removeErr    error
-	muteErr      error
-	updateErr    error
-	moveErr      error
+	mu            sync.Mutex
+	rooms         []livekit.RoomSnapshot
+	participants  map[string][]livekit.ParticipantSnapshot
+	listRoomsErr  error
+	listPartErr   error
+	removeErr     error
+	muteErr       error
+	updateErr     error
+	moveErr       error
+	updateMetaErr error
+	updateSubsErr error
 
 	removedCalls []string
 	muteCalls    []struct {
@@ -40,6 +42,14 @@ type mockModerationRoomManager struct {
 	updateCalls []livekit.UpdateParticipantRequest
 	moveCalls   []struct {
 		from, identity, to string
+	}
+	updateMetaCalls []struct {
+		room, metadata string
+	}
+	updateSubsCalls []struct {
+		room, identity string
+		trackSIDs      []string
+		subscribe      bool
 	}
 }
 
@@ -121,6 +131,36 @@ func (m *mockModerationRoomManager) MoveParticipant(_ context.Context, roomName,
 		from, identity, to string
 	}{roomName, identity, destinationRoom})
 	return m.moveErr
+}
+
+func (m *mockModerationRoomManager) UpdateRoomMetadata(_ context.Context, roomName, metadata string) (*livekit.RoomSnapshot, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.updateMetaCalls = append(m.updateMetaCalls, struct {
+		room, metadata string
+	}{roomName, metadata})
+	if m.updateMetaErr != nil {
+		return nil, m.updateMetaErr
+	}
+	for i := range m.rooms {
+		if m.rooms[i].Name == roomName {
+			m.rooms[i].Metadata = metadata
+			cp := m.rooms[i]
+			return &cp, nil
+		}
+	}
+	return &livekit.RoomSnapshot{Name: roomName, Metadata: metadata}, nil
+}
+
+func (m *mockModerationRoomManager) UpdateSubscriptions(_ context.Context, roomName, identity string, trackSIDs []string, subscribe bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.updateSubsCalls = append(m.updateSubsCalls, struct {
+		room, identity string
+		trackSIDs      []string
+		subscribe      bool
+	}{roomName, identity, append([]string(nil), trackSIDs...), subscribe})
+	return m.updateSubsErr
 }
 
 type roleSessionStore struct {

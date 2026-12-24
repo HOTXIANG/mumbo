@@ -50,6 +50,7 @@ func (s *Server) registerAdminRoomRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/admin/rooms/{roomName}/participants/{identity}/mute", wrap(s.admin.RequireRole(adminauth.RoleModerator, http.HandlerFunc(s.handleAdminMuteParticipant))))
 	mux.Handle("POST /api/v1/admin/rooms/{roomName}/participants/{identity}/deafen", wrap(s.admin.RequireRole(adminauth.RoleModerator, http.HandlerFunc(s.handleAdminDeafenParticipant))))
 	mux.Handle("POST /api/v1/admin/rooms/{roomName}/participants/{identity}/move", wrap(s.admin.RequireRole(adminauth.RoleModerator, http.HandlerFunc(s.handleAdminMoveParticipant))))
+	s.registerAdminGrantRoutes(mux)
 }
 
 type adminRoomSummary struct {
@@ -59,6 +60,7 @@ type adminRoomSummary struct {
 	NumParticipants int        `json:"num_participants"`
 	MaxParticipants int        `json:"max_participants"`
 	Active          bool       `json:"active"`
+	Metadata        string     `json:"metadata,omitempty"`
 	StartedAt       *time.Time `json:"started_at,omitempty"`
 }
 
@@ -73,16 +75,25 @@ type adminRoomsResponse struct {
 }
 
 type adminParticipantSummary struct {
-	Identity             string    `json:"identity"`
-	DisplayName          string    `json:"display_name"`
-	ChannelID            string    `json:"channel_id,omitempty"`
-	RoomName             string    `json:"room_name"`
-	IsMuted              bool      `json:"is_muted"`
-	IsDeafened           bool      `json:"is_deafened"`
-	WasMutedBeforeDeafen bool      `json:"was_muted_before_deafen"`
-	CanSubscribe         *bool     `json:"can_subscribe,omitempty"`
-	CanPublish           *bool     `json:"can_publish,omitempty"`
-	JoinedAt             time.Time `json:"joined_at"`
+	Identity             string            `json:"identity"`
+	DisplayName          string            `json:"display_name"`
+	ChannelID            string            `json:"channel_id,omitempty"`
+	RoomName             string            `json:"room_name"`
+	IsMuted              bool              `json:"is_muted"`
+	IsDeafened           bool              `json:"is_deafened"`
+	WasMutedBeforeDeafen bool              `json:"was_muted_before_deafen"`
+	CanSubscribe         *bool             `json:"can_subscribe,omitempty"`
+	CanPublish           *bool             `json:"can_publish,omitempty"`
+	CanPublishData       *bool             `json:"can_publish_data,omitempty"`
+	CanPublishSources    []string          `json:"can_publish_sources,omitempty"`
+	CanUpdateMetadata    *bool             `json:"can_update_metadata,omitempty"`
+	CanSubscribeMetrics  *bool             `json:"can_subscribe_metrics,omitempty"`
+	Hidden               bool              `json:"hidden,omitempty"`
+	Agent                bool              `json:"agent,omitempty"`
+	Recorder             bool              `json:"recorder,omitempty"`
+	Metadata             string            `json:"metadata,omitempty"`
+	Attributes           map[string]string `json:"attributes,omitempty"`
+	JoinedAt             time.Time         `json:"joined_at"`
 }
 
 type adminRoomParticipantsResponse struct {
@@ -187,6 +198,7 @@ func (s *Server) handleAdminListRooms(w http.ResponseWriter, r *http.Request) {
 				entry := ensureRoomEntry(byRoom, rn)
 				entry.Active = true
 				entry.NumParticipants = int(lr.NumParticipants)
+				entry.Metadata = lr.Metadata
 				if lr.MaxParticipants > 0 {
 					entry.MaxParticipants = int(lr.MaxParticipants)
 				}
@@ -265,6 +277,9 @@ func (s *Server) handleAdminListRoomParticipants(w http.ResponseWriter, r *http.
 				mod := s.resolveModerationState(roomName, p.Identity, p.IsMuted)
 				canSub := p.CanSubscribe
 				canPub := p.CanPublish
+				canPubData := p.CanPublishData
+				canUpdateMeta := p.CanUpdateMetadata
+				canSubMetrics := p.CanSubscribeMetrics
 				participants = append(participants, adminParticipantSummary{
 					Identity:             p.Identity,
 					DisplayName:          p.Name,
@@ -275,6 +290,15 @@ func (s *Server) handleAdminListRoomParticipants(w http.ResponseWriter, r *http.
 					WasMutedBeforeDeafen: mod.WasMutedBeforeDeafen,
 					CanSubscribe:         &canSub,
 					CanPublish:           &canPub,
+					CanPublishData:       &canPubData,
+					CanPublishSources:    p.CanPublishSources,
+					CanUpdateMetadata:    &canUpdateMeta,
+					CanSubscribeMetrics:  &canSubMetrics,
+					Hidden:               p.Hidden,
+					Agent:                p.Agent,
+					Recorder:             p.Recorder,
+					Metadata:             p.Metadata,
+					Attributes:           p.Attributes,
 					JoinedAt:             p.JoinedAt.UTC(),
 				})
 			}

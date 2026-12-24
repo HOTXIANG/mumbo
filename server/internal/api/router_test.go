@@ -64,6 +64,14 @@ func (f *fakeRoomManager) MoveParticipant(_ context.Context, _, _, _ string) err
 	return nil
 }
 
+func (f *fakeRoomManager) UpdateRoomMetadata(_ context.Context, roomName, metadata string) (*livekit.RoomSnapshot, error) {
+	return &livekit.RoomSnapshot{Name: roomName, Metadata: metadata}, nil
+}
+
+func (f *fakeRoomManager) UpdateSubscriptions(_ context.Context, _, _ string, _ []string, _ bool) error {
+	return nil
+}
+
 func signWebhook(t *testing.T, body []byte) string {
 	t.Helper()
 	sum := sha256.Sum256(body)

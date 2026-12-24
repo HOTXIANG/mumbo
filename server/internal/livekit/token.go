@@ -80,11 +80,23 @@ func IsTokenRevoked(tokenNotBefore, revokeBefore time.Time) bool {
 }
 
 // TokenRequest describes a LiveKit room join token request.
+// Zero values preserve the legacy default policy (CanPublish, CanSubscribe,
+// and CanPublishData granted; privileged flags false).
 type TokenRequest struct {
-	Identity    string
-	DisplayName string
-	RoomName    string
-	Metadata    string
+	Identity             string
+	DisplayName          string
+	RoomName             string
+	Metadata             string
+	Attributes           map[string]string
+	CanPublish           *bool
+	CanSubscribe         *bool
+	CanPublishData       *bool
+	CanPublishSources    []string
+	CanUpdateOwnMetadata *bool
+	CanSubscribeMetrics  *bool
+	Hidden               bool
+	Agent                bool
+	Recorder             bool
 }
 
 // TokenResult holds the minted LiveKit JWT and associated metadata.
@@ -141,21 +153,54 @@ func (m *Minter) MintJoinToken(req TokenRequest) (TokenResult, error) {
 		return TokenResult{}, ErrInvalidTokenRequest
 	}
 
+	if err := ValidateMetadata(req.Metadata); err != nil {
+		return TokenResult{}, err
+	}
+	attrs, err := ValidateAttributes(req.Attributes)
+	if err != nil {
+		return TokenResult{}, err
+	}
+	sources, err := NormalizePublishSources(req.CanPublishSources)
+	if err != nil {
+		return TokenResult{}, err
+	}
+
 	displayName := strings.TrimSpace(req.DisplayName)
 	if displayName == "" {
 		displayName = identity
 	}
 
 	canPublish := true
+	if req.CanPublish != nil {
+		canPublish = *req.CanPublish
+	}
 	canSubscribe := true
+	if req.CanSubscribe != nil {
+		canSubscribe = *req.CanSubscribe
+	}
 	canPublishData := true
+	if req.CanPublishData != nil {
+		canPublishData = *req.CanPublishData
+	}
 
 	grant := &auth.VideoGrant{
-		RoomJoin:       true,
-		Room:           roomName,
-		CanPublish:     &canPublish,
-		CanSubscribe:   &canSubscribe,
-		CanPublishData: &canPublishData,
+		RoomJoin:          true,
+		Room:              roomName,
+		CanPublish:        &canPublish,
+		CanSubscribe:      &canSubscribe,
+		CanPublishData:    &canPublishData,
+		CanPublishSources: sources,
+		Hidden:            req.Hidden,
+		Agent:             req.Agent,
+		Recorder:          req.Recorder,
+	}
+	if req.CanUpdateOwnMetadata != nil {
+		v := *req.CanUpdateOwnMetadata
+		grant.CanUpdateOwnMetadata = &v
+	}
+	if req.CanSubscribeMetrics != nil {
+		v := *req.CanSubscribeMetrics
+		grant.CanSubscribeMetrics = &v
 	}
 
 	at := auth.NewAccessToken(m.apiKey, m.apiSecret).
@@ -164,6 +209,9 @@ func (m *Minter) MintJoinToken(req TokenRequest) (TokenResult, error) {
 		SetMetadata(req.Metadata).
 		SetValidFor(m.ttl).
 		SetVideoGrant(grant)
+	if len(attrs) > 0 {
+		at.SetAttributes(attrs)
+	}
 
 	token, err := at.ToJWT()
 	if err != nil {
