@@ -1042,7 +1042,7 @@ public sealed partial class MainWindow : Window
         await _session.SetLoopbackGainAsync(e.NewValue);
     }
 
-    private Brush ResolveThemeBrush(string key, Windows.UI.Color fallback)
+    private Brush ResolveThemeBrush(string key, global::Windows.UI.Color fallback)
     {
         if (RootGrid?.Resources.TryGetValue(key, out object? localObj) == true && localObj is Brush localBrush)
         {
@@ -1072,10 +1072,10 @@ public sealed partial class MainWindow : Window
 
         if (isActive)
         {
-            var tealStart = Windows.UI.Color.FromArgb(0xF2, 0x00, 0x89, 0x7B);
-            var tealEnd = Windows.UI.Color.FromArgb(0xDB, 0x00, 0x7A, 0xFF);
-            var indigoStart = Windows.UI.Color.FromArgb(0xF2, 0x58, 0x56, 0xD6);
-            var indigoEnd = Windows.UI.Color.FromArgb(0xE0, 0xAF, 0x52, 0xDE);
+            var tealStart = global::Windows.UI.Color.FromArgb(0xF2, 0x00, 0x89, 0x7B);
+            var tealEnd = global::Windows.UI.Color.FromArgb(0xDB, 0x00, 0x7A, 0xFF);
+            var indigoStart = global::Windows.UI.Color.FromArgb(0xF2, 0x58, 0x56, 0xD6);
+            var indigoEnd = global::Windows.UI.Color.FromArgb(0xE0, 0xAF, 0x52, 0xDE);
             LoopbackBannerGradStart.Color = isServer ? indigoStart : tealStart;
             LoopbackBannerGradEnd.Color = isServer ? indigoEnd : tealEnd;
             LoopbackBannerTitle.Text = isServer ? "Server Audio Loopback Active" : "Local Audio Loopback Active";
@@ -1094,20 +1094,20 @@ public sealed partial class MainWindow : Window
         var white = new SolidColorBrush(Microsoft.UI.Colors.White);
         var clear = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
         LoopbackOffButton.Background = mode == LoopbackMode.Off
-            ? new SolidColorBrush(Windows.UI.Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF))
+            ? new SolidColorBrush(global::Windows.UI.Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF))
             : clear;
         LoopbackLocalButton.Background = mode == LoopbackMode.Local
-            ? new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x00, 0x89, 0x7B))
+            ? new SolidColorBrush(global::Windows.UI.Color.FromArgb(0xFF, 0x00, 0x89, 0x7B))
             : clear;
         Brush primaryBrush = ResolveThemeBrush(
             "NeoPrimaryTextBrush",
-            Windows.UI.Color.FromArgb(0xFF, 0xF5, 0xF5, 0xF7));
+            global::Windows.UI.Color.FromArgb(0xFF, 0xF5, 0xF5, 0xF7));
         Brush secondaryBrush = ResolveThemeBrush(
             "NeoSecondaryTextBrush",
-            Windows.UI.Color.FromArgb(0xA6, 0x8E, 0x8E, 0x93));
+            global::Windows.UI.Color.FromArgb(0xA6, 0x8E, 0x8E, 0x93));
         LoopbackLocalButton.Foreground = mode == LoopbackMode.Local ? white : primaryBrush;
         LoopbackServerButton.Background = isServer
-            ? new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x58, 0x56, 0xD6))
+            ? new SolidColorBrush(global::Windows.UI.Color.FromArgb(0xFF, 0x58, 0x56, 0xD6))
             : clear;
         LoopbackServerButton.Foreground = isServer ? white : primaryBrush;
 
@@ -1125,7 +1125,7 @@ public sealed partial class MainWindow : Window
 
         LoopbackVolumeIcon.Glyph = isDeafened ? "\uE74F" : "\uE767";
         LoopbackVolumeIcon.Foreground = isDeafened
-            ? new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x45, 0x3A))
+            ? new SolidColorBrush(global::Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x45, 0x3A))
             : secondaryBrush;
 
         float level = isDeafened || !isActive ? 0f : _session.LoopbackAudioLevel;

@@ -10,6 +10,7 @@ import {
   redactLoopbackSession,
 } from "../src/index.ts";
 import type {
+  LiveKitRemoteAudioTrackLike,
   LiveKitRoomFactory,
   LiveKitRoomLike,
   LoopbackSessionResponse,
@@ -153,7 +154,7 @@ test("DualRoomServerLoopbackEngine isolates pub/sub rooms, scales volume, and re
                     setVolume(v: number) {
                       remoteVolume = v;
                     },
-                  },
+                  } as LiveKitRemoteAudioTrackLike,
                 },
               ],
             ]),
