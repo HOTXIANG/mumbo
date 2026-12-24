@@ -20,6 +20,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
 
     private readonly object _sync = new();
     private readonly IVoiceTransport? _fallback;
+    private readonly Func<nint, string, int> _connectNative;
+    private readonly Func<nint, int> _disconnectNative;
+    private readonly Action<nint> _destroyNative;
     private readonly Func<string?>? _stateJsonProvider;
     private readonly Func<JoinTokenResponse, int>? _connectHandler;
     private readonly Func<int>? _disconnectHandler;
@@ -44,12 +47,33 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private NativeVoiceTransport(nint handle)
     {
         _handle = handle;
+        _connectNative = MumboVoiceNative.Connect;
+        _disconnectNative = MumboVoiceNative.Disconnect;
+        _destroyNative = MumboVoiceNative.DestroyHandle;
         _pollInterval = DefaultPollInterval;
     }
 
-    private NativeVoiceTransport(IVoiceTransport fallback)
+    internal NativeVoiceTransport(
+        nint handle,
+        Func<nint, string, int> connectNative,
+        Func<nint, int> disconnectNative,
+        Action<nint> destroyNative,
+        Func<string?>? stateJsonProvider = null)
     {
-        _fallback = fallback;
+        _handle = handle;
+        _connectNative = connectNative ?? throw new ArgumentNullException(nameof(connectNative));
+        _disconnectNative = disconnectNative ?? throw new ArgumentNullException(nameof(disconnectNative));
+        _destroyNative = destroyNative ?? throw new ArgumentNullException(nameof(destroyNative));
+        _stateJsonProvider = stateJsonProvider ?? (() => null);
+        _pollInterval = DefaultPollInterval;
+    }
+
+    internal NativeVoiceTransport(IVoiceTransport fallback)
+    {
+        _fallback = fallback ?? throw new ArgumentNullException(nameof(fallback));
+        _connectNative = MumboVoiceNative.Connect;
+        _disconnectNative = MumboVoiceNative.Disconnect;
+        _destroyNative = MumboVoiceNative.DestroyHandle;
         _pollInterval = DefaultPollInterval;
         _fallback.StateChanged += OnFallbackStateChanged;
     }
@@ -63,6 +87,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         Func<bool, int>? setDeafenedHandler = null,
         Func<bool, int>? setTransmittingHandler = null)
     {
+        _connectNative = MumboVoiceNative.Connect;
+        _disconnectNative = MumboVoiceNative.Disconnect;
+        _destroyNative = MumboVoiceNative.DestroyHandle;
         _stateJsonProvider = stateJsonProvider ?? throw new ArgumentNullException(nameof(stateJsonProvider));
         TimeSpan resolvedInterval = pollInterval ?? DefaultPollInterval;
         if (resolvedInterval <= TimeSpan.Zero)
@@ -244,45 +271,93 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
 
         if (_fallback is not null)
         {
-            return _fallback.ConnectAsync(token, cancellationToken);
+            return ConnectFallbackAsync(_fallback, token, cancellationToken);
         }
 
-        CancellationTokenSource? previousCts;
-        Task? previousTask;
+        CancellationTokenSource? previousCts = null;
+        Task? previousTask = null;
         string tokenJson = JsonSerializer.Serialize(token);
-        lock (_sync)
+        bool disconnectedPrevious = false;
+        try
         {
-            ThrowIfDisposed();
-            int code = _connectHandler is not null
-                ? _connectHandler(token)
-                : MumboVoiceNative.Connect(_handle, tokenJson);
-            if (code != 0)
+            lock (_sync)
             {
-                throw new InvalidOperationException($"mumbo_voice_connect failed with code {code}.");
+                ThrowIfDisposed();
+                if (_connectionState != VoiceConnectionState.Disconnected)
+                {
+                    (previousCts, previousTask) = DetachPollingLocked();
+                    _ = _disconnectHandler is not null
+                        ? _disconnectHandler()
+                        : _disconnectNative(_handle);
+                    _connectionState = VoiceConnectionState.Disconnected;
+                    _activeChannelId = null;
+                    _activeRoomName = null;
+                    _localIdentity = null;
+                    _isTransmitting = false;
+                    _nativeParticipants = [];
+                    disconnectedPrevious = true;
+                }
+
+                int code = _connectHandler is not null
+                    ? _connectHandler(token)
+                    : _connectNative(_handle, tokenJson);
+                if (code != 0)
+                {
+                    throw new InvalidOperationException($"mumbo_voice_connect failed with code {code}.");
+                }
+
+                _connectionState = VoiceConnectionState.Connected;
+                _activeChannelId = token.ChannelId;
+                _activeRoomName = token.RoomName;
+                _localIdentity = token.Identity;
+                _nativeParticipants =
+                [
+                    new ParticipantState(
+                        Identity: token.Identity,
+                        DisplayName: string.IsNullOrWhiteSpace(token.DisplayName) ? token.Identity : token.DisplayName,
+                        IsSpeaking: _isTransmitting && !_isMuted,
+                        IsMuted: _isMuted,
+                        IsDeafened: _isDeafened,
+                        IsLocal: true),
+                ];
+
+                TrySyncFromNativeStateLocked(allowDisconnect: false, out _, out _);
+                (CancellationTokenSource? staleCts, Task? staleTask) = StartPollingLocked();
+                if (staleCts is not null || staleTask is not null)
+                {
+                    CancelAndDisposeWhenDone(staleCts, staleTask);
+                }
+            }
+        }
+        catch
+        {
+            CancelAndDisposeWhenDone(previousCts, previousTask);
+            if (disconnectedPrevious)
+            {
+                RaiseStateChanged();
             }
 
-            _connectionState = VoiceConnectionState.Connected;
-            _activeChannelId = token.ChannelId;
-            _activeRoomName = token.RoomName;
-            _localIdentity = token.Identity;
-            _nativeParticipants =
-            [
-                new ParticipantState(
-                    Identity: token.Identity,
-                    DisplayName: string.IsNullOrWhiteSpace(token.DisplayName) ? token.Identity : token.DisplayName,
-                    IsSpeaking: _isTransmitting && !_isMuted,
-                    IsMuted: _isMuted,
-                    IsDeafened: _isDeafened,
-                    IsLocal: true),
-            ];
-
-            TrySyncFromNativeStateLocked(allowDisconnect: false, out _, out _);
-            (previousCts, previousTask) = StartPollingLocked();
+            throw;
         }
 
         CancelAndDisposeWhenDone(previousCts, previousTask);
         RaiseStateChanged();
         return Task.CompletedTask;
+    }
+
+    private async Task ConnectFallbackAsync(
+        IVoiceTransport fallback,
+        JoinTokenResponse token,
+        CancellationToken cancellationToken)
+    {
+        if (fallback.ConnectionState != VoiceConnectionState.Disconnected)
+        {
+            await fallback.DisconnectAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+        await fallback.ConnectAsync(token, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task DisconnectAsync(CancellationToken cancellationToken = default)
@@ -304,7 +379,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             (pollCts, pollTask) = DetachPollingLocked();
             _ = _disconnectHandler is not null
                 ? _disconnectHandler()
-                : MumboVoiceNative.Disconnect(_handle);
+                : _disconnectNative(_handle);
             _connectionState = VoiceConnectionState.Disconnected;
             _activeChannelId = null;
             _activeRoomName = null;
@@ -627,7 +702,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
 
         if (handleToDestroy != nint.Zero)
         {
-            MumboVoiceNative.DestroyHandle(handleToDestroy);
+            _destroyNative(handleToDestroy);
         }
     }
 

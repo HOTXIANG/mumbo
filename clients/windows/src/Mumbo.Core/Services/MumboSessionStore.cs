@@ -382,6 +382,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         ServerBookmark bookmark = ActiveBookmark
             ?? throw new InvalidOperationException("No active server bookmark.");
 
+        if (_transport.ConnectionState == VoiceConnectionState.Connected
+            && string.Equals(_transport.ActiveChannelId, channelId, StringComparison.Ordinal))
+        {
+            SelectedChannelId = channelId;
+            return;
+        }
+
         IsBusy = true;
         try
         {
@@ -393,6 +400,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             JoinTokenResponse token = await client.RequestJoinTokenAsync(channelId, tokenRequest, cancellationToken)
                 .ConfigureAwait(false);
+            if (_transport.ConnectionState != VoiceConnectionState.Disconnected)
+            {
+                await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             await _transport.ConnectAsync(token, cancellationToken).ConfigureAwait(false);
             SelectedChannelId = channelId;
             PushToast("Joined channel", $"Joined {token.RoomName}.", ToastSeverity.Success);
