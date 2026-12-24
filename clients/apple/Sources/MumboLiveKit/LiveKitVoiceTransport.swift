@@ -123,9 +123,24 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var isLocalInputSuppressed: Bool {
         isMuted || isDeafened || isServerMuted || isServerDeafened || (currentTransmitMode == .ptt && !isPTTActive)
     }
+    private var isEffectiveInputMuted: Bool {
+        isMuted || isDeafened || isServerMuted || isServerDeafened
+    }
+    public var isHardwareMuteSyncSupported: Bool {
+        hardwareMuteSync.isSupported
+    }
+    private var hardwareMuteSync: MumboHardwareMuteSyncStateMachine = {
+        #if os(iOS)
+        if #available(iOS 17.0, *) {
+            return MumboHardwareMuteSyncStateMachine(isSupported: true)
+        }
+        #endif
+        return MumboHardwareMuteSyncStateMachine(isSupported: false)
+    }()
     private var isIdleHardwareMuted: Bool = false
     #if os(iOS)
     private var routeChangeObserver: NSObjectProtocol?
+    private var inputMuteChangeObserver: NSObjectProtocol?
     #endif
     private var qosSamplingTask: Task<Void, Never>?
     private var lastQoSSampleUptime: UInt64 = 0
@@ -285,6 +300,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         LiveKitAudioRackBridge.shared.detachProcessors()
         stopHealthWatchdog()
         stopObservingRouteChanges()
+        stopObservingHardwareInputMuteChanges()
+        hardwareMuteSync.setCallActive(false, effectiveMuted: isEffectiveInputMuted)
         stopQoSSamplingLoop()
         stopMeteringLoop()
         resetRemoteVolumeQueue()
@@ -469,7 +486,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             }
             sfuChannelMediaACL = Self.channelMediaACL(from: newRoom.localParticipant.permissions)
             refreshAudioDevices()
+            hardwareMuteSync.setCallActive(true, effectiveMuted: isEffectiveInputMuted)
             startObservingRouteChanges()
+            startObservingHardwareInputMuteChanges()
+            syncAppMuteToHardware()
             startHealthWatchdog()
             startMeteringLoop()
             startQoSSamplingLoop()
@@ -489,6 +509,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             LiveKitAudioRackBridge.shared.detachProcessors()
             stopHealthWatchdog()
             stopObservingRouteChanges()
+            stopObservingHardwareInputMuteChanges()
+            hardwareMuteSync.setCallActive(false, effectiveMuted: isEffectiveInputMuted)
             audioSessionCoordinator.release(.activeCall)
             stopQoSSamplingLoop()
             stopMeteringLoop()
@@ -528,6 +550,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         LiveKitAudioRackBridge.shared.detachProcessors()
         stopHealthWatchdog()
         stopObservingRouteChanges()
+        stopObservingHardwareInputMuteChanges()
+        hardwareMuteSync.setCallActive(false, effectiveMuted: isEffectiveInputMuted)
         LiveKitAudioRackBridge.shared.inputGate.setSelfMuted(true)
         audioSessionCoordinator.release(.activeCall)
         stopQoSSamplingLoop()
@@ -881,11 +905,13 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     bluetoothMuteLock.userExplicitlySetMute(rollbackMuted)
                     LiveKitAudioRackBridge.shared.inputGate.setSelfMuted(rollbackMuted)
                     localAudioLevel = (isDeafened || rollbackMuted || isServerMuted || isServerDeafened) ? 0.0 : previousAudioLevel
+                    syncAppMuteToHardware()
                     rebuildParticipants()
                     throw Self.mapMicrophoneErrorIfNeeded(error)
                 }
             }
         }
+        syncAppMuteToHardware()
         rebuildParticipants()
     }
 
@@ -959,11 +985,13 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     }
                     localAudioLevel = (rollbackDeafened || rollbackMuted || isServerMuted || isServerDeafened) ? 0.0 : previousAudioLevel
                     applyAllRemoteAudioPlayoutVolumes(in: room)
+                    syncAppMuteToHardware()
                     rebuildParticipants()
                     throw Self.mapMicrophoneErrorIfNeeded(error)
                 }
             }
         }
+        syncAppMuteToHardware()
         rebuildParticipants()
     }
 
@@ -1004,6 +1032,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             }
             lastPublishedAudioConfig = audioProcessingConfig
         }
+        syncAppMuteToHardware()
         rebuildParticipants()
     }
 
@@ -1035,6 +1064,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     public func setVADConfiguration(_ configuration: MumboVADConfiguration) {
         LiveKitAudioRackBridge.shared.inputGate.updateVADConfiguration(configuration)
+    }
+
+    public func setInputMicGain(_ gain: Float) {
+        LiveKitAudioRackBridge.shared.inputGate.setInputGain(gain)
     }
 
     /// Filters system-initiated mute callbacks through the `1.5s` Bluetooth route-change lock.
@@ -1184,6 +1217,83 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             routeChangeObserver = nil
         }
         #endif
+    }
+
+    // MARK: - iOS 17+ AVAudioApplication Hardware Mute Sync (Safe macOS Fallback)
+
+    private func startObservingHardwareInputMuteChanges() {
+        #if os(iOS)
+        guard #available(iOS 17.0, *) else { return }
+        stopObservingHardwareInputMuteChanges()
+        inputMuteChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioApplication.inputMuteStateChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let muted = notification.userInfo?[AVAudioApplication.muteStateKey] as? Bool else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                await self?.handleHardwareInputMuteNotification(muted)
+            }
+        }
+        #endif
+    }
+
+    private func stopObservingHardwareInputMuteChanges() {
+        #if os(iOS)
+        if let observer = inputMuteChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+            inputMuteChangeObserver = nil
+        }
+        #endif
+    }
+
+    private func syncAppMuteToHardware() {
+        let command = hardwareMuteSync.syncAppToHardware(effectiveMuted: isEffectiveInputMuted)
+        if case let .setHardwareInputMuted(targetMuted) = command {
+            applyHardwareInputMuted(targetMuted)
+        }
+    }
+
+    private func applyHardwareInputMuted(_ muted: Bool) {
+        #if os(iOS)
+        guard #available(iOS 17.0, *) else {
+            hardwareMuteSync.recordHardwareSyncResult(targetMuted: muted, succeeded: false)
+            return
+        }
+        do {
+            try AVAudioApplication.shared.setInputMuted(muted)
+            hardwareMuteSync.recordHardwareSyncResult(targetMuted: muted, succeeded: true)
+        } catch {
+            hardwareMuteSync.recordHardwareSyncResult(targetMuted: muted, succeeded: false)
+        }
+        #else
+        hardwareMuteSync.recordHardwareSyncResult(targetMuted: muted, succeeded: false)
+        #endif
+    }
+
+    private func handleHardwareInputMuteNotification(_ hardwareMuted: Bool) async {
+        let accepted = handleSystemMuteStateUpdate(hardwareMuted)
+        let reaction = hardwareMuteSync.handleHardwareMuteNotification(
+            hardwareMuted: hardwareMuted,
+            isServerMuted: isServerMuted,
+            isServerDeafened: isServerDeafened,
+            isDeafened: isDeafened,
+            bluetoothLockAccepted: accepted
+        )
+        switch reaction {
+        case .ignore:
+            return
+        case let .reassertHardwareMuted(targetMuted):
+            applyHardwareInputMuted(targetMuted)
+        case let .applyAppMute(muted, shouldUndeafen):
+            if shouldUndeafen {
+                try? await setDeafened(false)
+            }
+            try? await setMuted(muted)
+            onStateChange?()
+        }
     }
 
     // MARK: - ACL-Gated Screen Sharing & Optional Video
@@ -2884,6 +2994,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             localLevelSmoother.reset()
             LiveKitAudioRackBridge.shared.inputGate.setSelfMuted(true)
         }
+        syncAppMuteToHardware()
     }
 
     fileprivate func handleRoomDidUpdatePermissions(
@@ -2942,6 +3053,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         LiveKitAudioRackBridge.shared.detachProcessors()
         stopHealthWatchdog()
         stopObservingRouteChanges()
+        stopObservingHardwareInputMuteChanges()
+        hardwareMuteSync.setCallActive(false, effectiveMuted: isEffectiveInputMuted)
         LiveKitAudioRackBridge.shared.inputGate.setSelfMuted(true)
         audioSessionCoordinator.release(.activeCall)
         stopQoSSamplingLoop()

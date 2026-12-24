@@ -1,0 +1,24 @@
+{
+  "id": 10,
+  "timestamp": "2026-12-24T12:01:00Z",
+  "type": "channel_created",
+  "channel_id": "general",
+  "room_name": "mumbo-general",
+  "channel": {
+    "id": "general",
+    "parent_id": "root",
+    "name": "General",
+    "description": "General voice channel",
+    "position": 1,
+    "max_users": 25,
+    "temporary": false,
+    "has_password": false,
+    "audio_profile": "voice",
+    "allow_screen_share": true,
+    "allow_video": false,
+    "room_name": "mumbo-general",
+    "e2ee_enabled": false,
+    "e2ee_mode": "none",
+    "created_at": "2026-12-24T12:00:00Z"
+  }
+}

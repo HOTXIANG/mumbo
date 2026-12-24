@@ -52,22 +52,30 @@ public enum MumboColorSchemeOption: String, CaseIterable, Identifiable, Codable,
 @MainActor
 public final class MumboPreferencesStore: ObservableObject {
     nonisolated public static let defaultParticipantAudioStorageKey = "mumbo.prefs.participantAudio.v1"
+    nonisolated public static let defaultChannelDisplayStorageKey = "mumbo.prefs.channelDisplay.v1"
 
     private enum Keys {
         static let colorSchemeOption = "mumbo.prefs.colorSchemeOption"
         static let pttHotkeyCode = "mumbo.prefs.pttHotkeyCode"
         static let vadLowerThreshold = "mumbo.prefs.vadLowerThreshold"
         static let vadUpperThreshold = "mumbo.prefs.vadUpperThreshold"
+        static let vadSilenceHoldMs = "mumbo.prefs.vadSilenceHoldMs"
+        static let inputMicGainPercent = "mumbo.prefs.inputMicGainPercent"
+        static let sidetoneEnabled = "mumbo.prefs.sidetoneEnabled"
+        static let sidetoneVolumePercent = "mumbo.prefs.sidetoneVolumePercent"
+        static let hasCompletedVADOnboarding = "mumbo.prefs.hasCompletedVADOnboarding"
         static let voiceProcessingEnabled = "mumbo.prefs.voiceProcessingEnabled"
         static let pluginHostBufferFrames = "mumbo.prefs.pluginHostBufferFrames"
         static let showPTTButton = "mumbo.prefs.showPTTButton"
         static let transmitMode = "mumbo.prefs.transmitMode"
         static let prioritySpeakerDuckingEnabled = "mumbo.prefs.prioritySpeakerDuckingEnabled"
         static let prioritySpeakerDuckFactor = "mumbo.prefs.prioritySpeakerDuckFactor"
+        static let showHiddenChannels = "mumbo.prefs.showHiddenChannels"
     }
 
     private let userDefaults: UserDefaults
     private let participantAudioStorageKey: String
+    private let channelDisplayStorageKey: String
 
     @Published public var colorSchemeOption: MumboColorSchemeOption {
         didSet { userDefaults.set(colorSchemeOption.rawValue, forKey: Keys.colorSchemeOption) }
@@ -92,6 +100,57 @@ public final class MumboPreferencesStore: ObservableObject {
             if clamped != vadUpperThreshold { vadUpperThreshold = clamped; return }
             userDefaults.set(clamped, forKey: Keys.vadUpperThreshold)
         }
+    }
+
+    /// VAD silence hold / hangover duration in milliseconds (`0...300`, step `10`).
+    @Published public var vadSilenceHoldMs: Int {
+        didSet {
+            let clamped = MumboVADConfiguration.clampSilenceHoldMs(vadSilenceHoldMs)
+            if clamped != vadSilenceHoldMs { vadSilenceHoldMs = clamped; return }
+            userDefaults.set(clamped, forKey: Keys.vadSilenceHoldMs)
+        }
+    }
+
+    /// Software input microphone gain percentage (`0...200`, default `100%`) with soft-knee limiting.
+    @Published public var inputMicGainPercent: Double {
+        didSet {
+            let clamped = MumboMicGainLimiter.sanitizePercent(inputMicGainPercent)
+            if clamped != inputMicGainPercent { inputMicGainPercent = clamped; return }
+            userDefaults.set(clamped, forKey: Keys.inputMicGainPercent)
+        }
+    }
+
+    /// Normalized input microphone gain multiplier (`0.0...2.0`).
+    public var inputMicGain: Float {
+        MumboMicGainLimiter.sanitizeGain(Float(inputMicGainPercent / 100.0))
+    }
+
+    /// Whether sidetone preference is enabled (audible AU sidetone DSP bus routing is out of scope here).
+    @Published public var sidetoneEnabled: Bool {
+        didSet { userDefaults.set(sidetoneEnabled, forKey: Keys.sidetoneEnabled) }
+    }
+
+    /// Persisted sidetone monitor volume percentage (`0...100`, default `50%`).
+    @Published public var sidetoneVolumePercent: Double {
+        didSet {
+            let clamped = Self.clampSidetoneVolumePercent(sidetoneVolumePercent)
+            if clamped != sidetoneVolumePercent { sidetoneVolumePercent = clamped; return }
+            userDefaults.set(clamped, forKey: Keys.sidetoneVolumePercent)
+        }
+    }
+
+    /// Persisted flag recording whether the user completed or dismissed the first-run VAD onboarding wizard.
+    @Published public var hasCompletedVADOnboarding: Bool {
+        didSet { userDefaults.set(hasCompletedVADOnboarding, forKey: Keys.hasCompletedVADOnboarding) }
+    }
+
+    /// Current VAD configuration derived from persisted thresholds and silence hold duration.
+    public var vadConfiguration: MumboVADConfiguration {
+        MumboVADConfiguration(
+            lowerThreshold: vadLowerThreshold,
+            upperThreshold: vadUpperThreshold,
+            holdDurationSeconds: Double(vadSilenceHoldMs) / 1_000.0
+        )
     }
 
     @Published public var voiceProcessingEnabled: Bool {
@@ -130,12 +189,22 @@ public final class MumboPreferencesStore: ObservableObject {
     /// Default entries (`volume == 1.0 && !isLocallyMuted`) and empty server maps are pruned automatically.
     @Published public private(set) var participantAudioPreferencesByServer: [String: [String: ParticipantAudioPreference]]
 
+    /// Whether locally hidden channels are shown in the channel tree.
+    @Published public var showHiddenChannels: Bool {
+        didSet { userDefaults.set(showHiddenChannels, forKey: Keys.showHiddenChannels) }
+    }
+
+    /// Persisted per-server channel pin & hide sets keyed by canonical server URL (`scheme://host[:port][/path]`).
+    @Published public private(set) var channelDisplayPreferencesByServer: [String: ChannelDisplayPreferences]
+
     public init(
         userDefaults: UserDefaults = .standard,
-        participantAudioStorageKey: String = MumboPreferencesStore.defaultParticipantAudioStorageKey
+        participantAudioStorageKey: String = MumboPreferencesStore.defaultParticipantAudioStorageKey,
+        channelDisplayStorageKey: String = MumboPreferencesStore.defaultChannelDisplayStorageKey
     ) {
         self.userDefaults = userDefaults
         self.participantAudioStorageKey = participantAudioStorageKey
+        self.channelDisplayStorageKey = channelDisplayStorageKey
 
         self.colorSchemeOption = userDefaults.string(forKey: Keys.colorSchemeOption)
             .flatMap(MumboColorSchemeOption.init(rawValue:)) ?? .system
@@ -148,6 +217,31 @@ public final class MumboPreferencesStore: ObservableObject {
         let clampedLower = min(max(0.0, savedLower), 0.95)
         self.vadLowerThreshold = clampedLower
         self.vadUpperThreshold = min(max(clampedLower, savedUpper), 1.0)
+
+        let savedHoldMs = userDefaults.object(forKey: Keys.vadSilenceHoldMs) as? Int
+            ?? MumboVADConfiguration.defaultSilenceHoldMs
+        self.vadSilenceHoldMs = MumboVADConfiguration.clampSilenceHoldMs(savedHoldMs)
+
+        let savedMicGainPercent: Double = {
+            if let num = userDefaults.object(forKey: Keys.inputMicGainPercent) as? NSNumber,
+               CFGetTypeID(num) != CFBooleanGetTypeID() {
+                return num.doubleValue
+            }
+            return MumboMicGainLimiter.defaultPercent
+        }()
+        self.inputMicGainPercent = MumboMicGainLimiter.sanitizePercent(savedMicGainPercent)
+
+        self.sidetoneEnabled = userDefaults.object(forKey: Keys.sidetoneEnabled) as? Bool ?? false
+        let savedSidetoneVolume: Double = {
+            if let num = userDefaults.object(forKey: Keys.sidetoneVolumePercent) as? NSNumber,
+               CFGetTypeID(num) != CFBooleanGetTypeID() {
+                return num.doubleValue
+            }
+            return 50.0
+        }()
+        self.sidetoneVolumePercent = Self.clampSidetoneVolumePercent(savedSidetoneVolume)
+
+        self.hasCompletedVADOnboarding = userDefaults.object(forKey: Keys.hasCompletedVADOnboarding) as? Bool ?? false
 
         self.voiceProcessingEnabled = userDefaults.object(forKey: Keys.voiceProcessingEnabled) as? Bool ?? true
 
@@ -172,6 +266,112 @@ public final class MumboPreferencesStore: ObservableObject {
             from: userDefaults,
             key: participantAudioStorageKey
         )
+        self.showHiddenChannels = userDefaults.object(forKey: Keys.showHiddenChannels) as? Bool ?? false
+        self.channelDisplayPreferencesByServer = Self.loadChannelDisplayPreferences(
+            from: userDefaults,
+            key: channelDisplayStorageKey
+        )
+    }
+
+    // MARK: - Canonical Server-URL-Scoped Channel Pin & Hide Persistence
+
+    public func channelDisplayPreferences(forServerURL baseURLString: String) -> ChannelDisplayPreferences {
+        let canonical = MumboServerURLNormalizer.channelPrefsServerKey(baseURLString: baseURLString)
+        guard !canonical.isEmpty else { return ChannelDisplayPreferences() }
+        return channelDisplayPreferencesByServer[canonical] ?? ChannelDisplayPreferences()
+    }
+
+    public func isChannelPinned(serverURL baseURLString: String, channelID: String) -> Bool {
+        guard let normalizedID = Self.normalizedComponent(channelID) else { return false }
+        return channelDisplayPreferences(forServerURL: baseURLString).pinnedChannelIDs.contains(normalizedID)
+    }
+
+    public func isChannelHidden(serverURL baseURLString: String, channelID: String) -> Bool {
+        guard let normalizedID = Self.normalizedComponent(channelID) else { return false }
+        return channelDisplayPreferences(forServerURL: baseURLString).hiddenChannelIDs.contains(normalizedID)
+    }
+
+    public func setChannelPinned(serverURL baseURLString: String, channelID: String, pinned: Bool) {
+        let canonical = MumboServerURLNormalizer.channelPrefsServerKey(baseURLString: baseURLString)
+        guard !canonical.isEmpty, let normalizedID = Self.normalizedComponent(channelID) else { return }
+        var prefs = channelDisplayPreferencesByServer[canonical] ?? ChannelDisplayPreferences()
+        var pinnedSet = Set(prefs.pinnedChannelIDs)
+        var hiddenSet = Set(prefs.hiddenChannelIDs)
+        if pinned {
+            pinnedSet.insert(normalizedID)
+            hiddenSet.remove(normalizedID)
+        } else {
+            pinnedSet.remove(normalizedID)
+        }
+        prefs.pinnedChannelIDs = pinnedSet.sorted()
+        prefs.hiddenChannelIDs = hiddenSet.sorted()
+        storeChannelDisplayPreferences(prefs, forCanonicalServerURL: canonical)
+    }
+
+    public func setChannelHidden(serverURL baseURLString: String, channelID: String, hidden: Bool) {
+        let canonical = MumboServerURLNormalizer.channelPrefsServerKey(baseURLString: baseURLString)
+        guard !canonical.isEmpty, let normalizedID = Self.normalizedComponent(channelID) else { return }
+        var prefs = channelDisplayPreferencesByServer[canonical] ?? ChannelDisplayPreferences()
+        var pinnedSet = Set(prefs.pinnedChannelIDs)
+        var hiddenSet = Set(prefs.hiddenChannelIDs)
+        if hidden {
+            hiddenSet.insert(normalizedID)
+            pinnedSet.remove(normalizedID)
+        } else {
+            hiddenSet.remove(normalizedID)
+        }
+        prefs.pinnedChannelIDs = pinnedSet.sorted()
+        prefs.hiddenChannelIDs = hiddenSet.sorted()
+        storeChannelDisplayPreferences(prefs, forCanonicalServerURL: canonical)
+    }
+
+    private func storeChannelDisplayPreferences(
+        _ preferences: ChannelDisplayPreferences,
+        forCanonicalServerURL canonicalURL: String
+    ) {
+        var next = channelDisplayPreferencesByServer
+        if preferences.isEmpty {
+            next.removeValue(forKey: canonicalURL)
+        } else {
+            next[canonicalURL] = preferences
+        }
+        channelDisplayPreferencesByServer = next
+        persistChannelDisplayPreferences()
+    }
+
+    private func persistChannelDisplayPreferences() {
+        if channelDisplayPreferencesByServer.isEmpty {
+            userDefaults.removeObject(forKey: channelDisplayStorageKey)
+            return
+        }
+        if let data = try? JSONEncoder().encode(channelDisplayPreferencesByServer) {
+            userDefaults.set(data, forKey: channelDisplayStorageKey)
+        }
+    }
+
+    private static func loadChannelDisplayPreferences(
+        from userDefaults: UserDefaults,
+        key: String
+    ) -> [String: ChannelDisplayPreferences] {
+        guard let data = userDefaults.data(forKey: key),
+              let rawRoot = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            return [:]
+        }
+        var sanitized: [String: ChannelDisplayPreferences] = [:]
+        for (rawKey, rawValue) in rawRoot {
+            let canonical = MumboServerURLNormalizer.channelPrefsServerKey(baseURLString: rawKey)
+            guard !canonical.isEmpty,
+                  let dict = rawValue as? [String: Any] else {
+                continue
+            }
+            let pinned = (dict["pinned_channel_ids"] as? [Any])?.compactMap { $0 as? String }.compactMap(normalizedComponent) ?? []
+            let hidden = (dict["hidden_channel_ids"] as? [Any])?.compactMap { $0 as? String }.compactMap(normalizedComponent) ?? []
+            let prefs = ChannelDisplayPreferences(pinnedChannelIDs: pinned, hiddenChannelIDs: hidden)
+            if !prefs.isEmpty {
+                sanitized[canonical] = prefs
+            }
+        }
+        return sanitized
     }
 
     // MARK: - Canonical Per-User Audio Persistence
@@ -276,6 +476,15 @@ public final class MumboPreferencesStore: ObservableObject {
     private static func clampDuckFactor(_ raw: Double) -> Double {
         if raw.isNaN { return 0.25 }
         return min(1.0, max(0.0, raw))
+    }
+
+    private static func clampSidetoneVolumePercent(_ raw: Double) -> Double {
+        guard raw.isFinite else {
+            if raw == .infinity { return 100.0 }
+            if raw == -.infinity { return 0.0 }
+            return 50.0
+        }
+        return min(100.0, max(0.0, raw))
     }
 
     /// Tolerantly loads persisted per-user audio preferences.

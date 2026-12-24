@@ -19,6 +19,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/mcp"
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
+	"github.com/HOTXIANG/mumbo/server/internal/profile"
 	"github.com/HOTXIANG/mumbo/server/internal/rbac"
 	"github.com/HOTXIANG/mumbo/server/internal/users"
 )
@@ -141,6 +142,12 @@ func NewAdminHandlerWithOptions(
 		if limit > 0 {
 			s.adminMutationLimiter = newClientRateLimiter(limit, defaultRateLimitWindow, nil)
 		}
+	}
+	if s.profiles == nil {
+		s.profiles = profile.NewMemoryProfileStore()
+	}
+	if s.avatars == nil {
+		s.avatars = profile.NewMemoryAvatarStorage(s.effectiveAvatarMaxBytes())
 	}
 	if s.startedAt.IsZero() {
 		s.startedAt = time.Now().UTC()

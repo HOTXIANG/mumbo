@@ -347,12 +347,6 @@ func TestAdminUsersDeactivateDeleteSessionRevocationAndAuditRedaction(t *testing
 		t.Fatalf("expected session revoker called on deactivate and delete, got %v", revokedUserIDs)
 	}
 
-	// Confirm DELETE /api/v1/admin/users/{id}/bio is NOT implemented here (owned by #318).
-	bioRec := doAdminJSONRequest(t, handler, http.MethodDelete, "/api/v1/admin/users/"+created.ID+"/bio", adminToken, nil, nil)
-	if bioRec.Code != http.StatusNotFound && bioRec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("expected /bio endpoint to be absent (404/405), got %d", bioRec.Code)
-	}
-
 	// Confirm audit log recorded redacted deactivation reason (never raw bearer secret).
 	page, err := auditStore.Query(context.Background(), audit.Query{Action: "admin.user.deactivate", Limit: 10})
 	if err != nil || len(page.Entries) != 1 {

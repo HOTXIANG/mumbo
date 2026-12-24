@@ -37,6 +37,7 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/v1/admin/auth/me", wrap(s.admin.RequireRole(adminauth.RoleViewer, http.HandlerFunc(s.handleAdminMe))))
 	mux.Handle("GET /api/v1/admin/config", wrap(s.admin.RequireRole(adminauth.RoleViewer, http.HandlerFunc(s.handleAdminConfig))))
 	mux.Handle("GET /api/v1/admin/overview", wrap(s.admin.RequireRole(adminauth.RoleViewer, http.HandlerFunc(s.handleAdminOverview))))
+	mux.Handle("DELETE /api/v1/admin/users/{id}/bio", wrap(s.admin.RequireRole(adminauth.RoleModerator, http.HandlerFunc(s.handleAdminResetUserBio))))
 	if s.metrics != nil {
 		mux.Handle("GET /metrics", wrap(s.admin.RequireRole(adminauth.RoleViewer, s.metrics.Handler())))
 	}

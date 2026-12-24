@@ -8,8 +8,11 @@ use serde::{Deserialize, Serialize};
 pub mod channel_switch;
 pub mod mcp;
 pub mod mcp_http;
+pub mod preset_v2;
 pub mod recovery;
 pub mod vad;
+
+pub use preset_v2::*;
 
 /// Response payload from `GET /healthz`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,6 +333,75 @@ pub struct ChannelNode {
 pub struct FlatChannelEntry {
     pub channel: Channel,
     pub depth: usize,
+}
+
+/// Deterministic ordered channel sections separating local pinned channels
+/// from the remaining hierarchy (mirroring Apple `MumboChannelNode.orderWithPinAndHide`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderedChannelSections {
+    pub pinned: Vec<Channel>,
+    pub tree: Vec<ChannelNode>,
+}
+
+fn compare_channels(a: &Channel, b: &Channel) -> std::cmp::Ordering {
+    a.position
+        .cmp(&b.position)
+        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+/// Deterministically orders visible channels into top-level `pinned` and remaining `tree` sections.
+///
+/// Mirrors Apple `MumboCore.MumboChannelNode.orderWithPinAndHide`:
+/// - When `show_hidden` is `false`, channels in `hidden_ids` (and their subtrees) are omitted.
+/// - Visible channels in `pinned_ids` appear exactly once in `pinned`, sorted by
+///   `(position, lower(name).utf8, id.utf8)`.
+/// - Pinned channels are removed from `tree` without duplication; their visible non-pinned
+///   children are promoted upward so no visible channel is ever lost.
+pub fn order_channels_with_pin_hide(
+    channels: &[Channel],
+    pinned_ids: &HashSet<String>,
+    hidden_ids: &HashSet<String>,
+    show_hidden: bool,
+) -> OrderedChannelSections {
+    fn prune(
+        nodes: &[ChannelNode],
+        pinned_ids: &HashSet<String>,
+        hidden_ids: &HashSet<String>,
+        show_hidden: bool,
+        pinned_out: &mut Vec<Channel>,
+    ) -> Vec<ChannelNode> {
+        let mut remaining = Vec::new();
+        for node in nodes {
+            if !show_hidden && hidden_ids.contains(&node.channel.id) {
+                continue;
+            }
+            let pruned_children = prune(
+                &node.children,
+                pinned_ids,
+                hidden_ids,
+                show_hidden,
+                pinned_out,
+            );
+            if pinned_ids.contains(&node.channel.id) {
+                pinned_out.push(node.channel.clone());
+                remaining.extend(pruned_children);
+            } else {
+                remaining.push(ChannelNode {
+                    channel: node.channel.clone(),
+                    children: pruned_children,
+                });
+            }
+        }
+        remaining.sort_by(|a, b| compare_channels(&a.channel, &b.channel));
+        remaining
+    }
+
+    let full_tree = build_channel_tree(channels);
+    let mut pinned = Vec::new();
+    let tree = prune(&full_tree, pinned_ids, hidden_ids, show_hidden, &mut pinned);
+    pinned.sort_by(compare_channels);
+    OrderedChannelSections { pinned, tree }
 }
 
 /// Builds a deterministic hierarchical channel tree sorted by `(position, lower(name), id)`.
@@ -964,6 +1036,71 @@ mod tests {
         let empty_presence: PresenceResponse =
             serde_json::from_str(r#"{"participants":[]}"#).expect("valid empty PresenceResponse");
         assert!(empty_presence.participants.is_empty());
+    }
+
+    #[test]
+    fn order_channels_with_pin_hide_promotes_without_duplication() {
+        let channels = vec![
+            sample_channel("root", None, "Root", 0),
+            sample_channel("general", Some("root"), "General", 1),
+            sample_channel("music", Some("root"), "Music", 2),
+            sample_channel("lofi", Some("music"), "Lo-Fi", 0),
+            sample_channel("secret", Some("root"), "Secret", 3),
+            sample_channel("secret-sub", Some("secret"), "Secret Sub", 0),
+            sample_channel("alpha-pin", Some("root"), "Alpha Pin", 2),
+            sample_channel("b-pin", Some("root"), "alpha pin", 2),
+        ];
+
+        let pinned: HashSet<String> = ["music", "alpha-pin", "b-pin", "secret"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let hidden: HashSet<String> = ["secret"].into_iter().map(str::to_string).collect();
+
+        // show_hidden = false: secret (and its subtree) excluded from both pinned and tree;
+        // music promoted to pinned without duplicating in tree, and its child `lofi` promoted under root.
+        let sections = order_channels_with_pin_hide(&channels, &pinned, &hidden, false);
+        let pinned_ids: Vec<&str> = sections.pinned.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(pinned_ids, vec!["alpha-pin", "b-pin", "music"]);
+
+        let tree_flat_entries = flatten_channel_tree(&sections.tree);
+        let tree_flat: Vec<(&str, usize)> = tree_flat_entries
+            .iter()
+            .map(|e| (e.channel.id.as_str(), e.depth))
+            .collect();
+        assert_eq!(tree_flat, vec![("root", 0), ("lofi", 1), ("general", 1)]);
+
+        // show_hidden = true: secret appears once in pinned and secret-sub under root.
+        let with_hidden = order_channels_with_pin_hide(&channels, &pinned, &hidden, true);
+        let hidden_pinned_ids: Vec<&str> =
+            with_hidden.pinned.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            hidden_pinned_ids,
+            vec!["alpha-pin", "b-pin", "music", "secret"]
+        );
+        let hidden_tree_entries = flatten_channel_tree(&with_hidden.tree);
+        let hidden_tree_ids: Vec<&str> = hidden_tree_entries
+            .iter()
+            .map(|e| e.channel.id.as_str())
+            .collect();
+        assert_eq!(
+            hidden_tree_ids,
+            vec!["root", "lofi", "secret-sub", "general"]
+        );
+
+        // Ensure zero duplicate IDs across pinned + tree.
+        let mut seen = HashSet::new();
+        for ch in with_hidden
+            .pinned
+            .iter()
+            .chain(hidden_tree_entries.iter().map(|e| &e.channel))
+        {
+            assert!(
+                seen.insert(ch.id.as_str()),
+                "duplicate channel id {}",
+                ch.id
+            );
+        }
     }
 
     #[test]

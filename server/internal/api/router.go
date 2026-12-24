@@ -14,6 +14,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/acl"
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
 	"github.com/HOTXIANG/mumbo/server/internal/adminui"
+	"github.com/HOTXIANG/mumbo/server/internal/attachments"
 	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
@@ -24,6 +25,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/observability"
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
+	"github.com/HOTXIANG/mumbo/server/internal/profile"
 	"github.com/HOTXIANG/mumbo/server/internal/rbac"
 	"github.com/HOTXIANG/mumbo/server/internal/users"
 )
@@ -40,6 +42,9 @@ type Server struct {
 	cfg                     config.Config
 	channels                *channel.Store
 	messages                message.MessageStore
+	profiles                profile.ProfileStore
+	avatars                 profile.AvatarStorage
+	attachments             attachments.Store
 	minter                  livekit.TokenMinter
 	webhooks                livekit.WebhookVerifier
 	rooms                   livekit.RoomManager
@@ -74,6 +79,7 @@ type Server struct {
 	channelCreateLimiter    *clientRateLimiter
 	messageLimiter          *clientRateLimiter
 	treeBroadcastLimiter    *clientRateLimiter
+	attachmentUploadLimiter *clientRateLimiter
 	statusLimiter           *clientRateLimiter
 	loopbackLimiter         *clientRateLimiter
 	loopbackIdentityLimiter *clientRateLimiter
@@ -309,6 +315,18 @@ func NewHandlerWithOptions(
 	if s.messages == nil {
 		s.messages = message.NewMemoryStore()
 	}
+	if s.profiles == nil {
+		s.profiles = profile.NewMemoryProfileStore()
+	}
+	if s.avatars == nil {
+		s.avatars = profile.NewMemoryAvatarStorage(s.effectiveAvatarMaxBytes())
+	}
+	if s.attachments == nil {
+		s.attachments = attachments.NewMemoryStore(attachments.StoreOptions{
+			OrphanTTL:    cfg.AttachmentOrphanTTL,
+			RetentionTTL: cfg.AttachmentRetentionTTL,
+		})
+	}
 	if s.acl == nil {
 		s.acl = acl.NewMemoryStore()
 	}
@@ -340,6 +358,9 @@ func NewHandlerWithOptions(
 	}
 	if s.treeBroadcastLimiter == nil && cfg.TreeBroadcastRateLimitPerMin > 0 {
 		s.treeBroadcastLimiter = newClientRateLimiter(cfg.TreeBroadcastRateLimitPerMin, defaultRateLimitWindow, nil)
+	}
+	if s.attachmentUploadLimiter == nil && cfg.AttachmentUploadRateLimitPerMin > 0 {
+		s.attachmentUploadLimiter = newClientRateLimiter(cfg.AttachmentUploadRateLimitPerMin, defaultRateLimitWindow, nil)
 	}
 	if s.statusLimiter == nil && cfg.StatusRateLimitPerMin > 0 {
 		s.statusLimiter = newClientRateLimiter(cfg.StatusRateLimitPerMin, defaultRateLimitWindow, nil)
@@ -387,8 +408,15 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("PUT /api/v1/channels/{id}/read-cursor", s.handleSetReadCursor)
 	mux.HandleFunc("GET /api/v1/direct-messages/{identity}", s.handleListDirectMessages)
 	mux.HandleFunc("POST /api/v1/direct-messages/{identity}", s.rateLimitMiddleware("direct_message_send", s.messageLimiter, s.handleCreateDirectMessage))
+	mux.HandleFunc("POST /api/v1/attachments", s.rateLimitMiddleware("attachment_upload", s.attachmentUploadLimiter, s.handleUploadAttachment))
+	mux.HandleFunc("GET /api/v1/attachments/{id}", s.handleDownloadAttachment)
 	mux.HandleFunc("POST /api/v1/loopback/session", s.rateLimitMiddleware("loopback_session", s.loopbackLimiter, s.handleCreateLoopbackSession))
 	mux.HandleFunc("DELETE /api/v1/loopback/session/{session_id}", s.handleDeleteLoopbackSession)
+	mux.HandleFunc("GET /api/v1/users/{id}/profile", s.handleGetUserProfile)
+	mux.HandleFunc("PATCH /api/v1/users/{id}/profile", s.handlePatchUserProfile)
+	mux.HandleFunc("GET /api/v1/users/{id}/avatar", s.handleGetUserAvatar)
+	mux.HandleFunc("PUT /api/v1/users/{id}/avatar", s.handlePutUserAvatar)
+	mux.HandleFunc("DELETE /api/v1/users/{id}/avatar", s.handleDeleteUserAvatar)
 	mux.HandleFunc("GET /api/v1/presence", s.handleListPresence)
 	mux.HandleFunc("GET /api/v1/events", s.handleEventsStream)
 	mux.HandleFunc("POST /api/v1/webhooks/livekit", s.handleLiveKitWebhook)

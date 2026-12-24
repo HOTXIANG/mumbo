@@ -35,6 +35,19 @@ func (p *JSONFilePersistence) Path() string {
 	return p.path
 }
 
+// PasswordHash returns the stored PBKDF2 password hash for persistence adapters.
+// It is intentionally excluded from JSON serialization on Channel.
+func (c Channel) PasswordHash() string {
+	return c.passwordHash
+}
+
+// SetPasswordHash sets the stored PBKDF2 password hash and updates HasPassword.
+// Intended for persistence adapters loading channel records from storage.
+func (c *Channel) SetPasswordHash(hash string) {
+	c.passwordHash = hash
+	c.HasPassword = hash != ""
+}
+
 // persistedChannel keeps password_hash on disk while Channel never serializes it
 // over HTTP, SSE, or MCP JSON responses.
 type persistedChannel struct {

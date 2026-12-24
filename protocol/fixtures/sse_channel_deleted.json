@@ -1,0 +1,7 @@
+{
+  "id": 12,
+  "timestamp": "2026-12-24T12:03:00Z",
+  "type": "channel_deleted",
+  "channel_id": "temp-room",
+  "room_name": "mumbo-temp-room"
+}
