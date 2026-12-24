@@ -220,6 +220,10 @@ mod tests {
             room_name: "mumbo-general".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            allow_screen_share: false,
+            allow_video: false,
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
             expires_at: "2026-12-25T00:00:00Z".to_string(),
         }
     }
