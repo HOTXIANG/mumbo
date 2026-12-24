@@ -4,9 +4,32 @@ Configuration files for running the LiveKit SFU and Mumbo Go control plane.
 
 ## Files
 
-- `livekit.dev.yaml` — Local development configuration (`devkey`/`secret` only, never for production). Includes `rtc.tcp_port: 7881` fallback and `room.departure_timeout: 20` for brief reconnect testing.
-- `docker-compose.dev.yml` — Local dev stack (`Redis 7`, `livekit-server`, optional `mumbo-server` profile).
-- `livekit.prod.example.yaml` — Production template tuned for weak and restrictive networks.
+- `livekit.local.yaml` — Host-local development configuration (`devkey`/`secret` only, never for production). Mirrors `livekit.dev.yaml` with `rtc.tcp_port: 7881` and `room.departure_timeout: 20`, targeting `127.0.0.1:8080`.
+- `livekit.dev.yaml` — Docker Compose development configuration (`devkey`/`secret` only, never for production). Includes `rtc.tcp_port: 7881` fallback and `room.departure_timeout: 20` for brief reconnect testing.
+- `docker-compose.dev.yml` — Local dev stack (`Redis 7`, pinned `livekit/livekit-server:v1.14.1`, optional `mumbo-server` profile).
+- `livekit.prod.example.yaml` — Production template tuned for weak and restrictive networks, with commented `token_revocation` guidance.
+
+## LiveKit Version Baseline & Upgrade Policy
+
+- **Pinned image:** `livekit/livekit-server:v1.14.1` (Docker Hub OCI index digest `sha256:d5156d09b1053fd51a11d4cb568031185813044ea6a93a19363705fa270b1b3c`, active `linux/amd64` and `linux/arm64` manifests, pushed `2026-12-16`).
+- **Upstream boundary:** `HOTXIANG/livekit` remains a clean upstream mirror with zero Mumbo-specific patches unless an approved ADR authorizes a media-plane change (see `docs/adr/0001-livekit-backend.md`). Product logic, channel trees, JWT issuance, and token revocation orchestration belong in `server/`.
+- **Go dependency baseline (`server/go.mod`):** `github.com/livekit/protocol` remains pinned at `v1.56.0` and `github.com/livekit/psrpc` at `v0.8.2` — the latest tagged stable releases. LiveKit `v1.14.1` references untagged pseudo-versions (`protocol v1.56.1-0.20261215180639-74479d5d92ba`, `psrpc v0.8.3-0.20261130174834-3a5e18b97e27`). Because `protocol v1.56.0` already exposes `RoomParticipantIdentity.RevokeTokenTs` and no new API blocks `server/`, we track `protocol v1.56.1` and `psrpc v0.8.3` for upgrade once officially tagged.
+
+### Upgrade Steps
+
+1. Verify the target `livekit/livekit-server:<tag>` exists on Docker Hub and publishes active `linux/amd64` and `linux/arm64` manifests.
+2. Update the image tag in `deploy/docker-compose.dev.yml` (never revert to `:latest`).
+3. Diff LiveKit's upstream `config-sample.yaml` against `livekit.local.yaml`, `livekit.dev.yaml`, and `livekit.prod.example.yaml` to align defaults.
+4. Upgrade `github.com/livekit/protocol` and `github.com/livekit/psrpc` in `server/go.mod` only to tagged releases (unless a blocking fix requires a pseudo-version).
+5. Run YAML validation, `go test -race ./...`, `golangci-lint run`, and `make test-governance`.
+
+## Token Revocation (`token_revocation` / `revoke_token_ts`)
+
+LiveKit `v1.14.1` supports optional JWT token revocation (disabled by default):
+
+- In LiveKit config (`livekit.prod.example.yaml`), enable `token_revocation.enabled: true` and set `token_revocation.ttl` above `MUMBO_TOKEN_TTL` (LiveKit defaults to `11m10s`, while Mumbo's default `MUMBO_TOKEN_TTL` is `2h`; e.g., use `2h5m`).
+- On `RoomService.RemoveParticipant`, passing `revoke_token_ts` (Unix seconds, within `±60s` of LiveKit server time) rejects tokens whose `nbf` (or `iat` if `nbf` is absent) is strictly earlier than `revoke_token_ts` with no leeway. Leaving `revoke_token_ts` unset (`0`) falls back to `now` minus a 1-minute leeway.
+- On `mumbo-server`, `LIVEKIT_TOKEN_REVOCATION_ENABLED` (default `false`) and `LIVEKIT_TOKEN_REVOCATION_TTL` (default `0`, meaning LiveKit's built-in default) expose the opt-in configuration, and `server/internal/livekit` provides the `TokenRevoker` interface backed by `TwirpRoomManager.RevokeParticipantTokens`.
 
 ## Weak-Network Tuning (Production)
 

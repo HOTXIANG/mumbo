@@ -2,6 +2,7 @@ package livekit
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -309,5 +310,97 @@ func TestIsRetryableError(t *testing.T) {
 	}
 	if !isRetryableError(twirp.NewError(twirp.ResourceExhausted, "busy")) {
 		t.Fatal("ResourceExhausted must be retryable")
+	}
+}
+
+func TestRevokeParticipantTokens(t *testing.T) {
+	const (
+		apiKey    = "devkey"
+		apiSecret = "super-secret-dev-key-at-least-32-bytes"
+	)
+
+	var lastReq atomic.Pointer[lkproto.RoomParticipantIdentity]
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/twirp/livekit.RoomService/RemoveParticipant" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		hdr := r.Header.Get("Authorization")
+		if !strings.HasPrefix(hdr, "Bearer ") {
+			t.Fatalf("missing Bearer auth header")
+		}
+		verifier, err := auth.ParseAPIToken(strings.TrimPrefix(hdr, "Bearer "))
+		if err != nil {
+			t.Fatalf("ParseAPIToken: %v", err)
+		}
+		_, claims, err := verifier.Verify(apiSecret)
+		if err != nil {
+			t.Fatalf("Verify: %v", err)
+		}
+		body, _ := io.ReadAll(r.Body)
+		var req lkproto.RoomParticipantIdentity
+		if err := proto.Unmarshal(body, &req); err != nil {
+			t.Fatalf("unmarshal RoomParticipantIdentity: %v", err)
+		}
+		if claims.Video == nil || !claims.Video.RoomAdmin || claims.Video.Room != req.Room {
+			t.Fatalf("expected RoomAdmin grant for room %q, got %+v", req.Room, claims.Video)
+		}
+		lastReq.Store(&req)
+		if req.Identity == "gone" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":"not_found","msg":"participant not found"}`))
+			return
+		}
+		raw, err := proto.Marshal(&lkproto.RemoveParticipantResponse{})
+		if err != nil {
+			t.Fatalf("marshal response: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/protobuf")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+	}))
+	defer srv.Close()
+
+	mgr, err := NewTwirpRoomManager("ws://"+strings.TrimPrefix(srv.URL, "http://"), apiKey, apiSecret)
+	if err != nil {
+		t.Fatalf("NewTwirpRoomManager: %v", err)
+	}
+
+	ctx := context.Background()
+	cutoff := time.Now().UTC().Truncate(time.Second)
+	if err := mgr.RevokeParticipantTokens(ctx, TokenRevocationRequest{
+		RoomName:     "mumbo-root",
+		Identity:     "alice",
+		RevokeBefore: cutoff,
+	}); err != nil {
+		t.Fatalf("RevokeParticipantTokens with cutoff: %v", err)
+	}
+	got := lastReq.Load()
+	if got.GetRoom() != "mumbo-root" || got.GetIdentity() != "alice" || got.GetRevokeTokenTs() != cutoff.Unix() {
+		t.Fatalf("unexpected RemoveParticipant request: room=%q identity=%q ts=%d (want ts=%d)",
+			got.GetRoom(), got.GetIdentity(), got.GetRevokeTokenTs(), cutoff.Unix())
+	}
+
+	// Zero RevokeBefore sends revoke_token_ts=0 and treats NotFound as idempotent success.
+	if err := mgr.RevokeParticipantTokens(ctx, TokenRevocationRequest{
+		RoomName: "mumbo-root",
+		Identity: "gone",
+	}); err != nil {
+		t.Fatalf("RevokeParticipantTokens not found: %v", err)
+	}
+	if ts := lastReq.Load().GetRevokeTokenTs(); ts != 0 {
+		t.Fatalf("expected revoke_token_ts=0, got %d", ts)
+	}
+
+	// Validation errors fail fast without touching the server.
+	if err := mgr.RevokeParticipantTokens(ctx, TokenRevocationRequest{Identity: "alice"}); !errors.Is(err, ErrInvalidRevocationRequest) {
+		t.Fatalf("expected ErrInvalidRevocationRequest, got %v", err)
+	}
+	if err := mgr.RevokeParticipantTokens(ctx, TokenRevocationRequest{
+		RoomName:     "mumbo-root",
+		Identity:     "alice",
+		RevokeBefore: time.Now().Add(-5 * time.Minute),
+	}); !errors.Is(err, ErrInvalidRevokeTokenTs) {
+		t.Fatalf("expected ErrInvalidRevokeTokenTs, got %v", err)
 	}
 }

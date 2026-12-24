@@ -348,6 +348,40 @@ func (m *TwirpRoomManager) ListParticipants(ctx context.Context, roomName string
 	return snapshots, nil
 }
 
+var _ TokenRevoker = (*TwirpRoomManager)(nil)
+
+// RevokeParticipantTokens removes a participant from a LiveKit room and passes
+// an optional revoke_token_ts cutoff to invalidate existing join tokens when
+// token_revocation is enabled on the LiveKit SFU. Missing participants are
+// treated as success to keep revocations idempotent.
+func (m *TwirpRoomManager) RevokeParticipantTokens(ctx context.Context, req TokenRevocationRequest) error {
+	roomName := strings.TrimSpace(req.RoomName)
+	identity := strings.TrimSpace(req.Identity)
+	if roomName == "" || identity == "" {
+		return ErrInvalidRevocationRequest
+	}
+	revokeTokenTs, err := NormalizeRevokeTokenTs(req.RevokeBefore, time.Now())
+	if err != nil {
+		return err
+	}
+
+	grant := &auth.VideoGrant{
+		RoomAdmin: true,
+		Room:      roomName,
+	}
+	return m.doWithRetry(ctx, grant, func(callCtx context.Context) error {
+		_, err := m.client.RemoveParticipant(callCtx, &lkproto.RoomParticipantIdentity{
+			Room:          roomName,
+			Identity:      identity,
+			RevokeTokenTs: revokeTokenTs,
+		})
+		if isTwirpCode(err, twirp.NotFound) {
+			return nil
+		}
+		return err
+	})
+}
+
 func (m *TwirpRoomManager) doWithRetry(ctx context.Context, grant *auth.VideoGrant, fn func(context.Context) error) error {
 	var lastErr error
 	for attempt := range m.maxAttempts {

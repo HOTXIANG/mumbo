@@ -268,3 +268,54 @@ func TestLoadFromEnvAdminMountPathAndUIDir(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadFromEnvLiveKitTokenRevocation(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+	t.Setenv("LIVEKIT_TOKEN_REVOCATION_ENABLED", "")
+	t.Setenv("LIVEKIT_TOKEN_REVOCATION_TTL", "")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv defaults: %v", err)
+	}
+	if cfg.LiveKitTokenRevocationEnabled {
+		t.Fatal("expected LiveKitTokenRevocationEnabled false by default")
+	}
+	if cfg.LiveKitTokenRevocationTTL != 0 {
+		t.Fatalf("expected default LiveKitTokenRevocationTTL 0, got %v", cfg.LiveKitTokenRevocationTTL)
+	}
+
+	t.Setenv("LIVEKIT_TOKEN_REVOCATION_ENABLED", "true")
+	t.Setenv("LIVEKIT_TOKEN_REVOCATION_TTL", "2h5m")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv custom token revocation: %v", err)
+	}
+	if !cfg.LiveKitTokenRevocationEnabled {
+		t.Fatal("expected LiveKitTokenRevocationEnabled true")
+	}
+	if cfg.LiveKitTokenRevocationTTL.Minutes() != 125 {
+		t.Fatalf("expected 2h5m TTL, got %v", cfg.LiveKitTokenRevocationTTL)
+	}
+	if cfg.FieldSource("LIVEKIT_TOKEN_REVOCATION_ENABLED") != "env" || cfg.FieldSource("LIVEKIT_TOKEN_REVOCATION_TTL") != "env" {
+		t.Fatalf("expected env sources for token revocation fields")
+	}
+
+	t.Setenv("LIVEKIT_TOKEN_REVOCATION_ENABLED", "not-a-bool")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for invalid LIVEKIT_TOKEN_REVOCATION_ENABLED")
+	}
+
+	t.Setenv("LIVEKIT_TOKEN_REVOCATION_ENABLED", "true")
+	t.Setenv("LIVEKIT_TOKEN_REVOCATION_TTL", "-10s")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for negative LIVEKIT_TOKEN_REVOCATION_TTL")
+	}
+
+	t.Setenv("LIVEKIT_TOKEN_REVOCATION_TTL", "not-a-duration")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for invalid LIVEKIT_TOKEN_REVOCATION_TTL")
+	}
+}

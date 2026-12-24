@@ -14,7 +14,10 @@ services:
       retries: 5
 
   livekit:
-    image: livekit/livekit-server:latest
+    # Pinned to verified multi-arch release tag (linux/amd64 + linux/arm64).
+    # Upgrade policy: verify the target tag and architectures on Docker Hub
+    # before bumping this pin; see deploy/README.md for the checklist.
+    image: livekit/livekit-server:v1.14.1
     container_name: mumbo-livekit
     command: ["--config", "/etc/livekit.yaml", "--bind", "0.0.0.0"]
     depends_on:
