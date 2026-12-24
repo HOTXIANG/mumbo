@@ -470,6 +470,37 @@ final class SessionRestoreAndClientErrorTests: XCTestCase {
         XCTAssertEqual(driver.endedIDs, [1, 2, 4, 3])
     }
 
+    func testBackgroundTaskControllerEndDuringBeginTaskEndsReturnedIDImmediately() {
+        final class InterleavingDriver: MumboBackgroundTaskDriver, @unchecked Sendable {
+            private let lock = NSLock()
+            var endedIDs: [UInt64] = []
+            var onDuringBegin: (() -> Void)?
+
+            func beginTask(named name: String, onExpiration: @escaping @Sendable () -> Void) -> UInt64? {
+                onDuringBegin?()
+                return 42
+            }
+
+            func endTask(id: UInt64) {
+                lock.lock()
+                endedIDs.append(id)
+                lock.unlock()
+            }
+        }
+
+        let driver = InterleavingDriver()
+        let ctrl = MumboReconnectBackgroundTaskController(driver: driver)
+        driver.onDuringBegin = {
+            // Simulate concurrent `end()` completing while `driver.beginTask` is executing.
+            ctrl.end()
+        }
+
+        ctrl.begin()
+        XCTAssertFalse(ctrl.isActive)
+        XCTAssertNil(ctrl.activeTaskID)
+        XCTAssertEqual(driver.endedIDs, [42])
+    }
+
     // MARK: - Cross-Server Restore Isolation
 
     @MainActor

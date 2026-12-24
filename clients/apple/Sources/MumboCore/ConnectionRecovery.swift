@@ -661,14 +661,19 @@ public final class MumboReconnectBackgroundTaskController: @unchecked Sendable {
         var idToEndImmediately: UInt64?
         lock.lock()
         let expiredSynchronously = (expiredPendingToken == token)
-        if pendingToken == token {
-            pendingToken = nil
-        }
+        let stillPending = (pendingToken == token)
         if expiredSynchronously {
             expiredPendingToken = nil
+        }
+        if stillPending && !expiredSynchronously {
+            pendingToken = nil
+            if let taskID {
+                activeTask = ActiveTask(token: token, id: taskID)
+            }
+        } else {
+            // Cancelled by concurrent `end()` or expired synchronously inside `beginTask`.
+            // Never touch another round's `pendingToken` or overwrite a newer `activeTask`.
             idToEndImmediately = taskID
-        } else if let taskID {
-            activeTask = ActiveTask(token: token, id: taskID)
         }
         lock.unlock()
 
