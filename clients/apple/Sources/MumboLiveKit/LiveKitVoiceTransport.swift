@@ -993,6 +993,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         LiveKitAudioRackBridge.shared.inputGate.updateVADConfiguration(configuration)
     }
 
+    public func setInputMicGain(_ gain: Float) {
+        LiveKitAudioRackBridge.shared.inputGate.setInputGain(gain)
+    }
+
     /// Filters system-initiated mute callbacks through the `1.5s` Bluetooth route-change lock.
     /// Returns `true` if accepted, or `false` if rejected to preserve the user's mute intent.
     @discardableResult

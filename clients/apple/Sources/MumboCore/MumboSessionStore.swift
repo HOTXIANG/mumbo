@@ -250,6 +250,9 @@ public final class MumboSessionStore: ObservableObject {
     @Published public var transmitMode: MumboTransmitMode = .vad {
         didSet {
             voiceTransport.setTransmitMode(transmitMode)
+            if preferences.transmitMode != transmitMode {
+                preferences.transmitMode = transmitMode
+            }
             if transmitMode == .ptt && oldValue != .ptt {
                 isMuted = true
                 localAudioLevel = 0.0
@@ -382,7 +385,7 @@ public final class MumboSessionStore: ObservableObject {
             self?.appendByteStream(message)
         }
         observePreferences()
-        syncDuckingConfigToTransport()
+        syncPreferencesToTransport()
         syncFromTransport()
     }
 
@@ -398,7 +401,7 @@ public final class MumboSessionStore: ObservableObject {
         guard self.preferences !== preferences else { return }
         self.preferences = preferences
         observePreferences()
-        syncDuckingConfigToTransport()
+        syncPreferencesToTransport()
         if let serverKey = currentServerKey {
             loadPersistedParticipantAudio(forServerKey: serverKey)
             Task { [weak self] in
@@ -418,6 +421,45 @@ public final class MumboSessionStore: ObservableObject {
                 )
             }
             .store(in: &preferencesCancellables)
+
+        preferences.$vadLowerThreshold
+            .combineLatest(preferences.$vadUpperThreshold, preferences.$vadSilenceHoldMs)
+            .sink { [weak self] lower, upper, holdMs in
+                self?.voiceTransport.setVADConfiguration(
+                    MumboVADConfiguration(
+                        lowerThreshold: lower,
+                        upperThreshold: upper,
+                        holdDurationSeconds: Double(holdMs) / 1_000.0
+                    )
+                )
+            }
+            .store(in: &preferencesCancellables)
+
+        preferences.$inputMicGainPercent
+            .sink { [weak self] percent in
+                self?.voiceTransport.setInputMicGain(
+                    MumboMicGainLimiter.sanitizeGain(Float(percent / 100.0))
+                )
+            }
+            .store(in: &preferencesCancellables)
+
+        preferences.$transmitMode
+            .sink { [weak self] mode in
+                guard let self, self.transmitMode != mode else { return }
+                self.transmitMode = mode
+            }
+            .store(in: &preferencesCancellables)
+    }
+
+    private func syncPreferencesToTransport() {
+        syncDuckingConfigToTransport()
+        voiceTransport.setVADConfiguration(preferences.vadConfiguration)
+        voiceTransport.setInputMicGain(preferences.inputMicGain)
+        if transmitMode != preferences.transmitMode {
+            transmitMode = preferences.transmitMode
+        } else {
+            voiceTransport.setTransmitMode(transmitMode)
+        }
     }
 
     private func syncDuckingConfigToTransport() {
@@ -946,6 +988,8 @@ public final class MumboSessionStore: ObservableObject {
 
             activeChannelID = channel.id
             voiceTransport.setTransmitMode(transmitMode)
+            voiceTransport.setVADConfiguration(preferences.vadConfiguration)
+            voiceTransport.setInputMicGain(preferences.inputMicGain)
             if transmitMode == .ptt {
                 isMuted = true
             }
@@ -1131,15 +1175,19 @@ public final class MumboSessionStore: ObservableObject {
     public func beginVADOnboardingHandoff(
         timeoutSeconds: TimeInterval = MumboAudioSessionCoordinator.defaultPreserveTimeoutSeconds
     ) -> MumboAudioPreserveToken {
-        audioSessionCoordinator.beginPreserveHandoff(
-            from: .inputSettings,
-            to: .vadOnboarding,
-            timeoutSeconds: timeoutSeconds
-        )
+        audioSessionCoordinator.beginVADOnboardingHandoff(timeoutSeconds: timeoutSeconds)
     }
 
     public func cancelVADOnboardingHandoff(_ token: MumboAudioPreserveToken) {
         audioSessionCoordinator.cancelPreserveHandoff(token)
+    }
+
+    public func enterVADOnboarding(preserveToken: MumboAudioPreserveToken? = nil) throws {
+        try audioSessionCoordinator.enterVADOnboarding(preserveToken: preserveToken)
+    }
+
+    public func exitVADOnboarding(unconsumedToken: MumboAudioPreserveToken? = nil) {
+        audioSessionCoordinator.exitVADOnboarding(unconsumedToken: unconsumedToken)
     }
 
     public func selectInputDevice(id: String) async {

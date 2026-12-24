@@ -247,6 +247,7 @@ public protocol VoiceTransport: AnyObject {
     func setPushToTalkActive(_ active: Bool) async
     func setTransmitMode(_ mode: MumboTransmitMode)
     func setVADConfiguration(_ configuration: MumboVADConfiguration)
+    func setInputMicGain(_ gain: Float)
     func setChannelMediaACL(_ acl: ChannelMediaACL)
     func setScreenShareEnabled(_ enabled: Bool, includeAppAudio: Bool) async throws
     func setCameraEnabled(_ enabled: Bool) async throws
@@ -298,6 +299,8 @@ public extension VoiceTransport {
     func setTransmitMode(_ mode: MumboTransmitMode) {}
 
     func setVADConfiguration(_ configuration: MumboVADConfiguration) {}
+
+    func setInputMicGain(_ gain: Float) {}
 
     func setPrioritySpeakerDuckingConfig(_ config: PrioritySpeakerDuckingConfig) {}
 
@@ -462,6 +465,9 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var locallyMutedParticipantIDsAtLastConnect: Set<String> = []
     public private(set) var prioritySpeakerDuckingConfig: PrioritySpeakerDuckingConfig = .default
     public private(set) var prioritySpeakerOverrides: Set<String> = []
+    public private(set) var lastTransmitMode: MumboTransmitMode = .vad
+    public private(set) var lastVADConfiguration: MumboVADConfiguration = .default
+    public private(set) var lastInputMicGain: Float = 1.0
     public private(set) var sentChatMessages: [String] = []
     public private(set) var sentTextStreams: [MumboTextMessage] = []
     public private(set) var sentByteStreams: [MumboByteStreamMessage] = []
@@ -1023,6 +1029,18 @@ public final class MockVoiceTransport: VoiceTransport {
             participants[idx].isLocalMuted = muted
         }
         onStateChange?()
+    }
+
+    public func setTransmitMode(_ mode: MumboTransmitMode) {
+        lastTransmitMode = mode
+    }
+
+    public func setVADConfiguration(_ configuration: MumboVADConfiguration) {
+        lastVADConfiguration = configuration
+    }
+
+    public func setInputMicGain(_ gain: Float) {
+        lastInputMicGain = MumboMicGainLimiter.sanitizeGain(gain)
     }
 
     public func setPrioritySpeakerDuckingConfig(_ config: PrioritySpeakerDuckingConfig) {
