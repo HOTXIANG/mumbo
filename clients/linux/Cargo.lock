@@ -467,8 +467,16 @@ dependencies = [
  "gtk4",
  "libadwaita",
  "mumbo-core",
+ "mumbo-voice",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mumbo-voice"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

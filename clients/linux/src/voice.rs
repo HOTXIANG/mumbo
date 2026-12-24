@@ -77,6 +77,18 @@ impl ReconnectPolicy {
     }
 }
 
+impl From<&ReconnectPolicy> for mumbo_voice::ReconnectPolicy {
+    fn from(policy: &ReconnectPolicy) -> Self {
+        Self {
+            initial_delay_ms: policy.base_delay.as_millis().min(u64::MAX as u128) as u64,
+            max_delay_ms: policy.max_delay.as_millis().min(u64::MAX as u128) as u64,
+            multiplier: policy.multiplier,
+            jitter_ratio: policy.jitter_ratio,
+            max_attempts: Some(policy.max_attempts),
+        }
+    }
+}
+
 /// High-level state of voice reconnection independent of the LiveKit SDK.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ReconnectState {
@@ -390,6 +402,280 @@ impl VoiceTransport for MockVoiceTransport {
     }
 }
 
+/// Name of the active compile-time voice backend.
+///
+/// Returns `"mumbo-voice-livekit"` when the optional `livekit-voice` feature
+/// is enabled, and `"mock"` otherwise.
+pub const fn voice_backend_name() -> &'static str {
+    #[cfg(feature = "livekit-voice")]
+    {
+        "mumbo-voice-livekit"
+    }
+    #[cfg(not(feature = "livekit-voice"))]
+    {
+        "mock"
+    }
+}
+
+/// Creates the default [`VoiceTransport`] for the active compile-time feature
+/// configuration.
+///
+/// Uses [`MockVoiceTransport`] by default to keep offline builds and CI tests
+/// fast, and returns [`DesktopVoiceAdapter`] (backed by `mumbo-voice`'s
+/// `livekit_adapter` boundary) when `livekit-voice` is enabled.
+pub fn default_voice_transport() -> Box<dyn VoiceTransport> {
+    #[cfg(feature = "livekit-voice")]
+    {
+        Box::new(DesktopVoiceAdapter::new())
+    }
+    #[cfg(not(feature = "livekit-voice"))]
+    {
+        Box::new(MockVoiceTransport::new())
+    }
+}
+
+/// Adapter bridging [`mumbo_voice`] into the Linux [`VoiceTransport`] trait
+/// when the optional `livekit-voice` feature is enabled.
+///
+/// Currently backs media operations with [`mumbo_voice::MockVoiceTransport`]
+/// and reserves [`mumbo_voice::livekit_adapter::LiveKitAdapterConfig`] as the
+/// wiring point for a live LiveKit Rust SDK room session.
+#[cfg(feature = "livekit-voice")]
+#[derive(Debug)]
+pub struct DesktopVoiceAdapter {
+    inner: mumbo_voice::MockVoiceTransport,
+    adapter_config: mumbo_voice::livekit_adapter::LiveKitAdapterConfig,
+    connection_state: VoiceConnectionState,
+    active_channel_id: Option<String>,
+    active_room_name: Option<String>,
+    is_muted: bool,
+    is_deafened: bool,
+    is_transmitting: bool,
+    participants: Vec<ParticipantState>,
+}
+
+#[cfg(feature = "livekit-voice")]
+impl Default for DesktopVoiceAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "livekit-voice")]
+impl DesktopVoiceAdapter {
+    /// Creates a disconnected adapter using default `livekit_adapter` settings.
+    pub fn new() -> Self {
+        Self {
+            inner: mumbo_voice::MockVoiceTransport::new(),
+            adapter_config: mumbo_voice::livekit_adapter::LiveKitAdapterConfig::default(),
+            connection_state: VoiceConnectionState::Disconnected,
+            active_channel_id: None,
+            active_room_name: None,
+            is_muted: false,
+            is_deafened: false,
+            is_transmitting: false,
+            participants: Vec::new(),
+        }
+    }
+
+    /// Creates a disconnected adapter configured with a shared
+    /// [`mumbo_voice::ReconnectPolicy`].
+    pub fn with_reconnect_policy(policy: mumbo_voice::ReconnectPolicy) -> Self {
+        Self {
+            inner: mumbo_voice::MockVoiceTransport::with_reconnect_policy(policy),
+            ..Self::new()
+        }
+    }
+
+    /// Returns the reserved LiveKit adapter configuration.
+    pub fn adapter_config(&self) -> &mumbo_voice::livekit_adapter::LiveKitAdapterConfig {
+        &self.adapter_config
+    }
+
+    fn sync_from_inner(&mut self) {
+        use mumbo_voice::VoiceTransport as _;
+
+        let join = self.inner.active_join().cloned();
+        let local_identity = join.as_ref().map(|j| j.identity.as_str());
+        self.active_channel_id = join.as_ref().map(|j| j.channel_id.clone());
+        self.active_room_name = join.as_ref().map(|j| j.room_name.clone());
+
+        let room_name = self.active_room_name.clone().unwrap_or_default();
+        self.connection_state = match self.inner.state() {
+            mumbo_voice::VoiceConnectionState::Disconnected => VoiceConnectionState::Disconnected,
+            mumbo_voice::VoiceConnectionState::Connecting
+            | mumbo_voice::VoiceConnectionState::Reconnecting { .. } => {
+                VoiceConnectionState::Connecting { room_name }
+            }
+            mumbo_voice::VoiceConnectionState::Connected => {
+                VoiceConnectionState::Connected { room_name }
+            }
+            mumbo_voice::VoiceConnectionState::Failed { reason } => {
+                VoiceConnectionState::Failed { message: reason }
+            }
+        };
+
+        self.participants = self
+            .inner
+            .participants()
+            .into_iter()
+            .map(|p| {
+                let is_local = local_identity == Some(p.identity.as_str());
+                ParticipantState {
+                    identity: p.identity,
+                    display_name: p.display_name,
+                    is_speaking: if is_local {
+                        self.is_transmitting && !self.is_muted
+                    } else {
+                        p.is_speaking
+                    },
+                    is_muted: p.is_muted,
+                    is_deafened: p.is_deafened,
+                    is_local,
+                }
+            })
+            .collect();
+    }
+
+    fn update_local_speaking(&mut self) {
+        for participant in &mut self.participants {
+            if participant.is_local {
+                participant.is_muted = self.is_muted;
+                participant.is_deafened = self.is_deafened;
+                participant.is_speaking = self.is_transmitting && !self.is_muted;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "livekit-voice")]
+impl VoiceTransport for DesktopVoiceAdapter {
+    fn connection_state(&self) -> &VoiceConnectionState {
+        &self.connection_state
+    }
+
+    fn active_channel_id(&self) -> Option<&str> {
+        self.active_channel_id.as_deref()
+    }
+
+    fn active_room_name(&self) -> Option<&str> {
+        self.active_room_name.as_deref()
+    }
+
+    fn is_muted(&self) -> bool {
+        self.is_muted
+    }
+
+    fn is_deafened(&self) -> bool {
+        self.is_deafened
+    }
+
+    fn is_transmitting(&self) -> bool {
+        self.is_transmitting
+    }
+
+    fn participants(&self) -> &[ParticipantState] {
+        &self.participants
+    }
+
+    fn connect(&mut self, token: &JoinTokenResponse) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+
+        if token.url.trim().is_empty()
+            || token.token.trim().is_empty()
+            || token.channel_id.trim().is_empty()
+            || token.room_name.trim().is_empty()
+            || token.identity.trim().is_empty()
+        {
+            return Err(VoiceError::InvalidToken(
+                "url, token, channel_id, room_name, and identity must be non-empty".to_string(),
+            ));
+        }
+
+        let display_name = if token.display_name.trim().is_empty() {
+            token.identity.clone()
+        } else {
+            token.display_name.clone()
+        };
+        let params = mumbo_voice::VoiceJoinParams {
+            url: token.url.clone(),
+            token: token.token.clone(),
+            channel_id: token.channel_id.clone(),
+            room_name: token.room_name.clone(),
+            identity: token.identity.clone(),
+            display_name,
+        };
+        let options = mumbo_voice::VoiceMediaOptions {
+            muted: self.is_muted,
+            deafened: self.is_deafened,
+            e2ee_enabled: token.e2ee_enabled,
+            e2ee_mode: token.e2ee_mode.clone(),
+            allow_screen_share: token.allow_screen_share,
+            allow_video: token.allow_video,
+            ..mumbo_voice::VoiceMediaOptions::default()
+        };
+
+        self.inner
+            .connect(params, options)
+            .map_err(|err| match err {
+                mumbo_voice::VoiceError::InvalidEndpoint(msg) => VoiceError::InvalidToken(msg),
+                mumbo_voice::VoiceError::NotConnected => VoiceError::NotConnected,
+                other => VoiceError::Transport(other.to_string()),
+            })?;
+        self.sync_from_inner();
+        Ok(())
+    }
+
+    fn disconnect(&mut self) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+
+        match self.inner.disconnect() {
+            Ok(()) | Err(mumbo_voice::VoiceError::NotConnected) => {}
+            Err(err) => return Err(VoiceError::Transport(err.to_string())),
+        }
+        self.is_transmitting = false;
+        self.sync_from_inner();
+        Ok(())
+    }
+
+    fn set_muted(&mut self, muted: bool) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+
+        self.is_muted = muted;
+        if muted {
+            self.is_transmitting = false;
+        }
+        match self.inner.set_muted(muted) {
+            Ok(()) | Err(mumbo_voice::VoiceError::NotConnected) => {}
+            Err(err) => return Err(VoiceError::Transport(err.to_string())),
+        }
+        self.sync_from_inner();
+        Ok(())
+    }
+
+    fn set_deafened(&mut self, deafened: bool) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+
+        self.is_deafened = deafened;
+        if deafened {
+            self.is_muted = true;
+            self.is_transmitting = false;
+        }
+        match self.inner.set_deafened(deafened) {
+            Ok(()) | Err(mumbo_voice::VoiceError::NotConnected) => {}
+            Err(err) => return Err(VoiceError::Transport(err.to_string())),
+        }
+        self.sync_from_inner();
+        Ok(())
+    }
+
+    fn set_transmitting(&mut self, transmitting: bool) -> Result<(), VoiceError> {
+        self.is_transmitting = transmitting && !self.is_muted;
+        self.update_local_speaking();
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,5 +909,139 @@ mod tests {
         // Explicit disconnect returns to Idle.
         sm.on_disconnected();
         assert_eq!(sm.state(), &ReconnectState::Idle);
+    }
+
+    #[test]
+    fn reconnect_policy_converts_to_shared_mumbo_voice_policy() {
+        let local = ReconnectPolicy {
+            base_delay: Duration::from_millis(250),
+            max_delay: Duration::from_secs(4),
+            multiplier: 2.0,
+            jitter_ratio: 0.15,
+            max_attempts: 5,
+        };
+        let shared = mumbo_voice::ReconnectPolicy::from(&local);
+        assert_eq!(shared.initial_delay_ms, 250);
+        assert_eq!(shared.max_delay_ms, 4_000);
+        assert_eq!(shared.multiplier, 2.0);
+        assert_eq!(shared.jitter_ratio, 0.15);
+        assert_eq!(shared.max_attempts, Some(5));
+        assert_eq!(shared.next_delay(0), local.delay_for_attempt(0, 0.0));
+        assert_eq!(shared.next_delay(5), local.delay_for_attempt(5, 0.0));
+    }
+
+    #[test]
+    fn voice_backend_name_matches_active_feature() {
+        #[cfg(feature = "livekit-voice")]
+        assert_eq!(voice_backend_name(), "mumbo-voice-livekit");
+        #[cfg(not(feature = "livekit-voice"))]
+        assert_eq!(voice_backend_name(), "mock");
+    }
+
+    #[test]
+    fn default_voice_transport_implements_lifecycle_and_invariants() {
+        let mut transport = default_voice_transport();
+        assert_eq!(
+            transport.connection_state(),
+            &VoiceConnectionState::Disconnected
+        );
+        assert!(transport.participants().is_empty());
+
+        let mut invalid = sample_token();
+        invalid.token = "   ".to_string();
+        assert!(matches!(
+            transport.connect(&invalid),
+            Err(VoiceError::InvalidToken(_))
+        ));
+
+        transport.connect(&sample_token()).expect("connect");
+        assert_eq!(
+            transport.connection_state(),
+            &VoiceConnectionState::Connected {
+                room_name: "mumbo-general".to_string(),
+            }
+        );
+        assert_eq!(transport.active_channel_id(), Some("general"));
+        assert_eq!(transport.active_room_name(), Some("mumbo-general"));
+        assert_eq!(transport.participants().len(), 1);
+        assert!(transport.participants()[0].is_local);
+
+        transport.set_transmitting(true).expect("start ptt");
+        assert!(transport.is_transmitting());
+        assert!(transport.participants()[0].is_speaking);
+
+        transport.set_muted(true).expect("mute");
+        assert!(transport.is_muted());
+        assert!(!transport.is_transmitting());
+        assert!(!transport.participants()[0].is_speaking);
+
+        transport.set_deafened(true).expect("deafen");
+        assert!(transport.is_deafened());
+        assert!(transport.is_muted());
+        assert!(!transport.is_transmitting());
+
+        transport.disconnect().expect("disconnect");
+        assert_eq!(
+            transport.connection_state(),
+            &VoiceConnectionState::Disconnected
+        );
+        assert_eq!(transport.active_channel_id(), None);
+        assert!(transport.participants().is_empty());
+    }
+
+    #[test]
+    fn default_voice_transport_integrates_with_reconnect_state_machine() {
+        let mut transport = default_voice_transport();
+        let mut sm = ReconnectStateMachine::new(ReconnectPolicy {
+            base_delay: Duration::from_millis(200),
+            max_delay: Duration::from_millis(800),
+            multiplier: 2.0,
+            jitter_ratio: 0.0,
+            max_attempts: 2,
+        });
+
+        let token = sample_token();
+        transport.connect(&token).expect("connect");
+        sm.on_connected(transport.active_room_name().unwrap());
+        assert_eq!(
+            sm.to_voice_connection_state(),
+            *transport.connection_state()
+        );
+
+        let drop_state = sm.on_connection_lost_with_rng(&token.room_name, "lost", || 0.0);
+        assert!(matches!(
+            drop_state,
+            ReconnectState::Reconnecting {
+                attempt: 1,
+                delay,
+                ..
+            } if *delay == Duration::from_millis(200)
+        ));
+
+        transport.disconnect().expect("disconnect");
+        transport.connect(&token).expect("reconnect");
+        sm.on_connected(transport.active_room_name().unwrap());
+        assert_eq!(
+            sm.to_voice_connection_state(),
+            *transport.connection_state()
+        );
+    }
+
+    #[cfg(feature = "livekit-voice")]
+    #[test]
+    fn desktop_voice_adapter_exposes_livekit_config_and_shared_reconnect_policy() {
+        let shared_policy = mumbo_voice::ReconnectPolicy {
+            initial_delay_ms: 150,
+            max_delay_ms: 600,
+            multiplier: 2.0,
+            jitter_ratio: 0.0,
+            max_attempts: Some(3),
+        };
+        let adapter = DesktopVoiceAdapter::with_reconnect_policy(shared_policy);
+        assert_eq!(
+            adapter.adapter_config().fast_switch_rpc_method,
+            "mumbo.channel.switch"
+        );
+        assert!(adapter.adapter_config().auto_subscribe);
     }
 }

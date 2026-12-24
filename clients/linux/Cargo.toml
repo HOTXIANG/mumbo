@@ -18,9 +18,11 @@ required-features = ["gui"]
 [features]
 default = ["gui"]
 gui = ["dep:gtk4", "dep:libadwaita"]
+livekit-voice = ["mumbo-voice/livekit"]
 
 [dependencies]
 mumbo-core = { path = "../../core/crates/mumbo-core" }
+mumbo-voice = { path = "../../core/crates/mumbo-voice" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 gtk4 = { version = "0.9", features = ["v4_12"], optional = true }
