@@ -1,0 +1,27 @@
+{
+  "name": "@mumbo/admin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone Web Operations Panel for Mumbo Server (TypeScript + Vite + Preact)",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "vite",
+    "check": "tsc --noEmit",
+    "lint": "node scripts/lint.mjs",
+    "test": "node --test test/*.test.ts",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "preact": "^10.26.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.6"
+  }
+}

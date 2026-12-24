@@ -19,6 +19,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/mcp"
 	"github.com/HOTXIANG/mumbo/server/internal/observability"
+	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
 )
 
@@ -44,6 +45,10 @@ type Server struct {
 	mcpPresence       *events.PresenceStore
 	mcpServer         *mcp.Server
 	admin             *adminauth.Service
+	policy            policy.Store
+	disconnectHook    DisconnectHook
+	policyAuditHook   PolicyAuditHook
+	auditHook         AuditHook
 	health            observability.HealthChecker
 	metrics           *observability.Metrics
 	startedAt         time.Time
@@ -200,8 +205,14 @@ func NewHandlerWithOptions(
 	if s.webhookDiag == nil {
 		s.webhookDiag = NewWebhookDiagnostics()
 	}
+	if s.presence != nil && s.mcpPresence == nil {
+		s.mcpPresence = events.NewPresenceStoreWithBackend(s.presence)
+	}
 	if s.mcpPresence == nil {
 		s.mcpPresence = events.NewPresenceStore()
+	}
+	if s.policy == nil {
+		s.policy = policy.NewMemoryStore()
 	}
 	if s.startedAt.IsZero() {
 		s.startedAt = time.Now().UTC()
@@ -252,6 +263,7 @@ func NewHandlerWithOptions(
 			}
 		}
 		s.registerAdminRoutes(mux)
+		s.registerAdminPolicyRoutes(mux)
 	}
 
 	return s.loggingMiddleware(s.metricsMiddleware(mux))
@@ -479,6 +491,10 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.enforceTokenAccessPolicy(w, r, ch.ID, identity) {
+		return
+	}
+
 	if ch.MaxUsers > 0 && s.presence != nil {
 		if !s.presence.HasParticipant(ch.RoomName(), identity) &&
 			s.presence.RoomParticipantCount(ch.RoomName()) >= ch.MaxUsers {
@@ -547,8 +563,9 @@ func (s *Server) handleLiveKitWebhook(w http.ResponseWriter, r *http.Request) {
 
 	if s.presence != nil {
 		s.presence.HandleWebhookEvent(event, s.resolveChannelID)
+	} else {
+		s.mcpPresence.ApplyWebhook(event.Event, event.Room.Name, event.Participant.Identity, event.Participant.Name)
 	}
-	s.mcpPresence.ApplyWebhook(event.Event, event.Room.Name, event.Participant.Identity, event.Participant.Name)
 	s.metrics.RecordWebhookEvent(event.Event, true)
 	s.webhookDiag.recordVerified(event.Event)
 	s.eventLog.Record("webhook_received", event.Event, map[string]any{

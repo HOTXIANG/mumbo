@@ -34,6 +34,8 @@ var (
 	ErrHasChildren = errors.New("channel has child channels")
 	// ErrDuplicateName indicates a sibling channel with the same name already exists.
 	ErrDuplicateName = errors.New("sibling channel with the same name already exists")
+	// ErrCycleDetected indicates reparenting a channel would introduce a hierarchy cycle.
+	ErrCycleDetected = errors.New("parent_id would create a channel hierarchy cycle")
 	// ErrInvalidInput indicates invalid channel fields.
 	ErrInvalidInput = errors.New("invalid channel input")
 )
@@ -64,6 +66,16 @@ type CreateRequest struct {
 	MaxUsers    int    `json:"max_users"`
 }
 
+// UpdateRequest describes an atomic partial update to an existing channel.
+// Nil fields are left unchanged.
+type UpdateRequest struct {
+	ParentID    *string `json:"parent_id,omitempty"`
+	Name        *string `json:"name,omitempty"`
+	Description *string `json:"description,omitempty"`
+	Position    *int    `json:"position,omitempty"`
+	MaxUsers    *int    `json:"max_users,omitempty"`
+}
+
 // Store is a thread-safe hierarchical channel tree with optional persistence.
 type Store struct {
 	mu          sync.RWMutex
@@ -85,7 +97,7 @@ func NewStore() *Store {
 
 // NewPersistentStore creates a Store backed by the provided Persistence layer.
 // Persisted channels are loaded on startup and the protected root channel is
-// always ensured to exist. Every Create and Delete persists atomically.
+// always ensured to exist. Every Create, Update, and Delete persists atomically.
 func NewPersistentStore(p Persistence) (*Store, error) {
 	if p == nil {
 		return nil, errors.New("persistence backend must not be nil")
@@ -267,6 +279,143 @@ func (s *Store) Create(req CreateRequest) (Channel, error) {
 		}
 	}
 	return cloneChannel(ch), nil
+}
+
+// Update atomically applies a partial update to an existing channel.
+// It rejects hierarchy cycles (ErrCycleDetected), root channel rename or
+// reparenting (ErrRootProtected), and duplicate sibling names (ErrDuplicateName).
+func (s *Store) Update(id string, req UpdateRequest) (Channel, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return Channel{}, ErrNotFound
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	prev, ok := s.channels[id]
+	if !ok {
+		return Channel{}, ErrNotFound
+	}
+
+	next := cloneChannel(prev)
+	changed := false
+
+	if req.Name != nil {
+		name := strings.TrimSpace(*req.Name)
+		if name == "" {
+			return Channel{}, fmt.Errorf("%w: name is required", ErrInvalidInput)
+		}
+		if utf8.RuneCountInString(name) > MaxNameLength {
+			return Channel{}, fmt.Errorf("%w: name exceeds %d characters", ErrInvalidInput, MaxNameLength)
+		}
+		if id == RootChannelID && name != prev.Name {
+			return Channel{}, fmt.Errorf("%w: root channel cannot be renamed", ErrRootProtected)
+		}
+		if name != prev.Name {
+			next.Name = name
+			changed = true
+		}
+	}
+
+	if req.Description != nil {
+		description := strings.TrimSpace(*req.Description)
+		if utf8.RuneCountInString(description) > MaxDescriptionLength {
+			return Channel{}, fmt.Errorf("%w: description exceeds %d characters", ErrInvalidInput, MaxDescriptionLength)
+		}
+		if description != prev.Description {
+			next.Description = description
+			changed = true
+		}
+	}
+
+	if req.Position != nil {
+		if *req.Position < 0 {
+			return Channel{}, fmt.Errorf("%w: position must be non-negative", ErrInvalidInput)
+		}
+		if *req.Position != prev.Position {
+			next.Position = *req.Position
+			changed = true
+		}
+	}
+
+	if req.MaxUsers != nil {
+		if *req.MaxUsers < 0 {
+			return Channel{}, fmt.Errorf("%w: max_users must be non-negative", ErrInvalidInput)
+		}
+		if *req.MaxUsers != prev.MaxUsers {
+			next.MaxUsers = *req.MaxUsers
+			changed = true
+		}
+	}
+
+	if req.ParentID != nil {
+		if id == RootChannelID {
+			return Channel{}, fmt.Errorf("%w: root channel parent cannot be changed", ErrRootProtected)
+		}
+		targetParent := strings.TrimSpace(*req.ParentID)
+		if targetParent == "" {
+			return Channel{}, fmt.Errorf("%w: parent_id must not be empty", ErrInvalidInput)
+		}
+		if targetParent == id {
+			return Channel{}, ErrCycleDetected
+		}
+		if _, exists := s.channels[targetParent]; !exists {
+			return Channel{}, ErrParentNotFound
+		}
+		if s.wouldCreateCycleLocked(id, targetParent) {
+			return Channel{}, ErrCycleDetected
+		}
+		if prev.ParentID == nil || *prev.ParentID != targetParent {
+			parentCopy := targetParent
+			next.ParentID = &parentCopy
+			changed = true
+		}
+	}
+
+	if !changed {
+		return cloneChannel(prev), nil
+	}
+
+	if next.ParentID != nil {
+		for _, existing := range s.channels {
+			if existing.ID == id {
+				continue
+			}
+			if existing.ParentID != nil && *existing.ParentID == *next.ParentID && strings.EqualFold(existing.Name, next.Name) {
+				return Channel{}, ErrDuplicateName
+			}
+		}
+	}
+
+	s.channels[id] = next
+	if s.persistence != nil {
+		if err := s.persistence.Save(s.listLocked()); err != nil {
+			s.channels[id] = prev
+			return Channel{}, fmt.Errorf("persist channel update: %w", err)
+		}
+	}
+	return cloneChannel(next), nil
+}
+
+func (s *Store) wouldCreateCycleLocked(channelID, newParentID string) bool {
+	visited := make(map[string]struct{}, len(s.channels))
+	curr := newParentID
+	for curr != "" {
+		if curr == channelID {
+			return true
+		}
+		if _, seen := visited[curr]; seen {
+			return true
+		}
+		visited[curr] = struct{}{}
+		parent, exists := s.channels[curr]
+		if !exists || parent.ParentID == nil {
+			return false
+		}
+		curr = *parent.ParentID
+	}
+	return false
 }
 
 // Delete removes a leaf channel by ID. The root channel and channels with

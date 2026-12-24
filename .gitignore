@@ -92,6 +92,9 @@ BundleArtifacts/
 # Node / pnpm / Web
 clients/web/node_modules/
 clients/web/dist/
+admin/node_modules/
+admin/dist/
+server/internal/adminui/dist/
 node_modules/
 npm-debug.log*
 yarn-debug.log*

@@ -39,6 +39,8 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 	if s.metrics != nil {
 		mux.Handle("GET /metrics", wrap(s.admin.RequireRole(adminauth.RoleViewer, s.metrics.Handler())))
 	}
+	s.registerAdminRoomRoutes(mux)
+	s.registerAdminChannelRoutes(mux)
 	s.registerAdminDiagnosticRoutes(mux)
 }
 
