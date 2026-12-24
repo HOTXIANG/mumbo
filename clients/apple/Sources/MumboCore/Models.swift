@@ -213,6 +213,16 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         hasPassword ?? false
     }
 
+    public var lockState: MumboChannelLockState {
+        if myPermissions?.enter == false {
+            return .restricted
+        }
+        if isPasswordProtected {
+            return .passwordProtected
+        }
+        return .open
+    }
+
     public var effectiveAudioProfile: ChannelAudioProfile {
         audioProfile ?? .voice
     }
@@ -383,6 +393,21 @@ public struct UpdateChannelRequest: Codable, Equatable, Sendable {
         case e2eeEnabled = "e2ee_enabled"
     }
 
+    public var isEmpty: Bool {
+        parentID == nil
+            && name == nil
+            && description == nil
+            && position == nil
+            && maxUsers == nil
+            && temporary == nil
+            && password == nil
+            && clearPassword == nil
+            && audioProfile == nil
+            && allowScreenShare == nil
+            && allowVideo == nil
+            && e2eeEnabled == nil
+    }
+
     public init(
         parentID: String? = nil,
         name: String? = nil,
@@ -409,6 +434,101 @@ public struct UpdateChannelRequest: Codable, Equatable, Sendable {
         self.allowScreenShare = allowScreenShare
         self.allowVideo = allowVideo
         self.e2eeEnabled = e2eeEnabled
+    }
+
+    /// Builds a diff-only `UpdateChannelRequest` containing strictly modified fields.
+    /// Protects `rootChannelID` from rename/reparent and rejects self/descendant reparenting.
+    public static func diff(
+        original: MumboChannel,
+        allChannels: [MumboChannel],
+        rootChannelID: String = "root",
+        name: String,
+        description: String,
+        position: Int,
+        maxUsers: Int,
+        parentID: String?,
+        temporary: Bool,
+        passwordAction: MumboChannelPasswordAction
+    ) throws -> UpdateChannelRequest {
+        let isRoot = (original.id == rootChannelID)
+
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            throw MumboChannelEditValidationError.emptyName
+        }
+
+        let nextName: String?
+        if trimmedName != original.name {
+            if isRoot {
+                throw MumboChannelEditValidationError.rootCannotBeRenamed
+            }
+            nextName = trimmedName
+        } else {
+            nextName = nil
+        }
+
+        let nextParentID: String?
+        if let parentID, parentID != original.parentID {
+            if isRoot {
+                throw MumboChannelEditValidationError.rootCannotBeMoved
+            }
+            if parentID == original.id {
+                throw MumboChannelEditValidationError.cycleDetected
+            }
+            let descendants = MumboChannelNode.descendantIDs(of: original.id, in: allChannels)
+            if descendants.contains(parentID) {
+                throw MumboChannelEditValidationError.cycleDetected
+            }
+            nextParentID = parentID
+        } else {
+            nextParentID = nil
+        }
+
+        let trimmedDescription = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextDescription: String? = (trimmedDescription != original.description) ? trimmedDescription : nil
+
+        let clampedPosition = max(0, position)
+        let nextPosition: Int? = (clampedPosition != original.position) ? clampedPosition : nil
+
+        let clampedMaxUsers = max(0, maxUsers)
+        let nextMaxUsers: Int? = (clampedMaxUsers != original.maxUsers) ? clampedMaxUsers : nil
+
+        let nextTemporary: Bool? = (temporary != original.isTemporary) ? temporary : nil
+
+        let nextPassword: String?
+        let nextClearPassword: Bool?
+        switch passwordAction {
+        case .keep:
+            nextPassword = nil
+            nextClearPassword = nil
+        case let .set(value):
+            if value.isEmpty {
+                nextPassword = nil
+                nextClearPassword = nil
+            } else {
+                nextPassword = value
+                nextClearPassword = nil
+            }
+        case .clear:
+            if original.isPasswordProtected {
+                nextPassword = nil
+                nextClearPassword = true
+            } else {
+                nextPassword = nil
+                nextClearPassword = nil
+            }
+        }
+
+        return UpdateChannelRequest(
+            parentID: nextParentID,
+            name: nextName,
+            description: nextDescription,
+            position: nextPosition,
+            maxUsers: nextMaxUsers,
+            temporary: nextTemporary,
+            password: nextPassword,
+            clearPassword: nextClearPassword
+        )
     }
 }
 
@@ -1448,6 +1568,418 @@ public struct MumboChannelNode: Identifiable, Equatable, Sendable {
         nodes.flatMap { node in
             [(node.channel, depth)] + flatten(node.children, depth: depth + 1)
         }
+    }
+
+    /// Compares two channels identically to Rust `mumbo-core`: `(position, lower(name).utf8, id.utf8)`.
+    public static func compareChannels(_ lhs: MumboChannel, _ rhs: MumboChannel) -> Bool {
+        if lhs.position != rhs.position {
+            return lhs.position < rhs.position
+        }
+        let lhsName = lhs.name.lowercased()
+        let rhsName = rhs.name.lowercased()
+        if lhsName != rhsName {
+            return lhsName.utf8.lexicographicallyPrecedes(rhsName.utf8)
+        }
+        return lhs.id.utf8.lexicographicallyPrecedes(rhs.id.utf8)
+    }
+
+    /// Returns all descendant channel IDs of `channelID`, safely guarding against pre-existing cycles.
+    public static func descendantIDs(of channelID: String, in channels: [MumboChannel]) -> Set<String> {
+        var childrenByParent: [String: [String]] = [:]
+        for channel in channels {
+            if let parentID = channel.parentID {
+                childrenByParent[parentID, default: []].append(channel.id)
+            }
+        }
+        var visited = Set<String>()
+        var stack = childrenByParent[channelID] ?? []
+        while let current = stack.popLast() {
+            guard current != channelID, visited.insert(current).inserted else { continue }
+            if let nextChildren = childrenByParent[current] {
+                stack.append(contentsOf: nextChildren)
+            }
+        }
+        return visited
+    }
+
+    /// Returns valid parent channels for moving `channelID` (excludes self and all descendants),
+    /// ordered deterministically by `buildTree` pre-order traversal.
+    public static func eligibleParents(for channelID: String, in channels: [MumboChannel]) -> [MumboChannel] {
+        var excluded = descendantIDs(of: channelID, in: channels)
+        excluded.insert(channelID)
+        let tree = buildTree(from: channels)
+        return flatten(tree)
+            .map(\.channel)
+            .filter { !excluded.contains($0.id) }
+    }
+
+    /// Builds a human-readable slash-delimited path for `channelID` (cycle-safe).
+    public static func channelPath(for channelID: String, in channels: [MumboChannel]) -> String {
+        let byID = Dictionary(channels.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        guard var current = byID[channelID] else { return channelID }
+        var segments: [String] = [current.name]
+        var seen: Set<String> = [current.id]
+        while let parentID = current.parentID, !seen.contains(parentID), let parent = byID[parentID] {
+            seen.insert(parentID)
+            segments.append(parent.name)
+            current = parent
+        }
+        return segments.reversed().joined(separator: " / ")
+    }
+
+    /// Deterministically orders visible channels into top-level `pinned` and remaining `tree` sections.
+    /// Mirrors `mumbo_core::order_channels_with_pin_hide`:
+    /// - When `showHidden` is `false`, channels in `hiddenIDs` (and their subtrees) are omitted.
+    /// - Visible channels in `pinnedIDs` appear exactly once in `pinned` (sorted by `(position, lower(name).utf8, id.utf8)`).
+    /// - Pinned channels are removed from `tree` without duplication; their visible non-pinned children
+    ///   are promoted upward so no visible channel is ever lost.
+    public static func orderWithPinAndHide(
+        channels: [MumboChannel],
+        pinnedIDs: Set<String>,
+        hiddenIDs: Set<String>,
+        showHidden: Bool
+    ) -> OrderedChannelSections {
+        let fullTree = buildTree(from: channels)
+        var pinned: [MumboChannel] = []
+
+        func prune(_ nodes: [MumboChannelNode]) -> [MumboChannelNode] {
+            var remaining: [MumboChannelNode] = []
+            for node in nodes {
+                if !showHidden && hiddenIDs.contains(node.id) {
+                    continue
+                }
+                let prunedChildren = prune(node.children)
+                if pinnedIDs.contains(node.id) {
+                    pinned.append(node.channel)
+                    remaining.append(contentsOf: prunedChildren)
+                } else {
+                    remaining.append(MumboChannelNode(channel: node.channel, children: prunedChildren))
+                }
+            }
+            remaining.sort { compareChannels($0.channel, $1.channel) }
+            return remaining
+        }
+
+        let remainingTree = prune(fullTree)
+        pinned.sort(by: compareChannels)
+        return OrderedChannelSections(pinned: pinned, tree: remainingTree)
+    }
+}
+
+// MARK: - Channel Lock State, Edit Validation, Pin/Hide & Password Prompt Models
+
+/// Visual 3-state lock badge classification for channels.
+public enum MumboChannelLockState: String, Equatable, Sendable {
+    /// Channel has no password and caller is not ACL-blocked from entering.
+    case open
+    /// Channel requires a password (`has_password == true`) and caller is not ACL-blocked.
+    case passwordProtected
+    /// Caller lacks `enter` ACL permission (`my_permissions.enter == false`).
+    case restricted
+
+    public var accessibilityLabel: String {
+        switch self {
+        case .open:
+            return "Open channel"
+        case .passwordProtected:
+            return "Password required"
+        case .restricted:
+            return "Restricted channel"
+        }
+    }
+}
+
+/// Tri-state password intent for channel updates. Redacts secret value in debug/string descriptions.
+public enum MumboChannelPasswordAction: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    case keep
+    case set(String)
+    case clear
+
+    public var description: String {
+        switch self {
+        case .keep: return "keep"
+        case .set: return "set(<redacted>)"
+        case .clear: return "clear"
+        }
+    }
+
+    public var debugDescription: String { description }
+}
+
+/// Local validation errors before submitting `PATCH /api/v1/channels/{id}`.
+public enum MumboChannelEditValidationError: Error, LocalizedError, Equatable, Sendable {
+    case emptyName
+    case rootCannotBeRenamed
+    case rootCannotBeMoved
+    case cycleDetected
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptyName:
+            return "Channel name is required."
+        case .rootCannotBeRenamed:
+            return "The root channel cannot be renamed."
+        case .rootCannotBeMoved:
+            return "The root channel cannot be moved."
+        case .cycleDetected:
+            return "A channel cannot be moved into itself or one of its sub-channels."
+        }
+    }
+}
+
+/// Deterministic ordered channel sections separating local pinned channels from the remaining hierarchy.
+public struct OrderedChannelSections: Equatable, Sendable {
+    public let pinned: [MumboChannel]
+    public let tree: [MumboChannelNode]
+
+    public init(pinned: [MumboChannel], tree: [MumboChannelNode]) {
+        self.pinned = pinned
+        self.tree = tree
+    }
+
+    public var isEmpty: Bool {
+        pinned.isEmpty && tree.isEmpty
+    }
+}
+
+/// Server-scoped local channel display preferences (pinned & hidden IDs).
+public struct ChannelDisplayPreferences: Codable, Equatable, Sendable {
+    public var pinnedChannelIDs: [String]
+    public var hiddenChannelIDs: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case pinnedChannelIDs = "pinned_channel_ids"
+        case hiddenChannelIDs = "hidden_channel_ids"
+    }
+
+    public init(pinnedChannelIDs: [String] = [], hiddenChannelIDs: [String] = []) {
+        self.pinnedChannelIDs = Array(Set(pinnedChannelIDs)).sorted()
+        self.hiddenChannelIDs = Array(Set(hiddenChannelIDs)).sorted()
+    }
+
+    public var isEmpty: Bool {
+        pinnedChannelIDs.isEmpty && hiddenChannelIDs.isEmpty
+    }
+}
+
+/// Transient prompt state when a user-initiated join requires a channel password.
+/// Never stores plaintext passwords.
+public struct PendingChannelPasswordPrompt: Identifiable, Equatable, Sendable {
+    public var id: String { channel.id }
+    public let channel: MumboChannel
+    public let errorMessage: String?
+    public let isRetry: Bool
+
+    public init(channel: MumboChannel, errorMessage: String? = nil, isRetry: Bool = false) {
+        self.channel = channel
+        self.errorMessage = errorMessage
+        self.isRetry = isRetry
+    }
+}
+
+// MARK: - Restricted Markdown Parser (No WebView, No Raw HTML)
+
+public enum MumboRestrictedMarkdown {
+    public static let allowedLinkSchemes: Set<String> = ["http", "https", "mailto", "mumbo"]
+
+    public enum InlineRun: Equatable, Sendable {
+        case text(String)
+        case bold(String)
+        case italic(String)
+        case code(String)
+        case strikethrough(String)
+        case link(label: String, url: URL)
+    }
+
+    public enum Block: Equatable, Sendable {
+        case heading(level: Int, runs: [InlineRun])
+        case bullet(runs: [InlineRun])
+        case quote(runs: [InlineRun])
+        case paragraph(runs: [InlineRun])
+    }
+
+    /// Parses restricted Markdown into safe blocks. Raw HTML tags are preserved strictly as plain
+    /// escaped text (never interpreted), and links with non-allowlisted schemes (`javascript:`,
+    /// `data:`, `file:`, etc.) degrade to plain label text.
+    public static func parse(_ raw: String) -> [Block] {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+        var blocks: [Block] = []
+        var paragraphLines: [String] = []
+
+        func flushParagraph() {
+            guard !paragraphLines.isEmpty else { return }
+            let joined = paragraphLines.joined(separator: "\n")
+            paragraphLines.removeAll(keepingCapacity: true)
+            let runs = parseInline(joined)
+            if !runs.isEmpty {
+                blocks.append(.paragraph(runs: runs))
+            }
+        }
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                flushParagraph()
+                continue
+            }
+
+            if let heading = parseHeading(trimmed) {
+                flushParagraph()
+                blocks.append(heading)
+            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                flushParagraph()
+                let content = String(trimmed.dropFirst(2))
+                blocks.append(.bullet(runs: parseInline(content)))
+            } else if trimmed.hasPrefix("> ") {
+                flushParagraph()
+                let content = String(trimmed.dropFirst(2))
+                blocks.append(.quote(runs: parseInline(content)))
+            } else {
+                paragraphLines.append(trimmed)
+            }
+        }
+        flushParagraph()
+        return blocks
+    }
+
+    /// Validates a Markdown link URL against the strict scheme allowlist.
+    public static func sanitizeURL(_ rawURL: String) -> URL? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              allowedLinkSchemes.contains(scheme) else {
+            return nil
+        }
+        return url
+    }
+
+    private static func parseHeading(_ line: String) -> Block? {
+        var hashes = 0
+        var idx = line.startIndex
+        while idx < line.endIndex, line[idx] == "#", hashes < 6 {
+            hashes += 1
+            idx = line.index(after: idx)
+        }
+        guard hashes > 0, idx < line.endIndex, line[idx] == " " else {
+            return nil
+        }
+        let content = String(line[line.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
+        guard !content.isEmpty else { return nil }
+        return .heading(level: min(hashes, 3), runs: parseInline(content))
+    }
+
+    public static func parseInline(_ input: String) -> [InlineRun] {
+        var runs: [InlineRun] = []
+        var buffer = ""
+        var idx = input.startIndex
+
+        func appendText(_ value: String) {
+            guard !value.isEmpty else { return }
+            if case let .text(existing) = runs.last {
+                runs[runs.count - 1] = .text(existing + value)
+            } else {
+                runs.append(.text(value))
+            }
+        }
+
+        func flushBuffer() {
+            guard !buffer.isEmpty else { return }
+            appendText(buffer)
+            buffer.removeAll(keepingCapacity: true)
+        }
+
+        func findBalancedCloseParen(after openIndex: String.Index) -> String.Index? {
+            var depth = 1
+            var cursor = input.index(after: openIndex)
+            while cursor < input.endIndex {
+                if input[cursor] == "(" {
+                    depth += 1
+                } else if input[cursor] == ")" {
+                    depth -= 1
+                    if depth == 0 {
+                        return cursor
+                    }
+                }
+                cursor = input.index(after: cursor)
+            }
+            return nil
+        }
+
+        while idx < input.endIndex {
+            // Inline code: `...`
+            if input[idx] == "`",
+               let close = input[input.index(after: idx)...].firstIndex(of: "`") {
+                flushBuffer()
+                let content = String(input[input.index(after: idx)..<close])
+                runs.append(.code(content))
+                idx = input.index(after: close)
+                continue
+            }
+
+            // Link: [label](url) with balanced parentheses inside url
+            if input[idx] == "[",
+               let closeBracket = input[input.index(after: idx)...].firstIndex(of: "]"),
+               case let afterBracket = input.index(after: closeBracket),
+               afterBracket < input.endIndex,
+               input[afterBracket] == "(",
+               let closeParen = findBalancedCloseParen(after: afterBracket) {
+                flushBuffer()
+                let label = String(input[input.index(after: idx)..<closeBracket])
+                let urlText = String(input[input.index(after: afterBracket)..<closeParen])
+                if let safeURL = sanitizeURL(urlText) {
+                    runs.append(.link(label: label.isEmpty ? safeURL.absoluteString : label, url: safeURL))
+                } else {
+                    appendText(label)
+                }
+                idx = input.index(after: closeParen)
+                continue
+            }
+
+            // Bold: **...**
+            if input[idx...].hasPrefix("**"),
+               let startContent = input.index(idx, offsetBy: 2, limitedBy: input.endIndex),
+               let closeRange = input[startContent...].range(of: "**") {
+                flushBuffer()
+                let content = String(input[startContent..<closeRange.lowerBound])
+                runs.append(.bold(content))
+                idx = closeRange.upperBound
+                continue
+            }
+
+            // Strikethrough: ~~...~~
+            if input[idx...].hasPrefix("~~"),
+               let startContent = input.index(idx, offsetBy: 2, limitedBy: input.endIndex),
+               let closeRange = input[startContent...].range(of: "~~") {
+                flushBuffer()
+                let content = String(input[startContent..<closeRange.lowerBound])
+                runs.append(.strikethrough(content))
+                idx = closeRange.upperBound
+                continue
+            }
+
+            // Italic: *...*
+            if input[idx] == "*",
+               let startContent = input.index(idx, offsetBy: 1, limitedBy: input.endIndex),
+               startContent < input.endIndex,
+               input[startContent] != " ",
+               let close = input[startContent...].firstIndex(of: "*") {
+                flushBuffer()
+                let content = String(input[startContent..<close])
+                runs.append(.italic(content))
+                idx = input.index(after: close)
+                continue
+            }
+
+            buffer.append(input[idx])
+            idx = input.index(after: idx)
+        }
+
+        flushBuffer()
+        return runs
     }
 }
 

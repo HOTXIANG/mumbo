@@ -102,6 +102,13 @@ public enum MumboServerURLNormalizer {
         try canonicalKey(url.absoluteString)
     }
 
+    /// Returns a canonical URL key (`scheme://host[:port][/path]`) for server-scoped
+    /// local channel preferences (pin/hide), avoiding host-only collisions across
+    /// distinct ports or reverse-proxy path prefixes.
+    public static func channelPrefsServerKey(baseURLString: String) -> String {
+        (try? canonicalKey(baseURLString)) ?? ""
+    }
+
     /// Builds a deterministic deduplication ID for recent-server records using
     /// the trimmed identity and canonicalized control-plane URL.
     /// Equivalent URLs (casing, trailing slashes, default ports) produce identical IDs.
