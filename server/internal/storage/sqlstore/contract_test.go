@@ -1,0 +1,521 @@
+package sqlstore_test
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/HOTXIANG/mumbo/server/internal/acl"
+	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
+	"github.com/HOTXIANG/mumbo/server/internal/audit"
+	"github.com/HOTXIANG/mumbo/server/internal/channel"
+	"github.com/HOTXIANG/mumbo/server/internal/message"
+	"github.com/HOTXIANG/mumbo/server/internal/policy"
+	"github.com/HOTXIANG/mumbo/server/internal/storage/migrate"
+	"github.com/HOTXIANG/mumbo/server/internal/storage/postgres"
+	"github.com/HOTXIANG/mumbo/server/internal/storage/sqlite"
+	"github.com/HOTXIANG/mumbo/server/internal/storage/sqlstore"
+)
+
+type storeSuite struct {
+	name          string
+	channels      channel.Persistence
+	policy        policy.Store
+	audit         audit.Store
+	adminSessions adminauth.SessionStore
+	acls          acl.Store
+	messages      message.MessageStore
+	advanceClock  func(d time.Duration)
+	cleanup       func()
+}
+
+func newJSONSuite(t *testing.T) storeSuite {
+	t.Helper()
+	dir := t.TempDir()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := func() time.Time { return now }
+
+	chPersist, err := channel.NewJSONFilePersistence(filepath.Join(dir, "channels.json"))
+	if err != nil {
+		t.Fatalf("NewJSONFilePersistence: %v", err)
+	}
+	polStore, err := policy.NewFileStore(filepath.Join(dir, "policy.json"), policy.WithClock(clk))
+	if err != nil {
+		t.Fatalf("policy.NewFileStore: %v", err)
+	}
+	audStore, err := audit.NewJSONLStore(filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatalf("audit.NewJSONLStore: %v", err)
+	}
+	aclStore, err := acl.NewFileStore(filepath.Join(dir, "acls.json"), acl.WithClock(clk))
+	if err != nil {
+		t.Fatalf("acl.NewFileStore: %v", err)
+	}
+	msgStore, err := message.NewJSONFileStore(filepath.Join(dir, "messages.json"))
+	if err != nil {
+		t.Fatalf("message.NewJSONFileStore: %v", err)
+	}
+	sessStore := adminauth.NewMemorySessionStoreWithClock(clk)
+
+	return storeSuite{
+		name:          "json_memory",
+		channels:      chPersist,
+		policy:        polStore,
+		audit:         audStore,
+		adminSessions: sessStore,
+		acls:          aclStore,
+		messages:      msgStore,
+		advanceClock:  func(d time.Duration) { now = now.Add(d) },
+		cleanup:       func() { _ = audStore.Close() },
+	}
+}
+
+func newSQLiteSuite(t *testing.T) storeSuite {
+	t.Helper()
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "mumbo.db")
+	bundle, err := sqlite.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+
+	// Verify WAL mode and foreign keys are enabled.
+	var journalMode string
+	if err := bundle.DB().QueryRowContext(ctx, `PRAGMA journal_mode;`).Scan(&journalMode); err != nil {
+		t.Fatalf("query journal_mode: %v", err)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		t.Fatalf("expected SQLite WAL journal_mode, got %q", journalMode)
+	}
+	var fkEnabled int
+	if err := bundle.DB().QueryRowContext(ctx, `PRAGMA foreign_keys;`).Scan(&fkEnabled); err != nil {
+		t.Fatalf("query foreign_keys: %v", err)
+	}
+	if fkEnabled != 1 {
+		t.Fatalf("expected SQLite foreign_keys=1, got %d", fkEnabled)
+	}
+
+	// Verify migrations are idempotent on repeated execution.
+	if err := migrate.Up(ctx, bundle.DB(), sqlstore.DialectSQLite); err != nil {
+		t.Fatalf("idempotent migrate.Up failed: %v", err)
+	}
+	ver, err := migrate.AppliedVersion(ctx, bundle.DB())
+	if err != nil || ver != migrate.CurrentVersion() {
+		t.Fatalf("expected migration version %d, got %d (err=%v)", migrate.CurrentVersion(), ver, err)
+	}
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := func() time.Time { return now }
+
+	return storeSuite{
+		name:          "sqlite",
+		channels:      bundle.ChannelPersistence(),
+		policy:        bundle.PolicyStore(clk),
+		audit:         bundle.AuditStore(clk),
+		adminSessions: bundle.AdminSessionStore(clk),
+		acls:          bundle.ACLStore(clk),
+		messages:      bundle.MessageStore(clk),
+		advanceClock:  func(d time.Duration) { now = now.Add(d) },
+		cleanup:       func() { _ = bundle.Close() },
+	}
+}
+
+func runStoreContractSuite(t *testing.T, s storeSuite) {
+	t.Helper()
+	defer s.cleanup()
+	ctx := context.Background()
+
+	t.Run("channels", func(t *testing.T) {
+		store, err := channel.NewPersistentStore(s.channels)
+		if err != nil {
+			t.Fatalf("NewPersistentStore: %v", err)
+		}
+		parent, err := store.Create(channel.CreateRequest{
+			ParentID:    channel.RootChannelID,
+			Name:        "Lobby",
+			Description: "Main lobby",
+			Password:    "super-secret-pass",
+		})
+		if err != nil {
+			t.Fatalf("create parent channel: %v", err)
+		}
+		child, err := store.Create(channel.CreateRequest{
+			ParentID:    parent.ID,
+			Name:        "Subroom",
+			E2EEEnabled: true,
+			E2EEMode:    channel.E2EEModeSFrameSharedKey,
+		})
+		if err != nil {
+			t.Fatalf("create child channel: %v", err)
+		}
+
+		// Reload from persistence to confirm tree + password hash durability.
+		reloaded, err := channel.NewPersistentStore(s.channels)
+		if err != nil {
+			t.Fatalf("reload NewPersistentStore: %v", err)
+		}
+		gotParent, err := reloaded.Get(parent.ID)
+		if err != nil {
+			t.Fatalf("reloaded parent channel missing: %v", err)
+		}
+		if !gotParent.HasPassword {
+			t.Fatalf("expected reloaded parent HasPassword=true")
+		}
+		if err := gotParent.VerifyPassword("super-secret-pass"); err != nil {
+			t.Fatalf("expected password verification to pass: %v", err)
+		}
+		if err := gotParent.VerifyPassword("wrong"); !errors.Is(err, channel.ErrInvalidPassword) {
+			t.Fatalf("expected ErrInvalidPassword, got %v", err)
+		}
+		gotChild, err := reloaded.Get(child.ID)
+		if err != nil || gotChild.ParentID == nil || *gotChild.ParentID != parent.ID {
+			t.Fatalf("reloaded child parent link mismatch: %+v err=%v", gotChild, err)
+		}
+		if !gotChild.E2EEEnabled || gotChild.E2EEMode != channel.E2EEModeSFrameSharedKey {
+			t.Fatalf("reloaded child E2EE mismatch: %+v", gotChild)
+		}
+
+		// Delete child and verify persistence removes it.
+		if err := reloaded.Delete(child.ID); err != nil {
+			t.Fatalf("delete child: %v", err)
+		}
+		reloaded2, err := channel.NewPersistentStore(s.channels)
+		if err != nil {
+			t.Fatalf("reload2: %v", err)
+		}
+		if _, err := reloaded2.Get(child.ID); !errors.Is(err, channel.ErrNotFound) {
+			t.Fatalf("expected deleted child to be absent after reload, got err=%v", err)
+		}
+	})
+
+	t.Run("policy", func(t *testing.T) {
+		exp := time.Date(2026, 6, 1, 13, 0, 0, 0, time.UTC)
+		ban, err := s.policy.CreateBan(ctx, policy.CreateBanInput{
+			Identity:  "troublemaker",
+			IPCIDR:    "203.0.113.42",
+			Reason:    "spam",
+			ExpiresAt: &exp,
+			CreatedBy: "admin",
+		})
+		if err != nil {
+			t.Fatalf("CreateBan: %v", err)
+		}
+		if ban.IPCIDR != "203.0.113.42/32" || ban.Version != 1 {
+			t.Fatalf("unexpected created ban: %+v", ban)
+		}
+
+		// Check access denied by IP and identity.
+		dec, err := s.policy.CheckAccess(ctx, "someone-else", netip.MustParseAddr("203.0.113.42"))
+		if err != nil || dec.Allowed || dec.Code != policy.DenyCodeBanned {
+			t.Fatalf("expected IP ban denial, got dec=%+v err=%v", dec, err)
+		}
+
+		// Optimistic locking conflict on UpdateBan.
+		newReason := "updated spam"
+		if _, err := s.policy.UpdateBan(ctx, ban.ID, policy.UpdateBanInput{
+			Reason:          &newReason,
+			ExpectedVersion: 99,
+		}); !errors.Is(err, policy.ErrConflict) {
+			t.Fatalf("expected ErrConflict, got %v", err)
+		}
+		updated, err := s.policy.UpdateBan(ctx, ban.ID, policy.UpdateBanInput{
+			Reason:          &newReason,
+			ExpectedVersion: 1,
+		})
+		if err != nil || updated.Version != 2 || updated.Reason != newReason {
+			t.Fatalf("UpdateBan failed: updated=%+v err=%v", updated, err)
+		}
+
+		// Allowlist enforce mode + entry upsert.
+		state, err := s.policy.SetAllowlistMode(ctx, policy.SetAllowlistModeInput{
+			Mode:            policy.AllowlistModeEnforce,
+			ExpectedVersion: 1,
+		})
+		if err != nil || state.Mode != policy.AllowlistModeEnforce || state.Version != 2 {
+			t.Fatalf("SetAllowlistMode failed: state=%+v err=%v", state, err)
+		}
+		entry, created, ver, err := s.policy.UpsertAllowlistEntry(ctx, policy.UpsertAllowlistInput{
+			Identity:  "Alice",
+			Note:      "trusted",
+			CreatedBy: "admin",
+		})
+		if err != nil || !created || entry.Version != 1 || ver != 3 {
+			t.Fatalf("UpsertAllowlistEntry failed: entry=%+v created=%v ver=%d err=%v", entry, created, ver, err)
+		}
+
+		// Case-insensitive allowlist match.
+		dec, err = s.policy.CheckAccess(ctx, "alice", netip.MustParseAddr("198.51.100.10"))
+		if err != nil || !dec.Allowed {
+			t.Fatalf("expected allowlisted user allowed, got dec=%+v err=%v", dec, err)
+		}
+		dec, err = s.policy.CheckAccess(ctx, "bob", netip.MustParseAddr("198.51.100.10"))
+		if err != nil || dec.Allowed || dec.Code != policy.DenyCodeNotAllowlisted {
+			t.Fatalf("expected non-allowlisted denial, got dec=%+v err=%v", dec, err)
+		}
+
+		// Delete ban and allowlist entry.
+		if _, err := s.policy.DeleteBan(ctx, ban.ID, 2); err != nil {
+			t.Fatalf("DeleteBan: %v", err)
+		}
+		if _, err := s.policy.DeleteAllowlistEntry(ctx, "alice", 1); err != nil {
+			t.Fatalf("DeleteAllowlistEntry: %v", err)
+		}
+	})
+
+	t.Run("audit", func(t *testing.T) {
+		e1, err := s.audit.Append(ctx, audit.Entry{
+			Actor:    "admin",
+			Role:     "admin",
+			Action:   "ban.create",
+			Target:   "ban-1",
+			Outcome:  "success",
+			Metadata: map[string]any{"password": "should-be-redacted", "note": "ok"},
+		})
+		if err != nil {
+			t.Fatalf("Append e1: %v", err)
+		}
+		if e1.Metadata["password"] == "should-be-redacted" {
+			t.Fatalf("expected secret metadata to be redacted")
+		}
+		e2, err := s.audit.Append(ctx, audit.Entry{
+			Actor:   "admin",
+			Role:    "admin",
+			Action:  "channel.create",
+			Target:  "ch-1",
+			Outcome: "success",
+		})
+		if err != nil {
+			t.Fatalf("Append e2: %v", err)
+		}
+
+		page1, err := s.audit.Query(ctx, audit.Query{Limit: 1})
+		if err != nil || len(page1.Entries) != 1 || page1.Entries[0].ID != e2.ID || page1.NextCursor != e2.ID {
+			t.Fatalf("unexpected page1: %+v err=%v", page1, err)
+		}
+		page2, err := s.audit.Query(ctx, audit.Query{Limit: 1, Cursor: page1.NextCursor})
+		if err != nil || len(page2.Entries) != 1 || page2.Entries[0].ID != e1.ID {
+			t.Fatalf("unexpected page2: %+v err=%v", page2, err)
+		}
+		if _, err := s.audit.Query(ctx, audit.Query{Cursor: "nonexistent"}); !errors.Is(err, audit.ErrInvalidCursor) {
+			t.Fatalf("expected ErrInvalidCursor, got %v", err)
+		}
+	})
+
+	t.Run("admin_sessions", func(t *testing.T) {
+		exp := time.Date(2026, 6, 1, 14, 0, 0, 0, time.UTC)
+		err := s.adminSessions.Create(ctx, adminauth.Session{
+			ID:         "opaque-token-123",
+			Subject:    "bootstrap-admin",
+			Role:       adminauth.RoleAdmin,
+			CSRFToken:  "csrf-abc",
+			AuthMethod: adminauth.AuthMethodSession,
+			CreatedAt:  time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC),
+			ExpiresAt:  exp,
+		})
+		if err != nil {
+			t.Fatalf("Create session: %v", err)
+		}
+		got, ok, err := s.adminSessions.Get(ctx, "opaque-token-123")
+		if err != nil || !ok || got.Subject != "bootstrap-admin" || got.CSRFToken != "csrf-abc" {
+			t.Fatalf("Get session failed: got=%+v ok=%v err=%v", got, ok, err)
+		}
+		if got.ID != "" {
+			t.Fatalf("expected raw opaque session ID not to be returned/stored, got %q", got.ID)
+		}
+
+		if err := s.adminSessions.Delete(ctx, "opaque-token-123"); err != nil {
+			t.Fatalf("Delete session: %v", err)
+		}
+		_, ok, err = s.adminSessions.Get(ctx, "opaque-token-123")
+		if err != nil || ok {
+			t.Fatalf("expected deleted session not found, ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("acls", func(t *testing.T) {
+		def, exists, err := s.acls.Get(ctx, "root")
+		if err != nil || exists || def.ChannelID != "root" {
+			t.Fatalf("expected default ACL for unset channel, got def=%+v exists=%v err=%v", def, exists, err)
+		}
+		saved, err := s.acls.Put(ctx, acl.PutInput{
+			ChannelID:        "root",
+			InheritParentACL: true,
+			Rules: []acl.Rule{
+				{
+					ID:         "r1",
+					TargetType: acl.TargetEveryone,
+					Allow:      []acl.Permission{acl.PermEnter, acl.PermSpeak},
+				},
+			},
+		})
+		if err != nil || saved.Version != 1 {
+			t.Fatalf("Put ACL failed: saved=%+v err=%v", saved, err)
+		}
+		if _, err := s.acls.Put(ctx, acl.PutInput{
+			ChannelID:       "root",
+			ExpectedVersion: 99,
+		}); !errors.Is(err, acl.ErrConflict) {
+			t.Fatalf("expected ACL ErrConflict, got %v", err)
+		}
+		got, exists, err := s.acls.Get(ctx, "root")
+		if err != nil || !exists || len(got.Rules) != 1 || got.Rules[0].ID != "r1" {
+			t.Fatalf("Get ACL mismatch: got=%+v exists=%v err=%v", got, exists, err)
+		}
+		if err := s.acls.Delete(ctx, "root"); err != nil {
+			t.Fatalf("Delete ACL: %v", err)
+		}
+	})
+
+	t.Run("messages", func(t *testing.T) {
+		m1, dedup, err := s.messages.Create(message.CreateInput{
+			ClientMsgID:    "11111111-1111-4111-8111-111111111111",
+			Scope:          message.ScopeChannel,
+			ChannelID:      "root",
+			SenderIdentity: "alice",
+			Body:           "hello world",
+		})
+		if err != nil || dedup {
+			t.Fatalf("Create m1 failed: dedup=%v err=%v", dedup, err)
+		}
+		// Idempotent replay.
+		m1Dup, dedup, err := s.messages.Create(message.CreateInput{
+			ClientMsgID:    "11111111-1111-4111-8111-111111111111",
+			Scope:          message.ScopeChannel,
+			ChannelID:      "root",
+			SenderIdentity: "alice",
+			Body:           "hello world",
+		})
+		if err != nil || !dedup || m1Dup.ID != m1.ID {
+			t.Fatalf("expected idempotent dedup, got id=%s dedup=%v err=%v", m1Dup.ID, dedup, err)
+		}
+
+		// Tree broadcast.
+		treeMsgs, dedup, err := s.messages.CreateTreeBroadcast(message.TreeBroadcastInput{
+			ClientMsgID:      "22222222-2222-4222-8222-222222222222",
+			RootChannelID:    "root",
+			TargetChannelIDs: []string{"root", "sub1"},
+			SenderIdentity:   "admin",
+			Body:             "broadcast!",
+		})
+		if err != nil || dedup || len(treeMsgs) != 2 {
+			t.Fatalf("CreateTreeBroadcast failed: len=%d dedup=%v err=%v", len(treeMsgs), dedup, err)
+		}
+
+		// Pagination + read cursor.
+		list, err := s.messages.ListChannelMessages("root", message.ListOptions{Limit: 1})
+		if err != nil || len(list.Messages) != 1 || !list.HasMore {
+			t.Fatalf("ListChannelMessages failed: %+v err=%v", list, err)
+		}
+		rc, err := s.messages.SetReadCursor("bob", "root", m1.ID)
+		if err != nil || rc.UnreadCount != 1 {
+			t.Fatalf("SetReadCursor failed: rc=%+v err=%v", rc, err)
+		}
+		gotRC, err := s.messages.GetReadCursor("bob", "root")
+		if err != nil || gotRC.LastReadMessageID != m1.ID || gotRC.UnreadCount != 1 {
+			t.Fatalf("GetReadCursor failed: rc=%+v err=%v", gotRC, err)
+		}
+
+		// Direct message symmetry.
+		_, _, err = s.messages.Create(message.CreateInput{
+			ClientMsgID:       "33333333-3333-4333-8333-333333333333",
+			Scope:             message.ScopeDirect,
+			SenderIdentity:    "alice",
+			RecipientIdentity: "bob",
+			Body:              "secret hi",
+		})
+		if err != nil {
+			t.Fatalf("Create DM: %v", err)
+		}
+		dmList, err := s.messages.ListDirectMessages("bob", "alice", message.ListOptions{})
+		if err != nil || len(dmList.Messages) != 1 || dmList.Messages[0].Body != "secret hi" {
+			t.Fatalf("ListDirectMessages symmetric failed: %+v err=%v", dmList, err)
+		}
+	})
+}
+
+func TestStoreContracts_JSON(t *testing.T) {
+	runStoreContractSuite(t, newJSONSuite(t))
+}
+
+func TestStoreContracts_SQLite(t *testing.T) {
+	runStoreContractSuite(t, newSQLiteSuite(t))
+}
+
+func TestStoreContracts_Postgres(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("MUMBO_TEST_POSTGRES_DSN"))
+	if dsn == "" {
+		t.Skip("MUMBO_TEST_POSTGRES_DSN not set; skipping PostgreSQL integration contract test")
+	}
+
+	ctx := context.Background()
+	bundle, err := postgres.Open(ctx, dsn)
+	if err != nil {
+		t.Fatalf("postgres.Open: %v", err)
+	}
+
+	// Clean tables before running contract test so re-runs are isolated.
+	for _, table := range []string{
+		"message_read_cursors",
+		"messages",
+		"channel_acls",
+		"admin_sessions",
+		"audit_entries",
+		"policy_allowlist_entries",
+		"policy_allowlist_meta",
+		"policy_bans",
+		"channels",
+		"legacy_imports",
+	} {
+		if _, err := bundle.DB().ExecContext(ctx, "DELETE FROM "+table); err != nil {
+			_ = bundle.Close()
+			t.Fatalf("clean table %s: %v", table, err)
+		}
+	}
+
+	// Verify idempotent migrations.
+	if err := migrate.Up(ctx, bundle.DB(), sqlstore.DialectPostgres); err != nil {
+		_ = bundle.Close()
+		t.Fatalf("idempotent postgres migrate.Up: %v", err)
+	}
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := func() time.Time { return now }
+
+	runStoreContractSuite(t, storeSuite{
+		name:          "postgres",
+		channels:      bundle.ChannelPersistence(),
+		policy:        bundle.PolicyStore(clk),
+		audit:         bundle.AuditStore(clk),
+		adminSessions: bundle.AdminSessionStore(clk),
+		acls:          bundle.ACLStore(clk),
+		messages:      bundle.MessageStore(clk),
+		advanceClock:  func(d time.Duration) { now = now.Add(d) },
+		cleanup:       func() { _ = bundle.Close() },
+	})
+}
+
+func TestDialectRebindAndRedactDSN(t *testing.T) {
+	q := "SELECT * FROM t WHERE a = ? AND b = '?' AND c = ?"
+	if got := sqlstore.DialectSQLite.Rebind(q); got != q {
+		t.Fatalf("sqlite rebind altered query: %q", got)
+	}
+	wantPG := "SELECT * FROM t WHERE a = $1 AND b = '?' AND c = $2"
+	if got := sqlstore.DialectPostgres.Rebind(q); got != wantPG {
+		t.Fatalf("postgres rebind got %q, want %q", got, wantPG)
+	}
+
+	redactedURL := sqlstore.RedactDSN("postgres://admin:supersecret@db.internal:5432/mumbo?sslmode=require&password=abc")
+	if strings.Contains(redactedURL, "supersecret") || strings.Contains(redactedURL, "abc") {
+		t.Fatalf("RedactDSN leaked URL secret: %q", redactedURL)
+	}
+
+	redactedKV := sqlstore.RedactDSN("host=localhost user=mumbo password=mysecret dbname=mumbo")
+	if strings.Contains(redactedKV, "mysecret") {
+		t.Fatalf("RedactDSN leaked KV secret: %q", redactedKV)
+	}
+}
