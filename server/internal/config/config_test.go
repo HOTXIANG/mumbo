@@ -391,3 +391,38 @@ func TestLoadFromEnvRateLimits(t *testing.T) {
 		t.Fatal("expected Validate error for negative ChannelCreateRateLimitPerMin")
 	}
 }
+
+func TestLoadFromEnvMCPAdminToolsDefault(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+	t.Setenv("MUMBO_MCP_ADMIN_TOOLS", "")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv defaults: %v", err)
+	}
+	if cfg.MCPAllowAdminTools {
+		t.Fatal("expected MCPAllowAdminTools false by default (fail-closed)")
+	}
+	if cfg.FieldSource("MUMBO_MCP_ADMIN_TOOLS") != "default" {
+		t.Fatalf("expected default source for MUMBO_MCP_ADMIN_TOOLS, got %q", cfg.FieldSource("MUMBO_MCP_ADMIN_TOOLS"))
+	}
+
+	t.Setenv("MUMBO_MCP_ADMIN_TOOLS", "true")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv MUMBO_MCP_ADMIN_TOOLS=true: %v", err)
+	}
+	if !cfg.MCPAllowAdminTools {
+		t.Fatal("expected MCPAllowAdminTools true when MUMBO_MCP_ADMIN_TOOLS=true")
+	}
+	if cfg.FieldSource("MUMBO_MCP_ADMIN_TOOLS") != "env" {
+		t.Fatalf("expected env source for MUMBO_MCP_ADMIN_TOOLS, got %q", cfg.FieldSource("MUMBO_MCP_ADMIN_TOOLS"))
+	}
+
+	t.Setenv("MUMBO_MCP_ADMIN_TOOLS", "not-a-bool")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for invalid MUMBO_MCP_ADMIN_TOOLS")
+	}
+}

@@ -45,6 +45,9 @@ services:
       LIVEKIT_URL: "ws://livekit:7880"
       LIVEKIT_API_KEY: "devkey"
       LIVEKIT_API_SECRET: "secret"
+      # Operator/admin MCP tools default to false (fail-closed) in mumbo-server;
+      # opt in explicitly for local dev stacks:
+      MUMBO_MCP_ADMIN_TOOLS: "true"
       # Optional operator admin panel (disabled by default / fail-closed):
       # MUMBO_ADMIN_ENABLED: "true"
       # MUMBO_ADMIN_LISTEN_ADDR: "127.0.0.1:8090"

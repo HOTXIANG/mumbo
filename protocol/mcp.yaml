@@ -21,7 +21,7 @@ security:
     auth: Optional Authorization Bearer token via MUMBO_MCP_AUTH_TOKEN.
     redaction: Never expose LIVEKIT_API_SECRET, MUMBO_MCP_AUTH_TOKEN, or raw minted JWTs in event logs.
     debug_tools_flag: MUMBO_MCP_DEBUG_TOOLS (defaults to true in local dev; set false in production).
-    admin_tools_flag: MUMBO_MCP_ADMIN_TOOLS (defaults to true in local dev; set false in production).
+    admin_tools_flag: MUMBO_MCP_ADMIN_TOOLS (defaults to false, fail-closed; set true explicitly in local dev or trusted admin setups).
   client_debug_bridge:
     bind_policy: Strictly loopback only (127.0.0.1 / ::1 / localhost).
     origin_policy: Allow absent Origin or loopback origins only.

@@ -51,8 +51,9 @@ const (
 	DefaultMCPPath = "/mcp"
 	// DefaultMCPAllowDebugTools enables synthetic debug MCP tools by default for local dev.
 	DefaultMCPAllowDebugTools = true
-	// DefaultMCPAllowAdminTools enables operator/admin MCP tools by default for local dev.
-	DefaultMCPAllowAdminTools = true
+	// DefaultMCPAllowAdminTools keeps operator/admin MCP tools disabled by default (fail-closed),
+	// matching DefaultAdminEnabled. Set MUMBO_MCP_ADMIN_TOOLS=true explicitly in trusted/dev environments.
+	DefaultMCPAllowAdminTools = false
 	// DefaultAdminEnabled keeps operator admin endpoints disabled by default (fail-closed).
 	DefaultAdminEnabled = false
 	// DefaultAdminListenAddr is the default loopback-only HTTP listen address for admin routes.
