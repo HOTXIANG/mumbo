@@ -27,6 +27,7 @@ public interface IBookmarkStore
 public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 {
     internal static readonly TimeSpan DefaultPresencePollInterval = TimeSpan.FromSeconds(5);
+    internal const int MaxChatMessagesPerChannel = 200;
 
     private static readonly AsyncLocal<bool> InPresencePoll = new();
 
@@ -37,6 +38,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private readonly TimeSpan _presencePollInterval;
     private readonly ReconnectPolicy _eventReconnectPolicy;
     private readonly List<ServerBookmark> _bookmarks = [];
+    private readonly Dictionary<string, List<ChatMessage>> _chatMessagesByChannel =
+        new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ParticipantAudioPreference> _participantAudioPreferences =
+        new(StringComparer.Ordinal);
 
     private MumboApiClient? _apiClient;
     private CancellationTokenSource? _presencePollCts;
@@ -55,6 +60,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private long? _latencyMs;
     private bool _isConnected;
     private bool _isBusy;
+    private bool _isSidebarCollapsed;
+    private bool _isScreenShareEnabled;
+    private bool _isCameraEnabled;
+    private float _localAudioLevel;
+    private float _vadLowerThreshold = VadMeterZones.DefaultLowerThreshold;
+    private float _vadUpperThreshold = VadMeterZones.DefaultUpperThreshold;
     private TransmitMode _transmitMode = TransmitMode.VoiceActivity;
     private ToastMessage? _latestToast;
     private CancellationTokenSource? _eventStreamCts;
@@ -145,14 +156,38 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     public string? SelectedChannelId
     {
         get => _selectedChannelId;
-        set => SetProperty(ref _selectedChannelId, value);
+        set
+        {
+            if (SetProperty(ref _selectedChannelId, value))
+            {
+                OnPropertyChanged(nameof(SelectedChannel));
+            }
+        }
     }
+
+    public Channel? SelectedChannel =>
+        _selectedChannelId is string id
+            ? _channels.FirstOrDefault(c => string.Equals(c.Id, id, StringComparison.Ordinal))
+            : null;
+
+    public Channel? ActiveChannel =>
+        ActiveChannelId is string id
+            ? _channels.FirstOrDefault(c => string.Equals(c.Id, id, StringComparison.Ordinal))
+            : null;
 
     public long? LatencyMs
     {
         get => _latencyMs;
-        private set => SetProperty(ref _latencyMs, value);
+        private set
+        {
+            if (SetProperty(ref _latencyMs, value))
+            {
+                OnPropertyChanged(nameof(ActiveLatencyTier));
+            }
+        }
     }
+
+    public LatencyTier ActiveLatencyTier => WorkspaceFormatting.GetLatencyTier(_latencyMs);
 
     public bool IsConnected
     {
@@ -165,6 +200,34 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         get => _isBusy;
         private set => SetProperty(ref _isBusy, value);
     }
+
+    public bool IsSidebarCollapsed
+    {
+        get => _isSidebarCollapsed;
+        set => SetProperty(ref _isSidebarCollapsed, value);
+    }
+
+    public bool IsScreenShareEnabled
+    {
+        get => _isScreenShareEnabled;
+        private set => SetProperty(ref _isScreenShareEnabled, value);
+    }
+
+    public bool IsCameraEnabled
+    {
+        get => _isCameraEnabled;
+        private set => SetProperty(ref _isCameraEnabled, value);
+    }
+
+    public float LocalAudioLevel => Volatile.Read(ref _localAudioLevel);
+
+    public float VadLowerThreshold => Volatile.Read(ref _vadLowerThreshold);
+
+    public float VadUpperThreshold => Volatile.Read(ref _vadUpperThreshold);
+
+    public bool IsLocalServerMuted => GetLocalParticipant()?.IsServerMuted ?? false;
+
+    public bool IsLocalServerDeafened => GetLocalParticipant()?.IsServerDeafened ?? false;
 
     public TransmitMode TransmitMode
     {
@@ -231,6 +294,261 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 ? participants
                 : [];
         }
+    }
+
+    public void SetLocalAudioLevel(float level)
+    {
+        float clamped = float.IsFinite(level) ? Math.Clamp(level, 0f, 1f) : 0f;
+        float previous = Volatile.Read(ref _localAudioLevel);
+        if (Math.Abs(clamped - previous) <= 0.0005f)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _localAudioLevel, clamped);
+        OnPropertyChanged(nameof(LocalAudioLevel));
+    }
+
+    public void SetVadThresholds(float lower, float upper)
+    {
+        (float normalizedLower, float normalizedUpper) = VadMeterZones.NormalizeThresholds(lower, upper);
+        bool changed = false;
+        if (Math.Abs(normalizedLower - Volatile.Read(ref _vadLowerThreshold)) > 0.0005f)
+        {
+            Volatile.Write(ref _vadLowerThreshold, normalizedLower);
+            changed = true;
+            OnPropertyChanged(nameof(VadLowerThreshold));
+        }
+
+        if (Math.Abs(normalizedUpper - Volatile.Read(ref _vadUpperThreshold)) > 0.0005f)
+        {
+            Volatile.Write(ref _vadUpperThreshold, normalizedUpper);
+            changed = true;
+            OnPropertyChanged(nameof(VadUpperThreshold));
+        }
+
+        if (changed)
+        {
+            OnPropertyChanged(nameof(LocalAudioLevel));
+        }
+    }
+
+    public bool ToggleScreenShare()
+    {
+        Channel? channel = ActiveChannel;
+        if (VoiceState != VoiceConnectionState.Connected || channel is null)
+        {
+            PushToast("Screen share unavailable", "Join a voice channel before sharing your screen.", ToastSeverity.Warning);
+            return false;
+        }
+
+        if (!channel.AllowScreenShare && !IsScreenShareEnabled)
+        {
+            PushToast("Screen share disabled", $"#{channel.Name} does not allow screen sharing.", ToastSeverity.Warning);
+            return false;
+        }
+
+        IsScreenShareEnabled = !IsScreenShareEnabled;
+        PushToast(
+            IsScreenShareEnabled ? "Screen share requested" : "Screen share stopped",
+            IsScreenShareEnabled
+                ? $"Screen share state active for #{channel.Name}. Media publishing requires native LiveKit video track support."
+                : $"Stopped screen share for #{channel.Name}.",
+            ToastSeverity.Info);
+        return IsScreenShareEnabled;
+    }
+
+    public bool ToggleCamera()
+    {
+        Channel? channel = ActiveChannel;
+        if (VoiceState != VoiceConnectionState.Connected || channel is null)
+        {
+            PushToast("Camera unavailable", "Join a voice channel before enabling camera video.", ToastSeverity.Warning);
+            return false;
+        }
+
+        if (!channel.AllowVideo && !IsCameraEnabled)
+        {
+            PushToast("Camera disabled", $"#{channel.Name} does not allow camera video.", ToastSeverity.Warning);
+            return false;
+        }
+
+        IsCameraEnabled = !IsCameraEnabled;
+        PushToast(
+            IsCameraEnabled ? "Camera requested" : "Camera turned off",
+            IsCameraEnabled
+                ? $"Camera state active for #{channel.Name}. Media publishing requires native LiveKit video track support."
+                : $"Turned off camera for #{channel.Name}.",
+            ToastSeverity.Info);
+        return IsCameraEnabled;
+    }
+
+    public IReadOnlyList<ChatMessage> GetChatMessages(string? channelId)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            return [];
+        }
+
+        lock (_stateSync)
+        {
+            return _chatMessagesByChannel.TryGetValue(channelId, out List<ChatMessage>? list)
+                ? list.ToArray()
+                : [];
+        }
+    }
+
+    public bool SendChatMessage(string channelId, string body)
+    {
+        if (string.IsNullOrWhiteSpace(channelId) || string.IsNullOrWhiteSpace(body))
+        {
+            return false;
+        }
+
+        if (VoiceState != VoiceConnectionState.Connected
+            || !string.Equals(ActiveChannelId, channelId, StringComparison.Ordinal))
+        {
+            PushToast("Chat unavailable", "Join this channel to send messages.", ToastSeverity.Warning);
+            return false;
+        }
+
+        string trimmed = body.Trim();
+        string identity = _activeBookmark?.Identity ?? "local";
+        string displayName = !string.IsNullOrWhiteSpace(_activeBookmark?.DisplayName)
+            ? _activeBookmark.DisplayName
+            : identity;
+        var message = new ChatMessage(
+            Id: Guid.NewGuid().ToString("N"),
+            ChannelId: channelId,
+            SenderIdentity: identity,
+            SenderDisplayName: displayName,
+            Body: trimmed,
+            SentAt: DateTimeOffset.Now,
+            IsSystem: false);
+
+        AppendChatMessageLocked(message);
+        OnPropertyChanged("ChatMessages");
+        return true;
+    }
+
+    public void AppendSystemChatMessage(string channelId, string text)
+    {
+        if (string.IsNullOrWhiteSpace(channelId) || string.IsNullOrWhiteSpace(text))
+        {
+            return;
+        }
+
+        var message = new ChatMessage(
+            Id: Guid.NewGuid().ToString("N"),
+            ChannelId: channelId,
+            SenderIdentity: "system",
+            SenderDisplayName: "System",
+            Body: text.Trim(),
+            SentAt: DateTimeOffset.Now,
+            IsSystem: true);
+
+        AppendChatMessageLocked(message);
+        OnPropertyChanged("ChatMessages");
+    }
+
+    public ParticipantAudioPreference GetParticipantAudioPreference(string identity)
+    {
+        if (string.IsNullOrWhiteSpace(identity))
+        {
+            return new ParticipantAudioPreference();
+        }
+
+        lock (_stateSync)
+        {
+            return _participantAudioPreferences.TryGetValue(identity, out ParticipantAudioPreference? pref)
+                ? pref
+                : new ParticipantAudioPreference();
+        }
+    }
+
+    public void SetParticipantVolume(string identity, double volume)
+    {
+        if (string.IsNullOrWhiteSpace(identity))
+        {
+            return;
+        }
+
+        double normalized = ParticipantAudioPreference.NormalizeVolume(volume);
+        lock (_stateSync)
+        {
+            ParticipantAudioPreference current = _participantAudioPreferences.TryGetValue(identity, out ParticipantAudioPreference? existing)
+                ? existing
+                : new ParticipantAudioPreference();
+            ParticipantAudioPreference next = current with { Volume = normalized };
+            if (next.IsDefault)
+            {
+                _participantAudioPreferences.Remove(identity);
+            }
+            else
+            {
+                _participantAudioPreferences[identity] = next;
+            }
+        }
+
+        RebuildParticipantsByChannel();
+    }
+
+    public void SetParticipantLocalMuted(string identity, bool isLocalMuted)
+    {
+        if (string.IsNullOrWhiteSpace(identity))
+        {
+            return;
+        }
+
+        lock (_stateSync)
+        {
+            ParticipantAudioPreference current = _participantAudioPreferences.TryGetValue(identity, out ParticipantAudioPreference? existing)
+                ? existing
+                : new ParticipantAudioPreference();
+            ParticipantAudioPreference next = current with { IsLocalMuted = isLocalMuted };
+            if (next.IsDefault)
+            {
+                _participantAudioPreferences.Remove(identity);
+            }
+            else
+            {
+                _participantAudioPreferences[identity] = next;
+            }
+        }
+
+        RebuildParticipantsByChannel();
+    }
+
+    public void ResetParticipantAudio(string identity)
+    {
+        if (string.IsNullOrWhiteSpace(identity))
+        {
+            return;
+        }
+
+        bool removed;
+        lock (_stateSync)
+        {
+            removed = _participantAudioPreferences.Remove(identity);
+        }
+
+        if (removed)
+        {
+            RebuildParticipantsByChannel();
+        }
+    }
+
+    public bool CanDeleteChannel(string channelId)
+    {
+        Channel? channel = _channels.FirstOrDefault(c => string.Equals(c.Id, channelId, StringComparison.Ordinal));
+        if (channel is null)
+        {
+            return false;
+        }
+
+        int childCount = _channels.Count(c => string.Equals(c.ParentId, channelId, StringComparison.Ordinal));
+        int participantCount = GetParticipantsForChannel(channelId).Count;
+        return WorkspaceFormatting.CanDeleteChannel(channel, _serverInfo?.RootChannelId, childCount, participantCount);
     }
 
     public void AddOrUpdateBookmark(ServerBookmark bookmark)
@@ -316,8 +634,17 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         LatencyMs = null;
         IsConnected = false;
         SelectedChannelId = null;
+        IsScreenShareEnabled = false;
+        IsCameraEnabled = false;
+        SetLocalAudioLevel(0f);
+        lock (_stateSync)
+        {
+            _chatMessagesByChannel.Clear();
+        }
+
         ApplyServerParticipants([]);
         ApplyChannels([]);
+        OnPropertyChanged("ChatMessages");
         PushToast("Disconnected", "Disconnected from server.", ToastSeverity.Info);
     }
 
@@ -436,6 +763,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                         cancellationToken,
                         context: $"Joined {token.RoomName}.").ConfigureAwait(false))
                 {
+                    AppendSystemChatMessage(channelId, $"Joined #{ActiveChannel?.Name ?? token.RoomName}.");
                     PushToast("Joined channel", $"Joined {token.RoomName}.", ToastSeverity.Success);
                 }
             }
@@ -446,6 +774,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     await TrySetTransmittingAsync(false, cancellationToken).ConfigureAwait(false);
                 }
 
+                AppendSystemChatMessage(channelId, $"Joined #{ActiveChannel?.Name ?? token.RoomName}.");
                 PushToast("Joined channel", $"Joined {token.RoomName}.", ToastSeverity.Success);
             }
         }
@@ -460,8 +789,19 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
     }
 
-    public Task LeaveChannelAsync(CancellationToken cancellationToken = default) =>
-        _transport.DisconnectAsync(cancellationToken);
+    public async Task LeaveChannelAsync(CancellationToken cancellationToken = default)
+    {
+        string? previousChannelId = ActiveChannelId;
+        string? previousName = ActiveChannel?.Name;
+        IsScreenShareEnabled = false;
+        IsCameraEnabled = false;
+        SetLocalAudioLevel(0f);
+        await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(previousChannelId))
+        {
+            AppendSystemChatMessage(previousChannelId, $"Left #{previousName ?? previousChannelId}.");
+        }
+    }
 
     public async Task SetTransmitModeAsync(TransmitMode mode, CancellationToken cancellationToken = default)
     {
@@ -473,7 +813,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     public async Task ToggleMuteAsync(CancellationToken cancellationToken = default)
     {
-        if (_transport.IsDeafened)
+        if (_transport.IsDeafened || IsLocalServerMuted || IsLocalServerDeafened)
         {
             return;
         }
@@ -490,7 +830,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     }
 
     public Task ToggleDeafenAsync(CancellationToken cancellationToken = default) =>
-        _transport.SetDeafenedAsync(!_transport.IsDeafened, cancellationToken);
+        IsLocalServerDeafened
+            ? Task.CompletedTask
+            : _transport.SetDeafenedAsync(!_transport.IsDeafened, cancellationToken);
 
     public async Task SetPushToTalkActiveAsync(bool active, CancellationToken cancellationToken = default)
     {
@@ -499,7 +841,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             return;
         }
 
-        if (active && (_transport.IsMuted || _transport.IsDeafened))
+        if (active && (_transport.IsMuted || _transport.IsDeafened || IsLocalServerMuted || IsLocalServerDeafened))
         {
             return;
         }
@@ -527,6 +869,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _presencePollTask = null;
             _serverParticipants = [];
             _participantsByChannel = new Dictionary<string, IReadOnlyList<ParticipantState>>(StringComparer.Ordinal);
+            _chatMessagesByChannel.Clear();
+            _participantAudioPreferences.Clear();
         }
 
         CancelAndDisposeWhenDone(pollCts, pollTask);
@@ -765,11 +1109,18 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         var next = _channels.Where(c => c.Id != channelId).ToList();
         if (next.Count != _channels.Count)
         {
+            lock (_stateSync)
+            {
+                _chatMessagesByChannel.Remove(channelId);
+            }
+
             ApplyChannels(next);
             if (SelectedChannelId == channelId)
             {
                 SelectedChannelId = ServerInfo?.RootChannelId;
             }
+
+            OnPropertyChanged("ChatMessages");
         }
     }
 
@@ -805,7 +1156,22 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         IReadOnlyList<ParticipantState> liveParticipants,
         VoiceConnectionState voiceState,
         string? activeChannelId,
-        string? localIdentity)
+        string? localIdentity) =>
+        MergeParticipantsByChannel(
+            serverParticipants,
+            liveParticipants,
+            voiceState,
+            activeChannelId,
+            localIdentity,
+            audioPreferences: null);
+
+    internal static IReadOnlyDictionary<string, IReadOnlyList<ParticipantState>> MergeParticipantsByChannel(
+        IReadOnlyList<PresenceParticipant> serverParticipants,
+        IReadOnlyList<ParticipantState> liveParticipants,
+        VoiceConnectionState voiceState,
+        string? activeChannelId,
+        string? localIdentity,
+        IReadOnlyDictionary<string, ParticipantAudioPreference>? audioPreferences)
     {
         ArgumentNullException.ThrowIfNull(serverParticipants);
         ArgumentNullException.ThrowIfNull(liveParticipants);
@@ -836,6 +1202,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             bool isLocal = !string.IsNullOrWhiteSpace(localIdentity)
                 && string.Equals(participant.Identity, localIdentity, StringComparison.Ordinal);
+            ParticipantAudioPreference? pref = audioPreferences is not null
+                && audioPreferences.TryGetValue(participant.Identity, out ParticipantAudioPreference? foundPref)
+                ? foundPref
+                : null;
             bucket[participant.Identity] = new ParticipantState(
                 Identity: participant.Identity,
                 DisplayName: string.IsNullOrWhiteSpace(participant.DisplayName)
@@ -844,11 +1214,25 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 IsSpeaking: false,
                 IsMuted: participant.IsMuted,
                 IsDeafened: false,
-                IsLocal: isLocal);
+                IsLocal: isLocal,
+                IsServerMuted: participant.ServerMuted || participant.ServerDeafened,
+                IsServerDeafened: participant.ServerDeafened,
+                LocalVolume: isLocal ? ParticipantAudioPreference.DefaultVolume : (pref?.Volume ?? ParticipantAudioPreference.DefaultVolume),
+                IsLocalMuted: !isLocal && (pref?.IsLocalMuted ?? false));
         }
 
         if (hasLiveRoom && activeChannelId is not null)
         {
+            var serverFlagsByIdentity = new Dictionary<string, (bool ServerMuted, bool ServerDeafened)>(StringComparer.Ordinal);
+            foreach (PresenceParticipant sp in serverParticipants)
+            {
+                if (string.Equals(sp.ChannelId, activeChannelId, StringComparison.Ordinal)
+                    && !string.IsNullOrWhiteSpace(sp.Identity))
+                {
+                    serverFlagsByIdentity[sp.Identity] = (sp.ServerMuted || sp.ServerDeafened, sp.ServerDeafened);
+                }
+            }
+
             var bucket = new Dictionary<string, ParticipantState>(StringComparer.Ordinal);
             foreach (ParticipantState participant in liveParticipants)
             {
@@ -860,12 +1244,25 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 bool isLocal = participant.IsLocal
                     || (!string.IsNullOrWhiteSpace(localIdentity)
                         && string.Equals(participant.Identity, localIdentity, StringComparison.Ordinal));
+                (bool serverMuted, bool serverDeafened) = serverFlagsByIdentity.TryGetValue(
+                    participant.Identity,
+                    out (bool ServerMuted, bool ServerDeafened) flags)
+                    ? flags
+                    : (participant.IsServerMuted, participant.IsServerDeafened);
+                ParticipantAudioPreference? pref = audioPreferences is not null
+                    && audioPreferences.TryGetValue(participant.Identity, out ParticipantAudioPreference? foundPref)
+                    ? foundPref
+                    : null;
                 bucket[participant.Identity] = participant with
                 {
                     DisplayName = string.IsNullOrWhiteSpace(participant.DisplayName)
                         ? participant.Identity
                         : participant.DisplayName,
                     IsLocal = isLocal,
+                    IsServerMuted = participant.IsServerMuted || serverMuted,
+                    IsServerDeafened = participant.IsServerDeafened || serverDeafened,
+                    LocalVolume = isLocal ? ParticipantAudioPreference.DefaultVolume : (pref?.Volume ?? participant.LocalVolume),
+                    IsLocalMuted = !isLocal && (pref?.IsLocalMuted ?? participant.IsLocalMuted),
                 };
             }
 
@@ -888,6 +1285,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     {
         Channels = channels;
         RebuildFilteredTree();
+        OnPropertyChanged(nameof(SelectedChannel));
+        OnPropertyChanged(nameof(ActiveChannel));
     }
 
     private void RebuildFilteredTree()
@@ -1136,13 +1535,62 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     private void OnTransportStateChanged(object? sender, EventArgs e)
     {
+        if (_transport.ConnectionState == VoiceConnectionState.Disconnected)
+        {
+            IsScreenShareEnabled = false;
+            IsCameraEnabled = false;
+            SetLocalAudioLevel(0f);
+        }
+
         RebuildParticipantsByChannel();
         OnPropertyChanged(nameof(VoiceState));
         OnPropertyChanged(nameof(ActiveChannelId));
+        OnPropertyChanged(nameof(ActiveChannel));
         OnPropertyChanged(nameof(IsMuted));
         OnPropertyChanged(nameof(IsDeafened));
         OnPropertyChanged(nameof(IsTransmitting));
+        OnPropertyChanged(nameof(IsLocalServerMuted));
+        OnPropertyChanged(nameof(IsLocalServerDeafened));
         OnPropertyChanged(nameof(Participants));
+    }
+
+    private ParticipantState? GetLocalParticipant()
+    {
+        string? activeChannelId = ActiveChannelId;
+        if (!string.IsNullOrWhiteSpace(activeChannelId))
+        {
+            IReadOnlyList<ParticipantState> activeParticipants = GetParticipantsForChannel(activeChannelId);
+            ParticipantState? localInActive = activeParticipants.FirstOrDefault(p => p.IsLocal);
+            if (localInActive is not null)
+            {
+                return localInActive;
+            }
+        }
+
+        return _transport.Participants.FirstOrDefault(p => p.IsLocal);
+    }
+
+    private void AppendChatMessageLocked(ChatMessage message)
+    {
+        lock (_stateSync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (!_chatMessagesByChannel.TryGetValue(message.ChannelId, out List<ChatMessage>? list))
+            {
+                list = [];
+                _chatMessagesByChannel[message.ChannelId] = list;
+            }
+
+            list.Add(message);
+            if (list.Count > MaxChatMessagesPerChannel)
+            {
+                list.RemoveRange(0, list.Count - MaxChatMessagesPerChannel);
+            }
+        }
     }
 
     private void ApplyServerParticipants(IReadOnlyList<PresenceParticipant> participants)
@@ -1173,6 +1621,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private void RebuildParticipantsByChannel()
     {
         IReadOnlyList<PresenceParticipant> serverSnapshot;
+        IReadOnlyDictionary<string, ParticipantAudioPreference> audioPrefsSnapshot;
         string? localIdentity;
         lock (_stateSync)
         {
@@ -1182,6 +1631,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             serverSnapshot = _serverParticipants;
+            audioPrefsSnapshot = new Dictionary<string, ParticipantAudioPreference>(_participantAudioPreferences, StringComparer.Ordinal);
             localIdentity = _activeBookmark?.Identity;
         }
 
@@ -1190,7 +1640,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _transport.Participants,
             _transport.ConnectionState,
             _transport.ActiveChannelId,
-            localIdentity);
+            localIdentity,
+            audioPrefsSnapshot);
 
         bool changed;
         lock (_stateSync)
@@ -1400,6 +1851,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 || left[i].ChannelId != right[i].ChannelId
                 || left[i].RoomName != right[i].RoomName
                 || left[i].IsMuted != right[i].IsMuted
+                || left[i].ServerMuted != right[i].ServerMuted
+                || left[i].ServerDeafened != right[i].ServerDeafened
                 || left[i].JoinedAt != right[i].JoinedAt)
             {
                 return false;

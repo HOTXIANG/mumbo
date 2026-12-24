@@ -5,238 +5,696 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Title="Mumbo">
 
-    <Grid x:Name="RootGrid" RowSpacing="0">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
-            <RowDefinition Height="Auto" />
-        </Grid.RowDefinitions>
+    <Grid x:Name="RootGrid"
+          RequestedTheme="Dark">
+        <Grid.Resources>
+            <!-- NeoMumble Dark Palette Tokens (ARGB hex) -->
+            <SolidColorBrush x:Key="NeoWindowBgBrush" Color="#D918191C" />
+            <SolidColorBrush x:Key="NeoSidebarBgBrush" Color="#CC1E1F22" />
+            <SolidColorBrush x:Key="NeoHeaderBgBrush" Color="#E61B1C1F" />
+            <SolidColorBrush x:Key="NeoMainBgBrush" Color="#CC222327" />
+            <SolidColorBrush x:Key="NeoCardBgBrush" Color="#FF2B2D31" />
+            <SolidColorBrush x:Key="NeoBorderBrush" Color="#FF383A40" />
+            <SolidColorBrush x:Key="NeoSubtleBorderBrush" Color="#26FFFFFF" />
+            <SolidColorBrush x:Key="NeoMutedTextBrush" Color="#FFA1A1AA" />
+            <SolidColorBrush x:Key="NeoPillBgBrush" Color="#22FFFFFF" />
+            <SolidColorBrush x:Key="NeoAccentBrush" Color="#FF3B82F6" />
+            <SolidColorBrush x:Key="NeoGreenBrush" Color="#FF22C55E" />
+            <SolidColorBrush x:Key="NeoYellowBrush" Color="#FFF59E0B" />
+            <SolidColorBrush x:Key="NeoOrangeBrush" Color="#FFF97316" />
+            <SolidColorBrush x:Key="NeoRedBrush" Color="#FFEF4444" />
+            <SolidColorBrush x:Key="NeoDangerButtonBgBrush" Color="#CCDC2626" />
+            <SolidColorBrush x:Key="NeoVadRedBgBrush" Color="#33EF4444" />
+            <SolidColorBrush x:Key="NeoVadYellowBgBrush" Color="#33F59E0B" />
+            <SolidColorBrush x:Key="NeoVadGreenBgBrush" Color="#3322C55E" />
+            <SolidColorBrush x:Key="NeoVadMarkerBrush" Color="#88FFFFFF" />
+        </Grid.Resources>
 
-        <!-- Header Bar -->
+        <Grid x:Name="LayoutRoot"
+              RowSpacing="0"
+              Background="{StaticResource NeoWindowBgBrush}">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+        <!-- Row 0: Top Quick Audio & Server Toolbar -->
         <Border Grid.Row="0"
-                Padding="16,12"
+                Padding="12,8"
+                Background="{StaticResource NeoHeaderBgBrush}"
                 BorderThickness="0,0,0,1"
-                BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
-            <Grid ColumnSpacing="12">
+                BorderBrush="{StaticResource NeoBorderBrush}">
+            <Grid ColumnSpacing="10">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
+                <!-- Brand & Sidebar Collapse -->
                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                    <FontIcon Glyph="&#xE720;" FontSize="18" />
-                    <TextBlock Text="Mumbo" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                    <Button x:Name="SidebarToggleButton"
+                            Padding="7,5"
+                            CornerRadius="6"
+                            ToolTipService.ToolTip="Toggle channel sidebar"
+                            Click="SidebarToggleButton_Click">
+                        <FontIcon Glyph="&#xE700;" FontSize="14" />
+                    </Button>
+                    <Border Width="26" Height="26" CornerRadius="7"
+                            Background="{StaticResource NeoAccentBrush}">
+                        <FontIcon Glyph="&#xE720;" FontSize="13" Foreground="White"
+                                  HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Border>
+                    <TextBlock Text="Mumbo"
+                               FontSize="15"
+                               FontWeight="SemiBold"
+                               VerticalAlignment="Center" />
                     <TextBlock x:Name="CoreVersionText"
-                               Opacity="0.65"
-                               VerticalAlignment="Center"
-                               Style="{ThemeResource CaptionTextBlockStyle}" />
+                               Foreground="{StaticResource NeoMutedTextBrush}"
+                               FontSize="11"
+                               VerticalAlignment="Center" />
                 </StackPanel>
 
-                <TextBlock x:Name="ConnectionStatusText"
-                           Grid.Column="1"
-                           Text="Disconnected"
-                           VerticalAlignment="Center"
-                           HorizontalAlignment="Center"
-                           Style="{ThemeResource BodyTextBlockStyle}" />
+                <!-- Server Status Pill -->
+                <Border Grid.Column="1"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center"
+                        Padding="10,4"
+                        CornerRadius="12"
+                        Background="{StaticResource NeoCardBgBrush}"
+                        BorderBrush="{StaticResource NeoSubtleBorderBrush}"
+                        BorderThickness="1">
+                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <Ellipse x:Name="HeaderLatencyDot"
+                                 Width="7" Height="7"
+                                 Fill="{StaticResource NeoMutedTextBrush}"
+                                 VerticalAlignment="Center" />
+                        <TextBlock x:Name="ConnectionStatusText"
+                                   Text="Disconnected"
+                                   FontSize="12"
+                                   FontWeight="Medium"
+                                   VerticalAlignment="Center" />
+                        <TextBlock x:Name="HeaderLatencyText"
+                                   FontSize="11"
+                                   Foreground="{StaticResource NeoMutedTextBrush}"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+                </Border>
 
-                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8">
-                    <Button x:Name="RefreshButton"
-                            Content="Refresh"
-                            IsEnabled="False"
-                            Click="RefreshButton_Click" />
-                    <Button x:Name="NewChannelButton"
-                            Content="New Channel"
-                            IsEnabled="False"
-                            Click="NewChannelButton_Click" />
-                    <Button x:Name="DisconnectButton"
-                            Content="Disconnect"
+                <!-- Quick Audio & Server Actions -->
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <ToggleButton x:Name="DeafenButton"
+                                  Padding="8,5"
+                                  CornerRadius="6"
+                                  ToolTipService.ToolTip="Deafen / Undeafen"
+                                  Click="DeafenButton_Click">
+                        <StackPanel Orientation="Horizontal" Spacing="5">
+                            <FontIcon x:Name="DeafenIcon" Glyph="&#xE767;" FontSize="13" />
+                            <TextBlock x:Name="DeafenLabelText" Text="Deafen" FontSize="12" />
+                        </StackPanel>
+                    </ToggleButton>
+
+                    <ToggleButton x:Name="MuteButton"
+                                  Padding="8,5"
+                                  CornerRadius="6"
+                                  ToolTipService.ToolTip="Mute / Unmute microphone"
+                                  Click="MuteButton_Click">
+                        <StackPanel Orientation="Horizontal" Spacing="5">
+                            <FontIcon x:Name="MuteIcon" Glyph="&#xE720;" FontSize="13" />
+                            <TextBlock x:Name="MuteLabelText" Text="Mute" FontSize="12" />
+                        </StackPanel>
+                    </ToggleButton>
+
+                    <Border Padding="2"
+                            CornerRadius="6"
+                            Background="{StaticResource NeoCardBgBrush}"
+                            BorderBrush="{StaticResource NeoSubtleBorderBrush}"
+                            BorderThickness="1">
+                        <StackPanel Orientation="Horizontal" Spacing="2">
+                            <ToggleButton x:Name="VadModeButton"
+                                          Content="VAD"
+                                          FontSize="11"
+                                          Padding="8,3"
+                                          CornerRadius="4"
+                                          IsChecked="True"
+                                          ToolTipService.ToolTip="Voice Activity Detection mode"
+                                          Click="VadModeButton_Click" />
+                            <ToggleButton x:Name="PttModeButton"
+                                          Content="PTT"
+                                          FontSize="11"
+                                          Padding="8,3"
+                                          CornerRadius="4"
+                                          IsChecked="False"
+                                          ToolTipService.ToolTip="Push-to-Talk mode"
+                                          Click="PttModeButton_Click" />
+                        </StackPanel>
+                    </Border>
+
+                    <Button x:Name="PttButton"
+                            Content="Hold PTT"
+                            FontSize="11"
+                            Padding="8,5"
+                            CornerRadius="6"
                             Visibility="Collapsed"
-                            Click="DisconnectButton_Click" />
+                            ToolTipService.ToolTip="Hold to transmit while in PTT mode"
+                            PointerPressed="PttButton_PointerPressed"
+                            PointerReleased="PttButton_PointerReleased" />
+
+                    <Button x:Name="RefreshButton"
+                            Padding="7,5"
+                            CornerRadius="6"
+                            IsEnabled="False"
+                            ToolTipService.ToolTip="Refresh channels and presence"
+                            Click="RefreshButton_Click">
+                        <FontIcon Glyph="&#xE72C;" FontSize="13" />
+                    </Button>
+
+                    <Button x:Name="NewChannelButton"
+                            Padding="7,5"
+                            CornerRadius="6"
+                            IsEnabled="False"
+                            ToolTipService.ToolTip="Create a new channel"
+                            Click="NewChannelButton_Click">
+                        <FontIcon Glyph="&#xE710;" FontSize="13" />
+                    </Button>
+
+                    <Button x:Name="DisconnectButton"
+                            Padding="8,5"
+                            CornerRadius="6"
+                            Visibility="Collapsed"
+                            ToolTipService.ToolTip="Disconnect from server"
+                            Click="DisconnectButton_Click">
+                        <StackPanel Orientation="Horizontal" Spacing="4">
+                            <FontIcon Glyph="&#xE7E8;" FontSize="12" />
+                            <TextBlock Text="Disconnect" FontSize="11" />
+                        </StackPanel>
+                    </Button>
                 </StackPanel>
             </Grid>
         </Border>
 
-        <!-- Toast / InfoBar -->
+        <!-- Row 1: Toast / InfoBar -->
         <InfoBar x:Name="StatusInfoBar"
                  Grid.Row="1"
-                 Margin="16,8,16,0"
+                 Margin="12,8,12,0"
                  IsOpen="False"
                  IsClosable="True"
                  Closed="StatusInfoBar_Closed" />
 
-        <!-- Main Workspace -->
-        <Grid Grid.Row="2" Padding="16" ColumnSpacing="16">
+        <!-- Row 2: Main NeoMumble Split Workspace -->
+        <Grid x:Name="WorkspaceGrid" Grid.Row="2" Padding="12" ColumnSpacing="12">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="320" />
+                <ColumnDefinition x:Name="SidebarColumn" Width="300" />
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
 
-            <!-- Left Pane: Channel Tree -->
-            <Border Grid.Column="0"
-                    CornerRadius="8"
-                    Padding="12"
-                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+            <!-- Left Sidebar: Search + Styled Channel Cards & Indented Participant Rows -->
+            <Border x:Name="SidebarBorder"
+                    Grid.Column="0"
+                    CornerRadius="10"
+                    Padding="10"
+                    Background="{StaticResource NeoSidebarBgBrush}"
+                    BorderBrush="{StaticResource NeoBorderBrush}"
                     BorderThickness="1">
                 <Grid RowSpacing="8">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
 
-                    <TextBox x:Name="SearchBox"
-                             Grid.Row="0"
-                             PlaceholderText="Filter channels..."
-                             TextChanged="SearchBox_TextChanged" />
+                    <Grid Grid.Row="0">
+                        <TextBox x:Name="SearchBox"
+                                 PlaceholderText="Filter channels or users..."
+                                 TextChanged="SearchBox_TextChanged" />
+                    </Grid>
 
-                    <TreeView x:Name="ChannelTreeView"
-                              Grid.Row="1"
-                              SelectionMode="Single"
-                              ItemInvoked="ChannelTreeView_ItemInvoked" />
+                    <Grid Grid.Row="1" Margin="4,2,4,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0"
+                                   Text="CHANNELS"
+                                   FontSize="10"
+                                   FontWeight="SemiBold"
+                                   Foreground="{StaticResource NeoMutedTextBrush}" />
+                        <TextBlock x:Name="SidebarChannelCountText"
+                                   Grid.Column="1"
+                                   Text="0"
+                                   FontSize="10"
+                                   Foreground="{StaticResource NeoMutedTextBrush}" />
+                    </Grid>
+
+                    <ScrollViewer Grid.Row="2"
+                                  VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel x:Name="ChannelListPanel" Spacing="5" Padding="0,0,2,8" />
+                    </ScrollViewer>
                 </Grid>
             </Border>
 
-            <!-- Right Pane: Welcome / Bookmarks or Channel Details -->
+            <!-- Right Pane: Welcome / Bookmarks or Channel Workspace -->
             <Border Grid.Column="1"
-                    CornerRadius="8"
-                    Padding="20"
-                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    CornerRadius="10"
+                    Background="{StaticResource NeoMainBgBrush}"
+                    BorderBrush="{StaticResource NeoBorderBrush}"
                     BorderThickness="1">
                 <Grid>
-                    <!-- Disconnected: Server Bookmarks -->
-                    <StackPanel x:Name="WelcomePanel" Spacing="12" MaxWidth="460" VerticalAlignment="Center">
-                        <TextBlock Text="Connect to a Mumbo Server"
-                                   Style="{ThemeResource TitleTextBlockStyle}" />
-                        <TextBlock Text="Enter your Mumbo control-plane URL and identity. Channel trees are built by the shared Rust core (mumbo-core) over C ABI FFI."
-                                   TextWrapping="Wrap"
-                                   Opacity="0.8" />
-                        <TextBox x:Name="ServerUrlBox"
-                                 Header="Server URL"
-                                 PlaceholderText="http://127.0.0.1:8080" />
-                        <TextBox x:Name="IdentityBox"
-                                 Header="Identity"
-                                 PlaceholderText="alice" />
-                        <TextBox x:Name="DisplayNameBox"
-                                 Header="Display Name"
-                                 PlaceholderText="Alice" />
-                        <Button x:Name="ConnectButton"
-                                Content="Connect"
-                                Style="{ThemeResource AccentButtonStyle}"
-                                Click="ConnectButton_Click" />
-                    </StackPanel>
+                    <!-- Disconnected: Welcome & Bookmarks -->
+                    <ScrollViewer x:Name="WelcomePanel"
+                                  VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel Spacing="16"
+                                    MaxWidth="520"
+                                    Padding="28"
+                                    VerticalAlignment="Center"
+                                    HorizontalAlignment="Center">
+                            <StackPanel Orientation="Horizontal" Spacing="12" HorizontalAlignment="Center">
+                                <Border Width="48" Height="48" CornerRadius="14"
+                                        Background="{StaticResource NeoAccentBrush}">
+                                    <FontIcon Glyph="&#xE720;" FontSize="24" Foreground="White"
+                                              HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Border>
+                                <StackPanel VerticalAlignment="Center" Spacing="2">
+                                    <TextBlock Text="Connect to a Mumbo Server"
+                                               FontSize="22"
+                                               FontWeight="SemiBold" />
+                                    <TextBlock Text="NeoMumble-aligned dark workspace with native WinUI 3 &amp; Mica."
+                                               FontSize="12"
+                                               Foreground="{StaticResource NeoMutedTextBrush}" />
+                                </StackPanel>
+                            </StackPanel>
 
-                    <!-- Connected: Selected Channel & Participants -->
-                    <Grid x:Name="DetailsPanel" Visibility="Collapsed" RowSpacing="16">
+                            <Border CornerRadius="10"
+                                    Padding="18"
+                                    Background="{StaticResource NeoCardBgBrush}"
+                                    BorderBrush="{StaticResource NeoSubtleBorderBrush}"
+                                    BorderThickness="1">
+                                <StackPanel Spacing="10">
+                                    <TextBox x:Name="ServerUrlBox"
+                                             Header="Server URL"
+                                             PlaceholderText="http://127.0.0.1:8080" />
+                                    <TextBox x:Name="IdentityBox"
+                                             Header="Identity"
+                                             PlaceholderText="alice" />
+                                    <TextBox x:Name="DisplayNameBox"
+                                             Header="Display Name"
+                                             PlaceholderText="Alice" />
+                                    <Button x:Name="ConnectButton"
+                                            Content="Connect"
+                                            Margin="0,4,0,0"
+                                            HorizontalAlignment="Stretch"
+                                            Style="{ThemeResource AccentButtonStyle}"
+                                            Click="ConnectButton_Click" />
+                                </StackPanel>
+                            </Border>
+
+                            <StackPanel Spacing="6">
+                                <TextBlock Text="SAVED BOOKMARKS"
+                                           FontSize="10"
+                                           FontWeight="SemiBold"
+                                           Foreground="{StaticResource NeoMutedTextBrush}"
+                                           Margin="4,0,0,0" />
+                                <StackPanel x:Name="BookmarksListPanel" Spacing="6" />
+                            </StackPanel>
+                        </StackPanel>
+                    </ScrollViewer>
+
+                    <!-- Connected: Channel Header + VAD Meter + Chat Feed + Composer -->
+                    <Grid x:Name="DetailsPanel" Visibility="Collapsed" RowSpacing="0">
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="*" />
+                            <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
 
-                        <StackPanel Grid.Row="0" Spacing="4">
-                            <TextBlock x:Name="SelectedChannelNameText"
-                                       Style="{ThemeResource TitleTextBlockStyle}" />
-                            <TextBlock x:Name="SelectedChannelMetaText"
-                                       Opacity="0.7"
-                                       Style="{ThemeResource CaptionTextBlockStyle}" />
-                            <StackPanel x:Name="ChannelPolicyBadgesPanel"
-                                        Orientation="Horizontal"
-                                        Spacing="6"
-                                        Margin="0,4,0,2"
-                                        Visibility="Collapsed">
-                                <Border Padding="8,2"
-                                        CornerRadius="4"
-                                        Background="{ThemeResource ControlFillColorDefaultBrush}"
-                                        BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}"
-                                        BorderThickness="1">
-                                    <TextBlock x:Name="E2eeBadgeText"
-                                               Style="{ThemeResource CaptionTextBlockStyle}" />
-                                </Border>
-                                <Border Padding="8,2"
-                                        CornerRadius="4"
-                                        Background="{ThemeResource ControlFillColorDefaultBrush}"
-                                        BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}"
-                                        BorderThickness="1">
-                                    <TextBlock x:Name="ScreenShareBadgeText"
-                                               Style="{ThemeResource CaptionTextBlockStyle}" />
-                                </Border>
-                                <Border Padding="8,2"
-                                        CornerRadius="4"
-                                        Background="{ThemeResource ControlFillColorDefaultBrush}"
-                                        BorderBrush="{ThemeResource ControlStrokeColorDefaultBrush}"
-                                        BorderThickness="1">
-                                    <TextBlock x:Name="VideoBadgeText"
-                                               Style="{ThemeResource CaptionTextBlockStyle}" />
-                                </Border>
-                            </StackPanel>
-                            <TextBlock x:Name="SelectedChannelDescText"
-                                       TextWrapping="Wrap"
-                                       Opacity="0.85" />
-                        </StackPanel>
+                        <!-- Channel Header Bar -->
+                        <Border Grid.Row="0"
+                                Padding="16,12"
+                                Background="{StaticResource NeoHeaderBgBrush}"
+                                BorderThickness="0,0,0,1"
+                                BorderBrush="{StaticResource NeoBorderBrush}"
+                                CornerRadius="10,10,0,0">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
 
-                        <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="8">
-                            <Button x:Name="JoinChannelButton"
-                                    Content="Join Channel"
-                                    Style="{ThemeResource AccentButtonStyle}"
-                                    Click="JoinChannelButton_Click" />
-                            <Button x:Name="DeleteChannelButton"
-                                    Content="Delete Channel"
-                                    Click="DeleteChannelButton_Click" />
-                        </StackPanel>
+                                <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <TextBlock x:Name="SelectedChannelHashText"
+                                                   Text="#"
+                                                   FontSize="18"
+                                                   FontWeight="Bold"
+                                                   Foreground="{StaticResource NeoMutedTextBrush}"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock x:Name="SelectedChannelNameText"
+                                                   Text="Select a channel"
+                                                   FontSize="17"
+                                                   FontWeight="SemiBold"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Ellipse x:Name="SelectedChannelStateDot"
+                                                 Width="7" Height="7"
+                                                 Fill="{StaticResource NeoMutedTextBrush}"
+                                                 VerticalAlignment="Center" />
+                                        <TextBlock x:Name="SelectedChannelStatusText"
+                                                   Text="Not in voice"
+                                                   FontSize="11"
+                                                   Foreground="{StaticResource NeoMutedTextBrush}" />
+                                        <TextBlock x:Name="SelectedChannelMetaText"
+                                                   FontSize="11"
+                                                   Foreground="{StaticResource NeoMutedTextBrush}"
+                                                   TextTrimming="CharacterEllipsis" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="SelectedChannelDescText"
+                                               FontSize="12"
+                                               Foreground="{StaticResource NeoMutedTextBrush}"
+                                               TextWrapping="Wrap"
+                                               Visibility="Collapsed" />
+                                </StackPanel>
 
-                        <StackPanel Grid.Row="2" Spacing="8">
-                            <TextBlock Text="Participants"
-                                       Style="{ThemeResource SubtitleTextBlockStyle}" />
-                            <ListView x:Name="ParticipantsListView"
-                                      SelectionMode="None" />
-                        </StackPanel>
+                                <!-- Header Action Controls: E2EE / Share / Camera / Streams / Audio / Join-Leave / Delete -->
+                                <StackPanel Grid.Column="1"
+                                            Orientation="Horizontal"
+                                            Spacing="6"
+                                            VerticalAlignment="Center">
+                                    <Button x:Name="E2eeActionButton"
+                                            Padding="8,5"
+                                            CornerRadius="6"
+                                            ToolTipService.ToolTip="Channel E2EE policy"
+                                            Click="E2eeActionButton_Click">
+                                        <StackPanel Orientation="Horizontal" Spacing="4">
+                                            <FontIcon x:Name="E2eeActionIcon" Glyph="&#xE785;" FontSize="12" />
+                                            <TextBlock x:Name="E2eeActionText" Text="E2EE Off" FontSize="11" />
+                                        </StackPanel>
+                                    </Button>
+
+                                    <Button x:Name="ShareActionButton"
+                                            Padding="8,5"
+                                            CornerRadius="6"
+                                            ToolTipService.ToolTip="Toggle screen sharing"
+                                            Click="ShareActionButton_Click">
+                                        <StackPanel Orientation="Horizontal" Spacing="4">
+                                            <FontIcon Glyph="&#xE7F4;" FontSize="12" />
+                                            <TextBlock x:Name="ShareActionText" Text="Share" FontSize="11" />
+                                        </StackPanel>
+                                    </Button>
+
+                                    <Button x:Name="CameraActionButton"
+                                            Padding="8,5"
+                                            CornerRadius="6"
+                                            ToolTipService.ToolTip="Toggle camera video"
+                                            Click="CameraActionButton_Click">
+                                        <StackPanel Orientation="Horizontal" Spacing="4">
+                                            <FontIcon Glyph="&#xE714;" FontSize="12" />
+                                            <TextBlock x:Name="CameraActionText" Text="Camera" FontSize="11" />
+                                        </StackPanel>
+                                    </Button>
+
+                                    <Button x:Name="StreamsActionButton"
+                                            Padding="8,5"
+                                            CornerRadius="6"
+                                            ToolTipService.ToolTip="Channel streams &amp; media policy"
+                                            Click="StreamsActionButton_Click">
+                                        <StackPanel Orientation="Horizontal" Spacing="4">
+                                            <FontIcon Glyph="&#xE8AB;" FontSize="12" />
+                                            <TextBlock Text="Streams" FontSize="11" />
+                                        </StackPanel>
+                                    </Button>
+
+                                    <Button x:Name="AudioSettingsButton"
+                                            Padding="8,5"
+                                            CornerRadius="6"
+                                            ToolTipService.ToolTip="Audio mode &amp; VAD thresholds"
+                                            Click="AudioSettingsButton_Click">
+                                        <StackPanel Orientation="Horizontal" Spacing="4">
+                                            <FontIcon Glyph="&#xE9D9;" FontSize="12" />
+                                            <TextBlock Text="Audio" FontSize="11" />
+                                        </StackPanel>
+                                    </Button>
+
+                                    <Button x:Name="JoinChannelButton"
+                                            Padding="10,5"
+                                            CornerRadius="6"
+                                            Style="{ThemeResource AccentButtonStyle}"
+                                            Click="JoinChannelButton_Click">
+                                        <StackPanel Orientation="Horizontal" Spacing="5">
+                                            <FontIcon x:Name="JoinChannelIcon" Glyph="&#xE717;" FontSize="12" />
+                                            <TextBlock x:Name="JoinChannelText" Text="Join Voice" FontSize="11" FontWeight="SemiBold" />
+                                        </StackPanel>
+                                    </Button>
+
+                                    <Button x:Name="DeleteChannelButton"
+                                            Padding="7,5"
+                                            CornerRadius="6"
+                                            ToolTipService.ToolTip="Delete selected channel"
+                                            Click="DeleteChannelButton_Click">
+                                        <FontIcon Glyph="&#xE74D;" FontSize="12" />
+                                    </Button>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+
+                        <!-- 3-Zone VAD Audio Level Meter Bar -->
+                        <Border x:Name="VadMeterStrip"
+                                Grid.Row="1"
+                                Padding="16,8"
+                                Background="{StaticResource NeoSidebarBgBrush}"
+                                BorderThickness="0,0,0,1"
+                                BorderBrush="{StaticResource NeoBorderBrush}">
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+
+                                <FontIcon x:Name="VadMicIcon"
+                                          Grid.Column="0"
+                                          Glyph="&#xE720;"
+                                          FontSize="13"
+                                          Foreground="{StaticResource NeoMutedTextBrush}"
+                                          VerticalAlignment="Center" />
+
+                                <Border Grid.Column="1"
+                                        Height="20"
+                                        CornerRadius="4"
+                                        BorderBrush="{StaticResource NeoSubtleBorderBrush}"
+                                        BorderThickness="1">
+                                    <Grid x:Name="VadMeterHost"
+                                          SizeChanged="VadMeterHost_SizeChanged">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition x:Name="VadBgRedCol" Width="8*" />
+                                            <ColumnDefinition x:Name="VadBgYellowCol" Width="17*" />
+                                            <ColumnDefinition x:Name="VadBgGreenCol" Width="75*" />
+                                        </Grid.ColumnDefinitions>
+
+                                        <Border Grid.Column="0" Background="{StaticResource NeoVadRedBgBrush}" />
+                                        <Border Grid.Column="1" Background="{StaticResource NeoVadYellowBgBrush}" />
+                                        <Border Grid.Column="2" Background="{StaticResource NeoVadGreenBgBrush}" />
+
+                                        <Canvas Grid.ColumnSpan="3">
+                                            <Rectangle x:Name="VadRedFill" Height="18" Width="0"
+                                                       Fill="{StaticResource NeoRedBrush}" />
+                                            <Rectangle x:Name="VadYellowFill" Height="18" Width="0"
+                                                       Fill="{StaticResource NeoYellowBrush}" />
+                                            <Rectangle x:Name="VadGreenFill" Height="18" Width="0"
+                                                       Fill="{StaticResource NeoGreenBrush}" />
+                                            <Rectangle x:Name="VadLowerMarker" Height="18" Width="2"
+                                                       Fill="{StaticResource NeoVadMarkerBrush}" />
+                                            <Rectangle x:Name="VadUpperMarker" Height="18" Width="2"
+                                                       Fill="{StaticResource NeoVadMarkerBrush}" />
+                                        </Canvas>
+                                    </Grid>
+                                </Border>
+
+                                <TextBlock x:Name="VadLevelPercentText"
+                                           Grid.Column="2"
+                                           Text="0%"
+                                           Width="36"
+                                           TextAlignment="Right"
+                                           FontSize="11"
+                                           Foreground="{StaticResource NeoMutedTextBrush}"
+                                           VerticalAlignment="Center" />
+
+                                <Border Grid.Column="3"
+                                        Padding="7,2"
+                                        CornerRadius="4"
+                                        Background="{StaticResource NeoPillBgBrush}"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="VadModeHintText"
+                                               Text="VAD"
+                                               FontSize="10"
+                                               FontWeight="SemiBold"
+                                               Foreground="{StaticResource NeoMutedTextBrush}" />
+                                </Border>
+                            </Grid>
+                        </Border>
+
+                        <!-- Channel Text Chat Feed -->
+                        <ScrollViewer x:Name="ChatScrollViewer"
+                                      Grid.Row="2"
+                                      Padding="16,12"
+                                      VerticalScrollBarVisibility="Auto"
+                                      HorizontalScrollBarVisibility="Disabled">
+                            <Grid>
+                                <TextBlock x:Name="ChatEmptyStateText"
+                                           Text="Join this channel to chat with participants in this room."
+                                           Foreground="{StaticResource NeoMutedTextBrush}"
+                                           FontSize="13"
+                                           HorizontalAlignment="Center"
+                                           VerticalAlignment="Center"
+                                           TextWrapping="Wrap"
+                                           TextAlignment="Center"
+                                           Margin="24" />
+                                <StackPanel x:Name="ChatMessagesPanel" Spacing="8" />
+                            </Grid>
+                        </ScrollViewer>
+
+                        <!-- Channel Chat Composer -->
+                        <Border Grid.Row="3"
+                                Padding="12,10"
+                                Background="{StaticResource NeoHeaderBgBrush}"
+                                BorderThickness="0,1,0,0"
+                                BorderBrush="{StaticResource NeoBorderBrush}"
+                                CornerRadius="0,0,10,10">
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+
+                                <TextBox x:Name="ChatInputBox"
+                                         Grid.Column="0"
+                                         PlaceholderText="Join channel to send messages..."
+                                         IsEnabled="False"
+                                         KeyDown="ChatInputBox_KeyDown" />
+
+                                <Button x:Name="ChatSendButton"
+                                        Grid.Column="1"
+                                        Padding="12,7"
+                                        CornerRadius="6"
+                                        IsEnabled="False"
+                                        Style="{ThemeResource AccentButtonStyle}"
+                                        ToolTipService.ToolTip="Send message"
+                                        Click="ChatSendButton_Click">
+                                    <FontIcon Glyph="&#xE724;" FontSize="13" />
+                                </Button>
+                            </Grid>
+                        </Border>
                     </Grid>
                 </Grid>
             </Border>
         </Grid>
 
-        <!-- Bottom Audio Control Bar -->
+        <!-- Row 3: Bottom Active-Voice Status Strip -->
         <Border Grid.Row="3"
-                Padding="16,10"
+                Padding="14,8"
+                Background="{StaticResource NeoHeaderBgBrush}"
                 BorderThickness="0,1,0,0"
-                BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
-            <Grid ColumnSpacing="12">
+                BorderBrush="{StaticResource NeoBorderBrush}">
+            <Grid ColumnSpacing="14">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
-                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8">
-                    <ToggleButton x:Name="MuteButton"
-                                  Content="Mute"
-                                  Click="MuteButton_Click" />
-                    <ToggleButton x:Name="DeafenButton"
-                                  Content="Deafen"
-                                  Click="DeafenButton_Click" />
-                    <Button x:Name="PttButton"
-                            Content="Push to Talk"
-                            PointerPressed="PttButton_PointerPressed"
-                            PointerReleased="PttButton_PointerReleased" />
+                <!-- Active Voice Channel Info -->
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Ellipse x:Name="BottomVoiceDot"
+                             Width="8" Height="8"
+                             Fill="{StaticResource NeoMutedTextBrush}"
+                             VerticalAlignment="Center" />
+                    <TextBlock x:Name="BottomChannelNameText"
+                               Text="Not in a voice channel"
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               VerticalAlignment="Center" />
+                    <TextBlock x:Name="VoiceStateText"
+                               Text="Disconnected"
+                               FontSize="11"
+                               Foreground="{StaticResource NeoMutedTextBrush}"
+                               VerticalAlignment="Center" />
                 </StackPanel>
 
-                <TextBlock x:Name="VoiceStateText"
-                           Grid.Column="1"
-                           Text="Voice: Disconnected"
-                           VerticalAlignment="Center"
-                           HorizontalAlignment="Center"
-                           Opacity="0.75"
-                           Style="{ThemeResource CaptionTextBlockStyle}" />
+                <!-- Compact 3-Zone Level Meter -->
+                <Border Grid.Column="1"
+                        MinWidth="100"
+                        MaxWidth="260"
+                        Height="10"
+                        CornerRadius="3"
+                        HorizontalAlignment="Stretch"
+                        VerticalAlignment="Center"
+                        BorderBrush="{StaticResource NeoSubtleBorderBrush}"
+                        BorderThickness="1">
+                    <Grid x:Name="CompactMeterHost"
+                          SizeChanged="CompactMeterHost_SizeChanged">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition x:Name="CompactBgRedCol" Width="8*" />
+                            <ColumnDefinition x:Name="CompactBgYellowCol" Width="17*" />
+                            <ColumnDefinition x:Name="CompactBgGreenCol" Width="75*" />
+                        </Grid.ColumnDefinitions>
 
-                <Button x:Name="LeaveChannelButton"
-                        Grid.Column="2"
-                        Content="Leave Channel"
-                        IsEnabled="False"
-                        Click="LeaveChannelButton_Click" />
+                        <Border Grid.Column="0" Background="{StaticResource NeoVadRedBgBrush}" />
+                        <Border Grid.Column="1" Background="{StaticResource NeoVadYellowBgBrush}" />
+                        <Border Grid.Column="2" Background="{StaticResource NeoVadGreenBgBrush}" />
+
+                        <Canvas Grid.ColumnSpan="3">
+                            <Rectangle x:Name="CompactRedFill" Height="8" Width="0"
+                                       Fill="{StaticResource NeoRedBrush}" />
+                            <Rectangle x:Name="CompactYellowFill" Height="8" Width="0"
+                                       Fill="{StaticResource NeoYellowBrush}" />
+                            <Rectangle x:Name="CompactGreenFill" Height="8" Width="0"
+                                       Fill="{StaticResource NeoGreenBrush}" />
+                            <Rectangle x:Name="CompactLowerMarker" Height="8" Width="2"
+                                       Fill="{StaticResource NeoVadMarkerBrush}" />
+                            <Rectangle x:Name="CompactUpperMarker" Height="8" Width="2"
+                                       Fill="{StaticResource NeoVadMarkerBrush}" />
+                        </Canvas>
+                    </Grid>
+                </Border>
+
+                <!-- RTT Latency & Red Leave Capsule -->
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                        <Ellipse x:Name="BottomLatencyDot"
+                                 Width="7" Height="7"
+                                 Fill="{StaticResource NeoMutedTextBrush}"
+                                 VerticalAlignment="Center" />
+                        <TextBlock x:Name="BottomLatencyText"
+                                   Text="—"
+                                   FontSize="11"
+                                   Foreground="{StaticResource NeoMutedTextBrush}"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+
+                    <Button x:Name="LeaveChannelButton"
+                            Padding="10,4"
+                            CornerRadius="12"
+                            Background="{StaticResource NeoDangerButtonBgBrush}"
+                            Foreground="White"
+                            BorderThickness="0"
+                            IsEnabled="False"
+                            ToolTipService.ToolTip="Leave voice channel"
+                            Click="LeaveChannelButton_Click">
+                        <StackPanel Orientation="Horizontal" Spacing="5">
+                            <FontIcon Glyph="&#xE778;" FontSize="12" Foreground="White" />
+                            <TextBlock Text="Leave" FontSize="11" FontWeight="SemiBold" Foreground="White" />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
             </Grid>
         </Border>
+        </Grid>
     </Grid>
 </Window>

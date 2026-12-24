@@ -46,7 +46,9 @@ public sealed record PresenceParticipant(
     [property: JsonPropertyName("attributes")] IReadOnlyDictionary<string, string>? Attributes = null,
     [property: JsonPropertyName("hidden")] bool? Hidden = null,
     [property: JsonPropertyName("agent")] bool? Agent = null,
-    [property: JsonPropertyName("recorder")] bool? Recorder = null);
+    [property: JsonPropertyName("recorder")] bool? Recorder = null,
+    [property: JsonPropertyName("server_muted")] bool ServerMuted = false,
+    [property: JsonPropertyName("server_deafened")] bool ServerDeafened = false);
 
 /// <summary>Response payload from GET /api/v1/presence.</summary>
 public sealed record PresenceResponse(
@@ -140,7 +142,244 @@ public sealed record ParticipantState(
     bool IsSpeaking,
     bool IsMuted,
     bool IsDeafened,
-    bool IsLocal);
+    bool IsLocal,
+    bool IsServerMuted = false,
+    bool IsServerDeafened = false,
+    double LocalVolume = ParticipantAudioPreference.DefaultVolume,
+    bool IsLocalMuted = false);
+
+/// <summary>Per-user local playback preferences mirroring NeoMumble UserAudioSettings.</summary>
+public sealed record ParticipantAudioPreference(
+    double Volume = ParticipantAudioPreference.DefaultVolume,
+    bool IsLocalMuted = false)
+{
+    public const double MinVolume = 0.0;
+    public const double MaxVolume = 3.0;
+    public const double DefaultVolume = 1.0;
+    public const double SnapThreshold = 0.025;
+
+    /// <summary>Clamps volume to [0, 3] and magnetically snaps values within +/-0.025 of 1.0.</summary>
+    public static double NormalizeVolume(double raw)
+    {
+        if (double.IsNaN(raw) || double.IsInfinity(raw))
+        {
+            return DefaultVolume;
+        }
+
+        double clamped = Math.Clamp(raw, MinVolume, MaxVolume);
+        return Math.Abs(clamped - DefaultVolume) <= SnapThreshold ? DefaultVolume : clamped;
+    }
+
+    public bool IsDefault =>
+        !IsLocalMuted && Math.Abs(Volume - DefaultVolume) <= 0.001;
+}
+
+/// <summary>Per-channel text chat message entry displayed in the NeoMumble workspace feed.</summary>
+public sealed record ChatMessage(
+    string Id,
+    string ChannelId,
+    string SenderIdentity,
+    string SenderDisplayName,
+    string Body,
+    DateTimeOffset SentAt,
+    bool IsSystem = false);
+
+/// <summary>RTT latency quality buckets matching NeoMumble design tokens.</summary>
+public enum LatencyTier
+{
+    Good = 0,
+    Fair = 1,
+    Poor = 2,
+    Unreachable = 3,
+}
+
+/// <summary>Precomputed pixel dimensions for the 3-zone NeoMumble VAD level meter.</summary>
+public sealed record VadMeterZones(
+    double ClampedLevel,
+    double ClampedLower,
+    double ClampedUpper,
+    double LowerX,
+    double UpperX,
+    double LevelX,
+    double RedFillWidth,
+    double YellowFillWidth,
+    double GreenFillWidth,
+    int Percentage)
+{
+    public const float DefaultLowerThreshold = 0.08f;
+    public const float DefaultUpperThreshold = 0.25f;
+    public const float MinThresholdGap = 0.05f;
+
+    public static VadMeterZones Compute(double level, double lower, double upper, double totalWidth)
+    {
+        double safeWidth = double.IsFinite(totalWidth) && totalWidth > 0 ? totalWidth : 0;
+        double safeLevel = double.IsFinite(level) ? Math.Clamp(level, 0.0, 1.0) : 0.0;
+        double safeLower = double.IsFinite(lower) ? Math.Clamp(lower, 0.0, 1.0) : DefaultLowerThreshold;
+        double safeUpper = double.IsFinite(upper) ? Math.Clamp(upper, safeLower, 1.0) : Math.Max(safeLower, DefaultUpperThreshold);
+
+        double lowerX = safeLower * safeWidth;
+        double upperX = safeUpper * safeWidth;
+        double levelX = safeLevel * safeWidth;
+
+        double redFill = Math.Min(lowerX, levelX);
+        double yellowFill = Math.Min(Math.Max(levelX - lowerX, 0.0), Math.Max(upperX - lowerX, 0.0));
+        double greenFill = Math.Max(levelX - upperX, 0.0);
+        int percentage = (int)Math.Round(safeLevel * 100.0);
+
+        return new VadMeterZones(
+            ClampedLevel: safeLevel,
+            ClampedLower: safeLower,
+            ClampedUpper: safeUpper,
+            LowerX: lowerX,
+            UpperX: upperX,
+            LevelX: levelX,
+            RedFillWidth: redFill,
+            YellowFillWidth: yellowFill,
+            GreenFillWidth: greenFill,
+            Percentage: percentage);
+    }
+
+    public static (float Lower, float Upper) NormalizeThresholds(float lower, float upper)
+    {
+        float safeLower = float.IsFinite(lower) ? Math.Clamp(lower, 0f, 1f - MinThresholdGap) : DefaultLowerThreshold;
+        float safeUpper = float.IsFinite(upper) ? Math.Clamp(upper, safeLower + MinThresholdGap, 1f) : Math.Max(safeLower + MinThresholdGap, DefaultUpperThreshold);
+        return (safeLower, safeUpper);
+    }
+}
+
+/// <summary>Pure formatting and view-state helpers shared between Mumbo.Windows and offline tests.</summary>
+public static class WorkspaceFormatting
+{
+    public static LatencyTier GetLatencyTier(long? latencyMs)
+    {
+        if (latencyMs is null || latencyMs < 0)
+        {
+            return LatencyTier.Unreachable;
+        }
+
+        if (latencyMs <= 125)
+        {
+            return LatencyTier.Good;
+        }
+
+        if (latencyMs <= 250)
+        {
+            return LatencyTier.Fair;
+        }
+
+        return LatencyTier.Poor;
+    }
+
+    public static string FormatLatencyLabel(long? latencyMs) =>
+        latencyMs is >= 0 ? $"{latencyMs.Value} ms" : "—";
+
+    public static string FormatUserCountPill(int count, int maxUsers)
+    {
+        int safeCount = Math.Max(0, count);
+        if (maxUsers > 0)
+        {
+            return $"{safeCount}/{maxUsers}";
+        }
+
+        return safeCount > 0 ? safeCount.ToString(System.Globalization.CultureInfo.InvariantCulture) : string.Empty;
+    }
+
+    public static bool IsChannelFull(int count, int maxUsers) =>
+        maxUsers > 0 && count >= maxUsers;
+
+    public static string FormatVolumePercent(double volume) =>
+        $"{(int)Math.Round(ParticipantAudioPreference.NormalizeVolume(volume) * 100.0)}%";
+
+    public static string GetAvatarInitial(string? displayName, string? identity)
+    {
+        string source = !string.IsNullOrWhiteSpace(displayName)
+            ? displayName.Trim()
+            : (!string.IsNullOrWhiteSpace(identity) ? identity.Trim() : string.Empty);
+        return source.Length > 0
+            ? char.ToUpperInvariant(source[0]).ToString()
+            : "?";
+    }
+
+    public static string FormatParticipantStatusLabel(ParticipantState participant)
+    {
+        ArgumentNullException.ThrowIfNull(participant);
+        var flags = new List<string>(6);
+        if (participant.IsLocal)
+        {
+            flags.Add("you");
+        }
+
+        if (participant.IsSpeaking && !participant.IsMuted && !participant.IsServerMuted && !participant.IsServerDeafened)
+        {
+            flags.Add("speaking");
+        }
+
+        if (participant.IsServerDeafened)
+        {
+            flags.Add("server deafened");
+        }
+        else if (participant.IsDeafened)
+        {
+            flags.Add("deafened");
+        }
+
+        if (participant.IsServerMuted)
+        {
+            flags.Add("server muted");
+        }
+        else if (participant.IsMuted)
+        {
+            flags.Add("muted");
+        }
+
+        if (participant.IsLocalMuted)
+        {
+            flags.Add("locally muted");
+        }
+
+        return flags.Count == 0
+            ? participant.DisplayName
+            : $"{participant.DisplayName} ({string.Join(", ", flags)})";
+    }
+
+    public static string GetE2eeStatusLabel(Channel channel)
+    {
+        ArgumentNullException.ThrowIfNull(channel);
+        return channel.E2eeEnabled
+            ? $"E2EE: {channel.E2eeMode}"
+            : "E2EE Off";
+    }
+
+    public static string FormatChatTimestamp(DateTimeOffset sentAt) =>
+        sentAt.ToLocalTime().ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture);
+
+    public static string GetChannelJoinStateLabel(VoiceConnectionState state, string? activeChannelName) =>
+        state switch
+        {
+            VoiceConnectionState.Connected when !string.IsNullOrWhiteSpace(activeChannelName) =>
+                $"#{activeChannelName}",
+            VoiceConnectionState.Connected => "Connected",
+            VoiceConnectionState.Connecting => "Connecting...",
+            VoiceConnectionState.Reconnecting => "Reconnecting...",
+            _ => "Not in a voice channel",
+        };
+
+    public static bool CanDeleteChannel(Channel channel, string? rootChannelId, int childCount, int participantCount)
+    {
+        ArgumentNullException.ThrowIfNull(channel);
+        if (channel.ParentId is null)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(rootChannelId) && string.Equals(channel.Id, rootChannelId, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return childCount <= 0 && participantCount <= 0;
+    }
+}
 
 /// <summary>Voice transmission mode.</summary>
 public enum TransmitMode
