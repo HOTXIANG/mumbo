@@ -103,6 +103,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var healthWatchdog = MumboAudioHealthWatchdog()
     private var bluetoothMuteLock = MumboBluetoothMuteIntentLock()
     private var currentTransmitMode: MumboTransmitMode = .vad
+    private var isPTTActive: Bool = false
+
+    private var isLocalInputSuppressed: Bool {
+        isMuted || isDeafened || isServerMuted || isServerDeafened || (currentTransmitMode == .ptt && !isPTTActive)
+    }
     private var isIdleHardwareMuted: Bool = false
     #if os(iOS)
     private var routeChangeObserver: NSObjectProtocol?
@@ -507,6 +512,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         sfuChannelMediaACL = nil
         isServerMuted = false
         isServerDeafened = false
+        isPTTActive = false
         isScreenShareEnabled = false
         isCameraEnabled = false
         setRecordingState(false)
@@ -926,7 +932,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public func setPushToTalkActive(_ active: Bool) async {
         guard currentTransmitMode == .ptt else { return }
         if active && (isDeafened || isServerMuted || isServerDeafened) { return }
-        let nextMuted = (isDeafened || isServerMuted || isServerDeafened) ? true : !active
+        let nextActive = active && !isDeafened && !isServerMuted && !isServerDeafened
+        let nextMuted = !nextActive
+        isPTTActive = nextActive
         isMuted = nextMuted
         bluetoothMuteLock.userExplicitlySetMute(nextMuted)
         if nextMuted {
@@ -935,13 +943,13 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
         let gate = LiveKitAudioRackBridge.shared.inputGate
         gate.setSelfMuted(nextMuted)
-        gate.setPTTActive(active)
-        let shouldWakeIdleMic = active && isIdleHardwareMuted
+        gate.setPTTActive(nextActive)
+        let shouldWakeIdleMic = nextActive && isIdleHardwareMuted
         if shouldWakeIdleMic {
             isIdleHardwareMuted = false
         }
         if (!inStreamAudioGatingEnabled || shouldWakeIdleMic), let room, case .connected = connectionState {
-            let enable = active && !isDeafened && !isServerMuted && !isServerDeafened
+            let enable = nextActive
             _ = try? await room.localParticipant.setMicrophone(
                 enabled: enable,
                 captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
@@ -956,11 +964,29 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     public func setTransmitMode(_ mode: MumboTransmitMode) {
+        let previous = currentTransmitMode
         currentTransmitMode = mode
-        LiveKitAudioRackBridge.shared.inputGate.setMode(
+        let gate = LiveKitAudioRackBridge.shared.inputGate
+        if mode == .ptt {
+            isPTTActive = false
+            localAudioLevel = 0.0
+            localLevelSmoother.reset()
+            gate.setPTTActive(false)
+            if previous != .ptt {
+                isMuted = true
+                bluetoothMuteLock.userExplicitlySetMute(true)
+            }
+            gate.setSelfMuted(true)
+        } else {
+            isPTTActive = false
+        }
+        gate.setMode(
             MumboInStreamTransmitMode(transmitMode: mode),
             blankingSeconds: hardwareMutePolicy.modeSwitchBlankingSeconds
         )
+        if mode == .ptt && previous != .ptt {
+            rebuildParticipants()
+        }
     }
 
     public func setVADConfiguration(_ configuration: MumboVADConfiguration) {
@@ -979,13 +1005,14 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     private func syncInputGateState() {
         let gate = LiveKitAudioRackBridge.shared.inputGate
+        isPTTActive = false
         gate.setMode(
             MumboInStreamTransmitMode(transmitMode: currentTransmitMode),
             blankingSeconds: hardwareMutePolicy.modeSwitchBlankingSeconds
         )
         gate.setDeafened(isDeafened)
         if !isDeafened {
-            gate.setSelfMuted(isMuted)
+            gate.setSelfMuted(isMuted || currentTransmitMode == .ptt)
         }
         gate.setPTTActive(false)
     }
@@ -1962,7 +1989,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
         lastMeterPollUptimeNs = nowNs
 
-        let localHardMuted = isMuted || isDeafened || isServerMuted || isServerDeafened
+        let localHardMuted = isLocalInputSuppressed
         let bridge = LiveKitAudioRackBridge.shared
         let inputSnap = bridge.inputLevelSnapshot()
         let useProcessorInput = !bridge.isSafeModeEnabled && inputSnap.hasProcessedFrames
@@ -2332,6 +2359,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         sfuChannelMediaACL = nil
         isServerMuted = false
         isServerDeafened = false
+        isPTTActive = false
         isScreenShareEnabled = false
         isCameraEnabled = false
         setRecordingState(false)
@@ -2804,7 +2832,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             let localName = (room.localParticipant.name?.isEmpty == false)
                 ? room.localParticipant.name!
                 : localID
-            let localHardMuted = isMuted || isDeafened || isServerMuted || isServerDeafened
+            let localHardMuted = isLocalInputSuppressed
             let inputSnap = LiveKitAudioRackBridge.shared.inputLevelSnapshot()
             let fallbackLocal = max(0.0, min(1.0, room.localParticipant.audioLevel))
             let rawLocal: Float

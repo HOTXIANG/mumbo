@@ -250,6 +250,10 @@ public final class MumboSessionStore: ObservableObject {
     @Published public var transmitMode: MumboTransmitMode = .vad {
         didSet {
             voiceTransport.setTransmitMode(transmitMode)
+            if transmitMode == .ptt && oldValue != .ptt {
+                isMuted = true
+                localAudioLevel = 0.0
+            }
         }
     }
     @Published public var showPTTButton: Bool = false

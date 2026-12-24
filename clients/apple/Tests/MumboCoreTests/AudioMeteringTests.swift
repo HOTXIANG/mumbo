@@ -329,4 +329,53 @@ final class AudioMeteringTests: XCTestCase {
         XCTAssertEqual(deafenedSnap.rawInputPeak, 0.0)
         XCTAssertFalse(deafenedSnap.isGateOpen)
     }
+
+    @MainActor
+    func testSwitchFromVADToPTTWhileUnmutedZeroesLevelAndGateTelemetry() {
+        let transport = MockVoiceTransport()
+        transport.localAudioLevel = 0.65
+        let store = MumboSessionStore(voiceTransport: transport)
+        store.transmitMode = .vad
+        XCTAssertFalse(store.isMuted)
+
+        // Switching mid-call from unmuted .vad -> .ptt must immediately mute & zero local meter.
+        store.transmitMode = .ptt
+        XCTAssertTrue(store.isMuted)
+        XCTAssertEqual(store.localAudioLevel, 0.0)
+
+        // In-stream gate switched to .ptt while inactive + muted zeroes buffers & telemetry.
+        let gate = MumboInStreamAudioGate(mode: .vad)
+        let frames = 480
+        var samples = (0..<frames).map { _ -> Float in 0.6 * 32_768.0 }
+        func runFrame() -> Bool {
+            samples.withUnsafeMutableBufferPointer { buf in
+                var ptrs: [UnsafeMutablePointer<Float>] = [buf.baseAddress!]
+                return ptrs.withUnsafeMutableBufferPointer { table in
+                    gate.processInPlace(
+                        channels: table.baseAddress!,
+                        channelCount: 1,
+                        frameCount: frames,
+                        sampleRateHz: 48_000,
+                        sampleScale: MumboAudioDSPHelpers.int16ToUnit
+                    )
+                }
+            }
+        }
+        _ = runFrame()
+        samples = (0..<frames).map { _ -> Float in 0.6 * 32_768.0 }
+        XCTAssertTrue(runFrame())
+        XCTAssertGreaterThan(gate.meterSnapshot().rawInputRMS, 0.5)
+
+        gate.setPTTActive(false)
+        gate.setSelfMuted(true)
+        gate.setMode(.ptt, blankingSeconds: 0.0)
+        samples = (0..<frames).map { _ -> Float in 0.6 * 32_768.0 }
+        XCTAssertFalse(runFrame())
+        let snap = gate.meterSnapshot()
+        XCTAssertEqual(snap.rawInputRMS, 0.0)
+        XCTAssertEqual(snap.rawInputPeak, 0.0)
+        XCTAssertEqual(snap.outputRMS, 0.0)
+        XCTAssertFalse(snap.isGateOpen)
+        XCTAssertTrue(samples.allSatisfy { $0 == 0.0 })
+    }
 }
