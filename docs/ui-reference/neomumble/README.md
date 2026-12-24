@@ -8,6 +8,7 @@
 > - SwiftUI 迁移审计：[`../../architecture/neomumble-ui-migration.md`](../../architecture/neomumble-ui-migration.md)
 > - 设计令牌与布局尺寸：[`design-tokens.md`](design-tokens.md)
 > - 页面与组件图谱（含 macOS / 管理页线框）：[`screens-catalog.md`](screens-catalog.md)
+> - 频道编辑/移动、密码入房、详情页（受限 Markdown）与服务器级置顶/隐藏规范（`#296`）：[`channel-management.md`](channel-management.md)
 
 ---
 

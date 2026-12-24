@@ -93,6 +93,19 @@ See [`architecture/neomumble-ui-migration.md`](architecture/neomumble-ui-migrati
 
 See [`architecture/cross-platform-parity-and-livekit-fork.md`](architecture/cross-platform-parity-and-livekit-fork.md) for the complete cross-platform capability parity matrix, OS-level exemption checklist, lean `core/` ownership boundary (`#32-D1=A`), and `HOTXIANG/livekit` sync/fork-change governance policy.
 
+### Official Platform Identifiers (`#31-D6`)
+
+All official client identifiers use the `cn.hotxiang.mumbo` reverse-domain prefix:
+
+| Target | Identifier Kind | Official Value | Source Entrypoint / Notes |
+| --- | --- | --- | --- |
+| Apple (iOS / macOS Release) | `CFBundleIdentifier` | `cn.hotxiang.mumbo` | [`clients/apple/scripts/run-macos-app.sh`](../clients/apple/scripts/run-macos-app.sh) |
+| Apple (macOS Rolling Preview) | `CFBundleIdentifier` | `cn.hotxiang.mumbo.apple.preview` | [`.github/workflows/rolling-preview.yml`](../.github/workflows/rolling-preview.yml) |
+| Apple App Group | App Group ID | `group.cn.hotxiang.mumbo` | Shared container for Widgets / Live Activities / extensions (non-sensitive metadata only) |
+| Android | `applicationId` | `cn.hotxiang.mumbo.android` | [`clients/android/app/build.gradle.kts`](../clients/android/app/build.gradle.kts) (Kotlin source `namespace` remains `com.mumbo.android`) |
+| Linux | GTK / `AdwApplication` / D-Bus App ID | `cn.hotxiang.mumbo.linux` | [`clients/linux/src/main.rs`](../clients/linux/src/main.rs) |
+| Windows | `ApplicationId` / `assemblyIdentity` | `cn.hotxiang.mumbo.windows` | [`Mumbo.Windows.csproj`](../clients/windows/src/Mumbo.Windows/Mumbo.Windows.csproj), [`app.manifest`](../clients/windows/src/Mumbo.Windows/app.manifest) (`AssemblyName` / exe remains `Mumbo.Windows`) |
+
 ---
 
 ## 7. OSS LiveKit Compatibility: Fast Channel Switch & Cross-Channel Boundary
