@@ -30,7 +30,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.androidx.core.ktx)
-    implementation(libs.livekit.android)
+    api(libs.livekit.android)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
