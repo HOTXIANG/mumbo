@@ -50,6 +50,21 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public private(set) var isScreenShareEnabled: Bool = false
     public private(set) var isCameraEnabled: Bool = false
     public private(set) var isRecording: Bool = false
+    public private(set) var loopbackMode: MumboLoopbackMode = .off {
+        didSet { onStateChange?() }
+    }
+    public private(set) var loopbackGain: Double = MumboLoopbackDefaults.defaultGain
+    public private(set) var isLoopbackActive: Bool = false {
+        didSet { onStateChange?() }
+    }
+    public private(set) var loopbackAudioLevel: Float = 0.0
+    public private(set) var loopbackTelemetry: MumboLoopbackTelemetry? {
+        didSet {
+            onLoopbackTelemetryUpdate?(loopbackTelemetry)
+            onStateChange?()
+        }
+    }
+    public var onLoopbackTelemetryUpdate: ((MumboLoopbackTelemetry?) -> Void)?
     public private(set) var screenShareCaptureBackend: ScreenShareCaptureBackend?
     public private(set) var remoteVideoTracks: [RemoteVideoTrackInfo] = []
     public private(set) var currentMediaQoS: MediaQoSSnapshot?
@@ -137,9 +152,30 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var localDataTracksByName: [String: LocalDataTrack] = [:]
     private var remoteDataTrackTasksBySID: [String: Task<Void, Never>] = [:]
     private var pendingRPCHandlers: [String: MumboRPCHandler] = [:]
+    private var isChannelUplinkPaused: Bool = false
+    private var isLoopbackOutputMuted: Bool = false
+    private var loopbackGeneration: UInt64 = 0
+    private var loopbackPublisherRoom: Room?
+    private var loopbackSubscriberRoom: Room?
+    private var loopbackPublisherProxy: LoopbackRoomDelegateProxy?
+    private var loopbackSubscriberProxy: LoopbackRoomDelegateProxy?
+    private var loopbackTelemetryTask: Task<Void, Never>?
+    private var loopbackMeterTask: Task<Void, Never>?
+    private var loopbackLevelSmoother = MumboAudioLevelSmoother(ballistics: .local)
+    private var loopbackActiveProfile: ChannelAudioProfile?
+    #if os(macOS) || os(iOS)
+    private let localLoopbackEngineHolder = LoopbackEngineHolder()
+    #endif
+    private let localLoopbackRenderAtomics = LoopbackRenderAtomics(defaultGain: Float(MumboLoopbackDefaults.defaultGain))
     private let streamConcurrencyGate = MumboStreamConcurrencyGate(maxConcurrent: MumboStreamLimits.maxConcurrentStreams)
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+
+    deinit {
+        #if os(macOS) || os(iOS)
+        localLoopbackEngineHolder.stopAndDetach()
+        #endif
+    }
 
     public init(
         connectionOptions: VoiceConnectionOptions = .default,
@@ -213,7 +249,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     private func shouldEnableMicrophoneCapture() -> Bool {
-        if isDeafened || isServerMuted || isServerDeafened || isIdleHardwareMuted {
+        if isDeafened || isServerMuted || isServerDeafened || isIdleHardwareMuted || isChannelUplinkPaused || loopbackMode == .server {
             return false
         }
         return inStreamAudioGatingEnabled ? true : !isMuted
@@ -487,6 +523,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         let expectedGeneration = connectionGeneration
         switchTask?.cancel()
         switchTask = nil
+        await stopLoopback()
         detachNoiseCancellationProcessor()
         LiveKitAudioRackBridge.shared.detachProcessors()
         stopHealthWatchdog()
@@ -816,9 +853,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
         LiveKitAudioRackBridge.shared.inputGate.setSelfMuted(effectiveMuted)
         if let room, case .connected = connectionState {
-            let shouldUpdateHardware = !inStreamAudioGatingEnabled
+            let shouldUpdateHardware = !isChannelUplinkPaused && loopbackMode != .server && (
+                !inStreamAudioGatingEnabled
                 || hardwareMutePolicy.muteHardwareOnExplicitMute
                 || (wasIdleHardwareMuted && !effectiveMuted)
+            )
             if shouldUpdateHardware {
                 let opGeneration = connectionGeneration
                 do {
@@ -880,6 +919,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         } else if !isMuted {
             isIdleHardwareMuted = false
         }
+        setLoopbackOutputMuted(effectiveDeafened)
         bluetoothMuteLock.userExplicitlySetMute(isMuted)
         LiveKitAudioRackBridge.shared.inputGate.setDeafened(effectiveDeafened)
         if !effectiveDeafened {
@@ -887,7 +927,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
         if let room {
             updateDuckingAndPlayoutVolumes(in: room)
-            if case .connected = connectionState {
+            if case .connected = connectionState, !isChannelUplinkPaused && loopbackMode != .server {
                 let shouldEnableMic = inStreamAudioGatingEnabled
                     ? (!effectiveDeafened && !isServerMuted && !isServerDeafened && !isIdleHardwareMuted)
                     : willEnableMic
@@ -948,7 +988,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         if shouldWakeIdleMic {
             isIdleHardwareMuted = false
         }
-        if (!inStreamAudioGatingEnabled || shouldWakeIdleMic), let room, case .connected = connectionState {
+        if (!inStreamAudioGatingEnabled || shouldWakeIdleMic),
+           !isChannelUplinkPaused,
+           loopbackMode != .server,
+           let room,
+           case .connected = connectionState {
             let enable = nextActive
             _ = try? await room.localParticipant.setMicrophone(
                 enabled: enable,
@@ -1069,6 +1113,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 if self.inStreamAudioGatingEnabled,
                    !self.isDeafened,
                    !self.isIdleHardwareMuted,
+                   !self.isChannelUplinkPaused,
+                   self.loopbackMode != .server,
                    LiveKitAudioRackBridge.shared.inputGate.shouldHardwareMuteForProlongedSilence(
                        policy: self.hardwareMutePolicy,
                        nowUptimeNs: now
@@ -1092,9 +1138,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     private func attemptAudioRecovery(in activeRoom: Room, directions: Set<MumboAudioDirection>) async {
         guard self.room === activeRoom, case .connected = connectionState else { return }
+        guard loopbackMode != .server else { return }
         LiveKitAudioRackBridge.shared.detachProcessors()
         LiveKitAudioRackBridge.shared.attachProcessors()
-        if directions.contains(.input), isInputCaptureExpected {
+        if directions.contains(.input), isInputCaptureExpected, !isChannelUplinkPaused {
             _ = try? await activeRoom.localParticipant.setMicrophone(
                 enabled: true,
                 captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
@@ -1416,7 +1463,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             }
         }
 
-        let shouldRepublish = !isMuted && !isDeafened
+        let shouldRepublish = !isMuted && !isDeafened && !isChannelUplinkPaused && loopbackMode != .server
             && (lastPublishedAudioConfig?.requiresRepublish(comparedTo: normalized) ?? true)
         if shouldRepublish {
             try await room.localParticipant.setMicrophone(enabled: false)
@@ -1776,6 +1823,555 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
         return sampleAndStoreMediaQoS(in: room)
     }
+
+    // MARK: - Local & Server Audio Loopback Monitoring
+
+    public func startLocalLoopback(gain: Double, deafened: Bool) async throws {
+        await stopLoopback()
+        loopbackGeneration &+= 1
+        let expectedGen = loopbackGeneration
+
+        let clampedGain = MumboLoopbackDefaults.clampGain(gain)
+        let effectiveMuted = deafened || isDeafened || isServerDeafened
+        loopbackGain = clampedGain
+        isLoopbackOutputMuted = effectiveMuted
+        localLoopbackRenderAtomics.setGain(Float(clampedGain))
+        localLoopbackRenderAtomics.setMuted(effectiveMuted)
+
+        try await ensureMicrophoneAuthorization(requestIfNeeded: true)
+        guard expectedGen == loopbackGeneration else { return }
+
+        await setChannelUplinkPaused(true)
+        loopbackMode = .local
+        loopbackActiveProfile = nil
+        loopbackTelemetry = nil
+        loopbackLevelSmoother.reset()
+        // Producer & consumer were stopped by `stopLoopback()` above, so resetting here is strictly SPSC-safe.
+        LiveKitAudioRackBridge.shared.resetLocalLoopbackRingBufferWhenIdle()
+        LiveKitAudioRackBridge.shared.setLocalLoopback(
+            enabled: true,
+            gain: Float(clampedGain),
+            muted: effectiveMuted
+        )
+
+        #if os(macOS) || os(iOS)
+        let isRoomConnected: Bool = {
+            if case .connected = connectionState, room != nil { return true }
+            return false
+        }()
+        do {
+            try startLocalLoopbackAudioEngine(useLiveKitCaptureTap: isRoomConnected)
+        } catch {
+            await stopLoopback()
+            throw error
+        }
+        #endif
+
+        guard expectedGen == loopbackGeneration else {
+            await stopLoopback()
+            return
+        }
+        isLoopbackActive = true
+        startLoopbackMeteringLoop()
+    }
+
+    public func startServerLoopback(
+        session: LoopbackSessionResponse,
+        gain: Double,
+        deafened: Bool
+    ) async throws {
+        await stopLoopback()
+        loopbackGeneration &+= 1
+        let expectedGen = loopbackGeneration
+
+        let clampedGain = MumboLoopbackDefaults.clampGain(gain)
+        let effectiveMuted = deafened || isDeafened || isServerDeafened
+        loopbackGain = clampedGain
+        isLoopbackOutputMuted = effectiveMuted
+        localLoopbackRenderAtomics.setGain(Float(clampedGain))
+        localLoopbackRenderAtomics.setMuted(effectiveMuted)
+
+        try await ensureMicrophoneAuthorization(requestIfNeeded: true)
+        guard expectedGen == loopbackGeneration else { return }
+
+        // In `.server` mode we release the normal channel room's microphone instead of setting
+        // the global `uplinkPausedFlag`, because `AudioManager.shared.capturePostProcessingDelegate`
+        // is process-wide and would otherwise zero out `pubRoom`'s own published audio.
+        isChannelUplinkPaused = true
+        localAudioLevel = 0.0
+        localLevelSmoother.reset()
+        LiveKitAudioRackBridge.shared.setUplinkPaused(MumboLoopbackMode.server.pausesGlobalCaptureUplink)
+        if let activeRoom = room, case .connected = connectionState {
+            _ = try? await activeRoom.localParticipant.setMicrophone(enabled: false)
+        }
+
+        let profileConfig = AudioProcessingConfig.preset(session.audioProfile)
+        let pubOptions = RoomOptions(
+            defaultAudioCaptureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: profileConfig),
+            defaultAudioPublishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: profileConfig),
+            adaptiveStream: false,
+            dynacast: false,
+            singlePeerConnection: connectionOptions.singlePeerConnection
+        )
+        let subOptions = RoomOptions(
+            defaultAudioCaptureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: profileConfig),
+            defaultAudioPublishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: profileConfig),
+            adaptiveStream: false,
+            dynacast: false,
+            singlePeerConnection: connectionOptions.singlePeerConnection
+        )
+
+        let pubRoom = Room(roomOptions: pubOptions)
+        let subRoom = Room(roomOptions: subOptions)
+        let pubProxy = LoopbackRoomDelegateProxy(owner: self, isSubscriber: false)
+        let subProxy = LoopbackRoomDelegateProxy(owner: self, isSubscriber: true)
+        pubRoom.add(delegate: pubProxy)
+        subRoom.add(delegate: subProxy)
+
+        loopbackPublisherRoom = pubRoom
+        loopbackSubscriberRoom = subRoom
+        loopbackPublisherProxy = pubProxy
+        loopbackSubscriberProxy = subProxy
+        loopbackActiveProfile = session.audioProfile
+        loopbackMode = .server
+        loopbackLevelSmoother.reset()
+
+        do {
+            // Connect subscriber (receive-only) and publisher (publish-only) into the isolated loopback room.
+            try await subRoom.connect(url: session.url, token: session.subscriberToken)
+            guard expectedGen == loopbackGeneration else {
+                await cleanupLoopbackRooms(pubRoom: pubRoom, pubProxy: pubProxy, subRoom: subRoom, subProxy: subProxy)
+                return
+            }
+            applyServerLoopbackPlayoutGain(in: subRoom)
+
+            try await pubRoom.connect(url: session.url, token: session.publisherToken)
+            guard expectedGen == loopbackGeneration else {
+                await cleanupLoopbackRooms(pubRoom: pubRoom, pubProxy: pubProxy, subRoom: subRoom, subProxy: subProxy)
+                return
+            }
+
+            try await pubRoom.localParticipant.setMicrophone(
+                enabled: true,
+                captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: profileConfig),
+                publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: profileConfig)
+            )
+            guard expectedGen == loopbackGeneration else {
+                await cleanupLoopbackRooms(pubRoom: pubRoom, pubProxy: pubProxy, subRoom: subRoom, subProxy: subProxy)
+                return
+            }
+
+            applyServerLoopbackPlayoutGain(in: subRoom)
+            isLoopbackActive = true
+            startLoopbackMeteringLoop()
+            startLoopbackTelemetryLoop()
+        } catch {
+            guard expectedGen == loopbackGeneration else {
+                await cleanupLoopbackRooms(pubRoom: pubRoom, pubProxy: pubProxy, subRoom: subRoom, subProxy: subProxy)
+                throw error
+            }
+            await cleanupLoopbackRooms(pubRoom: pubRoom, pubProxy: pubProxy, subRoom: subRoom, subProxy: subProxy)
+            loopbackPublisherRoom = nil
+            loopbackSubscriberRoom = nil
+            loopbackPublisherProxy = nil
+            loopbackSubscriberProxy = nil
+            loopbackActiveProfile = nil
+            loopbackMode = .off
+            isLoopbackActive = false
+            loopbackTelemetry = nil
+            loopbackAudioLevel = 0.0
+            await setChannelUplinkPaused(false)
+            if let activeRoom = room, case .connected = connectionState, shouldEnableMicrophoneCapture() {
+                _ = try? await activeRoom.localParticipant.setMicrophone(
+                    enabled: true,
+                    captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
+                    publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig)
+                )
+            }
+            throw Self.mapMicrophoneErrorIfNeeded(error)
+        }
+    }
+
+    public func stopLoopback() async {
+        loopbackGeneration &+= 1
+        loopbackTelemetryTask?.cancel()
+        loopbackTelemetryTask = nil
+        loopbackMeterTask?.cancel()
+        loopbackMeterTask = nil
+
+        // Strict SPSC teardown order:
+        // 1) Disable producer tap (does NOT mutate readIndex).
+        // 2) Stop consumer AVAudioEngine completely.
+        // 3) Reset ring buffer only after both producer and consumer are idle.
+        LiveKitAudioRackBridge.shared.setLocalLoopback(enabled: false, gain: 0.0, muted: true)
+        #if os(macOS) || os(iOS)
+        stopLocalLoopbackAudioEngine()
+        #endif
+        LiveKitAudioRackBridge.shared.resetLocalLoopbackRingBufferWhenIdle()
+
+        let pubRoom = loopbackPublisherRoom
+        let subRoom = loopbackSubscriberRoom
+        let pubProxy = loopbackPublisherProxy
+        let subProxy = loopbackSubscriberProxy
+        loopbackPublisherRoom = nil
+        loopbackSubscriberRoom = nil
+        loopbackPublisherProxy = nil
+        loopbackSubscriberProxy = nil
+
+        let wasServer = (pubRoom != nil || subRoom != nil || loopbackMode == .server)
+        loopbackMode = .off
+        isLoopbackActive = false
+        loopbackActiveProfile = nil
+        loopbackAudioLevel = 0.0
+        loopbackTelemetry = nil
+        loopbackLevelSmoother.reset()
+
+        if pubRoom != nil || subRoom != nil {
+            await cleanupLoopbackRooms(pubRoom: pubRoom, pubProxy: pubProxy, subRoom: subRoom, subProxy: subProxy)
+        }
+
+        if isChannelUplinkPaused {
+            await setChannelUplinkPaused(false)
+        }
+        if wasServer, let activeRoom = room, case .connected = connectionState {
+            let shouldEnable = shouldEnableMicrophoneCapture()
+            if shouldEnable {
+                _ = try? await activeRoom.localParticipant.setMicrophone(
+                    enabled: true,
+                    captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
+                    publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig)
+                )
+            }
+        }
+    }
+
+    public func setLoopbackGain(_ gain: Double) {
+        let clamped = MumboLoopbackDefaults.clampGain(gain)
+        loopbackGain = clamped
+        localLoopbackRenderAtomics.setGain(Float(clamped))
+        LiveKitAudioRackBridge.shared.setLocalLoopbackGain(Float(clamped))
+        if let subRoom = loopbackSubscriberRoom {
+            applyServerLoopbackPlayoutGain(in: subRoom)
+        }
+    }
+
+    public func setLoopbackOutputMuted(_ muted: Bool) {
+        let effective = muted || isDeafened || isServerDeafened
+        isLoopbackOutputMuted = effective
+        localLoopbackRenderAtomics.setMuted(effective)
+        LiveKitAudioRackBridge.shared.setLocalLoopbackMuted(effective)
+        if effective {
+            loopbackAudioLevel = 0.0
+            loopbackLevelSmoother.reset()
+        }
+        if let subRoom = loopbackSubscriberRoom {
+            applyServerLoopbackPlayoutGain(in: subRoom)
+        }
+    }
+
+    public func setChannelUplinkPaused(_ paused: Bool) async {
+        isChannelUplinkPaused = paused
+        // Only zero the global capture rack when running `.local` loopback (or resuming with `false`).
+        let shouldPauseGlobalRack = paused && loopbackMode != .server
+        LiveKitAudioRackBridge.shared.setUplinkPaused(shouldPauseGlobalRack)
+        if paused {
+            localAudioLevel = 0.0
+            localLevelSmoother.reset()
+        }
+    }
+
+    public func fetchLoopbackTelemetry() async -> MumboLoopbackTelemetry? {
+        guard loopbackMode == .server, isLoopbackActive else { return nil }
+        let snapshot = sampleServerLoopbackTelemetry()
+        loopbackTelemetry = snapshot
+        return snapshot
+    }
+
+    fileprivate func handleLoopbackSubscriberTrackSubscribed(sourceRoom: Room?) {
+        guard let sourceRoom, sourceRoom === loopbackSubscriberRoom else { return }
+        applyServerLoopbackPlayoutGain(in: sourceRoom)
+    }
+
+    private func cleanupLoopbackRooms(
+        pubRoom: Room?,
+        pubProxy: LoopbackRoomDelegateProxy?,
+        subRoom: Room?,
+        subProxy: LoopbackRoomDelegateProxy?
+    ) async {
+        if let pubRoom {
+            if let pubProxy { pubRoom.remove(delegate: pubProxy) }
+            _ = try? await pubRoom.localParticipant.setMicrophone(enabled: false)
+            await pubRoom.disconnect()
+        }
+        if let subRoom {
+            if let subProxy { subRoom.remove(delegate: subProxy) }
+            await subRoom.disconnect()
+        }
+    }
+
+    private func applyServerLoopbackPlayoutGain(in subRoom: Room) {
+        let targetVolume = isLoopbackOutputMuted ? 0.0 : MumboLoopbackDefaults.clampGain(loopbackGain)
+        var tracks: [RemoteAudioTrack] = []
+        for remote in subRoom.remoteParticipants.values {
+            for pub in remote.audioTracks {
+                if let audioTrack = pub.track as? RemoteAudioTrack {
+                    tracks.append(audioTrack)
+                }
+            }
+        }
+        guard !tracks.isEmpty else { return }
+        Task.detached(priority: .userInitiated) {
+            for track in tracks {
+                track.volume = targetVolume
+            }
+        }
+    }
+
+    private func startLoopbackTelemetryLoop() {
+        loopbackTelemetryTask?.cancel()
+        loopbackTelemetry = sampleServerLoopbackTelemetry()
+        loopbackTelemetryTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled,
+                      let self,
+                      self.loopbackMode == .server,
+                      self.isLoopbackActive
+                else {
+                    break
+                }
+                self.loopbackTelemetry = self.sampleServerLoopbackTelemetry()
+            }
+        }
+    }
+
+    private func sampleServerLoopbackTelemetry() -> MumboLoopbackTelemetry {
+        var rttMs: Double?
+        var jitterMs: Double?
+        var totalLost: Int64 = 0
+        var totalReceived: UInt64 = 0
+        var remoteFractionLost: Double?
+        var outboundBps: UInt64 = 0
+        var inboundBps: UInt64 = 0
+        var sawRtpStream = false
+        var codecName: String?
+        var quality: MediaConnectionQuality = .unknown
+
+        if let pubRoom = loopbackPublisherRoom {
+            quality = Self.mapConnectionQuality(pubRoom.localParticipant.connectionQuality)
+            for pub in pubRoom.localParticipant.audioTracks {
+                guard let stats = pub.track?.statistics else { continue }
+                if codecName == nil, let mime = stats.codec.first?.mimeType, !mime.isEmpty {
+                    codecName = mime
+                }
+                if rttMs == nil {
+                    let pair = stats.transportStats?.selectedCandidatePairId.flatMap { id in
+                        stats.iceCandidatePair.first(where: { $0.id == id })
+                    } ?? stats.iceCandidatePair.first(where: { $0.nominated == true })
+                        ?? stats.iceCandidatePair.first
+                    if let pairRTT = pair?.currentRoundTripTime {
+                        rttMs = pairRTT * 1000.0
+                    }
+                }
+                for out in stats.outboundRtpStream {
+                    sawRtpStream = true
+                    outboundBps += out.bps
+                }
+                if let remoteInbound = stats.remoteInboundRtpStream.first {
+                    if rttMs == nil, let rrtt = remoteInbound.roundTripTime {
+                        rttMs = rrtt * 1000.0
+                    }
+                    if remoteFractionLost == nil, let frac = remoteInbound.fractionLost {
+                        remoteFractionLost = frac
+                    }
+                }
+            }
+        }
+
+        if let subRoom = loopbackSubscriberRoom {
+            if quality == .unknown {
+                quality = Self.mapConnectionQuality(subRoom.localParticipant.connectionQuality)
+            }
+            for remote in subRoom.remoteParticipants.values {
+                for pub in remote.audioTracks {
+                    guard let stats = pub.track?.statistics else { continue }
+                    if codecName == nil, let mime = stats.codec.first?.mimeType, !mime.isEmpty {
+                        codecName = mime
+                    }
+                    for inbound in stats.inboundRtpStream {
+                        sawRtpStream = true
+                        inboundBps += inbound.bps
+                        totalLost += max(Int64(0), inbound.packetsLost ?? 0)
+                        totalReceived += inbound.packetsReceived ?? 0
+                        if jitterMs == nil, let jitter = inbound.jitter {
+                            jitterMs = jitter * 1000.0
+                        }
+                    }
+                }
+            }
+        }
+
+        let lossRatio = MediaQoSSnapshot.computePacketLossRatio(
+            packetsLost: totalLost,
+            packetsReceived: totalReceived
+        ) ?? remoteFractionLost
+        let bitrateKbps: Double? = sawRtpStream ? Double(max(inboundBps, outboundBps)) / 1000.0 : nil
+
+        return MumboLoopbackTelemetry(
+            rttMs: rttMs,
+            jitterMs: jitterMs,
+            packetLossRatio: lossRatio,
+            audioCodec: codecName,
+            audioProfile: loopbackActiveProfile,
+            bitrateKbps: bitrateKbps,
+            connectionQuality: quality
+        )
+    }
+
+    private func startLoopbackMeteringLoop() {
+        loopbackMeterTask?.cancel()
+        loopbackMeterTask = Task { [weak self] in
+            var lastNs = mumboMonotonicNowNs()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.meteringInterval)
+                guard !Task.isCancelled, let self, self.isLoopbackActive else { break }
+                let nowNs = mumboMonotonicNowNs()
+                let dt = max(0.001, Double(nowNs >= lastNs ? nowNs - lastNs : 0) / 1_000_000_000.0)
+                lastNs = nowNs
+
+                let rawLevel: Float
+                switch self.loopbackMode {
+                case .off:
+                    rawLevel = 0.0
+                case .local:
+                    rawLevel = LiveKitAudioRackBridge.shared.localLoopbackRingBuffer.meterLevels().rms
+                case .server:
+                    var maxRemoteLevel: Float = 0.0
+                    if let subRoom = self.loopbackSubscriberRoom {
+                        for remote in subRoom.remoteParticipants.values {
+                            maxRemoteLevel = max(maxRemoteLevel, remote.audioLevel)
+                        }
+                    }
+                    rawLevel = maxRemoteLevel
+                }
+
+                let smoothed = self.loopbackLevelSmoother.update(
+                    rawLevel: rawLevel,
+                    deltaTimeSeconds: dt,
+                    isHardMuted: self.isLoopbackOutputMuted
+                )
+                if smoothed.levelChanged || abs(self.loopbackAudioLevel - smoothed.level) >= 0.01 {
+                    self.loopbackAudioLevel = smoothed.level
+                    self.onStateChange?()
+                }
+            }
+        }
+    }
+
+    #if os(macOS) || os(iOS)
+    private func startLocalLoopbackAudioEngine(useLiveKitCaptureTap: Bool) throws {
+        stopLocalLoopbackAudioEngine()
+
+        let engine = AVAudioEngine()
+        let outputFormat = engine.outputNode.outputFormat(forBus: 0)
+        let sampleRate = outputFormat.sampleRate > 0 ? outputFormat.sampleRate : 48_000.0
+        let channels = max(1, min(2, Int(outputFormat.channelCount > 0 ? outputFormat.channelCount : 1)))
+        guard let renderFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: AVAudioChannelCount(channels),
+            interleaved: false
+        ) else {
+            throw NSError(
+                domain: "MumboLoopback",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Unable to create local loopback audio format."]
+            )
+        }
+
+        let ringBuffer = LiveKitAudioRackBridge.shared.localLoopbackRingBuffer
+        let atomics = localLoopbackRenderAtomics
+        let scratch = LoopbackRenderScratch(maxChannels: channels)
+
+        let sourceNode = AVAudioSourceNode(format: renderFormat) { _, _, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            let count = min(channels, abl.count)
+            guard count > 0, frameCount > 0 else { return noErr }
+            for ch in 0..<count {
+                if let ptr = abl[ch].mData?.assumingMemoryBound(to: Float.self) {
+                    scratch.channelPtrs[ch] = ptr
+                } else {
+                    scratch.channelPtrs[ch] = scratch.sentinel
+                }
+            }
+            ringBuffer.read(
+                into: scratch.channelPtrs,
+                channelCount: count,
+                frameCount: Int(frameCount),
+                gain: atomics.gain(),
+                muted: atomics.isMuted()
+            )
+            return noErr
+        }
+
+        engine.attach(sourceNode)
+        engine.connect(sourceNode, to: engine.mainMixerNode, format: renderFormat)
+
+        var installedInputTap = false
+        if !useLiveKitCaptureTap {
+            let inputNode = engine.inputNode
+            let inputFormat = inputNode.outputFormat(forBus: 0)
+            let inRate = max(8_000, Int(inputFormat.sampleRate > 0 ? inputFormat.sampleRate : sampleRate))
+            let inChannels = max(1, min(2, Int(inputFormat.channelCount > 0 ? inputFormat.channelCount : 1)))
+            let gate = LiveKitAudioRackBridge.shared.inputGate
+            let tapBufferSize: AVAudioFrameCount = 512
+
+            inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: inputFormat) { buffer, _ in
+                guard let channelData = buffer.floatChannelData else { return }
+                let frames = Int(buffer.frameLength)
+                guard frames > 0 else { return }
+                let copyChannels = min(inChannels, Int(buffer.format.channelCount))
+                gate.processInPlace(
+                    channels: channelData,
+                    channelCount: copyChannels,
+                    frameCount: frames,
+                    sampleRateHz: inRate,
+                    sampleScale: 1.0
+                )
+                if !atomics.isMuted() {
+                    ringBuffer.write(
+                        channels: channelData,
+                        channelCount: copyChannels,
+                        frameCount: frames,
+                        sampleScale: 1.0
+                    )
+                }
+            }
+            installedInputTap = true
+        }
+
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            if installedInputTap {
+                engine.inputNode.removeTap(onBus: 0)
+            }
+            engine.detach(sourceNode)
+            throw error
+        }
+
+        localLoopbackEngineHolder.install(
+            engine: engine,
+            sourceNode: sourceNode,
+            hasInputTap: installedInputTap
+        )
+    }
+
+    private func stopLocalLoopbackAudioEngine() {
+        localLoopbackEngineHolder.stopAndDetach()
+    }
+    #endif
 
     // MARK: - Media QoS Sampling
 
@@ -3073,6 +3669,128 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         volumeUpdateTask = nil
         volumeGeneration &+= 1
         latestVolumeGenerationByTrack.removeAll()
+    }
+}
+
+private final class LoopbackRenderAtomics: @unchecked Sendable {
+    private let gainBits: UnsafeMutablePointer<Int32>
+    private let mutedFlag: UnsafeMutablePointer<Int32>
+
+    init(defaultGain: Float) {
+        gainBits = .allocate(capacity: 1)
+        gainBits.initialize(to: Int32(bitPattern: defaultGain.bitPattern))
+        mutedFlag = .allocate(capacity: 1)
+        mutedFlag.initialize(to: 0)
+    }
+
+    deinit {
+        gainBits.deinitialize(count: 1)
+        gainBits.deallocate()
+        mutedFlag.deinitialize(count: 1)
+        mutedFlag.deallocate()
+    }
+
+    func setGain(_ gain: Float) {
+        MumboLockFreeAtomics.storeFloat(gain, to: gainBits)
+    }
+
+    func gain() -> Float {
+        MumboLockFreeAtomics.loadFloat(gainBits)
+    }
+
+    func setMuted(_ muted: Bool) {
+        MumboLockFreeAtomics.storeBool(muted, to: mutedFlag)
+    }
+
+    func isMuted() -> Bool {
+        MumboLockFreeAtomics.loadBool(mutedFlag)
+    }
+}
+
+private final class LoopbackRenderScratch: @unchecked Sendable {
+    let maxChannels: Int
+    let channelPtrs: UnsafeMutablePointer<UnsafeMutablePointer<Float>>
+    let sentinel: UnsafeMutablePointer<Float>
+
+    init(maxChannels: Int) {
+        let clamped = max(1, maxChannels)
+        self.maxChannels = clamped
+        sentinel = .allocate(capacity: 1)
+        sentinel.initialize(to: 0.0)
+        channelPtrs = .allocate(capacity: clamped)
+        for ch in 0..<clamped {
+            channelPtrs.advanced(by: ch).initialize(to: sentinel)
+        }
+    }
+
+    deinit {
+        channelPtrs.deinitialize(count: maxChannels)
+        channelPtrs.deallocate()
+        sentinel.deinitialize(count: 1)
+        sentinel.deallocate()
+    }
+}
+
+#if os(macOS) || os(iOS)
+private final class LoopbackEngineHolder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var engine: AVAudioEngine?
+    private var sourceNode: AVAudioSourceNode?
+    private var hasInputTap: Bool = false
+
+    func install(engine: AVAudioEngine, sourceNode: AVAudioSourceNode, hasInputTap: Bool) {
+        stopAndDetach()
+        lock.lock()
+        self.engine = engine
+        self.sourceNode = sourceNode
+        self.hasInputTap = hasInputTap
+        lock.unlock()
+    }
+
+    func stopAndDetach() {
+        lock.lock()
+        let currentEngine = engine
+        let currentSource = sourceNode
+        let installedTap = hasInputTap
+        engine = nil
+        sourceNode = nil
+        hasInputTap = false
+        lock.unlock()
+
+        guard let currentEngine else { return }
+        if installedTap {
+            currentEngine.inputNode.removeTap(onBus: 0)
+        }
+        currentEngine.stop()
+        if let currentSource {
+            currentEngine.detach(currentSource)
+        }
+    }
+
+    deinit {
+        stopAndDetach()
+    }
+}
+#endif
+
+private final class LoopbackRoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendable {
+    weak var owner: LiveKitVoiceTransport?
+    let isSubscriber: Bool
+
+    init(owner: LiveKitVoiceTransport, isSubscriber: Bool) {
+        self.owner = owner
+        self.isSubscriber = isSubscriber
+    }
+
+    func room(
+        _ room: Room,
+        participant: RemoteParticipant,
+        didSubscribeTrack publication: RemoteTrackPublication
+    ) {
+        guard isSubscriber else { return }
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleLoopbackSubscriberTrackSubscribed(sourceRoom: sourceRoom)
+        }
     }
 }
 

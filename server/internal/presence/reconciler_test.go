@@ -504,3 +504,38 @@ func TestComputeReconcileTimeout(t *testing.T) {
 		t.Fatalf("interval 3s: want 3s, got %v", got)
 	}
 }
+
+func TestReconcilerOnReconciledHook(t *testing.T) {
+	tr := NewTracker()
+	rooms := &stubRoomManager{}
+	var swept atomic.Int32
+
+	rec := NewReconciler(ReconcilerOptions{
+		Tracker:        tr,
+		Rooms:          rooms,
+		ResolveChannel: resolveSample,
+		OnReconciled: func(context.Context) {
+			swept.Add(1)
+		},
+	})
+
+	summary, skipped := rec.RunOnce(context.Background())
+	if skipped || summary.Errors != 0 {
+		t.Fatalf("expected clean pass, got summary=%+v skipped=%v", summary, skipped)
+	}
+	if swept.Load() != 1 {
+		t.Fatalf("expected OnReconciled called once on success, got %d", swept.Load())
+	}
+
+	// Fail closed: skip OnReconciled when LiveKit reconciliation returns errors.
+	rooms.mu.Lock()
+	rooms.listRoomsErr = errors.New("sfu unreachable")
+	rooms.mu.Unlock()
+	summary, skipped = rec.RunOnce(context.Background())
+	if skipped || summary.Errors == 0 {
+		t.Fatalf("expected error pass, got summary=%+v skipped=%v", summary, skipped)
+	}
+	if swept.Load() != 1 {
+		t.Fatalf("expected OnReconciled skipped on error pass, got %d", swept.Load())
+	}
+}

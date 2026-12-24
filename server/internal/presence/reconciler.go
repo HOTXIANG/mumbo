@@ -31,6 +31,9 @@ type ReconcilerOptions struct {
 	Timeout        time.Duration
 	Metrics        ReconcileMetrics
 	Logger         *slog.Logger
+	// OnReconciled, when set, runs after each error-free reconciliation pass
+	// (for example, to sweep orphaned empty temporary channels).
+	OnReconciled func(ctx context.Context)
 }
 
 // Reconciler periodically reconciles live LiveKit room state into a presence
@@ -44,6 +47,7 @@ type Reconciler struct {
 	timeout        time.Duration
 	metrics        ReconcileMetrics
 	logger         *slog.Logger
+	onReconciled   func(ctx context.Context)
 	running        atomic.Bool
 }
 
@@ -69,6 +73,7 @@ func NewReconciler(opts ReconcilerOptions) *Reconciler {
 		timeout:        timeout,
 		metrics:        opts.Metrics,
 		logger:         logger,
+		onReconciled:   opts.OnReconciled,
 	}
 }
 
@@ -138,6 +143,9 @@ func (r *Reconciler) RunOnce(ctx context.Context) (ReconcileSummary, bool) {
 			"updated", summary.Updated,
 			"duration_ms", duration.Milliseconds(),
 		)
+	}
+	if summary.Errors == 0 && r.onReconciled != nil && ctx.Err() == nil {
+		r.onReconciled(runCtx)
 	}
 	return summary, false
 }

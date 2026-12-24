@@ -1342,3 +1342,225 @@ public final class MumboLockFreePCMRingBuffer: @unchecked Sendable {
         return count
     }
 }
+
+// MARK: - Lock-Free SPSC Local Loopback Monitor Ring Buffer
+
+/// Strictly lock-free, zero-allocation, zero-ObjC single-producer / single-consumer
+/// planar Float32 ring buffer for local post-DSP / post-VAD-gate audio loopback monitoring.
+///
+/// Safety & real-time guarantees:
+/// - Single producer (capture callback) advances `writeIndex` with `storeRelease`.
+/// - Single consumer (render callback) advances `readIndex` with `storeRelease`.
+/// - Fixed power-of-two capacity allocated once at `init` and released in `deinit`.
+/// - Non-finite input samples (`NaN`, `±Infinity`) are sanitized to `0.0`.
+/// - Preserves strict SPSC ownership of `readIndex`: on overflow, writes are capped to
+///   available free space (`capacityFrames - used`) and dropped frame count is incremented.
+public final class MumboLockFreeMonitorRingBuffer: @unchecked Sendable {
+    public let capacityFrames: Int
+    public let maxChannels: Int
+
+    private let indexMask: UInt64
+    private let storage: UnsafeMutablePointer<UnsafeMutablePointer<Float>>
+    private let writeIndex = MumboAtomicU64(0)
+    private let readIndex = MumboAtomicU64(0)
+    private let activeChannels = MumboAtomicU32(1)
+    private let latestRMSBits = MumboAtomicU32(Float(0.0).bitPattern)
+    private let latestPeakBits = MumboAtomicU32(Float(0.0).bitPattern)
+    private let droppedFrameCount = MumboAtomicU64(0)
+
+    /// Creates a ring buffer whose frame capacity is rounded up to a power of two.
+    public init(capacityFrames: Int = 16_384, maxChannels: Int = 2) {
+        let clampedChannels = max(1, min(MumboAudioDSPHelpers.maxSupportedChannels, maxChannels))
+        let requested = max(256, capacityFrames)
+        var pow2 = 1
+        while pow2 < requested && pow2 < (1 << 20) {
+            pow2 <<= 1
+        }
+        self.capacityFrames = pow2
+        self.maxChannels = clampedChannels
+        self.indexMask = UInt64(pow2 - 1)
+
+        self.storage = .allocate(capacity: clampedChannels)
+        for ch in 0..<clampedChannels {
+            let channelBuffer = UnsafeMutablePointer<Float>.allocate(capacity: pow2)
+            channelBuffer.initialize(repeating: 0.0, count: pow2)
+            self.storage.advanced(by: ch).initialize(to: channelBuffer)
+        }
+    }
+
+    deinit {
+        for ch in 0..<maxChannels {
+            storage[ch].deinitialize(count: capacityFrames)
+            storage[ch].deallocate()
+        }
+        storage.deinitialize(count: maxChannels)
+        storage.deallocate()
+    }
+
+    /// Number of unread frames currently queued in the buffer (approximate across threads).
+    public var availableFramesToRead: Int {
+        let w = writeIndex.loadAcquire()
+        let r = readIndex.loadAcquire()
+        guard w >= r else { return 0 }
+        return Int(min(UInt64(capacityFrames), w - r))
+    }
+
+    /// Total frames dropped due to buffer overflow since last `reset()`.
+    public var totalDroppedFrames: UInt64 {
+        droppedFrameCount.loadRelaxed()
+    }
+
+    /// Latest normalized RMS/peak levels observed on the producer side (lock-free).
+    public func meterLevels() -> (rms: Float, peak: Float) {
+        let rms = Float(bitPattern: latestRMSBits.loadRelaxed())
+        let peak = Float(bitPattern: latestPeakBits.loadRelaxed())
+        return (
+            rms.isFinite ? max(0.0, min(1.0, rms)) : 0.0,
+            peak.isFinite ? max(0.0, min(1.0, peak)) : 0.0
+        )
+    }
+
+    /// Clears queued audio and telemetry levels. Safe to call when producer/consumer are paused
+    /// or transitioning between loopback sessions.
+    public func reset() {
+        let w = writeIndex.loadAcquire()
+        readIndex.storeRelease(w)
+        latestRMSBits.storeRelaxed(Float(0.0).bitPattern)
+        latestPeakBits.storeRelaxed(Float(0.0).bitPattern)
+        droppedFrameCount.storeRelaxed(0)
+    }
+
+    /// Real-time producer API: copies normalized non-interleaved Float32 frames into the ring buffer.
+    /// Zero locks, zero allocations, zero Objective-C messaging.
+    ///
+    /// - Parameters:
+    ///   - channels: Source planar channel buffer pointers.
+    ///   - channelCount: Number of valid channels in `channels`.
+    ///   - frameCount: Number of frames per channel to write.
+    ///   - sampleScale: Scale converting raw samples into normalized `[-1.0, 1.0]`
+    ///     (use `MumboAudioDSPHelpers.int16ToUnit` for LiveKit's Int16-scaled Float32 buffers).
+    /// - Returns: Number of frames written (`0...frameCount`).
+    @discardableResult
+    public func write(
+        channels: UnsafePointer<UnsafeMutablePointer<Float>>,
+        channelCount: Int,
+        frameCount: Int,
+        sampleScale: Float = 1.0
+    ) -> Int {
+        guard channelCount > 0, frameCount > 0 else { return 0 }
+        let safeScale: Float = (sampleScale.isFinite && sampleScale > 0) ? sampleScale : 0.0
+        let copyChannels = min(channelCount, maxChannels)
+
+        let w = writeIndex.loadRelaxed()
+        let r = readIndex.loadAcquire()
+        let used = w >= r ? min(UInt64(capacityFrames), w - r) : 0
+        let free = UInt64(capacityFrames) - used
+        let requested = UInt64(frameCount)
+        let toWrite = Int(min(requested, free))
+
+        if requested > free {
+            let dropped = droppedFrameCount.loadRelaxed() &+ (requested - free)
+            droppedFrameCount.storeRelaxed(dropped)
+        }
+        guard toWrite > 0 else {
+            return 0
+        }
+
+        let startOffset = Int(w & indexMask)
+        let firstPart = min(toWrite, capacityFrames - startOffset)
+        let secondPart = toWrite - firstPart
+
+        var sumSquares: Double = 0.0
+        var peak: Float = 0.0
+
+        for ch in 0..<copyChannels {
+            let src = channels[ch]
+            let dst = storage[ch]
+            for i in 0..<firstPart {
+                let sample = MumboAudioDSPHelpers.sanitizeUnitSample(src[i] * safeScale)
+                dst[startOffset + i] = sample
+                let absVal = abs(sample)
+                if absVal > peak { peak = absVal }
+                sumSquares += Double(sample * sample)
+            }
+            for i in 0..<secondPart {
+                let sample = MumboAudioDSPHelpers.sanitizeUnitSample(src[firstPart + i] * safeScale)
+                dst[i] = sample
+                let absVal = abs(sample)
+                if absVal > peak { peak = absVal }
+                sumSquares += Double(sample * sample)
+            }
+        }
+
+        let totalSamples = Double(max(1, copyChannels * toWrite))
+        let rms = Float((sumSquares / totalSamples).squareRoot())
+        latestRMSBits.storeRelaxed((rms.isFinite ? min(1.0, max(0.0, rms)) : 0.0).bitPattern)
+        latestPeakBits.storeRelaxed((peak.isFinite ? min(1.0, max(0.0, peak)) : 0.0).bitPattern)
+
+        activeChannels.storeRelease(UInt32(copyChannels))
+        writeIndex.storeRelease(w &+ UInt64(toWrite))
+        return toWrite
+    }
+
+    /// Real-time consumer API: reads up to `frameCount` frames into output planar buffers,
+    /// applying `gain` (or outputting silence if `muted == true` while still draining queued frames).
+    /// Any remaining tail frames when fewer than `frameCount` are queued are zero-filled.
+    /// Zero locks, zero allocations, zero Objective-C messaging.
+    ///
+    /// - Returns: Number of frames read from the ring buffer (`0...frameCount`).
+    @discardableResult
+    public func read(
+        into channels: UnsafePointer<UnsafeMutablePointer<Float>>,
+        channelCount: Int,
+        frameCount: Int,
+        gain: Float = 1.0,
+        muted: Bool = false
+    ) -> Int {
+        guard channelCount > 0, frameCount > 0 else { return 0 }
+        let safeGain: Float = (!muted && gain.isFinite && gain > 0) ? min(1.0, gain) : 0.0
+
+        let r = readIndex.loadRelaxed()
+        let w = writeIndex.loadAcquire()
+        let avail = w >= r ? min(UInt64(capacityFrames), w - r) : 0
+        let toRead = Int(min(UInt64(frameCount), avail))
+        let srcChannels = max(1, min(maxChannels, Int(activeChannels.loadAcquire())))
+
+        if toRead > 0 {
+            let startOffset = Int(r & indexMask)
+            let firstPart = min(toRead, capacityFrames - startOffset)
+            let secondPart = toRead - firstPart
+
+            if safeGain <= 0.0 {
+                for ch in 0..<channelCount {
+                    let dst = channels[ch]
+                    for i in 0..<toRead {
+                        dst[i] = 0.0
+                    }
+                }
+            } else {
+                for ch in 0..<channelCount {
+                    let srcIdx = ch < srcChannels ? ch : 0
+                    let src = storage[srcIdx]
+                    let dst = channels[ch]
+                    for i in 0..<firstPart {
+                        dst[i] = MumboAudioDSPHelpers.sanitizeUnitSample(src[startOffset + i] * safeGain)
+                    }
+                    for i in 0..<secondPart {
+                        dst[firstPart + i] = MumboAudioDSPHelpers.sanitizeUnitSample(src[i] * safeGain)
+                    }
+                }
+            }
+            readIndex.storeRelease(r &+ UInt64(toRead))
+        }
+
+        if toRead < frameCount {
+            for ch in 0..<channelCount {
+                let dst = channels[ch]
+                for i in toRead..<frameCount {
+                    dst[i] = 0.0
+                }
+            }
+        }
+        return toRead
+    }
+}

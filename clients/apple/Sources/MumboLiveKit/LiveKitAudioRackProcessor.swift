@@ -149,6 +149,7 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
     public let sidechainBus: MumboSidechainEnvelopeBus?
     public let primaryDucker: MumboSidechainDucker?
     public let secondaryDucker: MumboSidechainDucker?
+    public let localLoopbackRingBuffer: MumboLockFreeMonitorRingBuffer?
     public let audioGate: MumboInStreamAudioGate?
     public let healthTracker: MumboAudioCallbackHealthTracker?
 
@@ -158,6 +159,10 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
     private let channelPointerStorage: UnsafeMutablePointer<UnsafeMutablePointer<Float>>
     private let monitorTapEnabledFlag: UnsafeMutablePointer<Int32>
     private let monitorTapGainBits: UnsafeMutablePointer<Int32>
+    private let localLoopbackEnabledFlag: UnsafeMutablePointer<Int32>
+    private let localLoopbackMutedFlag: UnsafeMutablePointer<Int32>
+    private let localLoopbackGainBits: UnsafeMutablePointer<Int32>
+    private let uplinkPausedFlag: UnsafeMutablePointer<Int32>
     private let sampleRateAtomic: UnsafeMutablePointer<Int32>
     private let channelCountAtomic: UnsafeMutablePointer<Int32>
     private let meterRMSBits: UnsafeMutablePointer<Int32>
@@ -175,6 +180,7 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         sidechainBus: MumboSidechainEnvelopeBus? = nil,
         primaryDucker: MumboSidechainDucker? = nil,
         secondaryDucker: MumboSidechainDucker? = nil,
+        localLoopbackRingBuffer: MumboLockFreeMonitorRingBuffer? = nil,
         audioGate: MumboInStreamAudioGate? = nil,
         healthTracker: MumboAudioCallbackHealthTracker? = nil
     ) {
@@ -186,6 +192,7 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         self.sidechainBus = sidechainBus
         self.primaryDucker = primaryDucker
         self.secondaryDucker = secondaryDucker
+        self.localLoopbackRingBuffer = localLoopbackRingBuffer
         self.audioGate = audioGate
         self.healthTracker = healthTracker
         self.isInputTrack = (trackKey == MumboTrackKey.input.rawKey)
@@ -203,6 +210,14 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         monitorTapEnabledFlag.initialize(to: 0)
         monitorTapGainBits = .allocate(capacity: 1)
         monitorTapGainBits.initialize(to: Int32(bitPattern: Float(1.0).bitPattern))
+        localLoopbackEnabledFlag = .allocate(capacity: 1)
+        localLoopbackEnabledFlag.initialize(to: 0)
+        localLoopbackMutedFlag = .allocate(capacity: 1)
+        localLoopbackMutedFlag.initialize(to: 0)
+        localLoopbackGainBits = .allocate(capacity: 1)
+        localLoopbackGainBits.initialize(to: Int32(bitPattern: Float(MumboLoopbackDefaults.defaultGain).bitPattern))
+        uplinkPausedFlag = .allocate(capacity: 1)
+        uplinkPausedFlag.initialize(to: 0)
         sampleRateAtomic = .allocate(capacity: 1)
         sampleRateAtomic.initialize(to: 48_000)
         channelCountAtomic = .allocate(capacity: 1)
@@ -230,6 +245,14 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         monitorTapEnabledFlag.deallocate()
         monitorTapGainBits.deinitialize(count: 1)
         monitorTapGainBits.deallocate()
+        localLoopbackEnabledFlag.deinitialize(count: 1)
+        localLoopbackEnabledFlag.deallocate()
+        localLoopbackMutedFlag.deinitialize(count: 1)
+        localLoopbackMutedFlag.deallocate()
+        localLoopbackGainBits.deinitialize(count: 1)
+        localLoopbackGainBits.deallocate()
+        uplinkPausedFlag.deinitialize(count: 1)
+        uplinkPausedFlag.deallocate()
         sampleRateAtomic.deinitialize(count: 1)
         sampleRateAtomic.deallocate()
         channelCountAtomic.deinitialize(count: 1)
@@ -289,6 +312,28 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
     public func setMonitorTap(enabled: Bool, gain: Float) {
         MumboLockFreeAtomics.storeBool(enabled, to: monitorTapEnabledFlag)
         MumboLockFreeAtomics.storeFloat(MumboAudioRackConfig.sanitizeSendGain(gain), to: monitorTapGainBits)
+    }
+
+    /// Configures lock-free post-DSP / post-VAD-gate local loopback tapping off the audio thread.
+    /// Note: does NOT call `localLoopbackRingBuffer.reset()` here because an active consumer
+    /// render thread may still be reading; callers must stop the consumer engine before resetting.
+    public func setLocalLoopback(enabled: Bool, gain: Float, muted: Bool) {
+        MumboLockFreeAtomics.storeFloat(Float(MumboLoopbackDefaults.clampGain(Double(gain))), to: localLoopbackGainBits)
+        MumboLockFreeAtomics.storeBool(muted, to: localLoopbackMutedFlag)
+        MumboLockFreeAtomics.storeBool(enabled, to: localLoopbackEnabledFlag)
+    }
+
+    public func setLocalLoopbackGain(_ gain: Float) {
+        MumboLockFreeAtomics.storeFloat(Float(MumboLoopbackDefaults.clampGain(Double(gain))), to: localLoopbackGainBits)
+    }
+
+    public func setLocalLoopbackMuted(_ muted: Bool) {
+        MumboLockFreeAtomics.storeBool(muted, to: localLoopbackMutedFlag)
+    }
+
+    /// Pauses or resumes normal channel uplink in place (zeroes capture buffer AFTER monitor tap).
+    public func setUplinkPaused(_ paused: Bool) {
+        MumboLockFreeAtomics.storeBool(paused, to: uplinkPausedFlag)
     }
 
     public func audioProcessingInitialize(sampleRate sampleRateHz: Int, channels: Int) {
@@ -404,6 +449,20 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
             }
         }
 
+        // Lock-free post-DSP / post-VAD-gate tap into local loopback ring buffer.
+        // Zero locks, zero allocations, zero Objective-C message sends.
+        if isInputTrack,
+           let ringBuffer = localLoopbackRingBuffer,
+           MumboLockFreeAtomics.loadBool(localLoopbackEnabledFlag),
+           !MumboLockFreeAtomics.loadBool(localLoopbackMutedFlag) {
+            ringBuffer.write(
+                channels: channelPointerStorage,
+                channelCount: safeChannels,
+                frameCount: frames,
+                sampleScale: MumboAudioDSPHelpers.int16ToUnit
+            )
+        }
+
         if let monitorTapChain, MumboLockFreeAtomics.loadBool(monitorTapEnabledFlag) {
             let gain = MumboLockFreeAtomics.loadFloat(monitorTapGainBits)
             monitorTapChain.processToMonitorScratch(
@@ -413,6 +472,17 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
                 sendGain: gain,
                 monitorRingBuffer: monitorRingBuffer
             )
+        }
+
+        // Normal channel uplink safety guardrail: when local/server loopback is active,
+        // zero the capture buffer AFTER tapping so zero audio leaks to the public channel.
+        if isInputTrack, MumboLockFreeAtomics.loadBool(uplinkPausedFlag) {
+            for ch in 0..<safeChannels {
+                let buf = channelPointerStorage[ch]
+                for i in 0..<frames {
+                    buf[i] = 0.0
+                }
+            }
         }
     }
 
@@ -437,6 +507,7 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
     public let masterBus2Ducker = MumboSidechainDucker(config: .disabled)
     public let sidetoneRingBuffer = MumboLockFreePCMRingBuffer(maxChannels: 2, capacityFrames: 16_384)
     public let inputGate = MumboInStreamAudioGate(mode: .vad)
+    public let localLoopbackRingBuffer = MumboLockFreeMonitorRingBuffer(capacityFrames: 16_384, maxChannels: 2)
     public let healthTracker = MumboAudioCallbackHealthTracker()
 
     /// Backwards-compatible alias for the primary master bus (`masterBus1`).
@@ -449,6 +520,7 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         monitorTapChain: sidetoneChain,
         monitorRingBuffer: sidetoneRingBuffer,
         sidechainBus: sidechainBus,
+        localLoopbackRingBuffer: localLoopbackRingBuffer,
         audioGate: inputGate,
         healthTracker: healthTracker
     )
@@ -632,6 +704,28 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         reclaimRetiredSnapshots()
     }
 
+    public func setLocalLoopback(enabled: Bool, gain: Float, muted: Bool) {
+        inputProcessor.setLocalLoopback(enabled: enabled, gain: gain, muted: muted)
+    }
+
+    public func setLocalLoopbackGain(_ gain: Float) {
+        inputProcessor.setLocalLoopbackGain(gain)
+    }
+
+    public func setLocalLoopbackMuted(_ muted: Bool) {
+        inputProcessor.setLocalLoopbackMuted(muted)
+    }
+
+    public func setUplinkPaused(_ paused: Bool) {
+        inputProcessor.setUplinkPaused(paused)
+    }
+
+    /// Resets the shared local loopback ring buffer. Call ONLY after both producer tap
+    /// and consumer `AVAudioEngine` render node are stopped to preserve strict SPSC safety.
+    public func resetLocalLoopbackRingBufferWhenIdle() {
+        localLoopbackRingBuffer.reset()
+    }
+
     public func clearAllChains() {
         inputChain.clear()
         sidetoneChain.clear()
@@ -642,6 +736,8 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         masterBus2Ducker.setEnabled(false, sendGain: 0.0)
         sidechainBus.reset()
         sidetonePlayer.stop()
+        inputProcessor.setLocalLoopback(enabled: false, gain: 0.0, muted: true)
+        inputProcessor.setUplinkPaused(false)
     }
 
     /// Drains atomic auto-bypass notifications across all 4 chains off the audio thread.
