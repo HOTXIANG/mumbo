@@ -76,7 +76,7 @@ public final class MumboSessionController {
     private var recoveryMachine: MumboConnectionRecoveryMachine
     private var networkPathGate = MumboNetworkPathRecoveryGate(minTriggerIntervalSeconds: 1.0)
     private let nowProvider: @Sendable () -> Date
-    private let sleepProvider: @Sendable (Duration) async throws -> Void
+    private let sleepProvider: (@Sendable (Duration) async throws -> Void)?
     private let jitterProvider: @Sendable () -> Double
     private let tokenRefreshProvider: (@Sendable (MumboAPIClient, String, JoinTokenRequest) async throws -> JoinTokenResponse)?
     private var cachedJoinToken: JoinTokenResponse?
@@ -97,7 +97,7 @@ public final class MumboSessionController {
         channels: [MumboChannel] = [],
         reconnectPolicy: MumboReconnectPolicy = .longDisconnect,
         nowProvider: @escaping @Sendable () -> Date = { Date() },
-        sleepProvider: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        sleepProvider: (@Sendable (Duration) async throws -> Void)? = nil,
         jitterProvider: @escaping @Sendable () -> Double = { Double.random(in: 0.0...1.0) },
         tokenRefreshProvider: (@Sendable (MumboAPIClient, String, JoinTokenRequest) async throws -> JoinTokenResponse)? = nil
     ) {
@@ -422,12 +422,19 @@ public final class MumboSessionController {
         _ = generations.nextMediaAttempt()
         _ = generations.nextControlStream()
         _ = generations.nextReconnect()
-        cancelRecoveryTasks()
+        let pendingReconnect = reconnectTask
+        let pendingRefresh = tokenRefreshTask
+        reconnectTask = nil
+        tokenRefreshTask = nil
+        pendingReconnect?.cancel()
+        pendingRefresh?.cancel()
         _ = recoveryMachine.cancelByUser()
         cachedJoinToken = nil
         restoreTarget = nil
         mediaPlaneState = .disconnected
         await transport.disconnect()
+        await pendingReconnect?.value
+        await pendingRefresh?.value
         recordEvent(type: "disconnected", summary: "voice transport disconnected")
     }
 
@@ -652,7 +659,11 @@ public final class MumboSessionController {
             reconnectTask = Task { @MainActor [weak self] in
                 if sleepMs > 0 {
                     do {
-                        try await sleepProvider(.milliseconds(sleepMs))
+                        if let sleepProvider {
+                            try await sleepProvider(.milliseconds(sleepMs))
+                        } else {
+                            try await Task.sleep(for: .milliseconds(sleepMs))
+                        }
                     } catch {
                         return
                     }
@@ -966,7 +977,11 @@ public final class MumboSessionController {
         tokenRefreshTask = Task { @MainActor [weak self] in
             if delayMs > 0 {
                 do {
-                    try await sleepProvider(.milliseconds(delayMs))
+                    if let sleepProvider {
+                        try await sleepProvider(.milliseconds(delayMs))
+                    } else {
+                        try await Task.sleep(for: .milliseconds(delayMs))
+                    }
                 } catch {
                     return
                 }

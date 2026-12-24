@@ -384,7 +384,12 @@ final class ConnectionRecoveryTests: XCTestCase {
 // MARK: - Dual-Plane State Machine, Generations, Cooling Ladder & JWT Refresh Tests
 
 private final class DualPlaneStubURLProtocol: URLProtocol, @unchecked Sendable {
-    static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+    private static let handlerLock = NSLock()
+    private static var storedHandler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+    static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))? {
+        get { handlerLock.withLock { storedHandler } }
+        set { handlerLock.withLock { storedHandler = newValue } }
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -750,6 +755,7 @@ final class DualPlaneConnectionRecoveryTests: XCTestCase {
         for ev in controller.eventLog {
             XCTAssertFalse(ev.summary.contains("jwt-secret-placeholder-12345"))
         }
+        await controller.disconnect()
     }
 
     @MainActor
@@ -774,6 +780,7 @@ final class DualPlaneConnectionRecoveryTests: XCTestCase {
         XCTAssertEqual(controller.mediaPlaneState, .connected)
         XCTAssertEqual(transport.connectCallCount, connectsBefore)
         XCTAssertEqual(transport.disconnectCallCount, disconnectsBefore)
+        await controller.disconnect()
     }
 
     @MainActor
@@ -824,6 +831,7 @@ final class DualPlaneConnectionRecoveryTests: XCTestCase {
         XCTAssertEqual(transport.lastJoinToken?.token, "fresh-jwt-after-expiry-999")
         XCTAssertTrue(transport.isMuted, "Must preserve user's muted intent across reconnect")
         XCTAssertFalse(controller.stateSnapshotJSON().prettyJSONString().contains("fresh-jwt-after-expiry-999"))
+        await controller.disconnect()
     }
 
     @MainActor
@@ -854,6 +862,7 @@ final class DualPlaneConnectionRecoveryTests: XCTestCase {
             XCTAssertEqual(notices.last?.1, .error)
             XCTAssertEqual(notices.last?.2, true)
         }
+        await controller.disconnect()
     }
 
     @MainActor
@@ -897,6 +906,7 @@ final class DualPlaneConnectionRecoveryTests: XCTestCase {
         XCTAssertEqual(controller.selectedChannelID, "root")
         XCTAssertEqual(controller.mediaPlaneState, .connected)
         XCTAssertTrue(controller.lastNotice?.contains("root") ?? false)
+        await controller.disconnect()
     }
 
     @MainActor
@@ -946,6 +956,9 @@ final class DualPlaneConnectionRecoveryTests: XCTestCase {
         controller.handleNetworkPathChanged(isAvailable: true)
         XCTAssertEqual(controller.mediaPlaneState, .connected)
         XCTAssertEqual(transport.disconnectCallCount, disconnectsBefore)
+        refreshEntered.continuation.finish()
+        releaseStaleRefresh.continuation.finish()
+        await controller.disconnect()
     }
 
     @MainActor
@@ -1068,11 +1081,18 @@ final class DualPlaneConnectionRecoveryTests: XCTestCase {
         }
         XCTAssertNotNil(controller.restoreTarget)
         XCTAssertTrue(sleeps.contains(.milliseconds(5000)))
+        await controller.disconnect()
     }
 
     @MainActor
     func testChannelFull403DoesNotFallBackToRoot() async throws {
-        var requestedPaths: [String] = []
+        final class PathRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var paths: [String] = []
+            func append(_ path: String) { lock.withLock { paths.append(path) } }
+            func containsSubstring(_ sub: String) -> Bool { lock.withLock { paths.contains { $0.contains(sub) } } }
+        }
+        let requestedPaths = PathRecorder()
         DualPlaneStubURLProtocol.handler = { [self] request in
             requestedPaths.append(request.url!.path)
             let err = #"{"error":{"code":"channel_full","message":"channel is full"}}"#
@@ -1098,8 +1118,9 @@ final class DualPlaneConnectionRecoveryTests: XCTestCase {
 
         XCTAssertEqual(controller.mediaPlaneState, .disconnected)
         XCTAssertEqual(controller.lastNotice, MumboDisconnectReason.channelFull.userFacingMessage)
-        XCTAssertFalse(requestedPaths.contains(where: { $0.contains("/root/") }), "403 channel_full must not fall back to root")
+        XCTAssertFalse(requestedPaths.containsSubstring("/root/"), "403 channel_full must not fall back to root")
         XCTAssertNil(controller.restoreTarget)
+        await controller.disconnect()
     }
 
     @MainActor
@@ -1159,5 +1180,6 @@ final class DualPlaneConnectionRecoveryTests: XCTestCase {
         XCTAssertEqual(store.mediaPlaneState, .connected)
         XCTAssertTrue(store.isVoiceActive)
         XCTAssertEqual(store.activeChannelID, "root")
+        await store.disconnectFromServer()
     }
 }
