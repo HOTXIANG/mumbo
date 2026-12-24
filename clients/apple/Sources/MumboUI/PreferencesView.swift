@@ -1,0 +1,196 @@
+import MumboCore
+import SwiftUI
+
+public extension MumboColorSchemeOption {
+    var preferredColorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
+/// Unified Preferences view (Audio, Audio Rack, Appearance, About).
+public struct PreferencesView: View {
+    @ObservedObject var store: MumboSessionStore
+    @ObservedObject var preferences: MumboPreferencesStore
+    @ObservedObject var rackManager: AudioPluginRackManager
+
+    @State private var showingMixer = false
+
+    public init(
+        store: MumboSessionStore,
+        preferences: MumboPreferencesStore,
+        rackManager: AudioPluginRackManager
+    ) {
+        self.store = store
+        self.preferences = preferences
+        self.rackManager = rackManager
+    }
+
+    public var body: some View {
+        TabView {
+            audioTab
+                .tabItem { Label("Audio", systemImage: "waveform") }
+
+            rackTab
+                .tabItem { Label("Audio Rack", systemImage: "slider.horizontal.3") }
+
+            appearanceTab
+                .tabItem { Label("Appearance", systemImage: "paintbrush") }
+
+            aboutTab
+                .tabItem { Label("About", systemImage: "info.circle") }
+        }
+        #if os(macOS)
+        .frame(minWidth: 500, minHeight: 420)
+        #endif
+        .sheet(isPresented: $showingMixer) {
+            AudioPluginMixerView(rackManager: rackManager, store: store)
+        }
+    }
+
+    private var audioTab: some View {
+        Form {
+            Section("Microphone Meter") {
+                AudioBarView(
+                    level: store.localAudioLevel,
+                    lower: preferences.vadLowerThreshold,
+                    upper: preferences.vadUpperThreshold,
+                    height: 20
+                )
+                HStack {
+                    Text("Silence Below")
+                        .font(.caption)
+                    Slider(value: $preferences.vadLowerThreshold, in: 0.0...0.8)
+                    Text("\(Int((preferences.vadLowerThreshold * 100).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .frame(width: 36, alignment: .trailing)
+                }
+                HStack {
+                    Text("Speech Above")
+                        .font(.caption)
+                    Slider(value: $preferences.vadUpperThreshold, in: 0.05...1.0)
+                    Text("\(Int((preferences.vadUpperThreshold * 100).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .frame(width: 36, alignment: .trailing)
+                }
+            }
+
+            Section("Transmit Mode") {
+                Picker("Mode", selection: $preferences.transmitMode) {
+                    Text("Voice Activity").tag(MumboTransmitMode.vad)
+                    Text("Push to Talk").tag(MumboTransmitMode.ptt)
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: preferences.transmitMode) { _, mode in
+                    store.transmitMode = mode
+                }
+
+                if preferences.transmitMode == .ptt {
+                    Picker("PTT Hotkey", selection: $preferences.pttHotkeyCode) {
+                        ForEach(MumboPTTHotkeyOption.allCases) { option in
+                            Text(option.displayName).tag(option.rawValue)
+                        }
+                    }
+
+                    Toggle("Show Floating PTT Button", isOn: $preferences.showPTTButton)
+                        .onChange(of: preferences.showPTTButton) { _, show in
+                            store.showPTTButton = show
+                        }
+                }
+            }
+
+            Section("Voice Processing") {
+                Toggle("Echo Cancellation / Noise Suppression", isOn: $preferences.voiceProcessingEnabled)
+            }
+        }
+        #if os(macOS)
+        .formStyle(.grouped)
+        #endif
+    }
+
+    private var rackTab: some View {
+        Form {
+            Section("Status") {
+                LabeledContent("Safe Mode") {
+                    Text(rackManager.isSafeModeActive ? "Active (Bypassed)" : "Off")
+                        .foregroundStyle(rackManager.isSafeModeActive ? .orange : .green)
+                }
+                LabeledContent("Input Plugins") {
+                    Text("\(rackManager.plugins(for: MumboTrackKey.input.rawKey).count)")
+                }
+                LabeledContent("Master Bus Plugins") {
+                    Text("\(rackManager.plugins(for: MumboTrackKey.masterBus.rawKey).count)")
+                }
+                LabeledContent("Saved Presets") {
+                    Text("\(rackManager.presets.count)")
+                }
+            }
+
+            Section("Plugin Host") {
+                Picker("Target Buffer Size", selection: $preferences.pluginHostBufferFrames) {
+                    Text("240 frames (5 ms)").tag(240)
+                    Text("480 frames (10 ms)").tag(480)
+                    Text("960 frames (20 ms)").tag(960)
+                    Text("1024 frames").tag(1024)
+                }
+
+                Button {
+                    showingMixer = true
+                } label: {
+                    Label("Open Audio Plugin Mixer…", systemImage: "slider.horizontal.3")
+                }
+
+                if rackManager.isSafeModeActive {
+                    Button("Exit Safe Mode") {
+                        Task { await rackManager.exitSafeMode() }
+                    }
+                }
+            }
+        }
+        #if os(macOS)
+        .formStyle(.grouped)
+        #endif
+    }
+
+    private var appearanceTab: some View {
+        Form {
+            Section("Theme") {
+                Picker("Color Scheme", selection: $preferences.colorSchemeOption) {
+                    ForEach(MumboColorSchemeOption.allCases) { option in
+                        Text(option.displayName).tag(option)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+        }
+        #if os(macOS)
+        .formStyle(.grouped)
+        #endif
+    }
+
+    private var aboutTab: some View {
+        VStack(spacing: 16) {
+            MumboLogoView(size: 84)
+            Text("Mumbo")
+                .font(.title.bold())
+            Text("Native SwiftUI voice client powered by LiveKit")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+
+            VStack(spacing: 6) {
+                Text("Licensed under Apache-2.0")
+                    .font(.caption.weight(.medium))
+                Text("UI & DAW Rack inspired by NeoMumble · Media transport by LiveKit Swift SDK")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(.top, 8)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
