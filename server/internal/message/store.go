@@ -33,6 +33,8 @@ const (
 	MaxReplyToIDLength = 128
 	// MaxTreeBroadcastChannels bounds tree broadcast fan-out to prevent amplification attacks.
 	MaxTreeBroadcastChannels = 64
+	// MaxAttachmentsPerMessage caps how many attachment IDs a single message may reference.
+	MaxAttachmentsPerMessage = 10
 
 	snapshotSchemaVersion = 1
 )
@@ -102,6 +104,7 @@ type Message struct {
 	Format            Format    `json:"format"`
 	ReplyToID         string    `json:"reply_to_id,omitempty"`
 	TreeRootID        string    `json:"tree_root_id,omitempty"`
+	AttachmentIDs     []string  `json:"attachment_ids,omitempty"`
 	CreatedAt         time.Time `json:"created_at"`
 }
 
@@ -117,6 +120,7 @@ type CreateInput struct {
 	Format            Format
 	ReplyToID         string
 	TreeRootID        string
+	AttachmentIDs     []string
 }
 
 // TreeBroadcastInput describes parameters for broadcasting a message to a channel
@@ -130,6 +134,7 @@ type TreeBroadcastInput struct {
 	Body              string
 	Format            Format
 	ReplyToID         string
+	AttachmentIDs     []string
 }
 
 // ListOptions configures cursor-based message history pagination.
@@ -294,6 +299,32 @@ func validateOptionalID(name, raw string) (string, error) {
 		return "", fmt.Errorf("%w: %s exceeds maximum length of %d", ErrInvalidInput, name, MaxReplyToIDLength)
 	}
 	return trimmed, nil
+}
+
+func validateAttachmentIDs(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > MaxAttachmentsPerMessage {
+		return nil, fmt.Errorf("%w: attachment_ids exceeds maximum of %d", ErrInvalidInput, MaxAttachmentsPerMessage)
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		id, err := validateOptionalID("attachment_id", item)
+		if err != nil {
+			return nil, err
+		}
+		if id == "" {
+			return nil, fmt.Errorf("%w: attachment_ids must not contain empty values", ErrInvalidInput)
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out, nil
 }
 
 func containsControl(s string) bool {
@@ -548,9 +579,16 @@ func (s *MemoryStore) Create(in CreateInput) (Message, bool, error) {
 	if err != nil {
 		return Message{}, false, err
 	}
-	body, err := SanitizeAndValidateBody(in.Body)
+	attachmentIDs, err := validateAttachmentIDs(in.AttachmentIDs)
 	if err != nil {
 		return Message{}, false, err
+	}
+	var body string
+	if strings.TrimSpace(in.Body) != "" || len(attachmentIDs) == 0 {
+		body, err = SanitizeAndValidateBody(in.Body)
+		if err != nil {
+			return Message{}, false, err
+		}
 	}
 	replyToID, err := validateOptionalID("reply_to_id", in.ReplyToID)
 	if err != nil {
@@ -602,6 +640,7 @@ func (s *MemoryStore) Create(in CreateInput) (Message, bool, error) {
 		Body:              body,
 		Format:            format,
 		ReplyToID:         replyToID,
+		AttachmentIDs:     attachmentIDs,
 		CreatedAt:         s.now(),
 	}
 
@@ -644,9 +683,16 @@ func (s *MemoryStore) CreateTreeBroadcast(in TreeBroadcastInput) ([]Message, boo
 	if err != nil {
 		return nil, false, err
 	}
-	body, err := SanitizeAndValidateBody(in.Body)
+	attachmentIDs, err := validateAttachmentIDs(in.AttachmentIDs)
 	if err != nil {
 		return nil, false, err
+	}
+	var body string
+	if strings.TrimSpace(in.Body) != "" || len(attachmentIDs) == 0 {
+		body, err = SanitizeAndValidateBody(in.Body)
+		if err != nil {
+			return nil, false, err
+		}
 	}
 	replyToID, err := validateOptionalID("reply_to_id", in.ReplyToID)
 	if err != nil {
@@ -716,6 +762,7 @@ func (s *MemoryStore) CreateTreeBroadcast(in TreeBroadcastInput) ([]Message, boo
 			Format:            format,
 			ReplyToID:         replyToID,
 			TreeRootID:        rootID,
+			AttachmentIDs:     attachmentIDs,
 			CreatedAt:         now,
 		}
 		s.messages = append(s.messages, msg)
