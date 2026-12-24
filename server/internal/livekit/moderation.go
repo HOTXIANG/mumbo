@@ -187,7 +187,7 @@ func (m *TwirpRoomManager) MoveParticipant(ctx context.Context, roomName, identi
 		if isTwirpCode(err, twirp.NotFound) {
 			return fmt.Errorf("%w: %w", ErrParticipantNotFound, err)
 		}
-		if isTwirpCode(err, twirp.Unimplemented) {
+		if isUnsupportedRPCError(err) {
 			return fmt.Errorf("%w: %w", ErrUnsupportedRPC, err)
 		}
 		return err

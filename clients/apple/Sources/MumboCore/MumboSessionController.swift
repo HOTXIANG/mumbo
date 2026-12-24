@@ -60,6 +60,11 @@ public final class MumboSessionController {
         self.transport = transport
         self.channels = channels
         self.isoFormatter = ISO8601DateFormatter()
+        let existingSwitchHandler = transport.onChannelSwitchRequested
+        transport.onChannelSwitchRequested = { [weak self] command in
+            existingSwitchHandler?(command)
+            self?.handleChannelSwitch(command)
+        }
         recordEvent(type: "session_initialized", summary: "MumboSessionController ready")
     }
 
@@ -155,6 +160,27 @@ public final class MumboSessionController {
     public func disconnect() async {
         await transport.disconnect()
         recordEvent(type: "disconnected", summary: "voice transport disconnected")
+    }
+
+    /// Updates active channel state and emits a redacted debug event when the
+    /// transport accepts a server-originated `mumbo.channel.switch` RPC command.
+    public func handleChannelSwitch(_ command: ChannelSwitchCommand) {
+        selectedChannelID = command.targetChannelID
+        // Never record the raw JWT token in debug events or logs.
+        var data: [String: JSONValue] = [
+            "request_id": .string(command.requestID),
+            "source_room": .string(command.sourceRoom),
+            "target_channel_id": .string(command.targetChannelID),
+            "target_room_name": .string(command.targetRoomName)
+        ]
+        if let reason = command.reason, !reason.isEmpty {
+            data["reason"] = .string(reason)
+        }
+        recordEvent(
+            type: "channel_switch_requested",
+            summary: command.targetRoomName,
+            data: data
+        )
     }
 
     public func setMuted(_ muted: Bool) async throws {

@@ -138,6 +138,8 @@ type adminModerationResponse struct {
 	MutedTrackSIDs       []string `json:"muted_track_sids,omitempty"`
 	TargetChannelID      string   `json:"target_channel_id,omitempty"`
 	DestinationRoom      string   `json:"destination_room,omitempty"`
+	MoveMode             string   `json:"move_mode,omitempty"`
+	RequestID            string   `json:"request_id,omitempty"`
 }
 
 func (s *Server) handleAdminListRooms(w http.ResponseWriter, r *http.Request) {
@@ -652,6 +654,10 @@ func (s *Server) handleAdminMoveParticipant(w http.ResponseWriter, r *http.Reque
 	ctx, cancel := context.WithTimeout(r.Context(), roomCallTimeout)
 	defer cancel()
 	if err := s.rooms.MoveParticipant(ctx, roomName, identity, target.RoomName()); err != nil {
+		if errors.Is(err, livekit.ErrUnsupportedRPC) {
+			s.moveParticipantViaRPC(w, r, roomName, identity, target, reason)
+			return
+		}
 		writeLiveKitModerationError(w, s.logger, "move", roomName, identity, err)
 		return
 	}
@@ -668,6 +674,7 @@ func (s *Server) handleAdminMoveParticipant(w http.ResponseWriter, r *http.Reque
 		Metadata: map[string]any{
 			"target_channel_id": target.ID,
 			"destination_room":  target.RoomName(),
+			"move_mode":         livekit.MoveModeSFU,
 		},
 	})
 	writeJSON(w, http.StatusOK, adminModerationResponse{
@@ -678,6 +685,7 @@ func (s *Server) handleAdminMoveParticipant(w http.ResponseWriter, r *http.Reque
 		OK:              true,
 		TargetChannelID: target.ID,
 		DestinationRoom: target.RoomName(),
+		MoveMode:        livekit.MoveModeSFU,
 	})
 }
 
