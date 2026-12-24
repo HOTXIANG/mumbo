@@ -42,6 +42,7 @@ type Server struct {
 	ingress              livekit.IngressManager
 	agents               livekit.AgentDispatcher
 	presence             *presence.Tracker
+	reconciler           *presence.Reconciler
 	eventLog             *events.Log
 	auditStore           audit.Store
 	webhookDiag          *WebhookDiagnostics
@@ -113,6 +114,13 @@ func WithRoomManager(rm livekit.RoomManager) Option {
 func WithPresenceTracker(pt *presence.Tracker) Option {
 	return func(s *Server) {
 		s.presence = pt
+	}
+}
+
+// WithPresenceReconciler wires an optional periodic/on-demand LiveKit presence Reconciler.
+func WithPresenceReconciler(r *presence.Reconciler) Option {
+	return func(s *Server) {
+		s.reconciler = r
 	}
 }
 

@@ -550,6 +550,8 @@ public final class MumboSessionStore: ObservableObject {
     // MARK: - Audio Controls & Devices
 
     public func toggleMute() async {
+        let previousMuted = isMuted
+        let previousDeafened = isDeafened
         let nextMuted = !isMuted
         if !nextMuted && (isServerMuted || isServerDeafened) {
             showToast(
@@ -564,10 +566,15 @@ public final class MumboSessionStore: ObservableObject {
         if !nextMuted && isDeafened {
             isDeafened = false
         }
-        await applyAudioStateToTransport()
+        await applyAudioStateToTransport(
+            previousMuted: previousMuted,
+            previousDeafened: previousDeafened
+        )
     }
 
     public func toggleDeafen() async {
+        let previousMuted = isMuted
+        let previousDeafened = isDeafened
         let nextDeafened = !isDeafened
         if !nextDeafened && isServerDeafened {
             showToast("You are deafened by a server moderator and cannot undeafen yourself.", type: .error)
@@ -577,7 +584,10 @@ public final class MumboSessionStore: ObservableObject {
         if nextDeafened || isServerMuted {
             isMuted = true
         }
-        await applyAudioStateToTransport()
+        await applyAudioStateToTransport(
+            previousMuted: previousMuted,
+            previousDeafened: previousDeafened
+        )
     }
 
     public func setPushToTalkTransmitting(_ transmitting: Bool) async {
@@ -585,8 +595,13 @@ public final class MumboSessionStore: ObservableObject {
         if transmitting && (isDeafened || isServerMuted || isServerDeafened) { return }
         let nextMuted = !transmitting
         guard nextMuted != isMuted else { return }
+        let previousMuted = isMuted
+        let previousDeafened = isDeafened
         isMuted = nextMuted
-        await applyAudioStateToTransport()
+        await applyAudioStateToTransport(
+            previousMuted: previousMuted,
+            previousDeafened: previousDeafened
+        )
     }
 
     public func selectInputDevice(id: String) async {
@@ -645,17 +660,31 @@ public final class MumboSessionStore: ObservableObject {
         chatMessagesByChannel[targetChannelID, default: []].append(message)
     }
 
-    private func applyAudioStateToTransport() async {
+    private func applyAudioStateToTransport(
+        previousMuted: Bool,
+        previousDeafened: Bool
+    ) async {
         guard case .connected = voiceTransport.connectionState else { return }
         let targetDeafened = isDeafened || isServerDeafened
         let targetMuted = (targetDeafened || isServerMuted) ? true : isMuted
+        var deafenApplied = false
         do {
             try await voiceTransport.setDeafened(targetDeafened)
+            deafenApplied = true
             if !targetDeafened {
                 try await voiceTransport.setMuted(targetMuted)
             }
             syncFromTransport()
         } catch {
+            if deafenApplied && targetDeafened != previousDeafened {
+                try? await voiceTransport.setDeafened(isServerDeafened ? true : previousDeafened)
+            }
+            isDeafened = isServerDeafened ? true : previousDeafened
+            isMuted = (isDeafened || isServerMuted) ? true : previousMuted
+            syncFromTransport()
+            if isDeafened && !isMuted {
+                isMuted = true
+            }
             showToast("Audio update failed: \(error.localizedDescription)", type: .error)
         }
     }
@@ -689,8 +718,13 @@ public final class MumboSessionStore: ObservableObject {
             localAudioLevel = 0.0
         }
         if (nextServerMuted || nextServerDeafened) && !wasEnforced {
+            let enforcedDeafened = isDeafened || nextServerDeafened
+            let enforcedMuted = isMuted || nextServerMuted || enforcedDeafened
             Task { [weak self] in
-                await self?.applyAudioStateToTransport()
+                await self?.applyAudioStateToTransport(
+                    previousMuted: enforcedMuted,
+                    previousDeafened: enforcedDeafened
+                )
             }
         }
     }

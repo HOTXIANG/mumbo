@@ -1,4 +1,7 @@
 import Foundation
+#if os(macOS) || os(iOS)
+import AVFoundation
+#endif
 import LiveKit
 import MumboCore
 
@@ -109,7 +112,71 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         try await connect(using: joinToken, preserveParticipantAudioSettings: false)
     }
 
+    // MARK: - Microphone Authorization Preflight
+
+    public static func currentMicrophonePermissionStatus() -> MicrophonePermissionStatus {
+        #if os(macOS) || os(iOS)
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            return .authorized
+        case .notDetermined:
+            return .notDetermined
+        case .denied:
+            return .denied
+        case .restricted:
+            return .restricted
+        @unknown default:
+            return .denied
+        }
+        #else
+        return .authorized
+        #endif
+    }
+
+    private func ensureMicrophoneAuthorization(requestIfNeeded: Bool) async throws {
+        let status = Self.currentMicrophonePermissionStatus()
+        switch status {
+        case .authorized:
+            return
+        case .denied:
+            throw MicrophonePermissionError.denied
+        case .restricted:
+            throw MicrophonePermissionError.restricted
+        case .notDetermined:
+            #if os(macOS) || os(iOS)
+            guard requestIfNeeded else {
+                throw MicrophonePermissionError.denied
+            }
+            let granted = await AVCaptureDevice.requestAccess(for: .audio)
+            if !granted {
+                throw MicrophonePermissionError.error(for: Self.currentMicrophonePermissionStatus()) ?? .denied
+            }
+            #else
+            return
+            #endif
+        }
+    }
+
+    private static func mapMicrophoneErrorIfNeeded(_ error: Error) -> Error {
+        if error is MicrophonePermissionError {
+            return error
+        }
+        if let mapped = MicrophonePermissionError.error(for: currentMicrophonePermissionStatus()) {
+            return mapped
+        }
+        return error
+    }
+
     private func connect(using joinToken: JoinTokenResponse, preserveParticipantAudioSettings: Bool) async throws {
+        let shouldEnableMic = !isMuted && !isDeafened
+        if shouldEnableMic {
+            let preflightGeneration = connectionGeneration
+            try await ensureMicrophoneAuthorization(requestIfNeeded: true)
+            guard preflightGeneration == connectionGeneration else {
+                return
+            }
+        }
+
         connectionGeneration &+= 1
         let expectedGeneration = connectionGeneration
 
@@ -324,8 +391,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             self.activeChannelID = ""
             self.activeRoomName = ""
             self.activeServerURL = ""
-            connectionState = .failed(error.localizedDescription)
-            throw error
+            let mappedError = Self.mapMicrophoneErrorIfNeeded(error)
+            connectionState = .failed(mappedError.localizedDescription)
+            throw mappedError
         }
     }
 
@@ -626,25 +694,70 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     public func setMuted(_ muted: Bool) async throws {
+        if room != nil, case .connected = connectionState, !muted && !isDeafened && !isServerMuted && !isServerDeafened {
+            let authGeneration = connectionGeneration
+            try await ensureMicrophoneAuthorization(requestIfNeeded: true)
+            guard authGeneration == connectionGeneration,
+                  room != nil,
+                  case .connected = connectionState else {
+                return
+            }
+        }
+
+        // Re-read state after any authorization suspension so concurrent
+        // setDeafened(true), setMuted(true), moderation, or disconnect() cannot be clobbered.
+        let previousMuted = isMuted
+        let previousAudioLevel = localAudioLevel
         let effectiveMuted = (isDeafened || isServerMuted || isServerDeafened) ? true : muted
+        let willEnableMic = !effectiveMuted && !isDeafened && !isServerMuted && !isServerDeafened
+
         isMuted = effectiveMuted
         if effectiveMuted {
             localAudioLevel = 0.0
         }
         if let room, case .connected = connectionState {
-            let shouldEnableMic = !effectiveMuted && !isDeafened && !isServerMuted && !isServerDeafened
-            try await room.localParticipant.setMicrophone(
-                enabled: shouldEnableMic,
-                captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
-                publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig)
-            )
-            lastPublishedAudioConfig = audioProcessingConfig
+            let opGeneration = connectionGeneration
+            do {
+                try await room.localParticipant.setMicrophone(
+                    enabled: willEnableMic,
+                    captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
+                    publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig)
+                )
+                guard opGeneration == connectionGeneration else { return }
+                lastPublishedAudioConfig = audioProcessingConfig
+            } catch {
+                guard opGeneration == connectionGeneration else {
+                    throw Self.mapMicrophoneErrorIfNeeded(error)
+                }
+                isMuted = (isDeafened || isServerMuted || isServerDeafened) ? true : previousMuted
+                localAudioLevel = (isDeafened || isMuted || isServerMuted || isServerDeafened) ? 0.0 : previousAudioLevel
+                rebuildParticipants()
+                throw Self.mapMicrophoneErrorIfNeeded(error)
+            }
         }
         rebuildParticipants()
     }
 
     public func setDeafened(_ deafened: Bool) async throws {
+        if room != nil, case .connected = connectionState, !deafened && !isMuted && !isServerDeafened && !isServerMuted {
+            let authGeneration = connectionGeneration
+            try await ensureMicrophoneAuthorization(requestIfNeeded: true)
+            guard authGeneration == connectionGeneration,
+                  room != nil,
+                  case .connected = connectionState else {
+                return
+            }
+        }
+
+        // Re-read state after any authorization suspension so concurrent
+        // mute/deafen/moderation/disconnect transitions preserve invariants.
+        let previousDeafened = isDeafened
+        let previousMuted = isMuted
+        let previousAudioLevel = localAudioLevel
         let effectiveDeafened = isServerDeafened ? true : deafened
+        let nextMuted = (effectiveDeafened || isServerMuted) ? true : isMuted
+        let willEnableMic = !nextMuted && !effectiveDeafened && !isServerMuted && !isServerDeafened
+
         isDeafened = effectiveDeafened
         if effectiveDeafened || isServerMuted {
             isMuted = true
@@ -653,13 +766,26 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         if let room {
             applyAllRemoteAudioPlayoutVolumes(in: room)
             if case .connected = connectionState {
-                let shouldEnableMic = !isMuted && !effectiveDeafened && !isServerMuted && !isServerDeafened
-                try await room.localParticipant.setMicrophone(
-                    enabled: shouldEnableMic,
-                    captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
-                    publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig)
-                )
-                lastPublishedAudioConfig = audioProcessingConfig
+                let opGeneration = connectionGeneration
+                do {
+                    try await room.localParticipant.setMicrophone(
+                        enabled: willEnableMic,
+                        captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
+                        publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig)
+                    )
+                    guard opGeneration == connectionGeneration else { return }
+                    lastPublishedAudioConfig = audioProcessingConfig
+                } catch {
+                    guard opGeneration == connectionGeneration else {
+                        throw Self.mapMicrophoneErrorIfNeeded(error)
+                    }
+                    isDeafened = isServerDeafened ? true : previousDeafened
+                    isMuted = (isDeafened || isServerMuted) ? true : previousMuted
+                    localAudioLevel = (isDeafened || isMuted || isServerMuted || isServerDeafened) ? 0.0 : previousAudioLevel
+                    applyAllRemoteAudioPlayoutVolumes(in: room)
+                    rebuildParticipants()
+                    throw Self.mapMicrophoneErrorIfNeeded(error)
+                }
             }
         }
         rebuildParticipants()

@@ -484,3 +484,116 @@ func TestEventsSSE_ConcurrentStressRaceFree(t *testing.T) {
 		t.Fatalf("expected 0 subscribers after stress test, got %d", got)
 	}
 }
+
+func TestEventsSSE_ReconcilerDiffOnlyPerChannelAndCapacityRecovery(t *testing.T) {
+	cfg := config.Config{
+		ListenAddr:       ":0",
+		LiveKitURL:       "ws://localhost:7880",
+		LiveKitAPIKey:    testAPIKey,
+		LiveKitAPISecret: testAPISecret,
+		ServerName:       "Mumbo Reconcile SSE Test",
+		ServerVersion:    "0.1.0",
+		ProtocolVersion:  "1",
+		TokenTTL:         time.Hour,
+	}
+	store := channel.NewStore()
+	limitedCh, err := store.Create(channel.CreateRequest{
+		ParentID: channel.RootChannelID,
+		Name:     "SingleSlot",
+		MaxUsers: 1,
+	})
+	if err != nil {
+		t.Fatalf("create limited channel: %v", err)
+	}
+	now := time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC)
+	tracker := presence.NewTracker()
+	tracker.SetClock(func() time.Time { return now })
+	hub := NewPublicEventHub(64)
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatalf("NewMinter: %v", err)
+	}
+	handler := NewHandlerWithOptions(cfg, store, minter, minter, nil,
+		WithPresenceTracker(tracker),
+		WithPublicEventHub(hub),
+		WithSSEHeartbeat(50*time.Millisecond),
+	)
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	// Seed a ghost participant whose participant_left webhook was lost.
+	resolve := func(rn string) string {
+		if ch, ok := store.GetByRoomName(rn); ok {
+			return ch.ID
+		}
+		return ""
+	}
+	tracker.HandleWebhookEvent(presence.WebhookEvent{
+		Event:       "participant_joined",
+		Room:        presence.WebhookRoom{Name: limitedCh.RoomName()},
+		Participant: presence.WebhookParticipant{Identity: "ghost", Name: "Ghost", JoinedAt: now},
+	}, resolve)
+
+	// New user joining hits 409 channel_full while ghost occupies the single slot.
+	tokBody, _ := json.Marshal(map[string]any{"identity": "bob", "display_name": "Bob"})
+	resp, err := http.Post(ts.URL+"/api/v1/channels/"+limitedCh.ID+"/token", "application/json", bytes.NewReader(tokBody))
+	if err != nil {
+		t.Fatalf("POST token before sweep: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 channel_full before sweep, got %d", resp.StatusCode)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	frames, comments, done, sseResp := startSSEReader(ctx, t, ts.URL+"/api/v1/events?types=presence_updated", "")
+	defer sseResp.Body.Close()
+	waitForSSEComment(t, comments, ": connected")
+
+	// Advance past grace window and sweep ghost -> only affected channel emits presence_updated.
+	now = now.Add(10 * time.Second)
+	summary := tracker.ReconcileRoom(limitedCh.RoomName(), nil, resolve)
+	if summary.Removed != 1 {
+		t.Fatalf("expected 1 ghost removed, got %+v", summary)
+	}
+
+	evFrame := waitForSSEFrame(t, frames, func(f parsedSSEFrame) bool {
+		return f.event == "presence_updated"
+	}, "reconciled presence_updated")
+	var ev PublicEvent
+	if err := json.Unmarshal([]byte(evFrame.data), &ev); err != nil {
+		t.Fatalf("unmarshal presence_updated: %v", err)
+	}
+	if ev.Action != "reconciled" || ev.ChannelID != limitedCh.ID || ev.RoomName != limitedCh.RoomName() {
+		t.Fatalf("unexpected reconciled SSE event: %+v", ev)
+	}
+	if ev.Participants == nil || len(*ev.Participants) != 0 {
+		t.Fatalf("expected empty participants slice after sweep: %s", evFrame.data)
+	}
+
+	// Token mint now succeeds because capacity is released.
+	resp, err = http.Post(ts.URL+"/api/v1/channels/"+limitedCh.ID+"/token", "application/json", bytes.NewReader(tokBody))
+	if err != nil {
+		t.Fatalf("POST token after sweep: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK after ghost sweep, got %d", resp.StatusCode)
+	}
+
+	// No-diff reconcile round emits zero additional presence_updated SSE frames.
+	noDiff := tracker.ReconcileRoom(limitedCh.RoomName(), nil, resolve)
+	if noDiff.Changed() {
+		t.Fatalf("expected no diff, got %+v", noDiff)
+	}
+	select {
+	case extra := <-frames:
+		t.Fatalf("unexpected SSE frame on no-diff reconcile: %+v", extra)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	cancel()
+	_ = sseResp.Body.Close()
+	<-done
+}
