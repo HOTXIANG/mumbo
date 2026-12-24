@@ -634,14 +634,14 @@ impl ClientMcpServer {
             }
 
             "client_set_audio_state" => {
+                if let Some(deafened) = args.get("deafened").and_then(Value::as_bool) {
+                    self.is_deafened = deafened;
+                }
                 if let Some(muted) = args.get("muted").and_then(Value::as_bool) {
                     self.is_muted = muted;
                 }
-                if let Some(deafened) = args.get("deafened").and_then(Value::as_bool) {
-                    self.is_deafened = deafened;
-                    if deafened {
-                        self.is_muted = true;
-                    }
+                if self.is_deafened {
+                    self.is_muted = true;
                 }
                 self.handler.on_audio_state(self.is_muted, self.is_deafened);
                 self.record_event(
@@ -1880,6 +1880,94 @@ mod tests {
             .unwrap();
             assert!(pr.get("error").is_none());
         }
+    }
+
+    #[test]
+    fn client_set_audio_state_enforces_deafened_implies_muted_across_calls() {
+        let mut srv = ClientMcpServer::new("desktop");
+
+        let deafen = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "client_set_audio_state", "arguments": { "deafened": true } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(deafen["result"]["structuredContent"]["is_deafened"], true);
+        assert_eq!(deafen["result"]["structuredContent"]["is_muted"], true);
+
+        let unmute_while_deafened = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "client_set_audio_state", "arguments": { "muted": false } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            unmute_while_deafened["result"]["structuredContent"]["is_deafened"],
+            true
+        );
+        assert_eq!(
+            unmute_while_deafened["result"]["structuredContent"]["is_muted"],
+            true
+        );
+
+        let both_conflict = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "client_set_audio_state", "arguments": { "deafened": true, "muted": false } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            both_conflict["result"]["structuredContent"]["is_deafened"],
+            true
+        );
+        assert_eq!(
+            both_conflict["result"]["structuredContent"]["is_muted"],
+            true
+        );
+
+        let undeafen_only = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "client_set_audio_state", "arguments": { "deafened": false } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            undeafen_only["result"]["structuredContent"]["is_deafened"],
+            false
+        );
+        assert_eq!(
+            undeafen_only["result"]["structuredContent"]["is_muted"],
+            true
+        );
+
+        let _ = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "client_set_audio_state", "arguments": { "deafened": true } }
+            }),
+        );
+        let clear_both = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "client_set_audio_state", "arguments": { "deafened": false, "muted": false } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            clear_both["result"]["structuredContent"]["is_deafened"],
+            false
+        );
+        assert_eq!(clear_both["result"]["structuredContent"]["is_muted"], false);
     }
 
     #[test]

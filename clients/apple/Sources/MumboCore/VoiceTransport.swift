@@ -250,8 +250,9 @@ public final class MockVoiceTransport: VoiceTransport {
     }
 
     public func setMuted(_ muted: Bool) async throws {
-        isMuted = muted
-        if muted {
+        let effectiveMuted = isDeafened ? true : muted
+        isMuted = effectiveMuted
+        if effectiveMuted {
             localAudioLevel = 0.0
         }
     }
