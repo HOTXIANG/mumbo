@@ -111,6 +111,10 @@ public struct PreferencesView: View {
             Section("Voice Processing") {
                 Toggle("Echo Cancellation / Noise Suppression", isOn: $preferences.voiceProcessingEnabled)
             }
+
+            Section("Audio Loopback Test") {
+                AudioLoopbackSectionView(store: store, preferences: preferences)
+            }
         }
         #if os(macOS)
         .formStyle(.grouped)
