@@ -35,20 +35,40 @@ These rules are **mandatory** for every AI coding agent (Codex, Claude Code, Ant
   - **禁止**出现脱离聊天上下文的指代（如 `如刚才所说`、`上面聊的`、`as discussed earlier`、`see chat`）。
   - `.github/workflows/issue-readiness.yml` 会自动检查新开/编辑/重开的 Issue，并打上 `status:ready` 或 `status:needs-spec` 标签。
 
-## 3. Issue Claiming & Worktree Isolation / 认领防冲突与 Worktree 隔离
+## 3. Issue Claiming, Owner ID Labels & Stalled-Issue Takeover / 认领、个人 ID 标签与卡死接手检查
 
 - **EN:**
-  - List unclaimed ready tasks with `scripts/agent-flow.sh ready`.
-  - Claim with `scripts/agent-flow.sh claim <id> --agent <name>` (verifies Issue is `OPEN`, not `status:in-progress`/`status:blocked`, has no open PR referencing `#<id>`, and all `Depends on #<dep>` Issues are closed; adds `status:in-progress`, removes `status:ready`, posts a claim comment, and creates an isolated git worktree from `origin/main`).
+  - List unclaimed ready tasks with `scripts/agent-flow.sh ready [--owner <ID>]`. Issues carrying another contributor's personal ID label are automatically hidden/skipped.
+  - **Owner ID label on claim:** Claim with `scripts/agent-flow.sh claim <id> --owner <ID> --agent <name>` (owner ID defaults to `$MUMBO_OWNER_ID`, then `gh api user --jq '.login'`, e.g., `HOTXIANG` for HOTXIANG's agents; other contributors use their own GitHub ID). The script auto-creates the label if missing, applies both `status:in-progress` and `<OWNER_ID>`, removes `status:ready`, posts a claim comment, verifies all `Depends on #<dep>` Issues are closed, and creates an isolated git worktree from `origin/main`.
+    - Keep the owner ID label on close for attribution.
+    - When unclaiming back to `status:ready` via `scripts/agent-flow.sh unclaim <id> --reason "..."`, the owner ID label is removed so others can claim it (pass `--keep-owner` or `--blocked` to retain it).
+  - **Never claim or take over others' Issues:** Any non-system label (not `area:*`, `prio:*`, `type:*`, `status:*`, `cat:*`, `diff:*`, `phase:*`, `ci:*`, `bug`, `enhancement`, `documentation`, `duplicate`, `good first issue`, `help wanted`, `invalid`, `question`, `wontfix`, `accessibility`, `do-not-merge`, `handoff`, `ready`) is treated as a personal owner ID. Never claim, modify, or take over an Issue carrying someone else's ID label (even with `--takeover` or `--force-takeover`).
+  - **Inspect stalled self-owned Issues before takeover:** If an Issue carries **your own** ID label (e.g., `HOTXIANG`) and appears idle or stuck, **MUST** run `scripts/agent-flow.sh inspect <id> --owner <ID>` first to check:
+    1. GitHub Issue comment/update recency.
+    2. Open PRs referencing `#<id>` (updated age, `mergeStateStatus`, pending/running checks).
+    3. Remote branches on `origin` matching `issue-<id>` and commit age.
+    4. Local git worktrees matching `issue-<id>`, latest commit age, and dirty file mtime.
+    5. Live local processes referencing those worktrees.
+    - If verdict is `ACTIVE`, **do NOT interrupt** the task.
+    - Only if verdict is `STALLED` (no live process, active PR check, or recent activity within `--stale-minutes`, default `30`), take over with `scripts/agent-flow.sh claim <id> --owner <ID> --takeover --reason "<findings>"` (reusing any existing worktree or remote branch).
   - **NEVER** commit, push, or force-push directly to `main`.
   - Use Conventional branch names (`feat/issue-<id>-<slug>`, `fix/issue-<id>-<slug>`, `docs/...`, `chore/...`, `refactor/...`) and Conventional Commits (`<type>(<scope>): <summary>`).
-  - If you cannot finish or hit a blocker, hand off cleanly with `scripts/agent-flow.sh unclaim <id> --reason "..." [--blocked]`.
 - **ZH:**
-  - 使用 `scripts/agent-flow.sh ready` 查看可接单的 `status:ready` Issue。
-  - 使用 `scripts/agent-flow.sh claim <id> --agent <name>` 认领（校验无冲突 PR、前置依赖已关闭，自动打 `status:in-progress`、评论认领并基于 `origin/main` 创建独立 git worktree）。
+  - 使用 `scripts/agent-flow.sh ready [--owner <ID>]` 查看可接单任务；带他人个人 ID 标签的 Issue 会自动跳过。
+  - **接单必打个人 ID 标签**：使用 `scripts/agent-flow.sh claim <id> --owner <ID> --agent <name>` 认领（`--owner` 默认取 `$MUMBO_OWNER_ID`，再回退 `gh api user --jq '.login'`，如 `HOTXIANG`；其他人的 Agent 使用各自的 GitHub ID）。若标签不存在会自动创建，同时打上 `status:in-progress` 与 `<OWNER_ID>`、移除 `status:ready`、评论认领，并从 `origin/main` 创建独立 worktree。
+    - Issue 关闭后保留个人 ID 标签用于归属记录。
+    - 释放回 `status:ready` 时（`scripts/agent-flow.sh unclaim <id> --reason "..."`），默认移除个人 ID 标签以便他人接单（标记 `--blocked` 或传 `--keep-owner` 时保留）。
+  - **严禁重复接单他人 Issue**：除通用分类标签（`area:*`、`prio:*`、`type:*`、`status:*`、`cat:*`、`diff:*`、`phase:*`、`ci:*`、`bug`、`enhancement`、`documentation`、`duplicate`、`good first issue`、`help wanted`、`invalid`、`question`、`wontfix`、`accessibility`、`do-not-merge`、`handoff`、`ready`）外，其余标签均视为贡献者个人 ID。凡带有他人 ID 标签的 Issue 一律跳过，**严禁认领或接手**（即使传 `--takeover` 也会被拒绝）。
+  - **自己名下疑似卡住的 Issue 先检查再接手**：如果某个 Issue 带有**自己**的 ID 标签（如 `HOTXIANG`）但看似没有进展或卡住了，**必须先执行** `scripts/agent-flow.sh inspect <id> --owner <ID>` 检查：
+    1. Issue 最近评论/更新时间；
+    2. 关联 PR 的更新时间、合并状态与进行中的 CI；
+    3. 远端 `issue-<id>` 分支与最新提交时间；
+    4. 本地对应 worktree 的最新提交时间与未提交文件修改时间；
+    5. 引用该 worktree 的存活本地进程。
+    - 判定为 `ACTIVE` 时**不得打断**正在进行的工作。
+    - 仅在判定为 `STALLED`（默认 30 分钟内无存活进程、无运行中检查、无新提交/改动/评论）确认完全卡死后，才可执行 `scripts/agent-flow.sh claim <id> --owner <ID> --takeover --reason "<检查结论>"` 接手，并优先复用已有 worktree 或远端分支。
   - **严禁**向 `main` 直接 commit、push 或 force-push。
   - 分支名遵循 `feat/issue-<id>-<slug>` / `fix/...` / `docs/...` / `chore/...` / `refactor/...`，提交信息遵循 Conventional Commits。
-  - 遇到阻塞或无法继续时，使用 `scripts/agent-flow.sh unclaim <id> --reason "..." [--blocked]` 释放认领并写明交接原因。
 
 ## 4. PR Submission & CI-Gated Auto-Merge / 提交 PR 与 CI 门禁自动合入
 
@@ -91,11 +111,15 @@ scripts/agent-flow.sh issue-create \
   --area server --type enhancement --prio p1 \
   --body-file /tmp/issue.md
 
-# 2. List ready, unclaimed Issues
-scripts/agent-flow.sh ready
+# 2. List ready, unclaimed Issues (skips Issues carrying others' ID labels)
+scripts/agent-flow.sh ready --owner HOTXIANG
 
-# 3. Claim Issue & create isolated worktree from origin/main
-scripts/agent-flow.sh claim 42 --agent codex --type feat
+# 3. Claim Issue (adds `HOTXIANG` + `status:in-progress`) & create isolated worktree
+scripts/agent-flow.sh claim 42 --owner HOTXIANG --agent codex --type feat
+
+# 3b. If a self-owned Issue appears stuck, inspect first; only take over if STALLED
+scripts/agent-flow.sh inspect 42 --owner HOTXIANG
+scripts/agent-flow.sh claim 42 --owner HOTXIANG --takeover --reason "No live process, PR, or commit in >30m"
 
 # 4. Work & verify inside the printed WORKTREE path, then commit
 # ... edit files, run module tests, git add/commit ...
@@ -114,7 +138,8 @@ scripts/agent-flow.sh cleanup 43 /path/to/worktree
 
 - [ ] Read `AGENTS.md`, `docs/DEVELOPMENT_RULES.md`, and local `AGENTS.local.md` (if present).
 - [ ] Issue created first with Goal, Code Entrypoints, Non-Goals, Acceptance Criteria checkboxes, and Verification Commands (`status:ready`).
-- [ ] Claimed via `scripts/agent-flow.sh claim` in an isolated worktree branched from `origin/main`.
+- [ ] Claimed via `scripts/agent-flow.sh claim` with personal owner ID label (e.g. `HOTXIANG`), skipping Issues with others' ID labels.
+- [ ] For any stalled self-owned Issue, ran `scripts/agent-flow.sh inspect <id>` first and took over only when confirmed `STALLED`.
 - [ ] PR title is Conventional Commit, links `Closes #<id>`, and includes real verification output.
 - [ ] No forbidden files (`AGENTS.local.md`, `*.local.md`, `.DS_Store`, `.env`) or secrets committed.
 - [ ] Auto-merge left enabled (unless `do-not-merge` / `status:blocked` is intentionally required).
