@@ -1,0 +1,147 @@
+import MumboCore
+import SwiftUI
+
+/// Audio device, metering, and transmit mode settings sheet/popover.
+public struct AudioSettingsView: View {
+    @ObservedObject var store: MumboSessionStore
+    @Environment(\.dismiss) private var dismiss
+
+    public init(store: MumboSessionStore) {
+        self.store = store
+    }
+
+    public var body: some View {
+        NavigationStack {
+            Form {
+                Section("Quick Controls") {
+                    HStack(spacing: 12) {
+                        Button {
+                            InteractionFeedback.action()
+                            Task { await store.toggleMute() }
+                        } label: {
+                            Label(
+                                store.isMuted ? "Unmute" : "Mute",
+                                systemImage: store.isMuted ? "mic.slash.fill" : "mic.fill"
+                            )
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(store.isMuted ? .orange : .primary)
+
+                        Button {
+                            InteractionFeedback.action()
+                            Task { await store.toggleDeafen() }
+                        } label: {
+                            Label(
+                                store.isDeafened ? "Undeafen" : "Deafen",
+                                systemImage: store.isDeafened ? "speaker.slash.fill" : "speaker.wave.2.fill"
+                            )
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(store.isDeafened ? .red : .primary)
+                    }
+                }
+
+                Section("Microphone Level") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        AudioBarView(level: store.localAudioLevel, lower: 0.08, upper: 0.25, height: 22)
+                        HStack {
+                            Text(store.isMuted ? "Muted" : "Live input")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("\(Int((Double(store.localAudioLevel) * 100).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Section("Audio Devices") {
+                    if store.inputDevices.isEmpty {
+                        LabeledContent("Input (Microphone)") {
+                            Text("System Default")
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Picker(
+                            "Input (Microphone)",
+                            selection: Binding(
+                                get: { store.selectedInputDeviceID ?? store.inputDevices.first?.id ?? "" },
+                                set: { newID in
+                                    Task { await store.selectInputDevice(id: newID) }
+                                }
+                            )
+                        ) {
+                            ForEach(store.inputDevices) { device in
+                                Text(device.isDefault ? "\(device.name) (Default)" : device.name)
+                                    .tag(device.id)
+                            }
+                        }
+                    }
+
+                    if store.outputDevices.isEmpty {
+                        LabeledContent("Output (Speaker)") {
+                            Text("System Default")
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Picker(
+                            "Output (Speaker)",
+                            selection: Binding(
+                                get: { store.selectedOutputDeviceID ?? store.outputDevices.first?.id ?? "" },
+                                set: { newID in
+                                    Task { await store.selectOutputDevice(id: newID) }
+                                }
+                            )
+                        ) {
+                            ForEach(store.outputDevices) { device in
+                                Text(device.isDefault ? "\(device.name) (Default)" : device.name)
+                                    .tag(device.id)
+                            }
+                        }
+                    }
+
+                    if store.activeChannelID == nil {
+                        Text("Join a voice channel to populate LiveKit audio devices and live metering.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section("Transmit Mode") {
+                    Picker("Mode", selection: $store.transmitMode) {
+                        Text("Voice Activity").tag(MumboTransmitMode.vad)
+                        Text("Push to Talk").tag(MumboTransmitMode.ptt)
+                    }
+                    .pickerStyle(.segmented)
+
+                    if store.transmitMode == .ptt {
+                        Toggle("Show Floating PTT Button", isOn: $store.showPTTButton)
+                        #if os(macOS)
+                        Text("Hold Spacebar to transmit when connected to a voice channel.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        #endif
+                    }
+                }
+            }
+            #if os(macOS)
+            .formStyle(.grouped)
+            .frame(minWidth: 440, minHeight: 400)
+            #endif
+            .navigationTitle("Audio Settings")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+}

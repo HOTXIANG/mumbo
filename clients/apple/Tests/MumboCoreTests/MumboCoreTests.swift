@@ -427,12 +427,14 @@ final class MumboCoreTests: XCTestCase {
             displayName: "Alice"
         )
 
-        // Connect must NOT activate VoiceTransport (Audio Lifecycle Rule).
-        await store.connect(to: bookmark)
+        // Connect without auto-join must NOT activate VoiceTransport (Audio Lifecycle Rule).
+        await store.connect(to: bookmark, autoJoinRoot: false)
         XCTAssertTrue(store.isConnectedToServer)
         XCTAssertEqual(transport.connectCallCount, 0)
         XCTAssertEqual(store.channels.count, 1)
         XCTAssertEqual(store.participantsByChannel["root"]?.map(\.id), ["bob"])
+        XCTAssertEqual(store.recentServers.count, 1)
+        XCTAssertEqual(store.recentServers.first?.baseURLString, "http://127.0.0.1:8080")
 
         // Create channel
         let created = await store.createChannel(parentID: "root", name: "Lounge", description: "Hangout")
@@ -495,5 +497,127 @@ final class MumboCoreTests: XCTestCase {
         XCTAssertFalse(store.isConnectedToServer)
         XCTAssertTrue(store.channels.isEmpty)
         XCTAssertNil(store.serverInfo)
+    }
+
+    @MainActor
+    func testSessionStoreAutoJoinRootRecentServersAudioDevicesPerUserVolumeAndChat() async {
+        let session = makeStubSession()
+        let transport = MockVoiceTransport()
+        transport.inputDevices = [
+            MumboAudioDevice(id: "mic-1", name: "Built-in Mic", isDefault: true),
+            MumboAudioDevice(id: "mic-2", name: "USB Studio Mic", isDefault: false)
+        ]
+        transport.outputDevices = [
+            MumboAudioDevice(id: "spk-1", name: "MacBook Speakers", isDefault: true),
+            MumboAudioDevice(id: "spk-2", name: "Studio Headphones", isDefault: false)
+        ]
+
+        let rootChannel = MumboChannel(
+            id: "root",
+            parentID: nil,
+            name: "Root",
+            position: 0,
+            roomName: "mumbo-root",
+            createdAt: "2026-12-24T12:00:00Z"
+        )
+        let encoder = JSONEncoder()
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            let method = request.httpMethod ?? "GET"
+            switch (method, path) {
+            case ("GET", "/api/v1/server"):
+                let body = """
+                {"name":"Voice Hub","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":1}
+                """.data(using: .utf8)!
+                return (self.httpResponse(for: request, status: 200), body)
+            case ("GET", "/api/v1/channels"):
+                return (self.httpResponse(for: request, status: 200), try encoder.encode(ChannelsResponse(channels: [rootChannel])))
+            case ("GET", "/api/v1/presence"):
+                return (self.httpResponse(for: request, status: 200), try encoder.encode(PresenceResponse(participants: [])))
+            case ("POST", "/api/v1/channels/root/token"):
+                let body = """
+                {"url":"ws://127.0.0.1:7880","token":"tok-root","channel_id":"root","room_name":"mumbo-root","identity":"alice","display_name":"Alice","expires_at":"2026-12-25T00:00:00Z"}
+                """.data(using: .utf8)!
+                return (self.httpResponse(for: request, status: 200), body)
+            default:
+                return (self.httpResponse(for: request, status: 404), #"{"error":{"code":"not_found","message":"missing"}}"#.data(using: .utf8)!)
+            }
+        }
+
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: testDefaults,
+            bookmarksStorageKey: "bookmarks.voice",
+            recentServersStorageKey: "recents.voice",
+            presencePollInterval: .seconds(60),
+            apiClientFactory: { MumboAPIClient(baseURL: $0, session: session) }
+        )
+
+        let bookmark = MumboServerBookmark(
+            name: "Voice Hub",
+            baseURLString: "http://127.0.0.1:8080",
+            identity: "alice",
+            displayName: "Alice"
+        )
+
+        // Default autoJoinRoot == true joins root automatically.
+        await store.connect(to: bookmark)
+        XCTAssertTrue(store.isConnectedToServer)
+        XCTAssertEqual(store.activeChannelID, "root")
+        XCTAssertEqual(transport.connectCallCount, 1)
+        XCTAssertEqual(store.recentServers.count, 1)
+
+        // Recent servers persist across store instances and support deletion.
+        let reloaded = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: testDefaults,
+            bookmarksStorageKey: "bookmarks.voice",
+            recentServersStorageKey: "recents.voice"
+        )
+        XCTAssertEqual(reloaded.recentServers.count, 1)
+        XCTAssertEqual(reloaded.recentServers.first?.name, "Voice Hub")
+        if let id = reloaded.recentServers.first?.id {
+            reloaded.deleteRecentServer(id: id)
+        }
+        XCTAssertTrue(reloaded.recentServers.isEmpty)
+
+        // Audio devices selection
+        XCTAssertEqual(store.inputDevices.count, 2)
+        await store.selectInputDevice(id: "mic-2")
+        XCTAssertEqual(store.selectedInputDeviceID, "mic-2")
+        await store.selectOutputDevice(id: "spk-2")
+        XCTAssertEqual(store.selectedOutputDeviceID, "spk-2")
+
+        // Per-user volume & local mute persist across participant list refreshes
+        transport.participants = [
+            MumboParticipant(id: "alice", displayName: "Alice", channelID: "root", isSelf: true),
+            MumboParticipant(id: "bob", displayName: "Bob", channelID: "root")
+        ]
+        await store.setParticipantVolume(id: "bob", volume: 1.5)
+        await store.setParticipantLocalMuted(id: "bob", muted: true)
+        XCTAssertEqual(transport.participantVolumes["bob"], 1.5)
+        XCTAssertTrue(transport.locallyMutedParticipantIDs.contains("bob"))
+
+        // Simulate transport refresh replacing participant structs
+        transport.participants = [
+            MumboParticipant(id: "alice", displayName: "Alice", channelID: "root", isSelf: true),
+            MumboParticipant(id: "bob", displayName: "Bob", channelID: "root")
+        ]
+        let mergedBob = store.participantsByChannel["root"]?.first(where: { $0.id == "bob" })
+        XCTAssertEqual(mergedBob?.localVolume, 1.5)
+        XCTAssertEqual(mergedBob?.isLocalMuted, true)
+
+        // Chat send & receive
+        let sent = await store.sendChatMessage("Hello voice room!")
+        XCTAssertTrue(sent)
+        XCTAssertEqual(transport.sentChatMessages, ["Hello voice room!"])
+        XCTAssertEqual(store.chatMessages(for: "root").count, 1)
+        XCTAssertEqual(store.chatMessages(for: "root").first?.body, "Hello voice room!")
+
+        transport.emitChatMessage(
+            MumboChatMessage(senderID: "bob", senderName: "Bob", channelID: "root", body: "Hey Alice!")
+        )
+        XCTAssertEqual(store.chatMessages(for: "root").count, 2)
+        XCTAssertEqual(store.chatMessages(for: "root").last?.senderName, "Bob")
     }
 }

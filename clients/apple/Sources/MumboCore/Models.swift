@@ -295,6 +295,79 @@ public struct MumboToast: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct MumboAudioDevice: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let isDefault: Bool
+
+    public init(id: String, name: String, isDefault: Bool = false) {
+        self.id = id
+        self.name = name
+        self.isDefault = isDefault
+    }
+}
+
+public struct MumboRecentServer: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public var name: String
+    public var baseURLString: String
+    public var identity: String
+    public var displayName: String
+    public var lastConnectedAt: Date
+
+    public init(
+        id: String? = nil,
+        name: String,
+        baseURLString: String,
+        identity: String,
+        displayName: String,
+        lastConnectedAt: Date = Date()
+    ) {
+        let normalizedURL = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedIdentity = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.id = id ?? "\(normalizedIdentity)@\(normalizedURL)"
+        self.name = name
+        self.baseURLString = baseURLString
+        self.identity = identity
+        self.displayName = displayName
+        self.lastConnectedAt = lastConnectedAt
+    }
+
+    public func asBookmark() -> MumboServerBookmark {
+        MumboServerBookmark(
+            name: name,
+            baseURLString: baseURLString,
+            identity: identity,
+            displayName: displayName
+        )
+    }
+}
+
+public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let senderID: String
+    public let senderName: String
+    public let channelID: String
+    public let body: String
+    public let sentAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        senderID: String,
+        senderName: String,
+        channelID: String,
+        body: String,
+        sentAt: Date = Date()
+    ) {
+        self.id = id
+        self.senderID = senderID
+        self.senderName = senderName
+        self.channelID = channelID
+        self.body = body
+        self.sentAt = sentAt
+    }
+}
+
 public enum MumboTransmitMode: String, Codable, CaseIterable, Equatable, Sendable {
     case vad
     case ptt
@@ -391,6 +464,10 @@ public struct MumboParticipant: Identifiable, Equatable, Sendable {
     public var isMuted: Bool
     public var isDeafened: Bool
     public var talkingState: MumboTalkingState
+    public var isSelf: Bool
+    public var isLocalMuted: Bool
+    public var localVolume: Double
+    public var audioLevel: Float
 
     public init(
         id: String,
@@ -398,7 +475,11 @@ public struct MumboParticipant: Identifiable, Equatable, Sendable {
         channelID: String,
         isMuted: Bool = false,
         isDeafened: Bool = false,
-        talkingState: MumboTalkingState = .passive
+        talkingState: MumboTalkingState = .passive,
+        isSelf: Bool = false,
+        isLocalMuted: Bool = false,
+        localVolume: Double = 1.0,
+        audioLevel: Float = 0.0
     ) {
         self.id = id
         self.displayName = displayName
@@ -406,5 +487,9 @@ public struct MumboParticipant: Identifiable, Equatable, Sendable {
         self.isMuted = isMuted
         self.isDeafened = isDeafened
         self.talkingState = talkingState
+        self.isSelf = isSelf
+        self.isLocalMuted = isLocalMuted
+        self.localVolume = localVolume
+        self.audioLevel = audioLevel
     }
 }
