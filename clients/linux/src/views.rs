@@ -28,7 +28,7 @@ use crate::api::{should_clear_last_event_id, DecodedSseEvent, MumboApiClient, St
 use crate::state::{
     MumboSessionState, ServerBookmark, SessionError, SessionSnapshot, ToastMessage, ToastSeverity,
 };
-use crate::voice::{default_voice_transport, ReconnectPolicy};
+use crate::voice::{default_voice_transport, LoopbackMode, ReconnectPolicy};
 
 #[derive(Debug)]
 struct UiUpdate {
@@ -57,6 +57,27 @@ struct Widgets {
     deafen_button: gtk::ToggleButton,
     disconnect_button: gtk::Button,
     refresh_button: gtk::Button,
+    loopback_banner: gtk::Box,
+    loopback_banner_title: gtk::Label,
+    loopback_banner_subtitle: gtk::Label,
+    loopback_banner_rtt: gtk::Label,
+    loopback_banner_stop: gtk::Button,
+    loopback_off_btn: gtk::Button,
+    loopback_local_btn: gtk::Button,
+    loopback_server_btn: gtk::Button,
+    loopback_disabled_label: gtk::Label,
+    loopback_paused_row: gtk::Box,
+    loopback_paused_stop: gtk::Button,
+    loopback_level_bar: gtk::LevelBar,
+    loopback_level_label: gtk::Label,
+    loopback_gain_scale: gtk::Scale,
+    loopback_gain_label: gtk::Label,
+    loopback_deafen_label: gtk::Label,
+    loopback_telemetry_box: gtk::Box,
+    loopback_rtt_val: gtk::Label,
+    loopback_jitter_val: gtk::Label,
+    loopback_loss_val: gtk::Label,
+    loopback_codec_val: gtk::Label,
 }
 
 type SseStopSlot = Arc<Mutex<Option<(u64, Arc<AtomicBool>)>>>;
@@ -150,6 +171,179 @@ pub fn build_main_window(app: &adw::Application) {
     let content_title = adw::WindowTitle::new("Mumbo", "Welcome");
     let content_header = adw::HeaderBar::new();
     content_header.set_title_widget(Some(&content_title));
+
+    // Audio Loopback Test popover button in content header (Apple benchmark).
+    let loopback_menu_btn = gtk::MenuButton::new();
+    loopback_menu_btn.set_icon_name("audio-headphones-symbolic");
+    loopback_menu_btn.set_tooltip_text(Some("Audio Loopback Test"));
+
+    let loopback_pop_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    loopback_pop_box.set_margin_start(12);
+    loopback_pop_box.set_margin_end(12);
+    loopback_pop_box.set_margin_top(12);
+    loopback_pop_box.set_margin_bottom(12);
+    loopback_pop_box.set_width_request(340);
+
+    let loopback_title = gtk::Label::new(Some("Audio Loopback Test"));
+    loopback_title.add_css_class("heading");
+    loopback_title.set_xalign(0.0);
+    loopback_pop_box.append(&loopback_title);
+
+    let seg_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    seg_box.add_css_class("linked");
+    let loopback_off_btn = gtk::Button::with_label("Off");
+    loopback_off_btn.set_hexpand(true);
+    let loopback_local_btn = gtk::Button::with_label("Local");
+    loopback_local_btn.set_hexpand(true);
+    let loopback_server_btn = gtk::Button::with_label("Server");
+    loopback_server_btn.set_hexpand(true);
+    seg_box.append(&loopback_off_btn);
+    seg_box.append(&loopback_local_btn);
+    seg_box.append(&loopback_server_btn);
+    loopback_pop_box.append(&seg_box);
+
+    let loopback_paused_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let loopback_paused_label =
+        gtk::Label::new(Some("Not transmitting — normal channel uplink paused"));
+    loopback_paused_label.add_css_class("caption");
+    loopback_paused_label.set_xalign(0.0);
+    loopback_paused_label.set_hexpand(true);
+    loopback_paused_label.set_wrap(true);
+    let loopback_paused_stop = gtk::Button::with_label("Stop");
+    loopback_paused_stop.add_css_class("flat");
+    loopback_paused_row.append(&loopback_paused_label);
+    loopback_paused_row.append(&loopback_paused_stop);
+    loopback_paused_row.set_visible(false);
+    loopback_pop_box.append(&loopback_paused_row);
+
+    let loopback_disabled_label = gtk::Label::new(None);
+    loopback_disabled_label.add_css_class("caption");
+    loopback_disabled_label.add_css_class("dim-label");
+    loopback_disabled_label.set_xalign(0.0);
+    loopback_disabled_label.set_wrap(true);
+    loopback_disabled_label.set_visible(false);
+    loopback_pop_box.append(&loopback_disabled_label);
+
+    let level_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let loopback_level_bar = gtk::LevelBar::for_interval(0.0, 1.0);
+    loopback_level_bar.set_hexpand(true);
+    let loopback_level_label = gtk::Label::new(Some("0%"));
+    loopback_level_label.add_css_class("caption");
+    loopback_level_label.add_css_class("numeric");
+    level_row.append(&loopback_level_bar);
+    level_row.append(&loopback_level_label);
+    loopback_pop_box.append(&level_row);
+
+    let gain_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let gain_title = gtk::Label::new(Some("Loopback Volume"));
+    gain_title.add_css_class("caption");
+    let loopback_gain_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
+    loopback_gain_scale.set_value(0.8);
+    loopback_gain_scale.set_draw_value(false);
+    loopback_gain_scale.set_hexpand(true);
+    let loopback_gain_label = gtk::Label::new(Some("80%"));
+    loopback_gain_label.add_css_class("caption");
+    loopback_gain_label.add_css_class("numeric");
+    gain_row.append(&gain_title);
+    gain_row.append(&loopback_gain_scale);
+    gain_row.append(&loopback_gain_label);
+    loopback_pop_box.append(&gain_row);
+
+    let loopback_deafen_label = gtk::Label::new(Some(
+        "Muted while deafened — loopback playback is silenced.",
+    ));
+    loopback_deafen_label.add_css_class("caption");
+    loopback_deafen_label.add_css_class("error");
+    loopback_deafen_label.set_xalign(0.0);
+    loopback_deafen_label.set_wrap(true);
+    loopback_deafen_label.set_visible(false);
+    loopback_pop_box.append(&loopback_deafen_label);
+
+    let warn_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    warn_box.add_css_class("card");
+    warn_box.set_margin_top(2);
+    let warn_title = gtk::Label::new(Some("Use Headphones to Avoid Feedback"));
+    warn_title.add_css_class("caption-heading");
+    warn_title.add_css_class("warning");
+    warn_title.set_xalign(0.0);
+    let warn_body = gtk::Label::new(Some(
+        "Loopback plays your microphone back immediately. Using open speakers can cause loud acoustic howling.",
+    ));
+    warn_body.add_css_class("caption");
+    warn_body.add_css_class("dim-label");
+    warn_body.set_xalign(0.0);
+    warn_body.set_wrap(true);
+    warn_box.append(&warn_title);
+    warn_box.append(&warn_body);
+    loopback_pop_box.append(&warn_box);
+
+    let loopback_telemetry_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    loopback_telemetry_box.add_css_class("card");
+    let tel_title = gtk::Label::new(Some("SFU Round-Trip Telemetry"));
+    tel_title.add_css_class("caption-heading");
+    tel_title.set_xalign(0.0);
+    let tel_grid = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let mk_metric = |label: &str| {
+        let col = gtk::Box::new(gtk::Orientation::Vertical, 1);
+        col.set_hexpand(true);
+        let k = gtk::Label::new(Some(label));
+        k.add_css_class("caption");
+        k.add_css_class("dim-label");
+        k.set_xalign(0.0);
+        let v = gtk::Label::new(Some("—"));
+        v.add_css_class("caption");
+        v.add_css_class("numeric");
+        v.set_xalign(0.0);
+        col.append(&k);
+        col.append(&v);
+        (col, v)
+    };
+    let (rtt_col, loopback_rtt_val) = mk_metric("RTT");
+    let (jitter_col, loopback_jitter_val) = mk_metric("Jitter");
+    let (loss_col, loopback_loss_val) = mk_metric("Loss");
+    let (codec_col, loopback_codec_val) = mk_metric("Codec");
+    tel_grid.append(&rtt_col);
+    tel_grid.append(&jitter_col);
+    tel_grid.append(&loss_col);
+    tel_grid.append(&codec_col);
+    loopback_telemetry_box.append(&tel_title);
+    loopback_telemetry_box.append(&tel_grid);
+    loopback_telemetry_box.set_visible(false);
+    loopback_pop_box.append(&loopback_telemetry_box);
+
+    let loopback_popover = gtk::Popover::new();
+    loopback_popover.set_child(Some(&loopback_pop_box));
+    loopback_menu_btn.set_popover(Some(&loopback_popover));
+    content_header.pack_end(&loopback_menu_btn);
+
+    // Global active non-transmitting loopback banner.
+    let loopback_banner = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    loopback_banner.add_css_class("accent");
+    loopback_banner.set_margin_start(14);
+    loopback_banner.set_margin_end(14);
+    loopback_banner.set_margin_top(6);
+    loopback_banner.set_margin_bottom(6);
+    let banner_labels = gtk::Box::new(gtk::Orientation::Vertical, 1);
+    banner_labels.set_hexpand(true);
+    let loopback_banner_title = gtk::Label::new(Some("Local Audio Loopback Active"));
+    loopback_banner_title.add_css_class("heading");
+    loopback_banner_title.set_xalign(0.0);
+    let loopback_banner_subtitle =
+        gtk::Label::new(Some("Not transmitting to channel · Local device monitor"));
+    loopback_banner_subtitle.add_css_class("caption");
+    loopback_banner_subtitle.set_xalign(0.0);
+    banner_labels.append(&loopback_banner_title);
+    banner_labels.append(&loopback_banner_subtitle);
+    let loopback_banner_rtt = gtk::Label::new(Some("— ms RTT"));
+    loopback_banner_rtt.add_css_class("caption");
+    loopback_banner_rtt.add_css_class("numeric");
+    loopback_banner_rtt.set_visible(false);
+    let loopback_banner_stop = gtk::Button::with_label("Stop");
+    loopback_banner_stop.add_css_class("pill");
+    loopback_banner.append(&banner_labels);
+    loopback_banner.append(&loopback_banner_rtt);
+    loopback_banner.append(&loopback_banner_stop);
+    loopback_banner.set_visible(false);
 
     // Welcome / connect view (shown when disconnected).
     let server_url_entry = gtk::Entry::new();
@@ -248,6 +442,7 @@ pub fn build_main_window(app: &adw::Application) {
 
     let content_toolbar = adw::ToolbarView::new();
     content_toolbar.add_top_bar(&content_header);
+    content_toolbar.add_top_bar(&loopback_banner);
     content_toolbar.set_content(Some(&content_stack));
 
     let content_page = adw::NavigationPage::builder()
@@ -285,6 +480,27 @@ pub fn build_main_window(app: &adw::Application) {
         deafen_button,
         disconnect_button,
         refresh_button,
+        loopback_banner,
+        loopback_banner_title,
+        loopback_banner_subtitle,
+        loopback_banner_rtt,
+        loopback_banner_stop,
+        loopback_off_btn,
+        loopback_local_btn,
+        loopback_server_btn,
+        loopback_disabled_label,
+        loopback_paused_row,
+        loopback_paused_stop,
+        loopback_level_bar,
+        loopback_level_label,
+        loopback_gain_scale,
+        loopback_gain_label,
+        loopback_deafen_label,
+        loopback_telemetry_box,
+        loopback_rtt_val,
+        loopback_jitter_val,
+        loopback_loss_val,
+        loopback_codec_val,
     };
 
     let ctx = Rc::new(UiContext {
@@ -315,6 +531,8 @@ pub fn build_main_window(app: &adw::Application) {
                     || next.active_channel_id != prev.active_channel_id
                     || next.local_participants != prev.local_participants
                     || next.is_transmitting != prev.is_transmitting
+                    || next.loopback != prev.loopback
+                    || next.loopback_disabled_reason != prev.loopback_disabled_reason
                 {
                     Some(next)
                 } else {
@@ -339,6 +557,14 @@ pub fn build_main_window(app: &adw::Application) {
         .default_height(680)
         .content(&toast_overlay)
         .build();
+
+    let session_close = Arc::clone(&ctx.session);
+    window.connect_close_request(move |_| {
+        if let Ok(mut guard) = session_close.lock() {
+            let _ = guard.stop_loopback();
+        }
+        glib::Propagation::Proceed
+    });
 
     window.present();
 }
@@ -374,7 +600,8 @@ fn wire_signals(
                 let start = Instant::now();
                 let _ = client.health()?;
                 let elapsed_ms = start.elapsed().as_millis() as u64;
-                let info = client.server_info()?;
+                let info_and_caps = client.server_info_with_capabilities()?;
+                let (info, server_caps) = info_and_caps;
                 let (channels, capabilities) = client.list_channels_with_capabilities()?;
                 let presence = client.list_presence().unwrap_or_default();
 
@@ -390,6 +617,7 @@ fn wire_signals(
                     presence,
                     elapsed_ms,
                 )?;
+                guard.set_server_capabilities(server_caps);
                 guard.set_channel_capabilities(capabilities);
                 connected_sse = Some((client, guard.connection_epoch()));
                 Ok(())
@@ -640,6 +868,87 @@ fn wire_signals(
             Ok(())
         });
     });
+
+    // Audio loopback controls.
+    let ctx_c = Rc::clone(ctx);
+    ctx.widgets.loopback_off_btn.connect_clicked(move |_| {
+        spawn_session_task(&ctx_c, |state| state.stop_loopback());
+    });
+    let ctx_c = Rc::clone(ctx);
+    ctx.widgets.loopback_banner_stop.connect_clicked(move |_| {
+        spawn_session_task(&ctx_c, |state| state.stop_loopback());
+    });
+    let ctx_c = Rc::clone(ctx);
+    ctx.widgets.loopback_paused_stop.connect_clicked(move |_| {
+        spawn_session_task(&ctx_c, |state| state.stop_loopback());
+    });
+    let ctx_c = Rc::clone(ctx);
+    ctx.widgets.loopback_local_btn.connect_clicked(move |_| {
+        spawn_session_task(&ctx_c, |state| state.set_loopback_local(true));
+    });
+    let ctx_c = Rc::clone(ctx);
+    ctx.widgets.loopback_server_btn.connect_clicked(move |_| {
+        spawn_background_task(&ctx_c, move |session, tx| {
+            let (client, req, gen) = match session.lock() {
+                Ok(mut guard) => match guard.begin_server_loopback() {
+                    Ok(tuple) => tuple,
+                    Err(err) => {
+                        drop(guard);
+                        send_result(&session, &tx, Err(err));
+                        return;
+                    }
+                },
+                Err(_) => return,
+            };
+            let result = match client.create_loopback_session(&req) {
+                Ok(resp) => {
+                    let sid = resp.session_id.clone();
+                    match session.lock() {
+                        Ok(mut guard) => match guard.finish_server_loopback(gen, resp) {
+                            Ok(true) => Ok(()),
+                            Ok(false) => {
+                                drop(guard);
+                                let _ = client.delete_loopback_session(&sid);
+                                Ok(())
+                            }
+                            Err(err) => {
+                                drop(guard);
+                                let _ = client.delete_loopback_session(&sid);
+                                Err(err)
+                            }
+                        },
+                        Err(_) => {
+                            let _ = client.delete_loopback_session(&sid);
+                            Ok(())
+                        }
+                    }
+                }
+                Err(err) => {
+                    if let Ok(mut guard) = session.lock() {
+                        guard.set_loopback_error(Some(err.to_string()));
+                    }
+                    Err(SessionError::Api(err))
+                }
+            };
+            send_result(&session, &tx, result);
+        });
+    });
+    let ctx_c = Rc::clone(ctx);
+    ctx.widgets
+        .loopback_gain_scale
+        .connect_value_changed(move |scale| {
+            if *ctx_c.syncing_audio.borrow() {
+                return;
+            }
+            let val = scale.value() as f32;
+            if let Ok(mut state) = ctx_c.session.lock() {
+                let clamped = state.set_loopback_gain(val);
+                ctx_c
+                    .widgets
+                    .loopback_gain_label
+                    .set_text(&format!("{}%", (clamped * 100.0).round() as i32));
+            }
+        });
 }
 
 fn spawn_background_task<F>(ctx: &Rc<UiContext>, op: F)
@@ -754,11 +1063,98 @@ fn apply_snapshot(ctx: &UiContext, snapshot: SessionSnapshot) {
         }
     }
 
-    // Update audio toggle buttons without re-entering handlers.
+    // Update audio toggle buttons & loopback controls without re-entering handlers.
     *ctx.syncing_audio.borrow_mut() = true;
     ctx.widgets.mute_button.set_active(snapshot.is_muted);
     ctx.widgets.deafen_button.set_active(snapshot.is_deafened);
+    ctx.widgets
+        .loopback_gain_scale
+        .set_value(f64::from(snapshot.loopback.gain));
+    ctx.widgets.loopback_gain_label.set_text(&format!(
+        "{}%",
+        (snapshot.loopback.gain * 100.0).round() as i32
+    ));
     *ctx.syncing_audio.borrow_mut() = false;
+
+    let lb_active = snapshot.loopback.mode.is_active();
+    let lb_server = snapshot.loopback.mode == LoopbackMode::Server;
+    ctx.widgets.loopback_banner.set_visible(lb_active);
+    ctx.widgets.loopback_paused_row.set_visible(lb_active);
+    ctx.widgets.loopback_telemetry_box.set_visible(lb_server);
+    ctx.widgets
+        .loopback_deafen_label
+        .set_visible(snapshot.is_deafened);
+
+    if lb_active {
+        ctx.widgets.loopback_banner_title.set_text(if lb_server {
+            "Server Audio Loopback Active"
+        } else {
+            "Local Audio Loopback Active"
+        });
+        ctx.widgets.loopback_banner_subtitle.set_text(if lb_server {
+            "Not transmitting to channel · Private SFU round-trip"
+        } else {
+            "Not transmitting to channel · Local device monitor"
+        });
+        ctx.widgets.loopback_banner_rtt.set_visible(lb_server);
+        if lb_server {
+            let rtt_text = snapshot
+                .loopback
+                .telemetry
+                .as_ref()
+                .and_then(|t| t.rtt_ms)
+                .map(|ms| format!("{ms} ms RTT"))
+                .unwrap_or_else(|| "— ms RTT".to_string());
+            ctx.widgets.loopback_banner_rtt.set_text(&rtt_text);
+        }
+    }
+
+    let server_enabled = snapshot.loopback_disabled_reason.is_none();
+    ctx.widgets
+        .loopback_server_btn
+        .set_sensitive(server_enabled);
+    ctx.widgets
+        .loopback_disabled_label
+        .set_visible(!server_enabled);
+    if let Some(reason) = &snapshot.loopback_disabled_reason {
+        ctx.widgets.loopback_disabled_label.set_text(reason);
+    }
+
+    let display_level = if !lb_active || snapshot.is_deafened {
+        0.0
+    } else {
+        snapshot.loopback.audio_level
+    };
+    ctx.widgets
+        .loopback_level_bar
+        .set_value(f64::from(display_level.clamp(0.0, 1.0)));
+    ctx.widgets.loopback_level_label.set_text(&format!(
+        "{}%",
+        (display_level.clamp(0.0, 1.0) * 100.0).round() as i32
+    ));
+
+    if lb_server {
+        if let Some(tel) = &snapshot.loopback.telemetry {
+            ctx.widgets.loopback_rtt_val.set_text(
+                &tel.rtt_ms
+                    .map(|v| format!("{v} ms"))
+                    .unwrap_or_else(|| "—".to_string()),
+            );
+            ctx.widgets.loopback_jitter_val.set_text(
+                &tel.jitter_ms
+                    .map(|v| format!("{v:.1} ms"))
+                    .unwrap_or_else(|| "—".to_string()),
+            );
+            ctx.widgets.loopback_loss_val.set_text(
+                &tel.packet_loss_pct
+                    .map(|v| format!("{v:.1}%"))
+                    .unwrap_or_else(|| "—".to_string()),
+            );
+            ctx.widgets
+                .loopback_codec_val
+                .set_text(tel.audio_codec.as_deref().unwrap_or("opus"));
+        }
+    }
 
     if !snapshot.is_connected {
         ctx.widgets.content_title.set_title("Mumbo");

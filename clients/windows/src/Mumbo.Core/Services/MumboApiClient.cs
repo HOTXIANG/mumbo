@@ -259,6 +259,39 @@ public sealed class MumboApiClient
         return await ReadJsonOrThrowAsync<JoinTokenResponse>(response, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>Creates an ephemeral private server audio loopback session.</summary>
+    public async Task<LoopbackSessionResponse> CreateLoopbackSessionAsync(
+        CreateLoopbackSessionRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        using HttpResponseMessage response = await _httpClient.PostAsJsonAsync(
+            BuildUri("api/v1/loopback/session"), request, JsonOptions, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<LoopbackSessionResponse>(response, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Idempotently deletes an ephemeral private server audio loopback session.</summary>
+    public async Task DeleteLoopbackSessionAsync(
+        string sessionId,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            throw new ArgumentException("Loopback session ID must not be empty.", nameof(sessionId));
+        }
+
+        string encodedId = Uri.EscapeDataString(sessionId.Trim());
+        using HttpResponseMessage response = await _httpClient.DeleteAsync(
+            BuildUri($"api/v1/loopback/session/{encodedId}"), cancellationToken)
+            .ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode && response.StatusCode != HttpStatusCode.NotFound)
+        {
+            throw await BuildApiExceptionAsync(response, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     private Uri BuildUri(string relativePath) => new(_baseUri, relativePath);
 
     private static string NormalizeBaseUrl(string baseUrl)

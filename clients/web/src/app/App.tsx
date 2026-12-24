@@ -12,6 +12,7 @@ import { ChatPane } from "./ChatPane.tsx";
 import { ConnectionStatsModal } from "./ConnectionStatsModal.tsx";
 import { ParticipantAudioModal } from "./ParticipantAudioModal.tsx";
 import { FloatingPttButton } from "./FloatingPttButton.tsx";
+import { LoopbackBanner, LoopbackPanel } from "./LoopbackPanel.tsx";
 import {
   IconAlert,
   IconCheck,
@@ -22,6 +23,7 @@ import {
   IconMicOff,
   IconMoon,
   IconPhoneDown,
+  IconSliders,
   IconSpeaker,
   IconSpeakerOff,
   IconStats,
@@ -52,6 +54,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
   );
   const [compactPane, setCompactPane] = useState<CompactPane>("channels");
   const [statsOpen, setStatsOpen] = useState(false);
+  const [loopbackOpen, setLoopbackOpen] = useState(false);
   const [audioModalUser, setAudioModalUser] = useState<PresenceParticipant | null>(null);
 
   useEffect(() => controller.subscribe(setState), [controller]);
@@ -237,6 +240,17 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           <button
             type="button"
             class="btn-ghost"
+            onClick={() => setLoopbackOpen((prev) => !prev)}
+            title="Audio Loopback Test"
+            aria-label="Audio Loopback Test"
+            aria-pressed={loopbackOpen}
+          >
+            <IconSliders />
+          </button>
+
+          <button
+            type="button"
+            class="btn-ghost"
             onClick={() => {
               setStatsOpen(true);
               if (inVoice) onRefreshQoS();
@@ -268,6 +282,11 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           </button>
         </div>
       </header>
+
+      <LoopbackBanner
+        loopback={state.loopback}
+        onStop={() => void controller.stopLoopback()}
+      />
 
       {!splitEnabled && (
         <nav class="compact-tabs" aria-label="View switcher">
@@ -327,6 +346,18 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           pressed={state.isPttPressed}
           disabled={!inVoice || state.isDeafened}
           onPressChange={(pressed) => void controller.setPttPressed(pressed)}
+        />
+      )}
+
+      {loopbackOpen && (
+        <LoopbackPanel
+          loopback={state.loopback}
+          isDeafened={state.isDeafened}
+          serverDisabledReason={controller.getServerLoopbackDisabledReason()}
+          onSelectMode={(mode) => void controller.setLoopbackMode(mode)}
+          onGainChange={(gain) => controller.setLoopbackGain(gain)}
+          onStop={() => void controller.stopLoopback()}
+          onClose={() => setLoopbackOpen(false)}
         />
       )}
 

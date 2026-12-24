@@ -105,6 +105,14 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private CancellationTokenSource? _eventStreamCts;
     private Task? _eventStreamTask;
     private string? _lastEventId;
+    private LoopbackMode _loopbackMode = LoopbackMode.Off;
+    private double _loopbackGain = LoopbackDefaults.DefaultGain;
+    private bool _isLoopbackUplinkPaused;
+    private float _loopbackAudioLevel;
+    private LoopbackTelemetry? _loopbackTelemetry;
+    private string? _activeLoopbackSessionId;
+    private string? _loopbackError;
+    private long _loopbackGeneration;
 
     public MumboSessionStore(
         IVoiceTransport transport,
@@ -294,6 +302,43 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     public bool IsMuted => _transport.IsMuted;
 
     public bool IsDeafened => _transport.IsDeafened;
+
+    public LoopbackMode LoopbackMode => _loopbackMode;
+
+    public double LoopbackGain => _loopbackGain;
+
+    public bool IsLoopbackUplinkPaused => _isLoopbackUplinkPaused;
+
+    public float LoopbackAudioLevel => IsDeafened || _loopbackMode == LoopbackMode.Off ? 0f : _loopbackAudioLevel;
+
+    public LoopbackTelemetry? LoopbackTelemetry => _loopbackTelemetry;
+
+    public string? LoopbackError => _loopbackError;
+
+    public string? LoopbackServerDisabledReason
+    {
+        get
+        {
+            if (!_isConnected || _serverInfo is null)
+            {
+                return "Connect to a Mumbo server to enable Server loopback.";
+            }
+
+            if (_serverInfo.ServerLoopbackEnabled is false)
+            {
+                return "Server loopback is disabled by this server's configuration.";
+            }
+
+            if (_serverInfo.ServerLoopbackEnabled is null)
+            {
+                return "Server loopback is not advertised by this server.";
+            }
+
+            return null;
+        }
+    }
+
+    public bool IsServerLoopbackAvailable => LoopbackServerDisabledReason is null;
 
     public bool IsTransmitting => _transport.IsTransmitting;
 
@@ -1136,6 +1181,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     public async Task DisconnectAsync(CancellationToken cancellationToken = default)
     {
+        await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
         await StopPresencePollingAsync().ConfigureAwait(false);
         await StopEventStreamAsync().ConfigureAwait(false);
         await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
@@ -1271,6 +1317,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
             }
 
+            await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
             await _transport.ConnectAsync(token, cancellationToken).ConfigureAwait(false);
             SelectedChannelId = channelId;
             if (_transmitMode == TransmitMode.VoiceActivity && !_transport.IsMuted && !_transport.IsDeafened)
@@ -1308,6 +1355,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     public async Task LeaveChannelAsync(CancellationToken cancellationToken = default)
     {
+        await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
         string? previousChannelId = ActiveChannelId;
         string? previousName = ActiveChannel?.Name;
         IsScreenShareEnabled = false;
@@ -1366,10 +1414,201 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         await TrySetTransmittingAsync(active, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task SetLoopbackModeAsync(LoopbackMode mode, CancellationToken cancellationToken = default)
+    {
+        if (mode == LoopbackMode.Off)
+        {
+            await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (mode == LoopbackMode.Server)
+        {
+            string? disabledReason = LoopbackServerDisabledReason;
+            if (disabledReason is not null)
+            {
+                _loopbackError = disabledReason;
+                OnPropertyChanged(nameof(LoopbackError));
+                PushToast("Server loopback unavailable", disabledReason, ToastSeverity.Warning);
+                return;
+            }
+        }
+
+        long gen = Interlocked.Increment(ref _loopbackGeneration);
+        await StopLoopbackInternalAsync(bumpGeneration: false, cancellationToken).ConfigureAwait(false);
+        _loopbackError = null;
+        OnPropertyChanged(nameof(LoopbackError));
+
+        if (mode == LoopbackMode.Local)
+        {
+            try
+            {
+                await _transport.SetLoopbackLocalAsync(true, cancellationToken).ConfigureAwait(false);
+                _loopbackMode = LoopbackMode.Local;
+                _isLoopbackUplinkPaused = true;
+                _loopbackTelemetry = null;
+                NotifyLoopbackChanged();
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _loopbackError = ex.Message;
+                _loopbackMode = LoopbackMode.Off;
+                _isLoopbackUplinkPaused = false;
+                NotifyLoopbackChanged();
+                PushToast("Loopback error", ex.Message, ToastSeverity.Error);
+            }
+
+            return;
+        }
+
+        MumboApiClient? client = _apiClient;
+        ServerBookmark? bookmark = ActiveBookmark;
+        if (client is null || bookmark is null)
+        {
+            _loopbackError = "Connect to a Mumbo server to enable Server loopback.";
+            NotifyLoopbackChanged();
+            return;
+        }
+
+        string? createdSessionId = null;
+        try
+        {
+            LoopbackSessionResponse session = await client.CreateLoopbackSessionAsync(
+                new CreateLoopbackSessionRequest(
+                    Identity: bookmark.Identity,
+                    DisplayName: string.IsNullOrWhiteSpace(bookmark.DisplayName) ? bookmark.Identity : bookmark.DisplayName,
+                    ChannelId: ActiveChannelId ?? SelectedChannelId),
+                cancellationToken).ConfigureAwait(false);
+            createdSessionId = session.SessionId;
+
+            if (Volatile.Read(ref _loopbackGeneration) != gen || IsDisposed())
+            {
+                await TryDeleteLoopbackSessionAsync(client, createdSessionId).ConfigureAwait(false);
+                return;
+            }
+
+            await _transport.StartServerLoopbackAsync(session, cancellationToken).ConfigureAwait(false);
+            _activeLoopbackSessionId = createdSessionId;
+            _loopbackMode = LoopbackMode.Server;
+            _isLoopbackUplinkPaused = true;
+            _loopbackTelemetry = _transport.LoopbackTelemetry ?? new LoopbackTelemetry(
+                AudioCodec: "opus",
+                AudioProfile: session.AudioProfile);
+            NotifyLoopbackChanged();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            if (createdSessionId is not null)
+            {
+                await TryDeleteLoopbackSessionAsync(client, createdSessionId).ConfigureAwait(false);
+            }
+
+            _activeLoopbackSessionId = null;
+            _loopbackMode = LoopbackMode.Off;
+            _isLoopbackUplinkPaused = false;
+            _loopbackTelemetry = null;
+            _loopbackError = ex.Message;
+            NotifyLoopbackChanged();
+            PushToast("Server loopback failed", ex.Message, ToastSeverity.Error);
+        }
+    }
+
+    public async Task SetLoopbackGainAsync(double gain, CancellationToken cancellationToken = default)
+    {
+        double clamped = LoopbackDefaults.ClampGain(gain);
+        _loopbackGain = clamped;
+        OnPropertyChanged(nameof(LoopbackGain));
+        try
+        {
+            await _transport.SetLoopbackGainAsync(clamped, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _loopbackError = ex.Message;
+            OnPropertyChanged(nameof(LoopbackError));
+        }
+    }
+
+    public Task StopLoopbackAsync(CancellationToken cancellationToken = default) =>
+        StopLoopbackInternalAsync(bumpGeneration: true, cancellationToken);
+
+    private async Task StopLoopbackInternalAsync(bool bumpGeneration, CancellationToken cancellationToken)
+    {
+        if (bumpGeneration)
+        {
+            Interlocked.Increment(ref _loopbackGeneration);
+        }
+
+        string? sessionId = _activeLoopbackSessionId;
+        MumboApiClient? client = _apiClient;
+        _activeLoopbackSessionId = null;
+        _loopbackMode = LoopbackMode.Off;
+        _isLoopbackUplinkPaused = false;
+        _loopbackAudioLevel = 0f;
+        _loopbackTelemetry = null;
+
+        try
+        {
+            await _transport.StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Ignore transport teardown errors while ensuring server session cleanup still runs.
+        }
+
+        if (!string.IsNullOrWhiteSpace(sessionId) && client is not null)
+        {
+            await TryDeleteLoopbackSessionAsync(client, sessionId).ConfigureAwait(false);
+        }
+
+        NotifyLoopbackChanged();
+    }
+
+    private static async Task TryDeleteLoopbackSessionAsync(MumboApiClient client, string sessionId)
+    {
+        try
+        {
+            await client.DeleteLoopbackSessionAsync(sessionId, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Best-effort idempotent teardown.
+        }
+    }
+
+    private void NotifyLoopbackChanged()
+    {
+        OnPropertyChanged(nameof(LoopbackMode));
+        OnPropertyChanged(nameof(LoopbackGain));
+        OnPropertyChanged(nameof(IsLoopbackUplinkPaused));
+        OnPropertyChanged(nameof(LoopbackAudioLevel));
+        OnPropertyChanged(nameof(LoopbackTelemetry));
+        OnPropertyChanged(nameof(LoopbackServerDisabledReason));
+        OnPropertyChanged(nameof(IsServerLoopbackAvailable));
+        OnPropertyChanged(nameof(LoopbackError));
+    }
+
     public void DismissToast() => LatestToast = null;
 
     public void Dispose()
     {
+        string? loopbackSessionId = _activeLoopbackSessionId;
+        MumboApiClient? loopbackClient = _apiClient;
+        _activeLoopbackSessionId = null;
+        Interlocked.Increment(ref _loopbackGeneration);
+        if (!string.IsNullOrWhiteSpace(loopbackSessionId) && loopbackClient is not null)
+        {
+            _ = TryDeleteLoopbackSessionAsync(loopbackClient, loopbackSessionId);
+        }
+        try
+        {
+            _ = _transport.StopLoopbackAsync(CancellationToken.None);
+        }
+        catch
+        {
+            // Ignore errors during disposal.
+        }
+
         CancellationTokenSource? pollCts;
         Task? pollTask;
         lock (_stateSync)
@@ -2064,6 +2303,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
 
         RebuildParticipantsByChannel();
+        if (_transport.LoopbackMode == _loopbackMode)
+        {
+            _loopbackAudioLevel = _transport.LoopbackAudioLevel;
+            _loopbackTelemetry = _transport.LoopbackTelemetry;
+        }
+
         OnPropertyChanged(nameof(VoiceState));
         OnPropertyChanged(nameof(ActiveChannelId));
         OnPropertyChanged(nameof(ActiveChannel));
@@ -2074,6 +2319,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         OnPropertyChanged(nameof(IsLocalServerDeafened));
         OnPropertyChanged(nameof(LocalAudioLevel));
         OnPropertyChanged(nameof(Participants));
+        NotifyLoopbackChanged();
     }
 
     private ParticipantState? GetLocalParticipant()

@@ -14,12 +14,21 @@ import {
 import type {
   Channel,
   LiveKitExtendedSnapshot,
+  LiveKitRoomFactory,
   LiveKitWebVoiceTransport,
   MediaQoSSnapshot,
   MumboTextMessagePayload,
   PresenceParticipant,
   PublicEvent,
 } from "../index.ts";
+import {
+  DualRoomServerLoopbackEngine,
+  INITIAL_LOOPBACK_STATE,
+  WebAudioLocalLoopbackEngine,
+  clampLoopbackGain,
+  getServerLoopbackDisabledReason,
+} from "../loopback.ts";
+import type { LoopbackMode, LoopbackStateSnapshot } from "../loopback.ts";
 import {
   MumboWebSessionController,
   buildMumboInviteUrl,
@@ -45,6 +54,7 @@ import type {
 
 export interface MumboWebClientControllerOptions {
   transport: LiveKitWebVoiceTransport;
+  roomFactory?: LiveKitRoomFactory;
   fetchImpl?: typeof fetch;
   attachMcpBridge?: boolean;
   initialHref?: string;
@@ -55,6 +65,8 @@ export class MumboWebClientController {
   private readonly session: MumboWebSessionController;
   private readonly fetchImpl: typeof fetch;
   private readonly mcpBridge: MumboWebClientMCPBridge;
+  private readonly localLoopback: WebAudioLocalLoopbackEngine;
+  private readonly serverLoopback: DualRoomServerLoopbackEngine | null;
   private readonly listeners = new Set<(state: WebAppViewState) => void>();
   private readonly toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly pendingChatTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -65,6 +77,7 @@ export class MumboWebClientController {
   private state: WebAppViewState = { ...INITIAL_WEB_APP_STATE };
   private disposed = false;
   private serverConnectGen = 0;
+  private loopbackGen = 0;
   private nextToastId = 1;
   private nextMsgSeq = 1;
   private unsubSession?: () => void;
@@ -75,6 +88,10 @@ export class MumboWebClientController {
     this.session = new MumboWebSessionController(this.transport);
     this.fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
     this.mcpBridge = new MumboWebClientMCPBridge({ platform: "web" });
+    this.localLoopback = new WebAudioLocalLoopbackEngine();
+    this.serverLoopback = options.roomFactory
+      ? new DualRoomServerLoopbackEngine(options.roomFactory)
+      : null;
 
     if (options.attachMcpBridge) {
       this.mcpBridge.attachGlobalDebugBridge();
@@ -290,6 +307,7 @@ export class MumboWebClientController {
     });
 
     try {
+      await this.stopLoopback();
       const join = await this.api.requestJoinToken(targetId, {
         identity,
         display_name: displayName,
@@ -321,6 +339,7 @@ export class MumboWebClientController {
   }
 
   async leaveChannel(): Promise<void> {
+    await this.stopLoopback();
     const prevChannelId = this.state.joinedChannelId;
     this.clearStreamHandlers();
     try {
@@ -345,6 +364,7 @@ export class MumboWebClientController {
   }
 
   async disconnectServer(): Promise<void> {
+    await this.stopLoopback();
     this.serverConnectGen += 1;
     this.stopEventStream();
     this.clearStreamHandlers();
@@ -389,10 +409,166 @@ export class MumboWebClientController {
 
   async toggleDeafened(): Promise<void> {
     try {
-      await this.session.setDeafened(!this.state.isDeafened);
+      const nextDeafened = !this.state.isDeafened;
+      this.localLoopback.setMuted(nextDeafened);
+      this.serverLoopback?.setMuted(nextDeafened);
+      await this.session.setDeafened(nextDeafened);
     } catch (err) {
       this.pushToast("error", "Audio output error", err instanceof Error ? err.message : String(err));
     }
+  }
+
+  getServerLoopbackDisabledReason(): string | null {
+    return getServerLoopbackDisabledReason(this.state.serverConnected, this.state.serverInfo);
+  }
+
+  setLoopbackGain(rawGain: number): void {
+    const gain = clampLoopbackGain(rawGain);
+    this.localLoopback.setGain(gain);
+    this.serverLoopback?.setGain(gain);
+    this.patchLoopback({ gain });
+  }
+
+  async setLoopbackMode(mode: LoopbackMode): Promise<void> {
+    if (mode === "off") {
+      await this.stopLoopback();
+      return;
+    }
+
+    if (mode === "server") {
+      const reason = this.getServerLoopbackDisabledReason();
+      if (reason) {
+        this.patchLoopback({ error: reason });
+        this.pushToast("error", "Server loopback unavailable", reason);
+        return;
+      }
+      if (!this.serverLoopback || !this.api) {
+        const msg = "Server loopback transport is not configured.";
+        this.patchLoopback({ error: msg });
+        return;
+      }
+    }
+
+    const gen = ++this.loopbackGen;
+    await this.stopLoopbackInternal(false);
+    this.patchLoopback({ error: null });
+
+    // Pause normal room uplink immediately when entering local or server loopback.
+    if (this.state.connectionState.status === "connected" && !this.state.isMuted) {
+      try {
+        await this.session.setMuted(true);
+      } catch {
+        // Best-effort mute to guarantee zero channel leakage.
+      }
+    }
+
+    if (mode === "local") {
+      try {
+        await this.localLoopback.start(this.state.loopback.gain, this.state.isDeafened);
+        if (gen !== this.loopbackGen || this.disposed) {
+          await this.localLoopback.stop();
+          return;
+        }
+        this.patchLoopback({
+          mode: "local",
+          uplinkPaused: true,
+          activeSessionId: null,
+          telemetry: null,
+          error: null,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Failed to start local loopback.";
+        this.patchLoopback({
+          mode: "off",
+          uplinkPaused: false,
+          audioLevel: 0,
+          error: msg,
+        });
+        this.pushToast("error", "Loopback error", msg);
+      }
+      return;
+    }
+
+    const api = this.api!;
+    const engine = this.serverLoopback!;
+    let createdSessionId: string | null = null;
+    try {
+      const displayName = this.state.displayName.trim() || "Web Guest";
+      const identity = this.state.identity.trim() || sanitizeIdentity(displayName);
+      const session = await api.createLoopbackSession({
+        identity,
+        display_name: displayName,
+        channel_id: this.state.joinedChannelId ?? this.state.selectedChannelId ?? undefined,
+      });
+      createdSessionId = session.session_id;
+
+      if (gen !== this.loopbackGen || this.disposed) {
+        await api.deleteLoopbackSession(createdSessionId).catch(() => undefined);
+        return;
+      }
+
+      await engine.start(session, this.state.loopback.gain, this.state.isDeafened);
+      if (gen !== this.loopbackGen || this.disposed) {
+        await engine.stop();
+        await api.deleteLoopbackSession(createdSessionId).catch(() => undefined);
+        return;
+      }
+
+      this.patchLoopback({
+        mode: "server",
+        uplinkPaused: true,
+        activeSessionId: createdSessionId,
+        telemetry: engine.getTelemetry(),
+        error: null,
+      });
+    } catch (err) {
+      if (createdSessionId) {
+        await api.deleteLoopbackSession(createdSessionId).catch(() => undefined);
+      }
+      const msg = err instanceof Error ? err.message : "Failed to start server loopback.";
+      this.patchLoopback({
+        mode: "off",
+        uplinkPaused: false,
+        audioLevel: 0,
+        activeSessionId: null,
+        telemetry: null,
+        error: msg,
+      });
+      this.pushToast("error", "Server loopback failed", msg);
+    }
+  }
+
+  async stopLoopback(): Promise<void> {
+    await this.stopLoopbackInternal(true);
+  }
+
+  private async stopLoopbackInternal(bumpGen: boolean): Promise<void> {
+    if (bumpGen) {
+      this.loopbackGen += 1;
+    }
+    const prevSessionId = this.state.loopback.activeSessionId;
+    const api = this.api;
+
+    this.patchLoopback({
+      ...INITIAL_LOOPBACK_STATE,
+      gain: this.state.loopback.gain,
+    });
+
+    await this.localLoopback.stop();
+    const engineSessionId = this.serverLoopback ? await this.serverLoopback.stop() : null;
+    const sessionToDelete = engineSessionId ?? prevSessionId;
+    if (sessionToDelete && api) {
+      await api.deleteLoopbackSession(sessionToDelete).catch(() => undefined);
+    }
+  }
+
+  private patchLoopback(partial: Partial<LoopbackStateSnapshot>): void {
+    this.patch({
+      loopback: {
+        ...this.state.loopback,
+        ...partial,
+      },
+    });
   }
 
   async setTransmitMode(mode: WebTransmitMode): Promise<void> {
@@ -510,6 +686,7 @@ export class MumboWebClientController {
 
   dispose(): void {
     this.disposed = true;
+    void this.stopLoopback();
     this.stopEventStream();
     this.clearStreamHandlers();
     this.unsubSession?.();

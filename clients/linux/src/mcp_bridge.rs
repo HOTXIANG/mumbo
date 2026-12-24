@@ -172,6 +172,7 @@ mod tests {
                 channel_count: 1,
                 mcp_endpoint: Some("/mcp".to_string()),
             }),
+            server_capabilities: crate::api::ServerCapabilities::default(),
             latency_ms: Some(12),
             flat_channels: Vec::new(),
             channel_capabilities: HashMap::new(),
@@ -184,6 +185,9 @@ mod tests {
             is_deafened: false,
             is_transmitting: true,
             transmit_mode: TransmitMode::PushToTalk,
+            loopback: crate::voice::LoopbackState::default(),
+            loopback_disabled_reason: None,
+            loopback_error: None,
             presence: Vec::new(),
             local_participants: vec![ParticipantState {
                 identity: "alice".to_string(),

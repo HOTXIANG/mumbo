@@ -14,9 +14,13 @@ use mumbo_core::{
     FlatChannelEntry, JoinTokenRequest, PresenceParticipant, ServerInfo,
 };
 
-pub use crate::api::ChannelCapabilities;
-use crate::api::{ApiError, DecodedSseEvent, HttpTransport, MumboApiClient};
-use crate::voice::{ParticipantState, TransmitMode, VoiceError, VoiceTransport};
+use crate::api::{
+    ApiError, CreateLoopbackSessionRequest, DecodedSseEvent, HttpTransport, MumboApiClient,
+};
+pub use crate::api::{ChannelCapabilities, ServerCapabilities};
+use crate::voice::{
+    LoopbackState, ParticipantState, ServerLoopbackParams, TransmitMode, VoiceError, VoiceTransport,
+};
 
 /// User-facing badge descriptor derived from optional channel capabilities.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,10 +143,11 @@ impl From<VoiceError> for SessionError {
 }
 
 /// Snapshot of state consumed by GTK4 views and tests.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SessionSnapshot {
     pub is_connected: bool,
     pub server_info: Option<ServerInfo>,
+    pub server_capabilities: ServerCapabilities,
     pub latency_ms: Option<u64>,
     pub flat_channels: Vec<FlatChannelEntry>,
     pub channel_capabilities: HashMap<String, ChannelCapabilities>,
@@ -153,6 +158,9 @@ pub struct SessionSnapshot {
     pub is_deafened: bool,
     pub is_transmitting: bool,
     pub transmit_mode: TransmitMode,
+    pub loopback: LoopbackState,
+    pub loopback_disabled_reason: Option<String>,
+    pub loopback_error: Option<String>,
     pub presence: Vec<PresenceParticipant>,
     pub local_participants: Vec<ParticipantState>,
 }
@@ -176,6 +184,7 @@ pub struct MumboSessionState {
     bookmarks: Vec<ServerBookmark>,
     active_bookmark: Option<ServerBookmark>,
     server_info: Option<ServerInfo>,
+    server_capabilities: ServerCapabilities,
     channels: Vec<Channel>,
     channel_capabilities: HashMap<String, ChannelCapabilities>,
     channel_tree: Vec<ChannelNode>,
@@ -188,6 +197,9 @@ pub struct MumboSessionState {
     transmit_mode: TransmitMode,
     latest_toast: Option<ToastMessage>,
     connection_epoch: u64,
+    active_loopback_session_id: Option<String>,
+    loopback_error: Option<String>,
+    loopback_generation: u64,
 }
 
 impl MumboSessionState {
@@ -208,6 +220,7 @@ impl MumboSessionState {
             bookmarks: vec![ServerBookmark::default_local()],
             active_bookmark: None,
             server_info: None,
+            server_capabilities: ServerCapabilities::default(),
             channels: Vec::new(),
             channel_capabilities: HashMap::new(),
             channel_tree: Vec::new(),
@@ -220,6 +233,9 @@ impl MumboSessionState {
             transmit_mode: TransmitMode::VoiceActivity,
             latest_toast: None,
             connection_epoch: 0,
+            active_loopback_session_id: None,
+            loopback_error: None,
+            loopback_generation: 0,
         }
     }
 
@@ -367,12 +383,123 @@ impl MumboSessionState {
         let _ = client.health()?;
         let elapsed_ms = start.elapsed().as_millis() as u64;
 
-        let info = client.server_info()?;
+        let (info, server_caps) = client.server_info_with_capabilities()?;
         let (channels, capabilities) = client.list_channels_with_capabilities()?;
         let presence = client.list_presence().unwrap_or_default();
 
         self.apply_connected(client, bookmark, info, channels, presence, elapsed_ms)?;
+        self.set_server_capabilities(server_caps);
         self.set_channel_capabilities(capabilities);
+        Ok(())
+    }
+
+    pub fn set_server_capabilities(&mut self, caps: ServerCapabilities) {
+        self.server_capabilities = caps;
+    }
+
+    pub fn loopback_server_disabled_reason(&self) -> Option<String> {
+        if !self.is_connected || self.server_info.is_none() {
+            return Some("Connect to a Mumbo server to enable Server loopback.".to_string());
+        }
+        match self.server_capabilities.server_loopback_enabled {
+            Some(true) => None,
+            Some(false) => {
+                Some("Server loopback is disabled by this server's configuration.".to_string())
+            }
+            None => Some("Server loopback is not advertised by this server.".to_string()),
+        }
+    }
+
+    pub fn loopback_generation(&self) -> u64 {
+        self.loopback_generation
+    }
+
+    pub fn set_loopback_local(&mut self, enabled: bool) -> Result<(), SessionError> {
+        self.stop_loopback()?;
+        self.loopback_error = None;
+        if enabled {
+            self.voice.set_loopback_local(true)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_loopback_gain(&mut self, gain: f32) -> f32 {
+        self.voice.set_loopback_gain(gain)
+    }
+
+    pub fn begin_server_loopback(
+        &mut self,
+    ) -> Result<(MumboApiClient, CreateLoopbackSessionRequest, u64), SessionError> {
+        if let Some(reason) = self.loopback_server_disabled_reason() {
+            self.loopback_error = Some(reason.clone());
+            return Err(SessionError::Voice(VoiceError::Transport(reason)));
+        }
+        let client = self.require_client()?.clone();
+        let bookmark = self
+            .active_bookmark
+            .clone()
+            .ok_or(SessionError::NotConnected)?;
+        self.stop_loopback()?;
+        let gen = self.loopback_generation;
+        let display_name = if bookmark.display_name.trim().is_empty() {
+            bookmark.identity.clone()
+        } else {
+            bookmark.display_name.clone()
+        };
+        let req = CreateLoopbackSessionRequest {
+            identity: bookmark.identity,
+            display_name: Some(display_name),
+            channel_id: self
+                .active_channel_id()
+                .map(str::to_string)
+                .or_else(|| self.selected_channel_id.clone()),
+        };
+        Ok((client, req, gen))
+    }
+
+    pub fn finish_server_loopback(
+        &mut self,
+        gen: u64,
+        session: crate::api::LoopbackSessionResponse,
+    ) -> Result<bool, SessionError> {
+        if gen != self.loopback_generation {
+            return Ok(false);
+        }
+        let audio_profile = mumbo_voice::AudioProfile::parse(&session.audio_profile)
+            .unwrap_or(mumbo_voice::AudioProfile::Voice);
+        let session_id = session.session_id.clone();
+        let params = ServerLoopbackParams {
+            session_id: session.session_id,
+            room_name: session.room_name,
+            url: session.url,
+            publisher_token: session.publisher_token,
+            subscriber_token: session.subscriber_token,
+            publisher_identity: session.publisher_identity,
+            subscriber_identity: session.subscriber_identity,
+            audio_profile,
+        };
+        if let Err(err) = self.voice.start_server_loopback(params) {
+            self.loopback_error = Some(err.to_string());
+            return Err(SessionError::Voice(err));
+        }
+        self.active_loopback_session_id = Some(session_id);
+        self.loopback_error = None;
+        Ok(true)
+    }
+
+    pub fn set_loopback_error(&mut self, msg: Option<String>) {
+        self.loopback_error = msg;
+    }
+
+    pub fn stop_loopback(&mut self) -> Result<(), SessionError> {
+        self.loopback_generation = self.loopback_generation.wrapping_add(1);
+        let session_id = self.active_loopback_session_id.take();
+        let client = self.api_client.clone();
+        let stop_res = self.voice.stop_loopback();
+        if let (Some(sid), Some(c)) = (session_id, client) {
+            let _ = c.delete_loopback_session(&sid);
+        }
+        stop_res?;
         Ok(())
     }
 
@@ -509,6 +636,7 @@ impl MumboSessionState {
         channel_id: &str,
         token: &mumbo_core::JoinTokenResponse,
     ) -> Result<(), SessionError> {
+        self.voice.stop_loopback()?;
         let room_name = token.room_name.clone();
         self.voice.connect(token)?;
         self.selected_channel_id = Some(channel_id.to_string());
@@ -522,11 +650,14 @@ impl MumboSessionState {
 
     /// Disconnects from both the voice transport and control-plane session.
     pub fn disconnect(&mut self) -> Result<(), SessionError> {
+        let _ = self.stop_loopback();
         self.voice.disconnect()?;
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
         self.api_client = None;
         self.active_bookmark = None;
         self.server_info = None;
+        self.server_capabilities = ServerCapabilities::default();
+        self.loopback_error = None;
         self.presence.clear();
         self.latency_ms = None;
         self.is_connected = false;
@@ -626,6 +757,7 @@ impl MumboSessionState {
     }
 
     pub fn leave_channel(&mut self) -> Result<(), SessionError> {
+        let _ = self.stop_loopback();
         self.voice.disconnect()?;
         Ok(())
     }
@@ -652,6 +784,7 @@ impl MumboSessionState {
         SessionSnapshot {
             is_connected: self.is_connected,
             server_info: self.server_info.clone(),
+            server_capabilities: self.server_capabilities.clone(),
             latency_ms: self.latency_ms,
             flat_channels: self.flat_channels.clone(),
             channel_capabilities: self.channel_capabilities.clone(),
@@ -662,6 +795,9 @@ impl MumboSessionState {
             is_deafened: self.voice.is_deafened(),
             is_transmitting: self.voice.is_transmitting(),
             transmit_mode: self.transmit_mode,
+            loopback: self.voice.loopback_state(),
+            loopback_disabled_reason: self.loopback_server_disabled_reason(),
+            loopback_error: self.loopback_error.clone(),
             presence: self.presence.clone(),
             local_participants: self.voice.participants().to_vec(),
         }
@@ -1136,5 +1272,95 @@ mod tests {
         assert!(session.presence().is_empty());
         assert_eq!(session.flat_channels().len(), 1);
         session.sync_voice_state();
+    }
+
+    #[test]
+    fn loopback_offline_local_server_lifecycle_and_redaction() {
+        let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let deleted_clone = Arc::clone(&deleted);
+        struct RecordingTransport {
+            deleted: Arc<Mutex<Vec<String>>>,
+        }
+        impl HttpTransport for RecordingTransport {
+            fn send(&self, request: &HttpRequest) -> Result<HttpResponse, ApiError> {
+                if request.method == "DELETE" && request.url.contains("/api/v1/loopback/session/") {
+                    if let Some((_, sid)) = request.url.rsplit_once('/') {
+                        self.deleted.lock().unwrap().push(sid.to_string());
+                    }
+                    return Ok(HttpResponse {
+                        status: 204,
+                        body: Vec::new(),
+                    });
+                }
+                if request.url.ends_with("/healthz") {
+                    return Ok(json_resp(200, r#"{"status":"ok"}"#));
+                }
+                if request.url.ends_with("/api/v1/server") {
+                    return Ok(json_resp(
+                        200,
+                        r#"{"name":"Dev","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":1,"server_loopback_enabled":true}"#,
+                    ));
+                }
+                if request.url.ends_with("/api/v1/channels") {
+                    return Ok(json_resp(
+                        200,
+                        r#"{"channels":[{"id":"root","parent_id":null,"name":"Root","description":"","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-24T00:00:00Z"}]}"#,
+                    ));
+                }
+                if request.url.ends_with("/api/v1/presence") {
+                    return Ok(json_resp(200, r#"{"participants":[]}"#));
+                }
+                if request.method == "POST" && request.url.ends_with("/api/v1/loopback/session") {
+                    return Ok(json_resp(
+                        201,
+                        r#"{"session_id":"lnx-lb-1","room_name":"mumbo-loopback-secret","url":"ws://127.0.0.1:7880","audio_profile":"music_hifi","publisher_identity":"pub-a","subscriber_identity":"sub-a","publisher_token":"PUB_SECRET","subscriber_token":"SUB_SECRET","token_ttl_seconds":300,"expires_at":"2026-12-25T00:00:00Z"}"#,
+                    ));
+                }
+                Err(ApiError::Transport(format!("unexpected {}", request.url)))
+            }
+        }
+
+        let http = Arc::new(RecordingTransport {
+            deleted: deleted_clone,
+        });
+        let mut session =
+            MumboSessionState::with_http_transport(Box::new(MockVoiceTransport::new()), Some(http));
+
+        // Offline: Server loopback disabled; Local works.
+        assert!(session.loopback_server_disabled_reason().is_some());
+        session.set_loopback_local(true).expect("local loopback");
+        assert_eq!(
+            session.snapshot().loopback.mode,
+            crate::voice::LoopbackMode::Local
+        );
+        assert!(session.snapshot().loopback.uplink_paused);
+        assert!((session.set_loopback_gain(1.5) - 1.0).abs() < 1e-6);
+        assert!((session.set_loopback_gain(f32::NAN) - 0.8).abs() < 1e-6);
+
+        // Connect and enter Server loopback.
+        session
+            .connect(ServerBookmark::default_local())
+            .expect("connect");
+        assert!(session.loopback_server_disabled_reason().is_none());
+        let (client, req, gen) = session.begin_server_loopback().expect("begin");
+        let resp = client.create_loopback_session(&req).expect("create");
+        let dbg = format!("{resp:?}");
+        assert!(!dbg.contains("PUB_SECRET"));
+        assert!(!dbg.contains("SUB_SECRET"));
+        assert!(!dbg.contains("mumbo-loopback-secret"));
+
+        assert!(session.finish_server_loopback(gen, resp).expect("finish"));
+        assert_eq!(
+            session.snapshot().loopback.mode,
+            crate::voice::LoopbackMode::Server
+        );
+
+        // Stop cleans up server session via DELETE.
+        session.stop_loopback().expect("stop");
+        assert_eq!(
+            session.snapshot().loopback.mode,
+            crate::voice::LoopbackMode::Off
+        );
+        assert_eq!(*deleted.lock().unwrap(), vec!["lnx-lb-1".to_string()]);
     }
 }
