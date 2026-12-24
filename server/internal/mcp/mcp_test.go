@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -543,5 +544,84 @@ func TestProtocolEndpointsResourceMatchesRouter(t *testing.T) {
 		if !listed[route] {
 			t.Errorf("mumbo://protocol/endpoints is missing route registered in router.go: %s", route)
 		}
+	}
+}
+
+type stubChannelPersistence struct {
+	saveErr error
+}
+
+func (s *stubChannelPersistence) Load() ([]channel.Channel, error) {
+	return nil, nil
+}
+
+func (s *stubChannelPersistence) Save(_ []channel.Channel) error {
+	return s.saveErr
+}
+
+func TestResetDevStatePersistenceFailure(t *testing.T) {
+	persist := &stubChannelPersistence{}
+	store, err := channel.NewPersistentStore(persist)
+	if err != nil {
+		t.Fatalf("NewPersistentStore: %v", err)
+	}
+	ch, err := store.Create(channel.CreateRequest{Name: "PersistMe"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	cfg := config.Config{
+		ListenAddr:         ":0",
+		LiveKitURL:         "ws://127.0.0.1:7880",
+		LiveKitAPIKey:      "devkey",
+		LiveKitAPISecret:   "super-secret-value-never-exposed-123456",
+		ServerName:         "Mumbo Test",
+		ServerVersion:      "0.1.0",
+		ProtocolVersion:    "1",
+		TokenTTL:           time.Hour,
+		ShutdownTimeout:    5 * time.Second,
+		MCPEnabled:         true,
+		MCPPath:            "/mcp",
+		MCPAllowDebugTools: true,
+		MCPAllowAdminTools: false,
+	}
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatalf("NewMinter: %v", err)
+	}
+	eventLog := events.NewLog(64)
+	eventLog.Record("test_event", "kept", nil)
+	presence := events.NewPresenceStore()
+	presence.ApplyWebhook("participant_joined", ch.RoomName(), "alice", "Alice")
+
+	srv := NewMumboServer(cfg, store, minter, eventLog, presence)
+
+	persist.saveErr = errors.New("disk full")
+	resp, ok := callRPC(t, srv, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"reset_dev_state","arguments":{}}}`)
+	if !ok || resp.Error != nil {
+		t.Fatalf("unexpected RPC error: ok=%v resp=%+v", ok, resp)
+	}
+	raw, _ := json.Marshal(resp.Result)
+	var toolRes CallToolResult
+	if err := json.Unmarshal(raw, &toolRes); err != nil {
+		t.Fatalf("unmarshal CallToolResult: %v", err)
+	}
+	if !toolRes.IsError {
+		t.Fatalf("expected IsError=true when persistence save fails, got %+v", toolRes)
+	}
+	if len(toolRes.Content) == 0 || !strings.Contains(toolRes.Content[0].Text, "disk full") {
+		t.Fatalf("expected error message containing persistence failure, got %+v", toolRes.Content)
+	}
+	if strings.Contains(string(raw), `"reset":true`) || strings.Contains(string(raw), `"reset": true`) {
+		t.Fatalf("did not expect reset:true on failure: %s", string(raw))
+	}
+	if store.Count() != 2 {
+		t.Fatalf("expected channel store rollback to keep 2 channels, got %d", store.Count())
+	}
+	if presence.ActiveRoomCount() != 1 {
+		t.Fatalf("expected presence not to be reset on store failure, got %d rooms", presence.ActiveRoomCount())
+	}
+	if got := len(eventLog.List("test_event", 10)); got != 1 {
+		t.Fatalf("expected event log not to be reset on store failure, got %d events", got)
 	}
 }

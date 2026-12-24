@@ -7,6 +7,7 @@
 //! `gui` feature flag.
 
 pub mod api;
+pub mod mcp_bridge;
 pub mod state;
 pub mod voice;
 
