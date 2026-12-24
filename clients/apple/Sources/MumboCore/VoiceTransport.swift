@@ -237,6 +237,9 @@ public protocol VoiceTransport: AnyObject {
     func clearE2EEKeys() async
     func setMuted(_ muted: Bool) async throws
     func setDeafened(_ deafened: Bool) async throws
+    func setPushToTalkActive(_ active: Bool) async
+    func setTransmitMode(_ mode: MumboTransmitMode)
+    func setVADConfiguration(_ configuration: MumboVADConfiguration)
     func setChannelMediaACL(_ acl: ChannelMediaACL)
     func setScreenShareEnabled(_ enabled: Bool, includeAppAudio: Bool) async throws
     func setCameraEnabled(_ enabled: Bool) async throws
@@ -245,6 +248,8 @@ public protocol VoiceTransport: AnyObject {
     func selectOutputDevice(id: String) async throws
     func setParticipantVolume(id: String, volume: Double) async
     func setParticipantLocalMuted(id: String, muted: Bool) async
+    func setPrioritySpeakerDuckingConfig(_ config: PrioritySpeakerDuckingConfig)
+    func setPrioritySpeakerOverrides(_ participantIDs: Set<String>)
     func setAudioProcessingConfig(_ config: AudioProcessingConfig) async throws
     func setNoiseCancellationProvider(_ provider: (any NoiseCancellationProvider)?) async
     func sendChatMessage(_ text: String) async throws
@@ -278,6 +283,18 @@ public protocol VoiceTransport: AnyObject {
 public extension VoiceTransport {
     var isServerMuted: Bool { false }
     var isServerDeafened: Bool { false }
+
+    func setPushToTalkActive(_ active: Bool) async {
+        try? await setMuted(!active)
+    }
+
+    func setTransmitMode(_ mode: MumboTransmitMode) {}
+
+    func setVADConfiguration(_ configuration: MumboVADConfiguration) {}
+
+    func setPrioritySpeakerDuckingConfig(_ config: PrioritySpeakerDuckingConfig) {}
+
+    func setPrioritySpeakerOverrides(_ participantIDs: Set<String>) {}
 
     func fetchMediaQoS() async -> MediaQoSSnapshot? {
         currentMediaQoS
@@ -420,6 +437,8 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var locallyMutedParticipantIDs: Set<String> = []
     public private(set) var participantVolumesAtLastConnect: [String: Double] = [:]
     public private(set) var locallyMutedParticipantIDsAtLastConnect: Set<String> = []
+    public private(set) var prioritySpeakerDuckingConfig: PrioritySpeakerDuckingConfig = .default
+    public private(set) var prioritySpeakerOverrides: Set<String> = []
     public private(set) var sentChatMessages: [String] = []
     public private(set) var sentTextStreams: [MumboTextMessage] = []
     public private(set) var sentByteStreams: [MumboByteStreamMessage] = []
@@ -888,8 +907,12 @@ public final class MockVoiceTransport: VoiceTransport {
     }
 
     public func setParticipantVolume(id: String, volume: Double) async {
-        let clamped = min(2.0, max(0.0, volume))
-        participantVolumes[id] = clamped
+        let clamped = ParticipantAudioPreference.clampVolume(volume)
+        if abs(clamped - ParticipantAudioPreference.defaultVolume) <= 0.000_001 {
+            participantVolumes.removeValue(forKey: id)
+        } else {
+            participantVolumes[id] = clamped
+        }
         if let idx = participants.firstIndex(where: { $0.id == id }) {
             participants[idx].localVolume = clamped
         }
@@ -906,6 +929,14 @@ public final class MockVoiceTransport: VoiceTransport {
             participants[idx].isLocalMuted = muted
         }
         onStateChange?()
+    }
+
+    public func setPrioritySpeakerDuckingConfig(_ config: PrioritySpeakerDuckingConfig) {
+        prioritySpeakerDuckingConfig = config
+    }
+
+    public func setPrioritySpeakerOverrides(_ participantIDs: Set<String>) {
+        prioritySpeakerOverrides = participantIDs
     }
 
     public func setAudioProcessingConfig(_ config: AudioProcessingConfig) async throws {

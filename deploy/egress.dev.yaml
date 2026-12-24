@@ -1,0 +1,50 @@
+# Local development LiveKit Egress configuration template for Mumbo.
+# WARNING: devkey/secret are strictly for local development. Never use in production.
+# NEVER commit real S3 credentials, API secrets, or TLS private keys.
+#
+# Usage:
+#   Mount read-only into the egress container as /etc/egress.yaml and set
+#   EGRESS_CONFIG_FILE=/etc/egress.yaml (instead of inline EGRESS_CONFIG_BODY).
+#
+# Supported Egress modes (conceptual reference; Mumbo server currently wraps
+# RoomComposite via server/internal/livekit/egress.go):
+#   - RoomComposite: headless Chrome layout capture of the whole room
+#   - Participant:   follows a single participant's mic/cam/screen; stops on leave
+#   - TrackComposite: requires existing audio+video tracks
+#   - Track:         raw track export without browser (e.g., WS audio to STT)
+#
+# E2EE compatibility:
+#   Server-side Egress CANNOT decrypt client SFrame E2EE frames.
+#   Mumbo fail-closes recording requests on E2EE channels with:
+#     409 Conflict / error.code: e2ee_recording_forbidden
+#     (server/internal/api/admin_media.go:138)
+#
+# Consent UX:
+#   Gate StartEgress behind explicit UI/API confirmation and surface the room's
+#   `mumbo.recording` metadata flag to all participants.
+
+api_key: devkey
+api_secret: secret
+ws_url: ws://livekit:7880
+
+log_level: info
+
+redis:
+  address: redis:6379
+  # username: ""
+  # password: ""
+  # db: 0
+  # use_tls: false
+
+# Prometheus metrics endpoint (/metrics).
+# Alert on `livekit_egress_available == 0` when recording capacity is required.
+prometheus_port: 6791
+
+# Optional object storage output (inject via env/secret manager; never commit):
+# s3:
+#   access_key: ${EGRESS_S3_ACCESS_KEY}
+#   secret: ${EGRESS_S3_SECRET}
+#   bucket: ${EGRESS_S3_BUCKET}
+#   region: ${EGRESS_S3_REGION}
+#   endpoint: ""
+#   force_path_style: false

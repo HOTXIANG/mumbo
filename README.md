@@ -87,6 +87,7 @@ See [`docs/LOCAL_DEV.md`](docs/LOCAL_DEV.md) for full setup options including Do
 
 - [Development Rules (`docs/DEVELOPMENT_RULES.md`)](docs/DEVELOPMENT_RULES.md) — Mandatory multi-agent workflow: zero-context executable Issues, worktree claiming, PR governance, and CI-gated auto-merge.
 - [Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) — Control plane vs. SFU responsibilities, channel-tree-to-room mapping, ACLs, JWT flow, audio rack plan.
+- [LiveKit Official Technical Roadmap (`docs/architecture/livekit-official-roadmap.md`)](docs/architecture/livekit-official-roadmap.md) — Post-`#205` 10-domain mapping to official LiveKit docs, SDKs, examples, OSS `v1.14.1` caveats, and P0/P1/P2 execution order (`#234`).
 - [NeoMumble UI Migration (`docs/architecture/neomumble-ui-migration.md`)](docs/architecture/neomumble-ui-migration.md) — SwiftUI module audit and migration targets from NeoMumble.
 - [NeoMumble UI Reference Kit (`docs/ui-reference/neomumble/README.md`)](docs/ui-reference/neomumble/README.md) — Archived screenshots (iPhone/iPad/Live Activity), Glass logos, extracted design tokens, and screen-by-screen catalog.
 - [Roadmap (`docs/ROADMAP.md`)](docs/ROADMAP.md) — Milestones M0–M5 and acceptance criteria.

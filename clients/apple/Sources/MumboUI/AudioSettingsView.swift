@@ -4,10 +4,12 @@ import SwiftUI
 /// Audio device, metering, and transmit mode settings sheet/popover.
 public struct AudioSettingsView: View {
     @ObservedObject var store: MumboSessionStore
+    @ObservedObject var preferences: MumboPreferencesStore
     @Environment(\.dismiss) private var dismiss
 
-    public init(store: MumboSessionStore) {
+    public init(store: MumboSessionStore, preferences: MumboPreferencesStore? = nil) {
         self.store = store
+        self.preferences = preferences ?? store.preferences
     }
 
     public var body: some View {
@@ -126,6 +128,24 @@ public struct AudioSettingsView: View {
                         #endif
                     }
                 }
+
+                Section("Priority Speaker Ducking") {
+                    Toggle("Duck Others When Priority Speaker Talks", isOn: $preferences.prioritySpeakerDuckingEnabled)
+
+                    if preferences.prioritySpeakerDuckingEnabled {
+                        HStack {
+                            Text("Duck Level")
+                                .font(.caption)
+                            Slider(value: $preferences.prioritySpeakerDuckFactor, in: 0.0...1.0, step: 0.05)
+                            Text("\(Int((preferences.prioritySpeakerDuckFactor * 100).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .frame(width: 40, alignment: .trailing)
+                        }
+                        Text(duckingDescription)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             #if os(macOS)
             .formStyle(.grouped)
@@ -142,6 +162,23 @@ public struct AudioSettingsView: View {
                     }
                 }
             }
+            .onAppear {
+                try? store.acquireAudioLease(.inputSettings)
+            }
+            .onDisappear {
+                store.releaseAudioLease(.inputSettings)
+            }
         }
+    }
+
+    private var duckingDescription: String {
+        let factor = preferences.prioritySpeakerDuckFactor
+        let dbText: String = {
+            if factor <= 0.001 { return "mute" }
+            if factor >= 0.999 { return "0 dB" }
+            let db = 20.0 * log10(factor)
+            return String(format: "%.0f dB", db)
+        }()
+        return "Smoothly lowers non-priority remote participants (~40 ms attack, ~350 ms release, \(dbText)). Locally muted priority speakers do not trigger ducking."
     }
 }

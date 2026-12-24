@@ -18,23 +18,32 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
     public let chain: MumboAudioUnitDSPChain
     public let secondaryChain: MumboAudioUnitDSPChain?
     public let monitorTapChain: MumboAudioUnitDSPChain?
+    public let audioGate: MumboInStreamAudioGate?
+    public let healthTracker: MumboAudioCallbackHealthTracker?
 
+    private let isInputTrack: Bool
     private let cachedName: String
     private let sentinelBuffer: UnsafeMutablePointer<Float>
     private let channelPointerStorage: UnsafeMutablePointer<UnsafeMutablePointer<Float>>
     private let monitorTapEnabledFlag: UnsafeMutablePointer<Int32>
     private let monitorTapGainBits: UnsafeMutablePointer<Int32>
+    private let sampleRateAtomic: UnsafeMutablePointer<Int32>
 
     public init(
         trackKey: String,
         chain: MumboAudioUnitDSPChain,
         secondaryChain: MumboAudioUnitDSPChain? = nil,
-        monitorTapChain: MumboAudioUnitDSPChain? = nil
+        monitorTapChain: MumboAudioUnitDSPChain? = nil,
+        audioGate: MumboInStreamAudioGate? = nil,
+        healthTracker: MumboAudioCallbackHealthTracker? = nil
     ) {
         self.trackKey = trackKey
         self.chain = chain
         self.secondaryChain = secondaryChain
         self.monitorTapChain = monitorTapChain
+        self.audioGate = audioGate
+        self.healthTracker = healthTracker
+        self.isInputTrack = (trackKey == MumboTrackKey.input.rawKey)
         self.cachedName = "mumbo_au_rack_\(trackKey)"
 
         // Allocate fixed pointer slots once; point to an owned sentinel buffer until first callback.
@@ -49,6 +58,8 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         monitorTapEnabledFlag.initialize(to: 0)
         monitorTapGainBits = .allocate(capacity: 1)
         monitorTapGainBits.initialize(to: Int32(bitPattern: Float(1.0).bitPattern))
+        sampleRateAtomic = .allocate(capacity: 1)
+        sampleRateAtomic.initialize(to: 48_000)
 
         super.init()
     }
@@ -62,6 +73,8 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         monitorTapEnabledFlag.deallocate()
         monitorTapGainBits.deinitialize(count: 1)
         monitorTapGainBits.deallocate()
+        sampleRateAtomic.deinitialize(count: 1)
+        sampleRateAtomic.deallocate()
     }
 
     public var audioProcessingName: String {
@@ -75,13 +88,27 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
 
     public func audioProcessingInitialize(sampleRate sampleRateHz: Int, channels: Int) {
         let clamped = max(1, min(Self.maxChannels, channels))
-        let maxFrames = max(1_024, sampleRateHz / 25)
-        chain.configure(sampleRate: sampleRateHz, channels: clamped, maxFrames: maxFrames)
-        secondaryChain?.configure(sampleRate: sampleRateHz, channels: clamped, maxFrames: maxFrames)
-        monitorTapChain?.configure(sampleRate: sampleRateHz, channels: clamped, maxFrames: maxFrames)
+        let clampedRate = max(8_000, sampleRateHz)
+        let maxFrames = max(1_024, clampedRate / 25)
+        MumboLockFreeAtomics.storeInt32(Int32(clamping: clampedRate), to: sampleRateAtomic)
+        chain.configure(sampleRate: clampedRate, channels: clamped, maxFrames: maxFrames)
+        secondaryChain?.configure(sampleRate: clampedRate, channels: clamped, maxFrames: maxFrames)
+        monitorTapChain?.configure(sampleRate: clampedRate, channels: clamped, maxFrames: maxFrames)
     }
 
     public func audioProcessingProcess(audioBuffer: LKAudioBuffer) {
+        defer {
+            // Lock-free, zero-allocation, zero-ObjC timestamp stamp.
+            // Silent frames also update health timestamps so silence is never mistaken for a stall.
+            if let healthTracker {
+                if isInputTrack {
+                    healthTracker.recordInputCallback()
+                } else {
+                    healthTracker.recordOutputCallback()
+                }
+            }
+        }
+
         let channels = audioBuffer.channels
         let frames = audioBuffer.frames
         guard channels > 0, frames > 0 else { return }
@@ -92,6 +119,17 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         }
 
         chain.processInPlace(channels: channelPointerStorage, channelCount: safeChannels, frameCount: frames)
+
+        if isInputTrack, let audioGate {
+            let currentRate = Int(max(8_000, MumboLockFreeAtomics.loadInt32(sampleRateAtomic)))
+            audioGate.processInPlace(
+                channels: channelPointerStorage,
+                channelCount: safeChannels,
+                frameCount: frames,
+                sampleRateHz: currentRate,
+                sampleScale: 1.0 / 32_768.0
+            )
+        }
 
         if let secondaryChain {
             secondaryChain.processInPlace(channels: channelPointerStorage, channelCount: safeChannels, frameCount: frames)
@@ -123,6 +161,8 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
     public let sidetoneChain = MumboAudioUnitDSPChain(trackKey: MumboTrackKey.sidetone.rawKey)
     public let masterBus1Chain = MumboAudioUnitDSPChain(trackKey: MumboTrackKey.masterBus1.rawKey)
     public let masterBus2Chain = MumboAudioUnitDSPChain(trackKey: MumboTrackKey.masterBus2.rawKey)
+    public let inputGate = MumboInStreamAudioGate(mode: .vad)
+    public let healthTracker = MumboAudioCallbackHealthTracker()
 
     /// Backwards-compatible alias for the primary master bus (`masterBus1`).
     public var masterBusChain: MumboAudioUnitDSPChain { masterBus1Chain }
@@ -130,12 +170,16 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
     private lazy var inputProcessor = LiveKitAudioRackProcessor(
         trackKey: MumboTrackKey.input.rawKey,
         chain: inputChain,
-        monitorTapChain: sidetoneChain
+        monitorTapChain: sidetoneChain,
+        audioGate: inputGate,
+        healthTracker: healthTracker
     )
     private lazy var masterBusProcessor = LiveKitAudioRackProcessor(
         trackKey: MumboTrackKey.masterBus1.rawKey,
         chain: masterBus1Chain,
-        secondaryChain: masterBus2Chain
+        secondaryChain: masterBus2Chain,
+        audioGate: nil,
+        healthTracker: healthTracker
     )
 
     // Control-thread synchronization only (never acquired on audio callback threads).

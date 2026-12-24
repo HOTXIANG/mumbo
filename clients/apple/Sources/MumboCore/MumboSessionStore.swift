@@ -1,6 +1,205 @@
 import Combine
 import Foundation
 
+// MARK: - Priority Speaker Ducking Engine (Pure Logic, Injectable Clock)
+
+/// Configuration for client-side Priority Speaker ducking.
+public struct PrioritySpeakerDuckingConfig: Equatable, Sendable {
+    public static let defaultDuckFactor: Double = 0.25
+    public static let defaultAttackDuration: TimeInterval = 0.040
+    public static let defaultReleaseDuration: TimeInterval = 0.350
+    public static let `default` = PrioritySpeakerDuckingConfig()
+
+    public var isEnabled: Bool
+    /// Gain multiplier applied to non-priority remote participants when ducking is fully engaged (`0.0...1.0`).
+    /// Defaults to `0.25` (approximately `-12 dB`).
+    public var duckFactor: Double
+    /// Attack ramp duration in seconds (default `0.040` / `40 ms`).
+    public var attackDuration: TimeInterval
+    /// Release ramp duration in seconds (default `0.350` / `350 ms`).
+    public var releaseDuration: TimeInterval
+
+    public init(
+        isEnabled: Bool = true,
+        duckFactor: Double = defaultDuckFactor,
+        attackDuration: TimeInterval = defaultAttackDuration,
+        releaseDuration: TimeInterval = defaultReleaseDuration
+    ) {
+        self.isEnabled = isEnabled
+        self.duckFactor = duckFactor.isNaN ? Self.defaultDuckFactor : min(1.0, max(0.0, duckFactor))
+        self.attackDuration = (attackDuration.isNaN || attackDuration < 0) ? 0.0 : attackDuration
+        self.releaseDuration = (releaseDuration.isNaN || releaseDuration < 0) ? 0.0 : releaseDuration
+    }
+}
+
+/// Snapshot of a participant evaluated by `PrioritySpeakerDuckingController`.
+public struct PrioritySpeakerDuckingParticipant: Equatable, Sendable {
+    public let id: String
+    public let isPrioritySpeaker: Bool
+    public let isSpeaking: Bool
+    public let isLocallyMuted: Bool
+    public let isRemoteMuted: Bool
+    public let isSelf: Bool
+    public let localVolume: Double
+
+    public init(
+        id: String,
+        isPrioritySpeaker: Bool,
+        isSpeaking: Bool,
+        isLocallyMuted: Bool,
+        isRemoteMuted: Bool = false,
+        isSelf: Bool,
+        localVolume: Double = 1.0
+    ) {
+        self.id = id
+        self.isPrioritySpeaker = isPrioritySpeaker
+        self.isSpeaking = isSpeaking
+        self.isLocallyMuted = isLocallyMuted
+        self.isRemoteMuted = isRemoteMuted
+        self.isSelf = isSelf
+        self.localVolume = ParticipantAudioPreference.clampVolume(localVolume)
+    }
+}
+
+/// Pure, deterministic state machine computing Attack/Release ducking envelopes
+/// using an injectable monotonic timestamp (`now: TimeInterval` in seconds).
+public struct PrioritySpeakerDuckingController: Equatable, Sendable {
+    public var config: PrioritySpeakerDuckingConfig {
+        didSet {
+            if !config.isEnabled {
+                duckAmount = 0.0
+                targetDuckAmount = 0.0
+            }
+        }
+    }
+
+    /// Normalized envelope level in `0.0...1.0` (`0.0` = unducked, `1.0` = fully ducked).
+    public private(set) var duckAmount: Double = 0.0
+    /// Target envelope level determined on the latest `step(...)` call.
+    public private(set) var targetDuckAmount: Double = 0.0
+    private var lastTimestamp: TimeInterval?
+
+    public init(config: PrioritySpeakerDuckingConfig = .default) {
+        self.config = config
+    }
+
+    /// Returns `true` when ducking is currently engaged or targeted active.
+    public var isDuckingActive: Bool {
+        config.isEnabled && (targetDuckAmount > 0.0 || duckAmount > 0.0)
+    }
+
+    /// Returns `true` when the envelope has reached its target level and needs no further ticking.
+    public var isSettled: Bool {
+        abs(duckAmount - targetDuckAmount) <= 0.000_001
+    }
+
+    /// Current gain multiplier applied to non-priority remote participants (`duckFactor...1.0`).
+    public var currentDuckMultiplier: Double {
+        guard config.isEnabled else { return 1.0 }
+        return 1.0 - duckAmount * (1.0 - config.duckFactor)
+    }
+
+    /// Advances the ducking envelope using the provided monotonic timestamp `now` (in seconds).
+    /// Returns the updated `currentDuckMultiplier`.
+    @discardableResult
+    public mutating func step(
+        participants: [PrioritySpeakerDuckingParticipant],
+        isLocalDeafened: Bool = false,
+        now: TimeInterval
+    ) -> Double {
+        let shouldDuck = config.isEnabled
+            && !isLocalDeafened
+            && participants.contains { participant in
+                !participant.isSelf
+                    && participant.isPrioritySpeaker
+                    && participant.isSpeaking
+                    && !participant.isLocallyMuted
+                    && !participant.isRemoteMuted
+            }
+
+        guard config.isEnabled else {
+            targetDuckAmount = 0.0
+            duckAmount = 0.0
+            lastTimestamp = now
+            return 1.0
+        }
+
+        targetDuckAmount = shouldDuck ? 1.0 : 0.0
+
+        guard let previous = lastTimestamp else {
+            lastTimestamp = now
+            if shouldDuck, config.attackDuration == 0.0 {
+                duckAmount = 1.0
+            } else if !shouldDuck, config.releaseDuration == 0.0 {
+                duckAmount = 0.0
+            }
+            return currentDuckMultiplier
+        }
+
+        let dt = max(0.0, now - previous)
+        lastTimestamp = now
+
+        if shouldDuck {
+            if config.attackDuration <= 0.0 {
+                duckAmount = 1.0
+            } else {
+                duckAmount = min(1.0, duckAmount + dt / config.attackDuration)
+            }
+        } else {
+            if config.releaseDuration <= 0.0 {
+                duckAmount = 0.0
+            } else {
+                duckAmount = max(0.0, duckAmount - dt / config.releaseDuration)
+            }
+        }
+
+        if isSettled {
+            duckAmount = targetDuckAmount
+        }
+        return currentDuckMultiplier
+    }
+
+    /// Computes effective playout gain (`0.0...3.0`) for a single participant.
+    /// Self is never ducked; priority speakers never duck one another; locally muted
+    /// participants and deafened local state always resolve to `0.0`.
+    public func effectiveVolume(
+        for participant: PrioritySpeakerDuckingParticipant,
+        isLocalDeafened: Bool = false
+    ) -> Double {
+        if participant.isSelf {
+            return 1.0
+        }
+        if isLocalDeafened || participant.isLocallyMuted {
+            return 0.0
+        }
+        let baseVolume = ParticipantAudioPreference.clampVolume(participant.localVolume)
+        guard config.isEnabled, !participant.isPrioritySpeaker else {
+            return baseVolume
+        }
+        return baseVolume * currentDuckMultiplier
+    }
+
+    /// Computes effective playout gains for all non-self participants in the channel.
+    public func effectiveVolumes(
+        for participants: [PrioritySpeakerDuckingParticipant],
+        isLocalDeafened: Bool = false
+    ) -> [String: Double] {
+        var volumes: [String: Double] = [:]
+        volumes.reserveCapacity(participants.count)
+        for participant in participants where !participant.isSelf {
+            volumes[participant.id] = effectiveVolume(for: participant, isLocalDeafened: isLocalDeafened)
+        }
+        return volumes
+    }
+
+    /// Clears envelope state back to idle unducked gain (`1.0`).
+    public mutating func reset() {
+        duckAmount = 0.0
+        targetDuckAmount = 0.0
+        lastTimestamp = nil
+    }
+}
+
 @MainActor
 public final class MumboSessionStore: ObservableObject {
     nonisolated public static let defaultBookmarksStorageKey = "mumbo.server.bookmarks.v1"
@@ -30,7 +229,11 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var isDeafened: Bool = false
     @Published public private(set) var isServerMuted: Bool = false
     @Published public private(set) var isServerDeafened: Bool = false
-    @Published public var transmitMode: MumboTransmitMode = .vad
+    @Published public var transmitMode: MumboTransmitMode = .vad {
+        didSet {
+            voiceTransport.setTransmitMode(transmitMode)
+        }
+    }
     @Published public var showPTTButton: Bool = false
     @Published public var channelFilterText: String = ""
     @Published public var toast: MumboToast?
@@ -44,6 +247,8 @@ public final class MumboSessionStore: ObservableObject {
     // MARK: - Dependencies
 
     public let voiceTransport: VoiceTransport
+    public let audioSessionCoordinator: MumboAudioSessionCoordinator
+    public private(set) var preferences: MumboPreferencesStore
     private let userDefaults: UserDefaults
     private let bookmarksStorageKey: String
     private let recentServersStorageKey: String
@@ -52,16 +257,28 @@ public final class MumboSessionStore: ObservableObject {
     private let eventReconnectPolicy: MumboReconnectPolicy
     private let eventStreamFactory: @Sendable (MumboAPIClient, String?) -> AsyncThrowingStream<MumboServerEvent, Error>
     @Published public private(set) var apiClient: MumboAPIClient?
+    private var preferencesCancellables = Set<AnyCancellable>()
     private var eventStreamTask: Task<Void, Never>?
     private var lastEventID: String?
     private var presencePollTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
 
+    public var currentServerKey: String? {
+        guard let activeBookmark else { return nil }
+        let key = ParticipantAudioPreference.canonicalServerKey(
+            serverID: serverInfo?.serverID,
+            baseURLString: activeBookmark.baseURLString
+        )
+        return key.isEmpty ? nil : key
+    }
+
     // MARK: - Initialization
 
     public init(
         voiceTransport: VoiceTransport? = nil,
+        audioSessionCoordinator: MumboAudioSessionCoordinator = MumboAudioSessionCoordinator(),
         userDefaults: UserDefaults = .standard,
+        preferences: MumboPreferencesStore? = nil,
         bookmarksStorageKey: String = MumboSessionStore.defaultBookmarksStorageKey,
         recentServersStorageKey: String = MumboSessionStore.defaultRecentServersStorageKey,
         presencePollInterval: Duration = .seconds(5),
@@ -76,7 +293,9 @@ public final class MumboSessionStore: ObservableObject {
         apiClientFactory: @escaping @Sendable (URL) -> MumboAPIClient = { MumboAPIClient(baseURL: $0) }
     ) {
         self.voiceTransport = voiceTransport ?? MockVoiceTransport()
+        self.audioSessionCoordinator = audioSessionCoordinator
         self.userDefaults = userDefaults
+        self.preferences = preferences ?? MumboPreferencesStore(userDefaults: userDefaults)
         self.bookmarksStorageKey = bookmarksStorageKey
         self.recentServersStorageKey = recentServersStorageKey
         self.presencePollInterval = presencePollInterval
@@ -94,6 +313,8 @@ public final class MumboSessionStore: ObservableObject {
         self.voiceTransport.onChatMessageReceived = { [weak self] message in
             self?.appendChatMessage(message)
         }
+        observePreferences()
+        syncDuckingConfigToTransport()
         syncFromTransport()
     }
 
@@ -101,6 +322,56 @@ public final class MumboSessionStore: ObservableObject {
         eventStreamTask?.cancel()
         presencePollTask?.cancel()
         toastDismissTask?.cancel()
+    }
+
+    /// Rebinds the session store to a shared UI `MumboPreferencesStore` so ducking
+    /// and persisted per-user audio settings stay synchronized in real time.
+    public func bindPreferences(_ preferences: MumboPreferencesStore) {
+        guard self.preferences !== preferences else { return }
+        self.preferences = preferences
+        observePreferences()
+        syncDuckingConfigToTransport()
+        if let serverKey = currentServerKey {
+            loadPersistedParticipantAudio(forServerKey: serverKey)
+            Task { [weak self] in
+                guard let self else { return }
+                await self.replayParticipantAudioToTransport()
+            }
+        }
+    }
+
+    private func observePreferences() {
+        preferencesCancellables.removeAll()
+        preferences.$prioritySpeakerDuckingEnabled
+            .combineLatest(preferences.$prioritySpeakerDuckFactor)
+            .sink { [weak self] enabled, factor in
+                self?.voiceTransport.setPrioritySpeakerDuckingConfig(
+                    PrioritySpeakerDuckingConfig(isEnabled: enabled, duckFactor: factor)
+                )
+            }
+            .store(in: &preferencesCancellables)
+    }
+
+    private func syncDuckingConfigToTransport() {
+        voiceTransport.setPrioritySpeakerDuckingConfig(
+            PrioritySpeakerDuckingConfig(
+                isEnabled: preferences.prioritySpeakerDuckingEnabled,
+                duckFactor: preferences.prioritySpeakerDuckFactor
+            )
+        )
+    }
+
+    private func syncPrioritySpeakerOverridesToTransport() {
+        guard let activeChannelID else {
+            voiceTransport.setPrioritySpeakerOverrides([])
+            return
+        }
+        let ids = Set(
+            serverParticipants
+                .filter { $0.channelID == activeChannelID && $0.isPrioritySpeaker }
+                .map(\.identity)
+        )
+        voiceTransport.setPrioritySpeakerOverrides(ids)
     }
 
     // MARK: - Computed Channel Tree & Presence Merging
@@ -114,6 +385,16 @@ public final class MumboSessionStore: ObservableObject {
                 return true
             }
             return false
+        }()
+
+        let presencePriorityByID: [String: Bool] = {
+            guard let activeChannelID else { return [:] }
+            return Dictionary(
+                serverParticipants
+                    .filter { $0.channelID == activeChannelID }
+                    .map { ($0.identity, $0.isPrioritySpeaker) },
+                uniquingKeysWith: { $0 || $1 }
+            )
         }()
 
         for participant in serverParticipants {
@@ -136,7 +417,12 @@ public final class MumboSessionStore: ObservableObject {
                     isSelf: isSelf,
                     isLocalMuted: isSelf ? false : locallyMutedParticipantIDs.contains(participant.identity),
                     localVolume: isSelf ? 1.0 : (participantVolumes[participant.identity] ?? 1.0),
-                    audioLevel: 0.0
+                    audioLevel: 0.0,
+                    attributes: participant.attributes,
+                    isHidden: participant.hidden,
+                    isAgent: participant.agent,
+                    isRecorder: participant.recorder,
+                    isPrioritySpeaker: participant.isPrioritySpeaker
                 )
             )
         }
@@ -159,6 +445,7 @@ public final class MumboSessionStore: ObservableObject {
                 let effectiveTalking: MumboTalkingState = (effectiveMuted || effectiveDeafened || serverMuted || serverDeafened)
                     ? .passive
                     : participant.talkingState
+                let isPriority = participant.isPrioritySpeaker || (presencePriorityByID[participant.id] ?? false)
                 return MumboParticipant(
                     id: participant.id,
                     displayName: participant.displayName,
@@ -171,7 +458,12 @@ public final class MumboSessionStore: ObservableObject {
                     isSelf: isSelf,
                     isLocalMuted: isSelf ? false : (locallyMutedParticipantIDs.contains(participant.id) || participant.isLocalMuted),
                     localVolume: isSelf ? 1.0 : (participantVolumes[participant.id] ?? participant.localVolume),
-                    audioLevel: effectiveTalking == .passive && effectiveMuted ? 0.0 : participant.audioLevel
+                    audioLevel: effectiveTalking == .passive && effectiveMuted ? 0.0 : participant.audioLevel,
+                    attributes: participant.attributes,
+                    isHidden: participant.isHidden,
+                    isAgent: participant.isAgent,
+                    isRecorder: participant.isRecorder,
+                    isPrioritySpeaker: isPriority
                 )
             }
         }
@@ -301,14 +593,14 @@ public final class MumboSessionStore: ObservableObject {
                 )
             )
 
+            let previousServerKey = currentServerKey
+            let nextServerKey = ParticipantAudioPreference.canonicalServerKey(
+                serverID: info.serverID,
+                baseURLString: normalizedBookmark.baseURLString
+            )
             let isSwitchingServer: Bool = {
-                guard let previous = activeBookmark else { return false }
-                func normalize(_ raw: String) -> String {
-                    var value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    while value.hasSuffix("/") { value.removeLast() }
-                    return value
-                }
-                return normalize(previous.baseURLString) != normalize(normalizedBookmark.baseURLString)
+                guard let previousServerKey else { return false }
+                return previousServerKey != nextServerKey
             }()
 
             if activeChannelID != nil || connectionState != .disconnected || isSwitchingServer {
@@ -329,6 +621,9 @@ public final class MumboSessionStore: ObservableObject {
             serverParticipants = fetchedPresence
             syncServerModerationFromPresence()
             channelFilterText = ""
+            loadPersistedParticipantAudio(forServerKey: nextServerKey)
+            syncDuckingConfigToTransport()
+            syncPrioritySpeakerOverridesToTransport()
             recordRecentServer(from: normalizedBookmark, serverName: info.name)
             startEventStream(for: client)
             startPresencePolling()
@@ -358,6 +653,7 @@ public final class MumboSessionStore: ObservableObject {
             channels = fetchedChannels
             serverParticipants = fetchedPresence
             syncServerModerationFromPresence()
+            syncPrioritySpeakerOverridesToTransport()
         } catch {
             if !silent {
                 showToast("Refresh failed: \(error.localizedDescription)", type: .error)
@@ -404,6 +700,33 @@ public final class MumboSessionStore: ObservableObject {
         chatMessagesByChannel = [:]
         participantVolumes = [:]
         locallyMutedParticipantIDs = []
+        voiceTransport.setPrioritySpeakerOverrides([])
+    }
+
+    private func loadPersistedParticipantAudio(forServerKey serverKey: String) {
+        let saved = preferences.participantAudioPreferences(forServerKey: serverKey)
+        var volumes: [String: Double] = [:]
+        var muted: Set<String> = []
+        for (identity, pref) in saved {
+            if abs(pref.volume - ParticipantAudioPreference.defaultVolume) > 0.000_001 {
+                volumes[identity] = pref.volume
+            }
+            if pref.isLocallyMuted {
+                muted.insert(identity)
+            }
+        }
+        participantVolumes = volumes
+        locallyMutedParticipantIDs = muted
+    }
+
+    private func replayParticipantAudioToTransport() async {
+        for (participantID, volume) in participantVolumes {
+            await voiceTransport.setParticipantVolume(id: participantID, volume: volume)
+        }
+        for participantID in locallyMutedParticipantIDs {
+            await voiceTransport.setParticipantLocalMuted(id: participantID, muted: true)
+        }
+        syncPrioritySpeakerOverridesToTransport()
     }
 
     // MARK: - Voice Channel Actions
@@ -439,19 +762,16 @@ public final class MumboSessionStore: ObservableObject {
             // and never drops them if post-connect audio toggles throw.
             // Assign activeChannelID after replay so syncFromTransport()
             // running while still .disconnected does not clear it.
-            for (participantID, volume) in participantVolumes {
-                await voiceTransport.setParticipantVolume(id: participantID, volume: volume)
-            }
-            for participantID in locallyMutedParticipantIDs {
-                await voiceTransport.setParticipantLocalMuted(id: participantID, muted: true)
-            }
+            await replayParticipantAudioToTransport()
 
             activeChannelID = channel.id
+            voiceTransport.setTransmitMode(transmitMode)
             if transmitMode == .ptt {
                 isMuted = true
             }
 
             try await voiceTransport.connect(using: tokenResponse)
+            syncPrioritySpeakerOverridesToTransport()
             try await voiceTransport.setDeafened(targetDeafened)
             if !targetDeafened {
                 try await voiceTransport.setMuted(targetMuted)
@@ -595,13 +915,37 @@ public final class MumboSessionStore: ObservableObject {
         if transmitting && (isDeafened || isServerMuted || isServerDeafened) { return }
         let nextMuted = !transmitting
         guard nextMuted != isMuted else { return }
-        let previousMuted = isMuted
-        let previousDeafened = isDeafened
         isMuted = nextMuted
-        await applyAudioStateToTransport(
-            previousMuted: previousMuted,
-            previousDeafened: previousDeafened
+        guard case .connected = voiceTransport.connectionState else { return }
+        await voiceTransport.setPushToTalkActive(transmitting)
+        syncFromTransport()
+    }
+
+    // MARK: - 4-Whitelist Audio Ownership Leases
+
+    public func acquireAudioLease(
+        _ lease: MumboAudioOwnershipLease,
+        preserveToken: MumboAudioPreserveToken? = nil
+    ) throws {
+        try audioSessionCoordinator.acquire(lease, preserveToken: preserveToken)
+    }
+
+    public func releaseAudioLease(_ lease: MumboAudioOwnershipLease) {
+        audioSessionCoordinator.release(lease)
+    }
+
+    public func beginVADOnboardingHandoff(
+        timeoutSeconds: TimeInterval = MumboAudioSessionCoordinator.defaultPreserveTimeoutSeconds
+    ) -> MumboAudioPreserveToken {
+        audioSessionCoordinator.beginPreserveHandoff(
+            from: .inputSettings,
+            to: .vadOnboarding,
+            timeoutSeconds: timeoutSeconds
         )
+    }
+
+    public func cancelVADOnboardingHandoff(_ token: MumboAudioPreserveToken) {
+        audioSessionCoordinator.cancelPreserveHandoff(token)
     }
 
     public func selectInputDevice(id: String) async {
@@ -622,20 +966,50 @@ public final class MumboSessionStore: ObservableObject {
         }
     }
 
-    public func setParticipantVolume(id: String, volume: Double) async {
-        let clamped = min(2.0, max(0.0, volume))
-        participantVolumes[id] = clamped
-        await voiceTransport.setParticipantVolume(id: id, volume: clamped)
+    public func setParticipantVolume(id: String, volume: Double, snapToUnity: Bool = true) async {
+        let resolved: Double
+        if let serverKey = currentServerKey {
+            resolved = preferences.setParticipantVolume(
+                serverKey: serverKey,
+                identity: id,
+                volume: volume,
+                snapToUnity: snapToUnity
+            )
+        } else {
+            resolved = snapToUnity
+                ? ParticipantAudioPreference.snapVolume(volume)
+                : ParticipantAudioPreference.clampVolume(volume)
+        }
+        if abs(resolved - ParticipantAudioPreference.defaultVolume) <= 0.000_001 {
+            participantVolumes.removeValue(forKey: id)
+        } else {
+            participantVolumes[id] = resolved
+        }
+        await voiceTransport.setParticipantVolume(id: id, volume: resolved)
         syncFromTransport()
     }
 
     public func setParticipantLocalMuted(id: String, muted: Bool) async {
+        if let serverKey = currentServerKey {
+            preferences.setParticipantLocalMuted(serverKey: serverKey, identity: id, muted: muted)
+        }
         if muted {
             locallyMutedParticipantIDs.insert(id)
         } else {
             locallyMutedParticipantIDs.remove(id)
         }
         await voiceTransport.setParticipantLocalMuted(id: id, muted: muted)
+        syncFromTransport()
+    }
+
+    public func resetParticipantAudio(id: String) async {
+        if let serverKey = currentServerKey {
+            preferences.resetParticipantAudioPreference(serverKey: serverKey, identity: id)
+        }
+        participantVolumes.removeValue(forKey: id)
+        locallyMutedParticipantIDs.remove(id)
+        await voiceTransport.setParticipantVolume(id: id, volume: ParticipantAudioPreference.defaultVolume)
+        await voiceTransport.setParticipantLocalMuted(id: id, muted: false)
         syncFromTransport()
     }
 
@@ -920,6 +1294,7 @@ public final class MumboSessionStore: ObservableObject {
             if let participants = event.participants {
                 serverParticipants = participants
                 syncServerModerationFromPresence()
+                syncPrioritySpeakerOverridesToTransport()
             }
         default:
             break
@@ -937,6 +1312,7 @@ public final class MumboSessionStore: ObservableObject {
                 if let fetched = try? await client.fetchPresence() {
                     self.serverParticipants = fetched
                     self.syncServerModerationFromPresence()
+                    self.syncPrioritySpeakerOverridesToTransport()
                 }
             }
         }

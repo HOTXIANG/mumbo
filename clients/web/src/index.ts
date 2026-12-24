@@ -483,3 +483,57 @@ export function isValidMumboRpcMethod(method: string): boolean {
   if (trimmed.startsWith(MUMBO_REALTIME_TOPICS.reservedLiveKitRpcPrefix)) return false;
   return trimmed.startsWith(MUMBO_REALTIME_TOPICS.rpcPrefix);
 }
+
+export {
+  MumboEventStreamClient,
+  PUBLIC_EVENT_TYPES,
+  buildEventsStreamUrl,
+} from "./events.ts";
+export type {
+  EventSourceFactory,
+  EventSourceFactoryContext,
+  EventSourceLike,
+  EventSourceListener,
+  EventSourceMessageLike,
+  LagEventPayload,
+  MumboEventStreamOptions,
+  MumboEventStreamState,
+  PublicEvent,
+  PublicEventType,
+} from "./events.ts";
+
+export {
+  DEFAULT_LIVEKIT_ROOM_OPTIONS,
+  LiveKitWebVoiceTransport,
+  RemoteTrackAudioMixer,
+  aggregateRtcStatsReports,
+  buildLiveKitRoomOptions,
+  isDuplicateIdentityReason,
+  mapLiveKitConnectionQuality,
+  validateE2EEConfig,
+} from "./livekit-transport.ts";
+export type {
+  E2EEConfig,
+  E2EEKeyDerivation,
+  ExternalE2EEKeyProviderLike,
+  LiveKitByteStreamReaderLike,
+  LiveKitEventHandler,
+  LiveKitExtendedSnapshot,
+  LiveKitLocalAudioTrackLike,
+  LiveKitLocalParticipantLike,
+  LiveKitParticipantLike,
+  LiveKitRemoteAudioTrackLike,
+  LiveKitRoomFactory,
+  LiveKitRoomLike,
+  LiveKitRoomOptions,
+  LiveKitTextStreamReaderLike,
+  LiveKitTrackLike,
+  LiveKitWebVoiceTransportOptions,
+  RTCStatsReportLike,
+  ValidatedE2EEMetadata,
+  WebAudioContextLike,
+  WebAudioGainNodeLike,
+  WebAudioMixSettings,
+  WebAudioNodeLike,
+  WebAudioPannerNodeLike,
+} from "./livekit-transport.ts";

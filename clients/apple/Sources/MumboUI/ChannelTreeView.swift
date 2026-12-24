@@ -15,6 +15,9 @@ public struct ChannelTreeView: View {
     public let canDeleteChannel: ((MumboChannel) -> Bool)?
     public let onSetParticipantVolume: ((String, Double) -> Void)?
     public let onSetParticipantLocalMuted: ((String, Bool) -> Void)?
+    public let onResetParticipantAudio: ((String) -> Void)?
+    public let onOpenAudioMixer: ((MumboParticipant) -> Void)?
+    public let isPriorityDuckingEnabled: Bool
 
     @State private var collapsedChannelIDs: Set<String> = []
     @State private var popoverParticipantID: String?
@@ -31,7 +34,10 @@ public struct ChannelTreeView: View {
         onDeleteChannel: ((MumboChannel) -> Void)? = nil,
         canDeleteChannel: ((MumboChannel) -> Bool)? = nil,
         onSetParticipantVolume: ((String, Double) -> Void)? = nil,
-        onSetParticipantLocalMuted: ((String, Bool) -> Void)? = nil
+        onSetParticipantLocalMuted: ((String, Bool) -> Void)? = nil,
+        onResetParticipantAudio: ((String) -> Void)? = nil,
+        onOpenAudioMixer: ((MumboParticipant) -> Void)? = nil,
+        isPriorityDuckingEnabled: Bool = true
     ) {
         self.nodes = nodes
         self.activeChannelID = activeChannelID
@@ -45,6 +51,9 @@ public struct ChannelTreeView: View {
         self.canDeleteChannel = canDeleteChannel
         self.onSetParticipantVolume = onSetParticipantVolume
         self.onSetParticipantLocalMuted = onSetParticipantLocalMuted
+        self.onResetParticipantAudio = onResetParticipantAudio
+        self.onOpenAudioMixer = onOpenAudioMixer
+        self.isPriorityDuckingEnabled = isPriorityDuckingEnabled
     }
 
     public var body: some View {
@@ -86,7 +95,10 @@ public struct ChannelTreeView: View {
                             { handler(channel) }
                         },
                         onSetParticipantVolume: onSetParticipantVolume,
-                        onSetParticipantLocalMuted: onSetParticipantLocalMuted
+                        onSetParticipantLocalMuted: onSetParticipantLocalMuted,
+                        onResetParticipantAudio: onResetParticipantAudio,
+                        onOpenAudioMixer: onOpenAudioMixer,
+                        isPriorityDuckingEnabled: isPriorityDuckingEnabled
                     )
                 }
             }
@@ -135,6 +147,9 @@ private struct ChannelRowView: View {
     let onDelete: (() -> Void)?
     let onSetParticipantVolume: ((String, Double) -> Void)?
     let onSetParticipantLocalMuted: ((String, Bool) -> Void)?
+    let onResetParticipantAudio: ((String) -> Void)?
+    let onOpenAudioMixer: ((MumboParticipant) -> Void)?
+    let isPriorityDuckingEnabled: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -238,7 +253,14 @@ private struct ChannelRowView: View {
                     },
                     onSetLocalMuted: onSetParticipantLocalMuted.map { handler in
                         { muted in handler(participant.id, muted) }
-                    }
+                    },
+                    onResetAudio: onResetParticipantAudio.map { handler in
+                        { handler(participant.id) }
+                    },
+                    onOpenAudioMixer: onOpenAudioMixer.map { handler in
+                        { handler(participant) }
+                    },
+                    isPriorityDuckingEnabled: isPriorityDuckingEnabled
                 )
             }
         }
@@ -251,13 +273,16 @@ private struct UserRowView: View {
     @Binding var isShowingAudioPopover: Bool
     let onSetVolume: ((Double) -> Void)?
     let onSetLocalMuted: ((Bool) -> Void)?
+    let onResetAudio: (() -> Void)?
+    let onOpenAudioMixer: (() -> Void)?
+    let isPriorityDuckingEnabled: Bool
 
     private var indentWidth: CGFloat {
         CGFloat(depth) * MumboChannelMetrics.indentUnit + MumboChannelMetrics.arrowWidth + 10
     }
 
     private var hasAudioControls: Bool {
-        !participant.isSelf && (onSetVolume != nil || onSetLocalMuted != nil)
+        !participant.isSelf && (onSetVolume != nil || onSetLocalMuted != nil || onOpenAudioMixer != nil)
     }
 
     var body: some View {
@@ -273,6 +298,14 @@ private struct UserRowView: View {
                 .foregroundStyle(participant.isSelf ? Color.cyan : .primary)
                 .shadow(radius: participant.isSelf ? 1 : 0)
                 .lineLimit(1)
+
+            if participant.isPrioritySpeaker {
+                Image(systemName: "star.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.yellow)
+                    .accessibilityLabel("Priority Speaker")
+                    .help("Priority Speaker")
+            }
 
             if !participant.isSelf && abs(participant.localVolume - 1.0) > 0.01 {
                 Text("\(Int((participant.localVolume * 100).rounded()))%")
@@ -298,8 +331,23 @@ private struct UserRowView: View {
         .popover(isPresented: $isShowingAudioPopover) {
             UserAudioSettingsPopover(
                 participant: participant,
+                isPriorityDuckingEnabled: isPriorityDuckingEnabled,
                 onSetVolume: { onSetVolume?($0) },
-                onSetLocalMuted: { onSetLocalMuted?($0) }
+                onSetLocalMuted: { onSetLocalMuted?($0) },
+                onResetAudio: {
+                    if let onResetAudio {
+                        onResetAudio()
+                    } else {
+                        onSetVolume?(ParticipantAudioPreference.defaultVolume)
+                        onSetLocalMuted?(false)
+                    }
+                },
+                onOpenAudioMixer: onOpenAudioMixer.map { handler in
+                    {
+                        isShowingAudioPopover = false
+                        handler()
+                    }
+                }
             )
         }
         .contextMenu {
@@ -392,31 +440,54 @@ private struct TalkingAvatarView: View {
 
 private struct UserAudioSettingsPopover: View {
     let participant: MumboParticipant
+    let isPriorityDuckingEnabled: Bool
     let onSetVolume: (Double) -> Void
     let onSetLocalMuted: (Bool) -> Void
+    let onResetAudio: () -> Void
+    let onOpenAudioMixer: (() -> Void)?
 
     @State private var volume: Double
     @State private var isLocalMuted: Bool
 
     init(
         participant: MumboParticipant,
+        isPriorityDuckingEnabled: Bool = true,
         onSetVolume: @escaping (Double) -> Void,
-        onSetLocalMuted: @escaping (Bool) -> Void
+        onSetLocalMuted: @escaping (Bool) -> Void,
+        onResetAudio: @escaping () -> Void = {},
+        onOpenAudioMixer: (() -> Void)? = nil
     ) {
         self.participant = participant
+        self.isPriorityDuckingEnabled = isPriorityDuckingEnabled
         self.onSetVolume = onSetVolume
         self.onSetLocalMuted = onSetLocalMuted
-        _volume = State(initialValue: participant.localVolume)
+        self.onResetAudio = onResetAudio
+        self.onOpenAudioMixer = onOpenAudioMixer
+        _volume = State(initialValue: ParticipantAudioPreference.clampVolume(participant.localVolume))
         _isLocalMuted = State(initialValue: participant.isLocalMuted)
+    }
+
+    private var isUnitySnapped: Bool {
+        ParticipantAudioPreference.isSnappedToUnity(volume)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
+            HStack(spacing: 6) {
                 Image(systemName: "person.fill")
                     .foregroundStyle(Color.accentColor)
                 Text(participant.displayName)
                     .font(.headline)
+                    .lineLimit(1)
+                Spacer()
+                if participant.isPrioritySpeaker {
+                    Label("Priority", systemImage: "star.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.yellow)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.yellow.opacity(0.14), in: Capsule())
+                }
             }
 
             Divider()
@@ -425,16 +496,29 @@ private struct UserAudioSettingsPopover: View {
                 HStack {
                     Text("Volume")
                         .font(.subheadline)
+                    if isUnitySnapped {
+                        Text("100% snap")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
                     Text("\(Int((volume * 100).rounded()))%")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(volume > 1.0 ? .orange : .secondary)
                 }
 
-                Slider(value: $volume, in: 0.0...2.0, step: 0.05)
-                    .onChange(of: volume) { _, newValue in
-                        onSetVolume(newValue)
-                    }
+                Slider(
+                    value: Binding(
+                        get: { volume },
+                        set: { rawValue in
+                            let snapped = ParticipantAudioPreference.snapVolume(rawValue)
+                            volume = snapped
+                            onSetVolume(snapped)
+                        }
+                    ),
+                    in: ParticipantAudioPreference.volumeRange,
+                    step: 0.01
+                )
             }
 
             Toggle("Local Mute", isOn: $isLocalMuted)
@@ -442,19 +526,45 @@ private struct UserAudioSettingsPopover: View {
                     onSetLocalMuted(muted)
                 }
 
+            if participant.isPrioritySpeaker {
+                Text("Priority Speaker — locally muting prevents ducking other participants.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if isPriorityDuckingEnabled {
+                Text("Ducking active when a Priority Speaker speaks in this channel.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            Divider()
+
+            if let onOpenAudioMixer {
+                VStack(alignment: .leading, spacing: 4) {
+                    Button(action: onOpenAudioMixer) {
+                        Label("Open Audio Plugin Mixer", systemImage: "slider.horizontal.3")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Text("Per-user remote AU DSP tracks are not yet available; opens the main mixer.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             HStack {
                 Spacer()
                 Button("Reset 100%") {
-                    volume = 1.0
+                    volume = ParticipantAudioPreference.defaultVolume
                     isLocalMuted = false
-                    onSetVolume(1.0)
-                    onSetLocalMuted(false)
+                    onResetAudio()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             }
         }
         .padding(16)
-        .frame(width: 260)
+        .frame(width: 280)
     }
 }

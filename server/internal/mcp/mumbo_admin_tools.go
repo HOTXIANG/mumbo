@@ -42,7 +42,7 @@ func registerMumboAdminTools(
 	// 1. update_channel
 	srv.RegisterTool(Tool{
 		Name:        "update_channel",
-		Description: "Partially update a channel's metadata, parent, position, capacity, audio profile, media ACLs, or E2EE setting.",
+		Description: "Partially update a channel's metadata, parent, position, capacity, temporary flag, password, audio profile, media ACLs, or E2EE setting.",
 		InputSchema: map[string]any{
 			"type":                 "object",
 			"additionalProperties": false,
@@ -54,6 +54,9 @@ func registerMumboAdminTools(
 				"description":        map[string]any{"type": "string", "maxLength": channel.MaxDescriptionLength},
 				"position":           map[string]any{"type": "integer", "minimum": 0},
 				"max_users":          map[string]any{"type": "integer", "minimum": 0},
+				"temporary":          map[string]any{"type": "boolean"},
+				"password":           map[string]any{"type": "string", "maxLength": channel.MaxPasswordLength},
+				"clear_password":     map[string]any{"type": "boolean"},
 				"audio_profile":      map[string]any{"type": "string", "enum": []string{"voice", "low_bandwidth", "music_hifi"}},
 				"allow_screen_share": map[string]any{"type": "boolean"},
 				"allow_video":        map[string]any{"type": "boolean"},
@@ -68,6 +71,9 @@ func registerMumboAdminTools(
 			Description      *string `json:"description"`
 			Position         *int    `json:"position"`
 			MaxUsers         *int    `json:"max_users"`
+			Temporary        *bool   `json:"temporary"`
+			Password         *string `json:"password"`
+			ClearPassword    *bool   `json:"clear_password"`
 			AudioProfile     *string `json:"audio_profile"`
 			AllowScreenShare *bool   `json:"allow_screen_share"`
 			AllowVideo       *bool   `json:"allow_video"`
@@ -86,6 +92,9 @@ func registerMumboAdminTools(
 			Description:      in.Description,
 			Position:         in.Position,
 			MaxUsers:         in.MaxUsers,
+			Temporary:        in.Temporary,
+			Password:         in.Password,
+			ClearPassword:    in.ClearPassword,
 			AudioProfile:     in.AudioProfile,
 			AllowScreenShare: in.AllowScreenShare,
 			AllowVideo:       in.AllowVideo,
@@ -98,12 +107,15 @@ func registerMumboAdminTools(
 		eventLog.Record("channel_updated", updated.ID, map[string]any{
 			"channel_id":   updated.ID,
 			"room_name":    updated.RoomName(),
+			"temporary":    updated.Temporary,
+			"has_password": updated.HasPassword,
 			"e2ee_enabled": updated.E2EEEnabled,
 			"source":       "mcp",
 		})
 		recordMCPAudit(ctx, deps.Audit, "channel_updated", updated.ID, "", "success", map[string]any{
-			"room_name": updated.RoomName(),
-			"source":    "mcp",
+			"room_name":    updated.RoomName(),
+			"has_password": updated.HasPassword,
+			"source":       "mcp",
 		})
 		return ToolJSONResult(updated)
 	})

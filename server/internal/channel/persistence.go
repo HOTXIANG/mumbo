@@ -35,6 +35,13 @@ func (p *JSONFilePersistence) Path() string {
 	return p.path
 }
 
+// persistedChannel keeps password_hash on disk while Channel never serializes it
+// over HTTP, SSE, or MCP JSON responses.
+type persistedChannel struct {
+	Channel
+	PasswordHash string `json:"password_hash,omitempty"`
+}
+
 // Load reads persisted channels from disk. If the file does not yet exist,
 // Load returns (nil, nil).
 func (p *JSONFilePersistence) Load() ([]Channel, error) {
@@ -46,9 +53,16 @@ func (p *JSONFilePersistence) Load() ([]Channel, error) {
 		return nil, fmt.Errorf("read channels file %q: %w", p.path, err)
 	}
 
-	var channels []Channel
-	if err := json.Unmarshal(data, &channels); err != nil {
+	var raw []persistedChannel
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("decode channels file %q: %w", p.path, err)
+	}
+	channels := make([]Channel, len(raw))
+	for i, item := range raw {
+		ch := item.Channel
+		ch.passwordHash = item.PasswordHash
+		ch.HasPassword = ch.passwordHash != ""
+		channels[i] = ch
 	}
 	return channels, nil
 }
@@ -56,11 +70,16 @@ func (p *JSONFilePersistence) Load() ([]Channel, error) {
 // Save atomically writes the channel snapshot to disk (temp file in the same
 // directory -> sync -> close -> rename).
 func (p *JSONFilePersistence) Save(channels []Channel) error {
-	if channels == nil {
-		channels = []Channel{}
+	records := make([]persistedChannel, len(channels))
+	for i, ch := range channels {
+		ch.HasPassword = ch.passwordHash != ""
+		records[i] = persistedChannel{
+			Channel:      ch,
+			PasswordHash: ch.passwordHash,
+		}
 	}
 
-	payload, err := json.MarshalIndent(channels, "", "  ")
+	payload, err := json.MarshalIndent(records, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode channels snapshot: %w", err)
 	}

@@ -6,8 +6,10 @@ Configuration files for running the LiveKit SFU and Mumbo Go control plane.
 
 - `livekit.local.yaml` — Host-local development configuration (`devkey`/`secret` only, never for production). Mirrors `livekit.dev.yaml` with `rtc.tcp_port: 7881` and `room.departure_timeout: 20`, targeting `127.0.0.1:8080`.
 - `livekit.dev.yaml` — Docker Compose development configuration (`devkey`/`secret` only, never for production). Includes `rtc.tcp_port: 7881` fallback and `room.departure_timeout: 20` for brief reconnect testing.
-- `docker-compose.dev.yml` — Local dev stack (`Redis 7`, pinned `livekit/livekit-server:v1.14.1`, optional `mumbo-server` profile, and optional `media-ext` profile for `livekit/egress` and `livekit/ingress`).
-- `livekit.prod.example.yaml` — Production template tuned for weak and restrictive networks, with commented `token_revocation` guidance.
+- `docker-compose.dev.yml` — Local dev stack (`Redis 7`, pinned `livekit/livekit-server:v1.14.1`, optional `mumbo-server` profile, optional `media-ext` profile for `livekit/egress` and `livekit/ingress`, and optional `agents` profile stub).
+- `egress.dev.yaml` — Standalone local development template for `livekit/egress:v1.15.0` (`devkey`/`secret` only, `prometheus_port: 6791`, commented S3 placeholders).
+- `ingress.dev.yaml` — Standalone local development template for `livekit/ingress:v1.7.0` (`devkey`/`secret` only, `rtmp_port: 1935`, `whip_port: 8085`, `prometheus_port: 6792`).
+- `livekit.prod.example.yaml` — Production template tuned for weak and restrictive networks, with `prometheus_port: 6789`, commented `token_revocation`, Redis HA (Sentinel/Cluster), and `regionaware` node selector guidance.
 
 ## LiveKit Version Baseline & Upgrade Policy
 
@@ -33,12 +35,43 @@ LiveKit `v1.14.1` supports optional JWT token revocation (disabled by default):
 
 ## Self-Hosted Agents (`EXT`) & LiveKit Inference Boundary
 
-LiveKit `v1.14.1` OSS supports explicit room-level worker dispatching via `AgentDispatchService` (`CreateDispatch`, `ListDispatch`, `DeleteDispatch`), exposed on Mumbo's admin API (`/api/v1/admin/channels/{id}/agents`) and controlled MCP server tools (`list_agent_dispatches`, `create_agent_dispatch`, `delete_agent_dispatch`).
+LiveKit `v1.14.1` OSS supports explicit room-level worker dispatching via `AgentDispatchService` (`CreateDispatch`, `ListDispatch`, `DeleteDispatch`), implemented in `server/internal/livekit/agents.go` and exposed on Mumbo's admin API (`GET`/`POST /api/v1/admin/channels/{id}/agents`, `DELETE /api/v1/admin/channels/{id}/agents/{dispatchId}` in `server/internal/api/admin_agents.go`) as well as controlled MCP server tools (`list_agent_dispatches`, `create_agent_dispatch`, `delete_agent_dispatch`).
 
-- **External companion service (`EXT`):** Run Python or Node LiveKit Agent workers as standalone processes alongside `livekit-server` and `mumbo-server` — never embedded inside the `mumbo-server` or `livekit-server` binaries. Point each worker at your LiveKit URL (`LIVEKIT_URL`) with matching `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` (or a dedicated server-minted `agent` token) and register an explicit `agent_name` matching the dispatch request.
-- **Cloud-only boundary:** **LiveKit Inference** (LiveKit's managed STT/LLM/TTS gateway) is **Cloud-only** and is not available in self-hosted LiveKit OSS. Self-hosted Agent workers must connect directly to your own local or third-party STT/LLM/TTS endpoints.
-- **E2EE fail-closed policy:** Channels with `e2ee_enabled: true` strictly reject both Agent dispatches and `agent` token minting with `409 Conflict` (`error.code: e2ee_agent_forbidden`).
-- **Secret hygiene:** `LIVEKIT_API_SECRET`, `MUMBO_MCP_AUTH_TOKEN`, job tokens, and raw JWTs are never returned by dispatch endpoints, MCP tools, audit entries, or diagnostic event logs.
+Start the optional `agents` Compose profile stub (does not start by default):
+
+```bash
+docker compose -f deploy/docker-compose.dev.yml --profile agents up
+```
+
+- **External companion service (`EXT`):** Run Python (`livekit/agents`) or Node/TS (`livekit/agents-js`) LiveKit Agent workers as standalone processes alongside `livekit-server` and `mumbo-server` — never embedded inside the `mumbo-server` or `livekit-server` binaries. Point each worker at `LIVEKIT_URL` with matching `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` (or a dedicated server-minted `agent` token) and register an explicit `agent_name` matching `POST /api/v1/admin/channels/{id}/agents`.
+- **Dispatch contract (`RoomAgentDispatch`):** Mumbo forwards `agent_name` (max 128 runes), optional `metadata`, and optional `attributes` string map to `AgentDispatchService.CreateDispatch`. The worker matches `agent_name` via `@server.rtc_session(agent_name="mumbo-assistant")` (Python) or equivalent worker options (TS/Node).
+- **Standard LiveKit Agents topics & attributes:**
+  - `lk.chat` — text input channel (interrupts active TTS playback).
+  - `lk.transcription` — real-time captions/transcripts (replaces deprecated `TranscriptionReceived` / `publish_transcription()`); supports `lk.transcribed_track_id`, `is_final`, and `json_format=True`.
+  - `lk.agent.state` — participant attribute reporting `connecting` / `idle` / `listening` / `thinking` / `speaking`.
+- **Recording consent & observability:**
+  - `AgentSession.start(record=...)` supports granular `audio`, `transcript`, `traces`, `logs`, and `redaction`. Gate `StartEgress` behind an explicit `AgentTask` or UI/API confirmation flow rather than recording silently.
+  - Export **OpenTelemetry (`OTLP`)** traces and logs (`OTEL_EXPORTER_OTLP_ENDPOINT`) as the OSS replacement for Cloud-only **Agent Insights**.
+- **Minimal Python worker reference:**
+
+```python
+from livekit.agents import AgentServer, JobContext
+
+server = AgentServer()
+
+@server.rtc_session(agent_name="mumbo-assistant")
+async def entrypoint(ctx: JobContext):
+    # Reads dispatch metadata/attributes created by Mumbo's CreateDispatch API
+    # and connects to your self-hosted/third-party STT/LLM/TTS + OTLP exporter.
+    await ctx.connect()
+```
+
+- **Cloud-only boundary:** **LiveKit Inference** (LiveKit's managed STT/LLM/TTS gateway) and **Agent Insights** are **Cloud-only** and are not available in self-hosted LiveKit OSS. Self-hosted Agent workers must connect directly to your own local or third-party STT/LLM/TTS endpoints.
+- **E2EE fail-closed policy (`409 Conflict`):** Channels with `e2ee_enabled: true` cannot be decrypted by server-side Agents or Egress. Mumbo enforces three distinct fail-closed `409 Conflict` error codes:
+  - `e2ee_incompatible_grant` (`server/internal/api/admin_grants.go:247`) — issuing `agent` or `recorder` tokens for an E2EE channel.
+  - `e2ee_agent_forbidden` (`server/internal/api/admin_agents.go:112`) — dispatching an Agent to an E2EE channel.
+  - `e2ee_recording_forbidden` (`server/internal/api/admin_media.go:138`) — starting Egress recording on an E2EE channel.
+- **Secret hygiene:** `LIVEKIT_API_SECRET`, `MUMBO_MCP_AUTH_TOKEN`, job tokens, S3 credentials, Ingress stream keys, and raw JWTs are never returned by dispatch/media endpoints, MCP tools, audit entries, or diagnostic event logs.
 
 ## Weak-Network Tuning (Production)
 
@@ -73,11 +106,22 @@ Start them explicitly with the `media-ext` Compose profile:
 docker compose -f deploy/docker-compose.dev.yml --profile media-ext up -d
 ```
 
+Standalone config templates (`deploy/egress.dev.yaml` and `deploy/ingress.dev.yaml`) are also provided if you prefer mounting `EGRESS_CONFIG_FILE` / `INGRESS_CONFIG_FILE` instead of inline `EGRESS_CONFIG_BODY` / `INGRESS_CONFIG_BODY`.
+
+- **Egress recording modes:**
+  - `RoomComposite` — headless Chrome layout capture of the whole room (**currently wrapped** in `server/internal/livekit/egress.go` via `StartRoomCompositeEgress`).
+  - `Participant` — follows a single participant's mic/camera/screen and stops automatically when the participant leaves.
+  - `TrackComposite` — captures an existing audio + video track pair.
+  - `Track` — raw browserless track export (e.g., WebSocket audio stream to an STT worker).
+- **Consent UX contract:** Mumbo sets room metadata `mumbo.recording: true` on `StartRoomCompositeEgress` (and clears it on `StopEgress`). Clients should display a visible recording indicator when `mumbo.recording` is true, and operators should gate recording behind explicit confirmation rather than starting silently.
+- **Ingress modes & transcoding:**
+  - `RTMP_INPUT` / `URL_INPUT` — always transcode.
+  - `WHIP_INPUT` — skips transcoding by default (`enable_transcoding: false` / `bypass_transcoding: true`) for lower latency and CPU cost.
 - **Redis dependency:** Both services coordinate jobs and state with `livekit-server` over the existing `redis` service (`redis:6379`). Redis must be healthy before starting `egress` or `ingress`.
 - **Resource requirements:** `egress` launches headless Chromium/GStreamer pipelines (`cap_add: [SYS_ADMIN]`) and typically needs **2+ vCPUs and 2–4 GiB RAM per concurrent room composite recording**. `ingress` transcoding typically needs **1–2+ vCPUs and 1–2 GiB RAM** per active stream.
 - **Security boundaries:**
-  - Egress is **fail-closed (`409 Conflict`)** on channels where `e2ee_enabled=true` (no server-side plaintext recording of E2EE rooms).
-  - Never commit or hardcode object storage credentials (`s3.access_key` / `s3.secret`), RTMP `stream_key`, or signed JWTs. Inject storage secrets via environment variables or a secret manager; Mumbo redacts them from responses, event rings, and audit logs.
+  - Egress is **fail-closed (`409 Conflict`, `error.code: e2ee_recording_forbidden`)** on channels where `e2ee_enabled=true` (`server/internal/api/admin_media.go:138`).
+  - Never commit or hardcode object storage credentials (`s3.access_key` / `s3.secret`), RTMP `stream_key`, or signed JWTs. Inject storage secrets via environment variables or a secret manager; Mumbo redacts them from responses (`IngressSnapshot` only exposes `has_stream_key`), event rings, and audit logs.
   - Default dev ports bind `127.0.0.1:1935` (RTMP) and `127.0.0.1:8085` (WHIP).
 
 ## Optional Screen Sharing & Video Channels (ACL-Gated)
@@ -97,10 +141,72 @@ Mumbo remains **audio-only by default**: newly created channels default to `allo
 | Linux | PipeWire | Contract-only in this milestone |
 | Web | `getDisplayMedia` | Contract-only in this milestone |
 
+## Production HA Deployment Guide (`livekit-helm`)
+
+For multi-node high availability (HA) production deployments, follow the official [LiveKit self-hosting docs](https://docs.livekit.io/home/self-hosting) and [`livekit/livekit-helm`](https://github.com/livekit/livekit-helm) chart (`https://helm.livekit.io`).
+
+### Firewall & Port Matrix
+
+| Port / Protocol | Purpose | Exposure / Proxy Rule |
+| --- | --- | --- |
+| `7880/tcp` | LiveKit signaling & Twirp API | Place behind TLS/WSS L7 load balancer / ingress |
+| `7881/tcp` | ICE-TCP fallback | **CRITICAL: NEVER place behind an L7 TLS terminator or HTTP reverse proxy.** Expose directly (or L4 passthrough only) |
+| `50000-60000/udp` | WebRTC ICE host media (or single mux `7882/udp`) | Expose directly to the public internet |
+| `3478/udp` | Built-in TURN/UDP | Expose directly |
+| `5349/tcp` (or `443/tcp`) | Built-in TURN/TLS | TLS with valid cert matching `turn.domain` (e.g., `turn.example.com`) |
+| `6789/tcp` | Prometheus `/metrics` (LiveKit SFU) | Cluster/monitoring network only — **never public** |
+| `6791/tcp` / `6792/tcp` | Dev Egress / Ingress Prometheus `/metrics` | Internal monitoring network only |
+
+### Kubernetes (`livekit-helm`) & Multi-Region Checklist
+
+- **`hostNetwork: true`**: Run LiveKit Pods with `hostNetwork: true` and **1 LiveKit Pod per node** so WebRTC ICE advertises node IPs directly without NAT/kube-proxy overhead.
+- **Graceful draining**: Set `terminationGracePeriodSeconds: 18000` (up to 5h) so live voice rooms drain cleanly during rolling upgrades or node maintenance.
+- **Redis HA**: Deploy **Redis Sentinel** or **Redis Cluster** (with optional TLS) shared by `livekit-server`, `egress`, and `ingress`. See commented examples in `deploy/livekit.prod.example.yaml`.
+- **`regionaware` routing**: Set `region` and `node_selector` (`kind: regionaware`, `sort_by: sysload`, `algorithm: lowest` or `twochoice`, `sysload_limit: 0.7`, `regions` lat/lon list) in `livekit.prod.example.yaml`, paired with external GeoDNS or Anycast for signaling (`7880/WSS`).
+- **TURN/TLS domain planning**: Terminate TURN/TLS on a dedicated DNS name (`turn.example.com`) with a valid public certificate matching `turn.domain`.
+
+### Prometheus `ServiceMonitor` & Alerts
+
+Expose `prometheus_port: 6789` (`/metrics`) on LiveKit SFU and scrape via `ServiceMonitor` (`release: prometheus`):
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: livekit-server
+  labels:
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: livekit-server
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 15s
+```
+
+Recommended companion availability alerts:
+
+| Metric | Suggested Alert Threshold | Meaning |
+| --- | --- | --- |
+| `livekit_egress_available` | `< 1` for `2m` (critical when recording is enabled) | No Egress worker available to accept new recording jobs |
+| `livekit_ingress_available` | `< 1` for `2m` (critical when ingest is enabled) | No Ingress worker available to accept RTMP/WHIP/URL streams |
+
+### OSS `v1.14.1` Boundaries (Cloud-Only / Unimplemented)
+
+| Feature | Status in Self-Hosted OSS `v1.14.1` | Mumbo Approach |
+| --- | --- | --- |
+| `MoveParticipant` / `ForwardParticipant` | Cloud-only stubs (`not implemented`) | Fallback to `RoomService.PerformRpc` (`mumbo.channel.switch`) / client multi-`Room` |
+| Krisp NC / BVC | Cloud-only licensed feature | WebRTC AEC/NS/AGC + pluggable `NoiseCancellationProvider` |
+| LiveKit Inference (STT/LLM/TTS gateway) | Cloud-only | Self-hosted Agent workers connect directly to your model APIs |
+| Agent Insights | Cloud-only | OpenTelemetry (`OTLP`) traces/logs |
+| SIP sensitive-input RPC | Returns `ErrUnimplemented` | Not relied upon in Mumbo OSS deployments |
+
 ## Pre-Deployment Checklist
 
 1. Copy `livekit.prod.example.yaml` to a secret-managed path outside the repo (never commit live credentials).
 2. Replace `turn.example.com`, `mumbo.example.com`, `REPLACE_WITH_API_KEY`, and `REPLACE_WITH_STRONG_SECRET`.
 3. Provision valid TLS certificates for `cert_file` / `key_file` (or terminate TURN/TLS at your ingress).
-4. Expose UDP `3478`, UDP `50000-60000`, TCP `443`, and TCP `7881` on the firewall.
-5. Configure matching `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, and `LIVEKIT_URL` (`wss://...`) on `mumbo-server`.
+4. Expose UDP `3478`, UDP `50000-60000` (or `7882/udp` mux), TCP `443` (or `5349`), and TCP `7881` (direct/L4, no L7 TLS termination) on the firewall; keep `6789/tcp` internal.
+5. Configure Redis Sentinel/Cluster, `prometheus_port: 6789`, and matching `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, and `LIVEKIT_URL` (`wss://...`) on `mumbo-server`.

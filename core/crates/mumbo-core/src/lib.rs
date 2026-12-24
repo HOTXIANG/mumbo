@@ -47,6 +47,10 @@ pub struct Channel {
     #[serde(default)]
     pub max_users: i32,
     #[serde(default)]
+    pub temporary: bool,
+    #[serde(default)]
+    pub has_password: bool,
+    #[serde(default)]
     pub allow_screen_share: bool,
     #[serde(default)]
     pub allow_video: bool,
@@ -77,6 +81,10 @@ pub struct CreateChannelRequest {
     #[serde(default)]
     pub max_users: i32,
     #[serde(default)]
+    pub temporary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default)]
     pub allow_screen_share: bool,
     #[serde(default)]
     pub allow_video: bool,
@@ -84,6 +92,35 @@ pub struct CreateChannelRequest {
     pub e2ee_enabled: bool,
     #[serde(default = "default_e2ee_mode")]
     pub e2ee_mode: String,
+}
+
+/// Request payload for `PATCH /api/v1/channels/{id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateChannelRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_users: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporary: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_password: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_screen_share: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_video: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_enabled: Option<bool>,
 }
 
 /// Request payload for `POST /api/v1/channels/{id}/token`.
@@ -94,6 +131,8 @@ pub struct JoinTokenRequest {
     pub display_name: String,
     #[serde(default)]
     pub metadata: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
 }
 
 /// Response payload from `POST /api/v1/channels/{id}/token`.
@@ -553,6 +592,8 @@ mod tests {
             description: String::new(),
             position,
             max_users: 0,
+            temporary: false,
+            has_password: false,
             allow_screen_share: false,
             allow_video: false,
             room_name: format!("mumbo-{id}"),
@@ -1028,5 +1069,42 @@ mod tests {
         assert_eq!(token_ext.e2ee_mode, "sframe_ratchet");
         assert!(token_ext.allow_screen_share);
         assert!(!token_ext.allow_video);
+    }
+
+    #[test]
+    fn channel_password_fields_default_and_update_request_skips_none() {
+        let legacy_channel = r#"{
+            "id": "root",
+            "parent_id": null,
+            "name": "Root",
+            "room_name": "mumbo-root"
+        }"#;
+        let ch: Channel = serde_json::from_str(legacy_channel).expect("valid legacy Channel");
+        assert!(!ch.has_password);
+        assert!(!ch.temporary);
+
+        let locked_channel = r#"{
+            "id": "vault",
+            "parent_id": "root",
+            "name": "Vault",
+            "temporary": true,
+            "has_password": true,
+            "room_name": "mumbo-vault"
+        }"#;
+        let ch_locked: Channel =
+            serde_json::from_str(locked_channel).expect("valid locked Channel");
+        assert!(ch_locked.has_password);
+        assert!(ch_locked.temporary);
+
+        let patch = UpdateChannelRequest {
+            description: Some("Updated".to_string()),
+            clear_password: Some(true),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&patch).expect("serialize UpdateChannelRequest");
+        assert_eq!(encoded["description"], "Updated");
+        assert_eq!(encoded["clear_password"], true);
+        assert!(encoded.get("password").is_none());
+        assert!(encoded.get("name").is_none());
     }
 }

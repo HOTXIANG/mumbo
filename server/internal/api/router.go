@@ -63,6 +63,7 @@ type Server struct {
 	publicEventSubBuf    int
 	tokenLimiter         *clientRateLimiter
 	channelCreateLimiter *clientRateLimiter
+	statusLimiter        *clientRateLimiter
 	logger               *slog.Logger
 }
 
@@ -179,6 +180,14 @@ func WithTokenRateLimiter(limitPerMin int, now func() time.Time) Option {
 func WithChannelCreateRateLimiter(limitPerMin int, now func() time.Time) Option {
 	return func(s *Server) {
 		s.channelCreateLimiter = newClientRateLimiter(limitPerMin, defaultRateLimitWindow, now)
+	}
+}
+
+// WithStatusRateLimiter overrides the per-IP sliding-window limiter for
+// GET /api/v1/status. A non-positive limitPerMin disables limiting.
+func WithStatusRateLimiter(limitPerMin int, now func() time.Time) Option {
+	return func(s *Server) {
+		s.statusLimiter = newClientRateLimiter(limitPerMin, defaultRateLimitWindow, now)
 	}
 }
 
@@ -299,14 +308,24 @@ func NewHandlerWithOptions(
 	if s.channelCreateLimiter == nil && cfg.ChannelCreateRateLimitPerMin > 0 {
 		s.channelCreateLimiter = newClientRateLimiter(cfg.ChannelCreateRateLimitPerMin, defaultRateLimitWindow, nil)
 	}
+	if s.statusLimiter == nil && cfg.StatusRateLimitPerMin > 0 {
+		s.statusLimiter = newClientRateLimiter(cfg.StatusRateLimitPerMin, defaultRateLimitWindow, nil)
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /readyz", s.handleReady)
 	mux.HandleFunc("GET /api/v1/server", s.handleServerInfo)
+	statusHandler := s.rateLimitMiddleware("status_probe", s.statusLimiter, s.handleStatus)
+	mux.HandleFunc("GET /api/v1/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		statusHandler(w, r)
+	})
 	mux.HandleFunc("GET /api/v1/channels", s.handleListChannels)
 	mux.HandleFunc("POST /api/v1/channels", s.rateLimitMiddleware("channel_create", s.channelCreateLimiter, s.handleCreateChannel))
 	mux.HandleFunc("GET /api/v1/channels/{id}", s.handleGetChannel)
+	mux.HandleFunc("PATCH /api/v1/channels/{id}", s.handleUpdateChannel)
 	mux.HandleFunc("DELETE /api/v1/channels/{id}", s.handleDeleteChannel)
 	mux.HandleFunc("POST /api/v1/channels/{id}/token", s.rateLimitMiddleware("token_mint", s.tokenLimiter, s.handleCreateToken))
 	mux.HandleFunc("GET /api/v1/presence", s.handleListPresence)
@@ -424,6 +443,16 @@ type serverInfoResponse struct {
 	MCPEndpoint     string `json:"mcp_endpoint,omitempty"`
 }
 
+type publicStatusResponse struct {
+	Status         string `json:"status"`
+	Version        string `json:"version"`
+	ChannelCount   int    `json:"channel_count"`
+	ActiveUsers    *int   `json:"active_users,omitempty"`
+	MaxUsers       int    `json:"max_users"`
+	AllowAnonymous bool   `json:"allow_anonymous"`
+	ServerTime     string `json:"server_time"`
+}
+
 type channelListResponse struct {
 	Channels []channel.Channel `json:"channels"`
 }
@@ -436,6 +465,7 @@ type createTokenRequest struct {
 	Identity    string            `json:"identity"`
 	DisplayName string            `json:"display_name"`
 	Metadata    string            `json:"metadata"`
+	Password    string            `json:"password,omitempty"`
 	Attributes  map[string]string `json:"attributes,omitempty"`
 }
 
@@ -486,6 +516,61 @@ func (s *Server) handleServerInfo(w http.ResponseWriter, _ *http.Request) {
 		RootChannelID:   channel.RootChannelID,
 		ChannelCount:    s.channels.Count(),
 		MCPEndpoint:     mcpEndpoint,
+	})
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+
+	status := "ok"
+	channelCount := 0
+	maxUsers := 0
+	if s.channels == nil {
+		status = "degraded"
+	} else {
+		list := s.channels.List()
+		channelCount = len(list)
+		if channelCount > 0 {
+			unlimited := false
+			totalMax := 0
+			for _, ch := range list {
+				if ch.MaxUsers <= 0 {
+					unlimited = true
+					break
+				}
+				totalMax += ch.MaxUsers
+			}
+			if !unlimited {
+				maxUsers = totalMax
+			}
+		}
+	}
+
+	var activeUsers *int
+	if s.cfg.PublicStatsEnabled {
+		_, _, activeParticipants := s.operationalCounts()
+		activeUsers = &activeParticipants
+	}
+
+	allowAnonymous := true
+	if s.policy != nil {
+		state, err := s.policy.GetAllowlist(r.Context())
+		if err != nil {
+			status = "degraded"
+		} else if state.Mode == policy.AllowlistModeEnforce {
+			allowAnonymous = false
+		}
+	}
+
+	writeJSON(w, http.StatusOK, publicStatusResponse{
+		Status:         status,
+		Version:        s.cfg.ServerVersion,
+		ChannelCount:   channelCount,
+		ActiveUsers:    activeUsers,
+		MaxUsers:       maxUsers,
+		AllowAnonymous: allowAnonymous,
+		ServerTime:     time.Now().UTC().Format(time.RFC3339),
 	})
 }
 
@@ -559,11 +644,100 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		"channel_id":   ch.ID,
 		"name":         ch.Name,
 		"room_name":    ch.RoomName(),
+		"temporary":    ch.Temporary,
+		"has_password": ch.HasPassword,
 		"e2ee_enabled": ch.E2EEEnabled,
 		"e2ee_mode":    string(ch.E2EEMode),
 		"source":       "http",
 	})
 	writeJSON(w, http.StatusCreated, ch)
+}
+
+func channelChangedFields(req channel.UpdateRequest) []string {
+	changed := make([]string, 0, 11)
+	if req.Name != nil {
+		changed = append(changed, "name")
+	}
+	if req.Description != nil {
+		changed = append(changed, "description")
+	}
+	if req.Position != nil {
+		changed = append(changed, "position")
+	}
+	if req.MaxUsers != nil {
+		changed = append(changed, "max_users")
+	}
+	if req.Temporary != nil {
+		changed = append(changed, "temporary")
+	}
+	if req.Password != nil || (req.ClearPassword != nil && *req.ClearPassword) {
+		changed = append(changed, "has_password")
+	}
+	if req.E2EEEnabled != nil {
+		changed = append(changed, "e2ee_enabled")
+	}
+	if req.ParentID != nil {
+		changed = append(changed, "parent_id")
+	}
+	if req.AudioProfile != nil {
+		changed = append(changed, "audio_profile")
+	}
+	if req.AllowScreenShare != nil {
+		changed = append(changed, "allow_screen_share")
+	}
+	if req.AllowVideo != nil {
+		changed = append(changed, "allow_video")
+	}
+	return changed
+}
+
+func (s *Server) handleUpdateChannel(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid_channel_id", "channel id is required")
+		return
+	}
+
+	var req channel.UpdateRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+
+	updated, err := s.channels.Update(id, req)
+	if err != nil {
+		switch {
+		case errors.Is(err, channel.ErrRootProtected):
+			writeError(w, http.StatusBadRequest, "root_channel_protected", err.Error())
+		case errors.Is(err, channel.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, "invalid_channel", err.Error())
+		case errors.Is(err, channel.ErrNotFound):
+			writeError(w, http.StatusNotFound, "channel_not_found", err.Error())
+		case errors.Is(err, channel.ErrParentNotFound):
+			writeError(w, http.StatusNotFound, "parent_not_found", err.Error())
+		case errors.Is(err, channel.ErrCycleDetected):
+			writeError(w, http.StatusConflict, "channel_cycle", err.Error())
+		case errors.Is(err, channel.ErrDuplicateName):
+			writeError(w, http.StatusConflict, "duplicate_channel_name", err.Error())
+		default:
+			s.logger.Error("update channel failed", "channel_id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to update channel")
+		}
+		return
+	}
+
+	// Never log or record plaintext passwords or password hashes.
+	s.eventLog.Record("channel_updated", updated.ID, map[string]any{
+		"channel_id":     updated.ID,
+		"room_name":      updated.RoomName(),
+		"temporary":      updated.Temporary,
+		"has_password":   updated.HasPassword,
+		"e2ee_enabled":   updated.E2EEEnabled,
+		"e2ee_mode":      string(updated.E2EEMode),
+		"changed_fields": channelChangedFields(req),
+		"source":         "http",
+	})
+	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
@@ -657,6 +831,15 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !s.enforceTokenAccessPolicy(w, r, ch.ID, identity) {
+		return
+	}
+
+	if err := ch.VerifyPassword(req.Password); err != nil {
+		if errors.Is(err, channel.ErrPasswordRequired) {
+			writeError(w, http.StatusForbidden, "channel_password_required", "channel password is required")
+			return
+		}
+		writeError(w, http.StatusForbidden, "invalid_channel_password", "invalid channel password")
 		return
 	}
 
