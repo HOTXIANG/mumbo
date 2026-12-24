@@ -804,32 +804,50 @@ public final class MumboAudioSessionCoordinator: @unchecked Sendable {
     }
 
     /// Acquires a lease synchronously after fast-failing on denied/restricted permissions.
+    /// Set `skipPermissionCheck: true` for listen-only/deafened call joins that do not capture mic audio.
     public func acquire(
         _ lease: MumboAudioOwnershipLease,
-        preserveToken: MumboAudioPreserveToken? = nil
+        preserveToken: MumboAudioPreserveToken? = nil,
+        skipPermissionCheck: Bool = false
     ) throws {
-        let permission = driver.currentPermissionStatus()
-        switch permission {
-        case .denied:
-            throw MumboAudioSessionError.microphonePermissionDenied
-        case .restricted:
-            throw MumboAudioSessionError.microphonePermissionRestricted
-        case .granted, .undetermined:
-            break
+        if !skipPermissionCheck {
+            let permission = driver.currentPermissionStatus()
+            switch permission {
+            case .denied:
+                throw MumboAudioSessionError.microphonePermissionDenied
+            case .restricted:
+                throw MumboAudioSessionError.microphonePermissionRestricted
+            case .granted, .undetermined:
+                break
+            }
         }
 
-        try queue.sync {
-            if let token = preserveToken {
-                cancelExpiryLocked(for: token.id)
-            }
+        let notification: (mode: MumboAudioSessionCategoryMode, handler: (@Sendable (MumboAudioSessionCategoryMode) -> Void)?)? = try queue.sync {
             let previousState = state
             let actions = try state.acquire(lease, preserveToken: preserveToken, nowUptimeNs: clock())
             do {
-                try executeActionsLocked(actions)
+                let changedMode = try executeActionsLocked(actions, previousMode: previousState.mode)
+                // Only cancel the preserve token's expiry timer AFTER the driver transition succeeds,
+                // so a thrown error leaves the restored token's auto-release timer intact.
+                if let token = preserveToken {
+                    cancelExpiryLocked(for: token.id)
+                }
+                guard let changedMode, let handler = modeChangeHandler else { return nil }
+                return (changedMode, handler)
             } catch {
-                state = previousState
+                // Compensate multi-step transitions before restoring state so hardware & state stay aligned.
+                let compensatedMode = compensateFailureLocked(from: previousState.mode, failedDuring: actions)
+                if compensatedMode == previousState.mode {
+                    state = previousState
+                } else {
+                    state = MumboAudioOwnershipState()
+                }
                 throw error
             }
+        }
+        // Always invoke modeChangeHandler strictly outside queue.sync to prevent re-entrancy deadlocks.
+        if let notification {
+            notification.handler?(notification.mode)
         }
     }
 
@@ -856,9 +874,17 @@ public final class MumboAudioSessionCoordinator: @unchecked Sendable {
     }
 
     public func release(_ lease: MumboAudioOwnershipLease) {
-        queue.sync {
+        let notification: (mode: MumboAudioSessionCategoryMode, handler: (@Sendable (MumboAudioSessionCategoryMode) -> Void)?)? = queue.sync {
+            let previousMode = state.mode
             let actions = state.release(lease, nowUptimeNs: clock())
-            try? executeActionsLocked(actions)
+            guard let changedMode = try? executeActionsLocked(actions, previousMode: previousMode),
+                  let handler = modeChangeHandler else {
+                return nil
+            }
+            return (changedMode, handler)
+        }
+        if let notification {
+            notification.handler?(notification.mode)
         }
     }
 
@@ -881,8 +907,16 @@ public final class MumboAudioSessionCoordinator: @unchecked Sendable {
             let item = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.expiryWorkItems.removeValue(forKey: token.id)
+                let previousMode = self.state.mode
                 let actions = self.state.sweepExpiredTokens(nowUptimeNs: self.clock())
-                try? self.executeActionsLocked(actions)
+                guard let changedMode = try? self.executeActionsLocked(actions, previousMode: previousMode),
+                      let handler = self.modeChangeHandler else {
+                    return
+                }
+                // Dispatch off the serial queue so handler callbacks can re-enter coordinator safely.
+                DispatchQueue.global(qos: .utility).async {
+                    handler(changedMode)
+                }
             }
             expiryWorkItems[token.id] = item
             queue.asyncAfter(deadline: .now() + clampedDelay, execute: item)
@@ -891,17 +925,33 @@ public final class MumboAudioSessionCoordinator: @unchecked Sendable {
     }
 
     public func cancelPreserveHandoff(_ token: MumboAudioPreserveToken) {
-        queue.sync {
+        let notification: (mode: MumboAudioSessionCategoryMode, handler: (@Sendable (MumboAudioSessionCategoryMode) -> Void)?)? = queue.sync {
             cancelExpiryLocked(for: token.id)
+            let previousMode = state.mode
             let actions = state.cancelPreserveHandoff(token, nowUptimeNs: clock())
-            try? executeActionsLocked(actions)
+            guard let changedMode = try? executeActionsLocked(actions, previousMode: previousMode),
+                  let handler = modeChangeHandler else {
+                return nil
+            }
+            return (changedMode, handler)
+        }
+        if let notification {
+            notification.handler?(notification.mode)
         }
     }
 
     public func sweepExpiredPreserveTokens() {
-        queue.sync {
+        let notification: (mode: MumboAudioSessionCategoryMode, handler: (@Sendable (MumboAudioSessionCategoryMode) -> Void)?)? = queue.sync {
+            let previousMode = state.mode
             let actions = state.sweepExpiredTokens(nowUptimeNs: clock())
-            try? executeActionsLocked(actions)
+            guard let changedMode = try? executeActionsLocked(actions, previousMode: previousMode),
+                  let handler = modeChangeHandler else {
+                return nil
+            }
+            return (changedMode, handler)
+        }
+        if let notification {
+            notification.handler?(notification.mode)
         }
     }
 
@@ -909,8 +959,11 @@ public final class MumboAudioSessionCoordinator: @unchecked Sendable {
         expiryWorkItems.removeValue(forKey: tokenID)?.cancel()
     }
 
-    private func executeActionsLocked(_ actions: [MumboAudioSessionAction]) throws {
-        guard !actions.isEmpty else { return }
+    private func executeActionsLocked(
+        _ actions: [MumboAudioSessionAction],
+        previousMode: MumboAudioSessionCategoryMode
+    ) throws -> MumboAudioSessionCategoryMode? {
+        guard !actions.isEmpty else { return nil }
         for action in actions {
             switch action {
             case .startLocalMonitor:
@@ -925,7 +978,26 @@ public final class MumboAudioSessionCoordinator: @unchecked Sendable {
                 driver.deactivateToAmbient()
             }
         }
-        modeChangeHandler?(state.mode)
+        return state.mode != previousMode ? state.mode : nil
+    }
+
+    private func compensateFailureLocked(
+        from previousMode: MumboAudioSessionCategoryMode,
+        failedDuring actions: [MumboAudioSessionAction]
+    ) -> MumboAudioSessionCategoryMode {
+        // When transitioning localMonitor -> activeVoiceCall, stopLocalMonitor already ran
+        // before enterActiveCallMode threw. Compensate by restarting local monitor; if that
+        // also fails, degrade honestly to idleAmbient rather than claiming localMonitor.
+        if previousMode == .localMonitor, actions == [.stopLocalMonitor, .enterActiveCall] {
+            do {
+                try driver.startLocalMonitor()
+                return .localMonitor
+            } catch {
+                driver.deactivateToAmbient()
+                return .idleAmbient
+            }
+        }
+        return previousMode
     }
 }
 
@@ -1050,7 +1122,8 @@ public struct MumboAudioHealthWatchdog: Equatable, Sendable {
 
     public mutating func evaluate(
         snapshot: MumboAudioCallbackHealthSnapshot,
-        nowUptimeNs: UInt64
+        nowUptimeNs: UInt64,
+        monitorInput: Bool = true
     ) -> MumboAudioHealthDecision {
         guard isActiveCall, snapshot.isMonitoring else {
             reset()
@@ -1061,7 +1134,7 @@ public struct MumboAudioHealthWatchdog: Equatable, Sendable {
         let outputBaseline = max(snapshot.monitoringStartedUptimeNs, snapshot.lastOutputCallbackUptimeNs)
 
         var stalled = Set<MumboAudioDirection>()
-        if mumboElapsedNs(from: inputBaseline, to: nowUptimeNs) > stallThresholdNs {
+        if monitorInput, mumboElapsedNs(from: inputBaseline, to: nowUptimeNs) > stallThresholdNs {
             stalled.insert(.input)
         }
         if mumboElapsedNs(from: outputBaseline, to: nowUptimeNs) > stallThresholdNs {

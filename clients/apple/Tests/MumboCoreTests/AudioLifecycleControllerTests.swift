@@ -8,6 +8,7 @@ private final class RecordingAudioSessionDriver: MumboAudioSessionDriver, @unche
     var requestResult: Bool = false
     var requestCount: Int = 0
     var failNextStartLocalMonitor = false
+    var failNextEnterActiveCall = false
 
     func startLocalMonitor() throws {
         if failNextStartLocalMonitor {
@@ -22,6 +23,10 @@ private final class RecordingAudioSessionDriver: MumboAudioSessionDriver, @unche
     }
 
     func enterActiveCallMode() throws {
+        if failNextEnterActiveCall {
+            failNextEnterActiveCall = false
+            throw MumboAudioSessionError.driverFailure("simulated active call failure")
+        }
         actions.append("enterActiveCall")
     }
 
@@ -577,5 +582,156 @@ final class AudioLifecycleControllerTests: XCTestCase {
         lock.userExplicitlySetMute(false)
         XCTAssertFalse(lock.isLocked(nowUptimeNs: t0 + 2_100_000_000))
         XCTAssertTrue(lock.shouldAcceptSystemMuteCallback(systemMuted: false, nowUptimeNs: t0 + 2_100_000_000))
+    }
+
+    // MARK: - PR #224 Review Regression Tests
+
+    func testModeChangeHandlerReentrancyDoesNotDeadlock() throws {
+        final class ModeBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [MumboAudioSessionCategoryMode] = []
+            func append(_ mode: MumboAudioSessionCategoryMode) {
+                lock.lock()
+                values.append(mode)
+                lock.unlock()
+            }
+            func snapshot() -> [MumboAudioSessionCategoryMode] {
+                lock.lock()
+                defer { lock.unlock() }
+                return values
+            }
+        }
+        let driver = RecordingAudioSessionDriver()
+        let coordinator = MumboAudioSessionCoordinator(driver: driver)
+        let observedModes = ModeBox()
+        let exp = expectation(description: "re-entrant modeChangeHandler completes without deadlock")
+        exp.expectedFulfillmentCount = 2
+
+        coordinator.setModeChangeHandler { mode in
+            // Re-entering coordinator getters synchronously must never deadlock dispatch_sync.
+            let current = coordinator.currentMode
+            _ = coordinator.activeLeases
+            _ = coordinator.isMicrophoneActive
+            XCTAssertEqual(current, mode)
+            observedModes.append(mode)
+            exp.fulfill()
+        }
+
+        try coordinator.acquire(.inputSettings)
+        coordinator.release(.inputSettings)
+        wait(for: [exp], timeout: 1.0)
+        XCTAssertEqual(observedModes.snapshot(), [.localMonitor, .idleAmbient])
+    }
+
+    func testPreserveTokenDriverFailureKeepsExpiryTimerAlive() throws {
+        let driver = RecordingAudioSessionDriver()
+        let coordinator = MumboAudioSessionCoordinator(driver: driver)
+
+        try coordinator.acquire(.inputSettings)
+        let token = coordinator.beginPreserveHandoff(
+            from: .inputSettings,
+            to: .activeCall,
+            timeoutSeconds: 0.15
+        )
+        coordinator.release(.inputSettings)
+        XCTAssertEqual(coordinator.currentMode, .localMonitor)
+
+        // Force enterActiveCallMode to throw AFTER stopLocalMonitor runs;
+        // state rolls back to localMonitor (compensating startLocalMonitor) AND
+        // the original preserve-token expiry timer remains armed and auto-releases.
+        driver.failNextEnterActiveCall = true
+        XCTAssertThrowsError(try coordinator.acquire(.activeCall, preserveToken: token)) { error in
+            XCTAssertEqual(error as? MumboAudioSessionError, .driverFailure("simulated active call failure"))
+        }
+        XCTAssertEqual(coordinator.currentMode, .localMonitor)
+
+        let exp = expectation(description: "original preserve token expiry still releases mic")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            if coordinator.currentMode == .idleAmbient {
+                exp.fulfill()
+            }
+        }
+        wait(for: [exp], timeout: 1.0)
+        XCTAssertEqual(coordinator.currentMode, .idleAmbient)
+        XCTAssertEqual(driver.actions, [
+            "startLocalMonitor",
+            "stopLocalMonitor",
+            "startLocalMonitor",
+            "stopLocalMonitor",
+            "deactivateToAmbient"
+        ])
+    }
+
+    func testMultiStepActiveCallFailureCompensatesOrDegradesCleanly() throws {
+        let driver = RecordingAudioSessionDriver()
+        let coordinator = MumboAudioSessionCoordinator(driver: driver)
+
+        // Case 1: enterActiveCallMode fails -> stopLocalMonitor is compensated with startLocalMonitor
+        try coordinator.acquire(.audioMixer)
+        driver.failNextEnterActiveCall = true
+        XCTAssertThrowsError(try coordinator.acquire(.activeCall))
+        XCTAssertEqual(coordinator.currentMode, .localMonitor)
+        XCTAssertEqual(coordinator.activeLeases, [.audioMixer])
+        XCTAssertEqual(driver.actions, ["startLocalMonitor", "stopLocalMonitor", "startLocalMonitor"])
+
+        // Case 2: both enterActiveCallMode AND compensating startLocalMonitor fail -> degrade honestly to idleAmbient
+        driver.actions.removeAll()
+        driver.failNextEnterActiveCall = true
+        driver.failNextStartLocalMonitor = true
+        XCTAssertThrowsError(try coordinator.acquire(.activeCall))
+        XCTAssertEqual(coordinator.currentMode, .idleAmbient)
+        XCTAssertTrue(coordinator.activeLeases.isEmpty)
+        XCTAssertEqual(driver.actions, ["stopLocalMonitor", "deactivateToAmbient"])
+    }
+
+    func testSkipPermissionCheckAllowsListenOnlyJoinWhenDenied() throws {
+        let driver = RecordingAudioSessionDriver()
+        driver.permissionStatus = .denied
+        let coordinator = MumboAudioSessionCoordinator(driver: driver)
+
+        // Normal mic-capturing acquire still fast-fails
+        XCTAssertThrowsError(try coordinator.acquire(.activeCall)) { error in
+            XCTAssertEqual(error as? MumboAudioSessionError, .microphonePermissionDenied)
+        }
+
+        // Listen-only / deafened join skips permission check cleanly
+        try coordinator.acquire(.activeCall, skipPermissionCheck: true)
+        XCTAssertEqual(coordinator.currentMode, .activeVoiceCall)
+        coordinator.release(.activeCall)
+        XCTAssertEqual(coordinator.currentMode, .idleAmbient)
+    }
+
+    func testWatchdogMonitorInputFalseSuppressesInputStallAndKeepsOutputStall() {
+        let tracker = MumboAudioCallbackHealthTracker()
+        let startNs: UInt64 = 1_000_000_000
+        tracker.beginMonitoring(nowUptimeNs: startNs)
+
+        var watchdog = MumboAudioHealthWatchdog()
+        watchdog.setActiveCall(true)
+
+        // With input intentionally paused (deafened / idle hardware muted / explicit hardware mute),
+        // even 30s without input callbacks must NOT trigger input stall recovery or alerts.
+        let t1 = startNs + 30_000_000_000
+        tracker.recordOutputCallback(uptimeNs: t1)
+        XCTAssertEqual(
+            watchdog.evaluate(snapshot: tracker.snapshot(), nowUptimeNs: t1, monitorInput: false),
+            .healthy
+        )
+
+        // Output stall while input is paused MUST still trigger output-only recovery.
+        let t2 = t1 + 6_000_000_000
+        XCTAssertEqual(
+            watchdog.evaluate(snapshot: tracker.snapshot(), nowUptimeNs: t2, monitorInput: false),
+            .triggerRecovery(directions: [.output], attempt: 1, nextBackoffSeconds: 1.0, notifyUser: true)
+        )
+
+        // Once both resume with fresh timestamps, watchdog returns cleanly to healthy.
+        let t3 = t2 + 1_000_000_000
+        tracker.recordInputCallback(uptimeNs: t3)
+        tracker.recordOutputCallback(uptimeNs: t3)
+        XCTAssertEqual(
+            watchdog.evaluate(snapshot: tracker.snapshot(), nowUptimeNs: t3, monitorInput: true),
+            .healthy
+        )
     }
 }
