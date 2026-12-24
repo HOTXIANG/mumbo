@@ -16,18 +16,19 @@ public sealed class WindowsMicLevelMonitor : IDisposable
     private const int MmSysErrNoError = 0;
     private const uint WhdrDone = 0x0000_0001u;
 
-    private const uint SampleRate = 16_000;
+    private const uint PreferredSampleRate = 48_000;
+    private const uint FallbackSampleRate = 16_000;
+    private const uint BufferDurationMs = 20; // 20 ms buffers (~50 Hz updates)
     private const ushort Channels = 1;
     private const ushort BitsPerSample = 16;
     private const int BufferCount = 4;
-    private const int SamplesPerBuffer = 320; // 20 ms @ 16 kHz (~50 Hz updates)
-    private const int BufferByteLength = SamplesPerBuffer * (BitsPerSample / 8);
     private const float FloorDb = -55.0f;
 
     private readonly object _sync = new();
     private int _refCount;
     private bool _disposed;
     private float _currentLevel;
+    private uint _activeSampleRate;
 
     private nint _waveInHandle;
     private AutoResetEvent? _dataEvent;
@@ -42,6 +43,9 @@ public sealed class WindowsMicLevelMonitor : IDisposable
 
     /// <summary>Latest normalized perceptual RMS level in [0.0, 1.0].</summary>
     public float CurrentLevel => Volatile.Read(ref _currentLevel);
+
+    /// <summary>Sample rate in Hz of the active <c>waveIn</c> capture stream, or 0 when stopped.</summary>
+    public uint ActiveSampleRate => Volatile.Read(ref _activeSampleRate);
 
     /// <summary>Whether the native <c>waveIn</c> capture loop is currently active.</summary>
     public bool IsRunning
@@ -122,31 +126,25 @@ public sealed class WindowsMicLevelMonitor : IDisposable
             nint eventHandle = _dataEvent.SafeWaitHandle.DangerousGetHandle();
 
             ushort blockAlign = (ushort)(Channels * (BitsPerSample / 8));
-            var format = new WaveFormatEx
-            {
-                wFormatTag = WaveFormatPcm,
-                nChannels = Channels,
-                nSamplesPerSec = SampleRate,
-                nAvgBytesPerSec = SampleRate * blockAlign,
-                nBlockAlign = blockAlign,
-                wBitsPerSample = BitsPerSample,
-                cbSize = 0,
-            };
-
-            int openResult = waveInOpen(
-                out nint handle,
-                WaveMapper,
-                ref format,
-                eventHandle,
-                nint.Zero,
-                CallbackEvent);
+            nint handle = nint.Zero;
+            uint selectedSampleRate = PreferredSampleRate;
+            int openResult = TryOpenWaveIn(PreferredSampleRate, blockAlign, eventHandle, out handle);
             if (openResult != MmSysErrNoError || handle == nint.Zero)
             {
-                StopLocked();
-                return;
+                selectedSampleRate = FallbackSampleRate;
+                openResult = TryOpenWaveIn(FallbackSampleRate, blockAlign, eventHandle, out handle);
+                if (openResult != MmSysErrNoError || handle == nint.Zero)
+                {
+                    StopLocked();
+                    return;
+                }
             }
 
             _waveInHandle = handle;
+            Volatile.Write(ref _activeSampleRate, selectedSampleRate);
+
+            int samplesPerBuffer = (int)((selectedSampleRate * BufferDurationMs) / 1000);
+            int bufferByteLength = samplesPerBuffer * blockAlign;
 
             var pcmBuffers = new byte[BufferCount][];
             var pcmHandles = new GCHandle[BufferCount];
@@ -159,12 +157,12 @@ public sealed class WindowsMicLevelMonitor : IDisposable
             uint headerSize = (uint)Marshal.SizeOf<WaveHdr>();
             for (int i = 0; i < BufferCount; i++)
             {
-                pcmBuffers[i] = new byte[BufferByteLength];
+                pcmBuffers[i] = new byte[bufferByteLength];
                 pcmHandles[i] = GCHandle.Alloc(pcmBuffers[i], GCHandleType.Pinned);
                 headers[i] = new WaveHdr
                 {
                     lpData = pcmHandles[i].AddrOfPinnedObject(),
-                    dwBufferLength = BufferByteLength,
+                    dwBufferLength = (uint)bufferByteLength,
                     dwBytesRecorded = 0,
                     dwUser = nint.Zero,
                     dwFlags = 0,
@@ -273,6 +271,7 @@ public sealed class WindowsMicLevelMonitor : IDisposable
 
         _workerThread = null;
         _waveInHandle = nint.Zero;
+        Volatile.Write(ref _activeSampleRate, 0u);
         if (handle != nint.Zero)
         {
             if (_headersHandle.IsAllocated && _headers is not null)
@@ -400,6 +399,28 @@ public sealed class WindowsMicLevelMonitor : IDisposable
         {
             Volatile.Write(ref _currentLevel, 0f);
         }
+    }
+
+    private static int TryOpenWaveIn(uint sampleRate, ushort blockAlign, nint eventHandle, out nint handle)
+    {
+        var format = new WaveFormatEx
+        {
+            wFormatTag = WaveFormatPcm,
+            nChannels = Channels,
+            nSamplesPerSec = sampleRate,
+            nAvgBytesPerSec = sampleRate * blockAlign,
+            nBlockAlign = blockAlign,
+            wBitsPerSample = BitsPerSample,
+            cbSize = 0,
+        };
+
+        return waveInOpen(
+            out handle,
+            WaveMapper,
+            ref format,
+            eventHandle,
+            nint.Zero,
+            CallbackEvent);
     }
 
     private static float ComputePerceptualLevelPcm16(byte[] buffer, uint bytesRecorded)

@@ -193,4 +193,45 @@ public sealed class LoopbackTests
         Assert.Equal((uint)18, snap.LoopbackTelemetry?.RttMs);
         Assert.Equal("opus", snap.LoopbackTelemetry?.AudioCodec);
     }
+
+    [Fact]
+    public async Task NativeVoiceTransport_LoopbackMethods_HonorCancellationAndDisposal()
+    {
+        var inner = new MockVoiceTransport();
+        var transport = new NativeVoiceTransport(inner);
+
+        var session = new LoopbackSessionResponse(
+            SessionId: "sess-1",
+            RoomName: "mumbo-loopback-room",
+            Url: "ws://127.0.0.1:7880",
+            AudioProfile: "voice",
+            PublisherIdentity: "pub-alice",
+            SubscriberIdentity: "sub-alice",
+            PublisherToken: "pub-tok",
+            SubscriberToken: "sub-tok",
+            TokenTtlSeconds: 300,
+            ExpiresAt: "2099-01-01T00:00:00Z");
+
+        await transport.SetLoopbackLocalAsync(true);
+        Assert.Equal(LoopbackMode.Local, transport.LoopbackMode);
+        await transport.SetLoopbackGainAsync(0.5);
+        Assert.Equal(0.5, transport.LoopbackGain, precision: 3);
+        await transport.StartServerLoopbackAsync(session);
+        Assert.Equal(LoopbackMode.Server, transport.LoopbackMode);
+        await transport.StopLoopbackAsync();
+        Assert.Equal(LoopbackMode.Off, transport.LoopbackMode);
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => transport.SetLoopbackLocalAsync(true, cts.Token));
+        await Assert.ThrowsAsync<OperationCanceledException>(() => transport.StartServerLoopbackAsync(session, cts.Token));
+        await Assert.ThrowsAsync<OperationCanceledException>(() => transport.StopLoopbackAsync(cts.Token));
+        await Assert.ThrowsAsync<OperationCanceledException>(() => transport.SetLoopbackGainAsync(0.4, cts.Token));
+
+        transport.Dispose();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => transport.SetLoopbackLocalAsync(true));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => transport.StartServerLoopbackAsync(session));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => transport.StopLoopbackAsync());
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => transport.SetLoopbackGainAsync(0.4));
+    }
 }
