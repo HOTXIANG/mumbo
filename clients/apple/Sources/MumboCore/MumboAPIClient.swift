@@ -242,6 +242,36 @@ public struct MumboAPIClient: Sendable {
         }
     }
 
+    /// Creates an ephemeral private server audio loopback session via `POST /api/v1/loopback/session`.
+    /// Disables local caching so ephemeral `publisher_token` / `subscriber_token` JWTs are never persisted.
+    public func createLoopbackSession(
+        _ request: LoopbackSessionRequest
+    ) async throws -> LoopbackSessionResponse {
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/loopback/session",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData
+        )
+        return try decode(LoopbackSessionResponse.self, from: data)
+    }
+
+    /// Idempotently deletes an ephemeral private server audio loopback session via
+    /// `DELETE /api/v1/loopback/session/{session_id}`.
+    public func deleteLoopbackSession(sessionID: String) async throws {
+        let trimmed = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw MumboAPIError.invalidURL("loopback session_id must not be empty")
+        }
+        let encodedID = trimmed.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? trimmed
+        _ = try await perform(
+            method: "DELETE",
+            path: "api/v1/loopback/session/\(encodedID)",
+            cachePolicy: .reloadIgnoringLocalCacheData
+        )
+    }
+
     // MARK: - Control-plane messaging & read cursors
 
     public func listChannelMessages(

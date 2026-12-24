@@ -545,6 +545,58 @@ func TestLoadFromEnvPresenceReconcileInterval(t *testing.T) {
 	}
 }
 
+func TestLoadFromEnvTempChannelGracePeriod(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+	t.Setenv("MUMBO_TEMP_CHANNEL_GRACE_PERIOD", "")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv defaults: %v", err)
+	}
+	if cfg.TempChannelGracePeriod != DefaultTempChannelGracePeriod {
+		t.Fatalf("expected default TempChannelGracePeriod %v, got %v", DefaultTempChannelGracePeriod, cfg.TempChannelGracePeriod)
+	}
+	if cfg.FieldSource("MUMBO_TEMP_CHANNEL_GRACE_PERIOD") != "default" {
+		t.Fatalf("expected default source, got %q", cfg.FieldSource("MUMBO_TEMP_CHANNEL_GRACE_PERIOD"))
+	}
+
+	t.Setenv("MUMBO_TEMP_CHANNEL_GRACE_PERIOD", "5s")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv custom grace period: %v", err)
+	}
+	if cfg.TempChannelGracePeriod.Seconds() != 5 {
+		t.Fatalf("expected 5s grace period, got %v", cfg.TempChannelGracePeriod)
+	}
+	if cfg.FieldSource("MUMBO_TEMP_CHANNEL_GRACE_PERIOD") != "env" {
+		t.Fatalf("expected env source, got %q", cfg.FieldSource("MUMBO_TEMP_CHANNEL_GRACE_PERIOD"))
+	}
+
+	t.Setenv("MUMBO_TEMP_CHANNEL_GRACE_PERIOD", "0")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv zero grace period: %v", err)
+	}
+	if cfg.TempChannelGracePeriod != 0 {
+		t.Fatalf("expected 0 grace period (disabled), got %v", cfg.TempChannelGracePeriod)
+	}
+
+	for _, bad := range []string{"-5s", "-1ms", "not-a-duration", "30"} {
+		t.Setenv("MUMBO_TEMP_CHANNEL_GRACE_PERIOD", bad)
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected error for invalid MUMBO_TEMP_CHANNEL_GRACE_PERIOD=%q", bad)
+		}
+	}
+
+	badCfg := cfg
+	badCfg.TempChannelGracePeriod = -1
+	if err := badCfg.Validate(); err == nil {
+		t.Fatal("expected Validate error for negative TempChannelGracePeriod")
+	}
+}
+
 func TestLoadFromEnvIdentityConflictPolicy(t *testing.T) {
 	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
 	t.Setenv("LIVEKIT_API_KEY", "devkey")

@@ -1,5 +1,9 @@
 package com.mumbo.feature.channels
 
+import com.mumbo.core.mcp.MediaConnectionQuality
+import com.mumbo.core.mcp.MediaICEState
+import com.mumbo.core.mcp.MediaQoSSnapshot
+import com.mumbo.core.mcp.MediaTransportType
 import com.mumbo.core.network.Channel
 import com.mumbo.core.network.CreateChannelRequest
 import com.mumbo.core.network.CreateTokenRequest
@@ -16,6 +20,7 @@ import com.mumbo.core.voice.E2EEKeySize
 import com.mumbo.core.voice.FakeVoiceTransport
 import com.mumbo.core.voice.VoiceAudioDevice
 import com.mumbo.core.voice.VoiceConnectionState
+import com.mumbo.feature.channels.ui.NeoMumbleTokens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -208,6 +213,154 @@ class ChannelSessionViewModelTest {
         advanceUntilIdle()
         assertTrue(viewModel.uiState.value.e2eeEnabled)
         assertEquals(1, viewModel.rotateE2EEKey())
+    }
+
+    @Test
+    fun `releasePtt immediately releases transmission and is idempotent`() = runTest {
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+        viewModel.joinChannel(viewModel.uiState.value.channels.first { it.id == "general" })
+        advanceUntilIdle()
+
+        viewModel.setTransmitMode(TransmitMode.PTT)
+        advanceUntilIdle()
+        viewModel.setPttPressed(true)
+        advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.isPttPressed)
+        assertFalse(viewModel.uiState.value.isMuted)
+
+        // Simulates Activity onPause / onStop / composable dispose
+        viewModel.releasePtt()
+        advanceUntilIdle()
+        assertFalse(viewModel.uiState.value.isPttPressed)
+        assertTrue(viewModel.uiState.value.isMuted)
+
+        // Second call is a safe no-op
+        viewModel.releasePtt()
+        advanceUntilIdle()
+        assertFalse(viewModel.uiState.value.isPttPressed)
+        assertTrue(viewModel.uiState.value.isMuted)
+    }
+
+    @Test
+    fun `disconnectFromServer releases PTT and clears mediaQoS and chat state`() = runTest {
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+        viewModel.joinChannel(viewModel.uiState.value.channels.first { it.id == "general" })
+        advanceUntilIdle()
+        viewModel.setTransmitMode(TransmitMode.PTT)
+        advanceUntilIdle()
+        viewModel.setPttPressed(true)
+        viewModel.sendChatMessage("hello room")
+        fakeVoice.emitMediaQoS(
+            MediaQoSSnapshot(
+                connectionQuality = MediaConnectionQuality.EXCELLENT,
+                rttMs = 32.0,
+                jitterMs = 4.2,
+                packetLossRatio = 0.0,
+                bitrateKbps = 48.0,
+                audioCodec = "opus",
+                transportType = MediaTransportType.UDP,
+                iceState = MediaICEState.CONNECTED,
+                updatedAt = "2026-12-24T12:10:00Z",
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(32.0, viewModel.uiState.value.mediaQoS?.rttMs)
+        assertTrue(viewModel.uiState.value.currentChatMessages.any { it.body == "hello room" })
+
+        viewModel.disconnectFromServer()
+        advanceUntilIdle()
+        assertFalse(viewModel.uiState.value.isPttPressed)
+        assertNull(viewModel.uiState.value.mediaQoS)
+        assertTrue(viewModel.uiState.value.chatMessagesByChannel.isEmpty())
+        assertEquals(ChannelTab.CHANNELS, viewModel.uiState.value.activeTab)
+    }
+
+    @Test
+    fun `VAD audio settings enforce threshold gap and clamp ranges`() = runTest {
+        viewModel.updateVadDetectionMode(VadDetectionMode.SIGNAL_TO_NOISE)
+        viewModel.updateVadThresholds(lower = 0.80f, upper = 0.81f)
+        viewModel.updateSilenceHoldMs(999)
+        viewModel.updateMicVolume(5.0f)
+        viewModel.setStereoInput(true)
+
+        val settings = viewModel.uiState.value.audioSettings
+        assertEquals(VadDetectionMode.SIGNAL_TO_NOISE, settings.detectionMode)
+        assertTrue(settings.upperThreshold - settings.lowerThreshold >= AudioSettingsState.MIN_THRESHOLD_GAP - 0.0001f)
+        assertEquals(AudioSettingsState.MAX_SILENCE_HOLD_MS, settings.silenceHoldMs)
+        assertEquals(AudioSettingsState.MAX_MIC_VOLUME, settings.micVolume, 0.0001f)
+        assertTrue(settings.stereoInput)
+
+        viewModel.updateSilenceHoldMs(-50)
+        viewModel.updateMicVolume(-1f)
+        assertEquals(AudioSettingsState.MIN_SILENCE_HOLD_MS, viewModel.uiState.value.audioSettings.silenceHoldMs)
+        assertEquals(AudioSettingsState.MIN_MIC_VOLUME, viewModel.uiState.value.audioSettings.micVolume, 0.0001f)
+    }
+
+    @Test
+    fun `per-user audio overrides apply magnetic snap local mute and reset`() = runTest {
+        // Within ±0.025 of 1.0 snaps back to 1.0 (default)
+        viewModel.setUserVolume("alice", 1.02f)
+        assertEquals(1.0f, viewModel.uiState.value.userAudioOverride("alice").volume, 0.0001f)
+        assertTrue(viewModel.uiState.value.userAudioOverrides.isEmpty())
+
+        // Outside snap band stores exact value clamped to [0, 3]
+        viewModel.setUserVolume("alice", 2.4f)
+        assertEquals(2.4f, viewModel.uiState.value.userAudioOverride("alice").volume, 0.0001f)
+        viewModel.setUserVolume("alice", 9.0f)
+        assertEquals(UserAudioOverride.MAX_VOLUME, viewModel.uiState.value.userAudioOverride("alice").volume, 0.0001f)
+
+        viewModel.setUserLocallyMuted("alice", true)
+        assertTrue(viewModel.uiState.value.userAudioOverride("alice").isLocallyMuted)
+
+        viewModel.resetUserAudio("alice")
+        assertTrue(viewModel.uiState.value.userAudioOverride("alice").isDefault)
+    }
+
+    @Test
+    fun `room chat ignores blank input and isolates messages per channel`() = runTest {
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+
+        viewModel.selectChannel("general")
+        viewModel.sendChatMessage("   ")
+        assertTrue(viewModel.uiState.value.currentChatMessages.isEmpty())
+
+        viewModel.sendChatMessage("hi general")
+        assertEquals(1, viewModel.uiState.value.currentChatMessages.size)
+        assertEquals("hi general", viewModel.uiState.value.currentChatMessages.first().body)
+        assertTrue(viewModel.uiState.value.currentChatMessages.first().isLocal)
+
+        viewModel.selectChannel("root")
+        assertFalse(viewModel.uiState.value.currentChatMessages.any { it.body == "hi general" })
+    }
+
+    @Test
+    fun `split layout hysteresis and latency color thresholds match NeoMumble tokens`() {
+        assertFalse(NeoMumbleTokens.resolveSplitLayout(601f, currentlySplit = true))
+        assertTrue(NeoMumbleTokens.resolveSplitLayout(610f, currentlySplit = true))
+        assertFalse(NeoMumbleTokens.resolveSplitLayout(610f, currentlySplit = false))
+        assertTrue(NeoMumbleTokens.resolveSplitLayout(627f, currentlySplit = false))
+
+        val dark = NeoMumbleTokens.DarkPalette
+        assertEquals(dark.activeGreen, NeoMumbleTokens.latencyColor(125.0, dark))
+        assertEquals(dark.warningYellow, NeoMumbleTokens.latencyColor(126.0, dark))
+        assertEquals(dark.warningYellow, NeoMumbleTokens.latencyColor(250.0, dark))
+        assertEquals(dark.dangerRed, NeoMumbleTokens.latencyColor(251.0, dark))
+    }
+
+    @Test
+    fun `cold start ViewModel construction performs no voice connect or mic side effects`() {
+        val freshVoice = FakeVoiceTransport()
+        val freshVm = ChannelSessionViewModel(
+            voiceTransport = freshVoice,
+            apiClientFactory = { fakeApi },
+        )
+        assertEquals(0, freshVoice.connectCallCount)
+        assertNull(freshVm.uiState.value.activeBookmark)
+        assertNull(freshVm.uiState.value.activeChannelId)
+        assertFalse(freshVm.uiState.value.isPttPressed)
     }
 
     private class FakeMumboApiClient : MumboControlPlaneClient {

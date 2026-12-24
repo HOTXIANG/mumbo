@@ -35,6 +35,8 @@ var allowedRouteTemplates = map[string]struct{}{
 	"/api/v1/channels/{id}/token":           {},
 	"/api/v1/channels/{id}/token/refresh":   {},
 	"/api/v1/direct-messages/{identity}":    {},
+	"/api/v1/attachments":                   {},
+	"/api/v1/attachments/{id}":              {},
 	"/api/v1/loopback/session":              {},
 	"/api/v1/loopback/session/{session_id}": {},
 	"/api/v1/presence":                      {},

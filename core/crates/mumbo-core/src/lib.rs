@@ -8,8 +8,11 @@ use serde::{Deserialize, Serialize};
 pub mod channel_switch;
 pub mod mcp;
 pub mod mcp_http;
+pub mod preset_v2;
 pub mod recovery;
 pub mod vad;
+
+pub use preset_v2::*;
 
 /// Response payload from `GET /healthz`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
