@@ -564,8 +564,6 @@ public final class MumboSessionStore: ObservableObject {
         if transmitting && isDeafened { return }
         let nextMuted = !transmitting
         guard nextMuted != isMuted else { return }
-        let previousMuted = isMuted
-        let previousDeafened = isDeafened
         isMuted = nextMuted
         guard case .connected = voiceTransport.connectionState else { return }
         await voiceTransport.setPushToTalkActive(transmitting)

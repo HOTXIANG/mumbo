@@ -860,7 +860,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         gate.setSelfMuted(nextMuted)
         gate.setPTTActive(active)
         if !inStreamAudioGatingEnabled, let room, case .connected = connectionState {
-            try? await room.localParticipant.setMicrophone(
+            _ = try? await room.localParticipant.setMicrophone(
                 enabled: active && !isDeafened,
                 captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
                 publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig)
@@ -945,7 +945,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                    ),
                    activeRoom.localParticipant.isMicrophoneEnabled()
                 {
-                    try? await activeRoom.localParticipant.setMicrophone(enabled: false)
+                    _ = try? await activeRoom.localParticipant.setMicrophone(enabled: false)
                 }
             }
         }
@@ -964,7 +964,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         LiveKitAudioRackBridge.shared.attachProcessors()
         let shouldEnableMic = inStreamAudioGatingEnabled ? !isDeafened : (!isMuted && !isDeafened)
         if shouldEnableMic {
-            try? await activeRoom.localParticipant.setMicrophone(
+            _ = try? await activeRoom.localParticipant.setMicrophone(
                 enabled: true,
                 captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
                 publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig)
