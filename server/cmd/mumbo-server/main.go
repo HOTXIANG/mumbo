@@ -15,6 +15,7 @@ import (
 
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
 	"github.com/HOTXIANG/mumbo/server/internal/api"
+	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
 	"github.com/HOTXIANG/mumbo/server/internal/events"
@@ -93,6 +94,21 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		logger.Info("policy persistence disabled; using in-memory store")
 	}
 
+	var auditStore audit.Store
+	if cfg.AuditPath != "" {
+		jsonlStore, err := audit.NewJSONLStore(cfg.AuditPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = jsonlStore.Close() }()
+		auditStore = jsonlStore
+		logger.Info("audit log persistence enabled", "audit_path", cfg.AuditPath)
+	} else {
+		auditStore = audit.NewMemoryStore()
+		logger.Info("audit log persistence disabled; using in-memory store")
+	}
+	webhookDiag := api.NewWebhookDiagnostics()
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -139,13 +155,23 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		}
 	}
 
+	var mcpServer *mcp.Server
+	if cfg.MCPEnabled {
+		mcpServer = mcp.NewMumboServer(cfg, store, minter, eventLog, mcpPresence)
+	}
+
 	opts := []api.Option{
 		api.WithRoomManager(roomManager),
 		api.WithPresenceTracker(tracker),
 		api.WithEventLog(eventLog),
+		api.WithAuditStore(auditStore),
+		api.WithWebhookDiagnostics(webhookDiag),
 		api.WithPresenceStore(mcpPresence),
 		api.WithPolicyStore(policyStore),
 		api.WithSharedAdminRoutes(!useDedicatedAdmin),
+	}
+	if mcpServer != nil {
+		opts = append(opts, api.WithMCPServer(mcpServer))
 	}
 	if adminSvc != nil {
 		opts = append(opts, api.WithAdminService(adminSvc))
@@ -170,13 +196,16 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 
 	var adminSrv *http.Server
 	if useDedicatedAdmin {
-		adminHandler := api.NewAdminHandlerWithOptions(
-			cfg,
-			adminSvc,
-			logger,
+		adminOpts := []api.Option{
 			api.WithEventLog(eventLog),
+			api.WithAuditStore(auditStore),
+			api.WithWebhookDiagnostics(webhookDiag),
 			api.WithPolicyStore(policyStore),
-		)
+		}
+		if mcpServer != nil {
+			adminOpts = append(adminOpts, api.WithMCPServer(mcpServer))
+		}
+		adminHandler := api.NewAdminHandlerWithOptions(cfg, adminSvc, logger, adminOpts...)
 		if adminHandler != nil {
 			adminSrv = &http.Server{
 				Addr:              cfg.AdminListenAddr,

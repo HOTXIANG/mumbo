@@ -55,6 +55,12 @@ func TestParseIPCIDRStrictValidation(t *testing.T) {
 		"[2001:db8::1]/128",
 		"2001:db8::1/abc",
 		"192.0.2.0/24/32",
+		"0.0.0.0/0",
+		"::/0",
+		"192.0.2.1/0",
+		"2001:db8::1/0",
+		"::ffff:0:0/96",
+		"::ffff:192.0.2.1/80",
 	}
 	for _, raw := range invalid {
 		p, err := ParseIPCIDR(raw)
@@ -307,5 +313,24 @@ func TestStoreOptimisticLockingAndRestartDurability(t *testing.T) {
 	}
 	if _, err := NewFileStore(badPath); err == nil {
 		t.Fatal("expected NewFileStore to reject malformed persisted IPv6 CIDR")
+	}
+
+	// Unsupported schema version and duplicate IDs/identities must fail fast on load.
+	badSchemaPath := filepath.Join(t.TempDir(), "bad-schema.json")
+	badSchemaJSON := `{"schema_version":99,"bans":[],"allowlist":{"mode":"off","version":1,"entries":[]}}`
+	if err := os.WriteFile(badSchemaPath, []byte(badSchemaJSON), 0o600); err != nil {
+		t.Fatalf("write bad schema: %v", err)
+	}
+	if _, err := NewFileStore(badSchemaPath); err == nil {
+		t.Fatal("expected NewFileStore to reject unsupported schema_version")
+	}
+
+	dupBanPath := filepath.Join(t.TempDir(), "dup-ban.json")
+	dupBanJSON := `{"schema_version":1,"bans":[{"id":"b1","identity":"a","version":1},{"id":"b1","identity":"b","version":1}],"allowlist":{"mode":"off","version":1,"entries":[]}}`
+	if err := os.WriteFile(dupBanPath, []byte(dupBanJSON), 0o600); err != nil {
+		t.Fatalf("write dup ban: %v", err)
+	}
+	if _, err := NewFileStore(dupBanPath); err == nil {
+		t.Fatal("expected NewFileStore to reject duplicate persisted ban ID")
 	}
 }

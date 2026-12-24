@@ -1,0 +1,366 @@
+package com.mumbo.feature.channels
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.mumbo.core.network.Channel
+import com.mumbo.core.network.CreateChannelRequest
+import com.mumbo.core.network.CreateTokenRequest
+import com.mumbo.core.network.MumboApiClient
+import com.mumbo.core.network.MumboControlPlaneClient
+import com.mumbo.core.network.ServerBookmark
+import com.mumbo.core.voice.VoiceConnectionState
+import com.mumbo.core.voice.VoiceTransport
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.UUID
+
+class ChannelSessionViewModel(
+    private val voiceTransport: VoiceTransport,
+    private val apiClientFactory: (ServerBookmark) -> MumboControlPlaneClient = { bookmark ->
+        MumboApiClient(baseUrl = bookmark.baseUrl)
+    },
+    initialBookmarks: List<ServerBookmark> = listOf(ServerBookmark.LOCAL_DEV_DEFAULT),
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(ChannelSessionUiState(bookmarks = initialBookmarks))
+    val uiState: StateFlow<ChannelSessionUiState> = _uiState.asStateFlow()
+
+    private var apiClient: MumboControlPlaneClient? = null
+    private var muteBeforePtt: Boolean = false
+
+    init {
+        viewModelScope.launch {
+            voiceTransport.state.collect { snapshot ->
+                _uiState.update { current ->
+                    val nextActiveChannelId = when (snapshot.connectionState) {
+                        is VoiceConnectionState.Disconnected,
+                        is VoiceConnectionState.Failed,
+                        -> if (current.connectionState is VoiceConnectionState.Connected) {
+                            null
+                        } else {
+                            current.activeChannelId
+                        }
+
+                        else -> current.activeChannelId
+                    }
+                    current.copy(
+                        connectionState = snapshot.connectionState,
+                        isMuted = snapshot.isMuted,
+                        isDeafened = snapshot.isDeafened,
+                        voiceParticipants = snapshot.participants,
+                        activeChannelId = nextActiveChannelId,
+                    )
+                }
+            }
+        }
+    }
+
+    fun addBookmark(
+        name: String,
+        baseUrl: String,
+        identity: String,
+        displayName: String,
+    ) {
+        val cleanUrl = baseUrl.trim()
+        val cleanIdentity = identity.trim()
+        if (cleanUrl.isEmpty() || cleanIdentity.isEmpty()) {
+            showFeedback(FeedbackType.Error, "Server URL and identity are required.")
+            return
+        }
+        val bookmark = ServerBookmark(
+            id = UUID.randomUUID().toString(),
+            name = name.trim().ifEmpty { cleanUrl },
+            baseUrl = cleanUrl,
+            identity = cleanIdentity,
+            displayName = displayName.trim().ifEmpty { cleanIdentity },
+        )
+        _uiState.update { it.copy(bookmarks = it.bookmarks + bookmark) }
+        showFeedback(FeedbackType.Success, "Saved server ${bookmark.name}.")
+    }
+
+    fun removeBookmark(bookmarkId: String) {
+        _uiState.update { current ->
+            val remaining = current.bookmarks.filterNot { it.id == bookmarkId }
+            current.copy(bookmarks = remaining)
+        }
+    }
+
+    fun connectToServer(bookmark: ServerBookmark) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(isLoading = true, activeBookmark = bookmark, feedback = null)
+            }
+            val result = runCatching {
+                val client = apiClientFactory(bookmark)
+                apiClient = client
+                client.healthz()
+                val serverInfo = client.getServerInfo()
+                val channels = client.listChannels()
+                val presence = runCatching { client.listPresence() }.getOrDefault(emptyList())
+                Triple(serverInfo, channels, presence)
+            }
+            result.onSuccess { (serverInfo, channels, presence) ->
+                _uiState.update { current ->
+                    val selected = current.selectedChannelId?.takeIf { id ->
+                        channels.any { it.id == id }
+                    } ?: serverInfo.rootChannelId.takeIf { id ->
+                        channels.any { it.id == id }
+                    } ?: channels.firstOrNull()?.id
+                    current.copy(
+                        serverInfo = serverInfo,
+                        channels = channels,
+                        presenceParticipants = presence,
+                        selectedChannelId = selected,
+                        isLoading = false,
+                    )
+                }
+            }.onFailure { err ->
+                apiClient = null
+                _uiState.update {
+                    it.copy(
+                        activeBookmark = null,
+                        serverInfo = null,
+                        channels = emptyList(),
+                        presenceParticipants = emptyList(),
+                        isLoading = false,
+                        feedback = FeedbackMessage(
+                            FeedbackType.Error,
+                            err.message ?: "Failed to connect to server",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun disconnectFromServer() {
+        viewModelScope.launch {
+            voiceTransport.disconnect()
+            apiClient = null
+            _uiState.update {
+                it.copy(
+                    activeBookmark = null,
+                    serverInfo = null,
+                    channels = emptyList(),
+                    presenceParticipants = emptyList(),
+                    selectedChannelId = null,
+                    activeChannelId = null,
+                    searchQuery = "",
+                    isPttPressed = false,
+                )
+            }
+        }
+    }
+
+    fun refreshChannels() {
+        val client = apiClient ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true) }
+            runCatching {
+                val channels = client.listChannels()
+                val presence = runCatching { client.listPresence() }.getOrDefault(emptyList())
+                channels to presence
+            }.onSuccess { (channels, presence) ->
+                _uiState.update {
+                    it.copy(
+                        channels = channels,
+                        presenceParticipants = presence,
+                        isLoading = false,
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isLoading = false) }
+                showFeedback(FeedbackType.Error, err.message ?: "Failed to refresh channels")
+            }
+        }
+    }
+
+    fun selectChannel(channelId: String) {
+        _uiState.update { it.copy(selectedChannelId = channelId) }
+    }
+
+    fun updateSearchQuery(query: String) {
+        _uiState.update { it.copy(searchQuery = query) }
+    }
+
+    fun joinChannel(channel: Channel) {
+        val client = apiClient ?: run {
+            showFeedback(FeedbackType.Error, "Connect to a server before joining a channel.")
+            return
+        }
+        val bookmark = _uiState.value.activeBookmark ?: return
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    selectedChannelId = channel.id,
+                    activeChannelId = channel.id,
+                    isLoading = true,
+                    feedback = null,
+                )
+            }
+            val result = runCatching {
+                val joinToken = client.createChannelToken(
+                    channelId = channel.id,
+                    request = CreateTokenRequest(
+                        identity = bookmark.identity,
+                        displayName = bookmark.displayName,
+                    ),
+                )
+                voiceTransport.connect(joinToken)
+                if (_uiState.value.transmitMode == TransmitMode.PTT && !_uiState.value.isPttPressed) {
+                    voiceTransport.setMuted(true)
+                }
+            }
+            result.onSuccess {
+                _uiState.update { it.copy(isLoading = false) }
+                showFeedback(FeedbackType.Success, "Joined ${channel.name}.")
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        activeChannelId = null,
+                        feedback = FeedbackMessage(
+                            FeedbackType.Error,
+                            err.message ?: "Failed to join ${channel.name}",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun leaveChannel() {
+        viewModelScope.launch {
+            voiceTransport.disconnect()
+            _uiState.update { it.copy(activeChannelId = null, isPttPressed = false) }
+            refreshChannels()
+        }
+    }
+
+    fun createChannel(
+        parentId: String,
+        name: String,
+        description: String = "",
+        position: Int = 0,
+        maxUsers: Int = 0,
+    ) {
+        val client = apiClient ?: return
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) {
+            showFeedback(FeedbackType.Error, "Channel name must not be empty.")
+            return
+        }
+        viewModelScope.launch {
+            runCatching {
+                client.createChannel(
+                    CreateChannelRequest(
+                        parentId = parentId.ifBlank { "root" },
+                        name = cleanName,
+                        description = description.trim(),
+                        position = position.coerceAtLeast(0),
+                        maxUsers = maxUsers.coerceAtLeast(0),
+                    ),
+                )
+            }.onSuccess { created ->
+                refreshChannels()
+                showFeedback(FeedbackType.Success, "Created channel ${created.name}.")
+            }.onFailure { err ->
+                showFeedback(FeedbackType.Error, err.message ?: "Failed to create channel")
+            }
+        }
+    }
+
+    fun deleteChannel(channelId: String) {
+        val client = apiClient ?: return
+        viewModelScope.launch {
+            runCatching {
+                client.deleteChannel(channelId)
+            }.onSuccess {
+                if (_uiState.value.activeChannelId == channelId) {
+                    voiceTransport.disconnect()
+                }
+                refreshChannels()
+                showFeedback(FeedbackType.Info, "Channel deleted.")
+            }.onFailure { err ->
+                showFeedback(FeedbackType.Error, err.message ?: "Failed to delete channel")
+            }
+        }
+    }
+
+    fun toggleMute() {
+        val next = !_uiState.value.isMuted
+        viewModelScope.launch {
+            runCatching { voiceTransport.setMuted(next) }
+                .onFailure { err ->
+                    showFeedback(FeedbackType.Error, err.message ?: "Failed to update mute state")
+                }
+        }
+    }
+
+    fun toggleDeafen() {
+        val next = !_uiState.value.isDeafened
+        viewModelScope.launch {
+            runCatching { voiceTransport.setDeafened(next) }
+                .onFailure { err ->
+                    showFeedback(FeedbackType.Error, err.message ?: "Failed to update deafen state")
+                }
+        }
+    }
+
+    fun setTransmitMode(mode: TransmitMode) {
+        if (_uiState.value.transmitMode == mode) return
+        _uiState.update { it.copy(transmitMode = mode, isPttPressed = false) }
+        viewModelScope.launch {
+            if (mode == TransmitMode.PTT) {
+                muteBeforePtt = _uiState.value.isMuted
+                voiceTransport.setMuted(true)
+            } else if (!_uiState.value.isDeafened) {
+                voiceTransport.setMuted(muteBeforePtt)
+            }
+        }
+    }
+
+    fun setPttPressed(pressed: Boolean) {
+        if (_uiState.value.transmitMode != TransmitMode.PTT) return
+        if (_uiState.value.isPttPressed == pressed) return
+        _uiState.update { it.copy(isPttPressed = pressed) }
+        viewModelScope.launch {
+            if (!_uiState.value.isDeafened) {
+                voiceTransport.setMuted(!pressed)
+            }
+        }
+    }
+
+    fun dismissFeedback() {
+        _uiState.update { it.copy(feedback = null) }
+    }
+
+    private fun showFeedback(type: FeedbackType, message: String) {
+        _uiState.update { it.copy(feedback = FeedbackMessage(type, message)) }
+    }
+
+    companion object {
+        fun factory(
+            voiceTransport: VoiceTransport,
+            apiClientFactory: (ServerBookmark) -> MumboControlPlaneClient = { bookmark ->
+                MumboApiClient(baseUrl = bookmark.baseUrl)
+            },
+        ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                require(modelClass.isAssignableFrom(ChannelSessionViewModel::class.java)) {
+                    "Unsupported ViewModel class: ${modelClass.name}"
+                }
+                return ChannelSessionViewModel(
+                    voiceTransport = voiceTransport,
+                    apiClientFactory = apiClientFactory,
+                ) as T
+            }
+        }
+    }
+}

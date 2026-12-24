@@ -258,10 +258,17 @@ func ParseIPCIDR(raw string) (netip.Prefix, error) {
 		if prefix.Addr().Zone() != "" {
 			return netip.Prefix{}, fmt.Errorf("%w: IPv6 zone identifiers are not allowed in ip_cidr", ErrInvalidInput)
 		}
-		if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
-			return netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96).Masked(), nil
+		if prefix.Addr().Is4In6() {
+			if prefix.Bits() < 96 {
+				return netip.Prefix{}, fmt.Errorf("%w: invalid ip_cidr %q: IPv4-mapped IPv6 prefix must have prefix length >= 96", ErrInvalidInput, trimmed)
+			}
+			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
 		}
-		return prefix.Masked(), nil
+		prefix = prefix.Masked()
+		if prefix.Bits() == 0 {
+			return netip.Prefix{}, fmt.Errorf("%w: invalid ip_cidr %q: wildcard /0 prefix is not allowed", ErrInvalidInput, trimmed)
+		}
+		return prefix, nil
 	}
 
 	addr, err := netip.ParseAddr(trimmed)
@@ -738,6 +745,9 @@ func (s *LocalStore) loadFromDisk() error {
 	if err := json.Unmarshal(data, &snap); err != nil {
 		return fmt.Errorf("decode policy file %q: %w", s.path, err)
 	}
+	if snap.SchemaVersion != 0 && snap.SchemaVersion != snapshotSchemaVersion {
+		return fmt.Errorf("unsupported policy schema_version %d in %q", snap.SchemaVersion, s.path)
+	}
 
 	mode := snap.Allowlist.Mode
 	if mode == "" {
@@ -752,6 +762,9 @@ func (s *LocalStore) loadFromDisk() error {
 		id := strings.TrimSpace(b.ID)
 		if id == "" {
 			return fmt.Errorf("persisted ban has empty id in %q", s.path)
+		}
+		if _, dup := bans[id]; dup {
+			return fmt.Errorf("duplicate persisted ban id %q in %q", id, s.path)
 		}
 		b.ID = id
 		b.Identity = strings.TrimSpace(b.Identity)
@@ -793,7 +806,11 @@ func (s *LocalStore) loadFromDisk() error {
 		if e.Version <= 0 {
 			e.Version = 1
 		}
-		entries[strings.ToLower(identity)] = e
+		key := strings.ToLower(identity)
+		if _, dup := entries[key]; dup {
+			return fmt.Errorf("duplicate persisted allowlist identity %q in %q", identity, s.path)
+		}
+		entries[key] = e
 	}
 
 	version := snap.Allowlist.Version

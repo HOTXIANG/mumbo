@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -14,8 +13,6 @@ import (
 	"time"
 
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
-	"github.com/HOTXIANG/mumbo/server/internal/config"
-	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
 )
 
@@ -58,50 +55,6 @@ func WithPolicyAuditHook(hook PolicyAuditHook) Option {
 	return func(s *Server) {
 		s.policyAuditHook = hook
 	}
-}
-
-// NewAdminHandlerWithOptions constructs a dedicated /api/v1/admin/* handler with
-// optional dependencies such as a shared policy.Store and integration hooks.
-func NewAdminHandlerWithOptions(cfg config.Config, svc *adminauth.Service, logger *slog.Logger, opts ...Option) http.Handler {
-	if !cfg.AdminReady() {
-		return nil
-	}
-	if logger == nil {
-		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
-	}
-	if svc == nil {
-		var err error
-		svc, err = adminauth.NewService(adminauth.Options{
-			BootstrapToken: cfg.AdminBootstrapToken,
-			TrustedProxies: cfg.TrustedProxies,
-			CookiePath:     adminauth.DefaultCookiePath,
-			CookieSecure:   cfg.AdminCookieSecure,
-		})
-		if err != nil {
-			logger.Warn("admin listener disabled due to invalid admin auth configuration")
-			return nil
-		}
-	}
-	s := &Server{
-		cfg:    cfg,
-		admin:  svc,
-		logger: logger,
-	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(s)
-		}
-	}
-	if s.eventLog == nil {
-		s.eventLog = events.NewLog(events.DefaultLogCapacity)
-	}
-	if s.policy == nil {
-		s.policy = policy.NewMemoryStore()
-	}
-	mux := http.NewServeMux()
-	s.registerAdminRoutes(mux)
-	s.registerAdminPolicyRoutes(mux)
-	return s.loggingMiddleware(mux)
 }
 
 func (s *Server) registerAdminPolicyRoutes(mux *http.ServeMux) {
@@ -578,8 +531,9 @@ func parseIfMatchVersion(header string) (int64, error) {
 	if raw == "" || raw == "*" {
 		return 0, nil
 	}
-	raw = strings.TrimPrefix(raw, "W/")
-	raw = strings.TrimPrefix(raw, "w/")
+	if strings.HasPrefix(raw, "W/") || strings.HasPrefix(raw, "w/") {
+		return 0, errors.New("weak ETags are not allowed in If-Match header")
+	}
 	raw = strings.Trim(raw, `"`)
 	if raw == "" {
 		return 0, errors.New("invalid If-Match header")

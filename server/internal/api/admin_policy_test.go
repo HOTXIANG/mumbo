@@ -182,8 +182,18 @@ func TestAdminPolicyRBACMaskingOptimisticLockAndHooks(t *testing.T) {
 		WithPolicyAuditHook(auditHook),
 	)
 
-	// Malformed IPv6 rejected with 400.
-	for _, badIP := range []string{"2001:db8::/129", "2001:db8::1%eth0", "fe80::1::2", "not-an-ip"} {
+	// Malformed IPv6, wildcard prefixes, and short IPv4-mapped IPv6 prefixes rejected with 400.
+	for _, badIP := range []string{
+		"2001:db8::/129",
+		"2001:db8::1%eth0",
+		"fe80::1::2",
+		"not-an-ip",
+		"0.0.0.0/0",
+		"::/0",
+		"192.0.2.1/0",
+		"::ffff:0:0/96",
+		"::ffff:192.0.2.1/80",
+	} {
 		rec := doAuthedJSON(t, h, http.MethodPost, "/api/v1/admin/bans", cookies[adminauth.RoleAdmin], csrfs[adminauth.RoleAdmin], map[string]any{
 			"ip_cidr": badIP,
 			"reason":  "bad input test",
@@ -273,6 +283,14 @@ func TestAdminPolicyRBACMaskingOptimisticLockAndHooks(t *testing.T) {
 	var idBan policy.Ban
 	if err := json.Unmarshal(rec.Body.Bytes(), &idBan); err != nil {
 		t.Fatalf("decode id ban: %v", err)
+	}
+
+	// PATCH with weak ETag returns 400 (strong ETags only per RFC 9110).
+	rec = doAuthedJSON(t, h, http.MethodPatch, "/api/v1/admin/bans/"+ipBanResp.ID, cookies[adminauth.RoleAdmin], csrfs[adminauth.RoleAdmin], map[string]any{
+		"reason": "weak etag test",
+	}, map[string]string{"If-Match": `W/"1"`})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("weak If-Match PATCH: got %d (%s), want 400", rec.Code, rec.Body.String())
 	}
 
 	// PATCH with stale If-Match returns 409.

@@ -203,3 +203,27 @@ func TestLoadFromEnvAdminAndTrustedProxies(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadFromEnvAuditPath(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+	t.Setenv("MUMBO_AUDIT_PATH", "")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv default audit path: %v", err)
+	}
+	if cfg.AuditPath != "" {
+		t.Fatalf("expected empty default AuditPath, got %q", cfg.AuditPath)
+	}
+
+	t.Setenv("MUMBO_AUDIT_PATH", "/tmp/mumbo-audit.jsonl")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv custom audit path: %v", err)
+	}
+	if cfg.AuditPath != "/tmp/mumbo-audit.jsonl" || cfg.FieldSource("MUMBO_AUDIT_PATH") != "env" {
+		t.Fatalf("unexpected AuditPath config: %q (%s)", cfg.AuditPath, cfg.FieldSource("MUMBO_AUDIT_PATH"))
+	}
+}

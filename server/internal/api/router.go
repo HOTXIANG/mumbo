@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
+	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
 	"github.com/HOTXIANG/mumbo/server/internal/events"
@@ -38,6 +39,8 @@ type Server struct {
 	rooms             livekit.RoomManager
 	presence          *presence.Tracker
 	eventLog          *events.Log
+	auditStore        audit.Store
+	webhookDiag       *WebhookDiagnostics
 	mcpPresence       *events.PresenceStore
 	mcpServer         *mcp.Server
 	admin             *adminauth.Service
@@ -45,6 +48,7 @@ type Server struct {
 	disconnectHook    DisconnectHook
 	policyAuditHook   PolicyAuditHook
 	sharedAdminRoutes bool
+	sseHeartbeat      time.Duration
 	logger            *slog.Logger
 }
 
@@ -161,6 +165,12 @@ func NewHandlerWithOptions(
 	if s.eventLog == nil {
 		s.eventLog = events.NewLog(events.DefaultLogCapacity)
 	}
+	if s.auditStore == nil {
+		s.auditStore = audit.NewMemoryStore()
+	}
+	if s.webhookDiag == nil {
+		s.webhookDiag = NewWebhookDiagnostics()
+	}
 	if s.mcpPresence == nil {
 		s.mcpPresence = events.NewPresenceStore()
 	}
@@ -183,7 +193,9 @@ func NewHandlerWithOptions(
 		if mcpPath == "" {
 			mcpPath = config.DefaultMCPPath
 		}
-		s.mcpServer = mcp.NewMumboServer(cfg, channels, minter, s.eventLog, s.mcpPresence)
+		if s.mcpServer == nil {
+			s.mcpServer = mcp.NewMumboServer(cfg, channels, minter, s.eventLog, s.mcpPresence)
+		}
 		mcpHTTP := s.mcpServer.HTTPHandler(cfg.MCPAuthToken)
 		mux.Handle("POST "+mcpPath, mcpHTTP)
 		mux.Handle("DELETE "+mcpPath, mcpHTTP)
@@ -476,21 +488,25 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLiveKitWebhook(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxJSONBodyBytes))
 	if err != nil {
+		s.webhookDiag.recordRejectedBody("failed to read webhook payload")
 		writeError(w, http.StatusBadRequest, "invalid_body", "failed to read webhook payload")
 		return
 	}
 
 	if err := s.webhooks.Verify(r.Header.Get("Authorization"), body); err != nil {
+		s.webhookDiag.recordRejectedSignature("webhook signature verification failed")
 		writeError(w, http.StatusUnauthorized, "invalid_webhook_signature", "webhook signature verification failed")
 		return
 	}
 
 	if len(strings.TrimSpace(string(body))) == 0 {
+		s.webhookDiag.recordRejectedBody("empty webhook payload")
 		writeError(w, http.StatusBadRequest, "invalid_body", "webhook payload must be valid JSON")
 		return
 	}
 	event, err := presence.ParseWebhookEvent(body)
 	if err != nil {
+		s.webhookDiag.recordRejectedBody("invalid webhook JSON payload")
 		writeError(w, http.StatusBadRequest, "invalid_body", "webhook payload must be valid JSON")
 		return
 	}
@@ -499,6 +515,7 @@ func (s *Server) handleLiveKitWebhook(w http.ResponseWriter, r *http.Request) {
 		s.presence.HandleWebhookEvent(event, s.resolveChannelID)
 	}
 	s.mcpPresence.ApplyWebhook(event.Event, event.Room.Name, event.Participant.Identity, event.Participant.Name)
+	s.webhookDiag.recordVerified(event.Event)
 	s.eventLog.Record("webhook_received", event.Event, map[string]any{
 		"event":                event.Event,
 		"room_name":            event.Room.Name,
@@ -555,6 +572,16 @@ type statusRecorder struct {
 func (r *statusRecorder) WriteHeader(code int) {
 	r.status = code
 	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 func (s *Server) loggingMiddleware(next http.Handler) http.Handler {

@@ -184,6 +184,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Install GTK4 and libadwaita development libraries
+        if: hashFiles('clients/linux/Cargo.toml') != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev pkg-config
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
