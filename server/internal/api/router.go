@@ -19,6 +19,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/mcp"
 	"github.com/HOTXIANG/mumbo/server/internal/observability"
+	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
 )
 
@@ -44,6 +45,9 @@ type Server struct {
 	mcpPresence       *events.PresenceStore
 	mcpServer         *mcp.Server
 	admin             *adminauth.Service
+	policy            policy.Store
+	disconnectHook    DisconnectHook
+	policyAuditHook   PolicyAuditHook
 	auditHook         AuditHook
 	health            observability.HealthChecker
 	metrics           *observability.Metrics
@@ -207,6 +211,9 @@ func NewHandlerWithOptions(
 	if s.mcpPresence == nil {
 		s.mcpPresence = events.NewPresenceStore()
 	}
+	if s.policy == nil {
+		s.policy = policy.NewMemoryStore()
+	}
 	if s.startedAt.IsZero() {
 		s.startedAt = time.Now().UTC()
 	}
@@ -256,6 +263,7 @@ func NewHandlerWithOptions(
 			}
 		}
 		s.registerAdminRoutes(mux)
+		s.registerAdminPolicyRoutes(mux)
 	}
 
 	return s.loggingMiddleware(s.metricsMiddleware(mux))
@@ -480,6 +488,10 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	}
 	if utf8.RuneCountInString(req.Metadata) > maxMetadataLength {
 		writeError(w, http.StatusBadRequest, "invalid_metadata", "metadata exceeds maximum length")
+		return
+	}
+
+	if !s.enforceTokenAccessPolicy(w, r, ch.ID, identity) {
 		return
 	}
 
