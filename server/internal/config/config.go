@@ -83,6 +83,9 @@ const (
 	DefaultChannelCreateRateLimitPerMin = 30
 	// DefaultPublicStatsEnabled controls whether GET /api/v1/status exposes active_users.
 	DefaultPublicStatsEnabled = true
+	// DefaultServerLoopbackEnabled controls whether private server loopback audio
+	// monitoring sessions (POST /api/v1/loopback/session) are enabled.
+	DefaultServerLoopbackEnabled = true
 	// DefaultStatusRateLimitPerMin is the default per-IP rate limit for GET /api/v1/status.
 	// Set to 0 to disable rate limiting on GET /api/v1/status.
 	DefaultStatusRateLimitPerMin = 120
@@ -142,6 +145,7 @@ type Config struct {
 	TokenRateLimitPerMin          int
 	ChannelCreateRateLimitPerMin  int
 	PublicStatsEnabled            bool
+	ServerLoopbackEnabled         bool
 	StatusRateLimitPerMin         int
 	PresenceReconcileInterval     time.Duration
 	IdentityConflictPolicy        string
@@ -283,6 +287,7 @@ func LoadFromEnv() (Config, error) {
 		TokenRateLimitPerMin:          DefaultTokenRateLimitPerMin,
 		ChannelCreateRateLimitPerMin:  DefaultChannelCreateRateLimitPerMin,
 		PublicStatsEnabled:            DefaultPublicStatsEnabled,
+		ServerLoopbackEnabled:         DefaultServerLoopbackEnabled,
 		StatusRateLimitPerMin:         DefaultStatusRateLimitPerMin,
 		PresenceReconcileInterval:     DefaultPresenceReconcileInterval,
 		IdentityConflictPolicy:        DefaultIdentityConflictPolicy,
@@ -463,6 +468,16 @@ func LoadFromEnv() (Config, error) {
 		}
 		cfg.PublicStatsEnabled = enabled
 		sources["MUMBO_PUBLIC_STATS_ENABLED"] = "env"
+	}
+
+	sources["MUMBO_SERVER_LOOPBACK_ENABLED"] = "default"
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_SERVER_LOOPBACK_ENABLED")); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_SERVER_LOOPBACK_ENABLED %q: %w", raw, err)
+		}
+		cfg.ServerLoopbackEnabled = enabled
+		sources["MUMBO_SERVER_LOOPBACK_ENABLED"] = "env"
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_STATUS_RATE_LIMIT_PER_MIN")); raw != "" {

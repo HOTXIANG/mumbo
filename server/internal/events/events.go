@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 )
 
 const (
@@ -440,7 +442,7 @@ func (p *PresenceStore) ApplyWebhook(event, roomName, participantIdentity, parti
 	roomName = strings.TrimSpace(roomName)
 	participantIdentity = strings.TrimSpace(participantIdentity)
 	participantName = strings.TrimSpace(participantName)
-	if roomName == "" {
+	if roomName == "" || livekit.IsLoopbackRoom(roomName) {
 		return
 	}
 
@@ -512,6 +514,9 @@ func (p *PresenceStore) Snapshot() []RoomPresence {
 
 	out := make([]RoomPresence, 0, len(p.rooms))
 	for _, room := range p.rooms {
+		if livekit.IsLoopbackRoom(room.RoomName) {
+			continue
+		}
 		out = append(out, cloneRoomPresence(room))
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -529,6 +534,9 @@ func (p *PresenceStore) Room(roomName string) (RoomPresence, bool) {
 		return p.backend.RoomSnapshot(roomName)
 	}
 	roomName = strings.TrimSpace(roomName)
+	if livekit.IsLoopbackRoom(roomName) {
+		return RoomPresence{}, false
+	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
@@ -549,7 +557,14 @@ func (p *PresenceStore) ActiveRoomCount() int {
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	return len(p.rooms)
+	count := 0
+	for roomName := range p.rooms {
+		if livekit.IsLoopbackRoom(roomName) {
+			continue
+		}
+		count++
+	}
+	return count
 }
 
 // Freshness reports the origin and staleness of the underlying presence state.
@@ -585,6 +600,9 @@ func (p *PresenceStore) ParticipantCount() int {
 	defer p.mu.RUnlock()
 	total := 0
 	for _, room := range p.rooms {
+		if livekit.IsLoopbackRoom(room.RoomName) {
+			continue
+		}
 		total += len(room.Participants)
 	}
 	return total

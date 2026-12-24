@@ -34,39 +34,42 @@ const (
 
 // Server wires HTTP routes for the Mumbo control plane API.
 type Server struct {
-	cfg                  config.Config
-	channels             *channel.Store
-	minter               livekit.TokenMinter
-	webhooks             livekit.WebhookVerifier
-	rooms                livekit.RoomManager
-	egress               livekit.EgressManager
-	ingress              livekit.IngressManager
-	agents               livekit.AgentDispatcher
-	presence             *presence.Tracker
-	reconciler           *presence.Reconciler
-	eventLog             *events.Log
-	auditStore           audit.Store
-	webhookDiag          *WebhookDiagnostics
-	mcpPresence          *events.PresenceStore
-	mcpServer            *mcp.Server
-	admin                *adminauth.Service
-	adminUI              http.Handler
-	policy               policy.Store
-	acl                  acl.Store
-	disconnectHook       DisconnectHook
-	policyAuditHook      PolicyAuditHook
-	auditHook            AuditHook
-	health               observability.HealthChecker
-	metrics              *observability.Metrics
-	startedAt            time.Time
-	sharedAdminRoutes    bool
-	sseHeartbeat         time.Duration
-	publicEvents         *PublicEventHub
-	publicEventSubBuf    int
-	tokenLimiter         *clientRateLimiter
-	channelCreateLimiter *clientRateLimiter
-	statusLimiter        *clientRateLimiter
-	logger               *slog.Logger
+	cfg                     config.Config
+	channels                *channel.Store
+	minter                  livekit.TokenMinter
+	webhooks                livekit.WebhookVerifier
+	rooms                   livekit.RoomManager
+	egress                  livekit.EgressManager
+	ingress                 livekit.IngressManager
+	agents                  livekit.AgentDispatcher
+	presence                *presence.Tracker
+	reconciler              *presence.Reconciler
+	eventLog                *events.Log
+	auditStore              audit.Store
+	webhookDiag             *WebhookDiagnostics
+	mcpPresence             *events.PresenceStore
+	mcpServer               *mcp.Server
+	admin                   *adminauth.Service
+	adminUI                 http.Handler
+	policy                  policy.Store
+	acl                     acl.Store
+	disconnectHook          DisconnectHook
+	policyAuditHook         PolicyAuditHook
+	auditHook               AuditHook
+	health                  observability.HealthChecker
+	metrics                 *observability.Metrics
+	startedAt               time.Time
+	sharedAdminRoutes       bool
+	sseHeartbeat            time.Duration
+	publicEvents            *PublicEventHub
+	publicEventSubBuf       int
+	tokenLimiter            *clientRateLimiter
+	channelCreateLimiter    *clientRateLimiter
+	statusLimiter           *clientRateLimiter
+	loopbackLimiter         *clientRateLimiter
+	loopbackIdentityLimiter *clientRateLimiter
+	loopbackSessions        *loopbackSessionStore
+	logger                  *slog.Logger
 }
 
 // Option configures optional dependencies on Server.
@@ -316,6 +319,15 @@ func NewHandlerWithOptions(
 	if s.statusLimiter == nil && cfg.StatusRateLimitPerMin > 0 {
 		s.statusLimiter = newClientRateLimiter(cfg.StatusRateLimitPerMin, defaultRateLimitWindow, nil)
 	}
+	if s.loopbackLimiter == nil {
+		s.loopbackLimiter = newClientRateLimiter(defaultLoopbackRateLimitPerMin, defaultRateLimitWindow, nil)
+	}
+	if s.loopbackIdentityLimiter == nil {
+		s.loopbackIdentityLimiter = newClientRateLimiter(defaultLoopbackRateLimitPerMin, defaultRateLimitWindow, nil)
+	}
+	if s.loopbackSessions == nil {
+		s.loopbackSessions = newLoopbackSessionStore(nil)
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
@@ -334,6 +346,8 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("DELETE /api/v1/channels/{id}", s.handleDeleteChannel)
 	mux.HandleFunc("POST /api/v1/channels/{id}/token", s.rateLimitMiddleware("token_mint", s.tokenLimiter, s.handleCreateToken))
 	mux.HandleFunc("POST /api/v1/channels/{id}/token/refresh", s.rateLimitMiddleware("token_refresh", s.tokenLimiter, s.handleRefreshToken))
+	mux.HandleFunc("POST /api/v1/loopback/session", s.rateLimitMiddleware("loopback_session", s.loopbackLimiter, s.handleCreateLoopbackSession))
+	mux.HandleFunc("DELETE /api/v1/loopback/session/{session_id}", s.handleDeleteLoopbackSession)
 	mux.HandleFunc("GET /api/v1/presence", s.handleListPresence)
 	mux.HandleFunc("GET /api/v1/events", s.handleEventsStream)
 	mux.HandleFunc("POST /api/v1/webhooks/livekit", s.handleLiveKitWebhook)
@@ -442,23 +456,25 @@ type healthResponse struct {
 }
 
 type serverInfoResponse struct {
-	Name            string `json:"name"`
-	Version         string `json:"version"`
-	ProtocolVersion string `json:"protocol_version"`
-	LiveKitURL      string `json:"livekit_url"`
-	RootChannelID   string `json:"root_channel_id"`
-	ChannelCount    int    `json:"channel_count"`
-	MCPEndpoint     string `json:"mcp_endpoint,omitempty"`
+	Name                  string `json:"name"`
+	Version               string `json:"version"`
+	ProtocolVersion       string `json:"protocol_version"`
+	LiveKitURL            string `json:"livekit_url"`
+	RootChannelID         string `json:"root_channel_id"`
+	ChannelCount          int    `json:"channel_count"`
+	MCPEndpoint           string `json:"mcp_endpoint,omitempty"`
+	ServerLoopbackEnabled bool   `json:"server_loopback_enabled"`
 }
 
 type publicStatusResponse struct {
-	Status         string `json:"status"`
-	Version        string `json:"version"`
-	ChannelCount   int    `json:"channel_count"`
-	ActiveUsers    *int   `json:"active_users,omitempty"`
-	MaxUsers       int    `json:"max_users"`
-	AllowAnonymous bool   `json:"allow_anonymous"`
-	ServerTime     string `json:"server_time"`
+	Status                string `json:"status"`
+	Version               string `json:"version"`
+	ChannelCount          int    `json:"channel_count"`
+	ActiveUsers           *int   `json:"active_users,omitempty"`
+	MaxUsers              int    `json:"max_users"`
+	AllowAnonymous        bool   `json:"allow_anonymous"`
+	ServerLoopbackEnabled bool   `json:"server_loopback_enabled"`
+	ServerTime            string `json:"server_time"`
 }
 
 type channelListResponse struct {
@@ -530,13 +546,14 @@ func (s *Server) handleServerInfo(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, serverInfoResponse{
-		Name:            s.cfg.ServerName,
-		Version:         s.cfg.ServerVersion,
-		ProtocolVersion: s.cfg.ProtocolVersion,
-		LiveKitURL:      s.cfg.LiveKitURL,
-		RootChannelID:   channel.RootChannelID,
-		ChannelCount:    s.channels.Count(),
-		MCPEndpoint:     mcpEndpoint,
+		Name:                  s.cfg.ServerName,
+		Version:               s.cfg.ServerVersion,
+		ProtocolVersion:       s.cfg.ProtocolVersion,
+		LiveKitURL:            s.cfg.LiveKitURL,
+		RootChannelID:         channel.RootChannelID,
+		ChannelCount:          s.channels.Count(),
+		MCPEndpoint:           mcpEndpoint,
+		ServerLoopbackEnabled: s.cfg.ServerLoopbackEnabled,
 	})
 }
 
@@ -585,13 +602,14 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, publicStatusResponse{
-		Status:         status,
-		Version:        s.cfg.ServerVersion,
-		ChannelCount:   channelCount,
-		ActiveUsers:    activeUsers,
-		MaxUsers:       maxUsers,
-		AllowAnonymous: allowAnonymous,
-		ServerTime:     time.Now().UTC().Format(time.RFC3339),
+		Status:                status,
+		Version:               s.cfg.ServerVersion,
+		ChannelCount:          channelCount,
+		ActiveUsers:           activeUsers,
+		MaxUsers:              maxUsers,
+		AllowAnonymous:        allowAnonymous,
+		ServerLoopbackEnabled: s.cfg.ServerLoopbackEnabled,
+		ServerTime:            time.Now().UTC().Format(time.RFC3339),
 	})
 }
 
@@ -1279,6 +1297,14 @@ func (s *Server) handleLiveKitWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Private loopback rooms are never tracked, logged, or exposed in presence/event buffers.
+	if livekit.IsLoopbackRoom(event.Room.Name) {
+		s.metrics.RecordWebhookEvent(event.Event, true)
+		s.webhookDiag.recordVerified(event.Event)
+		writeJSON(w, http.StatusOK, webhookAckResponse{Received: true})
+		return
+	}
+
 	if s.presence != nil {
 		s.presence.HandleWebhookEvent(event, s.resolveChannelID)
 	} else {
@@ -1371,9 +1397,20 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
+		path := r.URL.Path
+		if strings.Contains(path, livekit.LoopbackRoomPrefix) {
+			if r.Pattern != "" {
+				_, path, _ = strings.Cut(r.Pattern, " ")
+				if path == "" {
+					path = r.Pattern
+				}
+			} else {
+				path = "/[loopback-redacted]"
+			}
+		}
 		s.logger.Info("http request",
 			"method", r.Method,
-			"path", r.URL.Path,
+			"path", path,
 			"status", rec.status,
 			"duration_ms", time.Since(start).Milliseconds(),
 		)

@@ -588,3 +588,46 @@ func TestLoadFromEnvIdentityConflictPolicy(t *testing.T) {
 		t.Fatalf("expected empty policy to resolve to default %q, got %q", DefaultIdentityConflictPolicy, emptyCfg.EffectiveIdentityConflictPolicy())
 	}
 }
+
+func TestLoadFromEnvServerLoopbackEnabled(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv default: %v", err)
+	}
+	if !cfg.ServerLoopbackEnabled {
+		t.Fatal("expected ServerLoopbackEnabled to default to true")
+	}
+	if cfg.FieldSource("MUMBO_SERVER_LOOPBACK_ENABLED") != "default" {
+		t.Fatalf("expected default source, got %q", cfg.FieldSource("MUMBO_SERVER_LOOPBACK_ENABLED"))
+	}
+
+	t.Setenv("MUMBO_SERVER_LOOPBACK_ENABLED", "false")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv false: %v", err)
+	}
+	if cfg.ServerLoopbackEnabled {
+		t.Fatal("expected ServerLoopbackEnabled=false")
+	}
+	if cfg.FieldSource("MUMBO_SERVER_LOOPBACK_ENABLED") != "env" {
+		t.Fatalf("expected env source, got %q", cfg.FieldSource("MUMBO_SERVER_LOOPBACK_ENABLED"))
+	}
+
+	t.Setenv("MUMBO_SERVER_LOOPBACK_ENABLED", "true")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv true: %v", err)
+	}
+	if !cfg.ServerLoopbackEnabled {
+		t.Fatal("expected ServerLoopbackEnabled=true")
+	}
+
+	t.Setenv("MUMBO_SERVER_LOOPBACK_ENABLED", "not-a-bool")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for invalid MUMBO_SERVER_LOOPBACK_ENABLED")
+	}
+}
