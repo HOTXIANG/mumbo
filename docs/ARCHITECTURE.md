@@ -183,6 +183,8 @@ See [`../deploy/README.md`](../deploy/README.md) for:
 
 For the complete 10-domain mapping to official LiveKit docs (`docs.livekit.io`), SDKs, example repositories, companion services, OSS `v1.14.1` caveats, phased execution order (P0 → P1 → P2), and sub-issue index (`#226`–`#232`), see [`architecture/livekit-official-roadmap.md`](architecture/livekit-official-roadmap.md) (tracked in `#234`, part of `#18`).
 
+For the 10-domain NeoMumble (`HOTXIANG/mumble-iphoneos`) vs. LiveKit SFU business-logic, state-machine, audio-lifecycle, and implementation-status audit (reconciled against `main` @ `ef7ff24` and `#189`–`#258`, with unresolved trade-offs linked to `#18`–`#32` and ADRs), see [`architecture/neomumble-livekit-audit.md`](architecture/neomumble-livekit-audit.md) (tracked in `#201`, part of `#18`).
+
 Key baseline invariants enforced across all roadmap workstreams:
 
 - Keep `HOTXIANG/livekit` close to upstream OSS `v1.14.1`; do not rely on Cloud-only APIs (`MoveParticipant`, `ForwardParticipant`, Krisp NC, Agent Insights).
