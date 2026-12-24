@@ -1870,6 +1870,190 @@ public final class MumboSessionStore: ObservableObject {
 
     // MARK: - Bookmarks & Recent Servers Persistence
 
+    public struct BookmarkExportEnvelope: Codable, Equatable, Sendable {
+        public static let currentSchemaVersion = 1
+
+        public let schemaVersion: Int
+        public let exportedAt: Date?
+        public let bookmarks: [MumboServerBookmark]
+
+        enum CodingKeys: String, CodingKey {
+            case schemaVersion = "schema_version"
+            case exportedAt = "exported_at"
+            case bookmarks
+        }
+
+        public init(
+            schemaVersion: Int = Self.currentSchemaVersion,
+            exportedAt: Date? = Date(),
+            bookmarks: [MumboServerBookmark]
+        ) {
+            self.schemaVersion = schemaVersion
+            self.exportedAt = exportedAt
+            self.bookmarks = bookmarks
+        }
+    }
+
+    public enum BookmarkImportError: Error, LocalizedError, Equatable, Sendable {
+        case invalidJSON
+        case unsupportedSchemaVersion(Int)
+        case forbiddenSecretField(name: String)
+        case invalidBookmarkURL
+        case emptyIdentity
+
+        public var errorDescription: String? {
+            switch self {
+            case .invalidJSON:
+                return "Bookmark import file is not valid Mumbo bookmark JSON."
+            case let .unsupportedSchemaVersion(version):
+                return "Unsupported bookmark schema version (\(version))."
+            case let .forbiddenSecretField(name):
+                return "Bookmark import rejected: secret field '\(name)' is not allowed."
+            case .invalidBookmarkURL:
+                return "Bookmark import rejected: contains an invalid server URL or embedded credentials."
+            case .emptyIdentity:
+                return "Bookmark import rejected: bookmark identity must not be empty."
+            }
+        }
+    }
+
+    public enum BookmarkImportMergeStrategy: Sendable {
+        case merge
+        case replace
+    }
+
+    private static let forbiddenBookmarkJSONKeys: Set<String> = MumboDeepLink.forbiddenQueryParameters
+
+    /// Exports bookmarks as secret-free, schema-versioned JSON (`schema_version: 1`).
+    /// Canonicalizes server URLs and rejects embedded credentials.
+    public func exportBookmarksJSON() throws -> Data {
+        let sanitized = try bookmarks.map { bookmark -> MumboServerBookmark in
+            let canonicalURL: String
+            do {
+                canonicalURL = try MumboServerURLNormalizer.canonicalKey(bookmark.baseURLString)
+            } catch {
+                throw BookmarkImportError.invalidBookmarkURL
+            }
+            return MumboServerBookmark(
+                id: bookmark.id,
+                name: bookmark.name,
+                baseURLString: canonicalURL,
+                identity: bookmark.identity,
+                displayName: bookmark.displayName
+            )
+        }
+        let envelope = BookmarkExportEnvelope(
+            schemaVersion: BookmarkExportEnvelope.currentSchemaVersion,
+            exportedAt: Date(),
+            bookmarks: sanitized
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(envelope)
+    }
+
+    /// Imports bookmarks from schema-versioned JSON, rejecting any embedded credentials
+    /// or forbidden secret keys without echoing secret values. Returns the number of imported entries.
+    @discardableResult
+    public func importBookmarksJSON(
+        _ data: Data,
+        mergeStrategy: BookmarkImportMergeStrategy = .merge
+    ) throws -> Int {
+        guard let rawObject = try? JSONSerialization.jsonObject(with: data),
+              let rootDict = rawObject as? [String: Any] else {
+            throw BookmarkImportError.invalidJSON
+        }
+        try Self.rejectForbiddenJSONKeys(in: rawObject)
+
+        guard let versionNumber = rootDict["schema_version"] as? Int else {
+            throw BookmarkImportError.invalidJSON
+        }
+        guard versionNumber == BookmarkExportEnvelope.currentSchemaVersion else {
+            throw BookmarkImportError.unsupportedSchemaVersion(versionNumber)
+        }
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let envelope = try? decoder.decode(BookmarkExportEnvelope.self, from: data) else {
+            throw BookmarkImportError.invalidJSON
+        }
+
+        var validated: [MumboServerBookmark] = []
+        validated.reserveCapacity(envelope.bookmarks.count)
+        for bookmark in envelope.bookmarks {
+            let trimmedIdentity = bookmark.identity.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedIdentity.isEmpty else {
+                throw BookmarkImportError.emptyIdentity
+            }
+            let canonicalURL: String
+            do {
+                canonicalURL = try MumboServerURLNormalizer.canonicalKey(bookmark.baseURLString)
+            } catch {
+                throw BookmarkImportError.invalidBookmarkURL
+            }
+            let trimmedName = bookmark.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedDisplayName = bookmark.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            validated.append(
+                MumboServerBookmark(
+                    id: bookmark.id,
+                    name: trimmedName.isEmpty ? (URL(string: canonicalURL)?.host ?? "Mumbo Server") : trimmedName,
+                    baseURLString: canonicalURL,
+                    identity: trimmedIdentity,
+                    displayName: trimmedDisplayName.isEmpty ? trimmedIdentity : trimmedDisplayName
+                )
+            )
+        }
+
+        switch mergeStrategy {
+        case .replace:
+            var deduped: [MumboServerBookmark] = []
+            for entry in validated {
+                let entryKey = "\(entry.identity.lowercased())@\(entry.baseURLString)"
+                if let idx = deduped.firstIndex(where: {
+                    $0.id == entry.id || "\($0.identity.lowercased())@\($0.baseURLString)" == entryKey
+                }) {
+                    deduped[idx] = entry
+                } else {
+                    deduped.append(entry)
+                }
+            }
+            bookmarks = deduped
+        case .merge:
+            for entry in validated {
+                let entryKey = "\(entry.identity.lowercased())@\(entry.baseURLString)"
+                if let idx = bookmarks.firstIndex(where: { existing in
+                    let existingCanonical = (try? MumboServerURLNormalizer.canonicalKey(existing.baseURLString))
+                        ?? existing.baseURLString.lowercased()
+                    return existing.id == entry.id
+                        || "\(existing.identity.lowercased())@\(existingCanonical)" == entryKey
+                }) {
+                    bookmarks[idx] = entry
+                } else {
+                    bookmarks.append(entry)
+                }
+            }
+        }
+        persistBookmarks()
+        return validated.count
+    }
+
+    private static func rejectForbiddenJSONKeys(in value: Any) throws {
+        if let dict = value as? [String: Any] {
+            for (key, nested) in dict {
+                let lowerKey = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if forbiddenBookmarkJSONKeys.contains(lowerKey) {
+                    throw BookmarkImportError.forbiddenSecretField(name: lowerKey)
+                }
+                try rejectForbiddenJSONKeys(in: nested)
+            }
+        } else if let array = value as? [Any] {
+            for item in array {
+                try rejectForbiddenJSONKeys(in: item)
+            }
+        }
+    }
+
     public func addBookmark(_ bookmark: MumboServerBookmark) {
         bookmarks.append(bookmark)
         persistBookmarks()

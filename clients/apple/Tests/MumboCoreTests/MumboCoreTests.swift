@@ -380,6 +380,120 @@ final class MumboCoreTests: XCTestCase {
     }
 
     @MainActor
+    func testSessionStoreBookmarkJSONExportImportAndSecretRejection() throws {
+        let suiteName = "com.mumbo.tests.bookmarks.\(UUID().uuidString)"
+        let testDefaults = UserDefaults(suiteName: suiteName)!
+        defer { testDefaults.removePersistentDomain(forName: suiteName) }
+
+        let store1 = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: testDefaults,
+            bookmarksStorageKey: "bookmarks.export"
+        )
+        let custom = MumboServerBookmark(
+            id: UUID(uuidString: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")!,
+            name: "Guild Voice",
+            baseURLString: "https://Guild.Example.com:443/voice/?token=strip-me",
+            identity: "alice",
+            displayName: "Alice"
+        )
+        store1.addBookmark(custom)
+
+        let exported = try store1.exportBookmarksJSON()
+        let exportedString = String(data: exported, encoding: .utf8) ?? ""
+        XCTAssertFalse(exportedString.contains("strip-me"))
+        XCTAssertFalse(exportedString.contains("token"))
+
+        let jsonObj = try XCTUnwrap(JSONSerialization.jsonObject(with: exported) as? [String: Any])
+        XCTAssertEqual(jsonObj["schema_version"] as? Int, 1)
+        let list = try XCTUnwrap(jsonObj["bookmarks"] as? [[String: Any]])
+        XCTAssertEqual(list.count, 2)
+        XCTAssertEqual(list.last?["baseURLString"] as? String, "https://guild.example.com/voice")
+
+        // Merge import into a fresh store deduplicates default and adds Guild Voice.
+        let store2 = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: UserDefaults(suiteName: "\(suiteName).2")!,
+            bookmarksStorageKey: "bookmarks.import"
+        )
+        defer { UserDefaults(suiteName: "\(suiteName).2")?.removePersistentDomain(forName: "\(suiteName).2") }
+        let importedCount = try store2.importBookmarksJSON(exported, mergeStrategy: .merge)
+        XCTAssertEqual(importedCount, 2)
+        XCTAssertEqual(store2.bookmarks.count, 2)
+        XCTAssertEqual(store2.bookmarks.last?.baseURLString, "https://guild.example.com/voice")
+
+        // Replace import works deterministically.
+        let replacePayload = """
+        {
+          "schema_version": 1,
+          "bookmarks": [
+            {
+              "id": "11111111-1111-1111-1111-111111111111",
+              "name": "Solo",
+              "baseURLString": "https://solo.example.com:8443/",
+              "identity": "bob",
+              "displayName": "Bob"
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let replacedCount = try store2.importBookmarksJSON(replacePayload, mergeStrategy: .replace)
+        XCTAssertEqual(replacedCount, 1)
+        XCTAssertEqual(store2.bookmarks.count, 1)
+        XCTAssertEqual(store2.bookmarks.first?.baseURLString, "https://solo.example.com:8443")
+
+        // Reject unsupported schema version.
+        let badVersion = """
+        {"schema_version": 99, "bookmarks": []}
+        """.data(using: .utf8)!
+        XCTAssertThrowsError(try store2.importBookmarksJSON(badVersion)) { error in
+            XCTAssertEqual(error as? MumboSessionStore.BookmarkImportError, .unsupportedSchemaVersion(99))
+        }
+
+        // Reject forbidden secret fields without echoing secret values.
+        let secretValue = "ultra-secret-bookmark-pw-999"
+        let withSecret = """
+        {
+          "schema_version": 1,
+          "bookmarks": [
+            {
+              "id": "22222222-2222-2222-2222-222222222222",
+              "name": "Bad",
+              "baseURLString": "https://bad.example.com",
+              "identity": "bob",
+              "displayName": "Bob",
+              "password": "\(secretValue)"
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        XCTAssertThrowsError(try store2.importBookmarksJSON(withSecret)) { error in
+            XCTAssertEqual(error as? MumboSessionStore.BookmarkImportError, .forbiddenSecretField(name: "password"))
+            XCTAssertFalse(error.localizedDescription.contains(secretValue))
+        }
+
+        // Reject embedded userinfo in bookmark URL.
+        let withUserInfo = """
+        {
+          "schema_version": 1,
+          "bookmarks": [
+            {
+              "id": "33333333-3333-3333-3333-333333333333",
+              "name": "BadURL",
+              "baseURLString": "https://bob:\(secretValue)@bad.example.com",
+              "identity": "bob",
+              "displayName": "Bob"
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        XCTAssertThrowsError(try store2.importBookmarksJSON(withUserInfo)) { error in
+            XCTAssertEqual(error as? MumboSessionStore.BookmarkImportError, .invalidBookmarkURL)
+            XCTAssertFalse(error.localizedDescription.contains(secretValue))
+        }
+    }
+
+    @MainActor
     func testSessionStoreConnectJoinCreateDeleteAndAudioControls() async {
         let session = makeStubSession()
         let transport = MockVoiceTransport()

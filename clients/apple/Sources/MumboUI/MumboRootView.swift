@@ -1,5 +1,10 @@
 import MumboCore
 import SwiftUI
+#if canImport(AppKit)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
 
 /// Adaptive stateless split-view preserved for compatibility & previews.
 public struct MumboRootView: View {
@@ -300,6 +305,9 @@ public struct MumboWorkspaceView: View {
                     },
                     onCreateSubchannel: { parent in
                         parentForNewChannel = parent
+                    },
+                    onCopyChannelLink: { channel in
+                        copyChannelLink(for: channel)
                     },
                     onDeleteChannel: { channel in
                         channelPendingDelete = channel
@@ -791,6 +799,30 @@ public struct MumboWorkspaceView: View {
             return device.name
         }
         return "Audio"
+    }
+
+    private func copyChannelLink(for channel: MumboChannel) {
+        guard let baseURL = store.activeBookmark?.baseURLString else {
+            store.showToast("Cannot copy link: no active server.", type: .error)
+            return
+        }
+        do {
+            let link = try MumboDeepLink.makeJoinURL(serverURL: baseURL, channelID: channel.id)
+            Self.copyToPasteboard(link.absoluteString)
+            store.showToast("Copied link for #\(channel.name)", type: .success)
+        } catch {
+            store.showToast("Failed to copy channel link: \(error.localizedDescription)", type: .error)
+        }
+    }
+
+    private static func copyToPasteboard(_ text: String) {
+        #if canImport(AppKit)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        #elseif canImport(UIKit)
+        UIPasteboard.general.string = text
+        #endif
     }
 
     private func canDelete(_ channel: MumboChannel) -> Bool {

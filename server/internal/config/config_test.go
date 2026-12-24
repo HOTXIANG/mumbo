@@ -432,6 +432,7 @@ func TestLoadFromEnvPublicStatsAndStatusRateLimit(t *testing.T) {
 	t.Setenv("LIVEKIT_API_KEY", "devkey")
 	t.Setenv("LIVEKIT_API_SECRET", "secret")
 	t.Setenv("MUMBO_PUBLIC_STATS_ENABLED", "")
+	t.Setenv("MUMBO_STATUS_EXPOSE_COUNTS", "")
 	t.Setenv("MUMBO_STATUS_RATE_LIMIT_PER_MIN", "")
 
 	cfg, err := LoadFromEnv()
@@ -441,11 +442,18 @@ func TestLoadFromEnvPublicStatsAndStatusRateLimit(t *testing.T) {
 	if !cfg.PublicStatsEnabled {
 		t.Fatal("expected PublicStatsEnabled true by default")
 	}
+	if !cfg.StatusExposeCounts {
+		t.Fatal("expected StatusExposeCounts true by default")
+	}
+	if cfg.FieldSource("MUMBO_STATUS_EXPOSE_COUNTS") != "default" {
+		t.Fatalf("expected default source for MUMBO_STATUS_EXPOSE_COUNTS, got %q", cfg.FieldSource("MUMBO_STATUS_EXPOSE_COUNTS"))
+	}
 	if cfg.StatusRateLimitPerMin != DefaultStatusRateLimitPerMin {
 		t.Fatalf("expected default StatusRateLimitPerMin=%d, got %d", DefaultStatusRateLimitPerMin, cfg.StatusRateLimitPerMin)
 	}
 
 	t.Setenv("MUMBO_PUBLIC_STATS_ENABLED", "false")
+	t.Setenv("MUMBO_STATUS_EXPOSE_COUNTS", "false")
 	t.Setenv("MUMBO_STATUS_RATE_LIMIT_PER_MIN", "30")
 	cfg, err = LoadFromEnv()
 	if err != nil {
@@ -454,11 +462,17 @@ func TestLoadFromEnvPublicStatsAndStatusRateLimit(t *testing.T) {
 	if cfg.PublicStatsEnabled {
 		t.Fatal("expected PublicStatsEnabled false")
 	}
+	if cfg.StatusExposeCounts {
+		t.Fatal("expected StatusExposeCounts false")
+	}
 	if cfg.StatusRateLimitPerMin != 30 {
 		t.Fatalf("expected StatusRateLimitPerMin=30, got %d", cfg.StatusRateLimitPerMin)
 	}
 	if cfg.FieldSource("MUMBO_PUBLIC_STATS_ENABLED") != "env" {
 		t.Fatalf("expected env source for MUMBO_PUBLIC_STATS_ENABLED, got %q", cfg.FieldSource("MUMBO_PUBLIC_STATS_ENABLED"))
+	}
+	if cfg.FieldSource("MUMBO_STATUS_EXPOSE_COUNTS") != "env" {
+		t.Fatalf("expected env source for MUMBO_STATUS_EXPOSE_COUNTS, got %q", cfg.FieldSource("MUMBO_STATUS_EXPOSE_COUNTS"))
 	}
 
 	t.Setenv("MUMBO_PUBLIC_STATS_ENABLED", "maybe")
@@ -467,6 +481,12 @@ func TestLoadFromEnvPublicStatsAndStatusRateLimit(t *testing.T) {
 	}
 
 	t.Setenv("MUMBO_PUBLIC_STATS_ENABLED", "true")
+	t.Setenv("MUMBO_STATUS_EXPOSE_COUNTS", "maybe")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for invalid MUMBO_STATUS_EXPOSE_COUNTS")
+	}
+
+	t.Setenv("MUMBO_STATUS_EXPOSE_COUNTS", "true")
 	t.Setenv("MUMBO_STATUS_RATE_LIMIT_PER_MIN", "-1")
 	if _, err := LoadFromEnv(); err == nil {
 		t.Fatal("expected error for negative MUMBO_STATUS_RATE_LIMIT_PER_MIN")

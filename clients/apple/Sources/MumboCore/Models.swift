@@ -20,18 +20,19 @@ public struct HealthResponse: Codable, Equatable, Sendable {
 }
 
 /// Compact anonymous status probe payload aligned with `GET /api/v1/status`.
-/// `activeUsers` is omitted (`nil`) when `MUMBO_PUBLIC_STATS_ENABLED=false`.
+/// `activeUsers` and `maxUsers` are omitted (`nil`) when `MUMBO_STATUS_EXPOSE_COUNTS=false`.
+/// `activeUsers` is also omitted (`nil`) when `MUMBO_PUBLIC_STATS_ENABLED=false`.
 public struct MumboPublicStatus: Codable, Equatable, Sendable {
     public let status: String
     public let version: String
     public let channelCount: Int
     public let activeUsers: Int?
-    public let maxUsers: Int
+    public let maxUsers: Int?
     public let allowAnonymous: Bool
     public let serverTime: String
 
     public var isFull: Bool {
-        guard let activeUsers, maxUsers > 0 else { return false }
+        guard let activeUsers, let maxUsers, maxUsers > 0 else { return false }
         return activeUsers >= maxUsers
     }
 
@@ -50,7 +51,7 @@ public struct MumboPublicStatus: Codable, Equatable, Sendable {
         version: String,
         channelCount: Int,
         activeUsers: Int? = nil,
-        maxUsers: Int = 0,
+        maxUsers: Int? = nil,
         allowAnonymous: Bool = true,
         serverTime: String
     ) {
