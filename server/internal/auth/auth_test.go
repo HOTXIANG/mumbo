@@ -313,3 +313,164 @@ func TestPassphraseInviteAndLocalAccountsPolicy(t *testing.T) {
 		t.Fatalf("expected persisted user alice_01 after reload, got ok=%v err=%v u=%+v", ok, err, u)
 	}
 }
+
+func TestLocalRegisterDuplicateUsernameDoesNotConsumeInvite(t *testing.T) {
+	store := NewMemoryStore()
+	svc, err := NewService(Options{
+		Store:              store,
+		Mode:               AuthModeInviteOnly,
+		AllowLocalAccounts: true,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	ctx := context.Background()
+
+	inv1, err := svc.CreateInvite(ctx, CreateInviteInput{Label: "first", MaxUses: 1})
+	if err != nil {
+		t.Fatalf("CreateInvite 1: %v", err)
+	}
+	if _, err := svc.CreateSession(ctx, SessionRequest{
+		Mode:       SessionModeLocalRegister,
+		Username:   "bob_01",
+		Password:   "strong-password-123",
+		InviteCode: inv1.Code,
+	}); err != nil {
+		t.Fatalf("register bob_01: %v", err)
+	}
+
+	inv2, err := svc.CreateInvite(ctx, CreateInviteInput{Label: "second", MaxUses: 1})
+	if err != nil {
+		t.Fatalf("CreateInvite 2: %v", err)
+	}
+	// Duplicate username must fail WITHOUT consuming inv2.
+	if _, err := svc.CreateSession(ctx, SessionRequest{
+		Mode:       SessionModeLocalRegister,
+		Username:   "bob_01",
+		Password:   "strong-password-123",
+		InviteCode: inv2.Code,
+	}); !errors.Is(err, ErrUsernameTaken) {
+		t.Fatalf("expected ErrUsernameTaken, got %v", err)
+	}
+	gotInv, err := svc.GetInvite(ctx, inv2.Invite.ID)
+	if err != nil {
+		t.Fatalf("GetInvite: %v", err)
+	}
+	if gotInv.Uses != 0 || !gotInv.Active {
+		t.Fatalf("expected inv2 untouched (uses=0, active=true), got %+v", gotInv)
+	}
+
+	// Same one-time invite can still be redeemed by a new user.
+	regCaro, err := svc.CreateSession(ctx, SessionRequest{
+		Mode:       SessionModeLocalRegister,
+		Username:   "carol_01",
+		Password:   "strong-password-123",
+		InviteCode: inv2.Code,
+	})
+	if err != nil {
+		t.Fatalf("expected inv2 to still work for carol_01, got %v", err)
+	}
+
+	// Login and refresh must preserve TokenFamily.AuthMethod ("local_login").
+	loginRes, err := svc.CreateSession(ctx, SessionRequest{
+		Mode:     SessionModeLocalLogin,
+		Username: "carol_01",
+		Password: "strong-password-123",
+	})
+	if err != nil {
+		t.Fatalf("local_login: %v", err)
+	}
+	if loginRes.User.ID != regCaro.User.ID || loginRes.AuthMethod != string(SessionModeLocalLogin) {
+		t.Fatalf("unexpected login result: %+v", loginRes)
+	}
+	rotRes, err := svc.RefreshSession(ctx, loginRes.RefreshToken)
+	if err != nil {
+		t.Fatalf("RefreshSession: %v", err)
+	}
+	if rotRes.AuthMethod != string(SessionModeLocalLogin) {
+		t.Fatalf("expected preserved auth_method=local_login, got %q", rotRes.AuthMethod)
+	}
+}
+
+func TestLocalStoreRollbackOnPersistFailure(t *testing.T) {
+	dir := t.TempDir()
+	authFile := filepath.Join(dir, "auth.json")
+	store, err := NewFileStore(authFile)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// Seed one user and one invite while writable.
+	user := UserRecord{
+		ID:          "usr_seed",
+		DisplayName: "Seed",
+		Username:    "seed_user",
+		Provider:    ProviderLocal,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+		LastSeenAt:  now,
+	}
+	if err := store.CreateUser(ctx, user); err != nil {
+		t.Fatalf("seed CreateUser: %v", err)
+	}
+	inv := InviteRecord{
+		ID:        "inv_seed",
+		CodeHash:  HashOpaqueToken("mbi_seed_code_0123456789"),
+		MaxUses:   1,
+		Uses:      0,
+		CreatedAt: now,
+		UpdatedAt: now,
+		Version:   1,
+	}
+	if err := store.CreateInvite(ctx, inv); err != nil {
+		t.Fatalf("seed CreateInvite: %v", err)
+	}
+
+	// Replace auth.json with a non-empty directory so os.Rename fails deterministically.
+	if err := os.Remove(authFile); err != nil {
+		t.Fatalf("remove authFile: %v", err)
+	}
+	if err := os.Mkdir(authFile, 0o700); err != nil {
+		t.Fatalf("mkdir authFile: %v", err)
+	}
+
+	// 1. Failed CreateUser must not linger in memory.
+	badUser := UserRecord{ID: "usr_fail", Username: "fail_user", Provider: ProviderGuest, CreatedAt: now, UpdatedAt: now, LastSeenAt: now}
+	if err := store.CreateUser(ctx, badUser); err == nil {
+		t.Fatal("expected persist error on CreateUser")
+	}
+	if _, ok, _ := store.GetUser(ctx, "usr_fail"); ok {
+		t.Fatal("failed CreateUser was not rolled back from memory")
+	}
+	if _, ok, _ := store.GetUserByUsername(ctx, "fail_user"); ok {
+		t.Fatal("failed CreateUser username index was not rolled back from memory")
+	}
+
+	// 2. Failed CreateInvite must not linger in memory.
+	badInv := InviteRecord{ID: "inv_fail", CodeHash: HashOpaqueToken("mbi_fail_0123456789"), MaxUses: 1, CreatedAt: now, UpdatedAt: now, Version: 1}
+	if err := store.CreateInvite(ctx, badInv); err == nil {
+		t.Fatal("expected persist error on CreateInvite")
+	}
+	if _, ok, _ := store.GetInvite(ctx, "inv_fail"); ok {
+		t.Fatal("failed CreateInvite was not rolled back from memory")
+	}
+
+	// 3. Failed ConsumeInviteByCodeHash must keep uses=0.
+	if _, err := store.ConsumeInviteByCodeHash(ctx, inv.CodeHash, now); err == nil {
+		t.Fatal("expected persist error on ConsumeInviteByCodeHash")
+	}
+	gotInv, ok, _ := store.GetInvite(ctx, inv.ID)
+	if !ok || gotInv.Uses != 0 || gotInv.Version != 1 {
+		t.Fatalf("failed ConsumeInviteByCodeHash was not rolled back: ok=%v inv=%+v", ok, gotInv)
+	}
+
+	// 4. Failed DeleteInvite must restore invite in memory.
+	if _, err := store.DeleteInvite(ctx, inv.ID, 0); err == nil {
+		t.Fatal("expected persist error on DeleteInvite")
+	}
+	if _, ok, _ := store.GetInvite(ctx, inv.ID); !ok {
+		t.Fatal("failed DeleteInvite was not rolled back from memory")
+	}
+}

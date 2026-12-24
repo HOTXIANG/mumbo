@@ -503,6 +503,7 @@ fn wire_signals(
                             display_name,
                             metadata: String::new(),
                             password: None,
+                            passphrase: None,
                         },
                     )?;
                     let mut guard = match session.lock() {

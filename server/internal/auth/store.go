@@ -124,7 +124,8 @@ func (s *LocalStore) CreateUser(_ context.Context, user UserRecord) error {
 	if _, exists := s.users[user.ID]; exists {
 		return fmt.Errorf("%w: user_id already exists", ErrConflict)
 	}
-	if uname := strings.ToLower(strings.TrimSpace(user.Username)); uname != "" {
+	uname := strings.ToLower(strings.TrimSpace(user.Username))
+	if uname != "" {
 		if _, taken := s.usernames[uname]; taken {
 			return ErrUsernameTaken
 		}
@@ -132,7 +133,14 @@ func (s *LocalStore) CreateUser(_ context.Context, user UserRecord) error {
 		s.usernames[uname] = user.ID
 	}
 	s.users[user.ID] = cloneUser(user)
-	return s.persistLocked()
+	if err := s.persistLocked(); err != nil {
+		delete(s.users, user.ID)
+		if uname != "" {
+			delete(s.usernames, uname)
+		}
+		return err
+	}
+	return nil
 }
 
 func (s *LocalStore) GetUser(_ context.Context, userID string) (UserRecord, bool, error) {
@@ -166,11 +174,16 @@ func (s *LocalStore) GetUserByUsername(_ context.Context, username string) (User
 func (s *LocalStore) UpdateUser(_ context.Context, user UserRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, exists := s.users[user.ID]; !exists {
+	prev, exists := s.users[user.ID]
+	if !exists {
 		return ErrUserNotFound
 	}
 	s.users[user.ID] = cloneUser(user)
-	return s.persistLocked()
+	if err := s.persistLocked(); err != nil {
+		s.users[user.ID] = prev
+		return err
+	}
+	return nil
 }
 
 func (s *LocalStore) CreateSessionBundle(_ context.Context, family TokenFamily, access AccessSessionRecord, refresh RefreshTokenRecord) error {
@@ -182,7 +195,13 @@ func (s *LocalStore) CreateSessionBundle(_ context.Context, family TokenFamily, 
 	s.families[family.ID] = cloneFamily(family)
 	s.accessByHash[access.TokenHash] = cloneAccess(access)
 	s.refreshByHash[refresh.TokenHash] = cloneRefresh(refresh)
-	return s.persistLocked()
+	if err := s.persistLocked(); err != nil {
+		delete(s.families, family.ID)
+		delete(s.accessByHash, access.TokenHash)
+		delete(s.refreshByHash, refresh.TokenHash)
+		return err
+	}
+	return nil
 }
 
 func (s *LocalStore) GetAccessSessionByHash(_ context.Context, tokenHash string) (AccessSessionRecord, TokenFamily, bool, error) {
@@ -218,33 +237,41 @@ func (s *LocalStore) RotateRefreshToken(_ context.Context, currentHash string, n
 
 	// Reuse detection: presenting an already-consumed refresh token revokes the entire family.
 	if rec.ConsumedAt != nil {
-		s.revokeFamilyLocked(fam.ID, "refresh_token_reuse", now)
+		undo := s.revokeFamilyLocked(fam.ID, "refresh_token_reuse", now)
 		if err := s.persistLocked(); err != nil {
+			undo()
 			return RotationResult{}, err
 		}
 		return RotationResult{
-			UserID:   rec.UserID,
-			FamilyID: rec.FamilyID,
-			Reused:   true,
-			Revoked:  true,
+			UserID:     rec.UserID,
+			FamilyID:   rec.FamilyID,
+			AuthMethod: fam.AuthMethod,
+			Reused:     true,
+			Revoked:    true,
 		}, nil
 	}
 
 	if fam.RevokedAt != nil || rec.RevokedAt != nil {
 		return RotationResult{
-			UserID:   rec.UserID,
-			FamilyID: rec.FamilyID,
-			Revoked:  true,
+			UserID:     rec.UserID,
+			FamilyID:   rec.FamilyID,
+			AuthMethod: fam.AuthMethod,
+			Revoked:    true,
 		}, nil
 	}
 
 	if !now.Before(rec.ExpiresAt) {
 		return RotationResult{
-			UserID:   rec.UserID,
-			FamilyID: rec.FamilyID,
-			Expired:  true,
+			UserID:     rec.UserID,
+			FamilyID:   rec.FamilyID,
+			AuthMethod: fam.AuthMethod,
+			Expired:    true,
 		}, nil
 	}
+
+	prevRec := cloneRefresh(rec)
+	prevFam := cloneFamily(fam)
+	prevUser, hadUser := s.users[rec.UserID]
 
 	consumedAt := now
 	rec.ConsumedAt = &consumedAt
@@ -262,18 +289,27 @@ func (s *LocalStore) RotateRefreshToken(_ context.Context, currentHash string, n
 	fam.UpdatedAt = now
 	s.families[fam.ID] = fam
 
-	if u, exists := s.users[rec.UserID]; exists {
+	if hadUser {
+		u := prevUser
 		u.LastSeenAt = now
 		u.UpdatedAt = now
 		s.users[rec.UserID] = u
 	}
 
 	if err := s.persistLocked(); err != nil {
+		s.refreshByHash[currentHash] = prevRec
+		delete(s.accessByHash, newAccess.TokenHash)
+		delete(s.refreshByHash, newRefresh.TokenHash)
+		s.families[fam.ID] = prevFam
+		if hadUser {
+			s.users[rec.UserID] = prevUser
+		}
 		return RotationResult{}, err
 	}
 	return RotationResult{
-		UserID:   rec.UserID,
-		FamilyID: fam.ID,
+		UserID:     rec.UserID,
+		FamilyID:   fam.ID,
+		AuthMethod: fam.AuthMethod,
 	}, nil
 }
 
@@ -283,8 +319,12 @@ func (s *LocalStore) RevokeFamily(_ context.Context, familyID, reason string, no
 	if _, ok := s.families[familyID]; !ok {
 		return nil
 	}
-	s.revokeFamilyLocked(familyID, reason, now.UTC())
-	return s.persistLocked()
+	undo := s.revokeFamilyLocked(familyID, reason, now.UTC())
+	if err := s.persistLocked(); err != nil {
+		undo()
+		return err
+	}
+	return nil
 }
 
 func (s *LocalStore) RevokeFamilyByAccessHash(_ context.Context, tokenHash, reason string, now time.Time) (string, bool, error) {
@@ -294,8 +334,9 @@ func (s *LocalStore) RevokeFamilyByAccessHash(_ context.Context, tokenHash, reas
 	if !ok {
 		return "", false, nil
 	}
-	s.revokeFamilyLocked(acc.FamilyID, reason, now.UTC())
+	undo := s.revokeFamilyLocked(acc.FamilyID, reason, now.UTC())
 	if err := s.persistLocked(); err != nil {
+		undo()
 		return "", false, err
 	}
 	return acc.FamilyID, true, nil
@@ -308,18 +349,23 @@ func (s *LocalStore) RevokeFamilyByRefreshHash(_ context.Context, tokenHash, rea
 	if !ok {
 		return "", false, nil
 	}
-	s.revokeFamilyLocked(rec.FamilyID, reason, now.UTC())
+	undo := s.revokeFamilyLocked(rec.FamilyID, reason, now.UTC())
 	if err := s.persistLocked(); err != nil {
+		undo()
 		return "", false, err
 	}
 	return rec.FamilyID, true, nil
 }
 
-func (s *LocalStore) revokeFamilyLocked(familyID, reason string, now time.Time) {
+func (s *LocalStore) revokeFamilyLocked(familyID, reason string, now time.Time) func() {
 	fam, ok := s.families[familyID]
 	if !ok {
-		return
+		return func() {}
 	}
+	prevFam := cloneFamily(fam)
+	prevAccess := make(map[string]AccessSessionRecord)
+	prevRefresh := make(map[string]RefreshTokenRecord)
+
 	if fam.RevokedAt == nil {
 		ts := now
 		fam.RevokedAt = &ts
@@ -329,6 +375,7 @@ func (s *LocalStore) revokeFamilyLocked(familyID, reason string, now time.Time) 
 	}
 	for hash, acc := range s.accessByHash {
 		if acc.FamilyID == familyID && acc.RevokedAt == nil {
+			prevAccess[hash] = cloneAccess(acc)
 			ts := now
 			acc.RevokedAt = &ts
 			s.accessByHash[hash] = acc
@@ -336,8 +383,18 @@ func (s *LocalStore) revokeFamilyLocked(familyID, reason string, now time.Time) 
 	}
 	for hash, rt := range s.refreshByHash {
 		if rt.FamilyID == familyID && rt.RevokedAt == nil {
+			prevRefresh[hash] = cloneRefresh(rt)
 			ts := now
 			rt.RevokedAt = &ts
+			s.refreshByHash[hash] = rt
+		}
+	}
+	return func() {
+		s.families[familyID] = prevFam
+		for hash, acc := range prevAccess {
+			s.accessByHash[hash] = acc
+		}
+		for hash, rt := range prevRefresh {
 			s.refreshByHash[hash] = rt
 		}
 	}
@@ -360,7 +417,12 @@ func (s *LocalStore) CreateInvite(_ context.Context, invite InviteRecord) error 
 	}
 	s.invites[invite.ID] = cloneInvite(invite)
 	s.inviteByHash[invite.CodeHash] = invite.ID
-	return s.persistLocked()
+	if err := s.persistLocked(); err != nil {
+		delete(s.invites, invite.ID)
+		delete(s.inviteByHash, invite.CodeHash)
+		return err
+	}
+	return nil
 }
 
 func (s *LocalStore) GetInvite(_ context.Context, inviteID string) (InviteRecord, bool, error) {
@@ -410,6 +472,7 @@ func (s *LocalStore) UpdateInvite(_ context.Context, inviteID string, expectedVe
 	updated.UpdatedAt = s.now()
 	s.invites[updated.ID] = cloneInvite(updated)
 	if err := s.persistLocked(); err != nil {
+		s.invites[inv.ID] = inv
 		return InviteRecord{}, err
 	}
 	return cloneInvite(updated), nil
@@ -429,6 +492,8 @@ func (s *LocalStore) DeleteInvite(_ context.Context, inviteID string, expectedVe
 	delete(s.invites, id)
 	delete(s.inviteByHash, inv.CodeHash)
 	if err := s.persistLocked(); err != nil {
+		s.invites[id] = inv
+		s.inviteByHash[inv.CodeHash] = id
 		return InviteRecord{}, err
 	}
 	return cloneInvite(inv), nil
@@ -455,11 +520,13 @@ func (s *LocalStore) ConsumeInviteByCodeHash(_ context.Context, codeHash string,
 	if inv.MaxUses > 0 && inv.Uses >= inv.MaxUses {
 		return InviteRecord{}, ErrInviteExhausted
 	}
+	prev := cloneInvite(inv)
 	inv.Uses++
 	inv.UpdatedAt = now
 	inv.Version++
 	s.invites[inv.ID] = inv
 	if err := s.persistLocked(); err != nil {
+		s.invites[prev.ID] = prev
 		return InviteRecord{}, err
 	}
 	return cloneInvite(inv), nil

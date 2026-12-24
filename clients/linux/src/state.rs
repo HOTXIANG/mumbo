@@ -612,6 +612,7 @@ impl MumboSessionState {
                 display_name,
                 metadata: String::new(),
                 password: None,
+                passphrase: None,
             },
         )?;
         let room_name = token.room_name.clone();

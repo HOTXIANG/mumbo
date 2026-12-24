@@ -280,12 +280,13 @@ type UpdateInviteInput struct {
 
 // RotationResult summarizes the atomic outcome of Store.RotateRefreshToken.
 type RotationResult struct {
-	UserID   string
-	FamilyID string
-	NotFound bool
-	Expired  bool
-	Revoked  bool
-	Reused   bool
+	UserID     string
+	FamilyID   string
+	AuthMethod string
+	NotFound   bool
+	Expired    bool
+	Revoked    bool
+	Reused     bool
 }
 
 // NormalizeAuthMode normalizes raw auth mode strings, defaulting to AuthModeOptional.

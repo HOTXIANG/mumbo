@@ -1535,6 +1535,7 @@ mod tests {
                     display_name: "Alice".to_string(),
                     metadata: String::new(),
                     password: None,
+                    passphrase: None,
                 },
             )
             .unwrap();

@@ -184,6 +184,12 @@ func (s *Service) CreateSession(ctx context.Context, req SessionRequest) (Sessio
 		if utf8.RuneCountInString(req.Password) > MaxPasswordLength {
 			return SessionResult{}, fmt.Errorf("%w: password exceeds %d characters", ErrInvalidInput, MaxPasswordLength)
 		}
+		// Reject duplicate usernames before consuming any one-time invite code.
+		if _, exists, err := s.store.GetUserByUsername(ctx, uname); err != nil {
+			return SessionResult{}, err
+		} else if exists {
+			return SessionResult{}, ErrUsernameTaken
+		}
 		// Enforce instance access gate before creating a new local account.
 		usedInvite, err := s.enforceOnboardingGate(ctx, req.InviteCode, req.Passphrase, now)
 		if err != nil {
@@ -192,10 +198,12 @@ func (s *Service) CreateSession(ctx context.Context, req SessionRequest) (Sessio
 		inviteID = usedInvite
 		passHash, err := HashPassword(req.Password)
 		if err != nil {
+			s.rollbackInviteUse(ctx, inviteID)
 			return SessionResult{}, err
 		}
 		uid, err := GenerateID("usr_")
 		if err != nil {
+			s.rollbackInviteUse(ctx, inviteID)
 			return SessionResult{}, err
 		}
 		if displayName == "" {
@@ -212,6 +220,7 @@ func (s *Service) CreateSession(ctx context.Context, req SessionRequest) (Sessio
 			LastSeenAt:   now,
 		}
 		if err := s.store.CreateUser(ctx, user); err != nil {
+			s.rollbackInviteUse(ctx, inviteID)
 			return SessionResult{}, err
 		}
 
@@ -329,6 +338,18 @@ func (s *Service) enforceOnboardingGate(ctx context.Context, rawInvite, rawPassp
 		}
 	}
 	return "", nil
+}
+
+func (s *Service) rollbackInviteUse(ctx context.Context, inviteID string) {
+	if inviteID == "" {
+		return
+	}
+	_, _ = s.store.UpdateInvite(ctx, inviteID, 0, func(inv *InviteRecord) error {
+		if inv.Uses > 0 {
+			inv.Uses--
+		}
+		return nil
+	})
 }
 
 func (s *Service) issueSessionBundle(ctx context.Context, user UserRecord, authMethod string, now time.Time) (SessionResult, error) {
@@ -459,8 +480,10 @@ func (s *Service) RefreshSession(ctx context.Context, rawRefreshToken string) (S
 		return SessionResult{}, ErrUserNotFound
 	}
 
-	// Best-effort lookup of family auth method; defaults to empty if absent.
-	authMethod := string(user.Provider)
+	authMethod := rot.AuthMethod
+	if authMethod == "" {
+		authMethod = string(user.Provider)
+	}
 	return SessionResult{
 		User:             user.Public(),
 		AccessToken:      newAccessRaw,
