@@ -349,7 +349,7 @@ func NewTracker() *Tracker {
 // HandleWebhookEvent applies a LiveKit webhook event to the tracker state.
 func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomName string) string) {
 	roomName := strings.TrimSpace(ev.Room.Name)
-	if roomName == "" {
+	if roomName == "" || livekit.IsLoopbackRoom(roomName) {
 		return
 	}
 	channelID := resolveChannelID(resolveChannel, roomName)
@@ -560,7 +560,7 @@ func (t *Tracker) ReconcileRoom(
 	resolveChannel func(roomName string) string,
 ) ReconcileSummary {
 	roomName = strings.TrimSpace(roomName)
-	if roomName == "" {
+	if roomName == "" || livekit.IsLoopbackRoom(roomName) {
 		return ReconcileSummary{}
 	}
 	t.mu.Lock()
@@ -617,7 +617,7 @@ func (t *Tracker) ReconcileAll(
 
 	for _, r := range liveRooms {
 		roomName := strings.TrimSpace(r.Name)
-		if roomName == "" {
+		if roomName == "" || livekit.IsLoopbackRoom(roomName) {
 			continue
 		}
 		if _, dup := seen[roomName]; dup {
@@ -677,7 +677,7 @@ func (t *Tracker) reconcileSnapshotWithGrace(
 	trimmedSnapshots := make(map[string][]livekit.ParticipantSnapshot, len(participantsByRoom))
 	for _, r := range rooms {
 		roomName := strings.TrimSpace(r.Name)
-		if roomName == "" {
+		if roomName == "" || livekit.IsLoopbackRoom(roomName) {
 			continue
 		}
 		if _, skip := failedRooms[roomName]; skip {
@@ -687,7 +687,7 @@ func (t *Tracker) reconcileSnapshotWithGrace(
 	}
 	for roomName, participants := range participantsByRoom {
 		trimmed := strings.TrimSpace(roomName)
-		if trimmed == "" {
+		if trimmed == "" || livekit.IsLoopbackRoom(trimmed) {
 			continue
 		}
 		if _, skip := failedRooms[trimmed]; skip {
@@ -700,6 +700,9 @@ func (t *Tracker) reconcileSnapshotWithGrace(
 	t.mu.Lock()
 	now := t.now().UTC()
 	for roomName := range t.rooms {
+		if livekit.IsLoopbackRoom(roomName) {
+			continue
+		}
 		if _, skip := failedRooms[roomName]; skip {
 			continue
 		}
@@ -921,7 +924,7 @@ func (t *Tracker) MoveParticipant(fromRoom, identity, toRoom, toChannelID string
 	fromRoom = strings.TrimSpace(fromRoom)
 	identity = strings.TrimSpace(identity)
 	toRoom = strings.TrimSpace(toRoom)
-	if fromRoom == "" || identity == "" || toRoom == "" {
+	if fromRoom == "" || identity == "" || toRoom == "" || livekit.IsLoopbackRoom(fromRoom) || livekit.IsLoopbackRoom(toRoom) {
 		return
 	}
 	t.mu.Lock()
@@ -1045,7 +1048,7 @@ func (t *Tracker) SetModerationState(roomName, identity string, st ModerationSta
 // RoomParticipantCount returns the number of active participants in the given room.
 func (t *Tracker) RoomParticipantCount(roomName string) int {
 	roomName = strings.TrimSpace(roomName)
-	if roomName == "" {
+	if roomName == "" || livekit.IsLoopbackRoom(roomName) {
 		return 0
 	}
 	t.mu.RLock()
@@ -1057,7 +1060,14 @@ func (t *Tracker) RoomParticipantCount(roomName string) int {
 func (t *Tracker) ActiveRoomCount() int {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return len(t.rooms)
+	count := 0
+	for roomName := range t.rooms {
+		if livekit.IsLoopbackRoom(roomName) {
+			continue
+		}
+		count++
+	}
+	return count
 }
 
 // Freshness reports the origin and staleness of the current presence state.
@@ -1075,6 +1085,9 @@ func (t *Tracker) RoomSnapshots() []events.RoomPresence {
 
 	out := make([]events.RoomPresence, 0, len(t.rooms))
 	for roomName, room := range t.rooms {
+		if livekit.IsLoopbackRoom(roomName) {
+			continue
+		}
 		out = append(out, t.buildRoomPresenceLocked(roomName, room))
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -1086,7 +1099,7 @@ func (t *Tracker) RoomSnapshots() []events.RoomPresence {
 // RoomSnapshot satisfies events.PresenceBackend for a single room lookup.
 func (t *Tracker) RoomSnapshot(roomName string) (events.RoomPresence, bool) {
 	roomName = strings.TrimSpace(roomName)
-	if roomName == "" {
+	if roomName == "" || livekit.IsLoopbackRoom(roomName) {
 		return events.RoomPresence{}, false
 	}
 	t.mu.RLock()
@@ -1129,7 +1142,7 @@ func (t *Tracker) Reset() {
 func (t *Tracker) HasParticipant(roomName, identity string) bool {
 	roomName = strings.TrimSpace(roomName)
 	identity = strings.TrimSpace(identity)
-	if roomName == "" || identity == "" {
+	if roomName == "" || identity == "" || livekit.IsLoopbackRoom(roomName) {
 		return false
 	}
 	t.mu.RLock()
@@ -1149,11 +1162,17 @@ func (t *Tracker) ListParticipants() []Participant {
 
 func (t *Tracker) listParticipantsLocked() []Participant {
 	total := 0
-	for _, room := range t.rooms {
+	for roomName, room := range t.rooms {
+		if livekit.IsLoopbackRoom(roomName) {
+			continue
+		}
 		total += len(room)
 	}
 	out := make([]Participant, 0, total)
-	for _, room := range t.rooms {
+	for roomName, room := range t.rooms {
+		if livekit.IsLoopbackRoom(roomName) {
+			continue
+		}
 		for _, p := range room {
 			p.JoinedAt = p.JoinedAt.UTC()
 			out = append(out, p)
