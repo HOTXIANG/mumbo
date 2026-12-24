@@ -592,10 +592,137 @@ public enum MumboRecoveryEffect: Equatable, Sendable {
     case surfaceTerminalFailure(reason: MumboDisconnectReason)
 }
 
+/// Platform-neutral abstraction over iOS `UIBackgroundTask` retention during reconnect.
+/// Drivers MUST end the underlying OS background task **synchronously** inside the OS expiration
+/// handler before returning, deduplicate repeated `endTask(id:)` calls for the same identifier,
+/// and invoke `onExpiration` synchronously.
+public protocol MumboBackgroundTaskDriver: AnyObject, Sendable {
+    func beginTask(named name: String, onExpiration: @escaping @Sendable () -> Void) -> UInt64?
+    func endTask(id: UInt64)
+}
+
+/// Thread-safe controller managing a single retained reconnect background task with:
+/// - idempotent `begin()` / `end()`
+/// - per-attempt token isolation (prevents stale task `id1` expiration from ending newer task `id2`)
+/// - synchronous expiration-during-`beginTask` protection (never writes back an already-expired ID)
+/// - automatic cleanup of any leaked task in `deinit`
+public final class MumboReconnectBackgroundTaskController: @unchecked Sendable {
+    private struct ActiveTask {
+        let token: UInt64
+        let id: UInt64
+    }
+
+    private let driver: (any MumboBackgroundTaskDriver)?
+    private let taskName: String
+    private let lock = NSLock()
+    private var nextToken: UInt64 = 0
+    private var pendingToken: UInt64?
+    private var expiredPendingToken: UInt64?
+    private var activeTask: ActiveTask?
+
+    public init(
+        driver: (any MumboBackgroundTaskDriver)?,
+        taskName: String = "com.mumbo.voice.reconnect"
+    ) {
+        self.driver = driver
+        self.taskName = taskName
+    }
+
+    public var isActive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeTask != nil
+    }
+
+    public var activeTaskID: UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeTask?.id
+    }
+
+    public func begin() {
+        guard let driver else { return }
+
+        lock.lock()
+        if activeTask != nil || pendingToken != nil {
+            lock.unlock()
+            return
+        }
+        nextToken &+= 1
+        let token = nextToken
+        pendingToken = token
+        expiredPendingToken = nil
+        lock.unlock()
+
+        let taskID = driver.beginTask(named: taskName) { [weak self] in
+            self?.handleExpiration(forToken: token)
+        }
+
+        var idToEndImmediately: UInt64?
+        lock.lock()
+        let expiredSynchronously = (expiredPendingToken == token)
+        let stillPending = (pendingToken == token)
+        if expiredSynchronously {
+            expiredPendingToken = nil
+        }
+        if stillPending && !expiredSynchronously {
+            pendingToken = nil
+            if let taskID {
+                activeTask = ActiveTask(token: token, id: taskID)
+            }
+        } else {
+            // Cancelled by concurrent `end()` or expired synchronously inside `beginTask`.
+            // Never touch another round's `pendingToken` or overwrite a newer `activeTask`.
+            idToEndImmediately = taskID
+        }
+        lock.unlock()
+
+        if let idToEndImmediately {
+            driver.endTask(id: idToEndImmediately)
+        }
+    }
+
+    public func end() {
+        lock.lock()
+        let toEnd = activeTask
+        activeTask = nil
+        pendingToken = nil
+        expiredPendingToken = nil
+        lock.unlock()
+
+        if let toEnd {
+            driver?.endTask(id: toEnd.id)
+        }
+    }
+
+    private func handleExpiration(forToken token: UInt64) {
+        var idToEnd: UInt64?
+        lock.lock()
+        if activeTask?.token == token {
+            idToEnd = activeTask?.id
+            activeTask = nil
+        } else if pendingToken == token {
+            expiredPendingToken = token
+            pendingToken = nil
+        }
+        lock.unlock()
+
+        if let idToEnd {
+            driver?.endTask(id: idToEnd)
+        }
+    }
+
+    deinit {
+        end()
+    }
+}
+
 /// Non-sensitive snapshot describing which channel and audio flags to restore after reconnecting.
 /// Intentionally excludes raw JWTs, secrets, and credentials.
 public struct MumboSessionRestoreTarget: Codable, Equatable, Sendable {
     public let canonicalServerURL: String
+    public let serverKey: String?
+    public let identity: String?
     public let channelID: String
     public let displayName: String
     public let wasMuted: Bool
@@ -603,16 +730,523 @@ public struct MumboSessionRestoreTarget: Codable, Equatable, Sendable {
 
     public init(
         canonicalServerURL: String,
+        serverKey: String? = nil,
+        identity: String? = nil,
         channelID: String,
         displayName: String,
         wasMuted: Bool = false,
         wasDeafened: Bool = false
     ) {
         self.canonicalServerURL = canonicalServerURL
+        self.serverKey = serverKey
+        self.identity = identity
         self.channelID = channelID
         self.displayName = displayName
-        self.wasMuted = wasMuted
         self.wasDeafened = wasDeafened
+        // Enforce deafen => mute invariant so restored state is always consistent.
+        self.wasMuted = wasMuted || wasDeafened
+    }
+
+    public func withAudioIntent(wasMuted: Bool, wasDeafened: Bool) -> MumboSessionRestoreTarget {
+        MumboSessionRestoreTarget(
+            canonicalServerURL: canonicalServerURL,
+            serverKey: serverKey,
+            identity: identity,
+            channelID: channelID,
+            displayName: displayName,
+            wasMuted: wasMuted || wasDeafened,
+            wasDeafened: wasDeafened
+        )
+    }
+}
+
+/// Non-sensitive persistence store for per-`(server_key, identity)` last channel and mute/deafen intent.
+/// Intentionally excludes JWTs, refresh tokens, passwords, and passphrases.
+public final class MumboSessionRestoreStore: @unchecked Sendable {
+    public static let defaultStorageKey = "mumbo.session.restore.v1"
+
+    private let userDefaults: UserDefaults
+    private let storageKey: String
+    private let lock = NSLock()
+    private var entriesByCompositeKey: [String: MumboSessionRestoreTarget]
+
+    public init(
+        userDefaults: UserDefaults = .standard,
+        storageKey: String = MumboSessionRestoreStore.defaultStorageKey
+    ) {
+        self.userDefaults = userDefaults
+        self.storageKey = storageKey
+        self.entriesByCompositeKey = Self.load(from: userDefaults, key: storageKey)
+    }
+
+    public static func compositeKey(serverKey: String, identity: String) -> String? {
+        let trimmedServer = serverKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedIdentity = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedServer.isEmpty, !trimmedIdentity.isEmpty else { return nil }
+        return "\(trimmedServer)\u{0}\(trimmedIdentity)"
+    }
+
+    public func load(serverKey: String, identity: String) -> MumboSessionRestoreTarget? {
+        guard let key = Self.compositeKey(serverKey: serverKey, identity: identity) else {
+            return nil
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return entriesByCompositeKey[key]
+    }
+
+    public func save(_ target: MumboSessionRestoreTarget, serverKey: String, identity: String) {
+        guard let key = Self.compositeKey(serverKey: serverKey, identity: identity) else {
+            return
+        }
+        let trimmedChannel = target.channelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedChannel.isEmpty else { return }
+
+        let sanitized = MumboSessionRestoreTarget(
+            canonicalServerURL: target.canonicalServerURL,
+            serverKey: serverKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            identity: identity.trimmingCharacters(in: .whitespacesAndNewlines),
+            channelID: trimmedChannel,
+            displayName: target.displayName,
+            wasMuted: target.wasMuted || target.wasDeafened,
+            wasDeafened: target.wasDeafened
+        )
+
+        lock.lock()
+        entriesByCompositeKey[key] = sanitized
+        let snapshot = entriesByCompositeKey
+        lock.unlock()
+        persist(snapshot)
+    }
+
+    public func updateAudioIntent(
+        serverKey: String,
+        identity: String,
+        wasMuted: Bool,
+        wasDeafened: Bool,
+        fallbackCanonicalServerURL: String = "",
+        fallbackChannelID: String = "",
+        fallbackDisplayName: String = ""
+    ) {
+        guard let key = Self.compositeKey(serverKey: serverKey, identity: identity) else {
+            return
+        }
+        lock.lock()
+        if let existing = entriesByCompositeKey[key] {
+            entriesByCompositeKey[key] = existing.withAudioIntent(
+                wasMuted: wasMuted,
+                wasDeafened: wasDeafened
+            )
+            let snapshot = entriesByCompositeKey
+            lock.unlock()
+            persist(snapshot)
+            return
+        }
+        let trimmedChannel = fallbackChannelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedChannel.isEmpty else {
+            lock.unlock()
+            return
+        }
+        entriesByCompositeKey[key] = MumboSessionRestoreTarget(
+            canonicalServerURL: fallbackCanonicalServerURL,
+            serverKey: serverKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            identity: identity.trimmingCharacters(in: .whitespacesAndNewlines),
+            channelID: trimmedChannel,
+            displayName: fallbackDisplayName,
+            wasMuted: wasMuted || wasDeafened,
+            wasDeafened: wasDeafened
+        )
+        let snapshot = entriesByCompositeKey
+        lock.unlock()
+        persist(snapshot)
+    }
+
+    public func remove(serverKey: String, identity: String) {
+        guard let key = Self.compositeKey(serverKey: serverKey, identity: identity) else {
+            return
+        }
+        lock.lock()
+        entriesByCompositeKey.removeValue(forKey: key)
+        let snapshot = entriesByCompositeKey
+        lock.unlock()
+        persist(snapshot)
+    }
+
+    private func persist(_ snapshot: [String: MumboSessionRestoreTarget]) {
+        if snapshot.isEmpty {
+            userDefaults.removeObject(forKey: storageKey)
+            return
+        }
+        if let data = try? JSONEncoder().encode(snapshot) {
+            userDefaults.set(data, forKey: storageKey)
+        }
+    }
+
+    private static func load(
+        from userDefaults: UserDefaults,
+        key: String
+    ) -> [String: MumboSessionRestoreTarget] {
+        guard let data = userDefaults.data(forKey: key),
+              let decoded = try? JSONDecoder().decode([String: MumboSessionRestoreTarget].self, from: data) else {
+            return [:]
+        }
+        var sanitized: [String: MumboSessionRestoreTarget] = [:]
+        for (k, target) in decoded {
+            let trimmedChannel = target.channelID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !k.isEmpty, !trimmedChannel.isEmpty else { continue }
+            sanitized[k] = MumboSessionRestoreTarget(
+                canonicalServerURL: target.canonicalServerURL,
+                serverKey: target.serverKey,
+                identity: target.identity,
+                channelID: trimmedChannel,
+                displayName: target.displayName,
+                wasMuted: target.wasMuted || target.wasDeafened,
+                wasDeafened: target.wasDeafened
+            )
+        }
+        return sanitized
+    }
+}
+
+/// Unified typed, localized, secret-redacted client error covering control-plane HTTP,
+/// auth/ban/policy, LiveKit/WebRTC media, and audio subsystem failures.
+public enum MumboClientError: Error, LocalizedError, Equatable, Sendable {
+    public enum Category: String, Equatable, Sendable {
+        case controlPlane = "control_plane"
+        case auth
+        case media
+        case audio
+        case unknown
+    }
+
+    // Control plane / HTTP
+    case networkUnavailable(message: String)
+    case timeout(message: String)
+    case serverUnavailable(statusCode: Int?, message: String)
+    case controlPlane(statusCode: Int, code: String, message: String)
+    case invalidURL(String)
+    case decodingFailed(String)
+
+    // Auth / Ban / Policy
+    case unauthorized(code: String, message: String)
+    case forbidden(code: String, message: String)
+    case banned(message: String)
+    case kicked(message: String)
+    case channelFull(message: String)
+    case duplicateIdentity(message: String)
+    case credentialStoreLocked
+
+    // LiveKit / Media
+    case liveKit(code: String, message: String)
+    case mediaConfigurationInvalid(String)
+    case e2eeFailure(String)
+    case turnRelayUnavailable(String)
+
+    // Audio
+    case microphonePermissionDenied
+    case microphonePermissionRestricted
+    case audioSessionFailed(String)
+    case audioDeviceUnavailable(String)
+
+    // Fallback
+    case unknown(String)
+
+    private static let streamKeyRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)(?<![A-Za-z0-9_])(stream[_-]?key)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s&,;\"'<>\])]+)"#
+    )
+
+    /// Redacts tokens, JWTs, passwords, passphrases, API secrets, URL credentials, and stream keys.
+    public static func redactSecrets(_ raw: String) -> String {
+        guard !raw.isEmpty else { return raw }
+        var redacted = MumboLogRedactor.redactMessage(raw)
+        if let regex = streamKeyRegex {
+            let range = NSRange(redacted.startIndex..<redacted.endIndex, in: redacted)
+            redacted = regex.stringByReplacingMatches(
+                in: redacted,
+                options: [],
+                range: range,
+                withTemplate: "$1$2\(MumboLogRedactor.redactedValue)"
+            )
+        }
+        return redacted
+    }
+
+    public var category: Category {
+        switch self {
+        case .networkUnavailable, .timeout, .serverUnavailable, .controlPlane, .invalidURL, .decodingFailed:
+            return .controlPlane
+        case .unauthorized, .forbidden, .banned, .kicked, .channelFull, .duplicateIdentity, .credentialStoreLocked:
+            return .auth
+        case .liveKit, .mediaConfigurationInvalid, .e2eeFailure, .turnRelayUnavailable:
+            return .media
+        case .microphonePermissionDenied, .microphonePermissionRestricted, .audioSessionFailed, .audioDeviceUnavailable:
+            return .audio
+        case .unknown:
+            return .unknown
+        }
+    }
+
+    public var code: String {
+        switch self {
+        case .networkUnavailable: return "network_unavailable"
+        case .timeout: return "timeout"
+        case .serverUnavailable: return "server_unavailable"
+        case let .controlPlane(_, code, _): return code.isEmpty ? "control_plane_error" : code
+        case .invalidURL: return "invalid_url"
+        case .decodingFailed: return "decoding_failed"
+        case let .unauthorized(code, _): return code.isEmpty ? "unauthorized" : code
+        case let .forbidden(code, _): return code.isEmpty ? "forbidden" : code
+        case .banned: return "banned"
+        case .kicked: return "kicked"
+        case .channelFull: return "channel_full"
+        case .duplicateIdentity: return "duplicate_identity"
+        case .credentialStoreLocked: return "credential_store_locked"
+        case let .liveKit(code, _): return code.isEmpty ? "livekit_error" : code
+        case .mediaConfigurationInvalid: return "media_config_invalid"
+        case .e2eeFailure: return "e2ee_failure"
+        case .turnRelayUnavailable: return "turn_relay_unavailable"
+        case .microphonePermissionDenied: return "microphone_permission_denied"
+        case .microphonePermissionRestricted: return "microphone_permission_restricted"
+        case .audioSessionFailed: return "audio_session_failed"
+        case .audioDeviceUnavailable: return "audio_device_unavailable"
+        case .unknown: return "unknown_error"
+        }
+    }
+
+    public var isRetryable: Bool {
+        switch self {
+        case .networkUnavailable, .timeout, .serverUnavailable:
+            return true
+        case .liveKit, .audioSessionFailed:
+            return true
+        case .controlPlane, .invalidURL, .decodingFailed,
+             .unauthorized, .forbidden, .banned, .kicked,
+             .channelFull, .duplicateIdentity, .credentialStoreLocked,
+             .mediaConfigurationInvalid, .e2eeFailure, .turnRelayUnavailable,
+             .microphonePermissionDenied, .microphonePermissionRestricted,
+             .audioDeviceUnavailable, .unknown:
+            return false
+        }
+    }
+
+    public var disconnectReason: MumboDisconnectReason? {
+        switch self {
+        case .networkUnavailable:
+            return .networkLoss
+        case .timeout:
+            return .transportTimeout
+        case .serverUnavailable:
+            return .serverUnavailable
+        case .unauthorized:
+            return .tokenExpiredOrRevoked
+        case .credentialStoreLocked:
+            return .credentialStoreLocked
+        case .kicked, .banned:
+            return .kicked
+        case .channelFull:
+            return .channelFull
+        case .duplicateIdentity:
+            return .duplicateIdentityRejected
+        case .invalidURL, .mediaConfigurationInvalid:
+            return .invalidConfiguration
+        case let .liveKit(_, message):
+            return .unexpectedClose(message: Self.redactSecrets(message))
+        default:
+            return nil
+        }
+    }
+
+    public var errorDescription: String? {
+        let base: String
+        switch self {
+        case let .networkUnavailable(message):
+            base = message.isEmpty ? "Network connection lost." : message
+        case let .timeout(message):
+            base = message.isEmpty ? "Connection timed out." : message
+        case let .serverUnavailable(statusCode, message):
+            if !message.isEmpty {
+                base = message
+            } else if let statusCode {
+                base = "Voice server is temporarily unavailable (HTTP \(statusCode))."
+            } else {
+                base = "Voice server is temporarily unavailable."
+            }
+        case let .controlPlane(statusCode, code, message):
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                base = "Server error (HTTP \(statusCode): \(code))."
+            } else {
+                base = "Server error (HTTP \(statusCode)): \(trimmed)"
+            }
+        case let .invalidURL(value):
+            base = value.isEmpty ? "Invalid server URL." : "Invalid server URL: \(value)"
+        case let .decodingFailed(reason):
+            base = reason.isEmpty ? "Failed to decode server response." : "Failed to decode server response: \(reason)"
+        case let .unauthorized(_, message):
+            base = message.isEmpty ? "Session expired or unauthorized. Please sign in again." : message
+        case let .forbidden(_, message):
+            base = message.isEmpty ? "You do not have permission to perform this action." : message
+        case let .banned(message):
+            base = message.isEmpty ? "Your account has been banned from this server." : message
+        case let .kicked(message):
+            base = message.isEmpty ? "You were removed from the voice channel." : message
+        case let .channelFull(message):
+            base = message.isEmpty ? "This voice channel is full." : message
+        case let .duplicateIdentity(message):
+            base = message.isEmpty ? "This identity is already connected from another session." : message
+        case .credentialStoreLocked:
+            base = "Waiting for secure storage to unlock before reconnecting."
+        case let .liveKit(_, message):
+            base = message.isEmpty ? "Voice media connection failed." : message
+        case let .mediaConfigurationInvalid(reason):
+            base = reason.isEmpty ? "Voice connection configuration is invalid." : reason
+        case let .e2eeFailure(reason):
+            base = reason.isEmpty ? "End-to-end encryption error." : reason
+        case let .turnRelayUnavailable(reason):
+            base = reason.isEmpty ? "TURN relay server is unreachable." : reason
+        case .microphonePermissionDenied:
+            return MicrophonePermissionError.denied.errorDescription
+        case .microphonePermissionRestricted:
+            return MicrophonePermissionError.restricted.errorDescription
+        case let .audioSessionFailed(reason):
+            base = reason.isEmpty ? "Audio session failed." : reason
+        case let .audioDeviceUnavailable(reason):
+            base = reason.isEmpty ? "Selected audio device is unavailable." : reason
+        case let .unknown(message):
+            base = message.isEmpty ? "An unexpected error occurred." : message
+        }
+        let redacted = Self.redactSecrets(base)
+        return NSLocalizedString(redacted, comment: "MumboClientError")
+    }
+
+    public static func fromControlPlaneError(
+        statusCode: Int,
+        code: String,
+        message: String = ""
+    ) -> MumboClientError {
+        let lowerCode = code.lowercased()
+        let lowerMessage = message.lowercased()
+        let safeMessage = redactSecrets(message)
+
+        if lowerCode.contains("banned") || lowerMessage.contains("you are banned") || lowerMessage.contains("user is banned") {
+            return .banned(message: safeMessage)
+        }
+        if statusCode == 409 || lowerCode.contains("identity_in_use") || lowerCode.contains("duplicate_identity") || lowerMessage.contains("identity in use") {
+            return .duplicateIdentity(message: safeMessage)
+        }
+        if lowerCode.contains("channel_full") || lowerMessage.contains("channel is full") || lowerMessage.contains("max users") {
+            return .channelFull(message: safeMessage)
+        }
+        if statusCode == 401 || lowerCode.contains("token_expired") || lowerCode.contains("unauthorized") {
+            return .unauthorized(code: code, message: safeMessage)
+        }
+        if statusCode == 403 {
+            return .forbidden(code: code, message: safeMessage)
+        }
+        if statusCode == 408 {
+            return .timeout(message: safeMessage)
+        }
+        if statusCode == 502 || statusCode == 503 || statusCode == 504 {
+            return .serverUnavailable(statusCode: statusCode, message: safeMessage)
+        }
+        return .controlPlane(statusCode: statusCode, code: code, message: safeMessage)
+    }
+
+    public static func fromDisconnectReason(_ reason: MumboDisconnectReason) -> MumboClientError {
+        switch reason {
+        case .userInitiated:
+            return .unknown("")
+        case .networkLoss:
+            return .networkUnavailable(message: reason.userFacingMessage ?? "")
+        case .transportTimeout:
+            return .timeout(message: reason.userFacingMessage ?? "")
+        case .serverUnavailable:
+            return .serverUnavailable(statusCode: nil, message: reason.userFacingMessage ?? "")
+        case let .unexpectedClose(message):
+            return .liveKit(code: "unexpected_close", message: redactSecrets(message))
+        case .kicked:
+            return .kicked(message: reason.userFacingMessage ?? "")
+        case .tokenExpiredOrRevoked:
+            return .unauthorized(code: "token_expired", message: reason.userFacingMessage ?? "")
+        case .credentialStoreLocked:
+            return .credentialStoreLocked
+        case .invalidConfiguration:
+            return .mediaConfigurationInvalid(reason.userFacingMessage ?? "")
+        case .channelFull:
+            return .channelFull(message: reason.userFacingMessage ?? "")
+        case .duplicateIdentityRejected:
+            return .duplicateIdentity(message: reason.userFacingMessage ?? "")
+        }
+    }
+
+    public static func from(_ error: Error) -> MumboClientError {
+        if let clientError = error as? MumboClientError {
+            return clientError
+        }
+        if let apiError = error as? MumboAPIError {
+            switch apiError {
+            case let .invalidURL(value):
+                return .invalidURL(redactSecrets(value))
+            case .invalidResponse:
+                return .serverUnavailable(statusCode: nil, message: "Server returned an invalid response.")
+            case let .httpError(statusCode, code, message):
+                return fromControlPlaneError(statusCode: statusCode, code: code, message: message)
+            case let .decodingFailed(reason):
+                return .decodingFailed(redactSecrets(reason))
+            }
+        }
+        if let credError = error as? MumboCredentialStoreError {
+            if credError.isTransientLock {
+                return .credentialStoreLocked
+            }
+            return .unauthorized(code: "credential_store_error", message: redactSecrets(credError.localizedDescription))
+        }
+        if let micError = error as? MicrophonePermissionError {
+            switch micError {
+            case .denied: return .microphonePermissionDenied
+            case .restricted: return .microphonePermissionRestricted
+            }
+        }
+        if let audioError = error as? MumboAudioSessionError {
+            switch audioError {
+            case .microphonePermissionDenied:
+                return .microphonePermissionDenied
+            case .microphonePermissionRestricted:
+                return .microphonePermissionRestricted
+            default:
+                return .audioSessionFailed(redactSecrets(audioError.localizedDescription))
+            }
+        }
+        if let e2eeError = error as? MumboE2EEError {
+            return .e2eeFailure(redactSecrets(e2eeError.localizedDescription))
+        }
+        if let mediaError = error as? MediaPublishError {
+            return .mediaConfigurationInvalid(redactSecrets(mediaError.localizedDescription))
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed, .internationalRoamingOff, .cannotFindHost, .cannotConnectToHost:
+                return .networkUnavailable(message: redactSecrets(urlError.localizedDescription))
+            case .timedOut:
+                return .timeout(message: redactSecrets(urlError.localizedDescription))
+            case .badURL, .unsupportedURL:
+                return .invalidURL(redactSecrets(urlError.localizedDescription))
+            default:
+                return .networkUnavailable(message: redactSecrets(urlError.localizedDescription))
+            }
+        }
+        let safe = redactSecrets(error.localizedDescription)
+        let lower = safe.lowercased()
+        if lower.contains("relay") || lower.contains("turn") {
+            return .turnRelayUnavailable(safe)
+        }
+        if lower.contains("banned") {
+            return .banned(message: safe)
+        }
+        if lower.contains("timeout") || lower.contains("timed out") {
+            return .timeout(message: safe)
+        }
+        return .unknown(safe)
     }
 }
 

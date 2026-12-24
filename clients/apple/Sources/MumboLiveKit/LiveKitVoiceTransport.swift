@@ -9,6 +9,107 @@ import LiveKit
 import MumboCore
 #if os(iOS)
 import AVFAudio
+import UIKit
+
+/// Thread-safe iOS `UIBackgroundTask` driver.
+/// Ends each exact `UIBackgroundTaskIdentifier` **synchronously** inside UIKit's expiration
+/// handler (preventing iOS watchdog kills) and deduplicates repeated `endTask(id:)` calls.
+private final class IOSBackgroundTaskDriver: MumboBackgroundTaskDriver, @unchecked Sendable {
+    private final class TaskBox: @unchecked Sendable {
+        let lock = NSLock()
+        var identifier: UIBackgroundTaskIdentifier = .invalid
+        var ended = false
+
+        func takeIfNotEnded() -> UIBackgroundTaskIdentifier {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !ended, identifier != .invalid else { return .invalid }
+            let id = identifier
+            identifier = .invalid
+            ended = true
+            return id
+        }
+
+        func setIdentifier(_ id: UIBackgroundTaskIdentifier) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if ended {
+                return false
+            }
+            identifier = id
+            return true
+        }
+    }
+
+    private let registryLock = NSLock()
+    private var boxesByRawID: [UInt64: TaskBox] = [:]
+
+    func beginTask(named name: String, onExpiration: @escaping @Sendable () -> Void) -> UInt64? {
+        let box = TaskBox()
+        let beginBlock: () -> UIBackgroundTaskIdentifier = { [weak self] in
+            UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+                let id = box.takeIfNotEnded()
+                if id != .invalid {
+                    self?.removeBox(forRawID: UInt64(id.rawValue))
+                    // Must execute synchronously before the expiration handler returns.
+                    UIApplication.shared.endBackgroundTask(id)
+                }
+                onExpiration()
+            }
+        }
+        let identifier: UIBackgroundTaskIdentifier
+        if Thread.isMainThread {
+            identifier = MainActor.assumeIsolated { beginBlock() }
+        } else {
+            identifier = DispatchQueue.main.sync {
+                MainActor.assumeIsolated { beginBlock() }
+            }
+        }
+        guard identifier != .invalid else { return nil }
+        let rawID = UInt64(identifier.rawValue)
+        registryLock.lock()
+        let accepted = box.setIdentifier(identifier)
+        if accepted {
+            boxesByRawID[rawID] = box
+        }
+        registryLock.unlock()
+
+        if !accepted {
+            Self.endOnMainSyncIfNeeded(identifier)
+            return nil
+        }
+        return rawID
+    }
+
+    func endTask(id: UInt64) {
+        let box = removeBox(forRawID: id)
+        guard let box else { return }
+        let identifier = box.takeIfNotEnded()
+        guard identifier != .invalid else { return }
+        Self.endOnMainSyncIfNeeded(identifier)
+    }
+
+    @discardableResult
+    private func removeBox(forRawID rawID: UInt64) -> TaskBox? {
+        registryLock.lock()
+        defer { registryLock.unlock() }
+        return boxesByRawID.removeValue(forKey: rawID)
+    }
+
+    private static func endOnMainSyncIfNeeded(_ identifier: UIBackgroundTaskIdentifier) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                UIApplication.shared.endBackgroundTask(identifier)
+            }
+        } else {
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    UIApplication.shared.endBackgroundTask(identifier)
+                }
+            }
+        }
+    }
+}
 #endif
 
 /// `VoiceTransport` implementation backed by `livekit/client-sdk-swift` v2.
@@ -225,6 +326,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var localDataTracksByName: [String: LocalDataTrack] = [:]
     private var remoteDataTrackTasksBySID: [String: Task<Void, Never>] = [:]
     private var pendingRPCHandlers: [String: MumboRPCHandler] = [:]
+    private let reconnectBackgroundTask: MumboReconnectBackgroundTaskController
+    public var isReconnectBackgroundTaskActive: Bool {
+        reconnectBackgroundTask.isActive
+    }
     private var isChannelUplinkPaused: Bool = false
     private var isLoopbackOutputMuted: Bool = false
     private var loopbackGeneration: UInt64 = 0
@@ -245,6 +350,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private let decoder = JSONDecoder()
 
     deinit {
+        reconnectBackgroundTask.end()
         #if os(macOS) || os(iOS)
         localLoopbackEngineHolder.stopAndDetach()
         #endif
@@ -252,14 +358,39 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     public init(
         connectionOptions: VoiceConnectionOptions = .default,
-        audioSessionCoordinator: MumboAudioSessionCoordinator? = nil
+        audioSessionCoordinator: MumboAudioSessionCoordinator? = nil,
+        backgroundTaskDriver: (any MumboBackgroundTaskDriver)? = nil
     ) {
         self.connectionOptions = connectionOptions
         #if os(iOS)
         self.audioSessionCoordinator = audioSessionCoordinator ?? MumboAudioSessionCoordinator(driver: IOSAVAudioSessionDriver())
+        self.reconnectBackgroundTask = MumboReconnectBackgroundTaskController(
+            driver: backgroundTaskDriver ?? IOSBackgroundTaskDriver()
+        )
         #else
         self.audioSessionCoordinator = audioSessionCoordinator ?? MumboAudioSessionCoordinator()
+        self.reconnectBackgroundTask = MumboReconnectBackgroundTaskController(
+            driver: backgroundTaskDriver
+        )
         #endif
+    }
+
+    public static func makeConnectOptions(from options: VoiceConnectionOptions) -> ConnectOptions {
+        ConnectOptions(
+            autoSubscribe: true,
+            reconnectAttempts: options.autoReconnect ? 10 : 0,
+            iceTransportPolicy: options.forceRelay ? .relay : .all
+        )
+    }
+
+    /// Begins retaining an iOS `UIBackgroundTask` during reconnect (idempotent).
+    public func beginReconnectBackgroundTask() {
+        reconnectBackgroundTask.begin()
+    }
+
+    /// Ends any active reconnect `UIBackgroundTask` (idempotent).
+    public func endReconnectBackgroundTask() {
+        reconnectBackgroundTask.end()
     }
 
     public func connect(using joinToken: JoinTokenResponse) async throws {
@@ -509,7 +640,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 )
             }
 
-            try await newRoom.connect(url: joinToken.url, token: joinToken.token)
+            try await newRoom.connect(
+                url: joinToken.url,
+                token: joinToken.token,
+                connectOptions: Self.makeConnectOptions(from: connectionOptions)
+            )
 
             guard expectedGeneration == connectionGeneration, self.room === newRoom else {
                 newRoom.remove(delegate: proxy)
@@ -545,6 +680,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 return
             }
 
+            endReconnectBackgroundTask()
             mediaPlaneState = .connected
             connectionState = .connected(roomName: joinToken.roomName)
             setRecordingState(newRoom.isRecording)
@@ -610,9 +746,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             self.activeRoomName = ""
             self.activeServerURL = ""
             let mappedError = Self.mapMicrophoneErrorIfNeeded(error)
+            endReconnectBackgroundTask()
             lastDisconnectReason = Self.classifyDisconnectError(error)
             mediaPlaneState = .disconnected
-            connectionState = .failed(mappedError.localizedDescription)
+            connectionState = .failed(Self.mapClientError(mappedError).errorDescription ?? mappedError.localizedDescription)
             throw mappedError
         }
     }
@@ -620,6 +757,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public func disconnect() async {
         connectionGeneration &+= 1
         let expectedGeneration = connectionGeneration
+        endReconnectBackgroundTask()
         switchTask?.cancel()
         switchTask = nil
         await stopLoopback()
@@ -2465,14 +2603,15 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
         do {
             // Connect subscriber (receive-only) and publisher (publish-only) into the isolated loopback room.
-            try await subRoom.connect(url: session.url, token: session.subscriberToken)
+            let loopbackConnectOptions = Self.makeConnectOptions(from: connectionOptions)
+            try await subRoom.connect(url: session.url, token: session.subscriberToken, connectOptions: loopbackConnectOptions)
             guard expectedGen == loopbackGeneration else {
                 await cleanupLoopbackRooms(pubRoom: pubRoom, pubProxy: pubProxy, subRoom: subRoom, subProxy: subProxy)
                 return
             }
             applyServerLoopbackPlayoutGain(in: subRoom)
 
-            try await pubRoom.connect(url: session.url, token: session.publisherToken)
+            try await pubRoom.connect(url: session.url, token: session.publisherToken, connectOptions: loopbackConnectOptions)
             guard expectedGen == loopbackGeneration else {
                 await cleanupLoopbackRooms(pubRoom: pubRoom, pubProxy: pubProxy, subRoom: subRoom, subProxy: subProxy)
                 return
@@ -3750,10 +3889,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         clearE2EEKeysSync()
 
         let reason = Self.classifyDisconnectReason(error)
+        endReconnectBackgroundTask()
         lastDisconnectReason = reason
         mediaPlaneState = .disconnected
         if let error {
-            connectionState = .failed(reason.userFacingMessage ?? error.localizedDescription)
+            let mapped = Self.mapClientError(error)
+            connectionState = .failed(mapped.errorDescription ?? reason.userFacingMessage ?? error.localizedDescription)
         } else {
             connectionState = .disconnected
         }
@@ -3765,6 +3906,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         // Generation isolation: ignore reconnect callbacks from superseded rooms.
         guard let room, let sourceRoom, sourceRoom === room else { return }
         guard mediaPlaneState != .sdkReconnecting else { return }
+        beginReconnectBackgroundTask()
         mediaPlaneState = .sdkReconnecting
         onSDKReconnecting?()
         onMediaStateChange?()
@@ -3773,9 +3915,41 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     fileprivate func handleRoomDidReconnect(sourceRoom: Room?) {
         // Generation isolation: ignore reconnect callbacks from superseded rooms.
         guard let room, let sourceRoom, sourceRoom === room else { return }
+        endReconnectBackgroundTask()
         mediaPlaneState = .connected
         onSDKReconnected?()
         rebuildParticipants()
+    }
+
+    /// Maps LiveKit SDK errors, control-plane errors, and audio errors into the unified,
+    /// localized, secret-redacted `MumboClientError`.
+    public static func mapClientError(_ error: Error) -> MumboClientError {
+        if let lkError = error as? LiveKitError {
+            let safeMessage = MumboClientError.redactSecrets(lkError.localizedDescription)
+            switch lkError.type {
+            case .duplicateIdentity:
+                return .duplicateIdentity(message: safeMessage)
+            case .participantRemoved, .roomDeleted:
+                return .kicked(message: safeMessage)
+            case .serverShutdown:
+                return .serverUnavailable(statusCode: nil, message: safeMessage)
+            case .serverPingTimedOut, .timedOut:
+                return .timeout(message: safeMessage)
+            case .network, .webRTC:
+                let lower = safeMessage.lowercased()
+                if lower.contains("relay") || lower.contains("turn") {
+                    return .turnRelayUnavailable(safeMessage)
+                }
+                return .networkUnavailable(message: safeMessage)
+            case .failedToParseUrl, .invalidParameter, .failedToConvertData:
+                return .mediaConfigurationInvalid(safeMessage)
+            case .insufficientPermissions, .validation:
+                return .forbidden(code: "livekit_forbidden", message: safeMessage)
+            default:
+                return .liveKit(code: "livekit_\(lkError.type)", message: safeMessage)
+            }
+        }
+        return MumboClientError.from(error)
     }
 
     static func classifyDisconnectReason(_ error: LiveKitError?) -> MumboDisconnectReason {

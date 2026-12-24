@@ -152,6 +152,9 @@ public struct PreferencesView: View {
                 loggingTab
                     .tabItem { Label(l10n("Logging"), systemImage: "doc.text.magnifyingglass") }
 
+                advancedTab
+                    .tabItem { Label(l10n("Advanced"), systemImage: "gearshape.2") }
+
                 aboutTab
                     .tabItem { Label(l10n("About"), systemImage: "info.circle") }
             }
@@ -199,6 +202,12 @@ public struct PreferencesView: View {
                         loggingTab.navigationTitle(l10n("Logging"))
                     } label: {
                         Label(l10n("Logging"), systemImage: "doc.text.magnifyingglass")
+                    }
+
+                    NavigationLink {
+                        advancedTab.navigationTitle(l10n("Advanced"))
+                    } label: {
+                        Label(l10n("Advanced"), systemImage: "gearshape.2")
                     }
 
                     NavigationLink {
@@ -878,6 +887,29 @@ public struct PreferencesView: View {
         case .warning: return .orange
         case .error: return .red
         }
+    }
+
+    // MARK: - Advanced Connection & Diagnostics
+
+    private var advancedTab: some View {
+        Form {
+            Section(l10n("Connection")) {
+                Toggle(l10n("Auto Reconnect"), isOn: $preferences.autoReconnectEnabled)
+                Text(l10n("Automatically reconnect after transient network drops using Mumbo's fixed backoff schedule."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section(l10n("Diagnostics")) {
+                Toggle(l10n("Force TURN Relay"), isOn: $preferences.forceRelayEnabled)
+                Text(l10n("Routes WebRTC media exclusively through TURN/TCP(TLS) relay (iceTransportPolicy: .relay). Takes effect on the next connection or reconnect."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        #if os(macOS)
+        .formStyle(.grouped)
+        #endif
     }
 
     // MARK: - About & Licenses

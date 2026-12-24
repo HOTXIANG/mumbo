@@ -1,16 +1,41 @@
 import Foundation
 
+/// LiveKit-independent ICE transport policy mapped onto `ConnectOptions.iceTransportPolicy`.
+public enum MumboIceTransportPolicy: String, Codable, Equatable, Sendable {
+    case all
+    case relay
+}
+
 /// Options controlling LiveKit media-plane connection behavior.
 public struct VoiceConnectionOptions: Equatable, Sendable {
     /// Enables LiveKit's single-peer-connection fast connect mode (`RoomOptions.singlePeerConnection`).
     /// Requires LiveKit OSS >= 1.9.2 (automatically falls back to dual peer connection on older servers).
     public var singlePeerConnection: Bool
+    /// Enables automatic media/control reconnection after transient disconnects (default `true`).
+    public var autoReconnect: Bool
+    /// Forces all WebRTC media traffic through TURN/TCP(TLS) relay (`iceTransportPolicy: .relay`, default `false`).
+    public var forceRelay: Bool
 
-    public init(singlePeerConnection: Bool = true) {
-        self.singlePeerConnection = singlePeerConnection
+    /// Effective ICE transport policy derived from `forceRelay`.
+    public var iceTransportPolicy: MumboIceTransportPolicy {
+        forceRelay ? .relay : .all
     }
 
-    public static let `default` = VoiceConnectionOptions(singlePeerConnection: true)
+    public init(
+        singlePeerConnection: Bool = true,
+        autoReconnect: Bool = true,
+        forceRelay: Bool = false
+    ) {
+        self.singlePeerConnection = singlePeerConnection
+        self.autoReconnect = autoReconnect
+        self.forceRelay = forceRelay
+    }
+
+    public static let `default` = VoiceConnectionOptions(
+        singlePeerConnection: true,
+        autoReconnect: true,
+        forceRelay: false
+    )
 }
 
 /// JSON payload carried by the server-originated `mumbo.channel.switch` LiveKit PerformRpc command.

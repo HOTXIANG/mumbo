@@ -451,6 +451,8 @@ public final class MumboPreferencesStore: ObservableObject {
         static let notificationPreferences = "mumbo.prefs.notificationPreferences.v1"
         static let defaultLogLevel = "mumbo.prefs.logging.defaultLevel"
         static let logCategoryOverrides = "mumbo.prefs.logging.categoryOverrides.v1"
+        static let autoReconnectEnabled = "mumbo.prefs.autoReconnectEnabled"
+        static let forceRelayEnabled = "mumbo.prefs.forceRelayEnabled"
     }
 
     private let userDefaults: UserDefaults
@@ -685,6 +687,25 @@ public final class MumboPreferencesStore: ObservableObject {
         didSet { persistLogCategoryOverrides() }
     }
 
+    /// Enables automatic reconnection after transient control/media drops (`#21-D3=A`, default on).
+    @Published public var autoReconnectEnabled: Bool {
+        didSet { userDefaults.set(autoReconnectEnabled, forKey: Keys.autoReconnectEnabled) }
+    }
+
+    /// Diagnostic toggle forcing WebRTC media through TURN/TCP(TLS) relay (`#21-D2=B`, default off).
+    @Published public var forceRelayEnabled: Bool {
+        didSet { userDefaults.set(forceRelayEnabled, forKey: Keys.forceRelayEnabled) }
+    }
+
+    /// Derived transport connection options honoring persisted `autoReconnectEnabled` and `forceRelayEnabled`.
+    public var voiceConnectionOptions: VoiceConnectionOptions {
+        VoiceConnectionOptions(
+            singlePeerConnection: true,
+            autoReconnect: autoReconnectEnabled,
+            forceRelay: forceRelayEnabled
+        )
+    }
+
     /// Persisted per-user audio overrides grouped by canonical `serverKey` -> `identity`.
     /// Default entries (`volume == 1.0 && !isLocallyMuted`) and empty server maps are pruned automatically.
     @Published public private(set) var participantAudioPreferencesByServer: [String: [String: ParticipantAudioPreference]]
@@ -811,6 +832,8 @@ public final class MumboPreferencesStore: ObservableObject {
         self.defaultLogLevel = userDefaults.string(forKey: Keys.defaultLogLevel)
             .flatMap(MumboLogLevel.init(parsing:)) ?? .info
         self.logCategoryOverrides = Self.loadLogCategoryOverrides(from: userDefaults)
+        self.autoReconnectEnabled = userDefaults.object(forKey: Keys.autoReconnectEnabled) as? Bool ?? true
+        self.forceRelayEnabled = userDefaults.object(forKey: Keys.forceRelayEnabled) as? Bool ?? false
 
         self.participantAudioPreferencesByServer = Self.loadParticipantAudioPreferences(
             from: userDefaults,
