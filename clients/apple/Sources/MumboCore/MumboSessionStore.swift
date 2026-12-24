@@ -385,6 +385,7 @@ public final class MumboSessionStore: ObservableObject {
 
     public let voiceTransport: VoiceTransport
     public let audioSessionCoordinator: MumboAudioSessionCoordinator
+    public let ttsAnnouncer: TTSAnnouncer
     public private(set) var preferences: MumboPreferencesStore
     private let userDefaults: UserDefaults
     private let credentialStore: any MumboSecureCredentialStore
@@ -406,6 +407,9 @@ public final class MumboSessionStore: ObservableObject {
     private var loopbackOperationGeneration: UInt64 = 0
     private var toastDismissTask: Task<Void, Never>?
     private var toastCooldown = MumboToastCooldown(cooldownSeconds: 4.0)
+    private var previousTTSChannelID: String?
+    private var previousRemoteLiveParticipantIDs: Set<String> = []
+    private var previousRemoteParticipantNames: [String: String] = [:]
 
     public var currentServerKey: String? {
         guard let activeBookmark else { return nil }
@@ -427,6 +431,7 @@ public final class MumboSessionStore: ObservableObject {
     public init(
         voiceTransport: VoiceTransport? = nil,
         audioSessionCoordinator: MumboAudioSessionCoordinator = MumboAudioSessionCoordinator(),
+        ttsAnnouncer: TTSAnnouncer? = nil,
         userDefaults: UserDefaults = .standard,
         credentialStore: (any MumboSecureCredentialStore)? = nil,
         preferences: MumboPreferencesStore? = nil,
@@ -445,9 +450,11 @@ public final class MumboSessionStore: ObservableObject {
     ) {
         self.voiceTransport = voiceTransport ?? MockVoiceTransport()
         self.audioSessionCoordinator = audioSessionCoordinator
+        let resolvedPreferences = preferences ?? MumboPreferencesStore(userDefaults: userDefaults)
         self.userDefaults = userDefaults
         self.credentialStore = credentialStore ?? MumboKeychainCredentialStore()
-        self.preferences = preferences ?? MumboPreferencesStore(userDefaults: userDefaults)
+        self.preferences = resolvedPreferences
+        self.ttsAnnouncer = ttsAnnouncer ?? TTSAnnouncer(configuration: resolvedPreferences.ttsConfiguration)
         self.bookmarksStorageKey = bookmarksStorageKey
         self.recentServersStorageKey = recentServersStorageKey
         self.presencePollInterval = presencePollInterval
@@ -497,9 +504,25 @@ public final class MumboSessionStore: ObservableObject {
             guard let self else { return }
             self.loopbackTelemetry = telemetry
         }
+        if ttsAnnouncer == nil {
+            self.ttsAnnouncer.setSessionStateProvider { [weak self] in
+                guard let self else { return .idle }
+                return self.currentTTSSessionState()
+            }
+        }
         observePreferences()
         syncPreferencesToTransport()
         syncFromTransport()
+    }
+
+    private func currentTTSSessionState() -> TTSAudioSessionState {
+        let mode = audioSessionCoordinator.currentMode
+        return TTSAudioSessionState(
+            categoryMode: mode,
+            isPlayAndRecordActive: mode != .idleAmbient,
+            isLocalDeafened: isDeafened || isServerDeafened,
+            isLocalMuted: isMuted || isServerMuted
+        )
     }
 
     deinit {
@@ -605,10 +628,24 @@ public final class MumboSessionStore: ObservableObject {
                 self.transmitMode = mode
             }
             .store(in: &preferencesCancellables)
+
+        preferences.$ttsEnabled
+            .combineLatest(preferences.$ttsEnabledEvents, preferences.$ttsAutoDetectLanguage)
+            .sink { [weak self] enabled, events, autoDetect in
+                self?.ttsAnnouncer.updateConfiguration(
+                    TTSConfiguration(
+                        isEnabled: enabled,
+                        enabledEvents: events,
+                        autoDetectLanguage: autoDetect
+                    )
+                )
+            }
+            .store(in: &preferencesCancellables)
     }
 
     private func syncPreferencesToTransport() {
         syncDuckingConfigToTransport()
+        ttsAnnouncer.updateConfiguration(preferences.ttsConfiguration)
         voiceTransport.setVADConfiguration(preferences.vadConfiguration)
         voiceTransport.setInputMicGain(preferences.inputMicGain)
         voiceTransport.setInputChannelMapping(preferences.inputChannelMapping)
@@ -1337,8 +1374,10 @@ public final class MumboSessionStore: ObservableObject {
 
             if autoJoinRoot,
                let rootChannel = fetchedChannels.first(where: { $0.id == info.rootChannelID }) ?? fetchedChannels.first {
+                ttsAnnouncer.announce(.serverConnected, text: "Connected to \(info.name)")
                 await joinChannel(rootChannel, isUserInitiated: false)
             } else {
+                ttsAnnouncer.announce(.serverConnected, text: "Connected to \(info.name)")
                 showToast("Connected to \(info.name)", type: .success)
             }
         } catch {
@@ -1410,6 +1449,7 @@ public final class MumboSessionStore: ObservableObject {
         mediaPlaneState = .disconnected
         channelFilterText = ""
         clearServerScopedState()
+        ttsAnnouncer.announce(.serverDisconnected, text: "Disconnected from server")
         showToast("Disconnected from server", type: .info)
     }
 
@@ -1630,6 +1670,7 @@ public final class MumboSessionStore: ObservableObject {
             }
             syncFromTransport()
             await refreshChannelsAndPresence()
+            ttsAnnouncer.announce(.channelJoined, text: "Joined \(channel.name)")
             showToast("Joined \(channel.name)", type: .success)
             return true
         } catch let MumboAPIError.httpError(statusCode, code, message) where statusCode == 409 && MumboE2EEPolicyError.allConflictCodes.contains(code) {
@@ -1687,6 +1728,7 @@ public final class MumboSessionStore: ObservableObject {
         activeChannelID = nil
         syncFromTransport()
         await refreshChannelsAndPresence()
+        ttsAnnouncer.announce(.channelLeft, text: "Left voice channel")
         showToast("Left voice channel", type: .info)
     }
 
@@ -2082,6 +2124,12 @@ public final class MumboSessionStore: ObservableObject {
             previousMuted: previousMuted,
             previousDeafened: previousDeafened
         )
+        if isMuted != previousMuted {
+            ttsAnnouncer.announce(
+                isMuted ? .selfMuted : .selfUnmuted,
+                text: isMuted ? "Microphone muted" : "Microphone unmuted"
+            )
+        }
     }
 
     public func toggleDeafen() async {
@@ -2103,6 +2151,12 @@ public final class MumboSessionStore: ObservableObject {
             previousMuted: previousMuted,
             previousDeafened: previousDeafened
         )
+        if isDeafened != previousDeafened {
+            ttsAnnouncer.announce(
+                isDeafened ? .selfDeafened : .selfUndeafened,
+                text: isDeafened ? "Audio deafened" : "Audio undeafened"
+            )
+        }
     }
 
     public func setPushToTalkTransmitting(_ transmitting: Bool) async {
@@ -3134,7 +3188,6 @@ public final class MumboSessionStore: ObservableObject {
             seenClientMsgKeysByChannel[targetChannelID, default: []].insert(clientKey)
             return
         }
-
         if seenMessageIDsByChannel[targetChannelID]?.contains(idKey) == true
             || seenClientMsgKeysByChannel[targetChannelID]?.contains(clientKey) == true {
             return
@@ -3169,6 +3222,11 @@ public final class MumboSessionStore: ObservableObject {
                 isIgnored: isIgnored
             )
             syncUnreadCounts()
+            if !isFromSelf && message.senderID != "local" && !isIgnored {
+                let sender = message.senderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let announcementText = sender.isEmpty ? message.body : "\(sender): \(message.body)"
+                ttsAnnouncer.announce(.chatMessageReceived, text: announcementText)
+            }
         }
     }
 
@@ -3227,6 +3285,11 @@ public final class MumboSessionStore: ObservableObject {
                 isIgnored: isIgnored
             )
             syncUnreadCounts()
+            if !isFromSelf && message.senderID != "local" && !isIgnored {
+                let sender = message.senderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let announcementText = sender.isEmpty ? message.body : "\(sender): \(message.body)"
+                ttsAnnouncer.announce(.chatMessageReceived, text: announcementText)
+            }
         }
     }
 
@@ -3513,6 +3576,48 @@ public final class MumboSessionStore: ObservableObject {
                 isRecording = false
             }
         }
+        announceParticipantPresenceDelta()
+    }
+
+    private func announceParticipantPresenceDelta() {
+        guard case .connected = connectionState, let activeChannelID else {
+            previousTTSChannelID = nil
+            previousRemoteLiveParticipantIDs = []
+            previousRemoteParticipantNames = [:]
+            return
+        }
+
+        let localIdentity = activeBookmark?.identity
+        let remoteParticipants = liveParticipants.filter { !$0.isSelf && $0.id != localIdentity }
+        let currentIDs = Set(remoteParticipants.map(\.id))
+        var currentNames: [String: String] = [:]
+        currentNames.reserveCapacity(remoteParticipants.count)
+        for participant in remoteParticipants {
+            let trimmed = participant.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            currentNames[participant.id] = trimmed.isEmpty ? participant.id : trimmed
+        }
+
+        if previousTTSChannelID != activeChannelID {
+            previousTTSChannelID = activeChannelID
+            previousRemoteLiveParticipantIDs = currentIDs
+            previousRemoteParticipantNames = currentNames
+            return
+        }
+
+        let joinedIDs = currentIDs.subtracting(previousRemoteLiveParticipantIDs).sorted()
+        let leftIDs = previousRemoteLiveParticipantIDs.subtracting(currentIDs).sorted()
+
+        for id in joinedIDs {
+            let name = currentNames[id] ?? id
+            ttsAnnouncer.announce(.userJoinedChannel, text: "\(name) joined")
+        }
+        for id in leftIDs {
+            let name = previousRemoteParticipantNames[id] ?? id
+            ttsAnnouncer.announce(.userLeftChannel, text: "\(name) left")
+        }
+
+        previousRemoteLiveParticipantIDs = currentIDs
+        previousRemoteParticipantNames = currentNames
     }
 
     // MARK: - Secure Credentials, Identity Cache & Logout Revocation
