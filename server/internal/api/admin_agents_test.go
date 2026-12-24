@@ -168,7 +168,7 @@ func TestAdminAgentDispatchAndE2EEFailClosed(t *testing.T) {
 		t.Fatalf("expected dispatcher NOT called for E2EE channel, got %d calls", len(agents.created))
 	}
 
-	// E2EE channel MUST fail closed on agent token minting with 409 e2ee_agent_forbidden.
+	// E2EE channel MUST fail closed on agent token minting with 409 e2ee_incompatible_grant.
 	rec = doReq(http.MethodPost, "/api/v1/admin/channels/"+e2eeCh.ID+"/token", map[string]any{
 		"identity": "bot-1",
 		"agent":    true,
@@ -176,8 +176,8 @@ func TestAdminAgentDispatchAndE2EEFailClosed(t *testing.T) {
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("E2EE agent token: want 409, got %d: %s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "e2ee_agent_forbidden") {
-		t.Fatalf("expected e2ee_agent_forbidden on agent token, got: %s", rec.Body.String())
+	if !strings.Contains(rec.Body.String(), "e2ee_incompatible_grant") {
+		t.Fatalf("expected e2ee_incompatible_grant on agent token, got: %s", rec.Body.String())
 	}
 
 	// Delete dispatch succeeds and missing returns 404.

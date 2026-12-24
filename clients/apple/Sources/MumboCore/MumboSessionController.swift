@@ -79,6 +79,14 @@ public final class MumboSessionController {
         transport.participants
     }
 
+    public var currentMediaQoS: MediaQoSSnapshot? {
+        transport.currentMediaQoS
+    }
+
+    public func fetchMediaQoS() async -> MediaQoSSnapshot? {
+        await transport.fetchMediaQoS()
+    }
+
     public func refreshFromServer() async throws {
         guard let apiClient else {
             throw MumboAPIError.invalidURL("No MumboAPIClient configured")

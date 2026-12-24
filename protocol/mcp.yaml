@@ -378,6 +378,16 @@ client:
           talking_state:
             type: string
             enum: [passive, talking]
+    - name: get_media_qos
+      description: |
+        Read the client's standardized MediaQoSSnapshot (connection quality, RTT,
+        jitter, packet loss ratio, bitrate, audio codec, transport type, ICE state,
+        updated_at). Read-only, loopback/debug-only, and strictly redacted: never
+        exposes candidate IPs, TURN credentials, or room JWTs.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
 
   optional_connected_tools:
     - name: client_refresh_from_server
@@ -398,6 +408,10 @@ client:
     - uri: mumbo-client://events
       name: Client Debug Events
       mime_type: application/json
+    - uri: mumbo-client://media-qos
+      name: Client Media QoS
+      mime_type: application/json
+      description: Aggregated client media QoS snapshot without candidate IPs, TURN credentials, or room JWTs.
 
   prompts:
     - name: diagnose_client_session

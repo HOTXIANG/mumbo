@@ -241,8 +241,8 @@ func (s *Server) handleAdminCreateToken(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	if req.Agent && ch.E2EEEnabled {
-		writeError(w, http.StatusConflict, "e2ee_agent_forbidden", "agent tokens are forbidden on E2EE-enabled channels")
+	if ch.E2EEEnabled && (req.Agent || req.Recorder) {
+		writeError(w, http.StatusConflict, "e2ee_incompatible_grant", "agent and recorder tokens cannot join E2EE-enabled channels")
 		return
 	}
 
@@ -330,6 +330,8 @@ func (s *Server) handleAdminCreateToken(w http.ResponseWriter, r *http.Request) 
 		RoomName:    res.RoomName,
 		Identity:    res.Identity,
 		DisplayName: res.DisplayName,
+		E2EEEnabled: ch.E2EEEnabled,
+		E2EEMode:    ch.E2EEMode,
 		ExpiresAt:   res.ExpiresAt,
 	})
 }
