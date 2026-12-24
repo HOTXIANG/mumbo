@@ -62,6 +62,30 @@ public struct E2EESettingsSheet: View {
                     LabeledContent("KDF", value: store.e2eeStatus.kdf.rawValue.uppercased())
                     LabeledContent("Key Index", value: "\(store.e2eeStatus.keyIndex)")
                     LabeledContent("Epoch", value: "\(store.e2eeStatus.epoch)")
+                    if let epochID = store.e2eeStatus.epochID, !epochID.isEmpty {
+                        LabeledContent("Epoch ID") {
+                            Text(epochID)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                        }
+                    }
+                    if let fingerprint = store.e2eeStatus.forwardSecrecyFingerprint, !fingerprint.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label("Forward-Secrecy Verification Fingerprint", systemImage: "checkmark.shield")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Text(fingerprint)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    if let reason = store.e2eeStatus.lastRotationReason {
+                        LabeledContent("Last Rotation", value: reason.rawValue)
+                    }
+                    if store.e2eeStatus.peerCount > 0 {
+                        LabeledContent("Verified Ephemeral Peers", value: "\(store.e2eeStatus.peerCount)")
+                    }
 
                     if activeChannelRequiresE2EE {
                         Label("This channel requires SFrame E2EE by server policy.", systemImage: "shield.lefthalf.filled")
@@ -82,6 +106,36 @@ public struct E2EESettingsSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                         .padding(.vertical, 2)
+                    }
+                }
+
+                if store.e2eeStatus.state == .keyMismatch {
+                    Section("Key Mismatch Recovery") {
+                        Label(
+                            "Active frames could not be decrypted with the current epoch key. Rotate to a fresh ephemeral epoch key to recover without persisting raw keys to disk.",
+                            systemImage: "exclamationmark.shield.fill"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+
+                        HStack {
+                            Button {
+                                recoverMismatch()
+                            } label: {
+                                Label("Recover / Rotate Epoch Key", systemImage: "arrow.clockwise.circle.fill")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .disabled(isWorking)
+
+                            Button {
+                                startForwardSecrecySession()
+                            } label: {
+                                Label("New Ephemeral Session", systemImage: "key.fill")
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(isWorking)
+                        }
                     }
                 }
 
@@ -136,6 +190,16 @@ public struct E2EESettingsSheet: View {
                         }
                         .buttonStyle(.bordered)
                         .disabled(isWorking || !store.e2eeStatus.enabled || secretInput.isEmpty)
+                    }
+
+                    if selectedMode == .sframeRatchet {
+                        Button {
+                            startForwardSecrecySession()
+                        } label: {
+                            Label("Generate Ephemeral Forward-Secrecy Epoch (RAM-Only)", systemImage: "sparkles")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isWorking)
                     }
                 }
 
@@ -335,6 +399,24 @@ public struct E2EESettingsSheet: View {
         Task {
             defer { isWorking = false }
             await store.clearE2EEKeys()
+        }
+    }
+
+    private func recoverMismatch() {
+        wipeSecretInput()
+        isWorking = true
+        Task {
+            defer { isWorking = false }
+            _ = await store.recoverE2EEKeyMismatch()
+        }
+    }
+
+    private func startForwardSecrecySession() {
+        wipeSecretInput()
+        isWorking = true
+        Task {
+            defer { isWorking = false }
+            _ = await store.enableForwardSecrecyEpoch()
         }
     }
 
