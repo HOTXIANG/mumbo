@@ -31,8 +31,17 @@ const val DEFAULT_ANDROID_DEBUG_HTTP_PORT: Int = 8083
 /** Maximum number of events retained in the FIFO diagnostic ring buffer. */
 const val MAX_EVENT_LOG_CAPACITY: Int = 256
 
+/** Maximum number of entries retained in the FIFO diagnostics log ring buffer. */
+const val MAX_DIAGNOSTICS_LOG_CAPACITY: Int = 512
+
 /** Default maximum number of events returned by `client_list_events`. */
 const val DEFAULT_EVENT_LIMIT: Int = 50
+
+/** Number of logarithmic buckets in audio callback latency histograms. */
+const val AUDIO_HEALTH_BUCKET_COUNT: Int = 32
+
+/** Default bidirectional audio callback stall threshold in milliseconds (5s). */
+const val DEFAULT_WATCHDOG_STALL_THRESHOLD_MS: Long = 5000L
 
 // JSON-RPC 2.0 error codes.
 const val ERR_PARSE_ERROR: Int = -32700
@@ -76,6 +85,7 @@ data class McpResourceDefinition(
     val uri: String,
     val name: String,
     val mimeType: String? = null,
+    val description: String? = null,
 )
 
 @Serializable
@@ -360,3 +370,131 @@ data class McpConnectParams(
 }
 
 internal fun JsonPrimitive.stringOrNullStrict(): String? = if (isString) content else null
+
+/** 32-bucket logarithmic callback latency histogram snapshot (never audio samples). */
+@Serializable
+data class AudioLatencyHistogramSnapshot(
+    @SerialName("sample_count")
+    val sampleCount: Long = 0L,
+    @SerialName("avg_us")
+    val avgUs: Double = 0.0,
+    @SerialName("max_us")
+    val maxUs: Double = 0.0,
+    @SerialName("p95_us")
+    val p95Us: Double = 0.0,
+    @SerialName("p99_us")
+    val p99Us: Double = 0.0,
+    val buckets: List<Long> = List(AUDIO_HEALTH_BUCKET_COUNT) { 0L },
+)
+
+/** 5s bidirectional audio callback watchdog snapshot. */
+@Serializable
+data class AudioWatchdogSnapshot(
+    @SerialName("is_active")
+    val isActive: Boolean = false,
+    @SerialName("is_monitoring")
+    val isMonitoring: Boolean = false,
+    @SerialName("stall_threshold_ms")
+    val stallThresholdMs: Long = DEFAULT_WATCHDOG_STALL_THRESHOLD_MS,
+    @SerialName("stalled_directions")
+    val stalledDirections: List<String> = emptyList(),
+    @SerialName("backoff_attempt")
+    val backoffAttempt: Int = 0,
+    @SerialName("next_recovery_allowed_in_ms")
+    val nextRecoveryAllowedInMs: Long = 0L,
+    @SerialName("alert_emitted")
+    val alertEmitted: Boolean = false,
+    @SerialName("input_ms_since_last_callback")
+    val inputMsSinceLastCallback: Long? = null,
+    @SerialName("output_ms_since_last_callback")
+    val outputMsSinceLastCallback: Long? = null,
+)
+
+/** Strictly redacted audio health snapshot exposed by `get_audio_health` and `mumbo-client://audio-health`. */
+@Serializable
+data class AudioHealthSnapshot(
+    val watchdog: AudioWatchdogSnapshot = AudioWatchdogSnapshot(),
+    @SerialName("input_latency")
+    val inputLatency: AudioLatencyHistogramSnapshot = AudioLatencyHistogramSnapshot(),
+    @SerialName("output_latency")
+    val outputLatency: AudioLatencyHistogramSnapshot = AudioLatencyHistogramSnapshot(),
+    @SerialName("updated_at")
+    val updatedAt: String,
+)
+
+/** Severity levels for structured diagnostics logging, ordered least-to-most severe. */
+@Serializable
+enum class DiagnosticsLogLevel {
+    @SerialName("verbose")
+    VERBOSE,
+
+    @SerialName("debug")
+    DEBUG,
+
+    @SerialName("info")
+    INFO,
+
+    @SerialName("warning")
+    WARNING,
+
+    @SerialName("error")
+    ERROR,
+    ;
+
+    val label: String
+        get() = name.lowercase()
+
+    companion object {
+        fun parse(raw: String): DiagnosticsLogLevel? =
+            entries.firstOrNull { it.label == raw.trim().lowercase() }
+    }
+}
+
+/** Functional categories for structured diagnostics logging. */
+@Serializable
+enum class DiagnosticsLogCategory {
+    @SerialName("session")
+    SESSION,
+
+    @SerialName("transport")
+    TRANSPORT,
+
+    @SerialName("audio")
+    AUDIO,
+
+    @SerialName("rack")
+    RACK,
+
+    @SerialName("network")
+    NETWORK,
+
+    @SerialName("ui")
+    UI,
+
+    @SerialName("mcp")
+    MCP,
+
+    @SerialName("security")
+    SECURITY,
+    ;
+
+    val label: String
+        get() = name.lowercase()
+
+    companion object {
+        fun parse(raw: String): DiagnosticsLogCategory? =
+            entries.firstOrNull { it.label == raw.trim().lowercase() }
+    }
+}
+
+/** A single structured, strictly redacted diagnostics log record. */
+@Serializable
+data class DiagnosticsLogEntry(
+    @SerialName("sequence_id")
+    val sequenceId: Long,
+    val timestamp: String,
+    val level: DiagnosticsLogLevel,
+    val category: DiagnosticsLogCategory,
+    val message: String,
+    val metadata: Map<String, String> = emptyMap(),
+)

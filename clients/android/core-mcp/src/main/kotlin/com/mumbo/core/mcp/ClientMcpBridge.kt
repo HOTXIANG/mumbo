@@ -21,6 +21,8 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import java.time.Instant
+import java.util.regex.Pattern
+import kotlin.math.max
 
 /**
  * Optional host hook allowing future Android debug wiring (`ChannelSessionViewModel` / `VoiceTransport`)
@@ -75,8 +77,11 @@ class ClientMcpBridge(
     private var channels: List<Channel> = emptyList()
     private val participants: MutableList<McpParticipant> = mutableListOf()
     private val events: ArrayDeque<McpDebugEvent> = ArrayDeque(MAX_EVENT_LOG_CAPACITY)
+    private val diagnosticsLogs: ArrayDeque<DiagnosticsLogEntry> = ArrayDeque(MAX_DIAGNOSTICS_LOG_CAPACITY)
     private var mediaQoS: MediaQoSSnapshot? = null
+    private var audioHealth: AudioHealthSnapshot? = null
     private var nextEventId: Long = 1L
+    private var nextDiagnosticsLogId: Long = 1L
 
     init {
         recordEventLocked("mcp_initialized", "Android ClientMcpBridge ready")
@@ -97,6 +102,26 @@ class ClientMcpBridge(
         synchronized(lock) {
             mediaQoS = snapshot?.let(::sanitizeMediaQoS)
         }
+    }
+
+    /** Returns the currently cached sanitized [AudioHealthSnapshot], if available. */
+    fun getAudioHealth(): AudioHealthSnapshot? = synchronized(lock) { audioHealth }
+
+    /** Updates the cached sanitized [AudioHealthSnapshot] served by `get_audio_health` and `mumbo-client://audio-health`. */
+    fun setAudioHealth(snapshot: AudioHealthSnapshot?) {
+        synchronized(lock) {
+            audioHealth = snapshot?.let(::sanitizeAudioHealth)
+        }
+    }
+
+    /** Appends a strictly redacted structured log record to the bounded diagnostics ring buffer. */
+    fun recordDiagnosticsLog(
+        level: DiagnosticsLogLevel,
+        category: DiagnosticsLogCategory,
+        message: String,
+        metadata: Map<String, String> = emptyMap(),
+    ): DiagnosticsLogEntry = synchronized(lock) {
+        recordDiagnosticsLogLocked(level, category, message, metadata)
     }
 
     /** Returns a snapshot of the current client debug session state. */
@@ -175,6 +200,36 @@ class ClientMcpBridge(
             events.removeFirst()
         }
         events.addLast(event)
+        val meta = data?.entries?.mapNotNull { (k, v) ->
+            if (v is JsonPrimitive) k to v.content else null
+        }?.toMap().orEmpty()
+        recordDiagnosticsLogLocked(
+            level = DiagnosticsLogLevel.INFO,
+            category = inferLogCategory(type),
+            message = "$type: $summary",
+            metadata = meta,
+        )
+    }
+
+    private fun recordDiagnosticsLogLocked(
+        level: DiagnosticsLogLevel,
+        category: DiagnosticsLogCategory,
+        message: String,
+        metadata: Map<String, String>,
+    ): DiagnosticsLogEntry {
+        val entry = DiagnosticsLogEntry(
+            sequenceId = nextDiagnosticsLogId++,
+            timestamp = clock().toString(),
+            level = level,
+            category = category,
+            message = redactDiagnosticsText(message),
+            metadata = redactDiagnosticsMetadata(metadata),
+        )
+        if (diagnosticsLogs.size >= MAX_DIAGNOSTICS_LOG_CAPACITY) {
+            diagnosticsLogs.removeFirst()
+        }
+        diagnosticsLogs.addLast(entry)
+        return entry
     }
 
     private fun handleElementLocked(element: JsonElement): JsonObject? {
@@ -368,6 +423,7 @@ class ClientMcpBridge(
         "client_disconnect" -> {
             connectionState = McpConnectionState.Disconnected
             mediaQoS = null
+            audioHealth = null
             actionHandler.onDisconnect()
             recordEventLocked("disconnected", "voice transport disconnected")
             toolJsonResult(json.encodeToJsonElement(stateSnapshotLocked()))
@@ -554,6 +610,49 @@ class ClientMcpBridge(
 
         "get_media_qos" -> toolJsonResult(mediaQoSPayloadLocked())
 
+        "get_audio_health" -> toolJsonResult(audioHealthPayloadLocked())
+
+        "query_diagnostics_logs" -> {
+            val rawLevel = args.stringArg("level")?.trim().orEmpty()
+            val minLevel: DiagnosticsLogLevel? = if (rawLevel.isNotEmpty()) {
+                DiagnosticsLogLevel.parse(rawLevel)
+                    ?: return toolErrorResult("invalid level: expected one of verbose, debug, info, warning, error")
+            } else {
+                null
+            }
+            val rawCategory = args.stringArg("category")?.trim().orEmpty()
+            val category: DiagnosticsLogCategory? = if (rawCategory.isNotEmpty()) {
+                DiagnosticsLogCategory.parse(rawCategory)
+                    ?: return toolErrorResult("invalid category: expected one of session, transport, audio, rack, network, ui, mcp, security")
+            } else {
+                null
+            }
+            val limit = (args.intArg("limit") ?: DEFAULT_EVENT_LIMIT).coerceIn(1, MAX_EVENT_LOG_CAPACITY)
+            val matched = diagnosticsLogs.filter { entry ->
+                (minLevel == null || entry.level.ordinal >= minLevel.ordinal) &&
+                    (category == null || entry.category == category)
+            }
+            val slice = if (matched.size <= limit) matched else matched.takeLast(limit)
+            val redactedSlice = slice.map { entry ->
+                entry.copy(
+                    message = redactDiagnosticsText(entry.message),
+                    metadata = redactDiagnosticsMetadata(entry.metadata),
+                )
+            }
+            toolJsonResult(
+                buildJsonObject {
+                    put("count", redactedSlice.size)
+                    put("total_buffered", diagnosticsLogs.size)
+                    putJsonObject("filters") {
+                        if (minLevel != null) put("level", minLevel.label) else put("level", JsonNull)
+                        if (category != null) put("category", category.label) else put("category", JsonNull)
+                        put("limit", limit)
+                    }
+                    put("entries", json.encodeToJsonElement(redactedSlice))
+                },
+            )
+        }
+
         else -> throw RpcDispatchException(ERR_METHOD_NOT_FOUND, "unknown tool: $name")
         }
     }
@@ -574,6 +673,7 @@ class ClientMcpBridge(
                 put("events", buildJsonArray { events.forEach { add(eventToJson(it)) } })
             }
             "mumbo-client://media-qos" -> mediaQoSPayloadLocked()
+            "mumbo-client://audio-health" -> audioHealthPayloadLocked()
             else -> throw RpcDispatchException(ERR_INVALID_PARAMS, "unknown resource: $uri")
         }
         return prettyJson.encodeToString(JsonElement.serializer(), payload)
@@ -587,6 +687,33 @@ class ClientMcpBridge(
             put("qos", json.encodeToJsonElement(qos))
         } else {
             put("qos", JsonNull)
+        }
+    }
+
+    private fun audioHealthPayloadLocked(): JsonObject {
+        val snap = audioHealth
+        return if (snap != null) {
+            buildJsonObject {
+                put("available", true)
+                put("connection_state", json.encodeToJsonElement(connectionState))
+                put("watchdog", json.encodeToJsonElement(snap.watchdog))
+                putJsonObject("latency") {
+                    put("input", json.encodeToJsonElement(snap.inputLatency))
+                    put("output", json.encodeToJsonElement(snap.outputLatency))
+                }
+                put("updated_at", snap.updatedAt)
+            }
+        } else {
+            buildJsonObject {
+                put("available", false)
+                put("connection_state", json.encodeToJsonElement(connectionState))
+                put("watchdog", json.encodeToJsonElement(AudioWatchdogSnapshot()))
+                putJsonObject("latency") {
+                    put("input", json.encodeToJsonElement(AudioLatencyHistogramSnapshot()))
+                    put("output", json.encodeToJsonElement(AudioLatencyHistogramSnapshot()))
+                }
+                put("updated_at", clock().toString())
+            }
         }
     }
 
@@ -702,6 +829,142 @@ class ClientMcpBridge(
     private class RpcDispatchException(val code: Int, message: String) : RuntimeException(message)
 
     companion object {
+        private const val REDACTED_VALUE = "<redacted>"
+        private const val REDACTED_IP = "<redacted-ip>"
+
+        private val SENSITIVE_DIAGNOSTICS_KEYS = setOf(
+            "token",
+            "jwt",
+            "password",
+            "secret",
+            "authorization",
+            "api_key",
+            "apikey",
+            "access_token",
+            "refresh_token",
+            "livekit_api_secret",
+            "mumbo_mcp_auth_token",
+            "pcm",
+            "audio_samples",
+            "samples",
+            "raw_audio",
+            "ip",
+            "client_ip",
+            "remote_ip",
+            "candidate_ip",
+            "turn_credential",
+        )
+
+        private val BEARER_PATTERN: Pattern = Pattern.compile(
+            "(?i)\\b(Bearer)\\s+([^\\s,;\"'<>\\])]+)",
+        )
+        private val JWT_PATTERN: Pattern = Pattern.compile(
+            "(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+={0,2}\\.[A-Za-z0-9_-]+={0,2}\\.[A-Za-z0-9_-]+={0,2}(?![A-Za-z0-9_=-])",
+        )
+        private val KV_SECRET_PATTERN: Pattern = Pattern.compile(
+            "(?i)(?<![A-Za-z0-9_])(livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|access[_-]token|refresh[_-]token|turn[_-]credential|audio[_-]samples|raw[_-]audio|api[_-]?key|password|secret|token|jwt|pcm)(\\s*=\\s*)(\"[^\"]*\"|'[^']*'|\\[[^\\]]*\\]|[^\\s&,;\"'<>\\])]+)",
+        )
+        private val COLON_SECRET_PATTERN: Pattern = Pattern.compile(
+            "(?i)(?<![A-Za-z0-9_])([\"']?(?:livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|access[_-]token|refresh[_-]token|turn[_-]credential|audio[_-]samples|raw[_-]audio|api[_-]?key|password|secret|token|jwt|pcm)[\"']?)(\\s*:\\s*)(\"[^\"]*\"|'[^']*'|\\[[^\\]]*\\]|[^\\s&,;\"'<>\\])]+)",
+        )
+        private val IPV4_PATTERN: Pattern = Pattern.compile(
+            "(?<![\\d.])(?:(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(?![\\d.])",
+        )
+        private val IPV6_PATTERN: Pattern = Pattern.compile(
+            "(?<![A-Za-z0-9:])(?:(?:(?:[0-9a-fA-F]{1,4}:){6}|::(?:[0-9a-fA-F]{1,4}:){0,5}|(?:[0-9a-fA-F]{1,4}:){1,4}:(?:[0-9a-fA-F]{1,4}:){0,4})(?:(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(?!\\d)|(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|:(?::[0-9a-fA-F]{1,4}){1,7}|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?:(?::[0-9a-fA-F]{1,4}){1,6}))(?:%[A-Za-z0-9_.-]+)?(?![A-Za-z0-9:])",
+        )
+
+        private fun sanitizeNonNegativeDouble(value: Double): Double =
+            if (value.isFinite() && value >= 0.0) value else 0.0
+
+        private fun sanitizeLatencyHistogram(h: AudioLatencyHistogramSnapshot): AudioLatencyHistogramSnapshot {
+            val buckets = MutableList(AUDIO_HEALTH_BUCKET_COUNT) { 0L }
+            val limit = minOf(h.buckets.size, AUDIO_HEALTH_BUCKET_COUNT)
+            for (i in 0 until limit) {
+                buckets[i] = max(0L, h.buckets[i])
+            }
+            val p95 = sanitizeNonNegativeDouble(h.p95Us)
+            val p99 = max(p95, sanitizeNonNegativeDouble(h.p99Us))
+            return AudioLatencyHistogramSnapshot(
+                sampleCount = max(0L, h.sampleCount),
+                avgUs = sanitizeNonNegativeDouble(h.avgUs),
+                maxUs = sanitizeNonNegativeDouble(h.maxUs),
+                p95Us = p95,
+                p99Us = p99,
+                buckets = buckets,
+            )
+        }
+
+        fun sanitizeAudioHealth(snapshot: AudioHealthSnapshot): AudioHealthSnapshot {
+            val dirs = snapshot.watchdog.stalledDirections
+                .filter { it == "input" || it == "output" }
+                .distinct()
+                .sorted()
+            val w = snapshot.watchdog
+            return AudioHealthSnapshot(
+                watchdog = w.copy(
+                    stallThresholdMs = if (w.stallThresholdMs > 0L) w.stallThresholdMs else DEFAULT_WATCHDOG_STALL_THRESHOLD_MS,
+                    stalledDirections = dirs,
+                    backoffAttempt = max(0, w.backoffAttempt),
+                    nextRecoveryAllowedInMs = max(0L, w.nextRecoveryAllowedInMs),
+                    inputMsSinceLastCallback = w.inputMsSinceLastCallback?.let { max(0L, it) },
+                    outputMsSinceLastCallback = w.outputMsSinceLastCallback?.let { max(0L, it) },
+                ),
+                inputLatency = sanitizeLatencyHistogram(snapshot.inputLatency),
+                outputLatency = sanitizeLatencyHistogram(snapshot.outputLatency),
+                updatedAt = snapshot.updatedAt,
+            )
+        }
+
+        private fun inferLogCategory(eventType: String): DiagnosticsLogCategory = when {
+            eventType.startsWith("audio_") ||
+                eventType == "transmit_mode_changed" ||
+                eventType.startsWith("loopback_") ||
+                eventType == "participant_audio_updated" -> DiagnosticsLogCategory.AUDIO
+            eventType == "connected" ||
+                eventType == "disconnected" ||
+                eventType == "rpc_simulated" -> DiagnosticsLogCategory.TRANSPORT
+            eventType.startsWith("mcp_") || eventType == "session_initialized" -> DiagnosticsLogCategory.MCP
+            else -> DiagnosticsLogCategory.SESSION
+        }
+
+        private fun isSensitiveDiagnosticsKey(key: String): Boolean =
+            SENSITIVE_DIAGNOSTICS_KEYS.contains(key.trim().lowercase().replace('-', '_'))
+
+        private fun replaceKvSecrets(input: String, pattern: Pattern): String {
+            val matcher = pattern.matcher(input)
+            val sb = StringBuffer()
+            while (matcher.find()) {
+                val rawValue = matcher.group(3) ?: ""
+                val replacementValue = when {
+                    rawValue.length >= 2 && rawValue.startsWith("\"") && rawValue.endsWith("\"") -> "\"$REDACTED_VALUE\""
+                    rawValue.length >= 2 && rawValue.startsWith("'") && rawValue.endsWith("'") -> "'$REDACTED_VALUE'"
+                    else -> REDACTED_VALUE
+                }
+                val prefix = matcher.group(1) ?: ""
+                val sep = matcher.group(2) ?: ""
+                matcher.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement("$prefix$sep$replacementValue"))
+            }
+            matcher.appendTail(sb)
+            return sb.toString()
+        }
+
+        fun redactDiagnosticsText(input: String): String {
+            if (input.isEmpty()) return input
+            var out = BEARER_PATTERN.matcher(input).replaceAll("\$1 $REDACTED_VALUE")
+            out = replaceKvSecrets(out, KV_SECRET_PATTERN)
+            out = replaceKvSecrets(out, COLON_SECRET_PATTERN)
+            out = JWT_PATTERN.matcher(out).replaceAll(REDACTED_VALUE)
+            out = IPV6_PATTERN.matcher(out).replaceAll(REDACTED_IP)
+            out = IPV4_PATTERN.matcher(out).replaceAll(REDACTED_IP)
+            return out
+        }
+
+        fun redactDiagnosticsMetadata(metadata: Map<String, String>): Map<String, String> =
+            metadata.mapValues { (key, value) ->
+                if (isSensitiveDiagnosticsKey(key)) REDACTED_VALUE else redactDiagnosticsText(value)
+            }
+
         /**
          * Clamps and sanitizes a [MediaQoSSnapshot] before storing or serving over loopback MCP.
          * Drops non-finite/negative values and trims codec strings to prevent unsafe payloads.
@@ -903,6 +1166,47 @@ class ClientMcpBridge(
                     putJsonObject("properties") {}
                 },
             ),
+            McpToolDefinition(
+                name = "get_audio_health",
+                description = "Read the client's strictly redacted audio health snapshot (5s watchdog stall state, recovery backoff status, and bidirectional input/output callback latency histogram with P95/P99 microseconds). Read-only, loopback/debug-only, and strictly redacted: never exposes raw IPs, JWTs, passwords, secrets, or audio samples.",
+                inputSchema = buildJsonObject {
+                    put("type", "object")
+                    put("additionalProperties", false)
+                    putJsonObject("properties") {}
+                },
+            ),
+            McpToolDefinition(
+                name = "query_diagnostics_logs",
+                description = "Query the client's bounded, strictly redacted structured diagnostics log ring buffer. Supports filtering by minimum level, category, and limit (clamped 1..256, default 50). Never exposes raw IPs, JWTs, passwords, secrets, Bearer tokens, or audio samples.",
+                inputSchema = buildJsonObject {
+                    put("type", "object")
+                    put("additionalProperties", false)
+                    putJsonObject("properties") {
+                        putJsonObject("level") {
+                            put("type", "string")
+                            putJsonArray("enum") {
+                                listOf("verbose", "debug", "info", "warning", "error").forEach {
+                                    add(JsonPrimitive(it))
+                                }
+                            }
+                        }
+                        putJsonObject("category") {
+                            put("type", "string")
+                            putJsonArray("enum") {
+                                listOf("session", "transport", "audio", "rack", "network", "ui", "mcp", "security").forEach {
+                                    add(JsonPrimitive(it))
+                                }
+                            }
+                        }
+                        putJsonObject("limit") {
+                            put("type", "integer")
+                            put("minimum", 1)
+                            put("maximum", MAX_EVENT_LOG_CAPACITY)
+                            put("default", DEFAULT_EVENT_LIMIT)
+                        }
+                    }
+                },
+            ),
         )
 
         fun resourceDefinitions(): List<McpResourceDefinition> = listOf(
@@ -930,6 +1234,13 @@ class ClientMcpBridge(
                 uri = "mumbo-client://media-qos",
                 name = "Client Media QoS",
                 mimeType = "application/json",
+                description = "Aggregated client media QoS snapshot without candidate IPs, TURN credentials, or room JWTs.",
+            ),
+            McpResourceDefinition(
+                uri = "mumbo-client://audio-health",
+                name = "Client Audio Health",
+                mimeType = "application/json",
+                description = "Redacted 5s audio watchdog state and bidirectional P95/P99 callback latency histogram without raw IPs, JWTs, passwords, secrets, or audio samples.",
             ),
         )
 

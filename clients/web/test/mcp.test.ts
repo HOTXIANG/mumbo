@@ -20,7 +20,7 @@ test("MumboWebClientMCPBridge implements canonical tools, resources, and prompts
   assert.equal(bridge.handleRequest({ jsonrpc: "2.0", method: "notifications/initialized" }), null);
 
   const tools = bridge.handleRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-  assert.equal(((tools?.result as { tools: unknown[] }).tools).length, 19);
+  assert.equal(((tools?.result as { tools: unknown[] }).tools).length, 21);
 
   const qosEmpty = bridge.handleRequest({
     jsonrpc: "2.0",
@@ -239,6 +239,7 @@ test("MumboWebClientMCPBridge implements canonical tools, resources, and prompts
     "mumbo-client://media-qos",
     "mumbo-client://chat",
     "mumbo-client://audio",
+    "mumbo-client://audio-health",
   ]) {
     const rr = bridge.handleRequest({ jsonrpc: "2.0", id: 11, method: "resources/read", params: { uri } });
     assert.equal(rr?.error, undefined);
@@ -378,10 +379,10 @@ test("MumboWebClientMCPBridge enforces channel validation, cycle promotion, time
   assert.ok(String(ev0.timestamp).includes("T") && String(ev0.timestamp).endsWith("Z"));
   assert.equal(ev0.timestamp_ms, undefined);
 
-  // tools/list inputSchema parity across the 11 canonical tools aligned by Issue #154.
+  // tools/list inputSchema parity across the canonical tools.
   const toolsResp = bridge.handleRequest({ jsonrpc: "2.0", id: 6, method: "tools/list" });
   const tools = (toolsResp?.result as { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> }).tools;
-  assert.equal(tools.length, 19);
+  assert.equal(tools.length, 21);
   const byName = new Map(tools.map((t) => [t.name, t.inputSchema]));
   for (const toolName of [
     "client_get_state",
@@ -395,6 +396,8 @@ test("MumboWebClientMCPBridge enforces channel validation, cycle promotion, time
     "client_sync_channels",
     "client_simulate_participant",
     "get_media_qos",
+    "get_audio_health",
+    "query_diagnostics_logs",
   ]) {
     assert.equal(byName.get(toolName)?.additionalProperties, false, `expected additionalProperties=false for ${toolName}`);
   }
@@ -426,11 +429,194 @@ test("MumboWebClientMCPBridge enforces channel validation, cycle promotion, time
     ["string", "null"],
   );
 
-  // resources/list includes description on mumbo-client://media-qos.
+  // resources/list includes description on mumbo-client://media-qos and mumbo-client://audio-health.
   const resResp = bridge.handleRequest({ jsonrpc: "2.0", id: 7, method: "resources/list" });
   const resources = (resResp?.result as { resources: Array<{ uri: string; description?: string }> }).resources;
+  assert.equal(resources.length, 8);
   const mediaQoS = resources.find((r) => r.uri === "mumbo-client://media-qos");
   assert.ok(mediaQoS?.description && mediaQoS.description.length > 0);
+  const audioHealth = resources.find((r) => r.uri === "mumbo-client://audio-health");
+  assert.ok(audioHealth?.description && audioHealth.description.length > 0);
+});
+
+test("get_audio_health, query_diagnostics_logs, and mumbo-client://audio-health enforce filtering and redaction", () => {
+  const bridge = new MumboWebClientMCPBridge({ platform: "web" });
+
+  // Unavailable by default with 5s watchdog threshold and 32-bucket zeroed histograms.
+  const emptyHealth = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "get_audio_health", arguments: {} },
+  });
+  const emptyContent = (
+    emptyHealth?.result as {
+      structuredContent: {
+        available: boolean;
+        watchdog: { stall_threshold_ms: number; stalled_directions: string[] };
+        latency: { input: { buckets: number[] }; output: { buckets: number[] } };
+      };
+    }
+  ).structuredContent;
+  assert.equal(emptyContent.available, false);
+  assert.equal(emptyContent.watchdog.stall_threshold_ms, 5000);
+  assert.equal(emptyContent.latency.input.buckets.length, 32);
+  assert.equal(emptyContent.latency.output.buckets.length, 32);
+
+  // Inject audio health snapshot with stalled input and P95/P99 latency.
+  bridge.setAudioHealth({
+    watchdog: {
+      is_active: true,
+      is_monitoring: true,
+      stall_threshold_ms: 5000,
+      stalled_directions: ["input"],
+      backoff_attempt: 2,
+      next_recovery_allowed_in_ms: 2000,
+      alert_emitted: true,
+      input_ms_since_last_callback: 5400,
+      output_ms_since_last_callback: 12,
+    },
+    input_latency: {
+      sample_count: 64,
+      avg_us: 120.5,
+      max_us: 900.0,
+      p95_us: 512.0,
+      p99_us: 256.0, // sanitizer ensures p99 >= p95
+      buckets: [0, 0, 10, 54],
+    },
+    output_latency: {
+      sample_count: 64,
+      avg_us: 90.0,
+      max_us: 400.0,
+      p95_us: 256.0,
+      p99_us: 400.0,
+      buckets: [0, 5, 59],
+    },
+    updated_at: "2026-12-24T22:50:00.000Z",
+  });
+
+  const liveHealth = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: "get_audio_health", arguments: {} },
+  });
+  const liveContent = (
+    liveHealth?.result as {
+      structuredContent: {
+        available: boolean;
+        watchdog: { stalled_directions: string[]; backoff_attempt: number };
+        latency: { input: { p95_us: number; p99_us: number; buckets: number[] } };
+      };
+    }
+  ).structuredContent;
+  assert.equal(liveContent.available, true);
+  assert.deepEqual(liveContent.watchdog.stalled_directions, ["input"]);
+  assert.equal(liveContent.watchdog.backoff_attempt, 2);
+  assert.equal(liveContent.latency.input.p95_us, 512);
+  assert.equal(liveContent.latency.input.p99_us, 512);
+  assert.equal(liveContent.latency.input.buckets.length, 32);
+
+  // Resource matches.
+  const res = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "resources/read",
+    params: { uri: "mumbo-client://audio-health" },
+  });
+  const resText = (
+    res?.result as { contents: Array<{ text: string }> }
+  ).contents[0].text;
+  assert.ok(resText.includes("\"stalled_directions\""));
+  assert.ok(resText.includes("\"p95_us\": 512"));
+
+  // Record sensitive diagnostics entries — must redact JWT, Bearer, password, secret, turn_credential, audio samples, and raw IPv4/IPv6.
+  const fakeJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.secretSignatureXYZ";
+  bridge.recordDiagnosticsLog(
+    "warning",
+    "audio",
+    `stall from ws://192.168.42.99:7880 ws://[2001:db8::1]:7880 fe80::1%en0 ::ffff:192.0.2.1 Bearer my-bearer-secret password="my-super-password" secret=top-secret-val turn_credential=turn-secret-1 audio_samples=[0.1, -0.2, 0.3] jwt=${fakeJwt}`,
+    {
+      token: "raw-tok-123",
+      password: "raw-pw-456",
+      client_ip: "203.0.113.7",
+      audio_samples: "[0.1, -0.2, 0.3]",
+      room: "mumbo-lab",
+    },
+  );
+  bridge.recordDiagnosticsLog("error", "security", "auth failed from 10.20.30.40", {});
+
+  const audioWarn = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: {
+      name: "query_diagnostics_logs",
+      arguments: { level: "warning", category: "audio", limit: 9999 },
+    },
+  });
+  const audioWarnText = JSON.stringify(audioWarn);
+  for (const leaked of [
+    "192.168.42.99",
+    "2001:db8::1",
+    "fe80::1",
+    "%en0",
+    "::ffff:",
+    "192.0.2.1",
+    "203.0.113.7",
+    "10.20.30.40",
+    "my-bearer-secret",
+    "my-super-password",
+    "top-secret-val",
+    "turn-secret-1",
+    "0.1, -0.2, 0.3",
+    fakeJwt,
+    "raw-tok-123",
+    "raw-pw-456",
+    "[0.1, -0.2, 0.3]",
+  ]) {
+    assert.ok(!audioWarnText.includes(leaked), `Secret/IP leaked: ${leaked}`);
+  }
+  const audioWarnContent = (
+    audioWarn?.result as {
+      structuredContent: {
+        count: number;
+        filters: { limit: number; level: string; category: string };
+        entries: Array<{ metadata: Record<string, string> }>;
+      };
+    }
+  ).structuredContent;
+  assert.equal(audioWarnContent.count, 1);
+  assert.equal(audioWarnContent.filters.limit, 256);
+  assert.equal(audioWarnContent.entries[0].metadata.room, "mumbo-lab");
+  assert.equal(audioWarnContent.entries[0].metadata.audio_samples, "<redacted>");
+
+  // Invalid filter returns isError=true.
+  const badFilter = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 5,
+    method: "tools/call",
+    params: { name: "query_diagnostics_logs", arguments: { level: "fatal" } },
+  });
+  assert.equal((badFilter?.result as { isError: boolean }).isError, true);
+
+  // Disconnect clears audio health availability.
+  bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 6,
+    method: "tools/call",
+    params: { name: "client_disconnect", arguments: {} },
+  });
+  const afterDisc = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 7,
+    method: "tools/call",
+    params: { name: "get_audio_health", arguments: {} },
+  });
+  assert.equal(
+    (afterDisc?.result as { structuredContent: { available: boolean } }).structuredContent.available,
+    false,
+  );
 });
 
 test("client_set_audio_state enforces deafened implies muted across calls", () => {
