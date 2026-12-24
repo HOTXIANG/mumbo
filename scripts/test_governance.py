@@ -324,5 +324,25 @@ class TestOwnershipAndStall(unittest.TestCase):
         self.assertTrue(res["can_takeover"])
 
 
+class TestAutoMergeWorkflow(unittest.TestCase):
+    def test_auto_merge_workflow_closes_linked_issues_safely(self) -> None:
+        workflow_path = (
+            Path(__file__).resolve().parent.parent
+            / ".github"
+            / "workflows"
+            / "auto-merge.yml"
+        )
+        text = workflow_path.read_text(encoding="utf-8")
+        self.assertIn("issues: write", text)
+        self.assertIn("closed", text)
+        self.assertIn("close-linked-issues:", text)
+        self.assertIn("github.event.action != 'closed'", text)
+        self.assertIn("github.event.pull_request.merged == true", text)
+        self.assertIn('gh pr view "$PR_NUMBER"', text)
+        self.assertNotIn("github.event.pull_request.body", text)
+        self.assertIn("status:in-progress", text)
+        self.assertIn("status:needs-spec", text)
+
+
 if __name__ == "__main__":
     unittest.main()
