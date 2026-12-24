@@ -195,8 +195,11 @@ public struct MumboWorkspaceView: View {
             }
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.85), value: store.toast?.id)
+        .onAppear {
+            store.bindPreferences(preferences)
+        }
         .sheet(isPresented: $showingAudioSettings) {
-            AudioSettingsView(store: store)
+            AudioSettingsView(store: store, preferences: preferences)
         }
         .sheet(isPresented: $showingAudioMixer) {
             AudioPluginMixerView(rackManager: rackManager, store: store)
@@ -270,7 +273,14 @@ public struct MumboWorkspaceView: View {
                     },
                     onSetParticipantLocalMuted: { id, muted in
                         Task { await store.setParticipantLocalMuted(id: id, muted: muted) }
-                    }
+                    },
+                    onResetParticipantAudio: { id in
+                        Task { await store.resetParticipantAudio(id: id) }
+                    },
+                    onOpenAudioMixer: { _ in
+                        showingAudioMixer = true
+                    },
+                    isPriorityDuckingEnabled: preferences.prioritySpeakerDuckingEnabled
                 )
                 Divider()
                 sidebarFooter
