@@ -1276,6 +1276,7 @@ final class MumboCoreTests: XCTestCase {
                 return (self.httpResponse(for: request, status: 404), #"{"error":{"code":"not_found","message":"missing"}}"#.data(using: .utf8)!)
             }
         }
+        defer { StubURLProtocol.handler = nil }
 
         let transport = MockVoiceTransport()
         let store = MumboSessionStore(
