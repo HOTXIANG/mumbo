@@ -21,16 +21,26 @@ Concise guidance for automated coding agents working in `HOTXIANG/mumbo`.
 Run only the checks relevant to your change (or `make test-all` when changing shared contracts):
 
 - **Go server (`server/`)**:
-  `cd server && go vet ./... && go test -race ./... && go build ./cmd/mumbo-server && rm -f mumbo-server && golangci-lint run`
+  `cd server && go vet ./... && go test -race ./... && go build -o mumbo-server ./cmd/mumbo-server && go build -o mumbo-mcp ./cmd/mumbo-mcp && rm -f mumbo-server mumbo-mcp && golangci-lint run`
 - **Apple (`clients/apple/`)**:
-  `cd clients/apple && swift test`
+  `cd clients/apple && swift test && swift build --product MumboAppleMCP`
 - **Rust core (`core/`)**:
   `cd core && cargo fmt --check && cargo clippy -- -D warnings && cargo test`
 - **Web (`clients/web/`)**:
-  When dependencies are installed: `cd clients/web && npx tsc --noEmit`
+  `node --test clients/web/test/mcp.test.ts` (and `cd clients/web && npx tsc --noEmit` when dependencies are installed)
 - **Repo / YAML / Shell**:
-  `ruby -ryaml -e 'Dir[".github/**/*.yml","deploy/*.yml","protocol/openapi.yaml"].each { |f| YAML.load_file(f) }'`
+  `ruby -ryaml -e 'Dir[".github/**/*.yml","deploy/*.yml","protocol/*.yaml"].each { |f| YAML.load_file(f) }'`
   `bash -n scripts/dev-livekit.sh`
+
+## AI-Native & MCP Debugging
+
+- Mumbo implements native MCP (`2025-03-26`, JSON-RPC 2.0) on both the Go control plane (`protocol/mcp.yaml`, `/mcp`, `--mcp-stdio`, `cmd/mumbo-mcp`) and clients (`core/crates/mumbo-core`, `clients/apple`, `clients/web`, and planned `android`/`linux`/`windows`).
+- Keep `protocol/mcp.yaml`, `protocol/openapi.yaml`, `server/internal/mcp`, `core/crates/mumbo-core/src/mcp.rs`, `clients/apple/Sources/MumboCore`, and `clients/web/src/mcp.ts` synchronized when changing MCP tools, resources, or prompts.
+- Keep all MCP layers zero-new-dependency (stdlib / existing deps only).
+- In stdio MCP modes, keep `stdout` strictly JSON-RPC 2.0 and route all logs to `stderr`.
+- Never expose `LIVEKIT_API_SECRET`, `MUMBO_MCP_AUTH_TOKEN`, or raw minted JWTs in MCP responses or event ring buffers.
+- Client debug bridges must bind strictly to loopback (`127.0.0.1` / `localhost` / `::1`) and remain debug-only.
+- See `docs/AI_NATIVE.md` and `.mcp.json` for agent connection details.
 
 ## Native-First SDK Rules
 

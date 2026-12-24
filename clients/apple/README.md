@@ -10,6 +10,9 @@ See [../../docs/architecture/neomumble-ui-migration.md](../../docs/architecture/
   - `Models.swift` — DTOs aligned 1:1 with `protocol/openapi.yaml` (`MumboServerInfo`, `MumboChannel`, `JoinTokenResponse`, `MumboChannelNode.buildTree`).
   - `MumboAPIClient.swift` — `URLSession` `async`/`await` REST client with structured error envelope decoding.
   - `VoiceTransport.swift` — Protocol abstraction boundary for `livekit/client-sdk-swift`, plus `MockVoiceTransport` for offline tests & SwiftUI previews.
+  - `MumboSessionController.swift` — `@MainActor` session controller decoupling UI and MCP tooling from concrete voice transports.
+  - `MCPProtocol.swift`, `MumboClientMCPServer.swift`, `MCPHTTPBridge.swift` — Native Swift MCP (`2025-03-26`) debug bridge and `Network.framework` loopback-only Streamable HTTP server.
+- `Sources/MumboAppleMCP/` — Standalone CLI supporting `--stdio`, `--http <port>`, and `--server-url <url>`.
 - `Sources/MumboUI/`:
   - `PlatformTypes.swift` — Cross-platform iOS/macOS helpers & NeoMumble channel layout metrics.
   - `ChannelTreeView.swift` — Collapsible hierarchical channel tree with active speaker indicators.

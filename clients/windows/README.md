@@ -50,9 +50,15 @@ dotnet build clients/windows/src/Mumbo.Windows/Mumbo.Windows.csproj -c Release -
 ## FFI Memory Ownership Rules
 
 - `mumbo_core_version()` returns a static NUL-terminated UTF-8 pointer — **never free it**.
-- All heap-allocated pointers returned by Rust (`mumbo_core_build_channel_tree_json`, `mumbo_core_flatten_channel_tree_json`) are released exclusively via `mumbo_core_free_string()` inside `MumboCoreNative` (never `Marshal.FreeCoTaskMem` or `CoTaskMemFree`).
+- All heap-allocated pointers returned by Rust (`mumbo_core_build_channel_tree_json`, `mumbo_core_flatten_channel_tree_json`, `mumbo_core_mcp_handle_json`) are released exclusively via `mumbo_core_free_string()` inside `MumboCoreNative` (never `Marshal.FreeCoTaskMem` or `CoTaskMemFree`).
+
+## Key Dependencies
+
+- **.NET 8+ / Windows App SDK (WinUI 3)** for native Fluent Design UI, acrylic/mica surfaces, system tray, and global PTT hotkeys.
+- **`core/mumbo-core`** (`cdylib` / `staticlib`) for channel tree construction, protocol types, control-plane client logic, and the C-ABI MCP debug bridge (`mumbo_core_mcp_create`, `mumbo_core_mcp_handle_json`, `mumbo_core_free_string`, `mumbo_core_mcp_destroy`).
+- **LiveKit Rust SDK** (inside a future `core/mumbo-voice` crate) or **LiveKit C++/WebRTC** behind the same FFI boundary for real-time audio.
 
 ## Status & Next Steps
 
 - Implemented: OpenAPI-aligned DTOs, Rust C-ABI P/Invoke wrapper, typed `MumboApiClient`, decoupled `IVoiceTransport` + `MockVoiceTransport`, `MumboSessionStore`, WinUI 3 channel-tree workspace with Mica backdrop, JSON bookmark persistence, and Win32 `RegisterHotKey` PTT helper.
-- Follow-up: Link the LiveKit Rust voice adapter (`core/mumbo-voice`) behind `IVoiceTransport` for live WebRTC audio and add WASAPI device selection / VST3 & CLAP audio rack slots (M4).
+- Follow-up: Wire the C-ABI MCP bridge (`mumbo_core_mcp_*`) into `MumboCoreNative`, link the LiveKit Rust voice adapter (`core/mumbo-voice`) behind `IVoiceTransport` for live WebRTC audio, and add WASAPI device selection / VST3 & CLAP audio rack slots (M4).

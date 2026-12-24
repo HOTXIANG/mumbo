@@ -8,6 +8,7 @@ Milestones align with GitHub Milestones on `HOTXIANG/mumbo` (`M0`–`M3` seeded 
 - [x] Author OpenAPI 3.1 contract (`protocol/openapi.yaml`) and baseline Go server with real LiveKit JWT minting.
 - [x] Scaffold Apple Swift Package (`MumboCore`, `MumboUI`), shared Rust workspace (`core/mumbo-core`), Android/Windows/Linux/Web scaffolds.
 - [x] Configure CI workflows (`ci-repo`, `ci-server`, `ci-apple`, `ci-desktop`, `ci-android`, `ci-web`, `release`).
+- [x] Add AI-native MCP (`2025-03-26`) support across `protocol/mcp.yaml`, `server/`, `core/`, `clients/apple/`, and `clients/web/` with `.mcp.json` and client bridge specs.
 - **Acceptance**: All local test suites and GitHub Actions workflows pass green on `main`.
 
 ## M1: Control Plane & LiveKit MVP

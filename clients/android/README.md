@@ -13,6 +13,7 @@ clients/android/
 ├── app/                 # Android application entry, MainActivity, Compose theme, navigation
 ├── core-network/        # Mumbo Go Control Plane REST client (OkHttp/Retrofit + kotlinx.serialization)
 ├── core-voice/          # VoiceTransport interface & LiveKit Android SDK implementation
+├── core-mcp/            # Debug-only loopback MCP bridge (127.0.0.1:8083 via adb forward)
 └── feature-channels/    # Channel tree, participant list, PTT overlay, mute/deafen controls
 ```
 

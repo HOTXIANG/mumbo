@@ -1,0 +1,625 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/HOTXIANG/mumbo/server/internal/channel"
+	"github.com/HOTXIANG/mumbo/server/internal/config"
+	"github.com/HOTXIANG/mumbo/server/internal/events"
+	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+)
+
+const (
+	maxIdentityLength = 128
+	maxDisplayNameLen = 128
+	maxMetadataLength = 2048
+)
+
+type channelTreeNode struct {
+	Channel  channel.Channel   `json:"channel"`
+	Children []channelTreeNode `json:"children"`
+}
+
+// NewMumboServer constructs the Mumbo control-plane MCP server wired to the
+// live channel store, LiveKit token minter, diagnostic event log, and presence store.
+// Secrets such as LiveKitAPISecret and MCPAuthToken are never exposed.
+func NewMumboServer(
+	cfg config.Config,
+	store *channel.Store,
+	minter livekit.TokenMinter,
+	eventLog *events.Log,
+	presence *events.PresenceStore,
+) *Server {
+	startedAt := time.Now().UTC()
+	if eventLog == nil {
+		eventLog = events.NewLog(events.DefaultLogCapacity)
+	}
+	if presence == nil {
+		presence = events.NewPresenceStore()
+	}
+
+	srv := NewServer(
+		"mumbo-server",
+		cfg.ServerVersion,
+		"Use these tools to inspect, manage, and debug the Mumbo control plane, channel tree, LiveKit join tokens, webhook-driven presence, and diagnostic events.",
+	)
+
+	srv.SetToolObserver(func(name string, isError bool) {
+		eventLog.Record("mcp_tool_call", name, map[string]any{
+			"tool":     name,
+			"is_error": isError,
+		})
+	})
+
+	serverInfoSnapshot := func() map[string]any {
+		return map[string]any{
+			"name":             cfg.ServerName,
+			"version":          cfg.ServerVersion,
+			"protocol_version": cfg.ProtocolVersion,
+			"livekit_url":      cfg.LiveKitURL,
+			"root_channel_id":  channel.RootChannelID,
+			"channel_count":    store.Count(),
+			"active_rooms":     presence.ActiveRoomCount(),
+			"uptime_seconds":   int64(time.Since(startedAt).Seconds()),
+			"mcp": map[string]any{
+				"protocol_version": ProtocolVersion,
+				"enabled":          cfg.MCPEnabled,
+				"endpoint":         cfg.MCPPath,
+				"debug_tools":      cfg.MCPAllowDebugTools,
+				"auth_required":    strings.TrimSpace(cfg.MCPAuthToken) != "",
+			},
+		}
+	}
+
+	registerMumboTools(srv, cfg, store, minter, eventLog, presence, serverInfoSnapshot)
+	registerMumboResources(srv, cfg, store, eventLog, presence, serverInfoSnapshot)
+	registerMumboPrompts(srv)
+
+	return srv
+}
+
+func registerMumboTools(
+	srv *Server,
+	cfg config.Config,
+	store *channel.Store,
+	minter livekit.TokenMinter,
+	eventLog *events.Log,
+	presence *events.PresenceStore,
+	serverInfoSnapshot func() map[string]any,
+) {
+	srv.RegisterTool(Tool{
+		Name:        "server_info",
+		Description: "Return server metadata, LiveKit URL, channel count, active rooms, uptime, and MCP capabilities.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"properties":           map[string]any{},
+		},
+	}, func(_ context.Context, _ json.RawMessage) (CallToolResult, error) {
+		return ToolJSONResult(serverInfoSnapshot())
+	})
+
+	srv.RegisterTool(Tool{
+		Name:        "list_channels",
+		Description: "List all channels in deterministic tree order as either a flat list or nested tree.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"properties": map[string]any{
+				"format": map[string]any{
+					"type":        "string",
+					"enum":        []string{"flat", "tree"},
+					"default":     "flat",
+					"description": "Output format: flat DFS pre-order array or nested tree.",
+				},
+			},
+		},
+	}, func(_ context.Context, args json.RawMessage) (CallToolResult, error) {
+		var in struct {
+			Format string `json:"format"`
+		}
+		if err := decodeToolArgs(args, &in); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		format := strings.TrimSpace(in.Format)
+		if format == "" {
+			format = "flat"
+		}
+		channels := store.List()
+		switch format {
+		case "flat":
+			return ToolJSONResult(map[string]any{"format": "flat", "channels": channels})
+		case "tree":
+			return ToolJSONResult(map[string]any{"format": "tree", "tree": buildChannelTree(channels)})
+		default:
+			return ToolErrorResult("format must be \"flat\" or \"tree\""), nil
+		}
+	})
+
+	srv.RegisterTool(Tool{
+		Name:        "get_channel",
+		Description: "Return channel details, direct child channels, and active room participants by channel ID.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"id"},
+			"properties": map[string]any{
+				"id": map[string]any{"type": "string", "minLength": 1},
+			},
+		},
+	}, func(_ context.Context, args json.RawMessage) (CallToolResult, error) {
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := decodeToolArgs(args, &in); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		ch, err := store.Get(in.ID)
+		if err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		all := store.List()
+		children := make([]channel.Channel, 0)
+		for _, candidate := range all {
+			if candidate.ParentID != nil && *candidate.ParentID == ch.ID {
+				children = append(children, candidate)
+			}
+		}
+		room, active := presence.Room(ch.RoomName())
+		var roomState any
+		if active {
+			roomState = room
+		}
+		return ToolJSONResult(map[string]any{
+			"channel":  ch,
+			"children": children,
+			"presence": roomState,
+		})
+	})
+
+	srv.RegisterTool(Tool{
+		Name:        "create_channel",
+		Description: "Create a new channel under a parent channel (defaults to root).",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"name"},
+			"properties": map[string]any{
+				"parent_id":   map[string]any{"type": "string"},
+				"name":        map[string]any{"type": "string", "minLength": 1, "maxLength": channel.MaxNameLength},
+				"description": map[string]any{"type": "string", "maxLength": channel.MaxDescriptionLength},
+				"position":    map[string]any{"type": "integer", "minimum": 0},
+				"max_users":   map[string]any{"type": "integer", "minimum": 0},
+			},
+		},
+	}, func(_ context.Context, args json.RawMessage) (CallToolResult, error) {
+		var req channel.CreateRequest
+		if err := decodeToolArgs(args, &req); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		ch, err := store.Create(req)
+		if err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		eventLog.Record("channel_created", ch.ID, map[string]any{
+			"channel_id": ch.ID,
+			"name":       ch.Name,
+			"room_name":  ch.RoomName(),
+			"source":     "mcp",
+		})
+		return ToolJSONResult(ch)
+	})
+
+	srv.RegisterTool(Tool{
+		Name:        "delete_channel",
+		Description: "Delete a leaf channel by ID. The root channel and channels with children cannot be deleted.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"id"},
+			"properties": map[string]any{
+				"id": map[string]any{"type": "string", "minLength": 1},
+			},
+		},
+	}, func(_ context.Context, args json.RawMessage) (CallToolResult, error) {
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := decodeToolArgs(args, &in); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		id := strings.TrimSpace(in.ID)
+		if err := store.Delete(id); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		eventLog.Record("channel_deleted", id, map[string]any{
+			"channel_id": id,
+			"source":     "mcp",
+		})
+		return ToolJSONResult(map[string]any{"deleted": true, "id": id})
+	})
+
+	srv.RegisterTool(Tool{
+		Name:        "mint_join_token",
+		Description: "Mint a signed LiveKit room join JWT scoped to the target channel's room.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"channel_id", "identity"},
+			"properties": map[string]any{
+				"channel_id":   map[string]any{"type": "string", "minLength": 1},
+				"identity":     map[string]any{"type": "string", "minLength": 1, "maxLength": maxIdentityLength},
+				"display_name": map[string]any{"type": "string", "maxLength": maxDisplayNameLen},
+				"metadata":     map[string]any{"type": "string", "maxLength": maxMetadataLength},
+			},
+		},
+	}, func(_ context.Context, args json.RawMessage) (CallToolResult, error) {
+		var in struct {
+			ChannelID   string `json:"channel_id"`
+			Identity    string `json:"identity"`
+			DisplayName string `json:"display_name"`
+			Metadata    string `json:"metadata"`
+		}
+		if err := decodeToolArgs(args, &in); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		ch, err := store.Get(in.ChannelID)
+		if err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		identity := strings.TrimSpace(in.Identity)
+		if identity == "" || utf8.RuneCountInString(identity) > maxIdentityLength {
+			return ToolErrorResult("identity is required and must be at most 128 characters"), nil
+		}
+		displayName := strings.TrimSpace(in.DisplayName)
+		if utf8.RuneCountInString(displayName) > maxDisplayNameLen {
+			return ToolErrorResult("display_name exceeds maximum length"), nil
+		}
+		if utf8.RuneCountInString(in.Metadata) > maxMetadataLength {
+			return ToolErrorResult("metadata exceeds maximum length"), nil
+		}
+		if minter == nil {
+			return ToolErrorResult("token minter is not configured"), nil
+		}
+		res, err := minter.MintJoinToken(livekit.TokenRequest{
+			Identity:    identity,
+			DisplayName: displayName,
+			RoomName:    ch.RoomName(),
+			Metadata:    in.Metadata,
+		})
+		if err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		// Never record the raw JWT in diagnostic event logs.
+		eventLog.Record("token_minted", ch.ID, map[string]any{
+			"channel_id": ch.ID,
+			"room_name":  res.RoomName,
+			"identity":   res.Identity,
+			"source":     "mcp",
+		})
+		return ToolJSONResult(map[string]any{
+			"url":          cfg.LiveKitURL,
+			"token":        res.Token,
+			"channel_id":   ch.ID,
+			"room_name":    res.RoomName,
+			"identity":     res.Identity,
+			"display_name": res.DisplayName,
+			"expires_at":   res.ExpiresAt,
+		})
+	})
+
+	srv.RegisterTool(Tool{
+		Name:        "list_events",
+		Description: "Query the recent control-plane diagnostic event ring buffer.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"properties": map[string]any{
+				"type":  map[string]any{"type": "string"},
+				"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": events.DefaultLogCapacity, "default": events.DefaultListLimit},
+			},
+		},
+	}, func(_ context.Context, args json.RawMessage) (CallToolResult, error) {
+		var in struct {
+			Type  string `json:"type"`
+			Limit int    `json:"limit"`
+		}
+		if err := decodeToolArgs(args, &in); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		items := eventLog.List(in.Type, in.Limit)
+		return ToolJSONResult(map[string]any{
+			"count":  len(items),
+			"events": items,
+		})
+	})
+
+	srv.RegisterTool(Tool{
+		Name:        "list_presence",
+		Description: "Inspect active LiveKit rooms and participants reconciled from webhooks.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"properties":           map[string]any{},
+		},
+	}, func(_ context.Context, _ json.RawMessage) (CallToolResult, error) {
+		rooms := presence.Snapshot()
+		return ToolJSONResult(map[string]any{
+			"active_room_count": len(rooms),
+			"rooms":             rooms,
+		})
+	})
+
+	if cfg.MCPAllowDebugTools {
+		srv.RegisterTool(Tool{
+			Name:        "simulate_webhook",
+			Description: "Inject a synthetic LiveKit webhook event into presence and event logs for offline debugging.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"event", "room_name"},
+				"properties": map[string]any{
+					"event": map[string]any{
+						"type": "string",
+						"enum": []string{"room_started", "room_finished", "participant_joined", "participant_left"},
+					},
+					"room_name":            map[string]any{"type": "string", "minLength": 1},
+					"participant_identity": map[string]any{"type": "string"},
+					"participant_name":     map[string]any{"type": "string"},
+				},
+			},
+		}, func(_ context.Context, args json.RawMessage) (CallToolResult, error) {
+			var in struct {
+				Event               string `json:"event"`
+				RoomName            string `json:"room_name"`
+				ParticipantIdentity string `json:"participant_identity"`
+				ParticipantName     string `json:"participant_name"`
+			}
+			if err := decodeToolArgs(args, &in); err != nil {
+				return ToolErrorResult(err.Error()), nil
+			}
+			ev := strings.TrimSpace(in.Event)
+			roomName := strings.TrimSpace(in.RoomName)
+			if roomName == "" {
+				return ToolErrorResult("room_name is required"), nil
+			}
+			if err := validateSimulatedWebhook(ev, in.ParticipantIdentity); err != nil {
+				return ToolErrorResult(err.Error()), nil
+			}
+			presence.ApplyWebhook(ev, roomName, in.ParticipantIdentity, in.ParticipantName)
+			eventLog.Record("webhook_simulated", ev, map[string]any{
+				"event":                ev,
+				"room_name":            roomName,
+				"participant_identity": strings.TrimSpace(in.ParticipantIdentity),
+				"source":               "mcp",
+			})
+			room, active := presence.Room(roomName)
+			var roomState any
+			if active {
+				roomState = room
+			}
+			return ToolJSONResult(map[string]any{
+				"accepted":  true,
+				"event":     ev,
+				"room_name": roomName,
+				"presence":  roomState,
+			})
+		})
+
+		srv.RegisterTool(Tool{
+			Name:        "reset_dev_state",
+			Description: "Reset channels back to root and clear presence and diagnostic event logs.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties":           map[string]any{},
+			},
+		}, func(_ context.Context, _ json.RawMessage) (CallToolResult, error) {
+			store.Reset()
+			presence.Reset()
+			eventLog.Reset()
+			eventLog.Record("dev_state_reset", "channels, presence, and event log reset", map[string]any{"source": "mcp"})
+			return ToolJSONResult(map[string]any{
+				"reset":         true,
+				"channel_count": store.Count(),
+				"active_rooms":  presence.ActiveRoomCount(),
+			})
+		})
+	}
+}
+
+func validateSimulatedWebhook(event, identity string) error {
+	switch event {
+	case "room_started", "room_finished":
+		return nil
+	case "participant_joined", "participant_left":
+		if strings.TrimSpace(identity) == "" {
+			return fmt.Errorf("participant_identity is required for %s", event)
+		}
+		return nil
+	default:
+		return errors.New("event must be one of room_started, room_finished, participant_joined, participant_left")
+	}
+}
+
+func registerMumboResources(
+	srv *Server,
+	cfg config.Config,
+	store *channel.Store,
+	eventLog *events.Log,
+	presence *events.PresenceStore,
+	serverInfoSnapshot func() map[string]any,
+) {
+	registerJSONResource := func(uri, name, desc string, build func() any) {
+		srv.RegisterResource(Resource{
+			URI:         uri,
+			Name:        name,
+			Description: desc,
+			MimeType:    "application/json",
+		}, func(_ context.Context) (ResourceContents, error) {
+			raw, err := json.MarshalIndent(build(), "", "  ")
+			if err != nil {
+				return ResourceContents{}, err
+			}
+			return ResourceContents{
+				URI:      uri,
+				MimeType: "application/json",
+				Text:     string(raw),
+			}, nil
+		})
+	}
+
+	registerJSONResource("mumbo://server/info", "Server Info", "Current server metadata, MCP capabilities, channel count, active room count, and uptime.", func() any {
+		return serverInfoSnapshot()
+	})
+	registerJSONResource("mumbo://server/channels", "Channel Tree", "Deterministic channel list and nested channel tree.", func() any {
+		channels := store.List()
+		return map[string]any{
+			"channels": channels,
+			"tree":     buildChannelTree(channels),
+		}
+	})
+	registerJSONResource("mumbo://server/presence", "Live Presence", "Active LiveKit rooms and participants reconciled from webhooks.", func() any {
+		rooms := presence.Snapshot()
+		return map[string]any{
+			"active_room_count": len(rooms),
+			"rooms":             rooms,
+		}
+	})
+	registerJSONResource("mumbo://server/events", "Diagnostic Events", "Recent control-plane diagnostic events (ring buffer).", func() any {
+		items := eventLog.List("", events.DefaultListLimit)
+		return map[string]any{
+			"count":  len(items),
+			"events": items,
+		}
+	})
+	registerJSONResource("mumbo://protocol/endpoints", "Control Plane Endpoints", "Summary of Mumbo HTTP control-plane endpoints and MCP interface.", func() any {
+		return map[string]any{
+			"openapi": "protocol/openapi.yaml",
+			"mcp":     "protocol/mcp.yaml",
+			"endpoints": []map[string]string{
+				{"method": "GET", "path": "/healthz", "summary": "Liveness probe"},
+				{"method": "GET", "path": "/api/v1/server", "summary": "Server metadata & MCP endpoint discovery"},
+				{"method": "GET", "path": "/api/v1/channels", "summary": "List channels"},
+				{"method": "POST", "path": "/api/v1/channels", "summary": "Create channel"},
+				{"method": "DELETE", "path": "/api/v1/channels/{id}", "summary": "Delete leaf channel"},
+				{"method": "POST", "path": "/api/v1/channels/{id}/token", "summary": "Issue LiveKit join token"},
+				{"method": "POST", "path": "/api/v1/webhooks/livekit", "summary": "Verify and ingest LiveKit webhooks"},
+				{"method": "POST", "path": cfg.MCPPath, "summary": "MCP Streamable HTTP JSON-RPC endpoint"},
+				{"method": "DELETE", "path": cfg.MCPPath, "summary": "Close MCP Streamable HTTP session"},
+			},
+		}
+	})
+}
+
+func registerMumboPrompts(srv *Server) {
+	srv.RegisterPrompt(Prompt{
+		Name:        "debug_channel_join",
+		Description: "Guided workflow for diagnosing a client failing to join a Mumbo channel or LiveKit room.",
+		Arguments: []PromptArgument{
+			{Name: "channel_id", Description: "Target channel ID to diagnose.", Required: false},
+			{Name: "identity", Description: "Participant identity attempting to join.", Required: false},
+		},
+	}, func(_ context.Context, args map[string]string) (GetPromptResult, error) {
+		channelID := args["channel_id"]
+		if channelID == "" {
+			channelID = "root"
+		}
+		identity := args["identity"]
+		if identity == "" {
+			identity = "debug-user"
+		}
+		return GetPromptResult{
+			Description: "Diagnose a channel join failure end-to-end.",
+			Messages: []PromptMessage{
+				{
+					Role: "user",
+					Content: ContentBlock{
+						Type: "text",
+						Text: fmt.Sprintf("Diagnose why participant %q cannot join channel %q. Call server_info, get_channel(id=%q), mint_join_token(channel_id=%q, identity=%q), list_presence, and list_events, then report whether the issue is in channel state, token minting, or LiveKit connectivity.", identity, channelID, channelID, channelID, identity),
+					},
+				},
+			},
+		}, nil
+	})
+
+	srv.RegisterPrompt(Prompt{
+		Name:        "audit_channel_tree",
+		Description: "Inspect the current channel hierarchy for structural anomalies, duplicate positions, or orphaned rooms.",
+	}, func(_ context.Context, _ map[string]string) (GetPromptResult, error) {
+		return GetPromptResult{
+			Description: "Audit the Mumbo channel tree structure.",
+			Messages: []PromptMessage{
+				{
+					Role: "user",
+					Content: ContentBlock{
+						Type: "text",
+						Text: "Call list_channels(format=\"tree\") and list_presence. Verify that the root channel exists, parent-child ordering is deterministic, sibling names are unique, and every active LiveKit room maps cleanly to a channel.",
+					},
+				},
+			},
+		}, nil
+	})
+
+	srv.RegisterPrompt(Prompt{
+		Name:        "e2e_voice_smoke_test",
+		Description: "Step-by-step smoke test verifying server discovery, channel CRUD, token minting, and simulated webhooks.",
+		Arguments: []PromptArgument{
+			{Name: "room_name", Description: "Optional room name to use during simulated webhook verification.", Required: false},
+		},
+	}, func(_ context.Context, args map[string]string) (GetPromptResult, error) {
+		roomName := args["room_name"]
+		if roomName == "" {
+			roomName = "mumbo-root"
+		}
+		return GetPromptResult{
+			Description: "Run an end-to-end control-plane smoke test using MCP.",
+			Messages: []PromptMessage{
+				{
+					Role: "user",
+					Content: ContentBlock{
+						Type: "text",
+						Text: fmt.Sprintf("Run a smoke test: (1) call server_info, (2) create a temporary channel under root and confirm it appears in list_channels, (3) mint a join token for it, (4) simulate participant_joined and participant_left on %q and verify list_presence, (5) delete the temporary channel, and (6) summarize any errors from list_events.", roomName),
+					},
+				},
+			},
+		}, nil
+	})
+}
+
+func buildChannelTree(channels []channel.Channel) []channelTreeNode {
+	known := make(map[string]struct{}, len(channels))
+	for _, ch := range channels {
+		known[ch.ID] = struct{}{}
+	}
+	byParent := make(map[string][]channel.Channel)
+	for _, ch := range channels {
+		key := ""
+		if ch.ParentID != nil {
+			if _, ok := known[*ch.ParentID]; ok {
+				key = *ch.ParentID
+			}
+		}
+		byParent[key] = append(byParent[key], ch)
+	}
+
+	var build func(parentKey string) []channelTreeNode
+	build = func(parentKey string) []channelTreeNode {
+		items := byParent[parentKey]
+		nodes := make([]channelTreeNode, 0, len(items))
+		for _, ch := range items {
+			nodes = append(nodes, channelTreeNode{
+				Channel:  ch,
+				Children: build(ch.ID),
+			})
+		}
+		return nodes
+	}
+	return build("")
+}
