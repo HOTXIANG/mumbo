@@ -28,6 +28,11 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
     private let monitorTapEnabledFlag: UnsafeMutablePointer<Int32>
     private let monitorTapGainBits: UnsafeMutablePointer<Int32>
     private let sampleRateAtomic: UnsafeMutablePointer<Int32>
+    private let meterRMSBits: UnsafeMutablePointer<Int32>
+    private let meterPeakBits: UnsafeMutablePointer<Int32>
+    private let meterFrameCount: UnsafeMutablePointer<Int32>
+    private let meterGateOpenFlag: UnsafeMutablePointer<Int32>
+    private let meterHasProcessedFlag: UnsafeMutablePointer<Int32>
 
     public init(
         trackKey: String,
@@ -60,6 +65,16 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         monitorTapGainBits.initialize(to: Int32(bitPattern: Float(1.0).bitPattern))
         sampleRateAtomic = .allocate(capacity: 1)
         sampleRateAtomic.initialize(to: 48_000)
+        meterRMSBits = .allocate(capacity: 1)
+        meterRMSBits.initialize(to: 0)
+        meterPeakBits = .allocate(capacity: 1)
+        meterPeakBits.initialize(to: 0)
+        meterFrameCount = .allocate(capacity: 1)
+        meterFrameCount.initialize(to: 0)
+        meterGateOpenFlag = .allocate(capacity: 1)
+        meterGateOpenFlag.initialize(to: 0)
+        meterHasProcessedFlag = .allocate(capacity: 1)
+        meterHasProcessedFlag.initialize(to: 0)
 
         super.init()
     }
@@ -75,10 +90,41 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         monitorTapGainBits.deallocate()
         sampleRateAtomic.deinitialize(count: 1)
         sampleRateAtomic.deallocate()
+        meterRMSBits.deinitialize(count: 1)
+        meterRMSBits.deallocate()
+        meterPeakBits.deinitialize(count: 1)
+        meterPeakBits.deallocate()
+        meterFrameCount.deinitialize(count: 1)
+        meterFrameCount.deallocate()
+        meterGateOpenFlag.deinitialize(count: 1)
+        meterGateOpenFlag.deallocate()
+        meterHasProcessedFlag.deinitialize(count: 1)
+        meterHasProcessedFlag.deallocate()
     }
 
     public var audioProcessingName: String {
         cachedName
+    }
+
+    /// Reads the latest real-time PCM level telemetry lock-free off the audio thread.
+    public func meterSnapshot() -> MumboAudioLevelSnapshot {
+        MumboAudioLevelSnapshot(
+            rms: MumboLockFreeAtomics.loadFloat(meterRMSBits),
+            peak: MumboLockFreeAtomics.loadFloat(meterPeakBits),
+            frameCount: Int(MumboLockFreeAtomics.loadInt32(meterFrameCount)),
+            sampleRateHz: Int(max(8_000, MumboLockFreeAtomics.loadInt32(sampleRateAtomic))),
+            isGateOpen: MumboLockFreeAtomics.loadBool(meterGateOpenFlag),
+            hasProcessedFrames: MumboLockFreeAtomics.loadBool(meterHasProcessedFlag)
+        )
+    }
+
+    /// Clears cached meter values on teardown/disconnect so stale levels never bleed across sessions.
+    public func resetMeter() {
+        MumboLockFreeAtomics.storeFloat(0.0, to: meterRMSBits)
+        MumboLockFreeAtomics.storeFloat(0.0, to: meterPeakBits)
+        MumboLockFreeAtomics.storeInt32(0, to: meterFrameCount)
+        MumboLockFreeAtomics.storeBool(false, to: meterGateOpenFlag)
+        MumboLockFreeAtomics.storeBool(false, to: meterHasProcessedFlag)
     }
 
     public func setMonitorTap(enabled: Bool, gain: Float) {
@@ -120,6 +166,7 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
 
         chain.processInPlace(channels: channelPointerStorage, channelCount: safeChannels, frameCount: frames)
 
+        let clampedFrames = Int32(max(0, min(Int(Int32.max), frames)))
         if isInputTrack, let audioGate {
             let currentRate = Int(max(8_000, MumboLockFreeAtomics.loadInt32(sampleRateAtomic)))
             audioGate.processInPlace(
@@ -127,12 +174,35 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
                 channelCount: safeChannels,
                 frameCount: frames,
                 sampleRateHz: currentRate,
-                sampleScale: 1.0 / 32_768.0
+                sampleScale: MumboAudioDSPHelpers.int16ToUnit
             )
-        }
-
-        if let secondaryChain {
-            secondaryChain.processInPlace(channels: channelPointerStorage, channelCount: safeChannels, frameCount: frames)
+            // Reuse the gate's single-pass atomic RMS/peak computation (zero double-scan, zero lock/alloc/ObjC).
+            let gateSnap = audioGate.meterSnapshot()
+            MumboLockFreeAtomics.storeFloat(max(0.0, min(1.0, gateSnap.rawInputRMS)), to: meterRMSBits)
+            MumboLockFreeAtomics.storeFloat(max(0.0, min(1.0, gateSnap.rawInputPeak)), to: meterPeakBits)
+            MumboLockFreeAtomics.storeInt32(clampedFrames, to: meterFrameCount)
+            MumboLockFreeAtomics.storeBool(gateSnap.isGateOpen, to: meterGateOpenFlag)
+            if !MumboLockFreeAtomics.loadBool(meterHasProcessedFlag) {
+                MumboLockFreeAtomics.storeBool(true, to: meterHasProcessedFlag)
+            }
+        } else {
+            if let secondaryChain {
+                secondaryChain.processInPlace(channels: channelPointerStorage, channelCount: safeChannels, frameCount: frames)
+            }
+            let levels = MumboAudioDSPHelpers.computeLevelsNonInterleaved(
+                from: channelPointerStorage,
+                channelCount: safeChannels,
+                frameOffset: 0,
+                frameCount: frames,
+                scale: MumboAudioDSPHelpers.int16ToUnit
+            )
+            MumboLockFreeAtomics.storeFloat(max(0.0, min(1.0, levels.rms)), to: meterRMSBits)
+            MumboLockFreeAtomics.storeFloat(max(0.0, min(1.0, levels.peak)), to: meterPeakBits)
+            MumboLockFreeAtomics.storeInt32(clampedFrames, to: meterFrameCount)
+            MumboLockFreeAtomics.storeBool(false, to: meterGateOpenFlag)
+            if !MumboLockFreeAtomics.loadBool(meterHasProcessedFlag) {
+                MumboLockFreeAtomics.storeBool(true, to: meterHasProcessedFlag)
+            }
         }
 
         if let monitorTapChain, MumboLockFreeAtomics.loadBool(monitorTapEnabledFlag) {
@@ -302,6 +372,8 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         stopMaintenanceTimer()
         AudioManager.shared.capturePostProcessingDelegate = nil
         AudioManager.shared.renderPreProcessingDelegate = nil
+        inputProcessor.resetMeter()
+        masterBusProcessor.resetMeter()
         drainAutoBypassEvents()
         reclaimRetiredSnapshots()
     }
@@ -329,26 +401,44 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         masterBus2Chain.reclaimRetiredSnapshots()
     }
 
+    /// Real-time lock-free input PCM telemetry from the capture post-processing delegate.
+    public func inputLevelSnapshot() -> MumboAudioLevelSnapshot {
+        inputProcessor.meterSnapshot()
+    }
+
+    /// Real-time lock-free output PCM telemetry from the render pre-processing delegate.
+    public func outputLevelSnapshot() -> MumboAudioLevelSnapshot {
+        masterBusProcessor.meterSnapshot()
+    }
+
     public func meterSnapshot() -> MumboAudioRackMeterSnapshot {
         drainAutoBypassEvents()
         let inputMeter = inputChain.meterReading()
         let sidetoneMeter = sidetoneChain.meterReading()
         let master1Meter = masterBus1Chain.meterReading()
         let master2Meter = masterBus2Chain.meterReading()
+        let procInput = inputProcessor.meterSnapshot()
+        let procOutput = masterBusProcessor.meterSnapshot()
+
+        let resolvedInputRMS = procInput.hasProcessedFrames ? procInput.rms : inputMeter.rms
+        let resolvedInputPeak = procInput.hasProcessedFrames ? procInput.peak : inputMeter.peak
+        let useProcOutput = procOutput.hasProcessedFrames && master2Meter.activePluginCount == 0
+        let resolvedOutputRMS = useProcOutput ? procOutput.rms : master1Meter.rms
+        let resolvedOutputPeak = useProcOutput ? procOutput.peak : master1Meter.peak
 
         lock.lock()
         let sidetoneOn = _sidetoneEnabled
         lock.unlock()
 
         return MumboAudioRackMeterSnapshot(
-            inputRMS: inputMeter.rms,
-            inputPeak: inputMeter.peak,
-            outputRMS: master1Meter.rms,
-            outputPeak: master1Meter.peak,
+            inputRMS: resolvedInputRMS,
+            inputPeak: resolvedInputPeak,
+            outputRMS: resolvedOutputRMS,
+            outputPeak: resolvedOutputPeak,
             activeInputPlugins: inputMeter.activePluginCount,
             activeMasterPlugins: master1Meter.activePluginCount,
-            sampleRateHz: inputMeter.sampleRateHz,
-            bufferFrames: inputMeter.bufferFrames,
+            sampleRateHz: procInput.hasProcessedFrames ? procInput.sampleRateHz : inputMeter.sampleRateHz,
+            bufferFrames: procInput.hasProcessedFrames ? procInput.frameCount : inputMeter.bufferFrames,
             sidetoneRMS: sidetoneMeter.rms,
             sidetonePeak: sidetoneMeter.peak,
             activeSidetonePlugins: sidetoneMeter.activePluginCount,

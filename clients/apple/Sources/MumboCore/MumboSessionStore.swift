@@ -250,6 +250,10 @@ public final class MumboSessionStore: ObservableObject {
     @Published public var transmitMode: MumboTransmitMode = .vad {
         didSet {
             voiceTransport.setTransmitMode(transmitMode)
+            if transmitMode == .ptt && oldValue != .ptt {
+                isMuted = true
+                localAudioLevel = 0.0
+            }
         }
     }
     @Published public var showPTTButton: Bool = false
@@ -1832,7 +1836,9 @@ public final class MumboSessionStore: ObservableObject {
     private func syncFromTransport() {
         connectionState = voiceTransport.connectionState
         mediaPlaneState = voiceTransport.mediaPlaneState
-        liveParticipants = voiceTransport.participants
+        if liveParticipants != voiceTransport.participants {
+            liveParticipants = voiceTransport.participants
+        }
         let presenceMod = selfServerModerationFromPresence()
         let nextServerDeafened = voiceTransport.isServerDeafened || presenceMod.deafened
         let nextServerMuted = voiceTransport.isServerMuted || presenceMod.muted || nextServerDeafened
@@ -1840,7 +1846,10 @@ public final class MumboSessionStore: ObservableObject {
         isServerMuted = nextServerMuted
         isDeafened = voiceTransport.isDeafened || nextServerDeafened
         isMuted = voiceTransport.isMuted || nextServerMuted || isDeafened
-        localAudioLevel = (isMuted || isDeafened || isServerMuted || isServerDeafened) ? 0.0 : voiceTransport.localAudioLevel
+        let nextLocalAudioLevel = (isMuted || isDeafened || isServerMuted || isServerDeafened) ? Float(0.0) : voiceTransport.localAudioLevel
+        if localAudioLevel != nextLocalAudioLevel {
+            localAudioLevel = nextLocalAudioLevel
+        }
         inputDevices = voiceTransport.inputDevices
         outputDevices = voiceTransport.outputDevices
         selectedInputDeviceID = voiceTransport.selectedInputDeviceID

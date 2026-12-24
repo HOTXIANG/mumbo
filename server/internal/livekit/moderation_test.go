@@ -219,6 +219,20 @@ func TestTwirpRoomManagerModerationRPCs(t *testing.T) {
 		t.Fatal("expected SFU error from RemoveParticipant")
 	}
 
+	// TakeoverParticipant treats missing participant as idempotent success.
+	if err := mgr.TakeoverParticipant(ctx, "mumbo-root", "alice", time.Time{}); err != nil {
+		t.Fatalf("TakeoverParticipant without revokeBefore: %v", err)
+	}
+	if err := mgr.TakeoverParticipant(ctx, "mumbo-root", "missing", time.Time{}); err != nil {
+		t.Fatalf("TakeoverParticipant missing participant should be idempotent, got %v", err)
+	}
+	if err := mgr.TakeoverParticipant(ctx, "mumbo-root", "alice", time.Now().UTC()); err != nil {
+		t.Fatalf("TakeoverParticipant with revokeBefore: %v", err)
+	}
+	if err := mgr.TakeoverParticipant(ctx, "mumbo-root", "sfu-err", time.Time{}); err == nil {
+		t.Fatal("expected SFU error from TakeoverParticipant")
+	}
+
 	// MutePublishedTrack
 	if err := mgr.MutePublishedTrack(ctx, "mumbo-root", "alice", "TR_123", true); err != nil {
 		t.Fatalf("MutePublishedTrack: %v", err)

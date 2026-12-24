@@ -152,6 +152,30 @@ int32_t mumbo_voice_ratchet_e2ee_key(
 int32_t mumbo_voice_clear_e2ee_keys(MumboVoiceHandle *handle);
 
 /**
+ * Returns a heap-allocated NUL-terminated JSON snapshot of available audio
+ * input/output devices and currently selected IDs (AudioDeviceList).
+ * Caller must release the returned pointer with mumbo_voice_free_string.
+ * Returns NULL if handle is NULL or serialization fails.
+ */
+char *mumbo_voice_list_audio_devices_json(MumboVoiceHandle *handle);
+
+/**
+ * Selects the preferred audio input (microphone) device by UTF-8 device ID.
+ * Passing NULL or an empty string resets to the system default device.
+ * Returns 0 on success, MUMBO_VOICE_ERR_NULL if handle is NULL,
+ * MUMBO_VOICE_ERR_UTF8 on invalid UTF-8, or MUMBO_VOICE_ERR_TRANSPORT on error.
+ */
+int32_t mumbo_voice_set_input_device(MumboVoiceHandle *handle, const char *device_id);
+
+/**
+ * Selects the preferred audio output (speaker/headset) device by UTF-8 device ID.
+ * Passing NULL or an empty string resets to the system default device.
+ * Returns 0 on success, MUMBO_VOICE_ERR_NULL if handle is NULL,
+ * MUMBO_VOICE_ERR_UTF8 on invalid UTF-8, or MUMBO_VOICE_ERR_TRANSPORT on error.
+ */
+int32_t mumbo_voice_set_output_device(MumboVoiceHandle *handle, const char *device_id);
+
+/**
  * Returns a heap-allocated NUL-terminated JSON snapshot of AudioQoSStats
  * (rtt_ms, jitter_ms, packet_loss_pct, bitrate_kbps, frames_lost).
  * Caller must release the returned pointer with mumbo_voice_free_string.
@@ -186,7 +210,8 @@ char *mumbo_voice_poll_channel_switch_json(MumboVoiceHandle *handle);
 
 /**
  * Frees a string returned by mumbo_voice_state_json, mumbo_voice_qos_json,
- * mumbo_voice_poll_channel_switch_json, or mumbo_voice_handle_channel_switch_rpc.
+ * mumbo_voice_list_audio_devices_json, mumbo_voice_poll_channel_switch_json,
+ * or mumbo_voice_handle_channel_switch_rpc.
  * Safe to call with NULL.
  */
 void mumbo_voice_free_string(char *ptr);

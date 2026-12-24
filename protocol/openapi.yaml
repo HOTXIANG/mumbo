@@ -412,16 +412,129 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: Channel has reached its configured max_users capacity
+          description: |
+            Channel has reached its configured `max_users` capacity (`error.code=channel_full`)
+            or `MUMBO_IDENTITY_CONFLICT_POLICY=reject` detected an active session for the same
+            `identity` in the target room (`error.code=identity_in_use`, carrying `room_name` and `hint`).
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                channel_full:
+                  value:
+                    error:
+                      code: channel_full
+                      message: channel has reached max_users capacity
+                identity_in_use:
+                  value:
+                    error:
+                      code: identity_in_use
+                      message: identity is already active in this channel
+                      room_name: mumbo-root
+                      hint: disconnect the existing session or call POST /api/v1/channels/{id}/token/refresh to renew your active session
         "429":
           description: Per-IP token minting rate limit exceeded
           headers:
             Retry-After:
               description: Seconds to wait before retrying token creation
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Token minting failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: Existing session disconnect failed during `takeover` conflict policy (`error.code=takeover_failed`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/channels/{id}/token/refresh:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Channel identifier
+        schema:
+          type: string
+          minLength: 1
+    post:
+      tags: [tokens]
+      operationId: refreshChannelToken
+      summary: Refresh a LiveKit join token for an active or reconnecting session
+      description: |
+        Mints a fresh signed LiveKit JWT for long-running or reconnecting sessions
+        subject to the shared per-IP token rate limiter (`tokenLimiter`). Re-validates
+        channel existence, active bans, allowlist enforcement, channel password,
+        capacity (without double-counting the caller's own active `identity` in the
+        same room), server moderation state, and current channel media ACL
+        (`canPublishSources`). If `previous_token` is supplied, its signature,
+        identity/room binding, and refresh grace window are verified; raw tokens
+        are never logged, audited, or echoed in errors.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RefreshTokenRequest"
+            example:
+              identity: alice
+              display_name: Alice
+      responses:
+        "200":
+          description: Refreshed signed LiveKit join token with TTL and server clock metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JoinTokenResponse"
+        "400":
+          description: Invalid request payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Supplied `previous_token` failed signature, binding, or grace-window verification (`error.code=invalid_previous_token`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: |
+            Access denied by active ban (`error.code=banned`), enforced allowlist
+            (`error.code=not_allowlisted`), missing channel password
+            (`error.code=channel_password_required`), or wrong channel password
+            (`error.code=invalid_channel_password`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Channel has reached its configured `max_users` capacity for a participant not already in the room (`error.code=channel_full`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Per-IP token refresh rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying token refresh
               schema:
                 type: integer
                 minimum: 1
@@ -3109,6 +3222,41 @@ components:
             and `screen_share_audio` when `allow_screen_share` is `true`, and
             `camera` when `allow_video` is `true`.
 
+    RefreshTokenRequest:
+      type: object
+      additionalProperties: false
+      required: [identity]
+      properties:
+        identity:
+          type: string
+          minLength: 1
+          maxLength: 128
+        display_name:
+          type: string
+          maxLength: 128
+          description: Optional participant display name; defaults to `identity`
+        metadata:
+          type: string
+          maxLength: 2048
+          description: Optional opaque participant metadata forwarded to LiveKit (max 2048 UTF-8 bytes)
+        password:
+          type: string
+          format: password
+          maxLength: 128
+          writeOnly: true
+          description: "Optional channel password required when target channel has `has_password: true` (never logged or echoed)"
+        attributes:
+          type: object
+          maxProperties: 64
+          additionalProperties:
+            type: string
+          description: Optional custom participant attributes forwarded to LiveKit (same validation rules as `CreateTokenRequest.attributes`)
+        previous_token:
+          type: string
+          format: password
+          writeOnly: true
+          description: Optional previously issued join JWT bound to the same `identity` and channel room (never logged, audited, or echoed)
+
     JoinTokenResponse:
       type: object
       additionalProperties: false
@@ -3122,6 +3270,8 @@ components:
         - e2ee_enabled
         - e2ee_mode
         - expires_at
+        - token_ttl_seconds
+        - server_time
       properties:
         url:
           type: string
@@ -3149,6 +3299,14 @@ components:
         expires_at:
           type: string
           format: date-time
+        token_ttl_seconds:
+          type: integer
+          minimum: 1
+          description: Configured validity duration of the minted JWT in seconds.
+        server_time:
+          type: string
+          format: date-time
+          description: Control-plane UTC timestamp when the token was minted, enabling clients to compensate for local clock skew when scheduling refreshes.
 
     PresenceParticipant:
       type: object
@@ -3331,6 +3489,12 @@ components:
           type: string
         message:
           type: string
+        room_name:
+          type: string
+          description: Optional LiveKit room name associated with the error (for example `identity_in_use`).
+        hint:
+          type: string
+          description: Optional actionable recovery hint for clients (for example `identity_in_use`).
 
     ErrorResponse:
       type: object
@@ -3516,6 +3680,8 @@ components:
           $ref: "#/components/schemas/AdminStringField"
         token_ttl_seconds:
           $ref: "#/components/schemas/AdminIntField"
+        identity_conflict_policy:
+          $ref: "#/components/schemas/AdminStringField"
         shutdown_timeout_seconds:
           $ref: "#/components/schemas/AdminIntField"
         livekit_url:

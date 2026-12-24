@@ -70,6 +70,7 @@ struct FfiStateSnapshot {
     deafened: bool,
     transmitting: bool,
     ptt_active: bool,
+    local_audio_level: f32,
     vad_config: VadConfig,
     audio_profile: AudioProfile,
     e2ee: E2eeKeyStatus,
@@ -154,6 +155,8 @@ impl VoiceSession {
 
     fn snapshot(&self) -> FfiStateSnapshot {
         let options = self.transport.media_options();
+        let state = self.transport.state();
+        let participants = self.transport.participants();
         #[cfg(feature = "livekit")]
         let transmitting = self.transport.is_transmitting();
         #[cfg(not(feature = "livekit"))]
@@ -162,22 +165,34 @@ impl VoiceSession {
         let e2ee = self.transport.e2ee_status();
         #[cfg(not(feature = "livekit"))]
         let e2ee = self.e2ee.status();
+        #[cfg(feature = "livekit")]
+        let local_audio_level = self.transport.local_audio_level();
+        #[cfg(not(feature = "livekit"))]
+        let local_audio_level = crate::compute_local_audio_level(
+            &participants,
+            self.active_identity.as_deref(),
+            transmitting,
+            options.muted,
+            options.deafened,
+            matches!(state, VoiceConnectionState::Connected),
+        );
 
         FfiStateSnapshot {
             backend: self.backend,
             version: env!("CARGO_PKG_VERSION"),
-            state: self.transport.state(),
+            state,
             muted: options.muted,
             deafened: options.deafened,
             transmitting,
             ptt_active: self.ptt_active,
+            local_audio_level,
             vad_config: self.vad_config,
             audio_profile: options.audio_profile,
             e2ee,
             room_name: self.active_room.clone(),
             channel_id: self.active_channel_id.clone(),
             identity: self.active_identity.clone(),
-            participants: self.transport.participants(),
+            participants,
             qos: self.transport.qos_stats(),
             last_error: self.last_error.clone(),
         }
@@ -623,8 +638,8 @@ pub unsafe extern "C" fn mumbo_voice_state_json(handle: *mut MumboVoiceHandle) -
 }
 
 /// Frees a string returned by [`mumbo_voice_state_json`], [`mumbo_voice_qos_json`],
-/// [`mumbo_voice_poll_channel_switch_json`], or `out_ack_json` from
-/// [`mumbo_voice_handle_channel_switch_rpc`]. Safe to call with NULL.
+/// [`mumbo_voice_list_audio_devices_json`], [`mumbo_voice_poll_channel_switch_json`],
+/// or `out_ack_json` from [`mumbo_voice_handle_channel_switch_rpc`]. Safe to call with NULL.
 ///
 /// # Safety
 ///
@@ -850,6 +865,130 @@ pub unsafe extern "C" fn mumbo_voice_clear_e2ee_keys(handle: *mut MumboVoiceHand
         session.e2ee.clear_and_zeroize();
         session.last_error = None;
         MUMBO_VOICE_OK
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Returns a heap-allocated NUL-terminated JSON snapshot of available audio
+/// input/output devices and currently selected device IDs (`AudioDeviceList`).
+/// Caller must release the returned pointer with [`mumbo_voice_free_string`].
+/// Returns NULL if `handle` is NULL or serialization fails.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_list_audio_devices_json(
+    handle: *mut MumboVoiceHandle,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return ptr::null_mut(),
+        };
+        let devices = session.transport.list_audio_devices();
+        let Ok(json) = serde_json::to_string(&devices) else {
+            return ptr::null_mut();
+        };
+        CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut())
+    }));
+    result.unwrap_or(ptr::null_mut())
+}
+
+/// Selects the preferred audio input (microphone) device by UTF-8 device ID.
+/// Passing NULL or an empty string resets to the system default device.
+/// Returns `0` on success, `MUMBO_VOICE_ERR_NULL` if `handle` is NULL,
+/// `MUMBO_VOICE_ERR_UTF8` on invalid UTF-8, or `MUMBO_VOICE_ERR_TRANSPORT` on error.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+/// `device_id` must be NULL or a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_set_input_device(
+    handle: *mut MumboVoiceHandle,
+    device_id: *const c_char,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        let parsed_id = if device_id.is_null() {
+            None
+        } else {
+            // SAFETY: `device_id` is non-null and caller guarantees NUL-termination.
+            match unsafe { CStr::from_ptr(device_id) }.to_str() {
+                Ok(s) => Some(s),
+                Err(_) => return MUMBO_VOICE_ERR_UTF8,
+            }
+        };
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        match session.transport.set_input_device(parsed_id) {
+            Ok(()) => {
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Selects the preferred audio output (speaker/headset) device by UTF-8 device ID.
+/// Passing NULL or an empty string resets to the system default device.
+/// Returns `0` on success, `MUMBO_VOICE_ERR_NULL` if `handle` is NULL,
+/// `MUMBO_VOICE_ERR_UTF8` on invalid UTF-8, or `MUMBO_VOICE_ERR_TRANSPORT` on error.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+/// `device_id` must be NULL or a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_set_output_device(
+    handle: *mut MumboVoiceHandle,
+    device_id: *const c_char,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        let parsed_id = if device_id.is_null() {
+            None
+        } else {
+            // SAFETY: `device_id` is non-null and caller guarantees NUL-termination.
+            match unsafe { CStr::from_ptr(device_id) }.to_str() {
+                Ok(s) => Some(s),
+                Err(_) => return MUMBO_VOICE_ERR_UTF8,
+            }
+        };
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        match session.transport.set_output_device(parsed_id) {
+            Ok(()) => {
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
     }));
     result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
 }
@@ -1122,6 +1261,15 @@ mod tests {
             );
             assert!(mumbo_voice_state_json(ptr::null_mut()).is_null());
             assert!(mumbo_voice_qos_json(ptr::null_mut()).is_null());
+            assert!(mumbo_voice_list_audio_devices_json(ptr::null_mut()).is_null());
+            assert_eq!(
+                mumbo_voice_set_input_device(ptr::null_mut(), ptr::null()),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_set_output_device(ptr::null_mut(), ptr::null()),
+                MUMBO_VOICE_ERR_NULL
+            );
             assert!(mumbo_voice_poll_channel_switch_json(ptr::null_mut()).is_null());
             assert_eq!(
                 mumbo_voice_set_e2ee_key(ptr::null_mut(), ptr::null(), 0, ptr::null(), 0, 0),
@@ -1191,6 +1339,82 @@ mod tests {
 
     #[cfg(not(feature = "livekit"))]
     #[test]
+    fn ffi_audio_device_enumeration_switching_and_validation() {
+        let handle = mumbo_voice_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            let devices = read_and_free(mumbo_voice_list_audio_devices_json(handle));
+            let input_id = devices["inputs"][0]["id"]
+                .as_str()
+                .expect("default mock input")
+                .to_owned();
+            let output_id = devices["outputs"][0]["id"]
+                .as_str()
+                .expect("default mock output")
+                .to_owned();
+            assert!(devices["selected_input_id"].is_null());
+            assert!(devices["selected_output_id"].is_null());
+
+            // Invalid UTF-8 fails closed without poisoning session state.
+            let bad_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
+            assert_eq!(
+                mumbo_voice_set_input_device(handle, bad_utf8.as_ptr().cast::<c_char>()),
+                MUMBO_VOICE_ERR_UTF8
+            );
+            assert_eq!(
+                mumbo_voice_set_output_device(handle, bad_utf8.as_ptr().cast::<c_char>()),
+                MUMBO_VOICE_ERR_UTF8
+            );
+
+            // Missing device returns MUMBO_VOICE_ERR_TRANSPORT and sets last_error.
+            let missing = CString::new("nonexistent-device").unwrap();
+            assert_eq!(
+                mumbo_voice_set_input_device(handle, missing.as_ptr()),
+                MUMBO_VOICE_ERR_TRANSPORT
+            );
+            assert_eq!(
+                mumbo_voice_set_output_device(handle, missing.as_ptr()),
+                MUMBO_VOICE_ERR_TRANSPORT
+            );
+            let err_state = read_and_free(mumbo_voice_state_json(handle));
+            assert!(err_state["last_error"].as_str().is_some());
+
+            // Select valid mock input/output devices.
+            let in_cstr = CString::new(input_id.as_str()).unwrap();
+            let out_cstr = CString::new(output_id.as_str()).unwrap();
+            assert_eq!(
+                mumbo_voice_set_input_device(handle, in_cstr.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            assert_eq!(
+                mumbo_voice_set_output_device(handle, out_cstr.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            let updated = read_and_free(mumbo_voice_list_audio_devices_json(handle));
+            assert_eq!(updated["selected_input_id"], input_id);
+            assert_eq!(updated["selected_output_id"], output_id);
+
+            // NULL and empty string reset to OS default.
+            assert_eq!(
+                mumbo_voice_set_input_device(handle, ptr::null()),
+                MUMBO_VOICE_OK
+            );
+            let empty = CString::new("").unwrap();
+            assert_eq!(
+                mumbo_voice_set_output_device(handle, empty.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            let reset = read_and_free(mumbo_voice_list_audio_devices_json(handle));
+            assert!(reset["selected_input_id"].is_null());
+            assert!(reset["selected_output_id"].is_null());
+
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[cfg(not(feature = "livekit"))]
+    #[test]
     fn ffi_full_roundtrip_connect_media_transmit_and_disconnect() {
         let handle = mumbo_voice_create();
         assert!(!handle.is_null());
@@ -1230,6 +1454,8 @@ mod tests {
             assert_eq!(state["transmitting"], true);
             assert_eq!(state["muted"], false);
             assert_eq!(state["deafened"], false);
+            assert_eq!(state["local_audio_level"], 0.0);
+            assert!(state["participants"][0]["audio_level"].is_number());
             assert_eq!(state["room_name"], "mumbo-general");
             assert_eq!(state["identity"], "alice");
             assert_eq!(state["version"], env!("CARGO_PKG_VERSION"));
@@ -1240,6 +1466,7 @@ mod tests {
             let state = read_and_free(mumbo_voice_state_json(handle));
             assert_eq!(state["muted"], true);
             assert_eq!(state["transmitting"], false);
+            assert_eq!(state["local_audio_level"], 0.0);
 
             // Deafening implies muted.
             assert_eq!(mumbo_voice_set_muted(handle, false), MUMBO_VOICE_OK);
@@ -1294,6 +1521,7 @@ mod tests {
             assert_eq!(state["state"], "Disconnected");
             assert_eq!(state["transmitting"], false);
             assert_eq!(state["ptt_active"], false);
+            assert_eq!(state["local_audio_level"], 0.0);
             assert!(state["room_name"].is_null());
 
             mumbo_voice_destroy(handle);
@@ -1560,6 +1788,7 @@ mod tests {
             assert_eq!(state["backend"], "livekit");
             assert_eq!(state["state"], "Disconnected");
             assert_eq!(state["transmitting"], false);
+            assert_eq!(state["local_audio_level"], 0.0);
 
             assert_eq!(mumbo_voice_disconnect(handle), MUMBO_VOICE_ERR_TRANSPORT);
             assert_eq!(

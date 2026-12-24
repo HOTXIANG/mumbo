@@ -14,7 +14,12 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     public const string NativeBackendName = "mumbo-voice-native";
     public const string FallbackBackendName = "mock-fallback";
 
-    internal static readonly TimeSpan DefaultPollInterval = TimeSpan.FromMilliseconds(250);
+    /// <summary>
+    /// Target 25 FPS (40ms) polling cadence for responsive PCM audio metering and speaking indicators.
+    /// </summary>
+    internal static readonly TimeSpan DefaultPollInterval = TimeSpan.FromMilliseconds(40);
+
+    private const float AudioLevelEpsilon = 0.005f;
 
     private static readonly AsyncLocal<bool> InPollCallback = new();
 
@@ -23,6 +28,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private readonly Func<nint, string, int> _connectNative;
     private readonly Func<nint, int> _disconnectNative;
     private readonly Action<nint> _destroyNative;
+    private readonly Func<nint, string?> _listAudioDevicesNative;
+    private readonly Func<nint, string?, int> _setInputDeviceNative;
+    private readonly Func<nint, string?, int> _setOutputDeviceNative;
     private readonly Func<string?>? _stateJsonProvider;
     private readonly Func<JoinTokenResponse, int>? _connectHandler;
     private readonly Func<int>? _disconnectHandler;
@@ -32,6 +40,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private readonly TimeSpan _pollInterval;
 
     private IReadOnlyList<ParticipantState> _nativeParticipants = [];
+    private string? _lastSnapshotJson;
+    private float _localAudioLevel;
     private CancellationTokenSource? _pollCts;
     private Task? _pollTask;
     private nint _handle;
@@ -40,6 +50,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private string? _activeChannelId;
     private string? _activeRoomName;
     private string? _localIdentity;
+    private string? _selectedInputDeviceId;
+    private string? _selectedOutputDeviceId;
     private bool _isMuted;
     private bool _isDeafened;
     private bool _isTransmitting;
@@ -50,6 +62,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _connectNative = MumboVoiceNative.Connect;
         _disconnectNative = MumboVoiceNative.Disconnect;
         _destroyNative = MumboVoiceNative.DestroyHandle;
+        _listAudioDevicesNative = MumboVoiceNative.ListAudioDevicesJson;
+        _setInputDeviceNative = MumboVoiceNative.SetInputDevice;
+        _setOutputDeviceNative = MumboVoiceNative.SetOutputDevice;
         _pollInterval = DefaultPollInterval;
     }
 
@@ -58,12 +73,18 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         Func<nint, string, int> connectNative,
         Func<nint, int> disconnectNative,
         Action<nint> destroyNative,
-        Func<string?>? stateJsonProvider = null)
+        Func<string?>? stateJsonProvider = null,
+        Func<nint, string?>? listAudioDevicesNative = null,
+        Func<nint, string?, int>? setInputDeviceNative = null,
+        Func<nint, string?, int>? setOutputDeviceNative = null)
     {
         _handle = handle;
         _connectNative = connectNative ?? throw new ArgumentNullException(nameof(connectNative));
         _disconnectNative = disconnectNative ?? throw new ArgumentNullException(nameof(disconnectNative));
         _destroyNative = destroyNative ?? throw new ArgumentNullException(nameof(destroyNative));
+        _listAudioDevicesNative = listAudioDevicesNative ?? (_ => null);
+        _setInputDeviceNative = setInputDeviceNative ?? ((_, _) => 0);
+        _setOutputDeviceNative = setOutputDeviceNative ?? ((_, _) => 0);
         _stateJsonProvider = stateJsonProvider ?? (() => null);
         _pollInterval = DefaultPollInterval;
     }
@@ -74,6 +95,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _connectNative = MumboVoiceNative.Connect;
         _disconnectNative = MumboVoiceNative.Disconnect;
         _destroyNative = MumboVoiceNative.DestroyHandle;
+        _listAudioDevicesNative = _ => null;
+        _setInputDeviceNative = (_, _) => 0;
+        _setOutputDeviceNative = (_, _) => 0;
         _pollInterval = DefaultPollInterval;
         _fallback.StateChanged += OnFallbackStateChanged;
     }
@@ -85,11 +109,17 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         Func<int>? disconnectHandler = null,
         Func<bool, int>? setMutedHandler = null,
         Func<bool, int>? setDeafenedHandler = null,
-        Func<bool, int>? setTransmittingHandler = null)
+        Func<bool, int>? setTransmittingHandler = null,
+        Func<nint, string?>? listAudioDevicesNative = null,
+        Func<nint, string?, int>? setInputDeviceNative = null,
+        Func<nint, string?, int>? setOutputDeviceNative = null)
     {
         _connectNative = MumboVoiceNative.Connect;
         _disconnectNative = MumboVoiceNative.Disconnect;
         _destroyNative = MumboVoiceNative.DestroyHandle;
+        _listAudioDevicesNative = listAudioDevicesNative ?? (_ => null);
+        _setInputDeviceNative = setInputDeviceNative ?? ((_, _) => 0);
+        _setOutputDeviceNative = setOutputDeviceNative ?? ((_, _) => 0);
         _stateJsonProvider = stateJsonProvider ?? throw new ArgumentNullException(nameof(stateJsonProvider));
         TimeSpan resolvedInterval = pollInterval ?? DefaultPollInterval;
         if (resolvedInterval <= TimeSpan.Zero)
@@ -215,6 +245,60 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         }
     }
 
+    public float LocalAudioLevel
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                ParticipantState? local = _fallback.Participants.FirstOrDefault(p => p.IsLocal);
+                return _fallback.ConnectionState == VoiceConnectionState.Disconnected
+                    || _fallback.IsMuted
+                    || _fallback.IsDeafened
+                    || !_fallback.IsTransmitting
+                    ? 0f
+                    : SanitizeAudioLevel(local?.AudioLevel ?? 0f);
+            }
+
+            lock (_sync)
+            {
+                return _localAudioLevel;
+            }
+        }
+    }
+
+    public string? SelectedInputDeviceId
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.SelectedInputDeviceId;
+            }
+
+            lock (_sync)
+            {
+                return _selectedInputDeviceId;
+            }
+        }
+    }
+
+    public string? SelectedOutputDeviceId
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.SelectedOutputDeviceId;
+            }
+
+            lock (_sync)
+            {
+                return _selectedOutputDeviceId;
+            }
+        }
+    }
+
     public IReadOnlyList<ParticipantState> Participants
     {
         get
@@ -294,6 +378,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                     _activeRoomName = null;
                     _localIdentity = null;
                     _isTransmitting = false;
+                    _localAudioLevel = 0f;
+                    _lastSnapshotJson = null;
                     _nativeParticipants = [];
                     disconnectedPrevious = true;
                 }
@@ -385,6 +471,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             _activeRoomName = null;
             _localIdentity = null;
             _isTransmitting = false;
+            _localAudioLevel = 0f;
+            _lastSnapshotJson = null;
             _nativeParticipants = [];
         }
 
@@ -417,8 +505,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             if (muted)
             {
                 _isTransmitting = false;
+                _localAudioLevel = 0f;
             }
 
+            _lastSnapshotJson = null;
             UpdateLocalParticipantLocked();
         }
 
@@ -452,8 +542,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             {
                 _isMuted = true;
                 _isTransmitting = false;
+                _localAudioLevel = 0f;
             }
 
+            _lastSnapshotJson = null;
             UpdateLocalParticipantLocked();
         }
 
@@ -488,11 +580,177 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             }
 
             _isTransmitting = effective;
+            if (!effective)
+            {
+                _localAudioLevel = 0f;
+            }
+
+            _lastSnapshotJson = null;
             UpdateLocalParticipantLocked();
         }
 
         RaiseStateChanged();
         return Task.CompletedTask;
+    }
+
+    public AudioDeviceList ListAudioDevices()
+    {
+        if (_fallback is not null)
+        {
+            return _fallback.ListAudioDevices();
+        }
+
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return AudioDeviceList.Empty;
+            }
+
+            string? json = _listAudioDevicesNative(_handle);
+            if (!TryParseAudioDeviceList(json, out AudioDeviceList list))
+            {
+                return new AudioDeviceList(
+                    Inputs: [],
+                    Outputs: [],
+                    SelectedInputId: _selectedInputDeviceId,
+                    SelectedOutputId: _selectedOutputDeviceId);
+            }
+
+            _selectedInputDeviceId = list.SelectedInputId;
+            _selectedOutputDeviceId = list.SelectedOutputId;
+            return list;
+        }
+    }
+
+    public Task SetInputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            return _fallback.SetInputDeviceAsync(deviceId, cancellationToken);
+        }
+
+        string? normalized = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId.Trim();
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            int code = _setInputDeviceNative(_handle, normalized);
+            if (code != 0)
+            {
+                throw new InvalidOperationException($"mumbo_voice_set_input_device failed with code {code}.");
+            }
+
+            _selectedInputDeviceId = normalized;
+        }
+
+        RaiseStateChanged();
+        return Task.CompletedTask;
+    }
+
+    public Task SetOutputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            return _fallback.SetOutputDeviceAsync(deviceId, cancellationToken);
+        }
+
+        string? normalized = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId.Trim();
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            int code = _setOutputDeviceNative(_handle, normalized);
+            if (code != 0)
+            {
+                throw new InvalidOperationException($"mumbo_voice_set_output_device failed with code {code}.");
+            }
+
+            _selectedOutputDeviceId = normalized;
+        }
+
+        RaiseStateChanged();
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Parses a JSON payload produced by <c>mumbo_voice_list_audio_devices_json</c>
+    /// without throwing on malformed or partial input.
+    /// </summary>
+    internal static bool TryParseAudioDeviceList(string? json, out AudioDeviceList list)
+    {
+        list = AudioDeviceList.Empty;
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return false;
+        }
+
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(json);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        using (document)
+        {
+            JsonElement root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            IReadOnlyList<AudioDeviceInfo> inputs = ReadAudioDeviceArray(root, "inputs", "input");
+            IReadOnlyList<AudioDeviceInfo> outputs = ReadAudioDeviceArray(root, "outputs", "output");
+            string? selectedInput = ReadOptionalString(root, "selected_input_id");
+            string? selectedOutput = ReadOptionalString(root, "selected_output_id");
+            list = new AudioDeviceList(inputs, outputs, selectedInput, selectedOutput);
+            return true;
+        }
+    }
+
+    private static IReadOnlyList<AudioDeviceInfo> ReadAudioDeviceArray(
+        JsonElement root,
+        string propertyName,
+        string defaultKind)
+    {
+        if (!root.TryGetProperty(propertyName, out JsonElement array) || array.ValueKind != JsonValueKind.Array)
+        {
+            return [];
+        }
+
+        var devices = new List<AudioDeviceInfo>();
+        foreach (JsonElement item in array.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            string? id = ReadOptionalString(item, "id");
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                continue;
+            }
+
+            string? rawName = ReadOptionalString(item, "name");
+            string name = string.IsNullOrWhiteSpace(rawName) ? id : rawName;
+            string kind = ReadOptionalString(item, "kind") ?? defaultKind;
+            int index = item.TryGetProperty("index", out JsonElement idxEl) && idxEl.TryGetInt32(out int parsedIdx)
+                ? parsedIdx
+                : devices.Count;
+            bool isDefault = ReadOptionalBool(item, "is_default");
+            devices.Add(new AudioDeviceInfo(id, name, kind, index, isDefault));
+        }
+
+        return devices.AsReadOnly();
     }
 
     /// <summary>
@@ -594,6 +852,13 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             bool muted = ReadOptionalBool(root, "muted");
             bool deafened = ReadOptionalBool(root, "deafened");
             bool transmitting = ReadOptionalBool(root, "transmitting");
+            float rawLocalAudioLevel = ReadOptionalFloat(root, "local_audio_level");
+            float localAudioLevel = connectionState == VoiceConnectionState.Disconnected
+                || muted
+                || deafened
+                || !transmitting
+                ? 0f
+                : rawLocalAudioLevel;
             string? localIdentity = !string.IsNullOrWhiteSpace(snapshotIdentity)
                 ? snapshotIdentity
                 : fallbackLocalIdentity;
@@ -626,8 +891,22 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                     bool isDeafened = ReadOptionalBool(item, "is_deafened");
                     bool isLocal = !string.IsNullOrWhiteSpace(localIdentity)
                         && string.Equals(identity, localIdentity, StringComparison.Ordinal);
-                    bool isSpeaking = ReadOptionalBool(item, "is_speaking")
-                        || (isLocal && transmitting && !isMuted && !isDeafened);
+                    float audioLevel = ReadOptionalFloat(item, "audio_level");
+                    bool isSpeaking;
+                    if (isLocal && (muted || deafened || isMuted || isDeafened))
+                    {
+                        audioLevel = 0f;
+                        isSpeaking = false;
+                    }
+                    else
+                    {
+                        isSpeaking = ReadOptionalBool(item, "is_speaking")
+                            || (isLocal && transmitting && !isMuted && !isDeafened);
+                        if (isLocal && !transmitting && !ReadOptionalBool(item, "is_speaking"))
+                        {
+                            audioLevel = 0f;
+                        }
+                    }
 
                     participantsByIdentity[identity] = new ParticipantState(
                         Identity: identity,
@@ -635,7 +914,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                         IsSpeaking: isSpeaking,
                         IsMuted: isMuted,
                         IsDeafened: isDeafened,
-                        IsLocal: isLocal);
+                        IsLocal: isLocal,
+                        AudioLevel: audioLevel);
                 }
             }
 
@@ -652,7 +932,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 Muted: muted,
                 Deafened: deafened,
                 Transmitting: transmitting,
-                Participants: sorted);
+                Participants: sorted,
+                LocalAudioLevel: localAudioLevel);
             return true;
         }
     }
@@ -687,6 +968,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 _activeRoomName = null;
                 _localIdentity = null;
                 _isTransmitting = false;
+                _localAudioLevel = 0f;
+                _lastSnapshotJson = null;
                 _nativeParticipants = [];
             }
         }
@@ -729,11 +1012,24 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         shouldStopPolling = false;
 
         string? json = ReadNativeStateJsonLocked();
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return;
+        }
+
+        // Fast path: skip JSON parsing, sorting, and UI notifications when native state is unchanged.
+        if (string.Equals(json, _lastSnapshotJson, StringComparison.Ordinal))
+        {
+            return;
+        }
+
         if (!TryParseStateSnapshot(json, _localIdentity, out NativeVoiceStateSnapshot? snapshot)
             || snapshot is null)
         {
             return;
         }
+
+        _lastSnapshotJson = json;
 
         if (snapshot.ConnectionState == VoiceConnectionState.Disconnected)
         {
@@ -747,12 +1043,14 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 || _activeRoomName is not null
                 || _localIdentity is not null
                 || _isTransmitting
+                || _localAudioLevel != 0f
                 || _nativeParticipants.Count > 0;
             _connectionState = VoiceConnectionState.Disconnected;
             _activeChannelId = null;
             _activeRoomName = null;
             _localIdentity = null;
             _isTransmitting = false;
+            _localAudioLevel = 0f;
             _nativeParticipants = [];
             shouldStopPolling = true;
             return;
@@ -775,6 +1073,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             || _isMuted != snapshot.Muted
             || _isDeafened != snapshot.Deafened
             || _isTransmitting != snapshot.Transmitting
+            || !AudioLevelsEqual(_localAudioLevel, snapshot.LocalAudioLevel)
             || !ParticipantsEqual(_nativeParticipants, snapshot.Participants))
         {
             _connectionState = snapshot.ConnectionState;
@@ -784,6 +1083,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             _isMuted = snapshot.Muted;
             _isDeafened = snapshot.Deafened;
             _isTransmitting = snapshot.Transmitting;
+            _localAudioLevel = snapshot.LocalAudioLevel;
             _nativeParticipants = snapshot.Participants;
             changed = true;
         }
@@ -984,6 +1284,31 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private static bool ReadOptionalBool(JsonElement obj, string propertyName) =>
         obj.TryGetProperty(propertyName, out JsonElement element) && element.ValueKind == JsonValueKind.True;
 
+    private static float ReadOptionalFloat(JsonElement obj, string propertyName)
+    {
+        if (!obj.TryGetProperty(propertyName, out JsonElement element)
+            || element.ValueKind != JsonValueKind.Number
+            || !element.TryGetSingle(out float value))
+        {
+            return 0f;
+        }
+
+        return SanitizeAudioLevel(value);
+    }
+
+    private static float SanitizeAudioLevel(float value) =>
+        float.IsFinite(value) ? Math.Clamp(value, 0f, 1f) : 0f;
+
+    private static bool AudioLevelsEqual(float left, float right)
+    {
+        if (left == 0f || right == 0f)
+        {
+            return left == right;
+        }
+
+        return MathF.Abs(left - right) <= AudioLevelEpsilon;
+    }
+
     private static bool ParticipantsEqual(
         IReadOnlyList<ParticipantState> left,
         IReadOnlyList<ParticipantState> right)
@@ -995,7 +1320,15 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
 
         for (int i = 0; i < left.Count; i++)
         {
-            if (left[i] != right[i])
+            ParticipantState a = left[i];
+            ParticipantState b = right[i];
+            if (!string.Equals(a.Identity, b.Identity, StringComparison.Ordinal)
+                || !string.Equals(a.DisplayName, b.DisplayName, StringComparison.Ordinal)
+                || a.IsSpeaking != b.IsSpeaking
+                || a.IsMuted != b.IsMuted
+                || a.IsDeafened != b.IsDeafened
+                || a.IsLocal != b.IsLocal
+                || !AudioLevelsEqual(a.AudioLevel, b.AudioLevel))
             {
                 return false;
             }
@@ -1010,12 +1343,14 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         for (int i = 0; i < _nativeParticipants.Count; i++)
         {
             ParticipantState current = _nativeParticipants[i];
+            bool canSpeak = _isTransmitting && !_isMuted && !_isDeafened;
             updated[i] = current.IsLocal
                 ? current with
                 {
                     IsMuted = _isMuted,
                     IsDeafened = _isDeafened,
-                    IsSpeaking = _isTransmitting && !_isMuted,
+                    IsSpeaking = canSpeak,
+                    AudioLevel = canSpeak ? current.AudioLevel : 0f,
                 }
                 : current;
         }
@@ -1062,5 +1397,6 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         bool Muted,
         bool Deafened,
         bool Transmitting,
-        IReadOnlyList<ParticipantState> Participants);
+        IReadOnlyList<ParticipantState> Participants,
+        float LocalAudioLevel = 0f);
 }

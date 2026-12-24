@@ -52,6 +52,22 @@ public sealed partial class MainWindow : Window
     private readonly MumboSessionStore _session;
     private readonly Win32HotKeyService _hotKeyService = new();
     private readonly HashSet<string> _collapsedChannelIds = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string ChannelId, string Identity), ParticipantRowVisual> _participantVisuals = new();
+    private string _lastChannelListSignature = string.Empty;
+    private float _lastMainMeterLevel = -1f;
+    private float _lastMainMeterLower = -1f;
+    private float _lastMainMeterUpper = -1f;
+    private double _lastMainMeterWidth = -1d;
+    private bool? _lastVadMicHardMuted;
+    private bool? _lastVadMicTransmitting;
+    private float _lastCompactMeterLevel = -1f;
+    private float _lastCompactMeterLower = -1f;
+    private float _lastCompactMeterUpper = -1f;
+    private double _lastCompactMeterWidth = -1d;
+    private int _uiUpdatePending;
+    private int _needsFullUiUpdate;
+    private int _needsChatUpdate;
+    private bool _isUpdatingAudioDevicePickers;
     private int _openParticipantFlyoutCount;
     private bool _pendingChannelListRebuild;
     private bool _isDialogOpen;
@@ -78,6 +94,19 @@ public sealed partial class MainWindow : Window
         _session.PropertyChanged += OnSessionPropertyChanged;
         Closed += MainWindow_Closed;
         UpdateUi();
+        _ = RestoreAudioDevicePreferencesSafeAsync();
+    }
+
+    private async Task RestoreAudioDevicePreferencesSafeAsync()
+    {
+        try
+        {
+            await _session.RestoreAudioDevicePreferencesAsync();
+        }
+        catch (Exception ex)
+        {
+            DispatcherQueue?.TryEnqueue(() => ShowErrorBar("Audio device restore failed", ex.Message));
+        }
     }
 
     private static SolidColorBrush BrushFromArgb(byte a, byte r, byte g, byte b) =>
@@ -115,6 +144,7 @@ public sealed partial class MainWindow : Window
         _isClosed = true;
         _openParticipantFlyoutCount = 0;
         _pendingChannelListRebuild = false;
+        _participantVisuals.Clear();
         _session.PropertyChanged -= OnSessionPropertyChanged;
         Activated -= MainWindow_Activated;
         PttButton.PointerCaptureLost -= PttButton_PointerEnded;
@@ -174,29 +204,58 @@ public sealed partial class MainWindow : Window
 
     private void OnSessionPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        DispatcherQueue?.TryEnqueue(() =>
+        if (_isClosed)
         {
+            return;
+        }
+
+        if (e.PropertyName is nameof(MumboSessionStore.LocalAudioLevel)
+            or nameof(MumboSessionStore.VadLowerThreshold)
+            or nameof(MumboSessionStore.VadUpperThreshold))
+        {
+            // Fast-path meter update only; coalesced below.
+        }
+        else if (e.PropertyName == "ChatMessages")
+        {
+            Interlocked.Exchange(ref _needsChatUpdate, 1);
+        }
+        else
+        {
+            Interlocked.Exchange(ref _needsFullUiUpdate, 1);
+        }
+
+        if (Interlocked.Exchange(ref _uiUpdatePending, 1) != 0)
+        {
+            return;
+        }
+
+        DispatcherQueue? queue = DispatcherQueue;
+        if (queue is null || !queue.TryEnqueue(() =>
+        {
+            Interlocked.Exchange(ref _uiUpdatePending, 0);
             if (_isClosed)
             {
                 return;
             }
 
-            if (e.PropertyName is nameof(MumboSessionStore.LocalAudioLevel)
-                or nameof(MumboSessionStore.VadLowerThreshold)
-                or nameof(MumboSessionStore.VadUpperThreshold))
+            bool fullUpdate = Interlocked.Exchange(ref _needsFullUiUpdate, 0) != 0;
+            bool chatUpdate = Interlocked.Exchange(ref _needsChatUpdate, 0) != 0;
+            if (fullUpdate)
+            {
+                UpdateUi();
+            }
+            else
             {
                 UpdateVadMeters();
-                return;
+                if (chatUpdate)
+                {
+                    UpdateChatFeed();
+                }
             }
-
-            if (e.PropertyName == "ChatMessages")
-            {
-                UpdateChatFeed();
-                return;
-            }
-
-            UpdateUi();
-        });
+        }))
+        {
+            Interlocked.Exchange(ref _uiUpdatePending, 0);
+        }
     }
 
     private void UpdateUi()
@@ -214,10 +273,11 @@ public sealed partial class MainWindow : Window
         if (_openParticipantFlyoutCount > 0)
         {
             _pendingChannelListRebuild = true;
+            UpdateParticipantSpeakingVisualsInPlace();
         }
         else
         {
-            RebuildChannelCards();
+            UpdateChannelCardsOrSpeakingInPlace();
         }
 
         UpdateSelectedChannelHeader();
@@ -330,8 +390,110 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void UpdateChannelCardsOrSpeakingInPlace()
+    {
+        string signature = BuildChannelListSignature();
+        if (string.Equals(signature, _lastChannelListSignature, StringComparison.Ordinal))
+        {
+            UpdateParticipantSpeakingVisualsInPlace();
+            return;
+        }
+
+        _lastChannelListSignature = signature;
+        RebuildChannelCards();
+    }
+
+    private string BuildChannelListSignature()
+    {
+        var sb = new System.Text.StringBuilder(256);
+        sb.Append(_session.ActiveChannelId ?? string.Empty).Append('|')
+            .Append(_session.SelectedChannelId ?? string.Empty).Append('|');
+        foreach (ChannelNode root in _session.ChannelTree)
+        {
+            AppendNodeSignature(root, depth: 0, sb);
+        }
+
+        return sb.ToString();
+    }
+
+    private void AppendNodeSignature(ChannelNode node, int depth, System.Text.StringBuilder sb)
+    {
+        Channel ch = node.Channel;
+        bool collapsed = _collapsedChannelIds.Contains(ch.Id);
+        sb.Append("C:").Append(depth).Append(':').Append(ch.Id).Append(':')
+            .Append(ch.Name).Append(':').Append(ch.MaxUsers).Append(':')
+            .Append(ch.E2eeEnabled ? '1' : '0').Append(ch.AllowScreenShare ? '1' : '0')
+            .Append(ch.AllowVideo ? '1' : '0').Append(collapsed ? '1' : '0').Append(';');
+
+        IReadOnlyList<ParticipantState> participants = _session.GetParticipantsForChannel(ch.Id);
+        foreach (ParticipantState p in participants)
+        {
+            sb.Append("P:").Append(p.Identity).Append(':').Append(p.DisplayName).Append(':')
+                .Append(p.IsLocal ? '1' : '0')
+                .Append(p.IsMuted ? '1' : '0')
+                .Append(p.IsDeafened ? '1' : '0')
+                .Append(p.IsServerMuted ? '1' : '0')
+                .Append(p.IsServerDeafened ? '1' : '0')
+                .Append(p.IsLocalMuted ? '1' : '0')
+                .Append(':').Append((int)Math.Round(p.LocalVolume * 100.0)).Append(';');
+        }
+
+        if (!collapsed)
+        {
+            foreach (ChannelNode child in node.Children)
+            {
+                AppendNodeSignature(child, depth + 1, sb);
+            }
+        }
+    }
+
+    private void UpdateParticipantSpeakingVisualsInPlace()
+    {
+        foreach (((string channelId, string identity), ParticipantRowVisual visual) in _participantVisuals)
+        {
+            ParticipantState? participant = _session.GetParticipantsForChannel(channelId)
+                .FirstOrDefault(p => string.Equals(p.Identity, identity, StringComparison.Ordinal));
+            if (participant is null)
+            {
+                continue;
+            }
+
+            bool speaking = IsEffectivelySpeaking(participant);
+            if (visual.LastSpeaking == speaking)
+            {
+                continue;
+            }
+
+            visual.LastSpeaking = speaking;
+            ApplyParticipantSpeakingStyle(visual, participant, speaking);
+        }
+    }
+
+    private static bool IsEffectivelySpeaking(ParticipantState participant) =>
+        participant.IsSpeaking
+        && !participant.IsMuted
+        && !participant.IsServerMuted
+        && !participant.IsServerDeafened;
+
+    private static void ApplyParticipantSpeakingStyle(
+        ParticipantRowVisual visual,
+        ParticipantState participant,
+        bool speaking)
+    {
+        visual.RowBorder.Background = speaking ? BrushFromArgb(0x20, 0x22, 0xC5, 0x5E) : BrushTransparent;
+        visual.RowBorder.BorderBrush = speaking ? BrushFromArgb(0x66, 0x22, 0xC5, 0x5E) : BrushTransparent;
+        visual.Avatar.BorderBrush = speaking ? BrushGreen : BrushSubtleBorder;
+        visual.Avatar.BorderThickness = new Thickness(speaking ? 2 : 1);
+        visual.InitialText.Foreground = speaking ? BrushGreen : (participant.IsLocal ? BrushCyan : BrushWhite);
+        visual.NameText.FontWeight = participant.IsLocal || speaking ? FontWeights.SemiBold : FontWeights.Normal;
+        visual.NameText.Foreground = participant.IsLocal ? BrushCyan : (speaking ? BrushGreen : BrushWhite);
+        visual.SpeakingDot.Visibility = speaking ? Visibility.Visible : Visibility.Collapsed;
+    }
+
     private void RebuildChannelCards()
     {
+        _lastChannelListSignature = BuildChannelListSignature();
+        _participantVisuals.Clear();
         ChannelListPanel.Children.Clear();
         SidebarChannelCountText.Text = _session.FlatChannels.Count.ToString();
 
@@ -492,7 +654,7 @@ public sealed partial class MainWindow : Window
 
         foreach (ParticipantState participant in participants)
         {
-            ChannelListPanel.Children.Add(BuildParticipantRow(participant, depth));
+            ChannelListPanel.Children.Add(BuildParticipantRow(channel.Id, participant, depth));
         }
 
         if (!isCollapsed)
@@ -538,20 +700,15 @@ public sealed partial class MainWindow : Window
         return flyout;
     }
 
-    private Border BuildParticipantRow(ParticipantState participant, int channelDepth)
+    private Border BuildParticipantRow(string channelId, ParticipantState participant, int channelDepth)
     {
-        bool speaking = participant.IsSpeaking
-            && !participant.IsMuted
-            && !participant.IsServerMuted
-            && !participant.IsServerDeafened;
+        bool speaking = IsEffectivelySpeaking(participant);
 
         var rowBorder = new Border
         {
             Margin = new Thickness(Math.Min(channelDepth, 5) * 12 + 22, 0, 2, 0),
             Padding = new Thickness(8, 4, 8, 4),
             CornerRadius = new CornerRadius(7),
-            Background = speaking ? BrushFromArgb(0x20, 0x22, 0xC5, 0x5E) : BrushTransparent,
-            BorderBrush = speaking ? BrushFromArgb(0x66, 0x22, 0xC5, 0x5E) : BrushTransparent,
             BorderThickness = new Thickness(1),
         };
 
@@ -560,23 +717,21 @@ public sealed partial class MainWindow : Window
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
+        var initialText = new TextBlock
+        {
+            Text = WorkspaceFormatting.GetAvatarInitial(participant.DisplayName, participant.Identity),
+            FontSize = 10,
+            FontWeight = FontWeights.Bold,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
         var avatar = new Border
         {
             Width = 22,
             Height = 22,
             CornerRadius = new CornerRadius(11),
             Background = BrushAvatarBg,
-            BorderBrush = speaking ? BrushGreen : BrushSubtleBorder,
-            BorderThickness = new Thickness(speaking ? 2 : 1),
-            Child = new TextBlock
-            {
-                Text = WorkspaceFormatting.GetAvatarInitial(participant.DisplayName, participant.Identity),
-                FontSize = 10,
-                FontWeight = FontWeights.Bold,
-                Foreground = speaking ? BrushGreen : (participant.IsLocal ? BrushCyan : BrushWhite),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-            },
+            Child = initialText,
         };
         Grid.SetColumn(avatar, 0);
         grid.Children.Add(avatar);
@@ -587,15 +742,14 @@ public sealed partial class MainWindow : Window
             Spacing = 5,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        namePanel.Children.Add(new TextBlock
+        var nameText = new TextBlock
         {
             Text = participant.DisplayName,
             FontSize = 12,
-            FontWeight = participant.IsLocal || speaking ? FontWeights.SemiBold : FontWeights.Normal,
-            Foreground = participant.IsLocal ? BrushCyan : (speaking ? BrushGreen : BrushWhite),
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
-        });
+        };
+        namePanel.Children.Add(nameText);
 
         if (!participant.IsLocal && Math.Abs(participant.LocalVolume - ParticipantAudioPreference.DefaultVolume) > 0.01)
         {
@@ -625,16 +779,22 @@ public sealed partial class MainWindow : Window
             VerticalAlignment = VerticalAlignment.Center,
         };
 
-        if (speaking)
+        var speakingDot = new Ellipse
         {
-            statusIcons.Children.Add(new Ellipse
-            {
-                Width = 6,
-                Height = 6,
-                Fill = BrushGreen,
-                VerticalAlignment = VerticalAlignment.Center,
-            });
-        }
+            Width = 6,
+            Height = 6,
+            Fill = BrushGreen,
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = speaking ? Visibility.Visible : Visibility.Collapsed,
+        };
+        statusIcons.Children.Add(speakingDot);
+
+        var visual = new ParticipantRowVisual(rowBorder, avatar, initialText, nameText, speakingDot)
+        {
+            LastSpeaking = speaking,
+        };
+        ApplyParticipantSpeakingStyle(visual, participant, speaking);
+        _participantVisuals[(channelId, participant.Identity)] = visual;
 
         if (participant.IsLocalMuted)
         {
@@ -871,45 +1031,75 @@ public sealed partial class MainWindow : Window
         float upper = _session.VadUpperThreshold;
 
         bool hardMuted = _session.IsMuted || _session.IsDeafened || _session.IsLocalServerMuted || _session.IsLocalServerDeafened;
-        VadMicIcon.Glyph = hardMuted ? "\uEC54" : "\uE720";
-        VadMicIcon.Foreground = (_session.IsLocalServerMuted || _session.IsLocalServerDeafened)
-            ? BrushBlue
-            : (_session.IsDeafened
-                ? BrushRed
-                : (_session.IsMuted
-                    ? BrushOrange
-                    : (_session.IsTransmitting ? BrushGreen : BrushMuted)));
+        bool transmitting = _session.IsTransmitting;
+        if (_lastVadMicHardMuted != hardMuted || _lastVadMicTransmitting != transmitting)
+        {
+            _lastVadMicHardMuted = hardMuted;
+            _lastVadMicTransmitting = transmitting;
+            VadMicIcon.Glyph = hardMuted ? "\uEC54" : "\uE720";
+            VadMicIcon.Foreground = (_session.IsLocalServerMuted || _session.IsLocalServerDeafened)
+                ? BrushBlue
+                : (_session.IsDeafened
+                    ? BrushRed
+                    : (_session.IsMuted
+                        ? BrushOrange
+                        : (transmitting ? BrushGreen : BrushMuted)));
+        }
 
-        ApplyVadMeterGeometry(
-            level,
-            lower,
-            upper,
-            VadMeterHost.ActualWidth,
-            VadBgRedCol,
-            VadBgYellowCol,
-            VadBgGreenCol,
-            VadRedFill,
-            VadYellowFill,
-            VadGreenFill,
-            VadLowerMarker,
-            VadUpperMarker,
-            out VadMeterZones mainZones);
-        VadLevelPercentText.Text = $"{mainZones.Percentage}%";
+        double mainWidth = VadMeterHost.ActualWidth;
+        if (Math.Abs(level - _lastMainMeterLevel) >= 0.005f
+            || (level == 0f && _lastMainMeterLevel != 0f)
+            || Math.Abs(lower - _lastMainMeterLower) >= 0.001f
+            || Math.Abs(upper - _lastMainMeterUpper) >= 0.001f
+            || Math.Abs(mainWidth - _lastMainMeterWidth) >= 0.5d)
+        {
+            _lastMainMeterLevel = level;
+            _lastMainMeterLower = lower;
+            _lastMainMeterUpper = upper;
+            _lastMainMeterWidth = mainWidth;
+            ApplyVadMeterGeometry(
+                level,
+                lower,
+                upper,
+                mainWidth,
+                VadBgRedCol,
+                VadBgYellowCol,
+                VadBgGreenCol,
+                VadRedFill,
+                VadYellowFill,
+                VadGreenFill,
+                VadLowerMarker,
+                VadUpperMarker,
+                out VadMeterZones mainZones);
+            VadLevelPercentText.Text = $"{mainZones.Percentage}%";
+        }
 
-        ApplyVadMeterGeometry(
-            level,
-            lower,
-            upper,
-            CompactMeterHost.ActualWidth,
-            CompactBgRedCol,
-            CompactBgYellowCol,
-            CompactBgGreenCol,
-            CompactRedFill,
-            CompactYellowFill,
-            CompactGreenFill,
-            CompactLowerMarker,
-            CompactUpperMarker,
-            out _);
+        double compactWidth = CompactMeterHost.ActualWidth;
+        if (Math.Abs(level - _lastCompactMeterLevel) >= 0.005f
+            || (level == 0f && _lastCompactMeterLevel != 0f)
+            || Math.Abs(lower - _lastCompactMeterLower) >= 0.001f
+            || Math.Abs(upper - _lastCompactMeterUpper) >= 0.001f
+            || Math.Abs(compactWidth - _lastCompactMeterWidth) >= 0.5d)
+        {
+            _lastCompactMeterLevel = level;
+            _lastCompactMeterLower = lower;
+            _lastCompactMeterUpper = upper;
+            _lastCompactMeterWidth = compactWidth;
+            ApplyVadMeterGeometry(
+                level,
+                lower,
+                upper,
+                compactWidth,
+                CompactBgRedCol,
+                CompactBgYellowCol,
+                CompactBgGreenCol,
+                CompactRedFill,
+                CompactYellowFill,
+                CompactGreenFill,
+                CompactLowerMarker,
+                CompactUpperMarker,
+                out _);
+        }
     }
 
     private static void ApplyVadMeterGeometry(
@@ -1491,13 +1681,117 @@ public sealed partial class MainWindow : Window
 
     private async void AudioSettingsButton_Click(object sender, RoutedEventArgs e)
     {
-        var panel = new StackPanel { Spacing = 10, Width = 300 };
+        try
+        {
+            _session.RefreshAudioDevices();
+        }
+        catch (Exception ex)
+        {
+            ShowErrorBar("Audio device enumeration failed", ex.Message);
+        }
+
+        var panel = new StackPanel { Spacing = 10, Width = 320 };
         panel.Children.Add(new TextBlock
         {
             Text = $"Transmit mode: {(_session.TransmitMode == TransmitMode.PushToTalk ? "Push-to-Talk (Ctrl+Shift+Space)" : "Voice Activity Detection")}",
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap,
         });
+
+        var inputComboBox = new ComboBox
+        {
+            Header = "Input Device",
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+        var outputComboBox = new ComboBox
+        {
+            Header = "Output Device",
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+
+        void SyncDevicePickers()
+        {
+            _isUpdatingAudioDevicePickers = true;
+            try
+            {
+                PopulateDeviceComboBox(inputComboBox, _session.InputDevices, _session.SelectedInputDeviceId);
+                PopulateDeviceComboBox(outputComboBox, _session.OutputDevices, _session.SelectedOutputDeviceId);
+            }
+            finally
+            {
+                _isUpdatingAudioDevicePickers = false;
+            }
+        }
+
+        SyncDevicePickers();
+
+        inputComboBox.SelectionChanged += async (_, _) =>
+        {
+            if (_isClosed || _isUpdatingAudioDevicePickers)
+            {
+                return;
+            }
+
+            if (inputComboBox.SelectedItem is AudioDeviceComboItem item)
+            {
+                try
+                {
+                    await _session.SetInputDeviceAsync(item.DeviceId);
+                }
+                catch
+                {
+                    // Fallback warning toast is surfaced by MumboSessionStore.
+                }
+            }
+        };
+
+        outputComboBox.SelectionChanged += async (_, _) =>
+        {
+            if (_isClosed || _isUpdatingAudioDevicePickers)
+            {
+                return;
+            }
+
+            if (outputComboBox.SelectedItem is AudioDeviceComboItem item)
+            {
+                try
+                {
+                    await _session.SetOutputDeviceAsync(item.DeviceId);
+                }
+                catch
+                {
+                    // Fallback warning toast is surfaced by MumboSessionStore.
+                }
+            }
+        };
+
+        var refreshDevicesButton = new Button
+        {
+            Content = "Refresh Devices",
+            FontSize = 11,
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+        refreshDevicesButton.Click += (_, _) =>
+        {
+            if (_isClosed)
+            {
+                return;
+            }
+
+            try
+            {
+                _session.RefreshAudioDevices();
+                SyncDevicePickers();
+            }
+            catch (Exception ex)
+            {
+                ShowErrorBar("Refresh devices failed", ex.Message);
+            }
+        };
+
+        panel.Children.Add(inputComboBox);
+        panel.Children.Add(outputComboBox);
+        panel.Children.Add(refreshDevicesButton);
 
         var lowerSlider = new Slider
         {
@@ -1517,19 +1811,12 @@ public sealed partial class MainWindow : Window
         };
         panel.Children.Add(lowerSlider);
         panel.Children.Add(upperSlider);
-        panel.Children.Add(new TextBlock
-        {
-            Text = "Input/output device switching and live PCM audio metering are tracked separately in mumbo-voice.",
-            FontSize = 11,
-            Foreground = BrushMuted,
-            TextWrapping = TextWrapping.Wrap,
-        });
 
         var dialog = new ContentDialog
         {
             Title = "Audio & VAD Settings",
-            PrimaryButtonText = "Apply",
-            CloseButtonText = "Cancel",
+            PrimaryButtonText = "Apply Thresholds",
+            CloseButtonText = "Close",
             Content = panel,
         };
 
@@ -1539,6 +1826,53 @@ public sealed partial class MainWindow : Window
                 (float)(lowerSlider.Value / 100.0),
                 (float)(upperSlider.Value / 100.0));
         }
+    }
+
+    private static void PopulateDeviceComboBox(
+        ComboBox comboBox,
+        IReadOnlyList<AudioDeviceInfo> devices,
+        string? selectedDeviceId)
+    {
+        var desired = new List<AudioDeviceComboItem>(devices.Count + 1)
+        {
+            new(null, "System Default"),
+        };
+        AudioDeviceComboItem selectedItem = desired[0];
+        foreach (AudioDeviceInfo device in devices)
+        {
+            string label = string.IsNullOrWhiteSpace(device.Name) ? device.Id : device.Name;
+            var item = new AudioDeviceComboItem(device.Id, label);
+            desired.Add(item);
+            if (selectedDeviceId is not null
+                && string.Equals(device.Id, selectedDeviceId, StringComparison.Ordinal))
+            {
+                selectedItem = item;
+            }
+        }
+
+        bool itemsChanged = comboBox.Items.Count != desired.Count;
+        if (!itemsChanged)
+        {
+            for (int i = 0; i < desired.Count; i++)
+            {
+                if (comboBox.Items[i] is not AudioDeviceComboItem existing || existing != desired[i])
+                {
+                    itemsChanged = true;
+                    break;
+                }
+            }
+        }
+
+        if (itemsChanged)
+        {
+            comboBox.Items.Clear();
+            foreach (AudioDeviceComboItem item in desired)
+            {
+                comboBox.Items.Add(item);
+            }
+        }
+
+        comboBox.SelectedItem = selectedItem;
     }
 
     private void VadMeterHost_SizeChanged(object sender, SizeChangedEventArgs e) => UpdateVadMeters();
@@ -1575,4 +1909,29 @@ public sealed partial class MainWindow : Window
 
     private void StatusInfoBar_Closed(InfoBar sender, InfoBarClosedEventArgs args) =>
         _session.DismissToast();
+
+    private sealed record AudioDeviceComboItem(string? DeviceId, string Label)
+    {
+        public override string ToString() => Label;
+    }
+
+    private sealed class ParticipantRowVisual(
+        Border rowBorder,
+        Border avatar,
+        TextBlock initialText,
+        TextBlock nameText,
+        Ellipse speakingDot)
+    {
+        public Border RowBorder { get; } = rowBorder;
+
+        public Border Avatar { get; } = avatar;
+
+        public TextBlock InitialText { get; } = initialText;
+
+        public TextBlock NameText { get; } = nameText;
+
+        public Ellipse SpeakingDot { get; } = speakingDot;
+
+        public bool LastSpeaking { get; set; }
+    }
 }

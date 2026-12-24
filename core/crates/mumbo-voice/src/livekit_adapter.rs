@@ -60,13 +60,18 @@ use tokio_stream::Stream;
 
 use crate::{
     aggregate_audio_qos_sample, channel_switch_rpc_error_code, compute_audio_qos_stats,
-    zeroize_bytes, zeroize_string, AudioPublishParams, AudioQoSStats, AudioRtpStatRecord,
-    AudioTransmitGate, ChannelSwitchAck, ChannelSwitchInbox, ChannelSwitchValidator, E2eeConfig,
-    E2eeKeyDerivation, E2eeKeyInputMode, E2eeKeyStatus, E2eeSessionController, ParticipantState,
-    ReconnectPolicy, RtcStatsSample, VadConfig, VoiceConnectionState, VoiceError, VoiceJoinParams,
-    VoiceMediaOptions, VoiceTransport, CHANNEL_SWITCH_RPC_METHOD, E2EE_MAX_KEY_RING_SIZE,
-    MAX_OPUS_BITRATE_BPS, MIN_OPUS_BITRATE_BPS,
+    normalize_audio_device_id, sanitize_audio_level, zeroize_bytes, zeroize_string,
+    AtomicAudioMeter, AudioDeviceInfo, AudioDeviceKind, AudioDeviceList, AudioPublishParams,
+    AudioQoSStats, AudioRtpStatRecord, AudioTransmitGate, ChannelSwitchAck, ChannelSwitchInbox,
+    ChannelSwitchValidator, E2eeConfig, E2eeKeyDerivation, E2eeKeyInputMode, E2eeKeyStatus,
+    E2eeSessionController, ParticipantState, ReconnectPolicy, RtcStatsSample, VadConfig,
+    VoiceConnectionState, VoiceError, VoiceJoinParams, VoiceMediaOptions, VoiceTransport,
+    CHANNEL_SWITCH_RPC_METHOD, E2EE_MAX_KEY_RING_SIZE, MAX_OPUS_BITRATE_BPS, MIN_OPUS_BITRATE_BPS,
 };
+
+fn meter_now_ms(origin: Instant) -> u64 {
+    (Instant::now().saturating_duration_since(origin).as_millis() as u64).max(1)
+}
 
 const QOS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -435,8 +440,12 @@ struct SharedRoomState {
     active_join: Option<VoiceJoinParams>,
     options: VoiceMediaOptions,
     participants: Vec<ParticipantState>,
+    server_speakers: HashMap<String, (bool, f32)>,
+    meter_origin: Instant,
     qos: Option<AudioQoSStats>,
     transmitting: bool,
+    selected_input_device_id: Option<String>,
+    selected_output_device_id: Option<String>,
     input_gate: AudioTransmitGate,
     e2ee: E2eeSessionController,
     channel_switch_validator: ChannelSwitchValidator,
@@ -452,8 +461,12 @@ impl SharedRoomState {
             active_join: None,
             options: VoiceMediaOptions::default(),
             participants: Vec::new(),
+            server_speakers: HashMap::new(),
+            meter_origin: Instant::now(),
             qos: None,
             transmitting: false,
+            selected_input_device_id: None,
+            selected_output_device_id: None,
             input_gate: AudioTransmitGate::new(VadConfig::default()),
             e2ee: E2eeSessionController::new(),
             channel_switch_validator: ChannelSwitchValidator::default(),
@@ -475,6 +488,7 @@ impl SharedRoomState {
 
     fn remove_participant(&mut self, identity: &str) {
         self.participants.retain(|p| p.identity != identity);
+        self.server_speakers.remove(identity);
     }
 
     fn sync_local_participant(&mut self) {
@@ -488,7 +502,7 @@ impl SharedRoomState {
         {
             local.is_muted = self.options.muted;
             local.is_deafened = self.options.deafened;
-            if self.options.muted {
+            if self.options.muted || self.options.deafened || !self.transmitting {
                 local.is_speaking = false;
                 local.audio_level = 0.0;
             }
@@ -523,6 +537,7 @@ impl SharedRoomState {
             zeroize_string(&mut join.token);
         }
         self.participants.clear();
+        self.server_speakers.clear();
         self.qos = None;
         self.transmitting = false;
         self.input_gate.reset_session();
@@ -554,12 +569,14 @@ impl RemoteAudioTrackControl for RemoteAudioTrack {
 struct RemoteAudioEntry {
     participant_identity: String,
     track: Arc<dyn RemoteAudioTrackControl>,
+    meter: Arc<AtomicAudioMeter>,
     cancel_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
 impl RemoteAudioEntry {
     fn stop(self, disable_track: bool) {
+        self.meter.reset();
         if disable_track {
             self.track.set_enabled(false);
         }
@@ -626,7 +643,12 @@ impl RemoteAudioRegistry {
         spawn_task: F,
     ) -> bool
     where
-        F: FnOnce(watch::Receiver<bool>, Arc<AtomicBool>, Arc<AtomicU64>) -> JoinHandle<()>,
+        F: FnOnce(
+            watch::Receiver<bool>,
+            Arc<AtomicBool>,
+            Arc<AtomicU64>,
+            Arc<AtomicAudioMeter>,
+        ) -> JoinHandle<()>,
     {
         let is_active = self.inner.lock().map(|inner| inner.active).unwrap_or(false);
         if !is_active {
@@ -638,16 +660,19 @@ impl RemoteAudioRegistry {
             track.set_enabled(!self.deafened.load(Ordering::Acquire));
         }
 
+        let meter = Arc::new(AtomicAudioMeter::new());
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let task = spawn_task(
             cancel_rx,
             Arc::clone(&self.deafened),
             Arc::clone(&self.frames_processed),
+            Arc::clone(&meter),
         );
 
         let entry = RemoteAudioEntry {
             participant_identity,
             track: Arc::clone(&track),
+            meter,
             cancel_tx,
             task,
         };
@@ -761,20 +786,75 @@ impl RemoteAudioRegistry {
             return;
         };
         self.deafened.store(deafened, Ordering::Release);
-        let tracks: Vec<Arc<dyn RemoteAudioTrackControl>> = self
+        let (tracks, meters): (
+            Vec<Arc<dyn RemoteAudioTrackControl>>,
+            Vec<Arc<AtomicAudioMeter>>,
+        ) = self
+            .inner
+            .lock()
+            .map(|inner| {
+                (
+                    inner
+                        .entries
+                        .values()
+                        .map(|e| Arc::clone(&e.track))
+                        .collect(),
+                    inner
+                        .entries
+                        .values()
+                        .map(|e| Arc::clone(&e.meter))
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
+        if deafened {
+            for meter in &meters {
+                meter.reset();
+            }
+        }
+        for track in tracks {
+            track.set_enabled(!deafened);
+        }
+    }
+
+    fn fused_participant_state(
+        &self,
+        participant_identity: &str,
+        now_ms: u64,
+        server_speaking: bool,
+        server_level: f32,
+        suppressed: bool,
+    ) -> (f32, bool) {
+        if suppressed {
+            return (0.0, false);
+        }
+        let meters: Vec<Arc<AtomicAudioMeter>> = self
             .inner
             .lock()
             .map(|inner| {
                 inner
                     .entries
                     .values()
-                    .map(|e| Arc::clone(&e.track))
+                    .filter(|e| e.participant_identity == participant_identity)
+                    .map(|e| Arc::clone(&e.meter))
                     .collect()
             })
             .unwrap_or_default();
-        for track in tracks {
-            track.set_enabled(!deafened);
+        if meters.is_empty() {
+            return (sanitize_audio_level(server_level), server_speaking);
         }
+        let mut best_level = 0.0_f32;
+        let mut any_speaking = false;
+        for meter in meters {
+            let (level, speaking) = meter.fused_state(now_ms, server_speaking, server_level, false);
+            if level > best_level {
+                best_level = level;
+            }
+            if speaking {
+                any_speaking = true;
+            }
+        }
+        (best_level, any_speaking)
     }
 
     #[cfg(test)]
@@ -806,6 +886,10 @@ pub struct LiveKitVoiceAdapter {
     platform_audio: Arc<Mutex<Option<PlatformAudio>>>,
     local_audio_pub: Option<LocalTrackPublication>,
     local_audio_track: Arc<Mutex<Option<LocalAudioTrack>>>,
+    local_meter: Arc<AtomicAudioMeter>,
+    local_meter_suppressed: Arc<AtomicBool>,
+    local_meter_cancel_tx: Option<watch::Sender<bool>>,
+    local_meter_task: Option<JoinHandle<()>>,
     e2ee_key_provider: Option<KeyProvider>,
 }
 
@@ -835,6 +919,10 @@ impl LiveKitVoiceAdapter {
             platform_audio: Arc::new(Mutex::new(None)),
             local_audio_pub: None,
             local_audio_track: Arc::new(Mutex::new(None)),
+            local_meter: Arc::new(AtomicAudioMeter::new()),
+            local_meter_suppressed: Arc::new(AtomicBool::new(true)),
+            local_meter_cancel_tx: None,
+            local_meter_task: None,
             e2ee_key_provider: None,
         }
     }
@@ -870,6 +958,56 @@ impl LiveKitVoiceAdapter {
     /// Returns whether the local client is currently transmitting audio.
     pub fn is_transmitting(&self) -> bool {
         self.shared.lock().map(|s| s.transmitting).unwrap_or(false)
+    }
+
+    /// Returns the real-time normalized local microphone level in `[0.0, 1.0]`,
+    /// strictly enforcing `0.0` when disconnected, muted, deafened, or not transmitting.
+    pub fn local_audio_level(&self) -> f32 {
+        let Ok(shared) = self.shared.lock() else {
+            return 0.0;
+        };
+        let connected = matches!(shared.state, VoiceConnectionState::Connected);
+        if !connected || shared.options.muted || shared.options.deafened || !shared.transmitting {
+            return 0.0;
+        }
+        let now_ms = meter_now_ms(shared.meter_origin);
+        let (server_speaking, server_level) = shared
+            .active_join
+            .as_ref()
+            .and_then(|j| shared.server_speakers.get(&j.identity).copied())
+            .unwrap_or((false, 0.0));
+        self.local_meter
+            .fused_state(now_ms, server_speaking, server_level, false)
+            .0
+    }
+
+    fn sync_local_meter_suppression(&self) {
+        let suppressed = self
+            .shared
+            .lock()
+            .map(|s| {
+                !matches!(s.state, VoiceConnectionState::Connected)
+                    || s.options.muted
+                    || s.options.deafened
+                    || !s.transmitting
+            })
+            .unwrap_or(true);
+        self.local_meter_suppressed
+            .store(suppressed, Ordering::Release);
+        if suppressed {
+            self.local_meter.reset();
+        }
+    }
+
+    fn stop_local_audio_meter(&mut self) {
+        self.local_meter_suppressed.store(true, Ordering::Release);
+        self.local_meter.reset();
+        if let Some(tx) = self.local_meter_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(task) = self.local_meter_task.take() {
+            task.abort();
+        }
     }
 
     /// Returns a strictly redacted E2EE runtime status snapshot.
@@ -1342,12 +1480,16 @@ impl LiveKitVoiceAdapter {
         let session_active_for_task = Arc::clone(&self.session_active);
         let platform_audio_for_task = Arc::clone(&self.platform_audio);
         let remote_audio_for_task = Arc::clone(&self.remote_audio);
+        let local_meter_for_task = Arc::clone(&self.local_meter);
+        let local_suppressed_for_task = Arc::clone(&self.local_meter_suppressed);
         let event_task = tokio::spawn(run_room_event_loop(
             events,
             shared_for_task,
             session_active_for_task,
             platform_audio_for_task,
             remote_audio_for_task,
+            local_meter_for_task,
+            local_suppressed_for_task,
         ));
 
         self.room = Some(room);
@@ -1377,6 +1519,7 @@ impl LiveKitVoiceAdapter {
             task.abort();
             let _ = task.await;
         }
+        self.stop_local_audio_meter();
         let _ = self.remote_audio.clear_all(true);
 
         // Stop recording and drop local audio resources before closing the room.
@@ -1457,7 +1600,9 @@ impl LiveKitVoiceAdapter {
 
         if let Ok(mut shared) = self.shared.lock() {
             shared.transmitting = effective;
+            shared.sync_local_participant();
         }
+        self.sync_local_meter_suppression();
         Ok(())
     }
 
@@ -1475,8 +1620,23 @@ impl LiveKitVoiceAdapter {
         if self.local_audio_pub.is_some() {
             return Ok(());
         }
-        let audio =
-            get_or_init_platform_audio(&self.platform_audio, &self.session_active, Some(options))?;
+        let (preferred_input, preferred_output) = self
+            .shared
+            .lock()
+            .map(|s| {
+                (
+                    s.selected_input_device_id.clone(),
+                    s.selected_output_device_id.clone(),
+                )
+            })
+            .unwrap_or((None, None));
+        let audio = get_or_init_platform_audio(
+            &self.platform_audio,
+            &self.session_active,
+            Some(options),
+            preferred_input.as_deref(),
+            preferred_output.as_deref(),
+        )?;
         let _ = audio.configure_audio_processing(AudioProcessingOptions {
             echo_cancellation: options.echo_cancellation,
             noise_suppression: options.noise_suppression,
@@ -1494,7 +1654,32 @@ impl LiveKitVoiceAdapter {
             .await
             .map_err(|e| VoiceError::Transport(format!("publish_track failed: {e}")))?;
         if let Ok(mut slot) = self.local_audio_track.lock() {
-            *slot = Some(track_for_stats);
+            *slot = Some(track_for_stats.clone());
+        }
+        if self.local_meter_task.is_none() {
+            let meter_origin = self
+                .shared
+                .lock()
+                .map(|s| s.meter_origin)
+                .unwrap_or_else(|_| Instant::now());
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let stream = NativeAudioStream::with_options(
+                track_for_stats.rtc_track(),
+                REMOTE_AUDIO_SAMPLE_RATE_HZ,
+                REMOTE_AUDIO_CHANNELS,
+                NativeAudioStreamOptions {
+                    queue_size_frames: Some(REMOTE_AUDIO_QUEUE_FRAMES),
+                },
+            );
+            let task = tokio::spawn(run_local_audio_meter_task(
+                stream,
+                cancel_rx,
+                Arc::clone(&self.local_meter_suppressed),
+                Arc::clone(&self.local_meter),
+                meter_origin,
+            ));
+            self.local_meter_cancel_tx = Some(cancel_tx);
+            self.local_meter_task = Some(task);
         }
         self.local_audio_pub = Some(pub_track);
         Ok(())
@@ -1559,6 +1744,7 @@ impl Drop for LiveKitVoiceAdapter {
         if let Some(task) = self.qos_task.take() {
             task.abort();
         }
+        self.stop_local_audio_meter();
         let _ = self.remote_audio.clear_all(true);
         if let Ok(mut slot) = self.local_audio_track.lock() {
             *slot = None;
@@ -1658,10 +1844,77 @@ fn take_and_stop_platform_audio(slot: &Arc<Mutex<Option<PlatformAudio>>>) {
     }
 }
 
+fn enumerate_platform_audio_devices(
+    audio: &PlatformAudio,
+    selected_input_id: Option<String>,
+    selected_output_id: Option<String>,
+) -> AudioDeviceList {
+    let inputs = audio
+        .recording_devices()
+        .map(|d| {
+            let name = if d.name.trim().is_empty() {
+                format!("Input {}", d.index + 1)
+            } else {
+                d.name
+            };
+            AudioDeviceInfo {
+                id: d.id.as_str().to_string(),
+                name,
+                kind: AudioDeviceKind::Input,
+                index: d.index,
+                is_default: d.index == 0,
+            }
+        })
+        .collect();
+    let outputs = audio
+        .playout_devices()
+        .map(|d| {
+            let name = if d.name.trim().is_empty() {
+                format!("Output {}", d.index + 1)
+            } else {
+                d.name
+            };
+            AudioDeviceInfo {
+                id: d.id.as_str().to_string(),
+                name,
+                kind: AudioDeviceKind::Output,
+                index: d.index,
+                is_default: d.index == 0,
+            }
+        })
+        .collect();
+
+    AudioDeviceList {
+        inputs,
+        outputs,
+        selected_input_id,
+        selected_output_id,
+    }
+}
+
+fn apply_preferred_devices(
+    audio: &PlatformAudio,
+    preferred_input: Option<&str>,
+    preferred_output: Option<&str>,
+) {
+    if let Some(id) = preferred_input {
+        if let Some(device) = audio.recording_devices().find(|d| d.id.as_str() == id) {
+            let _ = audio.set_recording_device(&device.id);
+        }
+    }
+    if let Some(id) = preferred_output {
+        if let Some(device) = audio.playout_devices().find(|d| d.id.as_str() == id) {
+            let _ = audio.set_playout_device(&device.id);
+        }
+    }
+}
+
 fn get_or_init_platform_audio(
     slot: &Arc<Mutex<Option<PlatformAudio>>>,
     session_active: &AtomicBool,
     options: Option<&VoiceMediaOptions>,
+    preferred_input: Option<&str>,
+    preferred_output: Option<&str>,
 ) -> Result<PlatformAudio, VoiceError> {
     if !session_active.load(Ordering::Acquire) {
         return Err(VoiceError::NotConnected);
@@ -1680,6 +1933,7 @@ fn get_or_init_platform_audio(
             prefer_hardware_processing: false,
         });
     }
+    apply_preferred_devices(&created, preferred_input, preferred_output);
 
     let stored = match slot.lock() {
         Ok(mut guard) => {
@@ -1719,9 +1973,25 @@ fn subscribe_livekit_audio_track(
 
     // Lazily acquire PlatformAudio so WebRTC's AdmProxy switches from synthetic
     // mode to real OS speaker playout without enabling microphone recording.
-    let options = shared.lock().ok().map(|s| s.options.clone());
-    if let Err(_err) = get_or_init_platform_audio(platform_audio, session_active, options.as_ref())
-    {
+    let (options, meter_origin, preferred_input, preferred_output) = shared
+        .lock()
+        .ok()
+        .map(|s| {
+            (
+                Some(s.options.clone()),
+                s.meter_origin,
+                s.selected_input_device_id.clone(),
+                s.selected_output_device_id.clone(),
+            )
+        })
+        .unwrap_or_else(|| (None, Instant::now(), None, None));
+    if let Err(_err) = get_or_init_platform_audio(
+        platform_audio,
+        session_active,
+        options.as_ref(),
+        preferred_input.as_deref(),
+        preferred_output.as_deref(),
+    ) {
         // Headless environments without audio hardware still keep track
         // subscription lifecycle and deafen gating intact.
     }
@@ -1732,7 +2002,7 @@ fn subscribe_livekit_audio_track(
         track_sid,
         participant_identity,
         track_control,
-        move |cancel_rx, deafened, frames_processed| {
+        move |cancel_rx, deafened, frames_processed, meter| {
             let stream = NativeAudioStream::with_options(
                 track_for_stream.rtc_track(),
                 REMOTE_AUDIO_SAMPLE_RATE_HZ,
@@ -1746,16 +2016,19 @@ fn subscribe_livekit_audio_track(
                 cancel_rx,
                 deafened,
                 frames_processed,
+                meter,
+                meter_origin,
             ))
         },
     );
 }
 
-async fn run_remote_audio_stream_task(
+async fn run_local_audio_meter_task(
     mut stream: NativeAudioStream,
     mut cancel_rx: watch::Receiver<bool>,
-    deafened: Arc<AtomicBool>,
-    frames_processed: Arc<AtomicU64>,
+    suppressed: Arc<AtomicBool>,
+    meter: Arc<AtomicAudioMeter>,
+    meter_origin: Instant,
 ) {
     loop {
         if *cancel_rx.borrow() {
@@ -1769,16 +2042,54 @@ async fn run_remote_audio_stream_task(
                 }
             }
             maybe_frame = poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)) => {
-                let Some(_frame) = maybe_frame else {
+                let Some(frame) = maybe_frame else {
                     break;
                 };
-                if deafened.load(Ordering::Acquire) {
+                if suppressed.load(Ordering::Acquire) {
+                    meter.reset();
                     continue;
                 }
-                frames_processed.fetch_add(1, Ordering::Relaxed);
+                meter.observe_pcm_i16(&frame.data, meter_now_ms(meter_origin));
             }
         }
     }
+    meter.reset();
+    stream.close();
+}
+
+async fn run_remote_audio_stream_task(
+    mut stream: NativeAudioStream,
+    mut cancel_rx: watch::Receiver<bool>,
+    deafened: Arc<AtomicBool>,
+    frames_processed: Arc<AtomicU64>,
+    meter: Arc<AtomicAudioMeter>,
+    meter_origin: Instant,
+) {
+    loop {
+        if *cancel_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
+                    break;
+                }
+            }
+            maybe_frame = poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)) => {
+                let Some(frame) = maybe_frame else {
+                    break;
+                };
+                if deafened.load(Ordering::Acquire) {
+                    meter.reset();
+                    continue;
+                }
+                frames_processed.fetch_add(1, Ordering::Relaxed);
+                meter.observe_pcm_i16(&frame.data, meter_now_ms(meter_origin));
+            }
+        }
+    }
+    meter.reset();
     stream.close();
 }
 
@@ -1788,6 +2099,8 @@ async fn run_room_event_loop(
     session_active: Arc<AtomicBool>,
     platform_audio: Arc<Mutex<Option<PlatformAudio>>>,
     remote_audio: Arc<RemoteAudioRegistry>,
+    local_meter: Arc<AtomicAudioMeter>,
+    local_meter_suppressed: Arc<AtomicBool>,
 ) {
     while let Some(event) = events.recv().await {
         match event {
@@ -1840,13 +2153,29 @@ async fn run_room_event_loop(
                 let Ok(mut state) = shared.lock() else {
                     break;
                 };
-                let speaker_ids: HashSet<String> =
-                    speakers.iter().map(|s| s.identity().0).collect();
+                let speaker_map: HashMap<String, f32> = speakers
+                    .iter()
+                    .map(|s| (s.identity().0, sanitize_audio_level(s.audio_level())))
+                    .collect();
+                let local_id = state.active_join.as_ref().map(|j| j.identity.clone());
+                let local_suppressed =
+                    state.options.muted || state.options.deafened || !state.transmitting;
+                state.server_speakers.clear();
+                for (id, level) in &speaker_map {
+                    if local_id.as_deref() == Some(id.as_str()) && local_suppressed {
+                        continue;
+                    }
+                    state.server_speakers.insert(id.clone(), (true, *level));
+                }
                 for p in &mut state.participants {
-                    if let Some(speaker) = speakers.iter().find(|s| s.identity().0 == p.identity) {
+                    let is_local = local_id.as_deref() == Some(p.identity.as_str());
+                    if is_local && local_suppressed {
+                        p.is_speaking = false;
+                        p.audio_level = 0.0;
+                    } else if let Some(&level) = speaker_map.get(&p.identity) {
                         p.is_speaking = true;
-                        p.audio_level = speaker.audio_level();
-                    } else if !speaker_ids.contains(&p.identity) {
+                        p.audio_level = level;
+                    } else {
                         p.is_speaking = false;
                         p.audio_level = 0.0;
                     }
@@ -1860,6 +2189,7 @@ async fn run_room_event_loop(
                     break;
                 };
                 let id = participant_identity(&participant);
+                state.server_speakers.remove(&id);
                 if let Some(p) = state.participants.iter_mut().find(|p| p.identity == id) {
                     p.is_muted = true;
                     p.is_speaking = false;
@@ -1895,6 +2225,8 @@ async fn run_room_event_loop(
             }
             RoomEvent::Disconnected { .. } => {
                 session_active.store(false, Ordering::Release);
+                local_meter_suppressed.store(true, Ordering::Release);
+                local_meter.reset();
                 let _ = remote_audio.clear_all(true);
                 take_and_stop_platform_audio(&platform_audio);
                 if let Ok(mut state) = shared.lock() {
@@ -1959,6 +2291,7 @@ impl VoiceTransport for LiveKitVoiceAdapter {
         if muted {
             stop_platform_audio_recording(&self.platform_audio);
         }
+        self.sync_local_meter_suppression();
         Ok(())
     }
 
@@ -1986,6 +2319,7 @@ impl VoiceTransport for LiveKitVoiceAdapter {
             }
             stop_platform_audio_recording(&self.platform_audio);
         }
+        self.sync_local_meter_suppression();
         Ok(())
     }
 
@@ -1997,10 +2331,47 @@ impl VoiceTransport for LiveKitVoiceAdapter {
     }
 
     fn participants(&self) -> Vec<ParticipantState> {
-        self.shared
-            .lock()
-            .map(|s| s.participants.clone())
-            .unwrap_or_default()
+        let Ok(shared) = self.shared.lock() else {
+            return Vec::new();
+        };
+        let connected = matches!(shared.state, VoiceConnectionState::Connected);
+        let now_ms = meter_now_ms(shared.meter_origin);
+        let local_id = shared.active_join.as_ref().map(|j| j.identity.as_str());
+        let local_suppressed =
+            !connected || shared.options.muted || shared.options.deafened || !shared.transmitting;
+        let deafened = shared.options.deafened;
+
+        shared
+            .participants
+            .iter()
+            .cloned()
+            .map(|mut p| {
+                let (server_speaking, server_level) = shared
+                    .server_speakers
+                    .get(&p.identity)
+                    .copied()
+                    .unwrap_or((p.is_speaking, p.audio_level));
+                let (level, speaking) = if local_id == Some(p.identity.as_str()) {
+                    self.local_meter.fused_state(
+                        now_ms,
+                        server_speaking,
+                        server_level,
+                        local_suppressed,
+                    )
+                } else {
+                    self.remote_audio.fused_participant_state(
+                        &p.identity,
+                        now_ms,
+                        server_speaking,
+                        server_level,
+                        !connected || deafened || p.is_muted,
+                    )
+                };
+                p.audio_level = level;
+                p.is_speaking = speaking;
+                p
+            })
+            .collect()
     }
 
     fn qos_stats(&self) -> Option<AudioQoSStats> {
@@ -2010,6 +2381,127 @@ impl VoiceTransport for LiveKitVoiceAdapter {
     fn fast_switch_channel(&mut self, params: VoiceJoinParams) -> Result<(), VoiceError> {
         let handle = self.ensure_runtime_handle()?;
         handle.block_on(self.fast_switch_channel_async(params))
+    }
+
+    fn list_audio_devices(&self) -> AudioDeviceList {
+        let (selected_input, selected_output) = self
+            .shared
+            .lock()
+            .map(|s| {
+                (
+                    s.selected_input_device_id.clone(),
+                    s.selected_output_device_id.clone(),
+                )
+            })
+            .unwrap_or((None, None));
+
+        if let Some(audio) = clone_platform_audio(&self.platform_audio) {
+            return enumerate_platform_audio_devices(&audio, selected_input, selected_output);
+        }
+
+        // Acquire a temporary PlatformAudio handle for pre-call enumeration and
+        // drop it immediately so the cold-start invariant remains intact.
+        match PlatformAudio::new() {
+            Ok(temp_audio) => {
+                enumerate_platform_audio_devices(&temp_audio, selected_input, selected_output)
+            }
+            Err(_) => AudioDeviceList {
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                selected_input_id: selected_input,
+                selected_output_id: selected_output,
+            },
+        }
+    }
+
+    fn set_input_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        let normalized = normalize_audio_device_id(device_id);
+        let active_audio = clone_platform_audio(&self.platform_audio);
+        let temp_audio = if active_audio.is_none() && normalized.is_some() {
+            Some(PlatformAudio::new().map_err(|e| {
+                VoiceError::Transport(format!("input device unavailable (no audio backend): {e}"))
+            })?)
+        } else {
+            None
+        };
+        let audio_ref = active_audio.as_ref().or(temp_audio.as_ref());
+
+        match normalized.as_deref() {
+            Some(id) => {
+                let audio = audio_ref.ok_or_else(|| {
+                    VoiceError::Transport(format!("input device not found: {id}"))
+                })?;
+                let device = audio
+                    .recording_devices()
+                    .find(|d| d.id.as_str() == id)
+                    .ok_or_else(|| {
+                        VoiceError::Transport(format!("input device not found: {id}"))
+                    })?;
+                if active_audio.is_some() {
+                    audio.switch_recording_device(&device.id).map_err(|e| {
+                        VoiceError::Transport(format!("switch_recording_device failed: {e}"))
+                    })?;
+                }
+            }
+            None => {
+                if let Some(audio) = active_audio.as_ref() {
+                    if let Some(default_dev) = audio.recording_devices().next() {
+                        let _ = audio.switch_recording_device(&default_dev.id);
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.selected_input_device_id = normalized;
+        }
+        Ok(())
+    }
+
+    fn set_output_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        let normalized = normalize_audio_device_id(device_id);
+        let active_audio = clone_platform_audio(&self.platform_audio);
+        let temp_audio = if active_audio.is_none() && normalized.is_some() {
+            Some(PlatformAudio::new().map_err(|e| {
+                VoiceError::Transport(format!("output device unavailable (no audio backend): {e}"))
+            })?)
+        } else {
+            None
+        };
+        let audio_ref = active_audio.as_ref().or(temp_audio.as_ref());
+
+        match normalized.as_deref() {
+            Some(id) => {
+                let audio = audio_ref.ok_or_else(|| {
+                    VoiceError::Transport(format!("output device not found: {id}"))
+                })?;
+                // `livekit::PlatformAudio::switch_playout_device` does not check
+                // existence on desktop, so verify explicitly before switching.
+                let device = audio
+                    .playout_devices()
+                    .find(|d| d.id.as_str() == id)
+                    .ok_or_else(|| {
+                        VoiceError::Transport(format!("output device not found: {id}"))
+                    })?;
+                if active_audio.is_some() {
+                    audio.switch_playout_device(&device.id).map_err(|e| {
+                        VoiceError::Transport(format!("switch_playout_device failed: {e}"))
+                    })?;
+                }
+            }
+            None => {
+                if let Some(audio) = active_audio.as_ref() {
+                    if let Some(default_dev) = audio.playout_devices().next() {
+                        let _ = audio.switch_playout_device(&default_dev.id);
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.selected_output_device_id = normalized;
+        }
+        Ok(())
     }
 }
 
@@ -2155,9 +2647,15 @@ mod tests {
     fn spawn_fake_pump(
         mut frame_rx: mpsc::UnboundedReceiver<i16>,
         dropped: Arc<AtomicBool>,
-    ) -> impl FnOnce(watch::Receiver<bool>, Arc<AtomicBool>, Arc<AtomicU64>) -> JoinHandle<()> {
-        move |mut cancel_rx, deafened, frames_processed| {
+    ) -> impl FnOnce(
+        watch::Receiver<bool>,
+        Arc<AtomicBool>,
+        Arc<AtomicU64>,
+        Arc<AtomicAudioMeter>,
+    ) -> JoinHandle<()> {
+        move |mut cancel_rx, deafened, frames_processed, meter| {
             let guard = DropFlagGuard(dropped);
+            let origin = Instant::now();
             tokio::spawn(async move {
                 let _guard = guard;
                 loop {
@@ -2172,16 +2670,20 @@ mod tests {
                             }
                         }
                         frame = frame_rx.recv() => {
-                            let Some(_sample) = frame else {
+                            let Some(sample) = frame else {
                                 break;
                             };
                             if deafened.load(Ordering::Acquire) {
+                                meter.reset();
                                 continue;
                             }
                             frames_processed.fetch_add(1, Ordering::Relaxed);
+                            let pcm = [sample; 160];
+                            meter.observe_pcm_i16(&pcm, meter_now_ms(origin));
                         }
                     }
                 }
+                meter.reset();
             })
         }
     }
@@ -2408,5 +2910,113 @@ mod tests {
         assert_eq!(remote_audio_ref.active_track_count(), 0);
         assert!(!track.is_enabled());
         assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn remote_audio_pcm_metering_fuses_and_zeroes_on_deafen_and_disconnect() {
+        let mut adapter = LiveKitVoiceAdapter::default();
+        let origin = adapter.shared.lock().expect("lock shared").meter_origin;
+        {
+            let mut shared = adapter.shared.lock().expect("lock shared");
+            shared.state = VoiceConnectionState::Connected;
+            shared.active_join = Some(sample_join("mumbo-meter"));
+            shared.upsert_participant(ParticipantState {
+                identity: "alice".to_string(),
+                display_name: "Alice".to_string(),
+                is_muted: false,
+                is_speaking: false,
+                is_deafened: false,
+                audio_level: 0.0,
+            });
+            shared.upsert_participant(ParticipantState {
+                identity: "bob".to_string(),
+                display_name: "Bob".to_string(),
+                is_muted: false,
+                is_speaking: false,
+                is_deafened: false,
+                audio_level: 0.0,
+            });
+        }
+        adapter.session_active.store(true, Ordering::Release);
+        adapter.remote_audio.reset_for_session(false);
+
+        let track_bob = FakeRemoteTrack::new();
+        let (tx_bob, mut rx_bob) = mpsc::unbounded_channel::<i16>();
+        let remote_audio_ref = Arc::clone(&adapter.remote_audio);
+        assert!(remote_audio_ref.subscribe_track(
+            "TR_bob_meter".to_string(),
+            "bob".to_string(),
+            Arc::clone(&track_bob) as Arc<dyn RemoteAudioTrackControl>,
+            move |mut cancel_rx, deafened, frames_processed, meter| {
+                tokio::spawn(async move {
+                    loop {
+                        if *cancel_rx.borrow() {
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            changed = cancel_rx.changed() => {
+                                if changed.is_err() || *cancel_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            frame = rx_bob.recv() => {
+                                let Some(sample) = frame else {
+                                    break;
+                                };
+                                if deafened.load(Ordering::Acquire) {
+                                    meter.reset();
+                                    continue;
+                                }
+                                frames_processed.fetch_add(1, Ordering::Relaxed);
+                                let pcm = [sample; 160];
+                                meter.observe_pcm_i16(&pcm, meter_now_ms(origin));
+                            }
+                        }
+                    }
+                    meter.reset();
+                })
+            },
+        ));
+
+        // Loud remote PCM raises Bob's level and speaking flag quickly.
+        tx_bob.send(16_384).expect("send loud sample");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let participants = adapter.participants();
+        let bob = participants.iter().find(|p| p.identity == "bob").unwrap();
+        assert!(bob.is_speaking);
+        assert!(bob.audio_level > 0.2);
+
+        // Local mic stays zeroed when not transmitting even if server claims speaking.
+        {
+            let mut shared = adapter.shared.lock().expect("lock shared");
+            shared
+                .server_speakers
+                .insert("alice".to_string(), (true, 0.8));
+        }
+        assert_eq!(adapter.local_audio_level(), 0.0);
+        let alice = adapter
+            .participants()
+            .into_iter()
+            .find(|p| p.identity == "alice")
+            .unwrap();
+        assert!(!alice.is_speaking);
+        assert_eq!(alice.audio_level, 0.0);
+
+        // Deafen zeroes both local and remote metered levels.
+        adapter.set_deafened(true).expect("deafen");
+        let bob_deafened = adapter
+            .participants()
+            .into_iter()
+            .find(|p| p.identity == "bob")
+            .unwrap();
+        assert!(!bob_deafened.is_speaking);
+        assert_eq!(bob_deafened.audio_level, 0.0);
+        assert_eq!(adapter.local_audio_level(), 0.0);
+
+        // Disconnect clears everything cleanly.
+        adapter.disconnect_async().await.expect("disconnect");
+        assert_eq!(adapter.local_audio_level(), 0.0);
+        assert!(adapter.participants().is_empty());
     }
 }

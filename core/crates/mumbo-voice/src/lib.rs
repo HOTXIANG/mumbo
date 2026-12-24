@@ -1417,6 +1417,245 @@ pub struct ParticipantState {
     pub audio_level: f32,
 }
 
+/// Snapshot of voice session state including normalized local microphone level
+/// and per-participant speaking/audio-level state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceStateSnapshot {
+    pub state: VoiceConnectionState,
+    pub muted: bool,
+    pub deafened: bool,
+    pub transmitting: bool,
+    #[serde(default)]
+    pub local_audio_level: f32,
+    pub participants: Vec<ParticipantState>,
+}
+
+/// Smoothing coefficient for fast rising audio-level attack.
+pub const AUDIO_METER_ATTACK_ALPHA: f32 = 0.65;
+/// Smoothing coefficient for natural decaying audio-level release.
+pub const AUDIO_METER_RELEASE_ALPHA: f32 = 0.18;
+/// Hysteresis threshold above which a participant transitions to speaking.
+pub const AUDIO_SPEAKING_START_THRESHOLD: f32 = 0.045;
+/// Hysteresis threshold below which a participant may exit speaking after hold.
+pub const AUDIO_SPEAKING_STOP_THRESHOLD: f32 = 0.025;
+/// Hold time in milliseconds before `is_speaking` clears after voice drops.
+pub const AUDIO_SPEAKING_HOLD_MS: u64 = 180;
+/// Maximum age in milliseconds for PCM frames before falling back to server
+/// `ActiveSpeakersChanged` signaling.
+pub const AUDIO_PCM_STALE_MS: u64 = 250;
+
+/// Clamps and sanitizes a normalized audio level into `[0.0, 1.0]`.
+#[inline]
+pub fn sanitize_audio_level(level: f32) -> f32 {
+    if level.is_finite() {
+        level.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Computes normalized peak amplitude in `[0.0, 1.0]` for PCM16 samples with
+/// zero heap allocation.
+#[inline]
+pub fn compute_peak_level_i16(samples: &[i16]) -> f32 {
+    let mut max_abs: i32 = 0;
+    for &sample in samples {
+        let abs = i32::from(sample).abs();
+        if abs > max_abs {
+            max_abs = abs;
+        }
+    }
+    ((max_abs as f32) / 32_768.0).clamp(0.0, 1.0)
+}
+
+/// Computes a blended normalized RMS/peak audio level in `[0.0, 1.0]` for PCM16
+/// samples with zero heap allocation (`0.7 * rms + 0.3 * peak`).
+#[inline]
+pub fn compute_pcm_level_i16(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let rms = compute_rms_level_i16(samples);
+    let peak = compute_peak_level_i16(samples);
+    sanitize_audio_level(rms * 0.7 + peak * 0.3)
+}
+
+/// Applies asymmetric attack/release exponential smoothing to an audio level.
+#[inline]
+pub fn smooth_audio_level(prev: f32, target: f32, attack_alpha: f32, release_alpha: f32) -> f32 {
+    let prev = sanitize_audio_level(prev);
+    let target = sanitize_audio_level(target);
+    let alpha = if target >= prev {
+        attack_alpha
+    } else {
+        release_alpha
+    }
+    .clamp(0.0, 1.0);
+    sanitize_audio_level(prev + alpha * (target - prev))
+}
+
+/// Point-in-time snapshot read from [`AtomicAudioMeter`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AudioLevelSnapshot {
+    pub level: f32,
+    pub is_speaking: bool,
+    pub has_pcm: bool,
+    pub last_pcm_ms: u64,
+    pub last_voice_ms: u64,
+}
+
+/// Lock-free, allocation-free audio level meter and speaking state detector.
+///
+/// Safe to update directly from real-time capture or playback audio tasks
+/// without blocking locks, sleeps, or per-frame heap allocations.
+#[derive(Debug)]
+pub struct AtomicAudioMeter {
+    level_bits: std::sync::atomic::AtomicU32,
+    is_speaking: std::sync::atomic::AtomicBool,
+    has_pcm: std::sync::atomic::AtomicBool,
+    last_pcm_ms: std::sync::atomic::AtomicU64,
+    last_voice_ms: std::sync::atomic::AtomicU64,
+}
+
+impl Default for AtomicAudioMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AtomicAudioMeter {
+    /// Creates a zeroed meter with no observed PCM frames yet.
+    pub const fn new() -> Self {
+        Self {
+            level_bits: std::sync::atomic::AtomicU32::new(0.0_f32.to_bits()),
+            is_speaking: std::sync::atomic::AtomicBool::new(false),
+            has_pcm: std::sync::atomic::AtomicBool::new(false),
+            last_pcm_ms: std::sync::atomic::AtomicU64::new(0),
+            last_voice_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Resets the meter to silent zero state immediately using atomic stores.
+    pub fn reset(&self) {
+        use std::sync::atomic::Ordering;
+        self.level_bits.store(0.0_f32.to_bits(), Ordering::Release);
+        self.is_speaking.store(false, Ordering::Release);
+        self.has_pcm.store(false, Ordering::Release);
+        self.last_pcm_ms.store(0, Ordering::Release);
+        self.last_voice_ms.store(0, Ordering::Release);
+    }
+
+    /// Observes a raw PCM16 frame and updates smoothed level and speaking state.
+    pub fn observe_pcm_i16(&self, samples: &[i16], now_ms: u64) -> AudioLevelSnapshot {
+        let raw_level = compute_pcm_level_i16(samples);
+        self.observe_level(raw_level, now_ms)
+    }
+
+    /// Observes a normalized level in `[0.0, 1.0]` using fast attack/release
+    /// smoothing and hysteresis speaking hold.
+    pub fn observe_level(&self, raw_level: f32, now_ms: u64) -> AudioLevelSnapshot {
+        use std::sync::atomic::Ordering;
+        let target = sanitize_audio_level(raw_level);
+        let prev = f32::from_bits(self.level_bits.load(Ordering::Acquire));
+        let mut smoothed = smooth_audio_level(
+            prev,
+            target,
+            AUDIO_METER_ATTACK_ALPHA,
+            AUDIO_METER_RELEASE_ALPHA,
+        );
+        if smoothed < 0.001 && target == 0.0 {
+            smoothed = 0.0;
+        }
+
+        let was_speaking = self.is_speaking.load(Ordering::Acquire);
+        let mut last_voice_ms = self.last_voice_ms.load(Ordering::Acquire);
+        let speaking = if target >= AUDIO_SPEAKING_START_THRESHOLD
+            || (was_speaking && target > AUDIO_SPEAKING_STOP_THRESHOLD)
+        {
+            last_voice_ms = now_ms;
+            self.last_voice_ms.store(now_ms, Ordering::Release);
+            true
+        } else {
+            was_speaking && now_ms.saturating_sub(last_voice_ms) < AUDIO_SPEAKING_HOLD_MS
+        };
+
+        self.level_bits.store(smoothed.to_bits(), Ordering::Release);
+        self.is_speaking.store(speaking, Ordering::Release);
+        self.last_pcm_ms.store(now_ms, Ordering::Release);
+        self.has_pcm.store(true, Ordering::Release);
+
+        AudioLevelSnapshot {
+            level: smoothed,
+            is_speaking: speaking,
+            has_pcm: true,
+            last_pcm_ms: now_ms,
+            last_voice_ms,
+        }
+    }
+
+    /// Reads the current atomic snapshot without locking.
+    pub fn snapshot(&self) -> AudioLevelSnapshot {
+        use std::sync::atomic::Ordering;
+        let has_pcm = self.has_pcm.load(Ordering::Acquire);
+        let level = sanitize_audio_level(f32::from_bits(self.level_bits.load(Ordering::Acquire)));
+        let is_speaking = self.is_speaking.load(Ordering::Acquire);
+        let last_pcm_ms = self.last_pcm_ms.load(Ordering::Acquire);
+        let last_voice_ms = self.last_voice_ms.load(Ordering::Acquire);
+        AudioLevelSnapshot {
+            level,
+            is_speaking,
+            has_pcm,
+            last_pcm_ms,
+            last_voice_ms,
+        }
+    }
+
+    /// Fuses real-time PCM metering with slower server `ActiveSpeakersChanged`
+    /// fallback signaling while enforcing mute/deafen/disconnect zeroing.
+    pub fn fused_state(
+        &self,
+        now_ms: u64,
+        server_speaking: bool,
+        server_level: f32,
+        suppressed: bool,
+    ) -> (f32, bool) {
+        if suppressed {
+            return (0.0, false);
+        }
+        let snap = self.snapshot();
+        if snap.has_pcm && now_ms.saturating_sub(snap.last_pcm_ms) <= AUDIO_PCM_STALE_MS {
+            let speaking = snap.is_speaking
+                && now_ms.saturating_sub(snap.last_voice_ms) <= AUDIO_SPEAKING_HOLD_MS;
+            return (snap.level, speaking);
+        }
+        let fallback_level = sanitize_audio_level(server_level);
+        (fallback_level, server_speaking)
+    }
+}
+
+/// Computes the exported `local_audio_level` while strictly enforcing
+/// `muted || deafened || !transmitting || !connected => 0.0`.
+pub fn compute_local_audio_level(
+    participants: &[ParticipantState],
+    local_identity: Option<&str>,
+    transmitting: bool,
+    muted: bool,
+    deafened: bool,
+    connected: bool,
+) -> f32 {
+    if !connected || muted || deafened || !transmitting {
+        return 0.0;
+    }
+    let Some(local_id) = local_identity else {
+        return 0.0;
+    };
+    participants
+        .iter()
+        .find(|p| p.identity == local_id)
+        .map(|p| sanitize_audio_level(p.audio_level))
+        .unwrap_or(0.0)
+}
+
 /// Media and policy options applied when joining or updating a voice session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceMediaOptions {
@@ -1475,6 +1714,44 @@ pub struct AudioQoSStats {
     pub packet_loss_pct: f32,
     pub bitrate_kbps: u32,
     pub frames_lost: u64,
+}
+
+/// Direction of an audio device (`input` for microphone, `output` for speaker/headset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioDeviceKind {
+    Input,
+    Output,
+}
+
+/// Descriptor for an available audio input or output device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: AudioDeviceKind,
+    pub index: usize,
+    pub is_default: bool,
+}
+
+/// Snapshot of enumerated audio input/output devices and active selections.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDeviceList {
+    pub inputs: Vec<AudioDeviceInfo>,
+    pub outputs: Vec<AudioDeviceInfo>,
+    #[serde(default)]
+    pub selected_input_id: Option<String>,
+    #[serde(default)]
+    pub selected_output_id: Option<String>,
+}
+
+/// Normalizes an optional device ID: trims whitespace and treats `None` or empty
+/// strings as the OS default device (`None`).
+pub(crate) fn normalize_audio_device_id(device_id: Option<&str>) -> Option<String> {
+    device_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 /// Capped exponential backoff policy with symmetric jitter for reconnection.
@@ -1576,6 +1853,30 @@ pub trait VoiceTransport: Send + Sync {
 
     /// Performs a fast channel switch using newly issued join parameters.
     fn fast_switch_channel(&mut self, params: VoiceJoinParams) -> Result<(), VoiceError>;
+
+    /// Enumerates available audio input and output devices along with the
+    /// currently selected device IDs.
+    fn list_audio_devices(&self) -> AudioDeviceList {
+        AudioDeviceList::default()
+    }
+
+    /// Selects the preferred audio input (microphone) device by ID.
+    /// Passing `None` or an empty string resets to the system default device.
+    fn set_input_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        let _ = device_id;
+        Err(VoiceError::Unsupported(
+            "audio input device selection is not supported by this transport".to_string(),
+        ))
+    }
+
+    /// Selects the preferred audio output (speaker/headset) device by ID.
+    /// Passing `None` or an empty string resets to the system default device.
+    fn set_output_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        let _ = device_id;
+        Err(VoiceError::Unsupported(
+            "audio output device selection is not supported by this transport".to_string(),
+        ))
+    }
 }
 
 /// Offline in-memory [`VoiceTransport`] implementation for desktop development
@@ -1587,6 +1888,10 @@ pub struct MockVoiceTransport {
     options: VoiceMediaOptions,
     participants: Vec<ParticipantState>,
     qos: Option<AudioQoSStats>,
+    available_inputs: Vec<AudioDeviceInfo>,
+    available_outputs: Vec<AudioDeviceInfo>,
+    selected_input_id: Option<String>,
+    selected_output_id: Option<String>,
     reconnect_policy: ReconnectPolicy,
 }
 
@@ -1597,7 +1902,8 @@ impl Default for MockVoiceTransport {
 }
 
 impl MockVoiceTransport {
-    /// Creates a disconnected mock transport with default media and reconnect settings.
+    /// Creates a disconnected mock transport with default media, mock audio
+    /// devices, and reconnect settings.
     pub fn new() -> Self {
         Self {
             state: VoiceConnectionState::Disconnected,
@@ -1605,8 +1911,34 @@ impl MockVoiceTransport {
             options: VoiceMediaOptions::default(),
             participants: Vec::new(),
             qos: None,
+            available_inputs: vec![AudioDeviceInfo {
+                id: "mock-input-default".to_string(),
+                name: "Default Microphone".to_string(),
+                kind: AudioDeviceKind::Input,
+                index: 0,
+                is_default: true,
+            }],
+            available_outputs: vec![AudioDeviceInfo {
+                id: "mock-output-default".to_string(),
+                name: "Default Speakers".to_string(),
+                kind: AudioDeviceKind::Output,
+                index: 0,
+                is_default: true,
+            }],
+            selected_input_id: None,
+            selected_output_id: None,
             reconnect_policy: ReconnectPolicy::default(),
         }
+    }
+
+    /// Replaces the simulated audio input and output device lists.
+    pub fn set_available_audio_devices(
+        &mut self,
+        inputs: Vec<AudioDeviceInfo>,
+        outputs: Vec<AudioDeviceInfo>,
+    ) {
+        self.available_inputs = inputs;
+        self.available_outputs = outputs;
     }
 
     /// Creates a disconnected mock transport configured with a custom [`ReconnectPolicy`].
@@ -1788,6 +2120,41 @@ impl VoiceTransport for MockVoiceTransport {
         self.participants = vec![local];
         Ok(())
     }
+
+    fn list_audio_devices(&self) -> AudioDeviceList {
+        AudioDeviceList {
+            inputs: self.available_inputs.clone(),
+            outputs: self.available_outputs.clone(),
+            selected_input_id: self.selected_input_id.clone(),
+            selected_output_id: self.selected_output_id.clone(),
+        }
+    }
+
+    fn set_input_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        let normalized = normalize_audio_device_id(device_id);
+        if let Some(ref id) = normalized {
+            if !self.available_inputs.iter().any(|d| d.id == *id) {
+                return Err(VoiceError::Transport(format!(
+                    "input device not found: {id}"
+                )));
+            }
+        }
+        self.selected_input_id = normalized;
+        Ok(())
+    }
+
+    fn set_output_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        let normalized = normalize_audio_device_id(device_id);
+        if let Some(ref id) = normalized {
+            if !self.available_outputs.iter().any(|d| d.id == *id) {
+                return Err(VoiceError::Transport(format!(
+                    "output device not found: {id}"
+                )));
+            }
+        }
+        self.selected_output_id = normalized;
+        Ok(())
+    }
 }
 
 pub mod ffi;
@@ -1852,6 +2219,90 @@ mod tests {
             policy.delay_for_attempt(0, 5.0),
             Some(Duration::from_millis(600))
         );
+    }
+
+    #[test]
+    fn mock_transport_audio_device_enumeration_and_switching() {
+        let mut transport = MockVoiceTransport::new();
+        let initial = transport.list_audio_devices();
+        assert_eq!(initial.inputs.len(), 1);
+        assert_eq!(initial.outputs.len(), 1);
+        assert_eq!(initial.inputs[0].kind, AudioDeviceKind::Input);
+        assert_eq!(initial.outputs[0].kind, AudioDeviceKind::Output);
+        assert!(initial.selected_input_id.is_none());
+        assert!(initial.selected_output_id.is_none());
+
+        transport.set_available_audio_devices(
+            vec![
+                AudioDeviceInfo {
+                    id: "mic-1".to_string(),
+                    name: "Built-in Mic".to_string(),
+                    kind: AudioDeviceKind::Input,
+                    index: 0,
+                    is_default: true,
+                },
+                AudioDeviceInfo {
+                    id: "mic-2".to_string(),
+                    name: "USB Mic".to_string(),
+                    kind: AudioDeviceKind::Input,
+                    index: 1,
+                    is_default: false,
+                },
+            ],
+            vec![
+                AudioDeviceInfo {
+                    id: "spk-1".to_string(),
+                    name: "Speakers".to_string(),
+                    kind: AudioDeviceKind::Output,
+                    index: 0,
+                    is_default: true,
+                },
+                AudioDeviceInfo {
+                    id: "spk-2".to_string(),
+                    name: "Headset".to_string(),
+                    kind: AudioDeviceKind::Output,
+                    index: 1,
+                    is_default: false,
+                },
+            ],
+        );
+
+        // Select valid devices before connecting.
+        assert!(transport.set_input_device(Some("mic-2")).is_ok());
+        assert!(transport.set_output_device(Some("spk-2")).is_ok());
+        let selected = transport.list_audio_devices();
+        assert_eq!(selected.selected_input_id.as_deref(), Some("mic-2"));
+        assert_eq!(selected.selected_output_id.as_deref(), Some("spk-2"));
+
+        // Reject unknown devices without clobbering active selection.
+        assert!(transport.set_input_device(Some("missing-mic")).is_err());
+        assert!(transport.set_output_device(Some("missing-spk")).is_err());
+        let unchanged = transport.list_audio_devices();
+        assert_eq!(unchanged.selected_input_id.as_deref(), Some("mic-2"));
+        assert_eq!(unchanged.selected_output_id.as_deref(), Some("spk-2"));
+
+        // Live switching while connected persists across disconnect.
+        transport
+            .connect(sample_join("gen", "room-gen"), VoiceMediaOptions::default())
+            .expect("connect");
+        assert!(transport.set_input_device(Some("mic-1")).is_ok());
+        assert!(transport.set_output_device(Some("  ")).is_ok());
+        let live = transport.list_audio_devices();
+        assert_eq!(live.selected_input_id.as_deref(), Some("mic-1"));
+        assert!(live.selected_output_id.is_none());
+
+        assert!(transport.set_input_device(None).is_ok());
+        transport.disconnect().expect("disconnect");
+        assert!(transport.list_audio_devices().selected_input_id.is_none());
+
+        // Serialization roundtrip matches expected JSON schema.
+        let json = serde_json::to_value(&live).expect("serialize");
+        assert!(json["inputs"].is_array());
+        assert!(json["outputs"].is_array());
+        assert_eq!(json["inputs"][0]["kind"], "input");
+        assert_eq!(json["outputs"][0]["kind"], "output");
+        assert_eq!(json["selected_input_id"], "mic-1");
+        assert!(json["selected_output_id"].is_null());
     }
 
     #[test]
@@ -2377,5 +2828,96 @@ mod tests {
         assert_eq!(inbox.pop().unwrap().request_id, "req-1");
         inbox.clear();
         assert!(inbox.is_empty());
+    }
+
+    #[test]
+    fn pcm_level_rms_peak_and_attack_release_transitions() {
+        assert_eq!(compute_peak_level_i16(&[]), 0.0);
+        assert_eq!(compute_peak_level_i16(&[0; 160]), 0.0);
+        assert_eq!(compute_pcm_level_i16(&[]), 0.0);
+        assert_eq!(compute_pcm_level_i16(&[0; 160]), 0.0);
+
+        // Constant half-scale => RMS=0.5, peak=0.5 => blended=0.5.
+        let half = compute_pcm_level_i16(&[16_384; 160]);
+        assert!((half - 0.5).abs() < 1e-3, "expected ~0.5, got {half}");
+
+        // Full-scale negative minimum must not overflow i16::abs.
+        let full = compute_pcm_level_i16(&[i16::MIN; 160]);
+        assert!((full - 1.0).abs() < 1e-3, "expected ~1.0, got {full}");
+
+        // Transient spike elevates blended level above pure RMS.
+        let mut spike = vec![0i16; 160];
+        spike[0] = i16::MAX;
+        assert!(compute_pcm_level_i16(&spike) > compute_rms_level_i16(&spike));
+
+        // Fast attack and held release transitions on AtomicAudioMeter.
+        let meter = AtomicAudioMeter::new();
+        assert_eq!(meter.fused_state(100, true, 0.4, false), (0.4, true));
+        assert_eq!(meter.fused_state(100, true, 0.4, true), (0.0, false));
+
+        let loud = vec![12_000i16; 480];
+        let s1 = meter.observe_pcm_i16(&loud, 100);
+        assert!(s1.is_speaking);
+        assert!(s1.level > 0.2);
+
+        // Fresh PCM overrides stale ActiveSpeakersChanged=false.
+        assert_eq!(meter.fused_state(120, false, 0.0, false).1, true);
+
+        // Silence decays gradually while staying speaking during hold window.
+        let silence = vec![0i16; 480];
+        let s2 = meter.observe_pcm_i16(&silence, 150);
+        assert!(s2.level < s1.level);
+        assert!(s2.is_speaking);
+
+        // Once hold duration elapses, speaking drops back to false even if
+        // server ActiveSpeakersChanged is still stuck true.
+        let s3 = meter.observe_pcm_i16(&silence, 320);
+        assert!(!s3.is_speaking);
+        assert_eq!(meter.fused_state(320, true, 0.5, false).1, false);
+
+        // Once PCM goes stale (> AUDIO_PCM_STALE_MS), fall back to server signaling.
+        assert_eq!(
+            meter.fused_state(320 + AUDIO_PCM_STALE_MS + 1, true, 0.5, false),
+            (0.5, true)
+        );
+
+        // Suppressed (muted/deafened/PTT inactive/disconnected) always zeroes.
+        assert_eq!(meter.fused_state(120, true, 0.9, true), (0.0, false));
+        meter.reset();
+        assert_eq!(meter.snapshot().level, 0.0);
+        assert!(!meter.snapshot().is_speaking);
+        assert!(!meter.snapshot().has_pcm);
+    }
+
+    #[test]
+    fn compute_local_audio_level_respects_mute_deafen_ptt_and_disconnect() {
+        let participants = vec![ParticipantState {
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            is_muted: false,
+            is_speaking: true,
+            is_deafened: false,
+            audio_level: 0.72,
+        }];
+        assert_eq!(
+            compute_local_audio_level(&participants, Some("alice"), true, false, false, true),
+            0.72
+        );
+        assert_eq!(
+            compute_local_audio_level(&participants, Some("alice"), false, false, false, true),
+            0.0
+        );
+        assert_eq!(
+            compute_local_audio_level(&participants, Some("alice"), true, true, false, true),
+            0.0
+        );
+        assert_eq!(
+            compute_local_audio_level(&participants, Some("alice"), true, false, true, true),
+            0.0
+        );
+        assert_eq!(
+            compute_local_audio_level(&participants, Some("alice"), true, false, false, false),
+            0.0
+        );
     }
 }
