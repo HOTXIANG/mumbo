@@ -152,7 +152,7 @@ All official LiveKit SDKs share compatible SFrame frame formats and `keyIndex` s
 
 | Platform | LiveKit SDK | SFrame Scope | Interop Contract |
 | --- | --- | --- | --- |
-| iOS / macOS (`clients/apple/`) | LiveKit Swift SDK | Media tracks, Data Channels, Data Tracks (`E2EEOptions`) | Shared `keyIndex` & `sframe_shared_key` (future `sframe_ratchet`) |
+| iOS / macOS (`clients/apple/`) | LiveKit Swift SDK | Media tracks, Data Channels, Data Tracks (`EncryptionOptions`) | Implemented: `keyIndex` & epoch ratcheting, forward-secrecy HKDF/X25519 envelope helpers, decryption-failure reporting, disconnect zeroization |
 | Android (`clients/android/`) | LiveKit Android SDK | Media tracks, Data Channels, Data Tracks | Same SFrame framing & `keyIndex` semantics |
 | Linux / Windows (`core/`, `clients/linux/`, `clients/windows/`) | LiveKit Rust SDK | Media tracks, Data Channels, Data Tracks | Same SFrame framing & `keyIndex` semantics |
 | Web (`clients/web/`) | LiveKit JS SDK | WebRTC Insertable Streams (Worker-backed SFrame) | Same SFrame framing & `keyIndex` semantics |

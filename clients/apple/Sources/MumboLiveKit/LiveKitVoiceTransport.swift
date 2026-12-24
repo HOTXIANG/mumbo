@@ -44,6 +44,17 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         LiveKitAudioRackBridge.shared.meterSnapshot()
     }
     public private(set) var audioProcessingConfig: AudioProcessingConfig = .preset(.voice)
+    public private(set) var e2eeState: MumboE2EEState = .disabled {
+        didSet {
+            if e2eeState != oldValue {
+                onE2EEStateChange?(e2eeState)
+            }
+            onStateChange?()
+        }
+    }
+    public private(set) var e2eeConfiguration: MumboE2EEConfiguration = .disabled
+    public private(set) var e2eeKeyIndex: Int32 = 0
+    public private(set) var e2eeEpoch: UInt64 = 0
     public var onStateChange: (() -> Void)?
     public var onMediaStateChange: (() -> Void)?
     public var onChatMessageReceived: ((MumboChatMessage) -> Void)?
@@ -51,10 +62,17 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public var onTextStreamReceived: ((MumboTextMessage) -> Void)?
     public var onByteStreamReceived: ((MumboByteStreamMessage) -> Void)?
     public var onTelemetryFrameReceived: ((MumboTelemetryFrame) -> Void)?
+    public var onE2EEStateChange: ((MumboE2EEState) -> Void)?
+    public var onE2EEKeyRotation: ((MumboE2EEKeyRotationEvent) -> Void)?
+    public var onE2EEDecryptionFailure: ((MumboE2EEDecryptionFailureEvent) -> Void)?
     public var chatTransportMode: MumboChatTransportMode = .textStream
 
     private var room: Room?
     private var delegateProxy: RoomDelegateProxy?
+    private var e2eeKeyProvider: BaseKeyProvider?
+    private var activeE2EEKeyMaterial: MumboE2EEKeyMaterial?
+    private var e2eeParticipantIDsWithKeys: Set<String> = []
+    private var hasStagedE2EEKey: Bool = false
     private var meteringTask: Task<Void, Never>?
     private var qosSamplingTask: Task<Void, Never>?
     private var lastQoSSampleUptime: UInt64 = 0
@@ -103,11 +121,59 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
         let previousRoom = room
         let previousProxy = delegateProxy
+        let previousKeyProvider = e2eeKeyProvider
+        let previousParticipantIDs = e2eeParticipantIDsWithKeys
         detachNoiseCancellationProcessor()
         LiveKitAudioRackBridge.shared.detachProcessors()
         stopQoSSamplingLoop()
         stopMeteringLoop()
         resetRemoteVolumeQueue()
+
+        let effectiveE2EE = resolveE2EEConfiguration(for: joinToken)
+        let stagedKeyForConnect = hasStagedE2EEKey
+        hasStagedE2EEKey = false
+
+        // Clean up any prior room's E2EE provider and prevent stale key retention/reuse across rooms.
+        if let previousRoom {
+            previousRoom.setE2EEEnabled(false)
+        }
+        if let previousKeyProvider {
+            Self.zeroizeProvider(previousKeyProvider, participantIDs: previousParticipantIDs)
+        }
+        e2eeParticipantIDsWithKeys.removeAll()
+        e2eeKeyProvider = nil
+
+        if !effectiveE2EE.enabled || (previousRoom != nil && !stagedKeyForConnect) {
+            activeE2EEKeyMaterial?.zeroize()
+            activeE2EEKeyMaterial = nil
+        }
+
+        e2eeConfiguration = effectiveE2EE
+        let encryptionOptions: EncryptionOptions?
+        let preparedKeyProvider: BaseKeyProvider?
+        if effectiveE2EE.enabled {
+            let provider = BaseKeyProvider(options: Self.makeKeyProviderOptions(from: effectiveE2EE))
+            if let material = activeE2EEKeyMaterial, !material.isZeroized {
+                applyKeyMaterial(
+                    material,
+                    to: provider,
+                    config: effectiveE2EE,
+                    participantID: effectiveE2EE.sharedKeyMode ? nil : joinToken.identity
+                )
+                e2eeKeyIndex = provider.getCurrentKeyIndex()
+                e2eeEpoch = material.epoch
+            } else {
+                e2eeKeyIndex = 0
+                e2eeEpoch = 0
+            }
+            preparedKeyProvider = provider
+            encryptionOptions = EncryptionOptions(keyProvider: provider, encryptionType: .gcm)
+        } else {
+            preparedKeyProvider = nil
+            encryptionOptions = nil
+            e2eeKeyIndex = 0
+            e2eeEpoch = 0
+        }
 
         let roomOptions = RoomOptions(
             defaultCameraCaptureOptions: Self.makeCameraCaptureOptions(from: videoPublishDefaults),
@@ -120,6 +186,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             defaultAudioPublishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: effectiveConfig),
             adaptiveStream: videoPublishDefaults.adaptiveStream,
             dynacast: videoPublishDefaults.dynacast,
+            encryptionOptions: encryptionOptions,
             singlePeerConnection: connectionOptions.singlePeerConnection
         )
         let newRoom = Room(roomOptions: roomOptions)
@@ -128,6 +195,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
         self.room = newRoom
         self.delegateProxy = proxy
+        self.e2eeKeyProvider = preparedKeyProvider
         self.activeChannelID = joinToken.channelID
         self.activeRoomName = joinToken.roomName
         self.activeServerURL = joinToken.url
@@ -207,6 +275,15 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             }
 
             connectionState = .connected(roomName: joinToken.roomName)
+            if effectiveE2EE.enabled {
+                if let material = activeE2EEKeyMaterial, !material.isZeroized {
+                    e2eeState = .active
+                } else {
+                    e2eeState = .keyMismatch
+                }
+            } else {
+                e2eeState = .disabled
+            }
             sfuChannelMediaACL = Self.channelMediaACL(from: newRoom.localParticipant.permissions)
             refreshAudioDevices()
             startMeteringLoop()
@@ -229,6 +306,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             stopMeteringLoop()
             stopObservingAudioDevices()
             resetRemoteVolumeQueue()
+            clearE2EEKeysSync(nextState: effectiveE2EE.enabled ? .error : .disabled)
             self.room = nil
             self.delegateProxy = nil
             self.lastPublishedAudioConfig = nil
@@ -250,6 +328,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     public func disconnect() async {
         connectionGeneration &+= 1
+        let expectedGeneration = connectionGeneration
         switchTask?.cancel()
         switchTask = nil
         detachNoiseCancellationProcessor()
@@ -261,6 +340,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
         let existingRoom = room
         let existingProxy = delegateProxy
+
+        // Zeroize in-memory keys and room E2EE synchronously before the first suspension point
+        // so a concurrent connect() can never be wiped by a resuming disconnect().
+        clearE2EEKeysSync(nextState: .disabled)
 
         room = nil
         delegateProxy = nil
@@ -288,8 +371,251 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             await existingRoom.disconnect()
         }
 
-        connectionState = .disconnected
-        onMediaStateChange?()
+        if expectedGeneration == connectionGeneration {
+            connectionState = .disconnected
+            onMediaStateChange?()
+        }
+    }
+
+    // MARK: - Application-Layer SFrame E2EE
+
+    public func configureE2EE(_ configuration: MumboE2EEConfiguration, initialKey: MumboE2EEKeyMaterial?) async throws {
+        let normalized = configuration.normalized()
+        guard normalized.enabled else {
+            clearE2EEKeysSync(nextState: .disabled)
+            return
+        }
+        // Fail closed: LiveKit's Room.setE2EEEnabled(true) is a silent no-op if the active Room
+        // was constructed without EncryptionOptions. Never report .active on a plaintext room.
+        if room != nil, case .connected = connectionState, e2eeKeyProvider == nil {
+            e2eeState = .disabled
+            throw MumboE2EEError.configurationMismatch(
+                "Cannot enable E2EE on an active plaintext room; reconnect with E2EE enabled"
+            )
+        }
+        if let initialKey {
+            guard !initialKey.isZeroized else {
+                throw MumboE2EEError.keyZeroized
+            }
+            guard initialKey.keyByteCount >= normalized.keySize.byteCount else {
+                throw MumboE2EEError.invalidKeyLength(
+                    expectedMinimum: normalized.keySize.byteCount,
+                    actual: initialKey.keyByteCount
+                )
+            }
+            activeE2EEKeyMaterial?.zeroize()
+            activeE2EEKeyMaterial = initialKey
+            hasStagedE2EEKey = true
+            e2eeKeyIndex = MumboE2EEKeyMaterial.normalizedIndex(initialKey.keyIndex, ringSize: normalized.keyRingSize)
+            e2eeEpoch = initialKey.epoch
+
+            if let provider = e2eeKeyProvider {
+                let participantID = normalized.sharedKeyMode ? nil : room?.localParticipant.identity?.stringValue
+                applyKeyMaterial(initialKey, to: provider, config: normalized, participantID: participantID)
+                e2eeKeyIndex = provider.getCurrentKeyIndex()
+            }
+        }
+        e2eeConfiguration = normalized
+        if let room, case .connected = connectionState {
+            hasStagedE2EEKey = false
+            let hasKey = activeE2EEKeyMaterial.map { !$0.isZeroized } ?? false
+            room.setE2EEEnabled(true)
+            e2eeState = hasKey ? .active : .keyMismatch
+        } else {
+            e2eeState = .disabled
+        }
+    }
+
+    @discardableResult
+    public func rotateE2EEKey(keyData: Data, keyIndex: Int32? = nil) async throws -> MumboE2EEKeyRotationEvent {
+        let config = e2eeConfiguration.normalized()
+        guard config.enabled else {
+            throw MumboE2EEError.notEnabled
+        }
+        let requiredBytes = config.keySize.byteCount
+        guard keyData.count >= requiredBytes else {
+            throw MumboE2EEError.invalidKeyLength(expectedMinimum: requiredBytes, actual: keyData.count)
+        }
+        let targetIndex = MumboE2EEKeyMaterial.normalizedIndex(keyIndex ?? (e2eeKeyIndex &+ 1), ringSize: config.keyRingSize)
+        var bytes = [UInt8](keyData)
+        defer { MumboE2EEKeyMaterial.secureZero(&bytes) }
+
+        let nextMaterial: MumboE2EEKeyMaterial
+        if let existing = activeE2EEKeyMaterial {
+            let result = try existing.replaceKey(with: bytes, keyIndex: targetIndex, expectedMinimumLength: requiredBytes)
+            e2eeKeyIndex = result.keyIndex
+            e2eeEpoch = result.epoch
+            nextMaterial = existing
+        } else {
+            let nextEpoch = e2eeEpoch &+ 1
+            nextMaterial = try MumboE2EEKeyMaterial(
+                keyBytes: bytes,
+                keyIndex: targetIndex,
+                epoch: nextEpoch,
+                mode: config.mode,
+                keyRingSize: config.keyRingSize
+            )
+            activeE2EEKeyMaterial = nextMaterial
+            e2eeKeyIndex = targetIndex
+            e2eeEpoch = nextEpoch
+        }
+
+        let localIdentity = room?.localParticipant.identity?.stringValue ?? (lastIdentity.isEmpty ? nil : lastIdentity)
+        if let provider = e2eeKeyProvider {
+            let participantID = config.sharedKeyMode ? nil : localIdentity
+            applyKeyMaterial(nextMaterial, to: provider, config: config, participantID: participantID)
+            e2eeKeyIndex = provider.getCurrentKeyIndex()
+        }
+
+        if case .connected = connectionState {
+            e2eeState = .active
+        }
+        let event = MumboE2EEKeyRotationEvent(
+            keyIndex: e2eeKeyIndex,
+            epoch: e2eeEpoch,
+            mode: config.mode,
+            participantIdentity: localIdentity
+        )
+        onE2EEKeyRotation?(event)
+        return event
+    }
+
+    @discardableResult
+    public func ratchetE2EEKey(participantIdentity: String? = nil, keyIndex: Int32? = nil) async throws -> MumboE2EEKeyRotationEvent {
+        let config = e2eeConfiguration.normalized()
+        guard config.enabled else {
+            throw MumboE2EEError.notEnabled
+        }
+        let targetIndex = MumboE2EEKeyMaterial.normalizedIndex(keyIndex ?? e2eeKeyIndex, ringSize: config.keyRingSize)
+        let localIdentity = room?.localParticipant.identity?.stringValue ?? (lastIdentity.isEmpty ? nil : lastIdentity)
+        let effectiveParticipantID = participantIdentity ?? (config.sharedKeyMode ? nil : localIdentity)
+
+        if let provider = e2eeKeyProvider {
+            if !config.sharedKeyMode, effectiveParticipantID == nil {
+                throw MumboE2EEError.configurationMismatch("participantIdentity required for non-shared-key ratchet")
+            }
+            guard var ratcheted = provider.ratchetKey(participantId: effectiveParticipantID, index: targetIndex),
+                  !ratcheted.isEmpty else {
+                throw MumboE2EEError.keyRotationFailed("LiveKit key provider returned nil")
+            }
+            defer { MumboE2EEKeyMaterial.secureZero(&ratcheted) }
+            if let existing = activeE2EEKeyMaterial, !existing.isZeroized {
+                let result = try existing.replaceKey(
+                    with: [UInt8](ratcheted),
+                    keyIndex: targetIndex,
+                    expectedMinimumLength: min(MumboE2EEKeyMaterial.minimumKeyByteCount, ratcheted.count)
+                )
+                e2eeKeyIndex = result.keyIndex
+                e2eeEpoch = result.epoch
+            } else {
+                e2eeKeyIndex = targetIndex
+                e2eeEpoch &+= 1
+            }
+            if let effectiveParticipantID {
+                e2eeParticipantIDsWithKeys.insert(effectiveParticipantID)
+            }
+        } else if let material = activeE2EEKeyMaterial, !material.isZeroized {
+            e2eeEpoch = try material.ratchetForward()
+            e2eeKeyIndex = targetIndex
+        } else {
+            throw MumboE2EEError.missingKeyMaterial
+        }
+
+        if case .connected = connectionState {
+            e2eeState = .active
+        }
+        let event = MumboE2EEKeyRotationEvent(
+            keyIndex: e2eeKeyIndex,
+            epoch: e2eeEpoch,
+            mode: config.mode,
+            participantIdentity: effectiveParticipantID
+        )
+        onE2EEKeyRotation?(event)
+        return event
+    }
+
+    public func clearE2EEKeys() async {
+        clearE2EEKeysSync(nextState: .disabled)
+    }
+
+    private func clearE2EEKeysSync(nextState: MumboE2EEState = .disabled) {
+        if let provider = e2eeKeyProvider {
+            Self.zeroizeProvider(provider, participantIDs: e2eeParticipantIDsWithKeys)
+        }
+        e2eeParticipantIDsWithKeys.removeAll()
+        e2eeKeyProvider = nil
+        activeE2EEKeyMaterial?.zeroize()
+        activeE2EEKeyMaterial = nil
+        hasStagedE2EEKey = false
+        room?.setE2EEEnabled(false)
+        e2eeConfiguration = .disabled
+        e2eeKeyIndex = 0
+        e2eeEpoch = 0
+        e2eeState = nextState
+    }
+
+    private static func zeroizeProvider(_ provider: BaseKeyProvider, participantIDs: Set<String>) {
+        let options = provider.options
+        let ringSize = max(1, options.keyRingSize)
+        let keyByteCount = max(1, Int(options.keySize.rawValue / 8))
+        var zeroBytes = Data(count: keyByteCount)
+        defer { MumboE2EEKeyMaterial.secureZero(&zeroBytes) }
+        if options.sharedKey {
+            for index in 0..<ringSize {
+                provider.setKey(keyData: zeroBytes, index: index)
+            }
+        } else {
+            for participantID in participantIDs {
+                for index in 0..<ringSize {
+                    provider.setKey(keyData: zeroBytes, participantId: participantID, index: index)
+                }
+            }
+        }
+        provider.setCurrentKeyIndex(0)
+    }
+
+    private func resolveE2EEConfiguration(for joinToken: JoinTokenResponse) -> MumboE2EEConfiguration {
+        if joinToken.isE2EEEnabled {
+            return e2eeConfiguration.enabled
+                ? e2eeConfiguration.normalized()
+                : MumboE2EEConfiguration.forMode(joinToken.effectiveE2EEMode)
+        }
+        if e2eeConfiguration.enabled, joinToken.e2eeEnabled != false {
+            return e2eeConfiguration.normalized()
+        }
+        return .disabled
+    }
+
+    private func applyKeyMaterial(
+        _ material: MumboE2EEKeyMaterial,
+        to provider: BaseKeyProvider,
+        config: MumboE2EEConfiguration,
+        participantID: String?
+    ) {
+        guard var keyData = material.copyKeyData() else { return }
+        defer { MumboE2EEKeyMaterial.secureZero(&keyData) }
+        let targetIndex = MumboE2EEKeyMaterial.normalizedIndex(material.keyIndex, ringSize: config.keyRingSize)
+        if config.sharedKeyMode {
+            provider.setKey(keyData: keyData, index: targetIndex)
+        } else if let participantID, !participantID.isEmpty {
+            provider.setKey(keyData: keyData, participantId: participantID, index: targetIndex)
+            provider.setCurrentKeyIndex(targetIndex)
+            e2eeParticipantIDsWithKeys.insert(participantID)
+        }
+    }
+
+    private static func makeKeyProviderOptions(from config: MumboE2EEConfiguration) -> KeyProviderOptions {
+        let kdf: KeyDerivationAlgorithm = (config.keyDerivationAlgorithm == .hkdf) ? .hkdf : .pbkdf2
+        let keySize: KeySize = (config.keySize == .bits128) ? .bits128 : .bits256
+        return KeyProviderOptions(
+            sharedKey: config.sharedKeyMode,
+            ratchetWindowSize: config.ratchetWindowSize,
+            failureTolerance: config.failureTolerance,
+            keyRingSize: config.keyRingSize,
+            discardFrameWhenCryptorNotReady: config.discardFrameWhenCryptorNotReady,
+            keyDerivationAlgorithm: kdf,
+            keySize: keySize
+        )
     }
 
     public func setMuted(_ muted: Bool) async throws {
@@ -1253,6 +1579,87 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
     }
 
+    fileprivate func handleRoomDidUpdateE2EEState(
+        sourceRoom: Room?,
+        publication: TrackPublication,
+        state: E2EEState
+    ) {
+        guard let room, let sourceRoom, sourceRoom === room else { return }
+        let trackSID = publication.sid.stringValue
+        switch state {
+        case .new:
+            break
+        case .ok:
+            e2eeState = .active
+        case .key_ratcheted:
+            e2eeEpoch &+= 1
+            e2eeState = .active
+            onE2EEKeyRotation?(
+                MumboE2EEKeyRotationEvent(
+                    keyIndex: e2eeKeyIndex,
+                    epoch: e2eeEpoch,
+                    mode: e2eeConfiguration.mode,
+                    participantIdentity: nil
+                )
+            )
+        case .missing_key:
+            e2eeState = .keyMismatch
+            onE2EEDecryptionFailure?(
+                MumboE2EEDecryptionFailureEvent(
+                    participantIdentity: nil,
+                    trackSID: trackSID,
+                    source: .media,
+                    reason: "missing_key"
+                )
+            )
+        case .decryption_failed:
+            e2eeState = .keyMismatch
+            onE2EEDecryptionFailure?(
+                MumboE2EEDecryptionFailureEvent(
+                    participantIdentity: nil,
+                    trackSID: trackSID,
+                    source: .media,
+                    reason: "decryption_failed"
+                )
+            )
+        case .encryption_failed:
+            e2eeState = .error
+            onE2EEDecryptionFailure?(
+                MumboE2EEDecryptionFailureEvent(
+                    participantIdentity: nil,
+                    trackSID: trackSID,
+                    source: .media,
+                    reason: "encryption_failed"
+                )
+            )
+        case .internal_error:
+            e2eeState = .error
+            onE2EEDecryptionFailure?(
+                MumboE2EEDecryptionFailureEvent(
+                    participantIdentity: nil,
+                    trackSID: trackSID,
+                    source: .media,
+                    reason: "internal_error"
+                )
+            )
+        @unknown default:
+            e2eeState = .error
+        }
+    }
+
+    fileprivate func handleRoomDidFailToDecryptData(sourceRoom: Room?) {
+        guard let room, let sourceRoom, sourceRoom === room else { return }
+        e2eeState = .keyMismatch
+        onE2EEDecryptionFailure?(
+            MumboE2EEDecryptionFailureEvent(
+                participantIdentity: nil,
+                trackSID: nil,
+                source: .dataChannel,
+                reason: "data_decryption_failed"
+            )
+        )
+    }
+
     fileprivate func handleRoomDidUpdatePermissions(
         sourceRoom: Room?,
         participant: Participant,
@@ -1300,6 +1707,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         activeServerURL = ""
         participantVolumes.removeAll()
         locallyMutedParticipantIDs.removeAll()
+        clearE2EEKeysSync()
 
         if let error {
             connectionState = .failed(error.localizedDescription)
@@ -1903,6 +2311,22 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
         }
     }
 
+    func room(_ room: Room, trackPublication: TrackPublication, didUpdateE2EEState state: E2EEState) {
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleRoomDidUpdateE2EEState(
+                sourceRoom: sourceRoom,
+                publication: trackPublication,
+                state: state
+            )
+        }
+    }
+
+    func room(_ room: Room, didFailToDecryptDataWithEror error: LiveKitError) {
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleRoomDidFailToDecryptData(sourceRoom: sourceRoom)
+        }
+    }
+
     func room(_ room: Room, participant: Participant, didUpdatePermissions permissions: ParticipantPermissions) {
         Task { @MainActor [weak self, weak sourceRoom = room] in
             self?.owner?.handleRoomDidUpdatePermissions(
@@ -1912,7 +2336,6 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
             )
         }
     }
-
     func room(_ room: Room, didDisconnectWithError error: LiveKitError?) {
         Task { @MainActor [weak self, weak sourceRoom = room] in
             self?.owner?.handleRoomDidDisconnect(sourceRoom: sourceRoom, error: error)
