@@ -242,19 +242,17 @@ impl LiveKitVoiceAdapter {
         config: LiveKitAdapterConfig,
         reconnect_policy: ReconnectPolicy,
     ) -> Self {
-        Self {
-            shared: Arc::new(Mutex::new(SharedRoomState::new(reconnect_policy))),
-            ..Self::new(config)
-        }
+        let mut adapter = Self::new(config);
+        adapter.shared = Arc::new(Mutex::new(SharedRoomState::new(reconnect_policy)));
+        adapter
     }
 
     /// Creates a disconnected adapter bound to an existing Tokio runtime handle
     /// (e.g., owned by `MumboVoiceHandle`).
     pub fn with_runtime_handle(config: LiveKitAdapterConfig, runtime_handle: Handle) -> Self {
-        Self {
-            runtime_handle: Some(runtime_handle),
-            ..Self::new(config)
-        }
+        let mut adapter = Self::new(config);
+        adapter.runtime_handle = Some(runtime_handle);
+        adapter
     }
 
     /// Returns the adapter configuration.
@@ -344,12 +342,10 @@ impl LiveKitVoiceAdapter {
             shared.options = options.clone();
         }
 
-        let room_options = RoomOptions {
-            auto_subscribe: self.config.auto_subscribe,
-            dynacast: self.config.dynacast,
-            connect_timeout: Duration::from_millis(self.config.connect_timeout_ms),
-            ..RoomOptions::default()
-        };
+        let mut room_options = RoomOptions::default();
+        room_options.auto_subscribe = self.config.auto_subscribe;
+        room_options.dynacast = self.config.dynacast;
+        room_options.connect_timeout = Duration::from_millis(self.config.connect_timeout_ms);
 
         let (room, events) = match Room::connect(&params.url, &params.token, room_options).await {
             Ok(pair) => pair,
