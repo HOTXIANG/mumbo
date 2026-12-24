@@ -1,0 +1,356 @@
+import { useEffect, useState } from "preact/hooks";
+import type { PresenceParticipant } from "../index.ts";
+import type { MumboWebClientController } from "./client-controller.ts";
+import {
+  classifyLatencyTone,
+  computeSplitViewEnabled,
+} from "./state.ts";
+import type { CompactPane, ThemePreference, WebAppViewState } from "./state.ts";
+import { WelcomeView } from "./WelcomeView.tsx";
+import { ChannelTreePane } from "./ChannelTreePane.tsx";
+import { ChatPane } from "./ChatPane.tsx";
+import { ConnectionStatsModal } from "./ConnectionStatsModal.tsx";
+import { ParticipantAudioModal } from "./ParticipantAudioModal.tsx";
+import { FloatingPttButton } from "./FloatingPttButton.tsx";
+import {
+  IconAlert,
+  IconCheck,
+  IconClose,
+  IconInfo,
+  IconLogOut,
+  IconMic,
+  IconMicOff,
+  IconMoon,
+  IconPhoneDown,
+  IconSpeaker,
+  IconSpeakerOff,
+  IconStats,
+  IconSun,
+} from "./Icons.tsx";
+
+interface AppProps {
+  controller: MumboWebClientController;
+  onRefreshQoS: () => void;
+}
+
+function nextTheme(theme: ThemePreference): ThemePreference {
+  if (theme === "system") return "light";
+  if (theme === "light") return "dark";
+  return "system";
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName.toLowerCase();
+  return tag === "input" || tag === "textarea" || target.isContentEditable;
+}
+
+export function App({ controller, onRefreshQoS }: AppProps) {
+  const [state, setState] = useState<WebAppViewState>(() => controller.getState());
+  const [splitEnabled, setSplitEnabled] = useState<boolean>(() =>
+    typeof window !== "undefined" ? computeSplitViewEnabled(window.innerWidth, true) : true,
+  );
+  const [compactPane, setCompactPane] = useState<CompactPane>("channels");
+  const [statsOpen, setStatsOpen] = useState(false);
+  const [audioModalUser, setAudioModalUser] = useState<PresenceParticipant | null>(null);
+
+  useEffect(() => controller.subscribe(setState), [controller]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (state.theme === "system") {
+      root.removeAttribute("data-theme");
+    } else {
+      root.setAttribute("data-theme", state.theme);
+    }
+  }, [state.theme]);
+
+  useEffect(() => {
+    const handleResize = () => {
+      setSplitEnabled((prev) => computeSplitViewEnabled(window.innerWidth, prev));
+    };
+    window.addEventListener("resize", handleResize);
+    return () => window.removeEventListener("resize", handleResize);
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        void controller.toggleMuted();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "d") {
+        e.preventDefault();
+        void controller.toggleDeafened();
+        return;
+      }
+      if (
+        e.code === "Space" &&
+        !e.repeat &&
+        state.transmitMode === "ptt" &&
+        state.connectionState.status === "connected" &&
+        !isEditableElement(e.target)
+      ) {
+        e.preventDefault();
+        void controller.setPttPressed(true);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space" && state.transmitMode === "ptt") {
+        void controller.setPttPressed(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+    };
+  }, [controller, state.transmitMode, state.connectionState.status]);
+
+  const handleCopyInvite = async () => {
+    const url = controller.buildCurrentInviteUrl();
+    if (!url) return;
+    try {
+      await navigator.clipboard.writeText(url);
+      controller.pushToast("success", "Invite link copied", "Token-free join link ready to share.");
+    } catch {
+      controller.pushToast("info", "Copy invite link manually", url);
+    }
+  };
+
+  const renderToasts = () =>
+    state.toasts.length > 0 ? (
+      <div class="toast-stack" role="region" aria-label="Notifications">
+        {state.toasts.map((toast) => (
+          <div key={toast.id} class={`toast-banner ${toast.tone}`} role="status">
+            <span class="toast-icon">
+              {toast.tone === "error" ? (
+                <IconAlert />
+              ) : toast.tone === "success" ? (
+                <IconCheck />
+              ) : (
+                <IconInfo />
+              )}
+            </span>
+            <div class="toast-content">
+              <strong>{toast.title}</strong>
+              {toast.detail && <span>{toast.detail}</span>}
+            </div>
+            <button
+              type="button"
+              class="btn-ghost"
+              onClick={() => controller.dismissToast(toast.id)}
+              aria-label="Dismiss notification"
+            >
+              <IconClose />
+            </button>
+          </div>
+        ))}
+      </div>
+    ) : null;
+
+  if (!state.serverConnected) {
+    return (
+      <>
+        <WelcomeView
+          state={state}
+          onServerUrlChange={(url) => controller.setServerUrl(url)}
+          onDisplayNameChange={(name) => controller.setDisplayName(name)}
+          onIdentityChange={(id) => controller.setIdentity(id)}
+          onCycleTheme={() => controller.setTheme(nextTheme(state.theme))}
+          onConnect={() => {
+            void controller.connectToServer();
+          }}
+        />
+        {renderToasts()}
+      </>
+    );
+  }
+
+  const rttTone = classifyLatencyTone(state.serverRttMs);
+  const inVoice = state.connectionState.status === "connected";
+  const failedVoice =
+    state.connectionState.status === "failed" ? state.connectionState.message : null;
+
+  return (
+    <div class="app-shell">
+      <header class="app-toolbar">
+        <div class="toolbar-left">
+          <span class="toolbar-title">{state.serverInfo?.name ?? "Mumbo Server"}</span>
+          <span class={`rtt-dot ${rttTone}`} title="Control-plane HTTP RTT">
+            {state.serverRttMs !== null ? `${state.serverRttMs} ms` : "—"}
+          </span>
+        </div>
+
+        <div class="toolbar-right">
+          <button
+            type="button"
+            class={`btn-glass-pill${state.transmitMode === "ptt" ? " active-blue" : ""}`}
+            onClick={() =>
+              void controller.setTransmitMode(state.transmitMode === "ptt" ? "vad" : "ptt")
+            }
+            title="Toggle Push-to-Talk / Voice Activity"
+          >
+            {state.transmitMode === "ptt" ? "PTT" : "VAD"}
+          </button>
+
+          <div class="toolbar-pill-group" role="group" aria-label="Audio controls">
+            <button
+              type="button"
+              class={`toolbar-icon-btn${state.isDeafened ? " state-deafened" : ""}`}
+              onClick={() => void controller.toggleDeafened()}
+              title={state.isDeafened ? "Undeafen (Shift+Cmd/Ctrl+D)" : "Deafen (Shift+Cmd/Ctrl+D)"}
+              aria-label={state.isDeafened ? "Undeafen" : "Deafen"}
+              aria-pressed={state.isDeafened}
+            >
+              {state.isDeafened ? <IconSpeakerOff /> : <IconSpeaker />}
+            </button>
+
+            <button
+              type="button"
+              class={`toolbar-icon-btn${
+                state.isDeafened ? " state-deafened" : state.isMuted ? " state-muted" : ""
+              }`}
+              onClick={() => void controller.toggleMuted()}
+              title={state.isMuted ? "Unmute (Shift+Cmd/Ctrl+M)" : "Mute (Shift+Cmd/Ctrl+M)"}
+              aria-label={state.isMuted ? "Unmute microphone" : "Mute microphone"}
+              aria-pressed={state.isMuted}
+            >
+              {state.isMuted || state.isDeafened ? <IconMicOff /> : <IconMic />}
+            </button>
+
+            {inVoice && (
+              <button
+                type="button"
+                class="toolbar-icon-btn state-hangup"
+                onClick={() => void controller.leaveChannel()}
+                title="Leave voice channel"
+                aria-label="Leave voice channel"
+              >
+                <IconPhoneDown />
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            class="btn-ghost"
+            onClick={() => {
+              setStatsOpen(true);
+              if (inVoice) onRefreshQoS();
+            }}
+            title="Connection stats & invite link"
+            aria-label="Connection stats"
+          >
+            <IconStats />
+          </button>
+
+          <button
+            type="button"
+            class="btn-ghost"
+            onClick={() => controller.setTheme(nextTheme(state.theme))}
+            title={`Theme: ${state.theme}`}
+            aria-label={`Switch theme (current: ${state.theme})`}
+          >
+            {state.theme === "dark" ? <IconMoon /> : <IconSun />}
+          </button>
+
+          <button
+            type="button"
+            class="btn-ghost"
+            onClick={() => void controller.disconnectServer()}
+            title="Disconnect from server"
+            aria-label="Disconnect from server"
+          >
+            <IconLogOut />
+          </button>
+        </div>
+      </header>
+
+      {!splitEnabled && (
+        <nav class="compact-tabs" aria-label="View switcher">
+          <button
+            type="button"
+            class={`compact-tab${compactPane === "channels" ? " active" : ""}`}
+            onClick={() => setCompactPane("channels")}
+          >
+            Channels
+          </button>
+          <button
+            type="button"
+            class={`compact-tab${compactPane === "chat" ? " active" : ""}`}
+            onClick={() => setCompactPane("chat")}
+          >
+            Chat
+          </button>
+        </nav>
+      )}
+
+      <main class={`split-body${splitEnabled ? "" : " compact"}`}>
+        {(splitEnabled || compactPane === "channels") && (
+          <ChannelTreePane
+            state={state}
+            onQueryChange={(q) => controller.setChannelQuery(q)}
+            onToggleCollapse={(id) => controller.toggleChannelCollapsed(id)}
+            onSelectChannel={(id) => {
+              controller.selectChannel(id);
+              if (!splitEnabled) setCompactPane("chat");
+            }}
+            onJoinChannel={(id) => {
+              void controller.joinChannel(id);
+              if (!splitEnabled) setCompactPane("chat");
+            }}
+            onOpenParticipantAudio={(p) => setAudioModalUser(p)}
+          />
+        )}
+
+        {(splitEnabled || compactPane === "chat") && (
+          <ChatPane
+            state={state}
+            onJoinChannel={(id) => void controller.joinChannel(id)}
+            onSendMessage={(body, retryId) => void controller.sendChatMessage(body, retryId)}
+          />
+        )}
+      </main>
+
+      {failedVoice && (
+        <div class="status-banner" role="alert">
+          <IconAlert size={14} />
+          <span>Voice unavailable: {failedVoice}</span>
+        </div>
+      )}
+
+      {state.transmitMode === "ptt" && (
+        <FloatingPttButton
+          pressed={state.isPttPressed}
+          disabled={!inVoice || state.isDeafened}
+          onPressChange={(pressed) => void controller.setPttPressed(pressed)}
+        />
+      )}
+
+      {statsOpen && (
+        <ConnectionStatsModal
+          state={state}
+          inviteUrl={controller.buildCurrentInviteUrl()}
+          onRefreshQoS={onRefreshQoS}
+          onCopyInvite={() => void handleCopyInvite()}
+          onClose={() => setStatsOpen(false)}
+        />
+      )}
+
+      {audioModalUser && (
+        <ParticipantAudioModal
+          participant={audioModalUser}
+          preference={state.participantAudio[audioModalUser.identity] ?? { gain: 1, muted: false }}
+          onChange={(partial) => controller.setParticipantAudio(audioModalUser.identity, partial)}
+          onReset={() => controller.resetParticipantAudio(audioModalUser.identity)}
+          onClose={() => setAudioModalUser(null)}
+        />
+      )}
+
+      {renderToasts()}
+    </div>
+  );
+}

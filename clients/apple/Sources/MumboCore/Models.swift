@@ -28,11 +28,16 @@ public struct MumboPublicStatus: Codable, Equatable, Sendable {
     public let activeUsers: Int?
     public let maxUsers: Int
     public let allowAnonymous: Bool
+    public let serverLoopbackEnabled: Bool?
     public let serverTime: String
 
     public var isFull: Bool {
         guard let activeUsers, maxUsers > 0 else { return false }
         return activeUsers >= maxUsers
+    }
+
+    public var isServerLoopbackEnabled: Bool {
+        serverLoopbackEnabled ?? false
     }
 
     enum CodingKeys: String, CodingKey {
@@ -42,6 +47,7 @@ public struct MumboPublicStatus: Codable, Equatable, Sendable {
         case activeUsers = "active_users"
         case maxUsers = "max_users"
         case allowAnonymous = "allow_anonymous"
+        case serverLoopbackEnabled = "server_loopback_enabled"
         case serverTime = "server_time"
     }
 
@@ -52,6 +58,7 @@ public struct MumboPublicStatus: Codable, Equatable, Sendable {
         activeUsers: Int? = nil,
         maxUsers: Int = 0,
         allowAnonymous: Bool = true,
+        serverLoopbackEnabled: Bool? = nil,
         serverTime: String
     ) {
         self.status = status
@@ -60,6 +67,7 @@ public struct MumboPublicStatus: Codable, Equatable, Sendable {
         self.activeUsers = activeUsers
         self.maxUsers = maxUsers
         self.allowAnonymous = allowAnonymous
+        self.serverLoopbackEnabled = serverLoopbackEnabled
         self.serverTime = serverTime
     }
 }
@@ -94,6 +102,11 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
     public let rootChannelID: String
     public let channelCount: Int
     public let mcpEndpoint: String?
+    public let serverLoopbackEnabled: Bool?
+
+    public var isServerLoopbackEnabled: Bool {
+        serverLoopbackEnabled ?? false
+    }
 
     enum CodingKeys: String, CodingKey {
         case serverID = "server_id"
@@ -104,6 +117,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         case rootChannelID = "root_channel_id"
         case channelCount = "channel_count"
         case mcpEndpoint = "mcp_endpoint"
+        case serverLoopbackEnabled = "server_loopback_enabled"
     }
 
     public init(
@@ -114,7 +128,8 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         rootChannelID: String,
         channelCount: Int,
         mcpEndpoint: String? = nil,
-        serverID: String? = nil
+        serverID: String? = nil,
+        serverLoopbackEnabled: Bool? = nil
     ) {
         self.serverID = serverID
         self.name = name
@@ -124,6 +139,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         self.rootChannelID = rootChannelID
         self.channelCount = channelCount
         self.mcpEndpoint = mcpEndpoint
+        self.serverLoopbackEnabled = serverLoopbackEnabled
     }
 }
 
@@ -1440,6 +1456,15 @@ public struct MumboConnectionStats: Equatable, Sendable {
 public enum MumboTransmitMode: String, Codable, CaseIterable, Equatable, Sendable {
     case vad
     case ptt
+    case continuous
+
+    public var displayName: String {
+        switch self {
+        case .vad: return "Voice Activity"
+        case .ptt: return "Push to Talk"
+        case .continuous: return "Continuous"
+        }
+    }
 }
 
 // MARK: - Channel Tree & Participant Models
@@ -3064,3 +3089,299 @@ public enum MumboE2EEKeyExchange {
     }
 }
 #endif
+
+// MARK: - Audio Loopback Monitoring Models (aligned with protocol/openapi.yaml #260)
+
+/// Mutually exclusive audio loopback monitoring mode.
+public enum MumboLoopbackMode: String, Codable, CaseIterable, Identifiable, Equatable, Hashable, Sendable {
+    case off
+    case local
+    case server
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .off: return "Off"
+        case .local: return "Local"
+        case .server: return "Server"
+        }
+    }
+
+    public var isActive: Bool {
+        self != .off
+    }
+
+    /// Only `.local` mode zeroes the shared capture post-processing delegate in place.
+    /// `.server` mode releases the normal channel microphone and publishes from its own
+    /// dedicated `Room`, so global capture zeroing would silence `pubRoom` itself.
+    public var pausesGlobalCaptureUplink: Bool {
+        self == .local
+    }
+}
+
+/// Safe default constants and clamping utilities for loopback playback gain.
+public enum MumboLoopbackDefaults {
+    public static let defaultGain: Double = 0.8
+    public static let gainRange: ClosedRange<Double> = 0.0...1.0
+
+    /// Clamps loopback monitoring gain into `0.0...1.0`, falling back to `defaultGain` for `NaN`.
+    public static func clampGain(_ raw: Double) -> Double {
+        if raw.isNaN {
+            return defaultGain
+        }
+        if raw <= gainRange.lowerBound {
+            return gainRange.lowerBound
+        }
+        if raw >= gainRange.upperBound {
+            return gainRange.upperBound
+        }
+        return raw
+    }
+}
+
+/// Request payload aligned with `POST /api/v1/loopback/session` (`CreateLoopbackSessionRequest`).
+public struct LoopbackSessionRequest: Codable, Equatable, Sendable {
+    public let identity: String
+    public let displayName: String?
+    public let channelID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case identity
+        case displayName = "display_name"
+        case channelID = "channel_id"
+    }
+
+    public init(
+        identity: String,
+        displayName: String? = nil,
+        channelID: String? = nil
+    ) {
+        self.identity = identity
+        self.displayName = displayName
+        self.channelID = channelID
+    }
+}
+
+/// Ephemeral dual-identity loopback session response aligned with `POST /api/v1/loopback/session`
+/// (`LoopbackSessionResponse` in `protocol/openapi.yaml`).
+///
+/// Redaction invariant: `description`, `debugDescription`, and `customMirror` strictly omit
+/// `publisherToken`, `subscriberToken`, and `roomName` so secrets cannot leak into logs or dumps.
+public struct LoopbackSessionResponse: Codable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public let sessionID: String
+    public let roomName: String
+    public let url: String
+    public let audioProfile: ChannelAudioProfile
+    public let publisherIdentity: String
+    public let subscriberIdentity: String
+    public let publisherToken: String
+    public let subscriberToken: String
+    public let tokenTTLSeconds: Int
+    public let expiresAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case sessionID = "session_id"
+        case roomName = "room_name"
+        case url
+        case audioProfile = "audio_profile"
+        case publisherIdentity = "publisher_identity"
+        case subscriberIdentity = "subscriber_identity"
+        case publisherToken = "publisher_token"
+        case subscriberToken = "subscriber_token"
+        case tokenTTLSeconds = "token_ttl_seconds"
+        case expiresAt = "expires_at"
+    }
+
+    public init(
+        sessionID: String,
+        roomName: String,
+        url: String,
+        audioProfile: ChannelAudioProfile,
+        publisherIdentity: String,
+        subscriberIdentity: String,
+        publisherToken: String,
+        subscriberToken: String,
+        tokenTTLSeconds: Int,
+        expiresAt: String
+    ) {
+        self.sessionID = sessionID
+        self.roomName = roomName
+        self.url = url
+        self.audioProfile = audioProfile
+        self.publisherIdentity = publisherIdentity
+        self.subscriberIdentity = subscriberIdentity
+        self.publisherToken = publisherToken
+        self.subscriberToken = subscriberToken
+        self.tokenTTLSeconds = tokenTTLSeconds
+        self.expiresAt = expiresAt
+    }
+
+    public var description: String {
+        "LoopbackSessionResponse(sessionID: \(sessionID), audioProfile: \(audioProfile.rawValue), tokenTTLSeconds: \(tokenTTLSeconds), expiresAt: \(expiresAt), publisherToken: [REDACTED], subscriberToken: [REDACTED], roomName: [REDACTED])"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(
+            self,
+            children: [
+                "sessionID": sessionID,
+                "audioProfile": audioProfile.rawValue,
+                "tokenTTLSeconds": tokenTTLSeconds,
+                "expiresAt": expiresAt,
+                "publisherToken": "[REDACTED]",
+                "subscriberToken": "[REDACTED]",
+                "roomName": "[REDACTED]"
+            ],
+            displayStyle: .struct
+        )
+    }
+}
+
+/// Live SFU round-trip telemetry for Server Loopback mode.
+/// Contains only aggregated metrics — never candidate IPs, room names, or JWTs.
+public struct MumboLoopbackTelemetry: Codable, Equatable, Sendable {
+    public let rttMs: Double?
+    public let jitterMs: Double?
+    public let packetLossRatio: Double?
+    public let audioCodec: String?
+    public let audioProfile: ChannelAudioProfile?
+    public let bitrateKbps: Double?
+    public let connectionQuality: MediaConnectionQuality
+    public let updatedAt: String
+
+    public static let empty = MumboLoopbackTelemetry()
+
+    enum CodingKeys: String, CodingKey {
+        case rttMs = "rtt_ms"
+        case jitterMs = "jitter_ms"
+        case packetLossRatio = "packet_loss_ratio"
+        case audioCodec = "audio_codec"
+        case audioProfile = "audio_profile"
+        case bitrateKbps = "bitrate_kbps"
+        case connectionQuality = "connection_quality"
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        rttMs: Double? = nil,
+        jitterMs: Double? = nil,
+        packetLossRatio: Double? = nil,
+        audioCodec: String? = nil,
+        audioProfile: ChannelAudioProfile? = nil,
+        bitrateKbps: Double? = nil,
+        connectionQuality: MediaConnectionQuality = .unknown,
+        updatedAt: String = MediaQoSSnapshot.iso8601Now()
+    ) {
+        self.rttMs = rttMs.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
+        self.jitterMs = jitterMs.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
+        self.packetLossRatio = packetLossRatio.flatMap { $0.isFinite ? min(1.0, max(0.0, $0)) : nil }
+        self.audioCodec = audioCodec.flatMap {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : String(trimmed.prefix(MediaQoSSnapshot.maxCodecLength))
+        }
+        self.audioProfile = audioProfile
+        self.bitrateKbps = bitrateKbps.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
+        self.connectionQuality = connectionQuality
+        self.updatedAt = updatedAt
+    }
+
+    public func jsonValue() -> JSONValue {
+        .object([
+            "rtt_ms": rttMs.map(JSONValue.double) ?? .null,
+            "jitter_ms": jitterMs.map(JSONValue.double) ?? .null,
+            "packet_loss_ratio": packetLossRatio.map(JSONValue.double) ?? .null,
+            "audio_codec": audioCodec.map(JSONValue.string) ?? .null,
+            "audio_profile": audioProfile.map { .string($0.rawValue) } ?? .null,
+            "bitrate_kbps": bitrateKbps.map(JSONValue.double) ?? .null,
+            "connection_quality": .string(connectionQuality.rawValue),
+            "updated_at": .string(updatedAt)
+        ])
+    }
+}
+
+/// Strictly redacted read-only snapshot of audio loopback state for UI & MCP diagnostics.
+/// Never carries `room_name`, `publisher_token`, or `subscriber_token`.
+public struct MumboLoopbackStatus: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public let mode: MumboLoopbackMode
+    public let isActive: Bool
+    public let gain: Double
+    public let isOutputMuted: Bool
+    public let isUplinkPaused: Bool
+    public let activeSessionID: String?
+    public let audioLevel: Float
+    public let audioProfile: ChannelAudioProfile?
+    public let telemetry: MumboLoopbackTelemetry?
+    public let serverDisabledReason: String?
+    public let errorMessage: String?
+
+    public static let off = MumboLoopbackStatus()
+
+    public init(
+        mode: MumboLoopbackMode = .off,
+        isActive: Bool = false,
+        gain: Double = MumboLoopbackDefaults.defaultGain,
+        isOutputMuted: Bool = false,
+        isUplinkPaused: Bool = false,
+        activeSessionID: String? = nil,
+        audioLevel: Float = 0.0,
+        audioProfile: ChannelAudioProfile? = nil,
+        telemetry: MumboLoopbackTelemetry? = nil,
+        serverDisabledReason: String? = nil,
+        errorMessage: String? = nil
+    ) {
+        self.mode = mode
+        self.isActive = isActive
+        self.gain = MumboLoopbackDefaults.clampGain(gain)
+        self.isOutputMuted = isOutputMuted
+        self.isUplinkPaused = isUplinkPaused
+        self.activeSessionID = activeSessionID
+        self.audioLevel = audioLevel.isFinite ? max(0.0, min(1.0, audioLevel)) : 0.0
+        self.audioProfile = audioProfile
+        self.telemetry = telemetry
+        self.serverDisabledReason = serverDisabledReason
+        self.errorMessage = errorMessage
+    }
+
+    public func jsonValue() -> JSONValue {
+        .object([
+            "mode": .string(mode.rawValue),
+            "is_active": .bool(isActive),
+            "gain": .double(gain),
+            "is_output_muted": .bool(isOutputMuted),
+            "is_uplink_paused": .bool(isUplinkPaused),
+            "active_session_id": activeSessionID.map(JSONValue.string) ?? .null,
+            "audio_level": .double(Double(audioLevel)),
+            "audio_profile": audioProfile.map { .string($0.rawValue) } ?? .null,
+            "telemetry": telemetry?.jsonValue() ?? .null,
+            "server_disabled_reason": serverDisabledReason.map(JSONValue.string) ?? .null,
+            "error_message": errorMessage.map(JSONValue.string) ?? .null
+        ])
+    }
+
+    public var description: String {
+        "MumboLoopbackStatus(mode: \(mode.rawValue), isActive: \(isActive), gain: \(gain), isOutputMuted: \(isOutputMuted), isUplinkPaused: \(isUplinkPaused), activeSessionID: \(activeSessionID ?? "none"), audioProfile: \(audioProfile?.rawValue ?? "none"))"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(
+            self,
+            children: [
+                "mode": mode.rawValue,
+                "isActive": isActive,
+                "gain": gain,
+                "isOutputMuted": isOutputMuted,
+                "isUplinkPaused": isUplinkPaused,
+                "activeSessionID": activeSessionID ?? "",
+                "audioProfile": audioProfile?.rawValue ?? "",
+                "serverDisabledReason": serverDisabledReason ?? "",
+                "errorMessage": errorMessage ?? ""
+            ],
+            displayStyle: .struct
+        )
+    }
+}

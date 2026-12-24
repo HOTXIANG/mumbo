@@ -1,0 +1,544 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mumbo.local/protocol/preset-v2.schema.json",
+  "title": "Mumbo Track Chain Preset v2",
+  "description": "Platform-agnostic DAW audio rack preset schema (v2) supporting zero-dependency built-in DSP nodes, optional platform-native plugin slots (e.g. Apple Audio Unit), and decoupled audio/sidechain send routes.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "name",
+    "exported_at",
+    "source_track_key",
+    "source_track_title",
+    "slot_count",
+    "nodes"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 2
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "exported_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "source_track_key": {
+      "$ref": "#/$defs/trackKey"
+    },
+    "source_track_title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "slot_count": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    },
+    "migrated_from_version": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1,
+      "description": "Set to 1 when produced by a read-only import of a legacy v1 .mumbletrackpreset file."
+    },
+    "legacy_source_track_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Original v1 sourceTrackKey preserved for lossless audit when migrated (e.g. legacy 'masterBus')."
+    },
+    "legacy_source_track_title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Original v1 sourceTrackTitle preserved for lossless audit when migrated."
+    },
+    "nodes": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "$ref": "#/$defs/presetNode"
+      }
+    },
+    "routes": {
+      "type": "array",
+      "default": [],
+      "maxItems": 256,
+      "items": {
+        "$ref": "#/$defs/trackSendRoute"
+      }
+    }
+  },
+  "$defs": {
+    "trackKey": {
+      "type": "string",
+      "description": "Canonical track key ('input', 'sidetone', 'masterBus1', 'masterBus2', or 'remote:<identity>'). Legacy 'masterBus' is migrated to 'masterBus1' on read.",
+      "pattern": "^(input|sidetone|masterBus1|masterBus2|remote:[^\\s]+)$"
+    },
+    "trackSendRoute": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_key", "destination_key", "mode", "gain"],
+      "properties": {
+        "source_key": {
+          "$ref": "#/$defs/trackKey"
+        },
+        "destination_key": {
+          "$ref": "#/$defs/trackKey"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["audio", "sidechain"]
+        },
+        "gain": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 2.0,
+          "default": 1.0
+        }
+      }
+    },
+    "builtinNodeBase": {
+      "type": "object",
+      "required": [
+        "kind",
+        "type_id",
+        "name",
+        "bypassed",
+        "stage_gain",
+        "mix",
+        "auto_load",
+        "parameters"
+      ],
+      "properties": {
+        "kind": {
+          "const": "builtin"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "bypassed": {
+          "type": "boolean",
+          "default": false
+        },
+        "stage_gain": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 4.0,
+          "default": 1.0
+        },
+        "mix": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "default": 1.0
+        },
+        "auto_load": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "builtinEqParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "hpf_hz",
+        "mid_freq_hz",
+        "mid_gain_db",
+        "mid_q",
+        "high_shelf_hz",
+        "high_shelf_gain_db"
+      ],
+      "properties": {
+        "hpf_hz": {
+          "type": "number",
+          "minimum": 20.0,
+          "maximum": 500.0,
+          "default": 80.0
+        },
+        "mid_freq_hz": {
+          "type": "number",
+          "minimum": 200.0,
+          "maximum": 8000.0,
+          "default": 2500.0
+        },
+        "mid_gain_db": {
+          "type": "number",
+          "minimum": -18.0,
+          "maximum": 18.0,
+          "default": 0.0
+        },
+        "mid_q": {
+          "type": "number",
+          "minimum": 0.3,
+          "maximum": 10.0,
+          "default": 1.0
+        },
+        "high_shelf_hz": {
+          "type": "number",
+          "minimum": 2000.0,
+          "maximum": 16000.0,
+          "default": 8000.0
+        },
+        "high_shelf_gain_db": {
+          "type": "number",
+          "minimum": -18.0,
+          "maximum": 18.0,
+          "default": 0.0
+        }
+      }
+    },
+    "builtinGateParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "threshold_db",
+        "hysteresis_db",
+        "range_db",
+        "attack_ms",
+        "hold_ms",
+        "release_ms"
+      ],
+      "properties": {
+        "threshold_db": {
+          "type": "number",
+          "minimum": -80.0,
+          "maximum": 0.0,
+          "default": -45.0
+        },
+        "hysteresis_db": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 24.0,
+          "default": 4.0
+        },
+        "range_db": {
+          "type": "number",
+          "minimum": -80.0,
+          "maximum": 0.0,
+          "default": -40.0
+        },
+        "attack_ms": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 100.0,
+          "default": 2.0
+        },
+        "hold_ms": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1000.0,
+          "default": 50.0
+        },
+        "release_ms": {
+          "type": "number",
+          "minimum": 5.0,
+          "maximum": 2000.0,
+          "default": 120.0
+        }
+      }
+    },
+    "builtinCompressorParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "threshold_db",
+        "ratio",
+        "attack_ms",
+        "release_ms",
+        "makeup_gain_db"
+      ],
+      "properties": {
+        "threshold_db": {
+          "type": "number",
+          "minimum": -60.0,
+          "maximum": 0.0,
+          "default": -18.0
+        },
+        "ratio": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 20.0,
+          "default": 4.0
+        },
+        "attack_ms": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 200.0,
+          "default": 5.0
+        },
+        "release_ms": {
+          "type": "number",
+          "minimum": 5.0,
+          "maximum": 2000.0,
+          "default": 80.0
+        },
+        "makeup_gain_db": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 24.0,
+          "default": 0.0
+        }
+      }
+    },
+    "builtinDuckerParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "threshold_db",
+        "depth_db",
+        "ratio",
+        "attack_ms",
+        "hold_ms",
+        "release_ms"
+      ],
+      "properties": {
+        "threshold_db": {
+          "type": "number",
+          "minimum": -60.0,
+          "maximum": 0.0,
+          "default": -24.0
+        },
+        "depth_db": {
+          "type": "number",
+          "minimum": -48.0,
+          "maximum": 0.0,
+          "default": -12.0
+        },
+        "ratio": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 20.0,
+          "default": 6.0
+        },
+        "attack_ms": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 200.0,
+          "default": 5.0
+        },
+        "hold_ms": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 2000.0,
+          "default": 120.0
+        },
+        "release_ms": {
+          "type": "number",
+          "minimum": 10.0,
+          "maximum": 3000.0,
+          "default": 250.0
+        }
+      }
+    },
+    "builtinLimiterParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ceiling_db", "release_ms", "input_gain_db"],
+      "properties": {
+        "ceiling_db": {
+          "type": "number",
+          "minimum": -24.0,
+          "maximum": 0.0,
+          "default": -1.0
+        },
+        "release_ms": {
+          "type": "number",
+          "minimum": 5.0,
+          "maximum": 1000.0,
+          "default": 50.0
+        },
+        "input_gain_db": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 24.0,
+          "default": 0.0
+        }
+      }
+    },
+    "builtinEqNode": {
+      "allOf": [
+        { "$ref": "#/$defs/builtinNodeBase" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "builtin" },
+            "type_id": { "const": "builtin.eq" },
+            "name": true,
+            "bypassed": true,
+            "stage_gain": true,
+            "mix": true,
+            "auto_load": true,
+            "parameters": { "$ref": "#/$defs/builtinEqParams" }
+          }
+        }
+      ]
+    },
+    "builtinGateNode": {
+      "allOf": [
+        { "$ref": "#/$defs/builtinNodeBase" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "builtin" },
+            "type_id": { "const": "builtin.gate" },
+            "name": true,
+            "bypassed": true,
+            "stage_gain": true,
+            "mix": true,
+            "auto_load": true,
+            "parameters": { "$ref": "#/$defs/builtinGateParams" }
+          }
+        }
+      ]
+    },
+    "builtinCompressorNode": {
+      "allOf": [
+        { "$ref": "#/$defs/builtinNodeBase" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "builtin" },
+            "type_id": { "const": "builtin.compressor" },
+            "name": true,
+            "bypassed": true,
+            "stage_gain": true,
+            "mix": true,
+            "auto_load": true,
+            "parameters": { "$ref": "#/$defs/builtinCompressorParams" }
+          }
+        }
+      ]
+    },
+    "builtinDuckerNode": {
+      "allOf": [
+        { "$ref": "#/$defs/builtinNodeBase" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "builtin" },
+            "type_id": { "const": "builtin.ducker" },
+            "name": true,
+            "bypassed": true,
+            "stage_gain": true,
+            "mix": true,
+            "auto_load": true,
+            "parameters": { "$ref": "#/$defs/builtinDuckerParams" }
+          }
+        }
+      ]
+    },
+    "builtinLimiterNode": {
+      "allOf": [
+        { "$ref": "#/$defs/builtinNodeBase" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "builtin" },
+            "type_id": { "const": "builtin.limiter" },
+            "name": true,
+            "bypassed": true,
+            "stage_gain": true,
+            "mix": true,
+            "auto_load": true,
+            "parameters": { "$ref": "#/$defs/builtinLimiterParams" }
+          }
+        }
+      ]
+    },
+    "platformNativeNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "platform",
+        "source",
+        "identifier",
+        "name",
+        "subtitle",
+        "bypassed",
+        "stage_gain",
+        "mix",
+        "auto_load",
+        "saved_parameter_values"
+      ],
+      "properties": {
+        "kind": {
+          "const": "platform_native"
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["apple", "windows", "linux"]
+        },
+        "source": {
+          "type": "string",
+          "enum": ["audioUnit", "vst3", "clap"]
+        },
+        "identifier": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "subtitle": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "bypassed": {
+          "type": "boolean",
+          "default": false
+        },
+        "stage_gain": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 4.0,
+          "default": 1.0
+        },
+        "mix": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "default": 1.0
+        },
+        "auto_load": {
+          "type": "boolean",
+          "default": true
+        },
+        "saved_parameter_values": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    "presetNode": {
+      "oneOf": [
+        { "$ref": "#/$defs/builtinEqNode" },
+        { "$ref": "#/$defs/builtinGateNode" },
+        { "$ref": "#/$defs/builtinCompressorNode" },
+        { "$ref": "#/$defs/builtinDuckerNode" },
+        { "$ref": "#/$defs/builtinLimiterNode" },
+        { "$ref": "#/$defs/platformNativeNode" }
+      ]
+    }
+  }
+}

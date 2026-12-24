@@ -111,7 +111,12 @@
 | :---: | :---: |
 | ![macOS Mixer Dark](screenshots/macos-mixer-dark.png) | ![macOS Mixer Light](screenshots/macos-mixer-light.png) |
 
+| Mumbo VAD Onboarding (Light) | Mumbo VAD Onboarding (Dark) | Mumbo Audio Settings (Light) | Mumbo Audio Settings (Dark) |
+| :---: | :---: | :---: | :---: |
+| ![Mumbo VAD Onboarding Light](screenshots/macos-vad-onboarding-light.png) | ![Mumbo VAD Onboarding Dark](screenshots/macos-vad-onboarding-dark.png) | ![Mumbo Audio Settings Light](screenshots/macos-preferences-audio-light.png) | ![Mumbo Audio Settings Dark](screenshots/macos-preferences-audio-dark.png) |
+
 - **Preserve**：macOS 紧凑行高 `24pt`、默认主窗 `1100×820`（最小 `480×400`）、原生标题栏与右上方 `Deafen / Mute / Disconnect` 胶囊控制组、9 标签页 `Settings` 窗口（含输入设备选择、`Mono / Stereo Pair` 声道映射与 `Show VAD Tutorial Again`）、独立 `960×640` DAW 插件混音器窗口（左侧 `IN`/`MON`/`M1`/`M2` + 底部 `Buffer 256` / `Plugins`，右侧 `Track Sends` 与可变插入槽位）。
+- **Mumbo Apple Baseline (`#298`)**：已落地三模式传输切换（`Voice Activity` / `Push to Talk` / `Continuous`）、`Silence Hold`（`0–300 ms`，步进 `10 ms`）、`Input Mic Gain`（`0–200%`，`>90%` 峰值起 C1 连续软限幅保护，`#27-D3=B`）、`Sidetone` 开关与音量（`0–100%`，仅持久化偏好，AU 侧音 DSP 路由另行排期），以及 `VADOnboardingView`（通过 `5s` preserve token 与 `inputSettings` 无缝交接本地麦克风监听；冷启动 Welcome 页严禁开麦）。注：上述 4 张 Mumbo 截图为离屏非激活窗口渲染（合成数据），实际激活态下 `Continue` 胶囊与滑块轨道呈系统强调色/靛蓝。
 - **Adapt**：移除 X.509 `Certificates` 标签页（`#19`），补齐桌面端输出设备选择器（`#28`）；Windows WinUI 3 与 Linux GTK4/libadwaita 端须使用各自原生 UI SDK 复刻 macOS 端的视觉效果、双栏布局、材质层次、语义色与交互逻辑（遵循 [`docs/UI_DESIGN_RULES.md`](../../UI_DESIGN_RULES.md) 与 `#32`）。
 
 ---

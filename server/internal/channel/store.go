@@ -36,6 +36,8 @@ var (
 	ErrDuplicateName = errors.New("sibling channel with the same name already exists")
 	// ErrCycleDetected indicates reparenting a channel would introduce a hierarchy cycle.
 	ErrCycleDetected = errors.New("parent_id would create a channel hierarchy cycle")
+	// ErrNotTemporary indicates a channel cannot be auto-reaped because it is not temporary.
+	ErrNotTemporary = errors.New("channel is not temporary")
 	// ErrInvalidInput indicates invalid channel fields.
 	ErrInvalidInput = errors.New("invalid channel input")
 )
@@ -764,6 +766,108 @@ func (s *Store) wouldCreateCycleLocked(channelID, newParentID string) bool {
 	return false
 }
 
+func (s *Store) hasChildrenLocked(id string) bool {
+	for _, ch := range s.channels {
+		if ch.ParentID != nil && *ch.ParentID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// IsTemporaryLeaf reports whether id identifies an existing temporary leaf
+// channel eligible for automatic reclamation (never root, never permanent,
+// and never a channel with child channels).
+func (s *Store) IsTemporaryLeaf(id string) bool {
+	if s == nil {
+		return false
+	}
+	id = strings.TrimSpace(id)
+	if id == "" || id == RootChannelID {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ch, ok := s.channels[id]
+	if !ok || !ch.Temporary {
+		return false
+	}
+	return !s.hasChildrenLocked(id)
+}
+
+// TemporaryLeafChannels returns all existing temporary leaf channels in
+// deterministic order (never root, never permanent, and no child channels).
+func (s *Store) TemporaryLeafChannels() []Channel {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	parents := make(map[string]struct{}, len(s.channels))
+	for _, ch := range s.channels {
+		if ch.ParentID != nil {
+			parents[*ch.ParentID] = struct{}{}
+		}
+	}
+	var out []Channel
+	for _, ch := range s.channels {
+		if ch.ID == RootChannelID || !ch.Temporary {
+			continue
+		}
+		if _, hasChild := parents[ch.ID]; hasChild {
+			continue
+		}
+		out = append(out, cloneChannel(ch))
+	}
+	sortChannels(out)
+	return out
+}
+
+// DeleteIfTemporaryLeaf atomically verifies that id is an existing temporary
+// leaf channel, deletes it, persists the change, and emits EventDeleted.
+func (s *Store) DeleteIfTemporaryLeaf(id string) (Channel, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return Channel{}, ErrNotFound
+	}
+	if id == RootChannelID {
+		return Channel{}, ErrRootProtected
+	}
+
+	s.mu.Lock()
+	prev, ok := s.channels[id]
+	if !ok {
+		s.mu.Unlock()
+		return Channel{}, ErrNotFound
+	}
+	if !prev.Temporary {
+		s.mu.Unlock()
+		return Channel{}, ErrNotTemporary
+	}
+	if s.hasChildrenLocked(id) {
+		s.mu.Unlock()
+		return Channel{}, ErrHasChildren
+	}
+	delete(s.channels, id)
+	if s.persistence != nil {
+		if err := s.persistence.Save(s.listLocked()); err != nil {
+			s.channels[id] = prev
+			s.mu.Unlock()
+			return Channel{}, fmt.Errorf("persist temporary channel deletion: %w", err)
+		}
+	}
+	deleted := cloneChannel(prev)
+	listeners := s.snapshotListenersLocked()
+	s.mu.Unlock()
+
+	emitChangeEvents(listeners, ChangeEvent{
+		Type:      EventDeleted,
+		ChannelID: deleted.ID,
+		Channel:   &deleted,
+	})
+	return cloneChannel(deleted), nil
+}
+
 // Delete removes a leaf channel by ID. The root channel and channels with
 // existing children cannot be deleted.
 func (s *Store) Delete(id string) error {
@@ -781,11 +885,9 @@ func (s *Store) Delete(id string) error {
 		s.mu.Unlock()
 		return ErrNotFound
 	}
-	for _, ch := range s.channels {
-		if ch.ParentID != nil && *ch.ParentID == id {
-			s.mu.Unlock()
-			return ErrHasChildren
-		}
+	if s.hasChildrenLocked(id) {
+		s.mu.Unlock()
+		return ErrHasChildren
 	}
 	delete(s.channels, id)
 	if s.persistence != nil {
