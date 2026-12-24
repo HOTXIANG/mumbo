@@ -39,9 +39,11 @@ jobs:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
 
-      - name: Build mumbo-core native library
+      - name: Build mumbo-core and mumbo-voice native libraries
         working-directory: core
-        run: cargo build --release -p mumbo-core
+        run: |
+          cargo build --release -p mumbo-core
+          cargo build --release -p mumbo-voice --features livekit
 
       - name: Build mumbo-server (windows/amd64)
         working-directory: server
@@ -68,6 +70,9 @@ jobs:
               --self-contained true `
               -o $outDir
             Copy-Item "core/target/release/mumbo_core.dll" -Destination $outDir -Force
+            if (Test-Path "core/target/release/mumbo_voice.dll") {
+              Copy-Item "core/target/release/mumbo_voice.dll" -Destination $outDir -Force
+            }
             Compress-Archive -Path "$outDir/*" -DestinationPath "dist/mumbo-windows-x64.zip" -Force
             Remove-Item -Recurse -Force $outDir
           } else {
@@ -182,11 +187,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Install GTK4 and libadwaita development libraries
-        if: hashFiles('clients/linux/Cargo.toml') != ''
+      - name: Install GTK4, libadwaita, clang, and ALSA development libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev pkg-config
+          sudo apt-get install -y --no-install-recommends clang libasound2-dev libgtk-4-dev libadwaita-1-dev pkg-config
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -197,9 +201,14 @@ jobs:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
 
-      - name: Build mumbo-core native library and MCP CLI
+      - name: Build mumbo-core and mumbo-voice native libraries
         working-directory: core
-        run: cargo build --release -p mumbo-core
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          cargo build --release -p mumbo-core
+          cargo build --release -p mumbo-voice --features livekit
 
       - name: Build mumbo-server (linux/amd64)
         working-directory: server
@@ -218,8 +227,14 @@ jobs:
             cargo build --release --manifest-path clients/linux/Cargo.toml
             mkdir -p dist/mumbo-linux-x64
             cp core/target/release/libmumbo_core.so dist/mumbo-linux-x64/
+            if [[ -f "core/target/release/libmumbo_voice.so" ]]; then
+              cp core/target/release/libmumbo_voice.so dist/mumbo-linux-x64/
+            fi
             if [[ -f "core/crates/mumbo-core/include/mumbo_core.h" ]]; then
               cp core/crates/mumbo-core/include/mumbo_core.h dist/mumbo-linux-x64/
+            fi
+            if [[ -f "core/crates/mumbo-voice/include/mumbo_voice.h" ]]; then
+              cp core/crates/mumbo-voice/include/mumbo_voice.h dist/mumbo-linux-x64/
             fi
             find clients/linux/target/release -maxdepth 1 -type f -executable ! -name '*.so' -exec cp {} dist/mumbo-linux-x64/ \;
             tar -czf dist/mumbo-linux-x64.tar.gz -C dist mumbo-linux-x64
