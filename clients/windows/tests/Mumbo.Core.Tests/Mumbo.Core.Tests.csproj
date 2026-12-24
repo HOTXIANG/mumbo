@@ -28,8 +28,20 @@
     </Content>
   </ItemGroup>
 
+  <ItemGroup Condition="Exists('$(MumboCoreNativeDir)\mumbo_voice.dll')">
+    <Content Include="$(MumboCoreNativeDir)\mumbo_voice.dll" Link="mumbo_voice.dll">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
   <ItemGroup Condition="Exists('$(MumboCoreNativeDir)\libmumbo_core.so')">
     <Content Include="$(MumboCoreNativeDir)\libmumbo_core.so" Link="libmumbo_core.so">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('$(MumboCoreNativeDir)\libmumbo_voice.so')">
+    <Content Include="$(MumboCoreNativeDir)\libmumbo_voice.so" Link="libmumbo_voice.so">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
   </ItemGroup>
