@@ -205,3 +205,59 @@ func TestTrackerReconcileAndParseWebhookEvent(t *testing.T) {
 		t.Fatalf("unexpected track: %+v", ev.Track)
 	}
 }
+
+func TestParseWebhookEventEgressAndIngress(t *testing.T) {
+	egressPayload := []byte(`{
+		"event": "egress_started",
+		"egressInfo": {
+			"egressId": "EG_abc123",
+			"roomName": "mumbo-room-1",
+			"status": "EGRESS_ACTIVE",
+			"error": ""
+		}
+	}`)
+	ev, err := ParseWebhookEvent(egressPayload)
+	if err != nil {
+		t.Fatalf("ParseWebhookEvent egress failed: %v", err)
+	}
+	if ev.Event != "egress_started" || ev.Room.Name != "mumbo-room-1" || ev.Egress == nil {
+		t.Fatalf("unexpected egress webhook event: %+v", ev)
+	}
+	if ev.Egress.EgressID != "EG_abc123" || ev.Egress.RoomName != "mumbo-room-1" || ev.Egress.Status != "EGRESS_ACTIVE" {
+		t.Fatalf("unexpected egress info: %+v", ev.Egress)
+	}
+
+	ingressPayload := []byte(`{
+		"event": "ingress_state_changed",
+		"ingress_info": {
+			"ingress_id": "IN_xyz789",
+			"name": "Radio",
+			"stream_key": "sk-secret-must-not-be-parsed",
+			"room_name": "mumbo-radio",
+			"input_type": "RTMP_INPUT",
+			"participant_identity": "dj-bot",
+			"state": {
+				"status": "ENDPOINT_PUBLISHING",
+				"error": ""
+			}
+		}
+	}`)
+	iev, err := ParseWebhookEvent(ingressPayload)
+	if err != nil {
+		t.Fatalf("ParseWebhookEvent ingress failed: %v", err)
+	}
+	if iev.Event != "ingress_state_changed" || iev.Room.Name != "mumbo-radio" || iev.Ingress == nil {
+		t.Fatalf("unexpected ingress webhook event: %+v", iev)
+	}
+	if iev.Ingress.IngressID != "IN_xyz789" || iev.Ingress.InputType != "RTMP_INPUT" || iev.Ingress.Status != "ENDPOINT_PUBLISHING" {
+		t.Fatalf("unexpected ingress info: %+v", iev.Ingress)
+	}
+
+	// Ensure tracker ignores media-extension events without altering participant state.
+	tr := NewTracker()
+	tr.HandleWebhookEvent(ev, resolveSample)
+	tr.HandleWebhookEvent(iev, resolveSample)
+	if got := tr.ListParticipants(); len(got) != 0 {
+		t.Fatalf("expected egress/ingress webhooks not to create participants, got %+v", got)
+	}
+}

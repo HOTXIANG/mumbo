@@ -58,3 +58,65 @@ services:
       # MUMBO_METRICS_ADDR: "127.0.0.1:9090"
     ports:
       - "127.0.0.1:8080:8080"
+
+  # Optional LiveKit Egress companion service (EXT).
+  # Not started by default; enable explicitly with:
+  #   docker compose -f deploy/docker-compose.dev.yml --profile media-ext up -d
+  # Requires Redis to coordinate jobs with livekit-server.
+  egress:
+    profiles: ["media-ext"]
+    # Pinned release tag (never use :latest). Verify multi-arch tags before bumping.
+    image: livekit/egress:v1.15.0
+    container_name: mumbo-egress
+    depends_on:
+      redis:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+    cap_add:
+      - SYS_ADMIN
+    environment:
+      EGRESS_CONFIG_BODY: |
+        api_key: ${LIVEKIT_API_KEY:-devkey}
+        api_secret: ${LIVEKIT_API_SECRET:-secret}
+        ws_url: ws://livekit:7880
+        redis:
+          address: redis:6379
+        # Optional object storage credentials (inject via env/secret manager; never commit):
+        # s3:
+        #   access_key: ${EGRESS_S3_ACCESS_KEY}
+        #   secret: ${EGRESS_S3_SECRET}
+        #   bucket: ${EGRESS_S3_BUCKET}
+        #   region: ${EGRESS_S3_REGION}
+    volumes:
+      - egress-out:/out
+
+  # Optional LiveKit Ingress companion service (EXT).
+  # Not started by default; enable explicitly with:
+  #   docker compose -f deploy/docker-compose.dev.yml --profile media-ext up -d
+  # Supports RTMP/RTMPS, WHIP, and URL pull ingest; requires Redis.
+  ingress:
+    profiles: ["media-ext"]
+    # Pinned release tag (never use :latest). Verify multi-arch tags before bumping.
+    image: livekit/ingress:v1.7.0
+    container_name: mumbo-ingress
+    depends_on:
+      redis:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+    environment:
+      INGRESS_CONFIG_BODY: |
+        api_key: ${LIVEKIT_API_KEY:-devkey}
+        api_secret: ${LIVEKIT_API_SECRET:-secret}
+        ws_url: ws://livekit:7880
+        redis:
+          address: redis:6379
+        rtmp_port: 1935
+        whip_port: 8085
+    ports:
+      - "127.0.0.1:1935:1935"
+      - "127.0.0.1:8085:8085"
+
+volumes:
+  egress-out:

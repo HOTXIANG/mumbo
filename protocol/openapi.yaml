@@ -2075,6 +2075,288 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/admin/egress:
+    get:
+      summary: List LiveKit Egress recording sessions
+      operationId: adminListEgress
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: room_name
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: active
+          in: query
+          required: false
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: Egress sessions list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminEgressListResponse"
+        "400":
+          description: Invalid query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: LiveKit Egress RPC failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: LiveKit Egress manager unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/rooms/{roomName}/egress/start:
+    post:
+      summary: Start a room composite Egress recording
+      description: Requires admin role. Fail-closed (`409 Conflict`) when the channel has `e2ee_enabled=true`. Never echoes object storage credentials.
+      operationId: adminStartEgress
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: roomName
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminStartEgressRequest"
+      responses:
+        "201":
+          description: Egress recording started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminEgressActionResponse"
+        "400":
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Refused on E2EE-enabled channel (`error.code=e2ee_recording_forbidden`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: LiveKit Egress RPC failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: LiveKit Egress manager unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/egress/{egressID}/stop:
+    post:
+      summary: Stop an active Egress recording session
+      operationId: adminStopEgress
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: egressID
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Egress recording stopping
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminEgressActionResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Egress session not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: LiveKit Egress RPC failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: LiveKit Egress manager unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/ingress:
+    get:
+      summary: List LiveKit Ingress endpoints
+      description: Stream keys are never returned.
+      operationId: adminListIngress
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: room_name
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Ingress endpoints list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminIngressListResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: LiveKit Ingress RPC failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: LiveKit Ingress manager unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      summary: Create a LiveKit Ingress endpoint
+      description: Requires admin role. Stream keys are omitted from responses and logs (`has_stream_key` indicates presence).
+      operationId: adminCreateIngress
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminCreateIngressRequest"
+      responses:
+        "201":
+          description: Ingress endpoint created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminIngressSnapshot"
+        "400":
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: LiveKit Ingress RPC failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: LiveKit Ingress manager unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/ingress/{ingressID}:
+    delete:
+      summary: Delete a LiveKit Ingress endpoint
+      operationId: adminDeleteIngress
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: ingressID
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Ingress endpoint deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminIngressSnapshot"
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Ingress endpoint not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: LiveKit Ingress RPC failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: LiveKit Ingress manager unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
 components:
   securitySchemes:
     adminSessionCookie:
@@ -3516,3 +3798,162 @@ components:
           type: boolean
         recorder:
           type: boolean
+
+    AdminEgressS3Config:
+      type: object
+      additionalProperties: false
+      properties:
+        access_key:
+          type: string
+          writeOnly: true
+        secret:
+          type: string
+          writeOnly: true
+        region:
+          type: string
+        endpoint:
+          type: string
+        bucket:
+          type: string
+        force_path_style:
+          type: boolean
+
+    AdminStartEgressRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        layout:
+          type: string
+        audio_only:
+          type: boolean
+        filepath:
+          type: string
+        file_type:
+          type: string
+          enum: [DEFAULT_FILETYPE, MP4, OGG, MP3]
+        s3:
+          $ref: "#/components/schemas/AdminEgressS3Config"
+        reason:
+          type: string
+
+    AdminEgressSnapshot:
+      type: object
+      required:
+        - egress_id
+        - room_name
+        - status
+      properties:
+        egress_id:
+          type: string
+        room_name:
+          type: string
+        status:
+          type: string
+        error:
+          type: string
+        started_at:
+          type: string
+          format: date-time
+        ended_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    AdminEgressListResponse:
+      type: object
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminEgressSnapshot"
+
+    AdminEgressActionResponse:
+      type: object
+      required:
+        - egress
+        - recording_notice
+      properties:
+        egress:
+          $ref: "#/components/schemas/AdminEgressSnapshot"
+        recording_notice:
+          type: boolean
+
+    AdminCreateIngressRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - room_name
+        - participant_identity
+      properties:
+        input_type:
+          type: string
+          enum: [RTMP_INPUT, WHIP_INPUT, URL_INPUT]
+        name:
+          type: string
+        room_name:
+          type: string
+        participant_identity:
+          type: string
+        participant_name:
+          type: string
+        participant_metadata:
+          type: string
+        url:
+          type: string
+        enable_transcoding:
+          type: boolean
+        enabled:
+          type: boolean
+        reason:
+          type: string
+
+    AdminIngressSnapshot:
+      type: object
+      required:
+        - ingress_id
+        - name
+        - input_type
+        - room_name
+        - participant_identity
+        - reusable
+        - enabled
+        - has_stream_key
+      properties:
+        ingress_id:
+          type: string
+        name:
+          type: string
+        input_type:
+          type: string
+        url:
+          type: string
+        room_name:
+          type: string
+        participant_identity:
+          type: string
+        participant_name:
+          type: string
+        reusable:
+          type: boolean
+        enabled:
+          type: boolean
+        has_stream_key:
+          type: boolean
+        status:
+          type: string
+        error:
+          type: string
+
+    AdminIngressListResponse:
+      type: object
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminIngressSnapshot"
