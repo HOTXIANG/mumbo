@@ -1,0 +1,358 @@
+import Foundation
+import XCTest
+@testable import MumboCore
+
+final class AudioTransmitControllerTests: XCTestCase {
+    // MARK: - MumboVADConfiguration
+
+    func testVADConfigurationNormalizesOutOfRangeAndNonFiniteValues() throws {
+        let inverted = MumboVADConfiguration(
+            lowerThreshold: 0.7,
+            upperThreshold: 0.3,
+            holdDurationSeconds: -2.0,
+            minAttackSamples: 0
+        )
+        XCTAssertEqual(inverted.lowerThreshold, 0.7)
+        XCTAssertEqual(inverted.upperThreshold, 0.7)
+        XCTAssertEqual(inverted.holdDurationSeconds, 0.0)
+        XCTAssertEqual(inverted.minAttackSamples, 1)
+
+        let extreme = MumboVADConfiguration(
+            lowerThreshold: -0.5,
+            upperThreshold: 2.5,
+            holdDurationSeconds: .infinity,
+            minAttackSamples: -5
+        )
+        XCTAssertEqual(extreme.lowerThreshold, 0.0)
+        XCTAssertEqual(extreme.upperThreshold, 1.0)
+        XCTAssertEqual(extreme.holdDurationSeconds, 0.0)
+        XCTAssertEqual(extreme.minAttackSamples, 1)
+
+        let nonFinite = MumboVADConfiguration(
+            lowerThreshold: .nan,
+            upperThreshold: -.infinity,
+            holdDurationSeconds: .nan,
+            minAttackSamples: 3
+        )
+        XCTAssertEqual(nonFinite.lowerThreshold, 0.0)
+        XCTAssertEqual(nonFinite.upperThreshold, 0.0)
+        XCTAssertEqual(nonFinite.holdDurationSeconds, 0.0)
+        XCTAssertEqual(nonFinite.minAttackSamples, 3)
+
+        // Codable round-trip normalizes out-of-range JSON values
+        let rawJSON = """
+        {
+          "lower_threshold": 0.9,
+          "upper_threshold": 0.4,
+          "hold_duration_seconds": -1.5,
+          "min_attack_samples": 0
+        }
+        """
+        let decoded = try JSONDecoder().decode(MumboVADConfiguration.self, from: Data(rawJSON.utf8))
+        XCTAssertEqual(decoded.lowerThreshold, 0.9)
+        XCTAssertEqual(decoded.upperThreshold, 0.9)
+        XCTAssertEqual(decoded.holdDurationSeconds, 0.0)
+        XCTAssertEqual(decoded.minAttackSamples, 1)
+    }
+
+    // MARK: - MumboVADGate
+
+    func testVADGateDualThresholdHysteresisAndAttackFrames() {
+        let config = MumboVADConfiguration(
+            lowerThreshold: 0.10,
+            upperThreshold: 0.30,
+            holdDurationSeconds: 0.20,
+            minAttackSamples: 3
+        )
+        var gate = MumboVADGate(configuration: config)
+        XCTAssertEqual(gate.state, .silent)
+        XCTAssertFalse(gate.isOpen)
+
+        // Level between lower and upper stays closed while silent
+        XCTAssertFalse(gate.update(level: 0.20, deltaSeconds: 0.05))
+        XCTAssertEqual(gate.state, .silent)
+
+        // Two frames >= upper are not enough (minAttackSamples == 3)
+        XCTAssertFalse(gate.update(level: 0.30, deltaSeconds: 0.05))
+        XCTAssertEqual(gate.state, .attacking(consecutiveFrames: 1))
+        XCTAssertFalse(gate.update(level: 0.40, deltaSeconds: 0.05))
+        XCTAssertEqual(gate.state, .attacking(consecutiveFrames: 2))
+
+        // Drop below upper resets attack counter
+        XCTAssertFalse(gate.update(level: 0.25, deltaSeconds: 0.05))
+        XCTAssertEqual(gate.state, .silent)
+
+        // Three consecutive frames >= upper open the gate
+        XCTAssertFalse(gate.update(level: 0.30, deltaSeconds: 0.05))
+        XCTAssertFalse(gate.update(level: 0.31, deltaSeconds: 0.05))
+        XCTAssertTrue(gate.update(level: 0.35, deltaSeconds: 0.05))
+        XCTAssertEqual(gate.state, .speaking)
+        XCTAssertTrue(gate.isOpen)
+
+        // Stays open while strictly above lower threshold
+        XCTAssertTrue(gate.update(level: 0.15, deltaSeconds: 0.05))
+        XCTAssertEqual(gate.state, .speaking)
+
+        // Drops to/below lower -> enters hold and stays open
+        XCTAssertTrue(gate.update(level: 0.10, deltaSeconds: 0.05))
+        if case let .hold(elapsed) = gate.state {
+            XCTAssertEqual(elapsed, 0.05, accuracy: 1e-9)
+        } else {
+            XCTFail("Expected .hold state, got \(gate.state)")
+        }
+        XCTAssertTrue(gate.update(level: 0.02, deltaSeconds: 0.10))
+        if case let .hold(elapsed) = gate.state {
+            XCTAssertEqual(elapsed, 0.15, accuracy: 1e-9)
+        } else {
+            XCTFail("Expected .hold state, got \(gate.state)")
+        }
+
+        // Rising back above lower during hold returns to speaking
+        XCTAssertTrue(gate.update(level: 0.12, deltaSeconds: 0.05))
+        XCTAssertEqual(gate.state, .speaking)
+
+        // Drop again and exhaust hold duration
+        XCTAssertTrue(gate.update(level: 0.0, deltaSeconds: 0.10))
+        XCTAssertEqual(gate.state, .hold(elapsedSeconds: 0.10))
+        XCTAssertFalse(gate.update(level: 0.0, deltaSeconds: 0.10))
+        XCTAssertEqual(gate.state, .silent)
+        XCTAssertFalse(gate.isOpen)
+    }
+
+    func testVADGateSingleAttackSampleAndZeroHold() {
+        let config = MumboVADConfiguration(
+            lowerThreshold: 0.1,
+            upperThreshold: 0.25,
+            holdDurationSeconds: 0.0,
+            minAttackSamples: 1
+        )
+        var gate = MumboVADGate(configuration: config)
+
+        XCTAssertTrue(gate.update(level: 0.25, deltaSeconds: 0.02))
+        XCTAssertEqual(gate.state, .speaking)
+        XCTAssertFalse(gate.update(level: 0.05, deltaSeconds: 0.02))
+        XCTAssertEqual(gate.state, .silent)
+    }
+
+    func testVADGateSanitizesNonFiniteAndNegativeInputsAndReset() {
+        let config = MumboVADConfiguration(
+            lowerThreshold: 0.10,
+            upperThreshold: 0.25,
+            holdDurationSeconds: 0.20,
+            minAttackSamples: 1
+        )
+        var gate = MumboVADGate(configuration: config)
+
+        // Non-finite and negative inputs must not open the gate
+        XCTAssertFalse(gate.update(level: .nan, deltaSeconds: 0.05))
+        XCTAssertFalse(gate.update(level: .infinity, deltaSeconds: 0.05))
+        XCTAssertFalse(gate.update(level: -.infinity, deltaSeconds: 0.05))
+        XCTAssertFalse(gate.update(level: -0.9, deltaSeconds: -1.0))
+        XCTAssertEqual(gate.state, .silent)
+
+        // Open gate cleanly
+        XCTAssertTrue(gate.update(level: 0.5, deltaSeconds: 0.02))
+        XCTAssertEqual(gate.state, .speaking)
+
+        // Corrupted NaN level enters hold, negative/non-finite delta does not corrupt elapsed time
+        XCTAssertTrue(gate.update(level: .nan, deltaSeconds: -0.5))
+        XCTAssertEqual(gate.state, .hold(elapsedSeconds: 0.0))
+        XCTAssertTrue(gate.update(level: .infinity, deltaSeconds: .nan))
+        XCTAssertEqual(gate.state, .hold(elapsedSeconds: 0.0))
+        XCTAssertTrue(gate.update(level: -.infinity, deltaSeconds: .infinity))
+        XCTAssertEqual(gate.state, .hold(elapsedSeconds: 0.0))
+
+        // Valid delta closes gate normally
+        XCTAssertFalse(gate.update(level: 0.0, deltaSeconds: 0.25))
+        XCTAssertEqual(gate.state, .silent)
+
+        // Reset from speaking returns to silent
+        XCTAssertTrue(gate.update(level: 0.9, deltaSeconds: 0.01))
+        XCTAssertEqual(gate.state, .speaking)
+        gate.reset()
+        XCTAssertEqual(gate.state, .silent)
+        XCTAssertFalse(gate.isOpen)
+    }
+
+    // MARK: - MumboPTTState
+
+    func testPTTMultiTriggerReferenceCounting() {
+        var state = MumboPTTState(
+            transmitMode: .ptt,
+            isMuted: true,
+            isDeafened: false,
+            isConnected: true
+        )
+        XCTAssertFalse(state.shouldTransmit)
+
+        state.pressTrigger(.hotkey)
+        XCTAssertTrue(state.shouldTransmit)
+        XCTAssertEqual(state.activeTriggers, [.hotkey])
+
+        state.pressTrigger(.floatingButton)
+        XCTAssertTrue(state.shouldTransmit)
+        XCTAssertEqual(state.activeTriggers, [.hotkey, .floatingButton])
+
+        // Releasing one trigger keeps transmission active
+        state.releaseTrigger(.hotkey)
+        XCTAssertTrue(state.shouldTransmit)
+        XCTAssertEqual(state.activeTriggers, [.floatingButton])
+
+        // Releasing the last trigger stops transmission and mutes
+        state.releaseTrigger(.floatingButton)
+        XCTAssertFalse(state.shouldTransmit)
+        XCTAssertTrue(state.activeTriggers.isEmpty)
+        XCTAssertTrue(state.isMuted)
+    }
+
+    func testPTTDeafenAndDisconnectSafetyInvariants() {
+        var state = MumboPTTState(
+            transmitMode: .ptt,
+            isMuted: true,
+            isDeafened: false,
+            isConnected: true
+        )
+
+        state.pressTrigger(.hotkey)
+        state.pressTrigger(.mcpDebug)
+        XCTAssertTrue(state.shouldTransmit)
+
+        // Deafening immediately cuts transmission and clears triggers
+        state.setDeafened(true)
+        XCTAssertFalse(state.shouldTransmit)
+        XCTAssertTrue(state.isMuted)
+        XCTAssertTrue(state.activeTriggers.isEmpty)
+
+        // Pressing while deafened is ignored
+        state.pressTrigger(.hotkey)
+        XCTAssertFalse(state.shouldTransmit)
+        XCTAssertTrue(state.activeTriggers.isEmpty)
+
+        // Undeafening does not unexpectedly hot-mic
+        state.setDeafened(false)
+        XCTAssertFalse(state.shouldTransmit)
+        XCTAssertTrue(state.isMuted)
+
+        // Press again, then disconnect clears triggers and prevents transmission
+        state.pressTrigger(.floatingButton)
+        XCTAssertTrue(state.shouldTransmit)
+        state.handleDisconnected()
+        XCTAssertFalse(state.isConnected)
+        XCTAssertFalse(state.shouldTransmit)
+        XCTAssertTrue(state.activeTriggers.isEmpty)
+
+        // Pressing while disconnected is ignored
+        state.pressTrigger(.hotkey)
+        XCTAssertFalse(state.shouldTransmit)
+        XCTAssertTrue(state.activeTriggers.isEmpty)
+
+        // Reconnecting does not auto-transmit in PTT mode
+        state.handleConnected()
+        XCTAssertTrue(state.isConnected)
+        XCTAssertFalse(state.shouldTransmit)
+    }
+
+    func testPTTFocusLossReleasesAllTriggersWithoutMutingVAD() {
+        var ptt = MumboPTTState(
+            transmitMode: .ptt,
+            isMuted: true,
+            isDeafened: false,
+            isConnected: true
+        )
+        ptt.pressTrigger(.hotkey)
+        ptt.pressTrigger(.floatingButton)
+        XCTAssertTrue(ptt.shouldTransmit)
+
+        ptt.handleFocusLost()
+        XCTAssertFalse(ptt.shouldTransmit)
+        XCTAssertTrue(ptt.activeTriggers.isEmpty)
+        XCTAssertTrue(ptt.isMuted)
+
+        var vad = MumboPTTState(
+            transmitMode: .vad,
+            isMuted: false,
+            isDeafened: false,
+            isConnected: true
+        )
+        XCTAssertTrue(vad.shouldTransmit)
+        vad.handleFocusLost()
+        XCTAssertTrue(vad.shouldTransmit)
+        XCTAssertFalse(vad.isMuted)
+    }
+
+    func testSwitchingTransmitModeFromVADToPTTMutesUntilPressed() {
+        var state = MumboPTTState(
+            transmitMode: .vad,
+            isMuted: false,
+            isDeafened: false,
+            isConnected: true
+        )
+        XCTAssertTrue(state.shouldTransmit)
+
+        // Triggers are ignored in VAD mode
+        state.pressTrigger(.hotkey)
+        XCTAssertTrue(state.activeTriggers.isEmpty)
+
+        // Switching VAD -> PTT mutes immediately until pressed
+        state.setTransmitMode(.ptt)
+        XCTAssertEqual(state.transmitMode, .ptt)
+        XCTAssertTrue(state.isMuted)
+        XCTAssertFalse(state.shouldTransmit)
+        XCTAssertTrue(state.activeTriggers.isEmpty)
+
+        // Pressing PTT opens transmission
+        state.pressTrigger(.hotkey)
+        XCTAssertTrue(state.shouldTransmit)
+
+        // Switching PTT -> VAD clears active PTT triggers
+        state.setTransmitMode(.vad)
+        XCTAssertEqual(state.transmitMode, .vad)
+        XCTAssertTrue(state.activeTriggers.isEmpty)
+    }
+
+    // MARK: - MumboHotkeyConflictValidator
+
+    func testHotkeyValidatorAcceptsDistinctValidPTTOptions() {
+        let bindings: [MumboHotkeyAction: Int] = [
+            .pushToTalk: MumboPTTHotkeyOption.space.rawValue,
+            .toggleMute: MumboPTTHotkeyOption.leftOption.rawValue,
+            .toggleDeafen: MumboPTTHotkeyOption.rightOption.rawValue
+        ]
+        let allowed = Set(MumboPTTHotkeyOption.allCases.map(\.rawValue))
+
+        XCTAssertTrue(MumboHotkeyConflictValidator.validate(bindings).isEmpty)
+        XCTAssertTrue(MumboHotkeyConflictValidator.validate(bindings, allowedKeyCodes: allowed).isEmpty)
+    }
+
+    func testHotkeyValidatorFlagsDuplicatesNegativeAndUnmappedCodes() {
+        let bindings: [MumboHotkeyAction: Int] = [
+            .pushToTalk: MumboPTTHotkeyOption.space.rawValue,
+            .toggleMute: MumboPTTHotkeyOption.space.rawValue,
+            .toggleDeafen: -1
+        ]
+        let conflicts = MumboHotkeyConflictValidator.validate(bindings)
+        XCTAssertEqual(conflicts, [
+            .invalidKeyCode(action: .toggleDeafen, keyCode: -1),
+            .duplicateKeyCode(
+                keyCode: MumboPTTHotkeyOption.space.rawValue,
+                actions: [.pushToTalk, .toggleMute]
+            )
+        ])
+
+        let overflowConflict = MumboHotkeyConflictValidator.validate([
+            .pushToTalk: Int(UInt16.max) + 1
+        ])
+        XCTAssertEqual(overflowConflict, [
+            .invalidKeyCode(action: .pushToTalk, keyCode: Int(UInt16.max) + 1)
+        ])
+
+        let allowed = Set(MumboPTTHotkeyOption.allCases.map(\.rawValue))
+        let unmappedConflicts = MumboHotkeyConflictValidator.validate(
+            [.pushToTalk: 999],
+            allowedKeyCodes: allowed
+        )
+        XCTAssertEqual(unmappedConflicts, [
+            .unmappedKeyCode(action: .pushToTalk, keyCode: 999)
+        ])
+    }
+}
