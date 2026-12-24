@@ -26,12 +26,26 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public private(set) var selectedInputDeviceID: String?
     public private(set) var selectedOutputDeviceID: String?
     public var connectionOptions: VoiceConnectionOptions = .default
+    public var videoPublishDefaults: VideoPublishDefaults = .default
+    public private(set) var configuredChannelMediaACL: ChannelMediaACL = .audioOnly
+    private var sfuChannelMediaACL: ChannelMediaACL?
+    public var channelMediaACL: ChannelMediaACL {
+        if let sfuChannelMediaACL {
+            return configuredChannelMediaACL.intersecting(with: sfuChannelMediaACL)
+        }
+        return configuredChannelMediaACL
+    }
+    public private(set) var isScreenShareEnabled: Bool = false
+    public private(set) var isCameraEnabled: Bool = false
+    public private(set) var screenShareCaptureBackend: ScreenShareCaptureBackend?
+    public private(set) var remoteVideoTracks: [RemoteVideoTrackInfo] = []
     public private(set) var currentMediaQoS: MediaQoSSnapshot?
     public var rackMeterSnapshot: MumboAudioRackMeterSnapshot {
         LiveKitAudioRackBridge.shared.meterSnapshot()
     }
     public private(set) var audioProcessingConfig: AudioProcessingConfig = .preset(.voice)
     public var onStateChange: (() -> Void)?
+    public var onMediaStateChange: (() -> Void)?
     public var onChatMessageReceived: ((MumboChatMessage) -> Void)?
     public var onChannelSwitchRequested: ((ChannelSwitchCommand) -> Void)?
     public var onTextStreamReceived: ((MumboTextMessage) -> Void)?
@@ -96,8 +110,16 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         resetRemoteVolumeQueue()
 
         let roomOptions = RoomOptions(
+            defaultCameraCaptureOptions: Self.makeCameraCaptureOptions(from: videoPublishDefaults),
+            defaultScreenShareCaptureOptions: Self.makeScreenShareCaptureOptions(
+                from: videoPublishDefaults,
+                includeAppAudio: videoPublishDefaults.screenShareIncludeAppAudio
+            ),
             defaultAudioCaptureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: effectiveConfig),
+            defaultVideoPublishOptions: Self.makeVideoPublishOptions(from: videoPublishDefaults),
             defaultAudioPublishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: effectiveConfig),
+            adaptiveStream: videoPublishDefaults.adaptiveStream,
+            dynacast: videoPublishDefaults.dynacast,
             singlePeerConnection: connectionOptions.singlePeerConnection
         )
         let newRoom = Room(roomOptions: roomOptions)
@@ -111,6 +133,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         self.activeServerURL = joinToken.url
         self.lastIdentity = joinToken.identity
         self.lastDisplayName = joinToken.displayName
+        self.configuredChannelMediaACL = .audioOnly
+        self.sfuChannelMediaACL = nil
+        self.isScreenShareEnabled = false
+        self.isCameraEnabled = false
+        self.screenShareCaptureBackend = nil
+        self.remoteVideoTracks = []
         self.participants = []
         self.localAudioLevel = 0.0
         self.connectionState = .connecting(roomName: joinToken.roomName)
@@ -179,6 +207,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             }
 
             connectionState = .connected(roomName: joinToken.roomName)
+            sfuChannelMediaACL = Self.channelMediaACL(from: newRoom.localParticipant.permissions)
             refreshAudioDevices()
             startMeteringLoop()
             startQoSSamplingLoop()
@@ -203,6 +232,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             self.room = nil
             self.delegateProxy = nil
             self.lastPublishedAudioConfig = nil
+            self.configuredChannelMediaACL = .audioOnly
+            self.sfuChannelMediaACL = nil
+            self.isScreenShareEnabled = false
+            self.isCameraEnabled = false
+            self.screenShareCaptureBackend = nil
+            self.remoteVideoTracks = []
             self.participants = []
             self.localAudioLevel = 0.0
             self.activeChannelID = ""
@@ -230,6 +265,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         room = nil
         delegateProxy = nil
         lastPublishedAudioConfig = nil
+        configuredChannelMediaACL = .audioOnly
+        sfuChannelMediaACL = nil
+        isScreenShareEnabled = false
+        isCameraEnabled = false
+        screenShareCaptureBackend = nil
+        remoteVideoTracks = []
         activeChannelID = ""
         activeRoomName = ""
         activeServerURL = ""
@@ -248,6 +289,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
 
         connectionState = .disconnected
+        onMediaStateChange?()
     }
 
     public func setMuted(_ muted: Bool) async throws {
@@ -286,6 +328,200 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             }
         }
         rebuildParticipants()
+    }
+
+    // MARK: - ACL-Gated Screen Sharing & Optional Video
+
+    public func setChannelMediaACL(_ acl: ChannelMediaACL) {
+        configuredChannelMediaACL = acl
+        enforceActiveMediaACL()
+        onMediaStateChange?()
+        onStateChange?()
+    }
+
+    public func setScreenShareEnabled(_ enabled: Bool, includeAppAudio: Bool = false) async throws {
+        guard enabled else {
+            if let room, case .connected = connectionState {
+                _ = try? await room.localParticipant.set(
+                    source: .screenShareVideo,
+                    enabled: false
+                )
+            }
+            isScreenShareEnabled = false
+            screenShareCaptureBackend = nil
+            onMediaStateChange?()
+            onStateChange?()
+            return
+        }
+
+        guard let room, case .connected = connectionState else {
+            throw MediaPublishError.notConnected
+        }
+        guard configuredChannelMediaACL.allowScreenShare else {
+            throw MediaPublishError.screenShareNotAllowed
+        }
+        let permissions = room.localParticipant.permissions
+        sfuChannelMediaACL = Self.channelMediaACL(from: permissions)
+        guard Self.allowsSource(.screenShareVideo, permissions: permissions) else {
+            throw MediaPublishError.sfuPermissionDenied(source: .screenShare)
+        }
+
+        let captureOptions = Self.makeScreenShareCaptureOptions(
+            from: videoPublishDefaults,
+            includeAppAudio: includeAppAudio
+        )
+        let publishOptions = Self.makeVideoPublishOptions(from: videoPublishDefaults)
+
+        #if os(macOS)
+        guard #available(macOS 12.3, *) else {
+            throw MediaPublishError.unsupportedPlatform("ScreenCaptureKit requires macOS 12.3 or later.")
+        }
+        let backend: ScreenShareCaptureBackend = .screenCaptureKit
+        #elseif os(iOS)
+        let backend: ScreenShareCaptureBackend = {
+            if #available(iOS 27.0, *), captureOptions.useScreenCaptureKit {
+                return .screenCaptureKit
+            }
+            return captureOptions.useBroadcastExtension ? .replayKitBroadcast : .replayKitInApp
+        }()
+        #else
+        throw MediaPublishError.unsupportedPlatform("Screen capture is supported on macOS and iOS only.")
+        #endif
+
+        let publication = try await room.localParticipant.set(
+            source: .screenShareVideo,
+            enabled: true,
+            captureOptions: captureOptions,
+            publishOptions: publishOptions
+        )
+        let active = (publication != nil) || room.localParticipant.isScreenShareEnabled()
+        isScreenShareEnabled = active
+        screenShareCaptureBackend = active ? backend : nil
+        onMediaStateChange?()
+        rebuildParticipants()
+    }
+
+    public func setCameraEnabled(_ enabled: Bool) async throws {
+        guard enabled else {
+            if let room, case .connected = connectionState {
+                _ = try? await room.localParticipant.setCamera(enabled: false)
+            }
+            isCameraEnabled = false
+            onMediaStateChange?()
+            onStateChange?()
+            return
+        }
+
+        guard let room, case .connected = connectionState else {
+            throw MediaPublishError.notConnected
+        }
+        guard configuredChannelMediaACL.allowVideo else {
+            throw MediaPublishError.videoNotAllowed
+        }
+        let permissions = room.localParticipant.permissions
+        sfuChannelMediaACL = Self.channelMediaACL(from: permissions)
+        guard Self.allowsSource(.camera, permissions: permissions) else {
+            throw MediaPublishError.sfuPermissionDenied(source: .camera)
+        }
+
+        let captureOptions = Self.makeCameraCaptureOptions(from: videoPublishDefaults)
+        let publishOptions = Self.makeVideoPublishOptions(from: videoPublishDefaults)
+        let publication = try await room.localParticipant.setCamera(
+            enabled: true,
+            captureOptions: captureOptions,
+            publishOptions: publishOptions
+        )
+        isCameraEnabled = (publication != nil) || room.localParticipant.isCameraEnabled()
+        onMediaStateChange?()
+        rebuildParticipants()
+    }
+
+    public func setRemoteVideoTrackSubscribed(trackID: String, subscribed: Bool) async throws {
+        guard let room, case .connected = connectionState else {
+            throw MediaPublishError.notConnected
+        }
+        var target: RemoteTrackPublication?
+        for remote in room.remoteParticipants.values {
+            if let pub = remote.trackPublications.values.first(where: {
+                $0.kind == .video && $0.sid.stringValue == trackID
+            }) as? RemoteTrackPublication {
+                target = pub
+                break
+            }
+        }
+        guard let target else {
+            throw MediaPublishError.trackNotFound(trackID: trackID)
+        }
+        try await target.set(subscribed: subscribed)
+        rebuildParticipants()
+    }
+
+    private func enforceActiveMediaACL() {
+        let effective = channelMediaACL
+        if !effective.allowScreenShare && isScreenShareEnabled {
+            Task { @MainActor [weak self] in
+                try? await self?.setScreenShareEnabled(false)
+            }
+        }
+        if !effective.allowVideo && isCameraEnabled {
+            Task { @MainActor [weak self] in
+                try? await self?.setCameraEnabled(false)
+            }
+        }
+    }
+
+    private static func makeScreenShareCaptureOptions(
+        from defaults: VideoPublishDefaults,
+        includeAppAudio: Bool
+    ) -> ScreenShareCaptureOptions {
+        ScreenShareCaptureOptions(
+            dimensions: .h1080_169,
+            fps: defaults.screenShareFPS,
+            showCursor: true,
+            appAudio: includeAppAudio,
+            useBroadcastExtension: ScreenShareCaptureOptions.defaultToBroadcastExtension,
+            useScreenCaptureKit: true
+        )
+    }
+
+    private static func makeCameraCaptureOptions(from defaults: VideoPublishDefaults) -> CameraCaptureOptions {
+        CameraCaptureOptions(
+            dimensions: .h720_169,
+            fps: defaults.cameraFPS
+        )
+    }
+
+    private static func makeVideoPublishOptions(from defaults: VideoPublishDefaults) -> VideoPublishOptions {
+        VideoPublishOptions(
+            encoding: VideoEncoding(
+                maxBitrate: defaults.cameraMaxBitrateBps,
+                maxFps: defaults.cameraFPS
+            ),
+            screenShareEncoding: VideoEncoding(
+                maxBitrate: defaults.screenShareMaxBitrateBps,
+                maxFps: defaults.screenShareFPS
+            ),
+            simulcast: defaults.simulcast
+        )
+    }
+
+    private static func channelMediaACL(from permissions: ParticipantPermissions) -> ChannelMediaACL {
+        guard permissions.canPublish else { return .audioOnly }
+        let sources = permissions.canPublishSources
+        if sources.isEmpty {
+            // Empty canPublishSources means the SFU did not restrict publish sources.
+            return ChannelMediaACL(allowScreenShare: true, allowVideo: true)
+        }
+        return ChannelMediaACL(
+            allowScreenShare: sources.contains(Track.Source.screenShareVideo.rawValue),
+            allowVideo: sources.contains(Track.Source.camera.rawValue)
+        )
+    }
+
+    private static func allowsSource(_ source: Track.Source, permissions: ParticipantPermissions) -> Bool {
+        guard permissions.canPublish else { return false }
+        let sources = permissions.canPublishSources
+        return sources.isEmpty || sources.contains(source.rawValue)
     }
 
     public func selectInputDevice(id: String) async throws {
@@ -1017,6 +1253,22 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
     }
 
+    fileprivate func handleRoomDidUpdatePermissions(
+        sourceRoom: Room?,
+        participant: Participant,
+        permissions: ParticipantPermissions
+    ) {
+        guard let room, let sourceRoom, sourceRoom === room,
+              participant === room.localParticipant
+        else {
+            return
+        }
+        sfuChannelMediaACL = Self.channelMediaACL(from: permissions)
+        enforceActiveMediaACL()
+        onMediaStateChange?()
+        onStateChange?()
+    }
+
     fileprivate func handleRoomDidDisconnect(sourceRoom: Room?, error: LiveKitError?) {
         // Generation isolation: ignore disconnect callbacks from superseded rooms.
         guard let room, let sourceRoom, sourceRoom === room else { return }
@@ -1035,6 +1287,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         self.room = nil
         delegateProxy = nil
         lastPublishedAudioConfig = nil
+        configuredChannelMediaACL = .audioOnly
+        sfuChannelMediaACL = nil
+        isScreenShareEnabled = false
+        isCameraEnabled = false
+        screenShareCaptureBackend = nil
+        remoteVideoTracks = []
         participants = []
         localAudioLevel = 0.0
         activeChannelID = ""
@@ -1048,6 +1306,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         } else {
             connectionState = .disconnected
         }
+        onMediaStateChange?()
     }
 
     private func handleIncomingChannelSwitchRPC(
@@ -1357,10 +1616,53 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     private func rebuildParticipants() {
         guard let room else {
+            let mediaChanged = !remoteVideoTracks.isEmpty || isScreenShareEnabled || isCameraEnabled || screenShareCaptureBackend != nil
+            remoteVideoTracks = []
+            isScreenShareEnabled = false
+            isCameraEnabled = false
+            screenShareCaptureBackend = nil
             participants = []
+            if mediaChanged {
+                onMediaStateChange?()
+            }
             onStateChange?()
             return
         }
+
+        let previousRemoteTracks = remoteVideoTracks
+        let previousScreenShare = isScreenShareEnabled
+        let previousCamera = isCameraEnabled
+
+        let localScreenActive = room.localParticipant.isScreenShareEnabled()
+        let localCameraActive = room.localParticipant.isCameraEnabled()
+        isScreenShareEnabled = localScreenActive
+        isCameraEnabled = localCameraActive
+        if !localScreenActive {
+            screenShareCaptureBackend = nil
+        }
+
+        var nextRemoteTracks: [RemoteVideoTrackInfo] = []
+        for remote in room.remoteParticipants.values {
+            guard let remoteID = remote.identity?.stringValue, !remoteID.isEmpty else { continue }
+            for publication in remote.trackPublications.values where publication.kind == .video {
+                let source: MediaPublishSource = (publication.source == .screenShareVideo) ? .screenShare : .camera
+                nextRemoteTracks.append(
+                    RemoteVideoTrackInfo(
+                        id: publication.sid.stringValue,
+                        participantID: remoteID,
+                        source: source,
+                        isSubscribed: publication.isSubscribed,
+                        isMuted: publication.isMuted
+                    )
+                )
+            }
+        }
+        nextRemoteTracks.sort { $0.id < $1.id }
+        remoteVideoTracks = nextRemoteTracks
+
+        let mediaChanged = (nextRemoteTracks != previousRemoteTracks)
+            || (localScreenActive != previousScreenShare)
+            || (localCameraActive != previousCamera)
 
         var mapped: [MumboParticipant] = []
 
@@ -1412,6 +1714,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
 
         participants = mapped
+        if mediaChanged {
+            onMediaStateChange?()
+        }
         onStateChange?()
     }
 
@@ -1595,6 +1900,16 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
     func room(_ room: Room, participant: RemoteParticipant, didUnpublishDataTrack sid: DataTrack.Sid) {
         Task { @MainActor [weak self, weak sourceRoom = room] in
             self?.owner?.handleRoomDidUnpublishDataTrack(sid: sid, sourceRoom: sourceRoom)
+        }
+    }
+
+    func room(_ room: Room, participant: Participant, didUpdatePermissions permissions: ParticipantPermissions) {
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleRoomDidUpdatePermissions(
+                sourceRoom: sourceRoom,
+                participant: participant,
+                permissions: permissions
+            )
         }
     }
 
