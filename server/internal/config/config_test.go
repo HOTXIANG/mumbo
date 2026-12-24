@@ -68,6 +68,41 @@ func TestLoadFromEnvPolicyPath(t *testing.T) {
 	}
 }
 
+func TestLoadFromEnvProfileAndAvatarConfig(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv defaults: %v", err)
+	}
+	if cfg.AvatarMaxBytes != DefaultAvatarMaxBytes {
+		t.Fatalf("expected default AvatarMaxBytes %d, got %d", DefaultAvatarMaxBytes, cfg.AvatarMaxBytes)
+	}
+
+	t.Setenv("MUMBO_PROFILE_PATH", "/tmp/profiles.json")
+	t.Setenv("MUMBO_AVATAR_DIR", "/tmp/avatars")
+	t.Setenv("MUMBO_AVATAR_MAX_BYTES", "524288")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv custom avatar config: %v", err)
+	}
+	if cfg.ProfilePath != "/tmp/profiles.json" || cfg.AvatarDir != "/tmp/avatars" || cfg.AvatarMaxBytes != 524288 {
+		t.Fatalf("unexpected profile/avatar config: %+v", cfg)
+	}
+
+	t.Setenv("MUMBO_AVATAR_MAX_BYTES", "0")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for MUMBO_AVATAR_MAX_BYTES=0")
+	}
+
+	t.Setenv("MUMBO_AVATAR_MAX_BYTES", "999999999")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for MUMBO_AVATAR_MAX_BYTES exceeding ceiling")
+	}
+}
+
 func TestLoadFromEnvLiveKitRPCResilience(t *testing.T) {
 	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
 	t.Setenv("LIVEKIT_API_KEY", "devkey")

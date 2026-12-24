@@ -30,6 +30,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/observability"
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
+	"github.com/HOTXIANG/mumbo/server/internal/profile"
 	"github.com/HOTXIANG/mumbo/server/internal/storage/migrate"
 	"github.com/HOTXIANG/mumbo/server/internal/storage/postgres"
 	"github.com/HOTXIANG/mumbo/server/internal/storage/sqlite"
@@ -211,6 +212,39 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	tracker := presence.NewTracker()
 	mcpPresence := events.NewPresenceStoreWithBackend(tracker)
 	startedAt := time.Now().UTC()
+	var profileStore profile.ProfileStore
+	profilePath := strings.TrimSpace(cfg.ProfilePath)
+	if profilePath == "" && cfg.DataPath != "" {
+		profilePath = filepath.Join(filepath.Dir(cfg.DataPath), "profiles.json")
+	}
+	if profilePath != "" {
+		jsonProfiles, err := profile.NewJSONFileProfileStore(profilePath)
+		if err != nil {
+			return err
+		}
+		profileStore = jsonProfiles
+		logger.Info("profile persistence enabled", "profile_path", profilePath)
+	} else {
+		profileStore = profile.NewMemoryProfileStore()
+		logger.Info("profile persistence disabled; using in-memory store")
+	}
+
+	var avatarStorage profile.AvatarStorage
+	avatarDir := strings.TrimSpace(cfg.AvatarDir)
+	if avatarDir == "" && cfg.DataPath != "" {
+		avatarDir = filepath.Join(filepath.Dir(cfg.DataPath), "avatars")
+	}
+	if avatarDir != "" {
+		fileAvatars, err := profile.NewFileAvatarStorage(avatarDir, cfg.AvatarMaxBytes)
+		if err != nil {
+			return err
+		}
+		avatarStorage = fileAvatars
+		logger.Info("avatar file storage enabled", "avatar_dir", avatarDir, "max_bytes", cfg.AvatarMaxBytes)
+	} else {
+		avatarStorage = profile.NewMemoryAvatarStorage(cfg.AvatarMaxBytes)
+		logger.Info("avatar file storage disabled; using in-memory storage", "max_bytes", cfg.AvatarMaxBytes)
+	}
 	var attachmentStore attachments.Store
 	attachmentDir := strings.TrimSpace(cfg.AttachmentDir)
 	if attachmentDir == "" && cfg.DataPath != "" {
@@ -426,6 +460,8 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	opts := []api.Option{
 		api.WithChannelStore(store),
 		api.WithMessageStore(messageStore),
+		api.WithProfileStore(profileStore),
+		api.WithAvatarStorage(avatarStorage),
 		api.WithAttachmentStore(attachmentStore),
 		api.WithTokenMinter(minter),
 		api.WithRoomManager(roomManager),
