@@ -98,6 +98,9 @@ const (
 	// DefaultPresenceReconcileInterval is the default interval for periodic LiveKit
 	// room-to-presence reconciliation. Set to 0 to disable periodic reconciliation.
 	DefaultPresenceReconcileInterval = 30 * time.Second
+	// DefaultTempChannelGracePeriod is the default debounce window before an empty
+	// temporary leaf channel is automatically reaped. Set to 0 to disable auto-reaping.
+	DefaultTempChannelGracePeriod = 30 * time.Second
 	// IdentityConflictPolicyAllowSFUDefault preserves LiveKit SFU's default duplicate-identity behavior.
 	IdentityConflictPolicyAllowSFUDefault = "allow_sfu_default"
 	// IdentityConflictPolicyReject rejects duplicate active identities in the same room with 409 identity_in_use.
@@ -157,6 +160,7 @@ type Config struct {
 	ServerLoopbackEnabled         bool
 	StatusRateLimitPerMin         int
 	PresenceReconcileInterval     time.Duration
+	TempChannelGracePeriod        time.Duration
 	IdentityConflictPolicy        string
 	sources                       map[string]string
 }
@@ -309,9 +313,11 @@ func LoadFromEnv() (Config, error) {
 		ServerLoopbackEnabled:         DefaultServerLoopbackEnabled,
 		StatusRateLimitPerMin:         DefaultStatusRateLimitPerMin,
 		PresenceReconcileInterval:     DefaultPresenceReconcileInterval,
+		TempChannelGracePeriod:        DefaultTempChannelGracePeriod,
 		IdentityConflictPolicy:        DefaultIdentityConflictPolicy,
 		sources:                       sources,
 	}
+	sources["MUMBO_TEMP_CHANNEL_GRACE_PERIOD"] = "default"
 	sources["MUMBO_IDENTITY_CONFLICT_POLICY"] = "default"
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_MCP_ENABLED")); raw != "" {
@@ -535,6 +541,15 @@ func LoadFromEnv() (Config, error) {
 		sources["MUMBO_PRESENCE_RECONCILE_INTERVAL"] = "env"
 	}
 
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_TEMP_CHANNEL_GRACE_PERIOD")); raw != "" {
+		grace, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_TEMP_CHANNEL_GRACE_PERIOD %q: %w", raw, err)
+		}
+		cfg.TempChannelGracePeriod = grace
+		sources["MUMBO_TEMP_CHANNEL_GRACE_PERIOD"] = "env"
+	}
+
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_IDENTITY_CONFLICT_POLICY")); raw != "" {
 		normalized := strings.ToLower(raw)
 		if !IsValidIdentityConflictPolicy(normalized) {
@@ -628,6 +643,9 @@ func (c Config) Validate() error {
 	}
 	if c.PresenceReconcileInterval < 0 {
 		return errors.New("MUMBO_PRESENCE_RECONCILE_INTERVAL must be non-negative")
+	}
+	if c.TempChannelGracePeriod < 0 {
+		return errors.New("MUMBO_TEMP_CHANNEL_GRACE_PERIOD must be non-negative")
 	}
 	if strings.TrimSpace(c.IdentityConflictPolicy) != "" && !IsValidIdentityConflictPolicy(c.IdentityConflictPolicy) {
 		return fmt.Errorf(

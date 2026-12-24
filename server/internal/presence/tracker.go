@@ -224,6 +224,17 @@ type ChangeEvent struct {
 	Participants []Participant
 }
 
+// TempChannelHook receives room-level participant presence transitions with the
+// room's updated participant count. It runs with Tracker's internal lock
+// released and must not block callers.
+type TempChannelHook func(roomName, channelID string, participantCount int)
+
+type tempChannelNotification struct {
+	roomName         string
+	channelID        string
+	participantCount int
+}
+
 type changeListener struct {
 	id uint64
 	fn func(ChangeEvent)
@@ -245,6 +256,30 @@ type Tracker struct {
 	now             func() time.Time
 	nextListenerID  uint64
 	listeners       []changeListener
+	tempChannelHook TempChannelHook
+}
+
+// SetTempChannelHook registers a callback notified on participant join/leave
+// transitions with the room's updated participant count. Passing nil clears it.
+func (t *Tracker) SetTempChannelHook(fn TempChannelHook) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.tempChannelHook = fn
+}
+
+func (t *Tracker) emitTempChannelNotifications(hook TempChannelHook, notes ...tempChannelNotification) {
+	if hook == nil || len(notes) == 0 {
+		return
+	}
+	for _, n := range notes {
+		if n.roomName == "" || livekit.IsLoopbackRoom(n.roomName) {
+			continue
+		}
+		hook(n.roomName, n.channelID, n.participantCount)
+	}
 }
 
 // SetClock overrides the clock used by Tracker for timestamps, freshness, and
@@ -358,6 +393,8 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 	var (
 		listeners []func(ChangeEvent)
 		changeEv  ChangeEvent
+		tempHook  TempChannelHook
+		tempNotes []tempChannelNotification
 	)
 	t.mu.Lock()
 	now := t.now().UTC()
@@ -374,6 +411,8 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 		t.recordSourceLocked(events.PresenceSourceWebhook, now)
 		if hadParticipants {
 			listeners, changeEv = t.prepareChangeLocked("room_finished", roomName, channelID, "")
+			tempHook = t.tempChannelHook
+			tempNotes = append(tempNotes, tempChannelNotification{roomName: roomName, channelID: channelID, participantCount: 0})
 		}
 	case "participant_joined":
 		if identity == "" {
@@ -414,6 +453,8 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 		t.recordSourceLocked(events.PresenceSourceWebhook, now)
 		if !existed || existing != updated {
 			listeners, changeEv = t.prepareChangeLocked("participant_joined", roomName, channelID, identity)
+			tempHook = t.tempChannelHook
+			tempNotes = append(tempNotes, tempChannelNotification{roomName: roomName, channelID: channelID, participantCount: len(room)})
 		}
 	case "participant_left", "participant_connection_aborted":
 		if identity == "" {
@@ -436,6 +477,8 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 		t.recordSourceLocked(events.PresenceSourceWebhook, now)
 		if removed {
 			listeners, changeEv = t.prepareChangeLocked(strings.TrimSpace(ev.Event), roomName, channelID, identity)
+			tempHook = t.tempChannelHook
+			tempNotes = append(tempNotes, tempChannelNotification{roomName: roomName, channelID: channelID, participantCount: len(t.rooms[roomName])})
 		}
 	case "track_published":
 		if identity == "" || !isAudioTrack(ev.Track) {
@@ -477,6 +520,10 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 		t.recordSourceLocked(events.PresenceSourceWebhook, now)
 		if !existed || prev != p {
 			listeners, changeEv = t.prepareChangeLocked("track_published", roomName, p.ChannelID, identity)
+			if !existed {
+				tempHook = t.tempChannelHook
+				tempNotes = append(tempNotes, tempChannelNotification{roomName: roomName, channelID: p.ChannelID, participantCount: len(room)})
+			}
 		}
 	case "track_unpublished":
 		if identity == "" || !isAudioTrack(ev.Track) {
@@ -508,6 +555,7 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 	}
 	t.mu.Unlock()
 	emitPresenceChange(listeners, changeEv)
+	t.emitTempChannelNotifications(tempHook, tempNotes...)
 }
 
 // ApplyWebhookEvent satisfies events.PresenceBackend by applying a simplified
@@ -570,12 +618,17 @@ func (t *Tracker) ReconcileRoom(
 	var (
 		listeners []func(ChangeEvent)
 		changeEv  ChangeEvent
+		tempHook  TempChannelHook
+		tempNotes []tempChannelNotification
 	)
 	if changed {
 		listeners, changeEv = t.prepareChangeLocked("reconciled", roomName, channelID, "")
+		tempHook = t.tempChannelHook
+		tempNotes = append(tempNotes, tempChannelNotification{roomName: roomName, channelID: channelID, participantCount: len(t.rooms[roomName])})
 	}
 	t.mu.Unlock()
 	emitPresenceChange(listeners, changeEv)
+	t.emitTempChannelNotifications(tempHook, tempNotes...)
 	return ReconcileSummary{
 		Added:        added,
 		Removed:      removed,
@@ -722,6 +775,8 @@ func (t *Tracker) reconcileSnapshotWithGrace(
 	var (
 		summary       ReconcileSummary
 		pendingEvents []pendingEvent
+		tempHook      TempChannelHook
+		tempNotes     []tempChannelNotification
 	)
 	for _, roomName := range roomNames {
 		added, removed, updated, channelID, changed := t.reconcileRoomLocked(
@@ -740,6 +795,10 @@ func (t *Tracker) reconcileSnapshotWithGrace(
 			if len(fns) > 0 {
 				pendingEvents = append(pendingEvents, pendingEvent{fns: fns, ev: ev})
 			}
+			if t.tempChannelHook != nil {
+				tempHook = t.tempChannelHook
+				tempNotes = append(tempNotes, tempChannelNotification{roomName: roomName, channelID: channelID, participantCount: len(t.rooms[roomName])})
+			}
 		}
 	}
 	if summary.RoomsChecked > 0 || len(failedRooms) == 0 {
@@ -750,6 +809,7 @@ func (t *Tracker) reconcileSnapshotWithGrace(
 	for _, pe := range pendingEvents {
 		emitPresenceChange(pe.fns, pe.ev)
 	}
+	t.emitTempChannelNotifications(tempHook, tempNotes...)
 	return summary
 }
 
@@ -876,12 +936,17 @@ func (t *Tracker) RemoveRoom(roomName string) {
 	var (
 		listeners []func(ChangeEvent)
 		changeEv  ChangeEvent
+		tempHook  TempChannelHook
+		tempNotes []tempChannelNotification
 	)
 	if hadParticipants {
 		listeners, changeEv = t.prepareChangeLocked("room_removed", roomName, "", "")
+		tempHook = t.tempChannelHook
+		tempNotes = append(tempNotes, tempChannelNotification{roomName: roomName, participantCount: 0})
 	}
 	t.mu.Unlock()
 	emitPresenceChange(listeners, changeEv)
+	t.emitTempChannelNotifications(tempHook, tempNotes...)
 }
 
 // RemoveParticipant removes a single tracked participant. Active server mute/deafen
@@ -898,6 +963,8 @@ func (t *Tracker) RemoveParticipant(roomName, identity string) {
 		channelID string
 		listeners []func(ChangeEvent)
 		changeEv  ChangeEvent
+		tempHook  TempChannelHook
+		tempNotes []tempChannelNotification
 	)
 	if room, ok := t.rooms[roomName]; ok {
 		if p, existed := room[identity]; existed {
@@ -914,9 +981,12 @@ func (t *Tracker) RemoveParticipant(roomName, identity string) {
 	t.deleteWebhookJoinedAtLocked(roomName, identity)
 	if removed {
 		listeners, changeEv = t.prepareChangeLocked("participant_removed", roomName, channelID, identity)
+		tempHook = t.tempChannelHook
+		tempNotes = append(tempNotes, tempChannelNotification{roomName: roomName, channelID: channelID, participantCount: len(t.rooms[roomName])})
 	}
 	t.mu.Unlock()
 	emitPresenceChange(listeners, changeEv)
+	t.emitTempChannelNotifications(tempHook, tempNotes...)
 }
 
 // MoveParticipant moves a tracked participant and its moderation state between rooms.
@@ -970,8 +1040,24 @@ func (t *Tracker) MoveParticipant(fromRoom, identity, toRoom, toChannelID string
 		}
 	}
 	listeners, changeEv := t.prepareChangeLocked("participant_moved", toRoom, moved.ChannelID, identity)
+	tempHook := t.tempChannelHook
+	var tempNotes []tempChannelNotification
+	if tempHook != nil {
+		if found && fromRoom != toRoom {
+			tempNotes = append(tempNotes, tempChannelNotification{
+				roomName:         fromRoom,
+				participantCount: len(t.rooms[fromRoom]),
+			})
+		}
+		tempNotes = append(tempNotes, tempChannelNotification{
+			roomName:         toRoom,
+			channelID:        moved.ChannelID,
+			participantCount: len(dest),
+		})
+	}
 	t.mu.Unlock()
 	emitPresenceChange(listeners, changeEv)
+	t.emitTempChannelNotifications(tempHook, tempNotes...)
 }
 
 // GetModerationState returns the stored moderation state for (roomName, identity).

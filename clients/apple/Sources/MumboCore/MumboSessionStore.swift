@@ -241,6 +241,25 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var remoteVideoTracks: [RemoteVideoTrackInfo] = []
     @Published public private(set) var mediaError: String?
     @Published public private(set) var isRecording: Bool = false
+    @Published public private(set) var loopbackMode: MumboLoopbackMode = .off
+    @Published public var loopbackGain: Double = MumboLoopbackDefaults.defaultGain {
+        didSet {
+            let clamped = MumboLoopbackDefaults.clampGain(loopbackGain)
+            if clamped != loopbackGain {
+                loopbackGain = clamped
+                return
+            }
+            voiceTransport.setLoopbackGain(clamped)
+        }
+    }
+    @Published public private(set) var isLoopbackActive: Bool = false
+    @Published public private(set) var isLoopbackStarting: Bool = false
+    @Published public private(set) var activeLoopbackSessionID: String?
+    @Published public private(set) var loopbackAudioLevel: Float = 0.0
+    @Published public private(set) var loopbackAudioProfile: ChannelAudioProfile?
+    @Published public private(set) var loopbackTelemetry: MumboLoopbackTelemetry?
+    @Published public private(set) var loopbackError: String?
+    @Published public private(set) var isChannelUplinkPausedForLoopback: Bool = false
     @Published public private(set) var pingTracker = MumboServerPingTracker()
     @Published public var pendingServerSwitch: MumboPendingDeepLinkSwitch?
     @Published public private(set) var isMuted: Bool = false
@@ -281,6 +300,46 @@ public final class MumboSessionStore: ObservableObject {
         controlPlaneState == .connected && mediaPlaneState == .connected
     }
 
+    /// True when loopback playback is currently silenced by local or server deafen.
+    public var isLoopbackOutputMuted: Bool {
+        isDeafened || isServerDeafened
+    }
+
+    /// Non-nil reason describing why `Server` loopback is currently unavailable.
+    public var serverLoopbackDisabledReason: String? {
+        guard isConnectedToServer, apiClient != nil else {
+            return "Connect to a Mumbo server to enable Server loopback."
+        }
+        guard let enabled = serverInfo?.serverLoopbackEnabled else {
+            return "Server loopback is not advertised by this server."
+        }
+        if !enabled {
+            return "Server loopback is disabled by this server's configuration."
+        }
+        return nil
+    }
+
+    public var isServerLoopbackAvailable: Bool {
+        serverLoopbackDisabledReason == nil
+    }
+
+    /// Strictly redacted loopback state snapshot (never carries JWT tokens or `room_name`).
+    public var loopbackStatus: MumboLoopbackStatus {
+        MumboLoopbackStatus(
+            mode: loopbackMode,
+            isActive: isLoopbackActive,
+            gain: loopbackGain,
+            isOutputMuted: isLoopbackOutputMuted,
+            isUplinkPaused: isChannelUplinkPausedForLoopback,
+            activeSessionID: activeLoopbackSessionID,
+            audioLevel: isLoopbackOutputMuted ? 0.0 : loopbackAudioLevel,
+            audioProfile: loopbackAudioProfile,
+            telemetry: loopbackTelemetry,
+            serverDisabledReason: serverLoopbackDisabledReason,
+            errorMessage: loopbackError
+        )
+    }
+
     public var connectionHealth: DualPlaneConnectionHealth {
         DualPlaneConnectionHealth(
             controlPlaneState: controlPlaneState,
@@ -306,6 +365,8 @@ public final class MumboSessionStore: ObservableObject {
     private var controlStreamGeneration: UInt64 = 0
     private var lastEventID: String?
     private var presencePollTask: Task<Void, Never>?
+    private var loopbackTelemetryTask: Task<Void, Never>?
+    private var loopbackOperationGeneration: UInt64 = 0
     private var toastDismissTask: Task<Void, Never>?
     private var toastCooldown = MumboToastCooldown(cooldownSeconds: 4.0)
 
@@ -381,6 +442,10 @@ public final class MumboSessionStore: ObservableObject {
         self.voiceTransport.onByteStreamReceived = { [weak self] message in
             self?.appendByteStream(message)
         }
+        self.voiceTransport.onLoopbackTelemetryUpdate = { [weak self] telemetry in
+            guard let self else { return }
+            self.loopbackTelemetry = telemetry
+        }
         observePreferences()
         syncDuckingConfigToTransport()
         syncFromTransport()
@@ -389,6 +454,7 @@ public final class MumboSessionStore: ObservableObject {
     deinit {
         eventStreamTask?.cancel()
         presencePollTask?.cancel()
+        loopbackTelemetryTask?.cancel()
         toastDismissTask?.cancel()
     }
 
@@ -768,6 +834,9 @@ public final class MumboSessionStore: ObservableObject {
                 return previousServerKey != nextServerKey
             }()
 
+            if isSwitchingServer {
+                await stopLoopback(silent: true)
+            }
             if activeChannelID != nil || connectionState != .disconnected || isSwitchingServer {
                 await voiceTransport.disconnect()
                 activeChannelID = nil
@@ -834,6 +903,13 @@ public final class MumboSessionStore: ObservableObject {
         guard apiClient?.baseURL == expectedBaseURL else { return }
         self.serverInfo = serverInfo
         self.channels = channels
+        if loopbackMode == .server && !isServerLoopbackAvailable {
+            let reason = serverLoopbackDisabledReason ?? "Server loopback is no longer available."
+            Task { [weak self] in
+                await self?.stopLoopback(silent: true)
+                self?.loopbackError = reason
+            }
+        }
     }
 
     public func applyJoinedChannel(channelID: String) {
@@ -843,6 +919,7 @@ public final class MumboSessionStore: ObservableObject {
     public func disconnectFromServer() async {
         stopEventStream()
         stopPresencePolling()
+        await stopLoopback(silent: true)
         await voiceTransport.disconnect()
         apiClient = nil
         lastEventID = nil
@@ -933,6 +1010,13 @@ public final class MumboSessionStore: ObservableObject {
             let targetDeafened = isDeafened
             let targetMuted = transmitMode == .ptt ? true : (targetDeafened ? true : isMuted)
 
+            // Always tear down active or in-flight loopback BEFORE joining a voice channel
+            // to prevent dual-producer SPSC ring-buffer races (offline local tap + LiveKit tap)
+            // or concurrent public-channel + server-loopback Rooms.
+            if loopbackMode.isActive || isLoopbackStarting || activeLoopbackSessionID != nil {
+                await stopLoopback(silent: true)
+            }
+
             if activeChannelID != nil || connectionState != .disconnected {
                 await voiceTransport.disconnect()
             }
@@ -986,11 +1070,251 @@ public final class MumboSessionStore: ObservableObject {
 
     public func leaveChannel() async {
         guard activeChannelID != nil || connectionState != .disconnected else { return }
+        if loopbackMode.isActive {
+            await stopLoopback(silent: true)
+        }
         await voiceTransport.disconnect()
         activeChannelID = nil
         syncFromTransport()
         await refreshChannelsAndPresence()
         showToast("Left voice channel", type: .info)
+    }
+
+    // MARK: - Audio Loopback Monitoring (Local & Server)
+
+    /// Transitions audio loopback monitoring to `mode` (`off`, `local`, or `server`).
+    /// Modes are strictly mutually exclusive; entering `local` or `server` immediately
+    /// pauses normal channel uplink, and leaving `server` deletes the ephemeral server session.
+    public func setLoopbackMode(_ mode: MumboLoopbackMode) async {
+        if mode == .off {
+            await stopLoopback()
+            return
+        }
+
+        if mode == loopbackMode && (isLoopbackActive || isLoopbackStarting) {
+            return
+        }
+
+        if mode == .server, let reason = serverLoopbackDisabledReason {
+            loopbackError = reason
+            showToast(reason, type: .error)
+            return
+        }
+
+        // Stop any previously active mode cleanly (including DELETE /api/v1/loopback/session/{id}).
+        await stopLoopback(silent: true)
+
+        loopbackOperationGeneration &+= 1
+        let expectedGeneration = loopbackOperationGeneration
+        loopbackError = nil
+        isLoopbackStarting = true
+        loopbackMode = mode
+        isChannelUplinkPausedForLoopback = true
+        await voiceTransport.setChannelUplinkPaused(true)
+        voiceTransport.setLoopbackGain(loopbackGain)
+        voiceTransport.setLoopbackOutputMuted(isLoopbackOutputMuted)
+
+        guard expectedGeneration == loopbackOperationGeneration else {
+            return
+        }
+
+        switch mode {
+        case .off:
+            isLoopbackStarting = false
+            return
+
+        case .local:
+            do {
+                try await voiceTransport.startLocalLoopback(
+                    gain: loopbackGain,
+                    deafened: isLoopbackOutputMuted
+                )
+                guard expectedGeneration == loopbackOperationGeneration else {
+                    await voiceTransport.stopLoopback()
+                    return
+                }
+                isLoopbackStarting = false
+                isLoopbackActive = true
+                activeLoopbackSessionID = nil
+                loopbackAudioProfile = nil
+                loopbackTelemetry = nil
+                syncFromTransport()
+            } catch {
+                guard expectedGeneration == loopbackOperationGeneration else { return }
+                await rollbackLoopbackAfterError(
+                    sessionID: nil,
+                    client: apiClient,
+                    message: "Local loopback failed: \(Self.sanitizeLoopbackError(error))"
+                )
+            }
+
+        case .server:
+            guard let client = apiClient, let bookmark = activeBookmark else {
+                let reason = serverLoopbackDisabledReason ?? "Connect to a Mumbo server to enable Server loopback."
+                await rollbackLoopbackAfterError(sessionID: nil, client: nil, message: reason)
+                return
+            }
+
+            let createdSession: LoopbackSessionResponse
+            do {
+                createdSession = try await client.createLoopbackSession(
+                    LoopbackSessionRequest(
+                        identity: bookmark.identity,
+                        displayName: bookmark.displayName,
+                        channelID: activeChannelID
+                    )
+                )
+            } catch {
+                guard expectedGeneration == loopbackOperationGeneration else { return }
+                await rollbackLoopbackAfterError(
+                    sessionID: nil,
+                    client: nil,
+                    message: "Server loopback unavailable: \(Self.sanitizeLoopbackError(error))"
+                )
+                return
+            }
+
+            // If cancelled/disconnected/superseded while minting, delete the stale session immediately.
+            guard expectedGeneration == loopbackOperationGeneration else {
+                try? await client.deleteLoopbackSession(sessionID: createdSession.sessionID)
+                return
+            }
+
+            // Store ONLY non-secret session metadata (never retain publisher_token / subscriber_token / room_name).
+            activeLoopbackSessionID = createdSession.sessionID
+            loopbackAudioProfile = createdSession.audioProfile
+
+            do {
+                try await voiceTransport.startServerLoopback(
+                    session: createdSession,
+                    gain: loopbackGain,
+                    deafened: isLoopbackOutputMuted
+                )
+                guard expectedGeneration == loopbackOperationGeneration else {
+                    await voiceTransport.stopLoopback()
+                    try? await client.deleteLoopbackSession(sessionID: createdSession.sessionID)
+                    return
+                }
+                isLoopbackStarting = false
+                isLoopbackActive = true
+                loopbackTelemetry = voiceTransport.loopbackTelemetry
+                startLoopbackTelemetryPolling()
+                syncFromTransport()
+            } catch {
+                guard expectedGeneration == loopbackOperationGeneration else {
+                    try? await client.deleteLoopbackSession(sessionID: createdSession.sessionID)
+                    return
+                }
+                await rollbackLoopbackAfterError(
+                    sessionID: createdSession.sessionID,
+                    client: client,
+                    message: "Server loopback failed: \(Self.sanitizeLoopbackError(error, redacting: [createdSession.publisherToken, createdSession.subscriberToken, createdSession.roomName]))"
+                )
+            }
+        }
+    }
+
+    /// Stops any active local or server loopback session, idempotently deletes the ephemeral
+    /// server session if present, and resumes normal channel uplink.
+    public func stopLoopback(silent: Bool = false) async {
+        loopbackOperationGeneration &+= 1
+        stopLoopbackTelemetryPolling()
+
+        let sessionIDToDelete = activeLoopbackSessionID
+        let clientForDelete = apiClient
+        let wasActive = loopbackMode.isActive || isLoopbackActive || isLoopbackStarting || isChannelUplinkPausedForLoopback || sessionIDToDelete != nil
+
+        activeLoopbackSessionID = nil
+        loopbackAudioProfile = nil
+        loopbackTelemetry = nil
+        loopbackAudioLevel = 0.0
+        isLoopbackStarting = false
+        isLoopbackActive = false
+        loopbackMode = .off
+        if !silent {
+            loopbackError = nil
+        }
+
+        if wasActive {
+            await voiceTransport.stopLoopback()
+            if isChannelUplinkPausedForLoopback {
+                isChannelUplinkPausedForLoopback = false
+                await voiceTransport.setChannelUplinkPaused(false)
+            }
+        }
+
+        if let sessionIDToDelete, !sessionIDToDelete.isEmpty, let clientForDelete {
+            try? await clientForDelete.deleteLoopbackSession(sessionID: sessionIDToDelete)
+        }
+        syncFromTransport()
+    }
+
+    /// Updates loopback monitoring playback gain, clamped to `0.0...1.0`.
+    public func setLoopbackGain(_ gain: Double) {
+        loopbackGain = MumboLoopbackDefaults.clampGain(gain)
+    }
+
+    /// Refreshes live SFU round-trip telemetry during Server loopback mode.
+    public func refreshLoopbackTelemetry() async {
+        guard loopbackMode == .server, isLoopbackActive else { return }
+        if let snapshot = await voiceTransport.fetchLoopbackTelemetry() {
+            loopbackTelemetry = snapshot
+        }
+    }
+
+    /// Best-effort async teardown hook invoked on app termination or terminal scene loss.
+    public func handleApplicationWillTerminate() async {
+        await stopLoopback(silent: true)
+    }
+
+    private func rollbackLoopbackAfterError(
+        sessionID: String?,
+        client: MumboAPIClient?,
+        message: String
+    ) async {
+        stopLoopbackTelemetryPolling()
+        activeLoopbackSessionID = nil
+        loopbackAudioProfile = nil
+        loopbackTelemetry = nil
+        loopbackAudioLevel = 0.0
+        isLoopbackStarting = false
+        isLoopbackActive = false
+        loopbackMode = .off
+        isChannelUplinkPausedForLoopback = false
+        loopbackError = message
+
+        await voiceTransport.stopLoopback()
+        await voiceTransport.setChannelUplinkPaused(false)
+        if let sessionID, !sessionID.isEmpty, let client {
+            try? await client.deleteLoopbackSession(sessionID: sessionID)
+        }
+        syncFromTransport()
+        showToast(message, type: .error)
+    }
+
+    private func startLoopbackTelemetryPolling() {
+        stopLoopbackTelemetryPolling()
+        loopbackTelemetryTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self else { break }
+                guard self.loopbackMode == .server, self.isLoopbackActive else { break }
+                await self.refreshLoopbackTelemetry()
+            }
+        }
+    }
+
+    private func stopLoopbackTelemetryPolling() {
+        loopbackTelemetryTask?.cancel()
+        loopbackTelemetryTask = nil
+    }
+
+    private static func sanitizeLoopbackError(_ error: Error, redacting secrets: [String] = []) -> String {
+        var message = error.localizedDescription
+        for secret in secrets where !secret.isEmpty {
+            message = message.replacingOccurrences(of: secret, with: "[REDACTED]")
+        }
+        return message
     }
 
     // MARK: - Channel Management
@@ -1080,6 +1404,9 @@ public final class MumboSessionStore: ObservableObject {
         if !nextMuted && isDeafened {
             isDeafened = false
         }
+        if isLoopbackOutputMuted {
+            loopbackAudioLevel = 0.0
+        }
         await applyAudioStateToTransport(
             previousMuted: previousMuted,
             previousDeafened: previousDeafened
@@ -1097,6 +1424,9 @@ public final class MumboSessionStore: ObservableObject {
         isDeafened = nextDeafened
         if nextDeafened || isServerMuted {
             isMuted = true
+        }
+        if isLoopbackOutputMuted {
+            loopbackAudioLevel = 0.0
         }
         await applyAudioStateToTransport(
             previousMuted: previousMuted,
@@ -1768,13 +2098,17 @@ public final class MumboSessionStore: ObservableObject {
         previousMuted: Bool,
         previousDeafened: Bool
     ) async {
-        guard case .connected = voiceTransport.connectionState else { return }
         let targetDeafened = isDeafened || isServerDeafened
+        guard case .connected = voiceTransport.connectionState else {
+            voiceTransport.setLoopbackOutputMuted(targetDeafened)
+            return
+        }
         let targetMuted = (targetDeafened || isServerMuted) ? true : isMuted
         var deafenApplied = false
         do {
             try await voiceTransport.setDeafened(targetDeafened)
             deafenApplied = true
+            voiceTransport.setLoopbackOutputMuted(targetDeafened)
             if !targetDeafened {
                 try await voiceTransport.setMuted(targetMuted)
             }
@@ -1785,6 +2119,7 @@ public final class MumboSessionStore: ObservableObject {
             }
             isDeafened = isServerDeafened ? true : previousDeafened
             isMuted = (isDeafened || isServerMuted) ? true : previousMuted
+            voiceTransport.setLoopbackOutputMuted(isDeafened)
             syncFromTransport()
             if isDeafened && !isMuted {
                 isMuted = true
@@ -1844,11 +2179,24 @@ public final class MumboSessionStore: ObservableObject {
         let nextServerMuted = voiceTransport.isServerMuted || presenceMod.muted || nextServerDeafened
         isServerDeafened = nextServerDeafened
         isServerMuted = nextServerMuted
+        let previousDeafened = isDeafened
         isDeafened = voiceTransport.isDeafened || nextServerDeafened
         isMuted = voiceTransport.isMuted || nextServerMuted || isDeafened
-        let nextLocalAudioLevel = (isMuted || isDeafened || isServerMuted || isServerDeafened) ? Float(0.0) : voiceTransport.localAudioLevel
+        if isDeafened != previousDeafened {
+            voiceTransport.setLoopbackOutputMuted(isDeafened)
+        }
+        let nextLocalAudioLevel = (isMuted || isDeafened || isServerMuted || isServerDeafened || isChannelUplinkPausedForLoopback) ? Float(0.0) : voiceTransport.localAudioLevel
         if localAudioLevel != nextLocalAudioLevel {
             localAudioLevel = nextLocalAudioLevel
+        }
+        let nextLoopbackLevel = (isLoopbackActive && !isDeafened) ? voiceTransport.loopbackAudioLevel : Float(0.0)
+        if loopbackAudioLevel != nextLoopbackLevel {
+            loopbackAudioLevel = nextLoopbackLevel
+        }
+        if voiceTransport.loopbackTelemetry != nil || loopbackMode == .server {
+            if loopbackTelemetry != voiceTransport.loopbackTelemetry {
+                loopbackTelemetry = voiceTransport.loopbackTelemetry
+            }
         }
         inputDevices = voiceTransport.inputDevices
         outputDevices = voiceTransport.outputDevices
