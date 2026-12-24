@@ -2,14 +2,14 @@
 //! for Mumbo native desktop clients (Linux GTK4/libadwaita and Windows WinUI 3).
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CStr, CString};
-use std::os::raw::c_char;
-use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+pub mod channel_switch;
 pub mod mcp;
 pub mod mcp_http;
+pub mod recovery;
+pub mod vad;
 
 /// Response payload from `GET /healthz`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,8 +307,12 @@ pub fn flatten_channel_tree(nodes: &[ChannelNode]) -> Vec<FlatChannelEntry> {
 }
 
 /// C ABI boundary for Windows WinUI 3 P/Invoke and other foreign callers.
+#[cfg(feature = "ffi")]
 pub mod ffi {
     use super::*;
+    use std::ffi::{CStr, CString};
+    use std::os::raw::c_char;
+    use std::sync::Mutex;
 
     fn into_raw_json<T: Serialize>(value: &T) -> *mut c_char {
         match serde_json::to_string(value)
@@ -521,6 +525,157 @@ pub mod ffi {
             Ok(cstr) => cstr.into_raw(),
             Err(_) => std::ptr::null_mut(),
         }
+    }
+
+    /// Status code indicating success for `mumbo_core_next_reconnect_delay_ms`.
+    pub const MUMBO_CORE_OK: i32 = 0;
+    /// Status code indicating a required pointer argument was null.
+    pub const MUMBO_CORE_ERR_NULL: i32 = -1;
+    /// Status code indicating `attempt` is 0 or exceeds `max_attempts`.
+    pub const MUMBO_CORE_ERR_EXHAUSTED: i32 = -2;
+    /// Status code indicating an internal panic was caught at the FFI boundary.
+    pub const MUMBO_CORE_ERR_INTERNAL: i32 = -5;
+
+    /// Computes the deterministic reconnect backoff delay in milliseconds for a
+    /// 1-based retry `attempt` using bounded exponential backoff with symmetric jitter.
+    ///
+    /// Returns `0` on success (writing the delay to `*out_delay_ms`), `-1` if
+    /// `out_delay_ms` is null, `-2` if `attempt == 0` or `attempt > max_attempts`,
+    /// or `-5` if an internal panic is caught.
+    ///
+    /// # Safety
+    ///
+    /// `out_delay_ms` must be either null or a valid, aligned, writable pointer
+    /// to a `u64` for the duration of the call.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_next_reconnect_delay_ms(
+        base_delay_ms: f64,
+        multiplier: f64,
+        max_delay_ms: f64,
+        max_attempts: u32,
+        jitter_fraction: f64,
+        attempt: u32,
+        jitter_unit: f64,
+        out_delay_ms: *mut u64,
+    ) -> i32 {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if out_delay_ms.is_null() {
+                return MUMBO_CORE_ERR_NULL;
+            }
+            let policy = recovery::ReconnectPolicy::new(
+                base_delay_ms,
+                multiplier,
+                max_delay_ms,
+                max_attempts,
+                jitter_fraction,
+            );
+            match policy.checked_delay_ms(attempt, jitter_unit) {
+                Some(delay) => {
+                    *out_delay_ms = delay;
+                    MUMBO_CORE_OK
+                }
+                None => MUMBO_CORE_ERR_EXHAUSTED,
+            }
+        }));
+        result.unwrap_or(MUMBO_CORE_ERR_INTERNAL)
+    }
+
+    /// Validates a JSON `mumbo.channel.switch` RPC payload and returns a
+    /// heap-allocated JSON [`channel_switch::ChannelSwitchAck`] string.
+    ///
+    /// The returned JSON never contains the raw JWT token.
+    /// Returns null on null `payload_json`, invalid UTF-8 in any non-null string
+    /// argument, malformed `seen_request_ids_json`, or internal panic.
+    /// Free non-null results with [`mumbo_core_free_string`].
+    ///
+    /// # Safety
+    ///
+    /// Each non-null pointer argument must be a valid pointer to a NUL-terminated
+    /// C string for the duration of the call.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_validate_channel_switch_json(
+        payload_json: *const c_char,
+        active_room_name: *const c_char,
+        active_server_url: *const c_char,
+        now_unix_ms: i64,
+        seen_request_ids_json: *const c_char,
+    ) -> *mut c_char {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if payload_json.is_null() {
+                return std::ptr::null_mut();
+            }
+            let Ok(raw_payload) = CStr::from_ptr(payload_json).to_str() else {
+                return std::ptr::null_mut();
+            };
+
+            let room = if active_room_name.is_null() {
+                None
+            } else {
+                let Ok(s) = CStr::from_ptr(active_room_name).to_str() else {
+                    return std::ptr::null_mut();
+                };
+                if s.trim().is_empty() {
+                    None
+                } else {
+                    Some(s)
+                }
+            };
+
+            let server_url = if active_server_url.is_null() {
+                None
+            } else {
+                let Ok(s) = CStr::from_ptr(active_server_url).to_str() else {
+                    return std::ptr::null_mut();
+                };
+                if s.trim().is_empty() {
+                    None
+                } else {
+                    Some(s)
+                }
+            };
+
+            let seen_ids: Vec<String> = if seen_request_ids_json.is_null() {
+                Vec::new()
+            } else {
+                let Ok(s) = CStr::from_ptr(seen_request_ids_json).to_str() else {
+                    return std::ptr::null_mut();
+                };
+                if s.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    let Ok(parsed) = serde_json::from_str::<Vec<String>>(s) else {
+                        return std::ptr::null_mut();
+                    };
+                    parsed
+                }
+            };
+
+            let capacity = seen_ids
+                .len()
+                .saturating_add(1)
+                .max(channel_switch::DEFAULT_MAX_REMEMBERED_REQUESTS);
+            let mut validator = channel_switch::ChannelSwitchValidator::new(
+                channel_switch::MAX_CHANNEL_SWITCH_TTL_MS,
+                channel_switch::DEFAULT_MAX_CLOCK_SKEW_MS,
+                capacity,
+            );
+            for id in seen_ids {
+                validator.remember_request_id(id);
+            }
+
+            let ack = match validator.validate(raw_payload, room, server_url, now_unix_ms) {
+                Ok(cmd) => channel_switch::ChannelSwitchAck::accepted(&cmd),
+                Err(err) => {
+                    let req_id = serde_json::from_str::<serde_json::Value>(raw_payload)
+                        .ok()
+                        .and_then(|v| v.get("request_id")?.as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    channel_switch::ChannelSwitchAck::rejected(req_id, &err)
+                }
+            };
+            into_raw_json(&ack)
+        }));
+        result.unwrap_or(std::ptr::null_mut())
     }
 
     /// Destroys a handle previously returned by [`mumbo_core_mcp_create`].
@@ -756,8 +911,11 @@ mod tests {
         assert!(filter_channel_tree(&tree, "nonexistent", &terms).is_empty());
     }
 
+    #[cfg(feature = "ffi")]
     #[test]
     fn ffi_filter_channel_tree_roundtrip_and_error_handling() {
+        use std::ffi::{CStr, CString};
+        use std::os::raw::c_char;
         let mut games = sample_channel("games", Some("root"), "Games", 0);
         games.description = "Casual play".to_string();
         let payload = ChannelsResponse {
@@ -831,8 +989,10 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ffi")]
     #[test]
     fn ffi_channel_tree_roundtrip_and_null_safety() {
+        use std::ffi::{CStr, CString};
         let payload = ChannelsResponse {
             channels: vec![
                 sample_channel("root", None, "Root", 0),
@@ -875,8 +1035,10 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ffi")]
     #[test]
     fn ffi_mcp_handle_roundtrip_and_null_safety() {
+        use std::ffi::{CStr, CString};
         unsafe {
             assert!(
                 ffi::mumbo_core_mcp_handle_json(std::ptr::null_mut(), std::ptr::null()).is_null()
@@ -1001,5 +1163,222 @@ mod tests {
         assert_eq!(token_ext.e2ee_mode, "sframe_ratchet");
         assert!(token_ext.allow_screen_share);
         assert!(!token_ext.allow_video);
+    }
+
+    #[cfg(feature = "ffi")]
+    #[test]
+    fn ffi_reconnect_delay_handles_bounds_nan_null_and_exhaustion() {
+        unsafe {
+            assert_eq!(
+                ffi::mumbo_core_next_reconnect_delay_ms(
+                    500.0,
+                    2.0,
+                    10_000.0,
+                    3,
+                    0.2,
+                    1,
+                    0.5,
+                    std::ptr::null_mut(),
+                ),
+                ffi::MUMBO_CORE_ERR_NULL
+            );
+
+            let mut out: u64 = 999;
+            assert_eq!(
+                ffi::mumbo_core_next_reconnect_delay_ms(
+                    500.0, 2.0, 10_000.0, 3, 0.0, 0, 0.5, &mut out
+                ),
+                ffi::MUMBO_CORE_ERR_EXHAUSTED
+            );
+            assert_eq!(
+                ffi::mumbo_core_next_reconnect_delay_ms(
+                    500.0, 2.0, 10_000.0, 3, 0.0, 4, 0.5, &mut out
+                ),
+                ffi::MUMBO_CORE_ERR_EXHAUSTED
+            );
+            assert_eq!(
+                ffi::mumbo_core_next_reconnect_delay_ms(
+                    500.0, 2.0, 10_000.0, 0, 0.0, 1, 0.5, &mut out
+                ),
+                ffi::MUMBO_CORE_ERR_EXHAUSTED
+            );
+
+            assert_eq!(
+                ffi::mumbo_core_next_reconnect_delay_ms(
+                    1_000.0, 2.0, 3_000.0, 5, 0.2, 2, 0.5, &mut out
+                ),
+                ffi::MUMBO_CORE_OK
+            );
+            assert_eq!(out, 2_000);
+
+            assert_eq!(
+                ffi::mumbo_core_next_reconnect_delay_ms(
+                    1_000.0,
+                    f64::NAN,
+                    f64::INFINITY,
+                    5,
+                    f64::NAN,
+                    u32::MAX,
+                    f64::NAN,
+                    &mut out,
+                ),
+                ffi::MUMBO_CORE_ERR_EXHAUSTED
+            );
+            assert_eq!(
+                ffi::mumbo_core_next_reconnect_delay_ms(
+                    f64::NAN,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    5,
+                    f64::NAN,
+                    1,
+                    f64::NAN,
+                    &mut out,
+                ),
+                ffi::MUMBO_CORE_OK
+            );
+            assert_eq!(out, 0);
+        }
+    }
+
+    #[cfg(feature = "ffi")]
+    #[test]
+    fn ffi_validate_channel_switch_redacts_jwt_and_checks_null_utf8_and_replay() {
+        use std::ffi::{CStr, CString};
+        let sentinel_jwt = "eyJhbGciOiJIUzI1NiJ9.super-secret-ffi-jwt.signature";
+        let now_ms: i64 = 1_760_000_000_000;
+        let payload = CString::new(
+            serde_json::json!({
+                "request_id": "sw_ffi_1",
+                "source_room": "mumbo-root",
+                "target_channel_id": "team",
+                "target_room_name": "mumbo-team",
+                "url": "ws://localhost:7880",
+                "token": sentinel_jwt,
+                "issued_at": "2025-10-09T08:53:20Z",
+                "expires_at": "2025-10-09T08:54:05Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let expired = CString::new(
+            serde_json::json!({
+                "request_id": "sw_ffi_exp",
+                "source_room": "mumbo-root",
+                "target_channel_id": "team",
+                "target_room_name": "mumbo-team",
+                "url": "ws://localhost:7880",
+                "token": sentinel_jwt,
+                "issued_at": "2025-10-09T08:51:20Z",
+                "expires_at": "2025-10-09T08:52:20Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let room = CString::new("mumbo-root").unwrap();
+        let url = CString::new("ws://localhost:7880").unwrap();
+        let seen = CString::new(r#"["sw_ffi_1"]"#).unwrap();
+        let bad_utf8 = CString::new(vec![0xff, 0xfe]).unwrap();
+        let bad_seen = CString::new("{invalid").unwrap();
+
+        unsafe {
+            // Null payload / invalid UTF-8 / malformed seen list return NULL.
+            assert!(ffi::mumbo_core_validate_channel_switch_json(
+                std::ptr::null(),
+                room.as_ptr(),
+                url.as_ptr(),
+                now_ms,
+                std::ptr::null(),
+            )
+            .is_null());
+            assert!(ffi::mumbo_core_validate_channel_switch_json(
+                bad_utf8.as_ptr(),
+                room.as_ptr(),
+                url.as_ptr(),
+                now_ms,
+                std::ptr::null(),
+            )
+            .is_null());
+            assert!(ffi::mumbo_core_validate_channel_switch_json(
+                payload.as_ptr(),
+                bad_utf8.as_ptr(),
+                url.as_ptr(),
+                now_ms,
+                std::ptr::null(),
+            )
+            .is_null());
+            assert!(ffi::mumbo_core_validate_channel_switch_json(
+                payload.as_ptr(),
+                room.as_ptr(),
+                bad_utf8.as_ptr(),
+                now_ms,
+                std::ptr::null(),
+            )
+            .is_null());
+            assert!(ffi::mumbo_core_validate_channel_switch_json(
+                payload.as_ptr(),
+                room.as_ptr(),
+                url.as_ptr(),
+                now_ms,
+                bad_utf8.as_ptr(),
+            )
+            .is_null());
+            assert!(ffi::mumbo_core_validate_channel_switch_json(
+                payload.as_ptr(),
+                room.as_ptr(),
+                url.as_ptr(),
+                now_ms,
+                bad_seen.as_ptr(),
+            )
+            .is_null());
+
+            // Valid payload accepted and redacted.
+            let ok_ptr = ffi::mumbo_core_validate_channel_switch_json(
+                payload.as_ptr(),
+                room.as_ptr(),
+                url.as_ptr(),
+                now_ms,
+                std::ptr::null(),
+            );
+            assert!(!ok_ptr.is_null());
+            let ok_str = CStr::from_ptr(ok_ptr).to_str().unwrap().to_owned();
+            ffi::mumbo_core_free_string(ok_ptr);
+            assert!(!ok_str.contains(sentinel_jwt));
+            let ok_json: serde_json::Value = serde_json::from_str(&ok_str).unwrap();
+            assert_eq!(ok_json["accepted"], true);
+            assert_eq!(ok_json["request_id"], "sw_ffi_1");
+
+            // Replay rejected and redacted.
+            let dup_ptr = ffi::mumbo_core_validate_channel_switch_json(
+                payload.as_ptr(),
+                room.as_ptr(),
+                url.as_ptr(),
+                now_ms,
+                seen.as_ptr(),
+            );
+            assert!(!dup_ptr.is_null());
+            let dup_str = CStr::from_ptr(dup_ptr).to_str().unwrap().to_owned();
+            ffi::mumbo_core_free_string(dup_ptr);
+            assert!(!dup_str.contains(sentinel_jwt));
+            let dup_json: serde_json::Value = serde_json::from_str(&dup_str).unwrap();
+            assert_eq!(dup_json["accepted"], false);
+            assert_eq!(dup_json["error_code"], "duplicate_request");
+
+            // Expired rejected and redacted.
+            let exp_ptr = ffi::mumbo_core_validate_channel_switch_json(
+                expired.as_ptr(),
+                room.as_ptr(),
+                url.as_ptr(),
+                now_ms,
+                std::ptr::null(),
+            );
+            assert!(!exp_ptr.is_null());
+            let exp_str = CStr::from_ptr(exp_ptr).to_str().unwrap().to_owned();
+            ffi::mumbo_core_free_string(exp_ptr);
+            assert!(!exp_str.contains(sentinel_jwt));
+            let exp_json: serde_json::Value = serde_json::from_str(&exp_str).unwrap();
+            assert_eq!(exp_json["accepted"], false);
+            assert_eq!(exp_json["error_code"], "expired");
+        }
     }
 }

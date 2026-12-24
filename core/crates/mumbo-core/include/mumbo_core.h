@@ -8,10 +8,13 @@
  * - mumbo_core_version() returns a static NUL-terminated UTF-8 string; DO NOT free it.
  * - All other non-null char* return values (mumbo_core_build_channel_tree_json,
  *   mumbo_core_flatten_channel_tree_json, mumbo_core_filter_channel_tree_json,
- *   mumbo_core_mcp_handle_json) are heap-allocated by Rust and MUST be released
- *   with mumbo_core_free_string().
+ *   mumbo_core_validate_channel_switch_json, mumbo_core_mcp_handle_json) are
+ *   heap-allocated by Rust and MUST be released with mumbo_core_free_string().
  * - Opaque ClientMcpHandle* pointers returned by mumbo_core_mcp_create() MUST
  *   be released with mumbo_core_mcp_destroy().
+ * - Voice-handle VAD/PTT controls (mumbo_voice_set_vad_config,
+ *   mumbo_voice_set_ptt_active) are exported by libmumbo_voice and declared in
+ *   core/crates/mumbo-voice/include/mumbo_voice.h.
  *
  * License: Apache-2.0
  */
@@ -19,9 +22,16 @@
 #ifndef MUMBO_CORE_H
 #define MUMBO_CORE_H
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#define MUMBO_CORE_OK 0
+#define MUMBO_CORE_ERR_NULL (-1)
+#define MUMBO_CORE_ERR_EXHAUSTED (-2)
+#define MUMBO_CORE_ERR_INTERNAL (-5)
 
 /**
  * Returns the static crate version string as a NUL-terminated UTF-8 pointer.
@@ -97,6 +107,58 @@ ClientMcpHandle *mumbo_core_mcp_create(const char *platform);
  * that require no reply. Free non-null results with mumbo_core_free_string().
  */
 char *mumbo_core_mcp_handle_json(ClientMcpHandle *handle, const char *request_json);
+
+/**
+ * Computes the deterministic reconnect backoff delay in milliseconds for a
+ * 1-based retry attempt using bounded exponential backoff with symmetric jitter.
+ *
+ * Non-finite (NaN / Inf) or negative parameters are sanitized fail-safe:
+ * - base_delay_ms: negative or non-finite -> 0.0
+ * - multiplier: < 1.0 or non-finite -> 1.0
+ * - max_delay_ms: negative or non-finite -> sanitized base_delay_ms
+ * - jitter_fraction: clamped to [0.0, 1.0] (non-finite -> 0.0)
+ * - jitter_unit: clamped to [0.0, 1.0] (NaN -> 0.5)
+ *
+ * Returns MUMBO_CORE_OK (0) on success and writes the delay to *out_delay_ms,
+ * MUMBO_CORE_ERR_NULL (-1) if out_delay_ms is NULL,
+ * MUMBO_CORE_ERR_EXHAUSTED (-2) if attempt == 0 or attempt > max_attempts, or
+ * MUMBO_CORE_ERR_INTERNAL (-5) if an internal panic is caught.
+ */
+int32_t mumbo_core_next_reconnect_delay_ms(
+    double base_delay_ms,
+    double multiplier,
+    double max_delay_ms,
+    uint32_t max_attempts,
+    double jitter_fraction,
+    uint32_t attempt,
+    double jitter_unit,
+    uint64_t *out_delay_ms
+);
+
+/**
+ * Validates a JSON mumbo.channel.switch RPC payload against required fields,
+ * TTL (0, 60s], expiry, room match, ws/wss origin match, and replay history.
+ *
+ * Returns a heap-allocated JSON ChannelSwitchAck string (strictly redacted;
+ * never contains the raw JWT token). Free non-null results with
+ * mumbo_core_free_string().
+ *
+ * Passing NULL or an empty string for active_room_name skips room matching.
+ * Passing NULL or an empty string for active_server_url skips origin matching.
+ * Passing NULL or an empty string for seen_request_ids_json skips prior replay
+ * history; otherwise it must be a JSON array of previously accepted request_id
+ * strings.
+ *
+ * Returns NULL on null payload_json, invalid UTF-8 in any non-null argument,
+ * malformed seen_request_ids_json, or internal panic.
+ */
+char *mumbo_core_validate_channel_switch_json(
+    const char *payload_json,
+    const char *active_room_name,
+    const char *active_server_url,
+    int64_t now_unix_ms,
+    const char *seen_request_ids_json
+);
 
 /**
  * Destroys a handle previously returned by mumbo_core_mcp_create().

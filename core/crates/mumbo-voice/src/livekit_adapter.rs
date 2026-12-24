@@ -53,8 +53,8 @@ use tokio::task::JoinHandle;
 use tokio_stream::Stream;
 
 use crate::{
-    AudioQoSStats, ParticipantState, ReconnectPolicy, VoiceConnectionState, VoiceError,
-    VoiceJoinParams, VoiceMediaOptions, VoiceTransport,
+    AudioQoSStats, AudioTransmitGate, ParticipantState, ReconnectPolicy, VadConfig,
+    VoiceConnectionState, VoiceError, VoiceJoinParams, VoiceMediaOptions, VoiceTransport,
 };
 
 /// Configuration for [`LiveKitVoiceAdapter`] and `livekit::Room` connections.
@@ -130,6 +130,7 @@ struct SharedRoomState {
     participants: Vec<ParticipantState>,
     qos: Option<AudioQoSStats>,
     transmitting: bool,
+    input_gate: AudioTransmitGate,
 }
 
 impl SharedRoomState {
@@ -143,6 +144,7 @@ impl SharedRoomState {
             participants: Vec::new(),
             qos: None,
             transmitting: false,
+            input_gate: AudioTransmitGate::new(VadConfig::default()),
         }
     }
 
@@ -208,6 +210,7 @@ impl SharedRoomState {
         self.participants.clear();
         self.qos = None;
         self.transmitting = false;
+        self.input_gate.reset_session();
     }
 }
 
@@ -543,6 +546,59 @@ impl LiveKitVoiceAdapter {
         self.shared.lock().map(|s| s.transmitting).unwrap_or(false)
     }
 
+    /// Updates the dual-threshold VAD hysteresis configuration for capture gating.
+    pub fn set_vad_config(&mut self, config: VadConfig) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.input_gate.set_vad_config(config);
+        }
+    }
+
+    /// Returns the currently active sanitized VAD hysteresis configuration.
+    pub fn vad_config(&self) -> VadConfig {
+        self.shared
+            .lock()
+            .map(|s| s.input_gate.vad_config())
+            .unwrap_or_default()
+    }
+
+    /// Gates a captured PCM16 frame in place using the shared [`AudioTransmitGate`]
+    /// with zero per-frame heap allocation, aligned with `deafened => muted`.
+    pub fn gate_capture_frame_in_place(&self, samples: &mut [i16], delta_ms: f64) -> bool {
+        let Ok(mut shared) = self.shared.lock() else {
+            samples.fill(0);
+            return false;
+        };
+        let options = shared.options.clone();
+        shared.input_gate.sync_options(&options);
+        shared
+            .input_gate
+            .process_pcm_frame_in_place(samples, delta_ms)
+    }
+
+    /// Updates Push-to-Talk active state while honoring the `deafened => muted` invariant.
+    pub async fn set_ptt_active_async(&mut self, active: bool) -> Result<(), VoiceError> {
+        let effective = {
+            let mut shared = self
+                .shared
+                .lock()
+                .map_err(|_| VoiceError::Transport("state lock poisoned".to_string()))?;
+            if !matches!(shared.state, VoiceConnectionState::Connected) {
+                return Err(VoiceError::NotConnected);
+            }
+            let options = shared.options.clone();
+            shared.input_gate.sync_options(&options);
+            shared.input_gate.set_ptt_active(active);
+            shared.input_gate.is_ptt_active()
+        };
+        self.set_transmitting_async(effective).await
+    }
+
+    /// Synchronous wrapper around [`Self::set_ptt_active_async`].
+    pub fn set_ptt_active(&mut self, active: bool) -> Result<(), VoiceError> {
+        let handle = self.ensure_runtime_handle()?;
+        handle.block_on(self.set_ptt_active_async(active))
+    }
+
     /// Advances the adapter into `Reconnecting` using the configured backoff
     /// policy, or `Failed` once `max_attempts` is exhausted.
     pub fn on_reconnecting(&mut self, attempt: u32, jitter_sample: f64) -> Option<Duration> {
@@ -684,6 +740,7 @@ impl LiveKitVoiceAdapter {
                 }
             }
             shared.options = options.clone();
+            shared.input_gate.sync_options(&options);
             shared.active_join = Some(params);
             shared.qos = Some(AudioQoSStats::default());
             shared.reconnect_attempt = 0;
@@ -1222,6 +1279,7 @@ impl VoiceTransport for LiveKitVoiceAdapter {
                 return Err(VoiceError::NotConnected);
             }
             shared.options.muted = muted;
+            shared.input_gate.set_muted(muted);
             if muted {
                 shared.transmitting = false;
             }
@@ -1250,6 +1308,7 @@ impl VoiceTransport for LiveKitVoiceAdapter {
                 return Err(VoiceError::NotConnected);
             }
             shared.options.deafened = deafened;
+            shared.input_gate.set_deafened(deafened);
             if deafened {
                 shared.options.muted = true;
                 shared.transmitting = false;
