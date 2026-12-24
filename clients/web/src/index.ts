@@ -17,6 +17,26 @@ export interface ServerInfo {
   mcp_endpoint?: string;
 }
 
+export type E2EEMode = "none" | "sframe_shared_key" | "sframe_ratchet";
+
+export type ChannelAudioProfile = "voice" | "low_bandwidth" | "music_hifi";
+
+export type NoiseCancellationMode = "none" | "webrtc_ns" | "plugin_optional";
+
+export interface AudioProfilePreset {
+  profile: ChannelAudioProfile;
+  max_bitrate_bps: number;
+  stereo: boolean;
+  dtx: boolean;
+  red: boolean;
+  in_band_fec: boolean;
+  sample_rate_hz: 48000;
+  recommended_aec: boolean;
+  recommended_ns: boolean;
+  recommended_agc: boolean;
+  noise_cancellation_mode: NoiseCancellationMode;
+}
+
 export interface Channel {
   id: string;
   parent_id: string | null;
@@ -24,7 +44,12 @@ export interface Channel {
   description: string;
   position: number;
   max_users: number;
+  audio_profile?: ChannelAudioProfile;
+  allow_screen_share?: boolean;
+  allow_video?: boolean;
   room_name: string;
+  e2ee_enabled?: boolean;
+  e2ee_mode?: E2EEMode;
   created_at: string;
 }
 
@@ -38,6 +63,11 @@ export interface CreateChannelRequest {
   description?: string;
   position?: number;
   max_users?: number;
+  audio_profile?: ChannelAudioProfile;
+  allow_screen_share?: boolean;
+  allow_video?: boolean;
+  e2ee_enabled?: boolean;
+  e2ee_mode?: E2EEMode;
 }
 
 export interface JoinTokenRequest {
@@ -53,7 +83,29 @@ export interface JoinTokenResponse {
   room_name: string;
   identity: string;
   display_name: string;
+  audio_profile?: ChannelAudioProfile;
+  audio_preset?: AudioProfilePreset;
+  e2ee_enabled?: boolean;
+  e2ee_mode?: E2EEMode;
   expires_at: string;
+}
+
+export interface PresenceParticipant {
+  identity: string;
+  display_name: string;
+  channel_id: string;
+  room_name: string;
+  is_muted: boolean;
+  metadata?: string;
+  attributes?: Record<string, string>;
+  hidden?: boolean;
+  agent?: boolean;
+  recorder?: boolean;
+  joined_at: string;
+}
+
+export interface PresenceResponse {
+  participants: PresenceParticipant[];
 }
 
 export interface APIErrorEnvelope {
@@ -66,6 +118,11 @@ export interface APIErrorEnvelope {
 export interface ChannelNode {
   channel: Channel;
   children: ChannelNode[];
+}
+
+export interface FlatChannelRow {
+  channel: Channel;
+  depth: number;
 }
 
 export class MumboAPIError extends Error {
@@ -91,18 +148,99 @@ export function buildChannelTree(channels: Channel[]): ChannelNode[] {
     byParent.set(parentKey, bucket);
   }
 
-  const compare = (a: Channel, b: Channel): number =>
-    a.position !== b.position ? a.position - b.position : a.name.localeCompare(b.name);
+  const compare = (a: Channel, b: Channel): number => {
+    if (a.position !== b.position) {
+      return a.position - b.position;
+    }
+    const aName = a.name.toLowerCase();
+    const bName = b.name.toLowerCase();
+    if (aName !== bName) {
+      return aName < bName ? -1 : 1;
+    }
+    if (a.id !== b.id) {
+      return a.id < b.id ? -1 : 1;
+    }
+    return 0;
+  };
 
+  const visiting = new Set<string>();
   const build = (parentId: string | null): ChannelNode[] => {
     const children = (byParent.get(parentId) ?? []).slice().sort(compare);
-    return children.map((channel) => ({
-      channel,
-      children: build(channel.id),
-    }));
+    const nodes: ChannelNode[] = [];
+    for (const channel of children) {
+      if (visiting.has(channel.id)) {
+        continue;
+      }
+      visiting.add(channel.id);
+      nodes.push({
+        channel,
+        children: build(channel.id),
+      });
+      visiting.delete(channel.id);
+    }
+    return nodes;
   };
 
   return build(null);
+}
+
+export function filterChannelTree(
+  nodes: ChannelNode[],
+  query: string,
+  participantTermsByChannel: Readonly<Record<string, readonly string[]>> = {},
+): ChannelNode[] {
+  const trimmed = query.trim();
+  if (trimmed.length === 0) {
+    return nodes;
+  }
+  const needle = trimmed.toLowerCase();
+
+  const filterNode = (node: ChannelNode): ChannelNode | null => {
+    const filteredChildren: ChannelNode[] = [];
+    for (const child of node.children) {
+      const kept = filterNode(child);
+      if (kept !== null) {
+        filteredChildren.push(kept);
+      }
+    }
+
+    const channelMatches =
+      node.channel.name.toLowerCase().includes(needle) ||
+      node.channel.description.toLowerCase().includes(needle);
+    const participantTerms = participantTermsByChannel[node.channel.id] ?? [];
+    const participantMatches = participantTerms.some((term) => term.toLowerCase().includes(needle));
+
+    if (channelMatches || participantMatches || filteredChildren.length > 0) {
+      return {
+        channel: node.channel,
+        children: filteredChildren,
+      };
+    }
+    return null;
+  };
+
+  const result: ChannelNode[] = [];
+  for (const node of nodes) {
+    const kept = filterNode(node);
+    if (kept !== null) {
+      result.push(kept);
+    }
+  }
+  return result;
+}
+
+export function flattenChannelTree(nodes: ChannelNode[], startDepth = 0): FlatChannelRow[] {
+  const rows: FlatChannelRow[] = [];
+  const visit = (list: ChannelNode[], depth: number): void => {
+    for (const node of list) {
+      rows.push({ channel: node.channel, depth });
+      if (node.children.length > 0) {
+        visit(node.children, depth + 1);
+      }
+    }
+  };
+  visit(nodes, startDepth);
+  return rows;
 }
 
 export class MumboAPIClient {
@@ -127,6 +265,10 @@ export class MumboAPIClient {
     return res.channels;
   }
 
+  async getChannel(id: string): Promise<Channel> {
+    return this.request<Channel>("GET", `/api/v1/channels/${encodeURIComponent(id)}`);
+  }
+
   async createChannel(body: CreateChannelRequest): Promise<Channel> {
     return this.request<Channel>("POST", "/api/v1/channels", body);
   }
@@ -141,6 +283,11 @@ export class MumboAPIClient {
       `/api/v1/channels/${encodeURIComponent(channelId)}/token`,
       body,
     );
+  }
+
+  async listPresence(): Promise<PresenceParticipant[]> {
+    const res = await this.request<PresenceResponse>("GET", "/api/v1/presence");
+    return res.participants;
   }
 
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
