@@ -55,8 +55,13 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
     public let description: String
     public let position: Int
     public let maxUsers: Int
+    public let audioProfile: ChannelAudioProfile?
     public let roomName: String
     public let createdAt: String
+
+    public var effectiveAudioProfile: ChannelAudioProfile {
+        audioProfile ?? .voice
+    }
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -65,6 +70,7 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         case description
         case position
         case maxUsers = "max_users"
+        case audioProfile = "audio_profile"
         case roomName = "room_name"
         case createdAt = "created_at"
     }
@@ -76,6 +82,7 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         description: String = "",
         position: Int = 0,
         maxUsers: Int = 0,
+        audioProfile: ChannelAudioProfile? = nil,
         roomName: String,
         createdAt: String
     ) {
@@ -85,6 +92,7 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         self.description = description
         self.position = position
         self.maxUsers = maxUsers
+        self.audioProfile = audioProfile
         self.roomName = roomName
         self.createdAt = createdAt
     }
@@ -104,6 +112,7 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
     public let description: String
     public let position: Int
     public let maxUsers: Int
+    public let audioProfile: ChannelAudioProfile?
 
     enum CodingKeys: String, CodingKey {
         case parentID = "parent_id"
@@ -111,6 +120,7 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
         case description
         case position
         case maxUsers = "max_users"
+        case audioProfile = "audio_profile"
     }
 
     public init(
@@ -118,13 +128,15 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
         name: String,
         description: String = "",
         position: Int = 0,
-        maxUsers: Int = 0
+        maxUsers: Int = 0,
+        audioProfile: ChannelAudioProfile? = nil
     ) {
         self.parentID = parentID
         self.name = name
         self.description = description
         self.position = position
         self.maxUsers = maxUsers
+        self.audioProfile = audioProfile
     }
 }
 
@@ -161,7 +173,13 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
     public let roomName: String
     public let identity: String
     public let displayName: String
+    public let audioProfile: ChannelAudioProfile?
+    public let audioPreset: AudioProfilePreset?
     public let expiresAt: String
+
+    public var effectiveAudioProfile: ChannelAudioProfile {
+        audioProfile ?? audioPreset?.profile ?? .voice
+    }
 
     enum CodingKeys: String, CodingKey {
         case url
@@ -170,6 +188,8 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         case roomName = "room_name"
         case identity
         case displayName = "display_name"
+        case audioProfile = "audio_profile"
+        case audioPreset = "audio_preset"
         case expiresAt = "expires_at"
     }
 
@@ -180,6 +200,8 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         roomName: String,
         identity: String,
         displayName: String,
+        audioProfile: ChannelAudioProfile? = nil,
+        audioPreset: AudioProfilePreset? = nil,
         expiresAt: String
     ) {
         self.url = url
@@ -188,6 +210,8 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         self.roomName = roomName
         self.identity = identity
         self.displayName = displayName
+        self.audioProfile = audioProfile
+        self.audioPreset = audioPreset
         self.expiresAt = expiresAt
     }
 }

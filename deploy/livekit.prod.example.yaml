@@ -53,7 +53,13 @@ room:
   # Grace period (seconds) for participants recovering from brief Wi-Fi/cellular drops.
   departure_timeout: 20
   max_participants: 100
-  # Voice-first codec baseline: Opus supports in-band FEC, RED, and DTX on LiveKit clients.
+  # OSS audio codec baseline:
+  # - audio/opus: 48 kHz with in-band FEC, DTX (opt-out via client TF_NO_DTX for
+  #   `music_hifi` channels), and stereo up to 510 kbps.
+  # - audio/red: redundant Opus payload recovery for weak/high-loss networks.
+  # Note: Krisp NC / BVC is a LiveKit Cloud-only licensed feature and is NOT
+  # included in the OSS self-hosted SFU. Clients use WebRTC AEC/NS/AGC plus an
+  # optional pluggable client-side NoiseCancellationProvider boundary.
   enabled_codecs:
     - mime: audio/opus
     - mime: audio/red

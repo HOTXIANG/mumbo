@@ -50,6 +50,19 @@ LiveKit `v1.14.1` OSS supports explicit room-level worker dispatching via `Agent
 | `room.departure_timeout` | `20` s | Preserve participant slot during brief Wi-Fi ↔ cellular handoffs |
 | `room.enabled_codecs` | `audio/opus`, `audio/red` | Enable Opus voice resilience paired with client-side FEC/RED/DTX |
 
+## Channel Audio Profiles & Noise Cancellation Boundary (OSS vs Cloud)
+
+Mumbo exposes optional per-channel `audio_profile` presets (defaulting to `voice` for backward compatibility) backed by OSS LiveKit SFU codecs (`audio/opus` + `audio/red`):
+
+| Profile | Sample Rate | Max Bitrate | Stereo | DTX (`TF_NO_DTX`) | RED / In-Band FEC | Recommended AEC / NS / AGC | Default NC Mode |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `voice` (default) | 48 kHz | 32 kbps | No (mono) | Enabled (`dtx: true`) | Enabled | On / On / On | `webrtc_ns` |
+| `low_bandwidth` | 48 kHz | 12 kbps | No (mono) | Enabled (`dtx: true`) | Enabled | On / On / On | `webrtc_ns` |
+| `music_hifi` | 48 kHz | 256 kbps (ceiling 510 kbps) | Yes (stereo) | Disabled (`TF_NO_DTX`) | Enabled | Off / Off / Off | `none` (DAW-safe) |
+
+- **DAW Rack Compatibility:** `music_hifi` disables DTX (`TF_NO_DTX`), enables stereo high-bitrate Opus, and recommends turning off voice NS/AGC so dynamic range and AUv3 DSP racks are preserved.
+- **OSS vs Cloud Boundary (Krisp NC / BVC):** Enhanced server-side/SDK Krisp Noise Cancellation (NC) and Background Voice Cancellation (BVC) are **LiveKit Cloud-only** licensed features and are **not** bundled with OSS self-hosted LiveKit SFU. Mumbo must never hard-depend on Krisp. OSS deployments rely on WebRTC AEC/NS/AGC plus the pluggable client-side `NoiseCancellationProvider` boundary (`none`, `webrtc_ns`, `plugin_optional`).
+
 ## Optional Media Extensions (`media-ext`: Egress & Ingress)
 
 `livekit/egress` (recording/transcoding) and `livekit/ingress` (RTMP/WHIP/URL ingest) run as **optional external companion containers (`EXT`)** and are disabled by default so the core dev stack stays lightweight.

@@ -375,15 +375,17 @@ type createTokenRequest struct {
 }
 
 type joinTokenResponse struct {
-	URL         string           `json:"url"`
-	Token       string           `json:"token"`
-	ChannelID   string           `json:"channel_id"`
-	RoomName    string           `json:"room_name"`
-	Identity    string           `json:"identity"`
-	DisplayName string           `json:"display_name"`
-	E2EEEnabled bool             `json:"e2ee_enabled"`
-	E2EEMode    channel.E2EEMode `json:"e2ee_mode"`
-	ExpiresAt   time.Time        `json:"expires_at"`
+	URL          string                      `json:"url"`
+	Token        string                      `json:"token"`
+	ChannelID    string                      `json:"channel_id"`
+	RoomName     string                      `json:"room_name"`
+	Identity     string                      `json:"identity"`
+	DisplayName  string                      `json:"display_name"`
+	AudioProfile channel.AudioProfile        `json:"audio_profile,omitempty"`
+	AudioPreset  *channel.AudioProfilePreset `json:"audio_preset,omitempty"`
+	E2EEEnabled  bool                        `json:"e2ee_enabled"`
+	E2EEMode     channel.E2EEMode            `json:"e2ee_mode"`
+	ExpiresAt    time.Time                   `json:"expires_at"`
 }
 
 type webhookAckResponse struct {
@@ -631,16 +633,20 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		"identity":   res.Identity,
 		"source":     "http",
 	})
+	audioProfile := channel.EffectiveAudioProfile(ch.AudioProfile)
+	audioPreset := audioProfile.Preset()
 	writeJSON(w, http.StatusOK, joinTokenResponse{
-		URL:         s.cfg.LiveKitURL,
-		Token:       res.Token,
-		ChannelID:   ch.ID,
-		RoomName:    res.RoomName,
-		Identity:    res.Identity,
-		DisplayName: res.DisplayName,
-		E2EEEnabled: ch.E2EEEnabled,
-		E2EEMode:    ch.E2EEMode,
-		ExpiresAt:   res.ExpiresAt,
+		URL:          s.cfg.LiveKitURL,
+		Token:        res.Token,
+		ChannelID:    ch.ID,
+		RoomName:     res.RoomName,
+		Identity:     res.Identity,
+		DisplayName:  res.DisplayName,
+		AudioProfile: audioProfile,
+		AudioPreset:  &audioPreset,
+		E2EEEnabled:  ch.E2EEEnabled,
+		E2EEMode:     ch.E2EEMode,
+		ExpiresAt:    res.ExpiresAt,
 	})
 }
 

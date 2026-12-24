@@ -30,6 +30,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public var rackMeterSnapshot: MumboAudioRackMeterSnapshot {
         LiveKitAudioRackBridge.shared.meterSnapshot()
     }
+    public private(set) var audioProcessingConfig: AudioProcessingConfig = .preset(.voice)
     public var onStateChange: (() -> Void)?
     public var onChatMessageReceived: ((MumboChatMessage) -> Void)?
     public var onChannelSwitchRequested: ((ChannelSwitchCommand) -> Void)?
@@ -47,6 +48,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var connectionGeneration: UInt64 = 0
     private var activeChannelID: String = ""
     private var activeRoomName: String = ""
+    private var noiseCancellationProvider: (any NoiseCancellationProvider)?
+    private var ncProcessor: LiveKitNoiseCancellationProcessor?
+    private var lastPublishedAudioConfig: AudioProcessingConfig?
     private var activeServerURL: String = ""
     private var lastIdentity: String = ""
     private var lastDisplayName: String = ""
@@ -80,14 +84,22 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             locallyMutedParticipantIDs.removeAll()
         }
 
+        let effectiveConfig = audioProcessingConfig.resolved(for: joinToken)
+        audioProcessingConfig = effectiveConfig
+
         let previousRoom = room
         let previousProxy = delegateProxy
+        detachNoiseCancellationProcessor()
         LiveKitAudioRackBridge.shared.detachProcessors()
         stopQoSSamplingLoop()
         stopMeteringLoop()
         resetRemoteVolumeQueue()
 
-        let roomOptions = RoomOptions(singlePeerConnection: connectionOptions.singlePeerConnection)
+        let roomOptions = RoomOptions(
+            defaultAudioCaptureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: effectiveConfig),
+            defaultAudioPublishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: effectiveConfig),
+            singlePeerConnection: connectionOptions.singlePeerConnection
+        )
         let newRoom = Room(roomOptions: roomOptions)
         let proxy = RoomDelegateProxy(owner: self)
         newRoom.add(delegate: proxy)
@@ -146,10 +158,16 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
             try await registerStructuredHandlers(on: newRoom)
             LiveKitAudioRackBridge.shared.attachProcessors()
+            attachNoiseCancellationProcessorIfNeeded()
             applyAllRemoteAudioPlayoutVolumes(in: newRoom)
 
             let shouldEnableMic = !isMuted && !isDeafened
-            try await newRoom.localParticipant.setMicrophone(enabled: shouldEnableMic)
+            try await newRoom.localParticipant.setMicrophone(
+                enabled: shouldEnableMic,
+                captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: effectiveConfig),
+                publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: effectiveConfig)
+            )
+            lastPublishedAudioConfig = effectiveConfig
 
             guard expectedGeneration == connectionGeneration, self.room === newRoom else {
                 await cleanupStructuredHandlers(on: newRoom)
@@ -176,6 +194,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 throw error
             }
 
+            detachNoiseCancellationProcessor()
             LiveKitAudioRackBridge.shared.detachProcessors()
             stopQoSSamplingLoop()
             stopMeteringLoop()
@@ -183,6 +202,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             resetRemoteVolumeQueue()
             self.room = nil
             self.delegateProxy = nil
+            self.lastPublishedAudioConfig = nil
             self.participants = []
             self.localAudioLevel = 0.0
             self.activeChannelID = ""
@@ -197,6 +217,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         connectionGeneration &+= 1
         switchTask?.cancel()
         switchTask = nil
+        detachNoiseCancellationProcessor()
         LiveKitAudioRackBridge.shared.detachProcessors()
         stopQoSSamplingLoop()
         stopMeteringLoop()
@@ -208,6 +229,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
         room = nil
         delegateProxy = nil
+        lastPublishedAudioConfig = nil
         activeChannelID = ""
         activeRoomName = ""
         activeServerURL = ""
@@ -235,7 +257,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
         if let room, case .connected = connectionState {
             let shouldEnableMic = !muted && !isDeafened
-            try await room.localParticipant.setMicrophone(enabled: shouldEnableMic)
+            try await room.localParticipant.setMicrophone(
+                enabled: shouldEnableMic,
+                captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
+                publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig)
+            )
+            lastPublishedAudioConfig = audioProcessingConfig
         }
         rebuildParticipants()
     }
@@ -250,7 +277,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             applyAllRemoteAudioPlayoutVolumes(in: room)
             if case .connected = connectionState {
                 let shouldEnableMic = !isMuted && !deafened
-                try await room.localParticipant.setMicrophone(enabled: shouldEnableMic)
+                try await room.localParticipant.setMicrophone(
+                    enabled: shouldEnableMic,
+                    captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
+                    publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig)
+                )
+                lastPublishedAudioConfig = audioProcessingConfig
             }
         }
         rebuildParticipants()
@@ -295,6 +327,85 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             applyRemoteAudioVolume(for: id, in: room)
         }
         rebuildParticipants()
+    }
+
+    /// Updates audio profile, Opus parameters, and noise cancellation mode.
+    /// Strict Audio Lifecycle Rule (#27): never activates `AudioManager` or microphone
+    /// capture while disconnected.
+    public func setAudioProcessingConfig(_ config: AudioProcessingConfig) async throws {
+        let normalized = config.normalized()
+        audioProcessingConfig = normalized
+
+        guard let room, case .connected = connectionState else {
+            onStateChange?()
+            return
+        }
+
+        detachNoiseCancellationProcessor()
+        attachNoiseCancellationProcessorIfNeeded()
+
+        let processingOptions = LiveKitAudioProfileMapper.makeAudioProcessingOptions(from: normalized)
+        for publication in room.localParticipant.audioTracks {
+            if let localTrack = publication.track as? LocalAudioTrack {
+                _ = try? localTrack.setAudioProcessingOptions(processingOptions)
+            }
+        }
+
+        let shouldRepublish = !isMuted && !isDeafened
+            && (lastPublishedAudioConfig?.requiresRepublish(comparedTo: normalized) ?? true)
+        if shouldRepublish {
+            try await room.localParticipant.setMicrophone(enabled: false)
+            try await room.localParticipant.setMicrophone(
+                enabled: true,
+                captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: normalized),
+                publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: normalized)
+            )
+            lastPublishedAudioConfig = normalized
+        }
+
+        onStateChange?()
+    }
+
+    /// Registers an optional client-side `NoiseCancellationProvider` plugin.
+    /// Cloud-only unavailable providers (such as Krisp on OSS SFUs) are ignored cleanly.
+    /// Strict Audio Lifecycle Rule (#27): never touches `AudioManager` while disconnected.
+    public func setNoiseCancellationProvider(_ provider: (any NoiseCancellationProvider)?) async {
+        if let provider, provider.isCloudOnly && !provider.isAvailable {
+            noiseCancellationProvider = nil
+        } else {
+            noiseCancellationProvider = provider
+        }
+
+        guard room != nil, case .connected = connectionState else {
+            onStateChange?()
+            return
+        }
+
+        detachNoiseCancellationProcessor()
+        attachNoiseCancellationProcessorIfNeeded()
+        onStateChange?()
+    }
+
+    private func attachNoiseCancellationProcessorIfNeeded() {
+        guard LiveKitAudioProfileMapper.canAttachNoiseCancellationProvider(
+            noiseCancellationProvider,
+            for: audioProcessingConfig
+        ), let provider = noiseCancellationProvider else {
+            return
+        }
+        let existing = AudioManager.shared.capturePostProcessingDelegate
+        let processor = LiveKitNoiseCancellationProcessor(provider: provider, downstream: existing)
+        ncProcessor = processor
+        AudioManager.shared.capturePostProcessingDelegate = processor
+    }
+
+    private func detachNoiseCancellationProcessor() {
+        guard let processor = ncProcessor else { return }
+        ncProcessor = nil
+        if AudioManager.shared.capturePostProcessingDelegate === processor {
+            AudioManager.shared.capturePostProcessingDelegate = processor.downstream
+        }
+        processor.provider.reset()
     }
 
     public func sendChatMessage(_ text: String) async throws {
@@ -915,6 +1026,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             track.unpublish()
         }
         localDataTracksByName.removeAll()
+        detachNoiseCancellationProcessor()
         LiveKitAudioRackBridge.shared.detachProcessors()
         stopQoSSamplingLoop()
         stopMeteringLoop()
@@ -922,6 +1034,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         resetRemoteVolumeQueue()
         self.room = nil
         delegateProxy = nil
+        lastPublishedAudioConfig = nil
         participants = []
         localAudioLevel = 0.0
         activeChannelID = ""

@@ -323,15 +323,19 @@ func (s *Server) handleAdminCreateToken(w http.ResponseWriter, r *http.Request) 
 		RoomName:   res.RoomName,
 		Metadata:   auditMeta,
 	})
+	audioProfile := channel.EffectiveAudioProfile(ch.AudioProfile)
+	audioPreset := audioProfile.Preset()
 	writeJSON(w, http.StatusOK, joinTokenResponse{
-		URL:         s.cfg.LiveKitURL,
-		Token:       res.Token,
-		ChannelID:   ch.ID,
-		RoomName:    res.RoomName,
-		Identity:    res.Identity,
-		DisplayName: res.DisplayName,
-		E2EEEnabled: ch.E2EEEnabled,
-		E2EEMode:    ch.E2EEMode,
-		ExpiresAt:   res.ExpiresAt,
+		URL:          s.cfg.LiveKitURL,
+		Token:        res.Token,
+		ChannelID:    ch.ID,
+		RoomName:     res.RoomName,
+		Identity:     res.Identity,
+		DisplayName:  res.DisplayName,
+		AudioProfile: audioProfile,
+		AudioPreset:  &audioPreset,
+		E2EEEnabled:  ch.E2EEEnabled,
+		E2EEMode:     ch.E2EEMode,
+		ExpiresAt:    res.ExpiresAt,
 	})
 }

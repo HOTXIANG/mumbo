@@ -73,6 +73,9 @@ func (s *Server) handleAdminPatchChannel(w http.ResponseWriter, r *http.Request)
 	if req.ParentID != nil {
 		changedFields = append(changedFields, "parent_id")
 	}
+	if req.AudioProfile != nil {
+		changedFields = append(changedFields, "audio_profile")
+	}
 	if req.AllowScreenShare != nil {
 		changedFields = append(changedFields, "allow_screen_share")
 	}

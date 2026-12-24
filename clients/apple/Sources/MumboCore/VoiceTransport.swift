@@ -22,6 +22,7 @@ public protocol VoiceTransport: AnyObject {
     var selectedInputDeviceID: String? { get }
     var selectedOutputDeviceID: String? { get }
     var rackMeterSnapshot: MumboAudioRackMeterSnapshot { get }
+    var audioProcessingConfig: AudioProcessingConfig { get }
     var connectionOptions: VoiceConnectionOptions { get set }
     var currentMediaQoS: MediaQoSSnapshot? { get }
     var onStateChange: (() -> Void)? { get set }
@@ -40,6 +41,8 @@ public protocol VoiceTransport: AnyObject {
     func selectOutputDevice(id: String) async throws
     func setParticipantVolume(id: String, volume: Double) async
     func setParticipantLocalMuted(id: String, muted: Bool) async
+    func setAudioProcessingConfig(_ config: AudioProcessingConfig) async throws
+    func setNoiseCancellationProvider(_ provider: (any NoiseCancellationProvider)?) async
     func sendChatMessage(_ text: String) async throws
     func sendTextStream(
         _ text: String,
@@ -105,6 +108,10 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var selectedInputDeviceID: String? = "default-in"
     public private(set) var selectedOutputDeviceID: String? = "default-out"
     public var rackMeterSnapshot: MumboAudioRackMeterSnapshot = .empty
+    public private(set) var audioProcessingConfig: AudioProcessingConfig = .preset(.voice)
+    public private(set) var noiseCancellationProvider: (any NoiseCancellationProvider)?
+    public private(set) var appliedAudioProcessingConfigs: [AudioProcessingConfig] = []
+    public private(set) var microphoneCaptureActivatedCount: Int = 0
     public var connectionOptions: VoiceConnectionOptions = .default
     public var mockConnectionStats: MumboConnectionStats?
     public var mockMediaQoS: MediaQoSSnapshot?
@@ -157,6 +164,10 @@ public final class MockVoiceTransport: VoiceTransport {
     public func connect(using joinToken: JoinTokenResponse) async throws {
         connectionGeneration &+= 1
         connectCallCount += 1
+        microphoneCaptureActivatedCount += 1
+        let resolvedConfig = audioProcessingConfig.resolved(for: joinToken)
+        audioProcessingConfig = resolvedConfig
+        appliedAudioProcessingConfigs.append(resolvedConfig)
         participantVolumesAtLastConnect = participantVolumes
         locallyMutedParticipantIDsAtLastConnect = locallyMutedParticipantIDs
         connectionState = .connecting(roomName: joinToken.roomName)
@@ -280,6 +291,22 @@ public final class MockVoiceTransport: VoiceTransport {
         }
         if let idx = participants.firstIndex(where: { $0.id == id }) {
             participants[idx].isLocalMuted = muted
+        }
+        onStateChange?()
+    }
+
+    public func setAudioProcessingConfig(_ config: AudioProcessingConfig) async throws {
+        let normalized = config.normalized()
+        audioProcessingConfig = normalized
+        appliedAudioProcessingConfigs.append(normalized)
+        onStateChange?()
+    }
+
+    public func setNoiseCancellationProvider(_ provider: (any NoiseCancellationProvider)?) async {
+        if let provider, provider.isCloudOnly && !provider.isAvailable {
+            noiseCancellationProvider = nil
+        } else {
+            noiseCancellationProvider = provider
         }
         onStateChange?()
     }
