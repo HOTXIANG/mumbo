@@ -15,7 +15,7 @@ public partial class App : Application
     {
         InitializeComponent();
         Session = new MumboSessionStore(
-            transport: new MockVoiceTransport(),
+            transport: NativeVoiceTransport.CreateDefault(),
             bookmarkStore: new JsonBookmarkStore());
     }
 
