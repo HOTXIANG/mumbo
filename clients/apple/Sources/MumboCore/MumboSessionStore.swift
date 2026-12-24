@@ -264,11 +264,15 @@ public final class MumboSessionStore: ObservableObject {
 
             let isSwitchingServer: Bool = {
                 guard let previous = activeBookmark else { return false }
-                return previous.baseURLString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    != normalizedBookmark.baseURLString.lowercased()
+                func normalize(_ raw: String) -> String {
+                    var value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    while value.hasSuffix("/") { value.removeLast() }
+                    return value
+                }
+                return normalize(previous.baseURLString) != normalize(normalizedBookmark.baseURLString)
             }()
 
-            if activeChannelID != nil || connectionState != .disconnected {
+            if activeChannelID != nil || connectionState != .disconnected || isSwitchingServer {
                 await voiceTransport.disconnect()
                 activeChannelID = nil
             }
@@ -354,8 +358,20 @@ public final class MumboSessionStore: ObservableObject {
                 )
             )
 
-            if activeChannelID != nil && activeChannelID != channel.id {
+            if activeChannelID != nil || connectionState != .disconnected {
                 await voiceTransport.disconnect()
+            }
+
+            // Replay server-scoped per-user volume/mute before connect() so
+            // LiveKitVoiceTransport applies them immediately upon room join
+            // and never drops them if post-connect audio toggles throw.
+            // Assign activeChannelID after replay so syncFromTransport()
+            // running while still .disconnected does not clear it.
+            for (participantID, volume) in participantVolumes {
+                await voiceTransport.setParticipantVolume(id: participantID, volume: volume)
+            }
+            for participantID in locallyMutedParticipantIDs {
+                await voiceTransport.setParticipantLocalMuted(id: participantID, muted: true)
             }
 
             activeChannelID = channel.id
@@ -367,12 +383,6 @@ public final class MumboSessionStore: ObservableObject {
             try await voiceTransport.setDeafened(isDeafened)
             if !isDeafened {
                 try await voiceTransport.setMuted(isMuted)
-            }
-            for (participantID, volume) in participantVolumes {
-                await voiceTransport.setParticipantVolume(id: participantID, volume: volume)
-            }
-            for participantID in locallyMutedParticipantIDs {
-                await voiceTransport.setParticipantLocalMuted(id: participantID, muted: true)
             }
             syncFromTransport()
             await refreshChannelsAndPresence()

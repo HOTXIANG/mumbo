@@ -749,7 +749,8 @@ final class MumboCoreTests: XCTestCase {
         _ = await store.sendChatMessage("Server A secret")
         XCTAssertEqual(store.chatMessages(for: "root").count, 1)
 
-        // Switching channel on the same server must preserve chat history and per-user volume/mute.
+        // Switching channel on the same server must preserve chat history and per-user volume/mute,
+        // and must replay them before transport.connect(using:) runs.
         await store.joinChannel(serverAChannels[1])
         XCTAssertEqual(store.activeChannelID, "lounge")
         XCTAssertEqual(store.chatMessages(for: "root").map(\.body), ["Server A secret"])
@@ -757,6 +758,8 @@ final class MumboCoreTests: XCTestCase {
         XCTAssertTrue(store.locallyMutedParticipantIDs.contains("bob"))
         XCTAssertEqual(transport.participantVolumes["bob"], 1.6)
         XCTAssertTrue(transport.locallyMutedParticipantIDs.contains("bob"))
+        XCTAssertEqual(transport.participantVolumesAtLastConnect["bob"], 1.6)
+        XCTAssertTrue(transport.locallyMutedParticipantIDsAtLastConnect.contains("bob"))
 
         // Explicit disconnect must clear all server-scoped state on both store and transport.
         await store.disconnectFromServer()
@@ -773,17 +776,23 @@ final class MumboCoreTests: XCTestCase {
         XCTAssertFalse(store.locallyMutedParticipantIDs.contains("bob"))
         XCTAssertNil(transport.participantVolumes["bob"])
         XCTAssertFalse(transport.locallyMutedParticipantIDs.contains("bob"))
+        XCTAssertTrue(transport.participantVolumesAtLastConnect.isEmpty)
+        XCTAssertTrue(transport.locallyMutedParticipantIDsAtLastConnect.isEmpty)
 
         // Populate state on Server B and switch directly to Server A without calling disconnectFromServer().
         await store.setParticipantVolume(id: "bob", volume: 0.25)
         await store.setParticipantLocalMuted(id: "bob", muted: true)
         _ = await store.sendChatMessage("Server B secret")
+        let disconnectCountBeforeDirectSwitch = transport.disconnectCallCount
 
         await store.connect(to: bookmarkA)
+        XCTAssertGreaterThan(transport.disconnectCallCount, disconnectCountBeforeDirectSwitch)
         XCTAssertTrue(store.chatMessages(for: "root").isEmpty)
         XCTAssertTrue(store.participantVolumes.isEmpty)
         XCTAssertTrue(store.locallyMutedParticipantIDs.isEmpty)
         XCTAssertTrue(transport.participantVolumes.isEmpty)
         XCTAssertTrue(transport.locallyMutedParticipantIDs.isEmpty)
+        XCTAssertTrue(transport.participantVolumesAtLastConnect.isEmpty)
+        XCTAssertTrue(transport.locallyMutedParticipantIDsAtLastConnect.isEmpty)
     }
 }

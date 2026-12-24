@@ -313,10 +313,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     fileprivate func handleRoomDidReceiveData(
         _ data: Data,
         topic: String,
+        sourceRoom: Room?,
         senderIdentity: String?,
         senderName: String?
     ) {
-        guard topic == Self.chatTopic, let room else { return }
+        guard topic == Self.chatTopic, let room, let sourceRoom, sourceRoom === room else { return }
         guard let message = MumboChatMessage.decodeRemote(
             data: data,
             senderIdentity: senderIdentity,
@@ -341,6 +342,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         localAudioLevel = 0.0
         activeChannelID = ""
         activeRoomName = ""
+        participantVolumes.removeAll()
+        locallyMutedParticipantIDs.removeAll()
 
         if let error {
             connectionState = .failed(error.localizedDescription)
@@ -551,10 +554,11 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
     ) {
         let senderIdentity = participant?.identity?.stringValue
         let senderName = participant?.name
-        Task { @MainActor [weak self] in
+        Task { @MainActor [weak self, weak sourceRoom = room] in
             self?.owner?.handleRoomDidReceiveData(
                 data,
                 topic: topic,
+                sourceRoom: sourceRoom,
                 senderIdentity: senderIdentity,
                 senderName: senderName
             )
