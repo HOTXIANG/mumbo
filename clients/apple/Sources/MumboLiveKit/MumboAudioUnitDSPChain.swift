@@ -1,384 +1,770 @@
 import AVFoundation
 import Foundation
-import os
+import MumboCore
 
-/// Real-time safe AudioUnit / AUv3 DSP chain running inside LiveKit's audio processing callbacks.
+/// Real-time safe, lock-free AudioUnit / AUv3 DSP chain running inside LiveKit's audio processing callbacks.
 ///
 /// Key contract: LiveKit's `LKAudioBuffer.rawBuffer(forChannel:)` provides non-interleaved Float32
 /// samples scaled to the Int16 range `[-32768.0, 32767.0]`, NOT normalized `[-1.0, 1.0]`.
-/// This chain normalizes before invoking each `AUAudioUnit.renderBlock`, clamps the output to
-/// `[-1.0, 1.0]`, and scales back to `[-32768.0, 32767.0]` when writing in place.
+/// This chain normalizes before invoking each `AUAudioUnit.renderBlock`, sanitizes NaN / ±Inf,
+/// blends dry/wet `mix`, clamps the output to `[-1.0, 1.0]`, and scales back to `[-32768.0, 32767.0]`.
+///
+/// Real-time thread guarantees (`processInPlace`, `processInterleavedInPlace`, `processToMonitorScratch`):
+/// - Zero `NSLock` / zero `os_unfair_lock` / zero blocking synchronization.
+/// - Zero heap allocation and zero per-frame closure creation.
+/// - Zero Swift closure invocation, string interpolation, or ObjC boxing on the audio thread.
+/// - Hazard-pointer snapshot reclamation performed exclusively on the control thread.
 public final class MumboAudioUnitDSPChain: @unchecked Sendable {
-    public struct Slot {
-        public let pluginID: String
-        public let audioUnit: AVAudioUnit
-        public let renderBlock: AURenderBlock
-        public let stageGain: Float
-        public var bypassed: Bool
-
-        public init(pluginID: String, audioUnit: AVAudioUnit, stageGain: Float, bypassed: Bool = false) {
-            self.pluginID = pluginID
-            self.audioUnit = audioUnit
-            self.renderBlock = audioUnit.auAudioUnit.renderBlock
-            self.stageGain = stageGain
-            self.bypassed = bypassed
-        }
-    }
-
     public struct MeterReading: Equatable, Sendable {
         public let rms: Float
         public let peak: Float
         public let activePluginCount: Int
         public let sampleRateHz: Int
         public let bufferFrames: Int
+
+        public init(
+            rms: Float,
+            peak: Float,
+            activePluginCount: Int,
+            sampleRateHz: Int,
+            bufferFrames: Int
+        ) {
+            self.rms = rms
+            self.peak = peak
+            self.activePluginCount = activePluginCount
+            self.sampleRateHz = sampleRateHz
+            self.bufferFrames = bufferFrames
+        }
     }
 
-    private static let int16ToUnit: Float = 1.0 / 32_768.0
-    private static let unitToInt16: Float = 32_767.0
-    private static let maxSupportedChannels = 2
-    private static let defaultMaxFrames = 1_024
+    private struct NegotiatedFormat: Equatable {
+        let sampleRateHz: Int
+        let channels: Int
+        let maxFrames: Int
+    }
+
+    /// Immutable per-slot descriptor inside a published `Snapshot`.
+    /// Atomic flags live in pre-allocated raw storage so the audio thread never locks or allocates.
+    private final class SlotState {
+        let pluginID: String
+        let audioUnit: AVAudioUnit
+        let renderBlock: AURenderBlock
+        let stageGain: Float
+        let mix: Float
+        let initiallyBypassed: Bool
+
+        /// 0 = healthy, 1 = auto-bypassed (pending notification), 2 = notified to control thread.
+        let autoBypassFlag: UnsafeMutablePointer<Int32>
+        /// Consecutive non-finite output blocks observed on this slot.
+        let consecutiveNonFinite: UnsafeMutablePointer<Int32>
+
+        init(
+            pluginID: String,
+            audioUnit: AVAudioUnit,
+            stageGain: Float,
+            mix: Float,
+            bypassed: Bool
+        ) {
+            self.pluginID = pluginID
+            self.audioUnit = audioUnit
+            self.renderBlock = audioUnit.auAudioUnit.renderBlock
+            self.stageGain = MumboAudioRackConfig.sanitizeGain(stageGain)
+            self.mix = MumboAudioRackConfig.sanitizeMix(mix)
+            self.initiallyBypassed = bypassed
+
+            autoBypassFlag = .allocate(capacity: 1)
+            autoBypassFlag.initialize(to: 0)
+            consecutiveNonFinite = .allocate(capacity: 1)
+            consecutiveNonFinite.initialize(to: 0)
+        }
+
+        deinit {
+            autoBypassFlag.deinitialize(count: 1)
+            autoBypassFlag.deallocate()
+            consecutiveNonFinite.deinitialize(count: 1)
+            consecutiveNonFinite.deallocate()
+        }
+
+        @inline(__always)
+        var isEffectivelyBypassed: Bool {
+            initiallyBypassed || MumboLockFreeAtomics.loadInt32(autoBypassFlag) != 0
+        }
+    }
+
+    private final class Snapshot {
+        let slots: [SlotState]
+        let configuredChannels: Int
+        let hasActiveCandidate: Bool
+
+        init(slots: [SlotState], configuredChannels: Int) {
+            self.slots = slots
+            self.configuredChannels = max(1, min(MumboAudioDSPHelpers.maxSupportedChannels, configuredChannels))
+            var active = false
+            for slot in slots where !slot.initiallyBypassed {
+                active = true
+                break
+            }
+            self.hasActiveCandidate = active
+        }
+    }
+
+    /// Fixed pre-allocated scratch buffers owned once for the lifetime of the chain.
+    /// Oversized callbacks are processed in chunks of `capacityFrames` with zero heap allocation.
+    private final class ScratchBuffers {
+        let maxChannels: Int
+        let capacityFrames: Int
+        let dryChannelPtrs: UnsafeMutablePointer<UnsafeMutablePointer<Float>>
+        let wetChannelPtrs: UnsafeMutablePointer<UnsafeMutablePointer<Float>>
+        let inputABL: UnsafeMutablePointer<AudioBufferList>
+        let outputABL: UnsafeMutablePointer<AudioBufferList>
+        let inputABLByteSize: Int
+        let outputABLByteSize: Int
+        let pullInputBlock: AURenderPullInputBlock
+        let inUseFlag: UnsafeMutablePointer<Int32>
+
+        init(maxChannels: Int, capacityFrames: Int) {
+            self.maxChannels = maxChannels
+            self.capacityFrames = capacityFrames
+
+            dryChannelPtrs = .allocate(capacity: maxChannels)
+            wetChannelPtrs = .allocate(capacity: maxChannels)
+            for ch in 0..<maxChannels {
+                let dry = UnsafeMutablePointer<Float>.allocate(capacity: capacityFrames)
+                dry.initialize(repeating: 0, count: capacityFrames)
+                dryChannelPtrs.advanced(by: ch).initialize(to: dry)
+
+                let wet = UnsafeMutablePointer<Float>.allocate(capacity: capacityFrames)
+                wet.initialize(repeating: 0, count: capacityFrames)
+                wetChannelPtrs.advanced(by: ch).initialize(to: wet)
+            }
+
+            let ablBytes = MemoryLayout<AudioBufferList>.size + max(0, maxChannels - 1) * MemoryLayout<AudioBuffer>.size
+            inputABLByteSize = ablBytes
+            outputABLByteSize = ablBytes
+
+            let rawIn = UnsafeMutableRawPointer.allocate(
+                byteCount: ablBytes,
+                alignment: MemoryLayout<AudioBufferList>.alignment
+            )
+            let rawOut = UnsafeMutableRawPointer.allocate(
+                byteCount: ablBytes,
+                alignment: MemoryLayout<AudioBufferList>.alignment
+            )
+            rawIn.initializeMemory(as: UInt8.self, repeating: 0, count: ablBytes)
+            rawOut.initializeMemory(as: UInt8.self, repeating: 0, count: ablBytes)
+            inputABL = rawIn.assumingMemoryBound(to: AudioBufferList.self)
+            outputABL = rawOut.assumingMemoryBound(to: AudioBufferList.self)
+
+            inUseFlag = .allocate(capacity: 1)
+            inUseFlag.initialize(to: 0)
+
+            // Pre-build AURenderPullInputBlock ONCE (captures only raw pointer, zero per-frame closure alloc).
+            let capturedInABL = inputABL
+            pullInputBlock = { _, _, frameCount, _, inData -> OSStatus in
+                let dstList = UnsafeMutableAudioBufferListPointer(inData)
+                let srcList = UnsafeMutableAudioBufferListPointer(capturedInABL)
+                let count = min(dstList.count, srcList.count)
+                let requestedBytes = Int(frameCount) * MemoryLayout<Float>.size
+                for ch in 0..<count {
+                    if let dst = dstList[ch].mData, let src = srcList[ch].mData {
+                        let dstCap = dstList[ch].mDataByteSize > 0 ? Int(dstList[ch].mDataByteSize) : requestedBytes
+                        let copyBytes = min(requestedBytes, Int(srcList[ch].mDataByteSize), dstCap)
+                        if copyBytes > 0 {
+                            memcpy(dst, src, copyBytes)
+                        }
+                        dstList[ch].mDataByteSize = UInt32(copyBytes)
+                    }
+                }
+                return noErr
+            }
+        }
+
+        deinit {
+            for ch in 0..<maxChannels {
+                let dry = dryChannelPtrs[ch]
+                dry.deinitialize(count: capacityFrames)
+                dry.deallocate()
+
+                let wet = wetChannelPtrs[ch]
+                wet.deinitialize(count: capacityFrames)
+                wet.deallocate()
+            }
+            dryChannelPtrs.deinitialize(count: maxChannels)
+            dryChannelPtrs.deallocate()
+            wetChannelPtrs.deinitialize(count: maxChannels)
+            wetChannelPtrs.deallocate()
+
+            UnsafeMutableRawPointer(inputABL).deallocate()
+            UnsafeMutableRawPointer(outputABL).deallocate()
+
+            inUseFlag.deinitialize(count: 1)
+            inUseFlag.deallocate()
+        }
+
+        @inline(__always)
+        func configureABLs(channels: Int, frames: Int) {
+            let bytes = UInt32(frames * MemoryLayout<Float>.size)
+
+            inputABL.pointee.mNumberBuffers = UInt32(channels)
+            let inPtr = UnsafeMutableAudioBufferListPointer(inputABL)
+            for ch in 0..<channels {
+                inPtr[ch] = AudioBuffer(
+                    mNumberChannels: 1,
+                    mDataByteSize: bytes,
+                    mData: UnsafeMutableRawPointer(dryChannelPtrs[ch])
+                )
+            }
+
+            outputABL.pointee.mNumberBuffers = UInt32(channels)
+            let outPtr = UnsafeMutableAudioBufferListPointer(outputABL)
+            for ch in 0..<channels {
+                outPtr[ch] = AudioBuffer(
+                    mNumberChannels: 1,
+                    mDataByteSize: bytes,
+                    mData: UnsafeMutableRawPointer(wetChannelPtrs[ch])
+                )
+            }
+        }
+    }
+
+    private static let fixedScratchFrames = 4_096
+    private static let nonFiniteAutoBypassThreshold: Int32 = 3
 
     private let trackKey: String
-    private var lock = os_unfair_lock_s()
+    private let snapshotSlot: MumboLockFreeSnapshotSlot<Snapshot>
+    private let scratch: ScratchBuffers
+    private let meterStorage = MumboAtomicMeterStorage()
+    private let dirtyAutoBypassFlag: UnsafeMutablePointer<Int32>
 
-    private var slots: [Slot] = []
+    // Control-thread state only (NEVER touched from audio callbacks).
+    private let controlLock = NSLock()
     private var sampleRateHz: Int = 48_000
     private var channelCount: Int = 1
-    private var allocatedFrames: Int = 0
-    private var lastFrameCount: Int = 480
-
-    // Pre-allocated scratch buffers (never allocated inside audio callback).
-    private var dryBuffers: [UnsafeMutablePointer<Float>] = []
-    private var wetBuffers: [UnsafeMutablePointer<Float>] = []
-    private var inputABLStorage: UnsafeMutableRawPointer?
-    private var outputABLStorage: UnsafeMutableRawPointer?
-    private var inputABLByteSize: Int = 0
-    private var outputABLByteSize: Int = 0
-
-    // Metering (protected by lock).
-    private var lastRMS: Float = 0.0
-    private var lastPeak: Float = 0.0
-
-    // Pending auto-bypass notifications delivered asynchronously off the audio thread.
+    private var negotiatedMaxFrames: Int = 1_024
+    private var negotiatedFormatsByUnit: [ObjectIdentifier: NegotiatedFormat] = [:]
     private var onSlotAutoBypassed: (@Sendable (String, String) -> Void)?
 
     public init(trackKey: String) {
         self.trackKey = trackKey
-        os_unfair_lock_lock(&lock)
-        allocateBuffersLocked(channels: 1, maxFrames: Self.defaultMaxFrames)
-        os_unfair_lock_unlock(&lock)
+        snapshotSlot = MumboLockFreeSnapshotSlot(initial: Snapshot(slots: [], configuredChannels: 1))
+        scratch = ScratchBuffers(
+            maxChannels: MumboAudioDSPHelpers.maxSupportedChannels,
+            capacityFrames: Self.fixedScratchFrames
+        )
+        dirtyAutoBypassFlag = .allocate(capacity: 1)
+        dirtyAutoBypassFlag.initialize(to: 0)
     }
 
     deinit {
-        os_unfair_lock_lock(&lock)
-        deallocateBuffersLocked()
-        os_unfair_lock_unlock(&lock)
+        dirtyAutoBypassFlag.deinitialize(count: 1)
+        dirtyAutoBypassFlag.deallocate()
     }
 
+    // MARK: - Control Thread API
+
     public func setAutoBypassHandler(_ handler: (@Sendable (String, String) -> Void)?) {
-        os_unfair_lock_lock(&lock)
+        controlLock.lock()
         onSlotAutoBypassed = handler
-        os_unfair_lock_unlock(&lock)
+        controlLock.unlock()
     }
 
     public func configure(sampleRate: Int, channels: Int, maxFrames: Int = 1_024) {
-        let clampedChannels = max(1, min(Self.maxSupportedChannels, channels))
-        let clampedFrames = max(Self.defaultMaxFrames, maxFrames)
-        let format = AVAudioFormat(
-            standardFormatWithSampleRate: Double(max(8_000, sampleRate)),
-            channels: AVAudioChannelCount(clampedChannels)
-        )
+        let clampedRate = max(8_000, sampleRate)
+        let clampedChannels = max(1, min(MumboAudioDSPHelpers.maxSupportedChannels, channels))
+        let clampedFrames = max(128, min(Self.fixedScratchFrames, maxFrames))
 
-        os_unfair_lock_lock(&lock)
-        sampleRateHz = max(8_000, sampleRate)
+        controlLock.lock()
+        let changed = (clampedRate != sampleRateHz || clampedChannels != channelCount || clampedFrames > negotiatedMaxFrames)
+        sampleRateHz = clampedRate
         channelCount = clampedChannels
-        if clampedFrames > allocatedFrames || dryBuffers.count != clampedChannels {
-            allocateBuffersLocked(channels: clampedChannels, maxFrames: clampedFrames)
-        }
-        let currentSlots = slots
-        os_unfair_lock_unlock(&lock)
+        negotiatedMaxFrames = max(negotiatedMaxFrames, clampedFrames)
+        meterStorage.updateSampleRate(clampedRate)
 
-        if let format {
-            for slot in currentSlots {
-                allocateRenderResources(for: slot.audioUnit, format: format, maxFrames: UInt32(clampedFrames))
+        guard changed, let current = snapshotSlot.currentSnapshot() else {
+            controlLock.unlock()
+            return
+        }
+        let targetFormat = NegotiatedFormat(
+            sampleRateHz: clampedRate,
+            channels: clampedChannels,
+            maxFrames: negotiatedMaxFrames
+        )
+        let activeUnits = current.slots.map(\.audioUnit)
+        let rebuiltSlots = current.slots.map { slot in
+            SlotState(
+                pluginID: slot.pluginID,
+                audioUnit: slot.audioUnit,
+                stageGain: slot.stageGain,
+                mix: slot.mix,
+                bypassed: slot.isEffectivelyBypassed
+            )
+        }
+        controlLock.unlock()
+
+        if let avFormat = AVAudioFormat(
+            standardFormatWithSampleRate: Double(targetFormat.sampleRateHz),
+            channels: AVAudioChannelCount(targetFormat.channels)
+        ) {
+            for unit in activeUnits {
+                allocateRenderResourcesIfNeeded(for: unit, format: avFormat, target: targetFormat)
             }
         }
+
+        let newSnapshot = Snapshot(slots: rebuiltSlots, configuredChannels: targetFormat.channels)
+        snapshotSlot.publish(newSnapshot)
+        updateActiveCountFromSnapshot(newSnapshot)
     }
 
-    public func updateChain(audioUnits: [AVAudioUnit], stageGains: [Float], pluginIDs: [String] = []) {
-        let newSlots: [Slot] = audioUnits.enumerated().map { index, unit in
-            let gain = index < stageGains.count ? stageGains[index] : 1.0
-            let pluginID = index < pluginIDs.count ? pluginIDs[index] : "\(trackKey)-slot-\(index)"
-            return Slot(pluginID: pluginID, audioUnit: unit, stageGain: max(0.0, min(4.0, gain)))
-        }
+    public func updateChain(
+        audioUnits: [AVAudioUnit],
+        stageGains: [Float],
+        pluginIDs: [String] = [],
+        mixes: [Float] = []
+    ) {
+        controlLock.lock()
+        let targetFormat = NegotiatedFormat(
+            sampleRateHz: sampleRateHz,
+            channels: channelCount,
+            maxFrames: max(1_024, negotiatedMaxFrames)
+        )
+        let activeIDs = Set(audioUnits.map(ObjectIdentifier.init))
+        negotiatedFormatsByUnit = negotiatedFormatsByUnit.filter { activeIDs.contains($0.key) }
+        controlLock.unlock()
 
-        os_unfair_lock_lock(&lock)
-        let rate = sampleRateHz
-        let channels = channelCount
-        let maxFrames = max(Self.defaultMaxFrames, allocatedFrames)
-        os_unfair_lock_unlock(&lock)
-
-        if let format = AVAudioFormat(
-            standardFormatWithSampleRate: Double(rate),
-            channels: AVAudioChannelCount(channels)
+        if let avFormat = AVAudioFormat(
+            standardFormatWithSampleRate: Double(targetFormat.sampleRateHz),
+            channels: AVAudioChannelCount(targetFormat.channels)
         ) {
-            for slot in newSlots {
-                allocateRenderResources(for: slot.audioUnit, format: format, maxFrames: UInt32(maxFrames))
+            for unit in audioUnits {
+                allocateRenderResourcesIfNeeded(for: unit, format: avFormat, target: targetFormat)
             }
         }
 
-        os_unfair_lock_lock(&lock)
-        slots = newSlots
-        os_unfair_lock_unlock(&lock)
+        let slotStates: [SlotState] = audioUnits.enumerated().map { index, unit in
+            let gain = index < stageGains.count ? stageGains[index] : 1.0
+            let mix = index < mixes.count ? mixes[index] : 1.0
+            let pluginID = index < pluginIDs.count ? pluginIDs[index] : "\(trackKey)-slot-\(index)"
+            return SlotState(pluginID: pluginID, audioUnit: unit, stageGain: gain, mix: mix, bypassed: false)
+        }
+
+        let snapshot = Snapshot(slots: slotStates, configuredChannels: targetFormat.channels)
+        snapshotSlot.publish(snapshot)
+        updateActiveCountFromSnapshot(snapshot)
     }
 
     public func clear() {
-        os_unfair_lock_lock(&lock)
-        slots = []
-        lastRMS = 0.0
-        lastPeak = 0.0
-        os_unfair_lock_unlock(&lock)
+        controlLock.lock()
+        let channels = channelCount
+        negotiatedFormatsByUnit.removeAll()
+        controlLock.unlock()
+
+        snapshotSlot.publish(Snapshot(slots: [], configuredChannels: channels))
+        meterStorage.resetLevels()
+        meterStorage.updateActivePlugins(0)
+        MumboLockFreeAtomics.storeInt32(0, to: dirtyAutoBypassFlag)
+    }
+
+    /// Control-thread API: reclaims retired snapshots no longer referenced by any audio callback.
+    @discardableResult
+    public func reclaimRetiredSnapshots() -> Int {
+        snapshotSlot.reclaimRetired()
+    }
+
+    /// Control-thread API: collects any slots atomically flagged as auto-bypassed by the audio thread
+    /// and invokes `onSlotAutoBypassed` safely OFF the audio thread.
+    @discardableResult
+    public func drainAutoBypassEvents() -> [String] {
+        guard MumboLockFreeAtomics.exchangeInt32(0, at: dirtyAutoBypassFlag) != 0 else {
+            return []
+        }
+
+        var newlyBypassed: [String] = []
+        snapshotSlot.withCurrentSnapshot { snapshot in
+            guard let snapshot else { return }
+            var remainingActive = 0
+            for slot in snapshot.slots {
+                if MumboLockFreeAtomics.compareAndSwapInt32(old: 1, new: 2, at: slot.autoBypassFlag) {
+                    newlyBypassed.append(slot.pluginID)
+                }
+                if !slot.isEffectivelyBypassed {
+                    remainingActive += 1
+                }
+            }
+            meterStorage.updateActivePlugins(remainingActive)
+        }
+
+        guard !newlyBypassed.isEmpty else { return [] }
+        controlLock.lock()
+        let handler = onSlotAutoBypassed
+        controlLock.unlock()
+        if let handler {
+            for pluginID in newlyBypassed {
+                handler(trackKey, pluginID)
+            }
+        }
+        return newlyBypassed
     }
 
     public func meterReading() -> MeterReading {
-        os_unfair_lock_lock(&lock)
-        let reading = MeterReading(
-            rms: lastRMS,
-            peak: lastPeak,
-            activePluginCount: slots.filter { !$0.bypassed }.count,
-            sampleRateHz: sampleRateHz,
-            bufferFrames: lastFrameCount
+        drainAutoBypassEvents()
+        let snap = meterStorage.snapshot()
+        return MeterReading(
+            rms: snap.rms,
+            peak: snap.peak,
+            activePluginCount: snap.activePlugins,
+            sampleRateHz: snap.sampleRateHz,
+            bufferFrames: snap.bufferFrames
         )
-        os_unfair_lock_unlock(&lock)
-        return reading
     }
 
+    // MARK: - Real-Time Audio Thread API (ZERO locks, ZERO heap allocs, ZERO closures)
+
     /// Processes non-interleaved Int16-scaled Float32 channel buffers in place.
-    /// Zero heap allocations occur during normal steady-state execution.
     public func processInPlace(
         channels channelPointers: UnsafePointer<UnsafeMutablePointer<Float>>,
         channelCount incomingChannels: Int,
         frameCount: Int
     ) {
         guard incomingChannels > 0, frameCount > 0 else { return }
-
-        guard os_unfair_lock_trylock(&lock) else {
-            // Never stall the real-time audio thread waiting on a config swap.
+        guard MumboLockFreeAtomics.compareAndSwapInt32(old: 0, new: 1, at: scratch.inUseFlag) else {
             return
         }
-
-        let safeChannels = min(incomingChannels, dryBuffers.count)
-        let safeFrames = min(frameCount, allocatedFrames)
-        lastFrameCount = frameCount
-
-        guard safeChannels > 0, safeFrames > 0 else {
-            os_unfair_lock_unlock(&lock)
-            return
+        defer {
+            MumboLockFreeAtomics.storeInt32(0, to: scratch.inUseFlag)
         }
 
-        // Fast path: empty/all-bypassed chain still computes metering without touching samples.
-        var hasActiveSlot = false
-        for slot in slots where !slot.bypassed {
-            hasActiveSlot = true
-            break
-        }
+        let safeIncomingChannels = min(incomingChannels, MumboAudioDSPHelpers.maxSupportedChannels)
+        snapshotSlot.withCurrentSnapshot { snapshot in
+            guard let snapshot else { return }
 
-        if !hasActiveSlot {
-            let (rms, peak) = computeLevels(from: channelPointers, channels: safeChannels, frames: safeFrames, scale: Self.int16ToUnit)
-            lastRMS = rms
-            lastPeak = peak
-            os_unfair_lock_unlock(&lock)
-            return
-        }
-
-        // Step 1: normalize Int16-range Float32 [-32768, 32767] -> [-1.0, 1.0] into dryBuffers.
-        for ch in 0..<safeChannels {
-            let src = channelPointers[ch]
-            let dst = dryBuffers[ch]
-            for i in 0..<safeFrames {
-                dst[i] = src[i] * Self.int16ToUnit
+            if !snapshot.hasActiveCandidate {
+                let levels = MumboAudioDSPHelpers.computeLevelsNonInterleaved(
+                    from: channelPointers,
+                    channelCount: safeIncomingChannels,
+                    frameOffset: 0,
+                    frameCount: frameCount,
+                    scale: MumboAudioDSPHelpers.int16ToUnit
+                )
+                meterStorage.updateFromAudioThread(
+                    rms: levels.rms,
+                    peak: levels.peak,
+                    frameCount: frameCount,
+                    activePlugins: 0
+                )
+                return
             }
-        }
 
-        guard let rawInABL = inputABLStorage, let rawOutABL = outputABLStorage else {
-            os_unfair_lock_unlock(&lock)
+            let processChannels = max(1, min(MumboAudioDSPHelpers.maxSupportedChannels, snapshot.configuredChannels))
+            var offset = 0
+            var overallPeak: Float = 0.0
+            var weightedSumSquares: Double = 0.0
+            var lastActiveCount = 0
+
+            while offset < frameCount {
+                let chunkFrames = min(scratch.capacityFrames, frameCount - offset)
+                MumboAudioDSPHelpers.normalizeNonInterleaved(
+                    source: channelPointers,
+                    sourceChannels: safeIncomingChannels,
+                    destination: scratch.dryChannelPtrs,
+                    destinationChannels: processChannels,
+                    frameOffset: offset,
+                    frameCount: chunkFrames
+                )
+
+                lastActiveCount = runSlots(snapshot: snapshot, channels: processChannels, frames: chunkFrames)
+
+                let levels = MumboAudioDSPHelpers.denormalizeNonInterleaved(
+                    source: scratch.dryChannelPtrs,
+                    sourceChannels: processChannels,
+                    destination: channelPointers,
+                    destinationChannels: safeIncomingChannels,
+                    frameOffset: offset,
+                    frameCount: chunkFrames
+                )
+                if levels.peak > overallPeak { overallPeak = levels.peak }
+                let chunkSamples = Double(max(1, safeIncomingChannels * chunkFrames))
+                weightedSumSquares += Double(levels.rms * levels.rms) * chunkSamples
+                offset += chunkFrames
+            }
+
+            let totalSamples = Double(max(1, safeIncomingChannels * frameCount))
+            meterStorage.updateFromAudioThread(
+                rms: Float((weightedSumSquares / totalSamples).squareRoot()),
+                peak: overallPeak,
+                frameCount: frameCount,
+                activePlugins: lastActiveCount
+            )
+        }
+    }
+
+    /// Processes interleaved Int16-scaled Float32 samples in place (de-interleave -> DSP -> re-interleave).
+    public func processInterleavedInPlace(
+        interleaved: UnsafeMutablePointer<Float>,
+        channelCount incomingChannels: Int,
+        frameCount: Int
+    ) {
+        guard incomingChannels > 0, frameCount > 0 else { return }
+        guard MumboLockFreeAtomics.compareAndSwapInt32(old: 0, new: 1, at: scratch.inUseFlag) else {
             return
         }
+        defer {
+            MumboLockFreeAtomics.storeInt32(0, to: scratch.inUseFlag)
+        }
 
-        let inABL = rawInABL.assumingMemoryBound(to: AudioBufferList.self)
-        let outABL = rawOutABL.assumingMemoryBound(to: AudioBufferList.self)
+        let safeIncomingChannels = min(incomingChannels, MumboAudioDSPHelpers.maxSupportedChannels)
+        snapshotSlot.withCurrentSnapshot { snapshot in
+            guard let snapshot else { return }
 
+            if !snapshot.hasActiveCandidate {
+                let levels = MumboAudioDSPHelpers.computeLevelsInterleaved(
+                    from: interleaved,
+                    channelCount: safeIncomingChannels,
+                    frameOffset: 0,
+                    frameCount: frameCount,
+                    scale: MumboAudioDSPHelpers.int16ToUnit
+                )
+                meterStorage.updateFromAudioThread(
+                    rms: levels.rms,
+                    peak: levels.peak,
+                    frameCount: frameCount,
+                    activePlugins: 0
+                )
+                return
+            }
+
+            let processChannels = max(1, min(MumboAudioDSPHelpers.maxSupportedChannels, snapshot.configuredChannels))
+            var offset = 0
+            var overallPeak: Float = 0.0
+            var weightedSumSquares: Double = 0.0
+            var lastActiveCount = 0
+
+            while offset < frameCount {
+                let chunkFrames = min(scratch.capacityFrames, frameCount - offset)
+                MumboAudioDSPHelpers.deinterleaveAndNormalize(
+                    interleaved: interleaved,
+                    sourceChannels: safeIncomingChannels,
+                    destination: scratch.dryChannelPtrs,
+                    destinationChannels: processChannels,
+                    frameOffset: offset,
+                    frameCount: chunkFrames
+                )
+
+                lastActiveCount = runSlots(snapshot: snapshot, channels: processChannels, frames: chunkFrames)
+
+                let levels = MumboAudioDSPHelpers.denormalizeAndInterleave(
+                    source: scratch.dryChannelPtrs,
+                    sourceChannels: processChannels,
+                    interleaved: interleaved,
+                    destinationChannels: safeIncomingChannels,
+                    frameOffset: offset,
+                    frameCount: chunkFrames
+                )
+                if levels.peak > overallPeak { overallPeak = levels.peak }
+                let chunkSamples = Double(max(1, safeIncomingChannels * chunkFrames))
+                weightedSumSquares += Double(levels.rms * levels.rms) * chunkSamples
+                offset += chunkFrames
+            }
+
+            let totalSamples = Double(max(1, safeIncomingChannels * frameCount))
+            meterStorage.updateFromAudioThread(
+                rms: Float((weightedSumSquares / totalSamples).squareRoot()),
+                peak: overallPeak,
+                frameCount: frameCount,
+                activePlugins: lastActiveCount
+            )
+        }
+    }
+
+    /// Processes a read-only copy of `input` into internal monitor scratch buffers (used by `sidetone`
+    /// so local monitor plugins update metering without ever mutating the uplink capture buffer).
+    public func processToMonitorScratch(
+        channels channelPointers: UnsafePointer<UnsafeMutablePointer<Float>>,
+        channelCount incomingChannels: Int,
+        frameCount: Int,
+        sendGain: Float = 1.0
+    ) {
+        guard incomingChannels > 0, frameCount > 0 else { return }
+        guard MumboLockFreeAtomics.compareAndSwapInt32(old: 0, new: 1, at: scratch.inUseFlag) else {
+            return
+        }
+        defer {
+            MumboLockFreeAtomics.storeInt32(0, to: scratch.inUseFlag)
+        }
+
+        let safeGain = MumboAudioRackConfig.sanitizeSendGain(sendGain)
+        let safeIncomingChannels = min(incomingChannels, MumboAudioDSPHelpers.maxSupportedChannels)
+        snapshotSlot.withCurrentSnapshot { snapshot in
+            guard let snapshot else { return }
+            let processChannels = max(1, min(MumboAudioDSPHelpers.maxSupportedChannels, snapshot.configuredChannels))
+            let chunkFrames = min(scratch.capacityFrames, frameCount)
+
+            MumboAudioDSPHelpers.normalizeNonInterleaved(
+                source: channelPointers,
+                sourceChannels: safeIncomingChannels,
+                destination: scratch.dryChannelPtrs,
+                destinationChannels: processChannels,
+                frameOffset: 0,
+                frameCount: chunkFrames
+            )
+
+            if abs(safeGain - 1.0) > 0.0001 {
+                for ch in 0..<processChannels {
+                    let buf = scratch.dryChannelPtrs[ch]
+                    for i in 0..<chunkFrames {
+                        buf[i] = MumboAudioDSPHelpers.sanitizeUnitSample(buf[i] * safeGain)
+                    }
+                }
+            }
+
+            let activeCount = snapshot.hasActiveCandidate
+                ? runSlots(snapshot: snapshot, channels: processChannels, frames: chunkFrames)
+                : 0
+
+            let levels = MumboAudioDSPHelpers.computeLevelsNonInterleaved(
+                from: scratch.dryChannelPtrs,
+                channelCount: processChannels,
+                frameOffset: 0,
+                frameCount: chunkFrames,
+                scale: 1.0
+            )
+            meterStorage.updateFromAudioThread(
+                rms: levels.rms,
+                peak: levels.peak,
+                frameCount: frameCount,
+                activePlugins: activeCount
+            )
+        }
+    }
+
+    // MARK: - Private Audio Thread Slot Runner
+
+    private func runSlots(snapshot: Snapshot, channels: Int, frames: Int) -> Int {
         var timestamp = AudioTimeStamp()
         timestamp.mSampleTime = 0
         timestamp.mFlags = .sampleTimeValid
 
-        var autoBypassedID: String?
-        let bypassHandler = onSlotAutoBypassed
+        var activeCount = 0
 
-        // Step 2: run each active AU slot sequentially with auto-bypass on failure.
-        for index in slots.indices where !slots[index].bypassed {
-            let slot = slots[index]
-            let gain = slot.stageGain
+        for slot in snapshot.slots {
+            if slot.isEffectivelyBypassed {
+                continue
+            }
+            if slot.mix <= 0.0001 {
+                activeCount += 1
+                continue
+            }
 
-            configureAudioBufferList(inABL, buffers: dryBuffers, channels: safeChannels, frames: safeFrames)
-            configureAudioBufferList(outABL, buffers: wetBuffers, channels: safeChannels, frames: safeFrames)
+            scratch.configureABLs(channels: channels, frames: frames)
 
             var actionFlags: AudioUnitRenderActionFlags = []
             let status = slot.renderBlock(
                 &actionFlags,
                 &timestamp,
-                AVAudioFrameCount(safeFrames),
+                AVAudioFrameCount(frames),
                 0,
-                outABL,
-                { _, _, frameCount, _, inData -> OSStatus in
-                    let dstList = UnsafeMutableAudioBufferListPointer(inData)
-                    let srcList = UnsafeMutableAudioBufferListPointer(inABL)
-                    let count = min(dstList.count, srcList.count)
-                    for ch in 0..<count {
-                        let byteCount = Int(frameCount) * MemoryLayout<Float>.size
-                        if let dst = dstList[ch].mData, let src = srcList[ch].mData {
-                            let dstCap = dstList[ch].mDataByteSize > 0 ? Int(dstList[ch].mDataByteSize) : byteCount
-                            let copyBytes = min(byteCount, Int(srcList[ch].mDataByteSize), dstCap)
-                            memcpy(dst, src, copyBytes)
-                            dstList[ch].mDataByteSize = UInt32(copyBytes)
-                        }
-                    }
-                    return noErr
-                }
+                scratch.outputABL,
+                scratch.pullInputBlock
             )
 
-            if status == noErr {
-                for ch in 0..<safeChannels {
-                    let src = wetBuffers[ch]
-                    let dst = dryBuffers[ch]
-                    for i in 0..<safeFrames {
-                        dst[i] = max(-1.0, min(1.0, src[i] * gain))
+            if status != noErr {
+                if MumboLockFreeAtomics.compareAndSwapInt32(old: 0, new: 1, at: slot.autoBypassFlag) {
+                    MumboLockFreeAtomics.incrementInt32(dirtyAutoBypassFlag)
+                }
+                continue
+            }
+
+            var sawNonFinite = false
+            for ch in 0..<channels {
+                if MumboAudioDSPHelpers.hasNonFiniteSample(scratch.wetChannelPtrs[ch], count: frames) {
+                    sawNonFinite = true
+                    break
+                }
+            }
+
+            if sawNonFinite {
+                // Keep dry audio intact rather than leaking NaN/Inf downstream.
+                let errors = MumboLockFreeAtomics.incrementInt32(slot.consecutiveNonFinite)
+                if errors >= Self.nonFiniteAutoBypassThreshold {
+                    if MumboLockFreeAtomics.compareAndSwapInt32(old: 0, new: 1, at: slot.autoBypassFlag) {
+                        MumboLockFreeAtomics.incrementInt32(dirtyAutoBypassFlag)
                     }
                 }
-            } else {
-                // Auto-bypass failing slot so dry voice passes uninterrupted.
-                slots[index].bypassed = true
-                autoBypassedID = slot.pluginID
+                continue
             }
-        }
 
-        // Step 3: compute post-chain RMS/peak & scale normalized [-1, 1] -> [-32768, 32767] back in place.
-        var sumSquares: Double = 0.0
-        var peak: Float = 0.0
-        for ch in 0..<safeChannels {
-            let src = dryBuffers[ch]
-            let dst = channelPointers[ch]
-            for i in 0..<safeFrames {
-                let sample = max(-1.0, min(1.0, src[i]))
-                let absSample = abs(sample)
-                if absSample > peak { peak = absSample }
-                sumSquares += Double(sample * sample)
-                dst[i] = sample * Self.unitToInt16
+            MumboLockFreeAtomics.storeInt32(0, to: slot.consecutiveNonFinite)
+
+            let gain = slot.stageGain
+            let mix = slot.mix
+            for ch in 0..<channels {
+                let dry = scratch.dryChannelPtrs[ch]
+                let wet = scratch.wetChannelPtrs[ch]
+                if mix >= 0.9999 {
+                    for i in 0..<frames {
+                        dry[i] = MumboAudioDSPHelpers.sanitizeUnitSample(wet[i] * gain)
+                    }
+                } else {
+                    for i in 0..<frames {
+                        dry[i] = MumboAudioDSPHelpers.blendDryWet(
+                            dry: dry[i],
+                            wet: wet[i],
+                            stageGain: gain,
+                            mix: mix
+                        )
+                    }
+                }
             }
+            activeCount += 1
         }
-        let totalSamples = max(1, safeChannels * safeFrames)
-        lastRMS = Float((sumSquares / Double(totalSamples)).squareRoot())
-        lastPeak = peak
 
-        let key = trackKey
-        os_unfair_lock_unlock(&lock)
-
-        if let pluginID = autoBypassedID, let bypassHandler {
-            bypassHandler(key, pluginID)
-        }
+        return activeCount
     }
 
-    // MARK: - Private helpers
+    // MARK: - Private Control Thread Helpers
 
-    private func allocateRenderResources(for audioUnit: AVAudioUnit, format: AVAudioFormat, maxFrames: UInt32) {
+    private func allocateRenderResourcesIfNeeded(
+        for audioUnit: AVAudioUnit,
+        format: AVAudioFormat,
+        target: NegotiatedFormat
+    ) {
+        let unitKey = ObjectIdentifier(audioUnit)
         let au = audioUnit.auAudioUnit
-        guard !au.renderResourcesAllocated else { return }
-        au.maximumFramesToRender = maxFrames
+
+        controlLock.lock()
+        let cached = negotiatedFormatsByUnit[unitKey]
+        controlLock.unlock()
+
+        if cached == target && au.renderResourcesAllocated {
+            return
+        }
+
+        if au.renderResourcesAllocated {
+            au.deallocateRenderResources()
+        }
+        au.maximumFramesToRender = UInt32(target.maxFrames)
         if au.inputBusses.count > 0 {
             try? au.inputBusses[0].setFormat(format)
         }
         if au.outputBusses.count > 0 {
             try? au.outputBusses[0].setFormat(format)
         }
-        try? au.allocateRenderResources()
-    }
-
-    private func allocateBuffersLocked(channels: Int, maxFrames: Int) {
-        deallocateBuffersLocked()
-        dryBuffers = (0..<channels).map { _ in
-            let ptr = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
-            ptr.initialize(repeating: 0, count: maxFrames)
-            return ptr
-        }
-        wetBuffers = (0..<channels).map { _ in
-            let ptr = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
-            ptr.initialize(repeating: 0, count: maxFrames)
-            return ptr
-        }
-        let byteSize = MemoryLayout<AudioBufferList>.size + max(0, channels - 1) * MemoryLayout<AudioBuffer>.size
-        inputABLByteSize = byteSize
-        outputABLByteSize = byteSize
-        inputABLStorage = UnsafeMutableRawPointer.allocate(byteCount: byteSize, alignment: MemoryLayout<AudioBufferList>.alignment)
-        outputABLStorage = UnsafeMutableRawPointer.allocate(byteCount: byteSize, alignment: MemoryLayout<AudioBufferList>.alignment)
-        allocatedFrames = maxFrames
-    }
-
-    private func deallocateBuffersLocked() {
-        for ptr in dryBuffers {
-            ptr.deinitialize(count: allocatedFrames)
-            ptr.deallocate()
-        }
-        for ptr in wetBuffers {
-            ptr.deinitialize(count: allocatedFrames)
-            ptr.deallocate()
-        }
-        dryBuffers.removeAll()
-        wetBuffers.removeAll()
-        inputABLStorage?.deallocate()
-        outputABLStorage?.deallocate()
-        inputABLStorage = nil
-        outputABLStorage = nil
-        inputABLByteSize = 0
-        outputABLByteSize = 0
-        allocatedFrames = 0
-    }
-
-    private func configureAudioBufferList(
-        _ list: UnsafeMutablePointer<AudioBufferList>,
-        buffers: [UnsafeMutablePointer<Float>],
-        channels: Int,
-        frames: Int
-    ) {
-        list.pointee.mNumberBuffers = UInt32(channels)
-        let ablPointer = UnsafeMutableAudioBufferListPointer(list)
-        let bytes = UInt32(frames * MemoryLayout<Float>.size)
-        for ch in 0..<channels {
-            ablPointer[ch] = AudioBuffer(
-                mNumberChannels: 1,
-                mDataByteSize: bytes,
-                mData: UnsafeMutableRawPointer(buffers[ch])
-            )
+        do {
+            try au.allocateRenderResources()
+            controlLock.lock()
+            negotiatedFormatsByUnit[unitKey] = target
+            controlLock.unlock()
+        } catch {
+            controlLock.lock()
+            negotiatedFormatsByUnit.removeValue(forKey: unitKey)
+            controlLock.unlock()
         }
     }
 
-    private func computeLevels(
-        from channels: UnsafePointer<UnsafeMutablePointer<Float>>,
-        channels count: Int,
-        frames: Int,
-        scale: Float
-    ) -> (Float, Float) {
-        var sumSquares: Double = 0.0
-        var peak: Float = 0.0
-        for ch in 0..<count {
-            let src = channels[ch]
-            for i in 0..<frames {
-                let sample = max(-1.0, min(1.0, src[i] * scale))
-                let absSample = abs(sample)
-                if absSample > peak { peak = absSample }
-                sumSquares += Double(sample * sample)
-            }
+    private func updateActiveCountFromSnapshot(_ snapshot: Snapshot) {
+        var count = 0
+        for slot in snapshot.slots where !slot.isEffectivelyBypassed {
+            count += 1
         }
-        let total = max(1, count * frames)
-        return (Float((sumSquares / Double(total)).squareRoot()), peak)
+        meterStorage.updateActivePlugins(count)
     }
 }
