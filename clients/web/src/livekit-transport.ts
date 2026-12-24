@@ -1,0 +1,1291 @@
+/**
+ * Mumbo Web LiveKit JS SDK transport adapter (`livekit-client`).
+ *
+ * Uses structural interfaces and an injectable SDK/Room factory so that:
+ * - Browser builds can bind directly to `livekit-client` (`Room`,
+ *   `ExternalE2EEKeyProvider`, `new Worker(new URL('livekit-client/e2ee-worker', import.meta.url))`)
+ *   without polluting `src/mcp.ts` or `src/session.ts` with third-party imports;
+ * - Node 22+/24+ offline unit tests can exercise lifecycle, E2EE parameter
+ *   validation, WebAudio `.disconnect()` cleanup, `DUPLICATE_IDENTITY`,
+ *   per-track `RTCStats` QoS aggregation, and Text/Byte Streams with zero
+ *   `node_modules`.
+ *
+ * Compatible with TypeScript `strict: true` + `verbatimModuleSyntax: true`
+ * and Node 22+/24+ native type stripping.
+ */
+
+import {
+  MUMBO_REALTIME_TOPICS,
+  MUMBO_STREAM_LIMITS,
+  isValidMumboTopic,
+} from "./index.ts";
+import type { E2EEMode, MumboTextMessagePayload } from "./index.ts";
+import type {
+  MediaConnectionQuality,
+  MediaICEState,
+  MediaQoSSnapshot,
+  MediaTransportType,
+} from "./mcp.ts";
+import type {
+  WebVoiceJoinParams,
+  WebVoiceSessionSnapshot,
+  WebVoiceTransport,
+} from "./session.ts";
+
+/**
+ * Recommended LiveKit JS SDK `RoomOptions` for Mumbo voice sessions.
+ */
+export interface LiveKitRoomOptions {
+  singlePeerConnection: boolean;
+  adaptiveStream: boolean;
+  dynacast: boolean;
+  webAudioMix: boolean;
+  encryption?: {
+    keyProvider: ExternalE2EEKeyProviderLike;
+    worker: unknown;
+  };
+  audioCaptureDefaults?: Record<string, unknown>;
+}
+
+export const DEFAULT_LIVEKIT_ROOM_OPTIONS: Readonly<
+  Pick<
+    LiveKitRoomOptions,
+    "singlePeerConnection" | "adaptiveStream" | "dynacast" | "webAudioMix"
+  >
+> = Object.freeze({
+  singlePeerConnection: true,
+  adaptiveStream: true,
+  dynacast: true,
+  webAudioMix: true,
+});
+
+/**
+ * Cross-SDK key derivation mode enforced by `livekit-client`:
+ * - string passphrases use PBKDF2,
+ * - raw `ArrayBuffer` / `ArrayBufferView` keys use HKDF.
+ */
+export type E2EEKeyDerivation = "pbkdf2" | "hkdf";
+
+export interface E2EEConfig {
+  mode: E2EEMode;
+  key?: string | ArrayBuffer | ArrayBufferView;
+  keyDerivation?: E2EEKeyDerivation;
+  ratchetSalt?: string;
+  ratchetWindowSize?: number;
+  failureTolerance?: number;
+  keyIndex?: number;
+  workerFactory?: () => unknown;
+}
+
+export interface ValidatedE2EEMetadata {
+  enabled: boolean;
+  mode: E2EEMode;
+  keyDerivation: E2EEKeyDerivation | null;
+  keyIndex: number;
+  ratchetWindowSize: number;
+  failureTolerance: number;
+}
+
+export interface ExternalE2EEKeyProviderLike {
+  setKey(key: string | ArrayBuffer | ArrayBufferView, participantIdentity?: string, keyIndex?: number): Promise<void>;
+  ratchetKey?(participantIdentity?: string, keyIndex?: number): Promise<unknown>;
+}
+
+export interface WebAudioNodeLike {
+  connect(destination: unknown): unknown;
+  disconnect(): void;
+}
+
+export interface WebAudioGainNodeLike extends WebAudioNodeLike {
+  gain: { value: number };
+}
+
+export interface WebAudioPannerNodeLike extends WebAudioNodeLike {
+  pan?: { value: number };
+  positionX?: { value: number };
+}
+
+export interface WebAudioContextLike {
+  createGain(): WebAudioGainNodeLike;
+  createStereoPanner?(): WebAudioPannerNodeLike;
+  state?: string;
+  resume?(): Promise<void>;
+  close?(): Promise<void>;
+}
+
+export interface WebAudioMixSettings {
+  gain: number;
+  pan?: number;
+  muted?: boolean;
+}
+
+export interface RTCStatsReportLike {
+  values(): IterableIterator<Record<string, unknown>>;
+}
+
+export interface LiveKitTrackLike {
+  sid?: string;
+  kind?: string;
+  isMuted?: boolean;
+  getRTCStatsReport?(): Promise<RTCStatsReportLike | undefined>;
+}
+
+export interface LiveKitRemoteAudioTrackLike extends LiveKitTrackLike {
+  setWebAudioPlugins?(plugins: WebAudioNodeLike[]): void;
+  setVolume?(volume: number): void;
+}
+
+export interface LiveKitLocalAudioTrackLike extends LiveKitTrackLike {
+  setProcessor?(processor: unknown): Promise<void>;
+  setAudioContext?(audioContext: WebAudioContextLike): void;
+}
+
+export interface LiveKitParticipantLike {
+  identity: string;
+  name?: string;
+  isSpeaking?: boolean;
+  connectionQuality?: unknown;
+  audioTrackPublications?: Map<string, { track?: LiveKitTrackLike | undefined; trackSid?: string }>;
+}
+
+export interface LiveKitLocalParticipantLike extends LiveKitParticipantLike {
+  setMicrophoneEnabled?(enabled: boolean): Promise<unknown>;
+  sendText?(text: string, options: { topic: string; destinationIdentities?: string[] }): Promise<unknown>;
+  sendFile?(file: unknown, options: { topic: string; destinationIdentities?: string[] }): Promise<unknown>;
+}
+
+export interface LiveKitTextStreamReaderLike {
+  info?: { topic?: string; id?: string; mimeType?: string; size?: number };
+  readAll(): Promise<string>;
+}
+
+export interface LiveKitByteStreamReaderLike {
+  info?: { topic?: string; id?: string; name?: string; mimeType?: string; size?: number };
+  readAll(): Promise<Uint8Array[]>;
+}
+
+export type LiveKitEventHandler = (...args: unknown[]) => void;
+
+export interface LiveKitRoomLike {
+  readonly isRecording?: boolean;
+  readonly localParticipant?: LiveKitLocalParticipantLike;
+  readonly remoteParticipants?: Map<string, LiveKitParticipantLike>;
+  connect(url: string, token: string): Promise<void>;
+  disconnect(stopTracks?: boolean): Promise<void>;
+  setE2EEEnabled?(enabled: boolean): Promise<void>;
+  on(event: string, handler: LiveKitEventHandler): unknown;
+  off?(event: string, handler: LiveKitEventHandler): unknown;
+  registerTextStreamHandler?(
+    topic: string,
+    handler: (reader: LiveKitTextStreamReaderLike, participantInfo: { identity: string }) => void | Promise<void>,
+  ): void;
+  unregisterTextStreamHandler?(topic: string): void;
+  registerByteStreamHandler?(
+    topic: string,
+    handler: (reader: LiveKitByteStreamReaderLike, participantInfo: { identity: string }) => void | Promise<void>,
+  ): void;
+  unregisterByteStreamHandler?(topic: string): void;
+}
+
+export interface LiveKitRoomFactory {
+  createRoom(options: LiveKitRoomOptions): LiveKitRoomLike;
+  createKeyProvider?(options?: {
+    sharedKey?: boolean;
+    ratchetSalt?: string;
+    ratchetWindowSize?: number;
+    failureTolerance?: number;
+  }): ExternalE2EEKeyProviderLike;
+  createE2EEWorker?(): unknown;
+}
+
+export interface LiveKitExtendedSnapshot extends WebVoiceSessionSnapshot {
+  is_recording: boolean;
+  active_speaker_identities: string[];
+  connection_quality: MediaConnectionQuality;
+  duplicate_identity_kicked: boolean;
+  e2ee_enabled: boolean;
+  e2ee_key_derivation: E2EEKeyDerivation | null;
+}
+
+export interface LiveKitWebVoiceTransportOptions {
+  roomFactory: LiveKitRoomFactory;
+  roomOptions?: Partial<LiveKitRoomOptions>;
+  audioContextFactory?: () => WebAudioContextLike;
+  enableSpatialAudio?: boolean;
+  e2ee?: E2EEConfig;
+  qosPollIntervalMs?: number;
+  onQoSUpdate?: (snapshot: MediaQoSSnapshot) => void;
+  now?: () => Date;
+}
+
+const DEFAULT_RATCHET_WINDOW_SIZE = 16;
+const DEFAULT_FAILURE_TOLERANCE = -1;
+const MIN_AUDIO_GAIN = 0;
+const MAX_AUDIO_GAIN = 2;
+const MIN_AUDIO_PAN = -1;
+const MAX_AUDIO_PAN = 1;
+
+/**
+ * LiveKit DisconnectReason enum numeric value for `DUPLICATE_IDENTITY` is `2`.
+ */
+const DUPLICATE_IDENTITY_REASON_CODE = 2;
+
+function clamp(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.max(min, Math.min(max, value));
+}
+
+function byteLengthOfText(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
+}
+
+function isBinaryKey(value: unknown): value is ArrayBuffer | ArrayBufferView {
+  return value instanceof ArrayBuffer || ArrayBuffer.isView(value);
+}
+
+function getBinaryKeyByteLength(key: ArrayBuffer | ArrayBufferView): number {
+  return key.byteLength;
+}
+
+/**
+ * Validates SFrame E2EE parameters and enforces the cross-SDK key derivation
+ * contract (PBKDF2 for string passphrases, HKDF for raw binary buffers).
+ * Never includes the raw key in thrown error messages.
+ */
+export function validateE2EEConfig(config: E2EEConfig): ValidatedE2EEMetadata {
+  const keyIndex = config.keyIndex ?? 0;
+  const ratchetWindowSize = config.ratchetWindowSize ?? DEFAULT_RATCHET_WINDOW_SIZE;
+  const failureTolerance = config.failureTolerance ?? DEFAULT_FAILURE_TOLERANCE;
+
+  if (!Number.isInteger(keyIndex) || keyIndex < 0) {
+    throw new RangeError("e2ee.keyIndex must be a non-negative integer");
+  }
+  if (!Number.isInteger(ratchetWindowSize) || ratchetWindowSize < 0) {
+    throw new RangeError("e2ee.ratchetWindowSize must be a non-negative integer");
+  }
+  if (!Number.isInteger(failureTolerance) || failureTolerance < -1) {
+    throw new RangeError("e2ee.failureTolerance must be an integer >= -1");
+  }
+
+  if (config.mode === "none") {
+    return {
+      enabled: false,
+      mode: "none",
+      keyDerivation: null,
+      keyIndex,
+      ratchetWindowSize,
+      failureTolerance,
+    };
+  }
+
+  if (config.mode !== "sframe_shared_key" && config.mode !== "sframe_ratchet") {
+    throw new RangeError(`unsupported e2ee.mode: ${String(config.mode)}`);
+  }
+
+  if (config.key === undefined || config.key === null) {
+    throw new Error("e2ee.key is required when e2ee.mode is enabled");
+  }
+
+  if (typeof config.key === "string") {
+    if (config.key.length === 0) {
+      throw new Error("e2ee.key passphrase must not be empty");
+    }
+    if (config.keyDerivation && config.keyDerivation !== "pbkdf2") {
+      throw new Error(
+        "string e2ee.key uses PBKDF2 in livekit-client; keyDerivation must be 'pbkdf2' to match other SDKs",
+      );
+    }
+    return {
+      enabled: true,
+      mode: config.mode,
+      keyDerivation: "pbkdf2",
+      keyIndex,
+      ratchetWindowSize,
+      failureTolerance,
+    };
+  }
+
+  if (isBinaryKey(config.key)) {
+    if (getBinaryKeyByteLength(config.key) === 0) {
+      throw new Error("e2ee.key buffer must not be empty");
+    }
+    if (config.keyDerivation && config.keyDerivation !== "hkdf") {
+      throw new Error(
+        "binary e2ee.key uses HKDF in livekit-client; keyDerivation must be 'hkdf' to match other SDKs",
+      );
+    }
+    return {
+      enabled: true,
+      mode: config.mode,
+      keyDerivation: "hkdf",
+      keyIndex,
+      ratchetWindowSize,
+      failureTolerance,
+    };
+  }
+
+  throw new TypeError("e2ee.key must be a string, ArrayBuffer, or ArrayBufferView");
+}
+
+/**
+ * Builds `LiveKitRoomOptions` with Mumbo's required defaults
+ * (`singlePeerConnection`, `adaptiveStream`, `dynacast`, `webAudioMix`).
+ */
+export function buildLiveKitRoomOptions(
+  overrides: Partial<LiveKitRoomOptions> = {},
+): LiveKitRoomOptions {
+  const options: LiveKitRoomOptions = {
+    singlePeerConnection:
+      overrides.singlePeerConnection ?? DEFAULT_LIVEKIT_ROOM_OPTIONS.singlePeerConnection,
+    adaptiveStream: overrides.adaptiveStream ?? DEFAULT_LIVEKIT_ROOM_OPTIONS.adaptiveStream,
+    dynacast: overrides.dynacast ?? DEFAULT_LIVEKIT_ROOM_OPTIONS.dynacast,
+    webAudioMix: overrides.webAudioMix ?? DEFAULT_LIVEKIT_ROOM_OPTIONS.webAudioMix,
+  };
+  if (overrides.encryption) {
+    options.encryption = overrides.encryption;
+  }
+  if (overrides.audioCaptureDefaults) {
+    options.audioCaptureDefaults = overrides.audioCaptureDefaults;
+  }
+  return options;
+}
+
+/**
+ * Checks whether a LiveKit `Disconnected` reason represents `DUPLICATE_IDENTITY`.
+ */
+export function isDuplicateIdentityReason(reason: unknown): boolean {
+  if (reason === DUPLICATE_IDENTITY_REASON_CODE) {
+    return true;
+  }
+  if (typeof reason === "string") {
+    return reason.trim().toUpperCase() === "DUPLICATE_IDENTITY";
+  }
+  return false;
+}
+
+/**
+ * Maps LiveKit `ConnectionQuality` (string or numeric enum) to `MediaConnectionQuality`.
+ */
+export function mapLiveKitConnectionQuality(quality: unknown): MediaConnectionQuality {
+  if (typeof quality === "string") {
+    switch (quality.trim().toLowerCase()) {
+      case "excellent":
+        return "excellent";
+      case "good":
+        return "good";
+      case "poor":
+        return "poor";
+      case "lost":
+        return "lost";
+      default:
+        return "unknown";
+    }
+  }
+  if (typeof quality === "number") {
+    switch (quality) {
+      case 2:
+        return "excellent";
+      case 1:
+        return "good";
+      case 0:
+        return "poor";
+      case 3:
+        return "lost";
+      default:
+        return "unknown";
+    }
+  }
+  return "unknown";
+}
+
+function mapIceState(rawState: unknown): MediaICEState {
+  if (typeof rawState !== "string") return "unknown";
+  switch (rawState.trim().toLowerCase()) {
+    case "new":
+    case "waiting":
+      return "new";
+    case "in-progress":
+    case "checking":
+      return "checking";
+    case "succeeded":
+    case "connected":
+      return "connected";
+    case "completed":
+      return "completed";
+    case "disconnected":
+      return "disconnected";
+    case "failed":
+      return "failed";
+    case "closed":
+      return "closed";
+    default:
+      return "unknown";
+  }
+}
+
+function mapTransportType(
+  localCandidateType: unknown,
+  remoteCandidateType: unknown,
+  protocol: unknown,
+): MediaTransportType {
+  const localType = typeof localCandidateType === "string" ? localCandidateType.toLowerCase() : "";
+  const remoteType = typeof remoteCandidateType === "string" ? remoteCandidateType.toLowerCase() : "";
+  const proto = typeof protocol === "string" ? protocol.toLowerCase() : "";
+  if (localType === "relay" || remoteType === "relay") return "turn";
+  if (proto === "webtransport") return "webtransport";
+  if (proto === "tcp") return "tcp";
+  if (proto === "udp") return "udp";
+  return "unknown";
+}
+
+/**
+ * Aggregates per-track `RTCStatsReport` snapshots into a single sanitized
+ * `MediaQoSSnapshot` aligned with `MumboWebClientMCPBridge` (`get_media_qos`).
+ * Never exposes candidate IPs, TURN credentials, URLs, or room JWTs.
+ */
+export function aggregateRtcStatsReports(
+  reports: readonly (RTCStatsReportLike | undefined)[],
+  options: {
+    connectionQuality?: MediaConnectionQuality;
+    now?: () => Date;
+  } = {},
+): MediaQoSSnapshot {
+  let rttMs: number | null = null;
+  let jitterMsSum = 0;
+  let jitterCount = 0;
+  let totalLost = 0;
+  let totalPackets = 0;
+  let totalBitrateKbps = 0;
+  let hasBitrate = false;
+  let audioCodec: string | null = null;
+  let transportType: MediaTransportType = "unknown";
+  let iceState: MediaICEState = "unknown";
+
+  const codecById = new Map<string, string>();
+  const localCandidateMeta = new Map<string, { candidateType?: unknown; protocol?: unknown }>();
+  const remoteCandidateMeta = new Map<string, { candidateType?: unknown; protocol?: unknown }>();
+
+  const entries: Record<string, unknown>[] = [];
+  for (const report of reports) {
+    if (!report) continue;
+    for (const stat of report.values()) {
+      entries.push(stat);
+      const id = typeof stat.id === "string" ? stat.id : null;
+      const type = typeof stat.type === "string" ? stat.type : "";
+      if (!id) continue;
+      if (type === "codec" && typeof stat.mimeType === "string") {
+        codecById.set(id, stat.mimeType);
+      } else if (type === "local-candidate") {
+        localCandidateMeta.set(id, {
+          candidateType: stat.candidateType,
+          protocol: stat.protocol,
+        });
+      } else if (type === "remote-candidate") {
+        remoteCandidateMeta.set(id, {
+          candidateType: stat.candidateType,
+          protocol: stat.protocol,
+        });
+      }
+    }
+  }
+
+  for (const stat of entries) {
+    const type = typeof stat.type === "string" ? stat.type : "";
+    if (type === "candidate-pair") {
+      const isSelected = stat.nominated === true || stat.selected === true || stat.state === "succeeded";
+      if (!isSelected) continue;
+      if (typeof stat.currentRoundTripTime === "number" && Number.isFinite(stat.currentRoundTripTime)) {
+        const candidateRtt = Math.round(stat.currentRoundTripTime * 1000 * 100) / 100;
+        rttMs = rttMs === null ? candidateRtt : Math.min(rttMs, candidateRtt);
+      }
+      iceState = mapIceState(stat.state);
+      const localId = typeof stat.localCandidateId === "string" ? stat.localCandidateId : "";
+      const remoteId = typeof stat.remoteCandidateId === "string" ? stat.remoteCandidateId : "";
+      const local = localCandidateMeta.get(localId);
+      const remote = remoteCandidateMeta.get(remoteId);
+      const mappedTransport = mapTransportType(
+        stat.localCandidateType ?? local?.candidateType,
+        stat.remoteCandidateType ?? remote?.candidateType,
+        stat.protocol ?? local?.protocol ?? remote?.protocol,
+      );
+      if (mappedTransport !== "unknown") {
+        transportType = mappedTransport;
+      }
+    } else if (type === "inbound-rtp" || type === "outbound-rtp") {
+      if (stat.kind !== "audio" && stat.mediaType !== "audio") continue;
+      if (typeof stat.jitter === "number" && Number.isFinite(stat.jitter)) {
+        jitterMsSum += stat.jitter * 1000;
+        jitterCount += 1;
+      }
+      if (type === "inbound-rtp") {
+        const lost = typeof stat.packetsLost === "number" && stat.packetsLost > 0 ? stat.packetsLost : 0;
+        const recv =
+          typeof stat.packetsReceived === "number" && stat.packetsReceived > 0 ? stat.packetsReceived : 0;
+        totalLost += lost;
+        totalPackets += lost + recv;
+      }
+      if (typeof stat.targetBitrate === "number" && Number.isFinite(stat.targetBitrate) && stat.targetBitrate > 0) {
+        totalBitrateKbps += stat.targetBitrate / 1000;
+        hasBitrate = true;
+      } else if (typeof stat.bitrateKbps === "number" && Number.isFinite(stat.bitrateKbps) && stat.bitrateKbps >= 0) {
+        totalBitrateKbps += stat.bitrateKbps;
+        hasBitrate = true;
+      }
+      if (audioCodec === null && typeof stat.codecId === "string") {
+        const mime = codecById.get(stat.codecId);
+        if (mime) {
+          const slashIdx = mime.indexOf("/");
+          audioCodec = slashIdx >= 0 ? mime.slice(slashIdx + 1).toLowerCase() : mime.toLowerCase();
+        }
+      }
+    }
+  }
+
+  const now = options.now ?? (() => new Date());
+  return {
+    connection_quality: options.connectionQuality ?? "unknown",
+    rtt_ms: rttMs,
+    jitter_ms: jitterCount > 0 ? Math.round((jitterMsSum / jitterCount) * 100) / 100 : null,
+    packet_loss_ratio:
+      totalPackets > 0 ? Math.round((totalLost / totalPackets) * 10_000) / 10_000 : null,
+    bitrate_kbps: hasBitrate ? Math.round(totalBitrateKbps * 100) / 100 : null,
+    audio_codec: audioCodec,
+    transport_type: transportType,
+    ice_state: iceState,
+    updated_at: now().toISOString(),
+  };
+}
+
+interface RemoteTrackAudioChain {
+  trackId: string;
+  participantIdentity: string;
+  track: LiveKitRemoteAudioTrackLike;
+  gainNode: WebAudioGainNodeLike;
+  pannerNode: WebAudioPannerNodeLike | null;
+}
+
+/**
+ * Manages per-remote-track WebAudio `GainNode` (and optional `PannerNode`)
+ * plugins mounted via `track.setWebAudioPlugins(...)`. Guarantees explicit
+ * `.disconnect()` on every node during unsubscribe and room disconnect.
+ */
+export class RemoteTrackAudioMixer {
+  private readonly audioContextFactory: () => WebAudioContextLike;
+  private readonly enableSpatialAudio: boolean;
+  private audioContext: WebAudioContextLike | null = null;
+  private readonly chains = new Map<string, RemoteTrackAudioChain>();
+  private readonly mixByParticipant = new Map<string, WebAudioMixSettings>();
+  private globalDeafened = false;
+
+  constructor(options: {
+    audioContextFactory?: () => WebAudioContextLike;
+    enableSpatialAudio?: boolean;
+  } = {}) {
+    this.audioContextFactory =
+      options.audioContextFactory ??
+      (() => {
+        const AudioCtx = (
+          globalThis as { AudioContext?: new () => WebAudioContextLike }
+        ).AudioContext;
+        if (typeof AudioCtx !== "function") {
+          throw new Error("AudioContext is not available; pass audioContextFactory");
+        }
+        return new AudioCtx();
+      });
+    this.enableSpatialAudio = options.enableSpatialAudio ?? false;
+  }
+
+  get activeCount(): number {
+    return this.chains.size;
+  }
+
+  getAudioContext(): WebAudioContextLike | null {
+    return this.audioContext;
+  }
+
+  setGlobalDeafened(deafened: boolean): void {
+    this.globalDeafened = deafened;
+    for (const chain of this.chains.values()) {
+      this.applyGainToChain(chain);
+    }
+  }
+
+  setParticipantMix(participantIdentity: string, mix: Partial<WebAudioMixSettings>): void {
+    const current = this.mixByParticipant.get(participantIdentity) ?? { gain: 1, muted: false };
+    const updated: WebAudioMixSettings = {
+      gain: mix.gain !== undefined ? clamp(mix.gain, MIN_AUDIO_GAIN, MAX_AUDIO_GAIN) : current.gain,
+      muted: mix.muted !== undefined ? mix.muted : current.muted,
+      pan: mix.pan !== undefined ? clamp(mix.pan, MIN_AUDIO_PAN, MAX_AUDIO_PAN) : current.pan,
+    };
+    this.mixByParticipant.set(participantIdentity, updated);
+
+    for (const chain of this.chains.values()) {
+      if (chain.participantIdentity === participantIdentity) {
+        this.applyGainToChain(chain);
+        this.applyPanToChain(chain);
+      }
+    }
+  }
+
+  attach(
+    trackId: string,
+    participantIdentity: string,
+    track: LiveKitRemoteAudioTrackLike,
+  ): void {
+    if (this.chains.has(trackId)) {
+      this.detach(trackId);
+    }
+
+    if (!this.audioContext) {
+      this.audioContext = this.audioContextFactory();
+    }
+
+    const gainNode = this.audioContext.createGain();
+    const shouldCreatePanner =
+      this.enableSpatialAudio ||
+      this.mixByParticipant.get(participantIdentity)?.pan !== undefined;
+    const pannerNode =
+      shouldCreatePanner && typeof this.audioContext.createStereoPanner === "function"
+        ? this.audioContext.createStereoPanner()
+        : null;
+
+    const plugins: WebAudioNodeLike[] = pannerNode ? [gainNode, pannerNode] : [gainNode];
+    if (pannerNode) {
+      gainNode.connect(pannerNode);
+    }
+
+    const chain: RemoteTrackAudioChain = {
+      trackId,
+      participantIdentity,
+      track,
+      gainNode,
+      pannerNode,
+    };
+    this.applyGainToChain(chain);
+    this.applyPanToChain(chain);
+    track.setWebAudioPlugins?.(plugins);
+    this.chains.set(trackId, chain);
+  }
+
+  detach(trackId: string): boolean {
+    const chain = this.chains.get(trackId);
+    if (!chain) return false;
+    this.chains.delete(trackId);
+    chain.track.setWebAudioPlugins?.([]);
+    chain.gainNode.disconnect();
+    if (chain.pannerNode) {
+      chain.pannerNode.disconnect();
+    }
+    return true;
+  }
+
+  detachAll(): number {
+    const ids = Array.from(this.chains.keys());
+    let detached = 0;
+    for (const id of ids) {
+      if (this.detach(id)) detached += 1;
+    }
+    return detached;
+  }
+
+  private applyGainToChain(chain: RemoteTrackAudioChain): void {
+    const mix = this.mixByParticipant.get(chain.participantIdentity);
+    const effectiveGain =
+      this.globalDeafened || mix?.muted === true
+        ? 0
+        : clamp(mix?.gain ?? 1, MIN_AUDIO_GAIN, MAX_AUDIO_GAIN);
+    chain.gainNode.gain.value = effectiveGain;
+  }
+
+  private applyPanToChain(chain: RemoteTrackAudioChain): void {
+    if (!chain.pannerNode) return;
+    const pan = clamp(this.mixByParticipant.get(chain.participantIdentity)?.pan ?? 0, MIN_AUDIO_PAN, MAX_AUDIO_PAN);
+    if (chain.pannerNode.pan) {
+      chain.pannerNode.pan.value = pan;
+    } else if (chain.pannerNode.positionX) {
+      chain.pannerNode.positionX.value = pan;
+    }
+  }
+}
+
+/**
+ * LiveKit JS SDK implementation of `WebVoiceTransport`.
+ */
+export class LiveKitWebVoiceTransport implements WebVoiceTransport {
+  private readonly roomFactory: LiveKitRoomFactory;
+  private readonly baseRoomOptions: Partial<LiveKitRoomOptions>;
+  private readonly mixer: RemoteTrackAudioMixer;
+  private readonly onQoSUpdate?: (snapshot: MediaQoSSnapshot) => void;
+  private readonly qosPollIntervalMs: number;
+  private readonly now: () => Date;
+
+  private readonly listeners = new Set<(snapshot: WebVoiceSessionSnapshot) => void>();
+  private readonly extendedListeners = new Set<(snapshot: LiveKitExtendedSnapshot) => void>();
+  private readonly subscribedTracks = new Map<string, LiveKitTrackLike>();
+  private readonly localTracks = new Set<LiveKitLocalAudioTrackLike>();
+  private readonly boundHandlers: Array<{ event: string; handler: LiveKitEventHandler }> = [];
+
+  private room: LiveKitRoomLike | null = null;
+  private keyProvider: ExternalE2EEKeyProviderLike | null = null;
+  private e2eeConfig: E2EEConfig | null;
+  private e2eeMeta: ValidatedE2EEMetadata = {
+    enabled: false,
+    mode: "none",
+    keyDerivation: null,
+    keyIndex: 0,
+    ratchetWindowSize: DEFAULT_RATCHET_WINDOW_SIZE,
+    failureTolerance: DEFAULT_FAILURE_TOLERANCE,
+  };
+
+  private snapshot: WebVoiceSessionSnapshot = {
+    connection_state: { status: "disconnected" },
+    channel_id: null,
+    room_name: null,
+    identity: null,
+    display_name: null,
+    is_muted: false,
+    is_deafened: false,
+    transmit_mode: "vad",
+    is_ptt_pressed: false,
+  };
+  private isRecording = false;
+  private activeSpeakerIdentities: string[] = [];
+  private connectionQuality: MediaConnectionQuality = "unknown";
+  private duplicateIdentityKicked = false;
+  private qosTimer: ReturnType<typeof setInterval> | null = null;
+
+  constructor(options: LiveKitWebVoiceTransportOptions) {
+    this.roomFactory = options.roomFactory;
+    this.baseRoomOptions = options.roomOptions ?? {};
+    this.mixer = new RemoteTrackAudioMixer({
+      audioContextFactory: options.audioContextFactory,
+      enableSpatialAudio: options.enableSpatialAudio,
+    });
+    this.e2eeConfig = options.e2ee ?? null;
+    if (this.e2eeConfig) {
+      this.e2eeMeta = validateE2EEConfig(this.e2eeConfig);
+    }
+    this.onQoSUpdate = options.onQoSUpdate;
+    this.qosPollIntervalMs = options.qosPollIntervalMs ?? 0;
+    this.now = options.now ?? (() => new Date());
+  }
+
+  get mixerInstance(): RemoteTrackAudioMixer {
+    return this.mixer;
+  }
+
+  get duplicateIdentityDetected(): boolean {
+    return this.duplicateIdentityKicked;
+  }
+
+  shouldReconnect(): boolean {
+    return !this.duplicateIdentityKicked;
+  }
+
+  getSnapshot(): WebVoiceSessionSnapshot {
+    return {
+      ...this.snapshot,
+      connection_state: { ...this.snapshot.connection_state },
+    };
+  }
+
+  getExtendedSnapshot(): LiveKitExtendedSnapshot {
+    return {
+      ...this.getSnapshot(),
+      is_recording: this.isRecording,
+      active_speaker_identities: [...this.activeSpeakerIdentities],
+      connection_quality: this.connectionQuality,
+      duplicate_identity_kicked: this.duplicateIdentityKicked,
+      e2ee_enabled: this.e2eeMeta.enabled,
+      e2ee_key_derivation: this.e2eeMeta.keyDerivation,
+    };
+  }
+
+  subscribe(listener: (snapshot: WebVoiceSessionSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  subscribeExtended(listener: (snapshot: LiveKitExtendedSnapshot) => void): () => void {
+    this.extendedListeners.add(listener);
+    return () => {
+      this.extendedListeners.delete(listener);
+    };
+  }
+
+  async connect(params: WebVoiceJoinParams): Promise<void> {
+    if (this.room) {
+      await this.disconnect();
+    }
+
+    this.duplicateIdentityKicked = false;
+    this.connectionQuality = "unknown";
+    this.activeSpeakerIdentities = [];
+    this.isRecording = false;
+
+    const roomOptions = buildLiveKitRoomOptions(this.baseRoomOptions);
+
+    if (this.e2eeConfig && this.e2eeConfig.mode !== "none") {
+      this.e2eeMeta = validateE2EEConfig(this.e2eeConfig);
+      if (this.roomFactory.createKeyProvider) {
+        this.keyProvider = this.roomFactory.createKeyProvider({
+          sharedKey: this.e2eeConfig.mode === "sframe_shared_key",
+          ratchetSalt: this.e2eeConfig.ratchetSalt,
+          ratchetWindowSize: this.e2eeMeta.ratchetWindowSize,
+          failureTolerance: this.e2eeMeta.failureTolerance,
+        });
+      }
+      const worker =
+        this.e2eeConfig.workerFactory?.() ?? this.roomFactory.createE2EEWorker?.();
+      if (!this.keyProvider || !worker) {
+        throw new Error(
+          "E2EE requires both an ExternalE2EEKeyProvider and an e2ee-worker instance",
+        );
+      }
+      roomOptions.encryption = {
+        keyProvider: this.keyProvider,
+        worker,
+      };
+    }
+
+    const room = this.roomFactory.createRoom(roomOptions);
+    this.room = room;
+    this.bindRoomEvents(room);
+
+    this.snapshot = {
+      ...this.snapshot,
+      connection_state: { status: "connecting", room_name: params.room_name },
+      channel_id: params.channel_id,
+      room_name: params.room_name,
+      identity: params.identity,
+      display_name: params.display_name,
+    };
+    this.emit();
+
+    try {
+      if (this.e2eeConfig && this.e2eeMeta.enabled && this.keyProvider && this.e2eeConfig.key !== undefined) {
+        await this.keyProvider.setKey(this.e2eeConfig.key, undefined, this.e2eeMeta.keyIndex);
+        await room.setE2EEEnabled?.(true);
+      }
+      await room.connect(params.url, params.token);
+      this.isRecording = Boolean(room.isRecording);
+      this.snapshot = {
+        ...this.snapshot,
+        connection_state: { status: "connected", room_name: params.room_name },
+      };
+      this.startQoSPolling();
+      this.emit();
+    } catch (err) {
+      this.cleanupRoomResources();
+      const message = err instanceof Error ? err.message : String(err);
+      this.snapshot = {
+        ...this.snapshot,
+        connection_state: { status: "failed", message },
+      };
+      this.emit();
+      throw err;
+    }
+  }
+
+  async disconnect(): Promise<void> {
+    const room = this.room;
+    this.cleanupRoomResources();
+    if (room) {
+      await room.disconnect(true);
+    }
+    this.isRecording = false;
+    this.activeSpeakerIdentities = [];
+    this.snapshot = {
+      ...this.snapshot,
+      connection_state: { status: "disconnected" },
+      channel_id: null,
+      room_name: null,
+    };
+    this.emit();
+  }
+
+  async setMuted(muted: boolean): Promise<void> {
+    this.snapshot = { ...this.snapshot, is_muted: muted };
+    await this.room?.localParticipant?.setMicrophoneEnabled?.(!muted);
+    this.emit();
+  }
+
+  async setDeafened(deafened: boolean): Promise<void> {
+    this.snapshot = {
+      ...this.snapshot,
+      is_deafened: deafened,
+      is_muted: deafened ? true : this.snapshot.is_muted,
+    };
+    this.mixer.setGlobalDeafened(deafened);
+    if (deafened) {
+      await this.room?.localParticipant?.setMicrophoneEnabled?.(false);
+    }
+    this.emit();
+  }
+
+  async setE2EEKey(config: E2EEConfig): Promise<ValidatedE2EEMetadata> {
+    const meta = validateE2EEConfig(config);
+    this.e2eeConfig = config;
+    this.e2eeMeta = meta;
+    if (!meta.enabled) {
+      await this.room?.setE2EEEnabled?.(false);
+      this.emit();
+      return meta;
+    }
+    if (this.keyProvider && config.key !== undefined) {
+      await this.keyProvider.setKey(config.key, undefined, meta.keyIndex);
+      await this.room?.setE2EEEnabled?.(true);
+    }
+    this.emit();
+    return meta;
+  }
+
+  setParticipantAudioMix(participantIdentity: string, mix: Partial<WebAudioMixSettings>): void {
+    this.mixer.setParticipantMix(participantIdentity, mix);
+  }
+
+  async setLocalAudioProcessor(processor: unknown): Promise<void> {
+    for (const track of this.localTracks) {
+      await track.setProcessor?.(processor);
+    }
+  }
+
+  setAudioContext(audioContext: WebAudioContextLike): void {
+    for (const track of this.localTracks) {
+      track.setAudioContext?.(audioContext);
+    }
+  }
+
+  async collectMediaQoS(): Promise<MediaQoSSnapshot> {
+    const tracks = new Set<LiveKitTrackLike>([
+      ...this.subscribedTracks.values(),
+      ...this.localTracks.values(),
+    ]);
+    const localPubs = this.room?.localParticipant?.audioTrackPublications;
+    if (localPubs) {
+      for (const pub of localPubs.values()) {
+        if (pub.track) tracks.add(pub.track);
+      }
+    }
+
+    const reports: (RTCStatsReportLike | undefined)[] = [];
+    for (const track of tracks) {
+      if (typeof track.getRTCStatsReport === "function") {
+        reports.push(await track.getRTCStatsReport());
+      }
+    }
+
+    const snapshot = aggregateRtcStatsReports(reports, {
+      connectionQuality: this.connectionQuality,
+      now: this.now,
+    });
+    this.onQoSUpdate?.(snapshot);
+    return snapshot;
+  }
+
+  async sendText(
+    topic: string,
+    text: string,
+    options: { destinationIdentities?: string[] } = {},
+  ): Promise<void> {
+    if (!isValidMumboTopic(topic)) {
+      throw new Error(`invalid Mumbo topic: ${topic}`);
+    }
+    if (byteLengthOfText(text) > MUMBO_STREAM_LIMITS.maxTextBytes) {
+      throw new Error(`text payload exceeds maxTextBytes (${MUMBO_STREAM_LIMITS.maxTextBytes})`);
+    }
+    const local = this.room?.localParticipant;
+    if (!local || typeof local.sendText !== "function") {
+      throw new Error("LiveKit room is not connected or does not support sendText");
+    }
+    await local.sendText(text, {
+      topic,
+      destinationIdentities: options.destinationIdentities,
+    });
+  }
+
+  async sendChatMessage(
+    payload: MumboTextMessagePayload,
+    options: { destinationIdentities?: string[] } = {},
+  ): Promise<void> {
+    if (payload.version !== MUMBO_STREAM_LIMITS.payloadVersion) {
+      throw new Error(`unsupported payload version: ${String(payload.version)}`);
+    }
+    await this.sendText(MUMBO_REALTIME_TOPICS.textChat, JSON.stringify(payload), options);
+  }
+
+  registerTextStreamHandler(
+    topic: string,
+    handler: (reader: LiveKitTextStreamReaderLike, participantInfo: { identity: string }) => void | Promise<void>,
+  ): () => void {
+    if (!isValidMumboTopic(topic)) {
+      throw new Error(`invalid Mumbo topic: ${topic}`);
+    }
+    const room = this.room;
+    if (!room || typeof room.registerTextStreamHandler !== "function") {
+      throw new Error("LiveKit room is not connected or does not support text streams");
+    }
+    room.registerTextStreamHandler(topic, handler);
+    return () => {
+      room.unregisterTextStreamHandler?.(topic);
+    };
+  }
+
+  async sendFile(
+    topic: string,
+    file: { size: number } | Blob | Uint8Array,
+    options: { destinationIdentities?: string[] } = {},
+  ): Promise<void> {
+    if (!isValidMumboTopic(topic)) {
+      throw new Error(`invalid Mumbo topic: ${topic}`);
+    }
+    const size = file instanceof Uint8Array ? file.byteLength : file.size;
+    if (size > MUMBO_STREAM_LIMITS.maxByteStreamBytes) {
+      throw new Error(
+        `file payload exceeds maxByteStreamBytes (${MUMBO_STREAM_LIMITS.maxByteStreamBytes})`,
+      );
+    }
+    const local = this.room?.localParticipant;
+    if (!local || typeof local.sendFile !== "function") {
+      throw new Error("LiveKit room is not connected or does not support sendFile");
+    }
+    await local.sendFile(file, {
+      topic,
+      destinationIdentities: options.destinationIdentities,
+    });
+  }
+
+  registerByteStreamHandler(
+    topic: string,
+    handler: (reader: LiveKitByteStreamReaderLike, participantInfo: { identity: string }) => void | Promise<void>,
+  ): () => void {
+    if (!isValidMumboTopic(topic)) {
+      throw new Error(`invalid Mumbo topic: ${topic}`);
+    }
+    const room = this.room;
+    if (!room || typeof room.registerByteStreamHandler !== "function") {
+      throw new Error("LiveKit room is not connected or does not support byte streams");
+    }
+    room.registerByteStreamHandler(topic, handler);
+    return () => {
+      room.unregisterByteStreamHandler?.(topic);
+    };
+  }
+
+  private bindRoomEvents(room: LiveKitRoomLike): void {
+    const on = (event: string, handler: LiveKitEventHandler): void => {
+      room.on(event, handler);
+      this.boundHandlers.push({ event, handler });
+    };
+
+    on("connected", () => {
+      this.isRecording = Boolean(room.isRecording);
+      if (this.snapshot.room_name) {
+        this.snapshot = {
+          ...this.snapshot,
+          connection_state: { status: "connected", room_name: this.snapshot.room_name },
+        };
+      }
+      this.emit();
+    });
+
+    on("reconnecting", () => {
+      if (this.duplicateIdentityKicked) return;
+      if (this.snapshot.room_name) {
+        this.snapshot = {
+          ...this.snapshot,
+          connection_state: { status: "connecting", room_name: this.snapshot.room_name },
+        };
+        this.emit();
+      }
+    });
+
+    on("reconnected", () => {
+      if (this.duplicateIdentityKicked) return;
+      this.isRecording = Boolean(room.isRecording);
+      if (this.snapshot.room_name) {
+        this.snapshot = {
+          ...this.snapshot,
+          connection_state: { status: "connected", room_name: this.snapshot.room_name },
+        };
+        this.emit();
+      }
+    });
+
+    on("disconnected", (reason) => {
+      const duplicate = isDuplicateIdentityReason(reason);
+      this.cleanupRoomResources();
+      this.isRecording = false;
+      this.activeSpeakerIdentities = [];
+      if (duplicate) {
+        this.duplicateIdentityKicked = true;
+        this.snapshot = {
+          ...this.snapshot,
+          connection_state: {
+            status: "failed",
+            message: "Disconnected: duplicate identity",
+          },
+          channel_id: null,
+          room_name: null,
+        };
+      } else {
+        this.snapshot = {
+          ...this.snapshot,
+          connection_state: { status: "disconnected" },
+          channel_id: null,
+          room_name: null,
+        };
+      }
+      this.emit();
+    });
+
+    on("recordingStatusChanged", (isRecording) => {
+      this.isRecording = Boolean(isRecording);
+      this.emit();
+    });
+
+    on("activeSpeakersChanged", (speakers) => {
+      if (Array.isArray(speakers)) {
+        this.activeSpeakerIdentities = speakers
+          .map((s) => (s && typeof s === "object" && "identity" in s ? String((s as { identity: unknown }).identity) : ""))
+          .filter((id) => id.length > 0);
+        this.emit();
+      }
+    });
+
+    on("connectionQualityChanged", (quality, participant) => {
+      const localId = this.snapshot.identity ?? room.localParticipant?.identity;
+      const participantId =
+        participant && typeof participant === "object" && "identity" in participant
+          ? String((participant as { identity: unknown }).identity)
+          : undefined;
+      if (!participantId || !localId || participantId === localId) {
+        this.connectionQuality = mapLiveKitConnectionQuality(quality);
+        this.emit();
+      }
+    });
+
+    on("trackSubscribed", (track, publication, participant) => {
+      if (!track || typeof track !== "object") return;
+      const lkTrack = track as LiveKitRemoteAudioTrackLike;
+      if (lkTrack.kind !== "audio") return;
+      const trackId =
+        lkTrack.sid ??
+        (publication && typeof publication === "object" && "trackSid" in publication
+          ? String((publication as { trackSid: unknown }).trackSid)
+          : `track-${this.subscribedTracks.size + 1}`);
+      const participantId =
+        participant && typeof participant === "object" && "identity" in participant
+          ? String((participant as { identity: unknown }).identity)
+          : "unknown";
+      this.subscribedTracks.set(trackId, lkTrack);
+      this.mixer.attach(trackId, participantId, lkTrack);
+    });
+
+    on("trackUnsubscribed", (track, publication) => {
+      const lkTrack = track && typeof track === "object" ? (track as LiveKitTrackLike) : undefined;
+      const trackId =
+        lkTrack?.sid ??
+        (publication && typeof publication === "object" && "trackSid" in publication
+          ? String((publication as { trackSid: unknown }).trackSid)
+          : undefined);
+      if (trackId) {
+        this.subscribedTracks.delete(trackId);
+        this.mixer.detach(trackId);
+      }
+    });
+
+    on("localTrackPublished", (publication) => {
+      if (
+        publication &&
+        typeof publication === "object" &&
+        "track" in publication &&
+        (publication as { track?: LiveKitLocalAudioTrackLike }).track?.kind === "audio"
+      ) {
+        const track = (publication as { track: LiveKitLocalAudioTrackLike }).track;
+        this.localTracks.add(track);
+      }
+    });
+
+    on("localTrackUnpublished", (publication) => {
+      if (publication && typeof publication === "object" && "track" in publication) {
+        this.localTracks.delete((publication as { track: LiveKitLocalAudioTrackLike }).track);
+      }
+    });
+
+    on("trackMuted", (_publication, participant) => {
+      const localId = this.snapshot.identity ?? room.localParticipant?.identity;
+      const participantId =
+        participant && typeof participant === "object" && "identity" in participant
+          ? String((participant as { identity: unknown }).identity)
+          : undefined;
+      if (participantId && localId && participantId === localId && !this.snapshot.is_muted) {
+        this.snapshot = { ...this.snapshot, is_muted: true };
+        this.emit();
+      }
+    });
+
+    on("trackUnmuted", (_publication, participant) => {
+      const localId = this.snapshot.identity ?? room.localParticipant?.identity;
+      const participantId =
+        participant && typeof participant === "object" && "identity" in participant
+          ? String((participant as { identity: unknown }).identity)
+          : undefined;
+      if (
+        participantId &&
+        localId &&
+        participantId === localId &&
+        !this.snapshot.is_deafened &&
+        this.snapshot.is_muted
+      ) {
+        this.snapshot = { ...this.snapshot, is_muted: false };
+        this.emit();
+      }
+    });
+  }
+
+  private cleanupRoomResources(): void {
+    this.stopQoSPolling();
+    const room = this.room;
+    if (room && typeof room.off === "function") {
+      for (const { event, handler } of this.boundHandlers) {
+        room.off(event, handler);
+      }
+    }
+    this.boundHandlers.length = 0;
+    this.room = null;
+    this.subscribedTracks.clear();
+    this.localTracks.clear();
+    this.mixer.detachAll();
+  }
+
+  private startQoSPolling(): void {
+    this.stopQoSPolling();
+    if (this.qosPollIntervalMs <= 0) return;
+    this.qosTimer = setInterval(() => {
+      void this.collectMediaQoS();
+    }, this.qosPollIntervalMs);
+  }
+
+  private stopQoSPolling(): void {
+    if (this.qosTimer !== null) {
+      clearInterval(this.qosTimer);
+      this.qosTimer = null;
+    }
+  }
+
+  private emit(): void {
+    const baseSnap = this.getSnapshot();
+    for (const listener of this.listeners) {
+      listener(baseSnap);
+    }
+    if (this.extendedListeners.size > 0) {
+      const extSnap = this.getExtendedSnapshot();
+      for (const listener of this.extendedListeners) {
+        listener(extSnap);
+      }
+    }
+  }
+}
