@@ -224,17 +224,122 @@ jobs:
             dist/mumbo-server-darwin-arm64
           if-no-files-found: error
 
-  build-linux:
-    name: Build Linux Preview (x64)
-    runs-on: ubuntu-latest
+  # Build standalone C-ABI shared libraries on Ubuntu 22.04 (glibc 2.35) so
+  # FFI consumers on Ubuntu 22.04 LTS, 24.04 LTS, and newer distros can load
+  # libmumbo_core.so and libmumbo_voice.so without newer GLIBC_ symbol errors.
+  build-linux-core:
+    name: Build Linux Core & Voice Native Libs (x64, glibc 2.35)
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Install GTK4, libadwaita, clang, and ALSA development libraries
+      - name: Install clang and ALSA development libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang libasound2-dev libgtk-4-dev libadwaita-1-dev pkg-config
+          sudo apt-get install -y --no-install-recommends clang libasound2-dev pkg-config
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build mumbo-core and mumbo-voice native libraries
+        working-directory: core
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          cargo build --release --locked -p mumbo-core
+          cargo build --release --locked -p mumbo-voice --features livekit
+
+      - name: Check GLIBC symbol version floor (<= 2.35)
+        env:
+          MAX_GLIBC_VERSION: "2.35"
+        run: |
+          python3 - "$MAX_GLIBC_VERSION" \
+            core/target/release/libmumbo_core.so \
+            core/target/release/libmumbo_voice.so <<'PY'
+          import os, re, subprocess, sys
+
+          def parse_ver(v: str) -> tuple[int, ...]:
+              parts = [int(p) for p in v.split(".")]
+              while len(parts) > 2 and parts[-1] == 0:
+                  parts.pop()
+              return tuple(parts)
+
+          max_str = sys.argv[1]
+          max_ver = parse_ver(max_str)
+          paths = sys.argv[2:]
+          if not paths:
+              print("ERROR: no binaries provided for GLIBC version check", file=sys.stderr)
+              sys.exit(1)
+
+          pat = re.compile(r"\bGLIBC_([0-9]+(?:\.[0-9]+)*)\b")
+          failed = False
+          for path in paths:
+              if not os.path.isfile(path):
+                  print(f"ERROR: file not found: {path}", file=sys.stderr)
+                  failed = True
+                  continue
+              res = subprocess.run(["objdump", "-T", path], check=True, capture_output=True, text=True)
+              found = sorted(set(pat.findall(res.stdout)), key=parse_ver)
+              if not found:
+                  print(f"ERROR: no GLIBC_ symbol versions found in {path}", file=sys.stderr)
+                  failed = True
+                  continue
+              highest = found[-1]
+              too_new = [v for v in found if parse_ver(v) > max_ver]
+              print(f"{path}: max required GLIBC_{highest} (allowed <= GLIBC_{max_str}; tail={found[-5:]})")
+              if too_new:
+                  print(f"ERROR: {path} requires GLIBC versions newer than {max_str}: {too_new}", file=sys.stderr)
+                  failed = True
+
+          if failed:
+              sys.exit(1)
+          PY
+
+      - name: Verify shared libraries load on Ubuntu 22.04 (glibc 2.35)
+        run: |
+          python3 - <<'PY'
+          import ctypes, platform
+          print("glibc:", platform.libc_ver())
+          core = ctypes.CDLL("./core/target/release/libmumbo_core.so")
+          print("loaded libmumbo_core.so:", core)
+          voice = ctypes.CDLL("./core/target/release/libmumbo_voice.so")
+          voice.mumbo_voice_version.restype = ctypes.c_char_p
+          raw = voice.mumbo_voice_version()
+          assert raw is not None, "mumbo_voice_version() returned NULL"
+          ver = raw.decode("utf-8")
+          print(f"mumbo_voice_version() = {ver!r}")
+          assert ver == "0.1.0", f"unexpected mumbo_voice_version: {ver!r}"
+          PY
+
+      - name: Upload glibc 2.35 native libraries
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-core-glibc235
+          path: |
+            core/target/release/libmumbo_core.so
+            core/target/release/libmumbo_voice.so
+          if-no-files-found: error
+          retention-days: 1
+
+  # Build the GTK4/libadwaita GUI binary on Ubuntu 24.04 (GTK >= 4.12,
+  # libadwaita >= 1.4, glibc 2.39) while bundling the glibc 2.35 shared
+  # libraries produced by build-linux-core. (Ubuntu 22.04 ships GTK 4.6 /
+  # libadwaita 1.1, below clients/linux/Cargo.toml feature requirements;
+  # ubuntu-latest has moved to Ubuntu 26.04 / glibc 2.43.)
+  build-linux:
+    name: Build Linux Preview (x64)
+    needs: [build-linux-core]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install GTK4 and libadwaita development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev pkg-config
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -245,14 +350,11 @@ jobs:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
 
-      - name: Build mumbo-core and mumbo-voice native libraries
-        working-directory: core
-        env:
-          CC: clang
-          CXX: clang++
-        run: |
-          cargo build --release -p mumbo-core
-          cargo build --release -p mumbo-voice --features livekit
+      - name: Download glibc 2.35 native libraries
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-core-glibc235
+          path: core/target/release
 
       - name: Build mumbo-server (linux/amd64)
         working-directory: server
@@ -266,14 +368,14 @@ jobs:
 
       - name: Package Linux client or core bundle
         run: |
+          test -f core/target/release/libmumbo_core.so
+          test -f core/target/release/libmumbo_voice.so
           mkdir -p dist
           if [[ -f "clients/linux/Cargo.toml" ]]; then
-            cargo build --release --manifest-path clients/linux/Cargo.toml
+            cargo build --release --locked --manifest-path clients/linux/Cargo.toml
             mkdir -p dist/mumbo-linux-x64
             cp core/target/release/libmumbo_core.so dist/mumbo-linux-x64/
-            if [[ -f "core/target/release/libmumbo_voice.so" ]]; then
-              cp core/target/release/libmumbo_voice.so dist/mumbo-linux-x64/
-            fi
+            cp core/target/release/libmumbo_voice.so dist/mumbo-linux-x64/
             if [[ -f "core/crates/mumbo-core/include/mumbo_core.h" ]]; then
               cp core/crates/mumbo-core/include/mumbo_core.h dist/mumbo-linux-x64/
             fi
@@ -297,6 +399,43 @@ jobs:
           fi
           ls -lh dist
 
+      - name: Check packaged mumbo-linux GLIBC symbol version floor (<= 2.39)
+        env:
+          MAX_GLIBC_VERSION: "2.39"
+        run: |
+          if [[ ! -f "clients/linux/Cargo.toml" ]]; then
+            echo "clients/linux/Cargo.toml not present; skipping mumbo-linux GUI GLIBC check."
+            exit 0
+          fi
+          python3 - "$MAX_GLIBC_VERSION" clients/linux/target/release/mumbo-linux <<'PY'
+          import os, re, subprocess, sys
+
+          def parse_ver(v: str) -> tuple[int, ...]:
+              parts = [int(p) for p in v.split(".")]
+              while len(parts) > 2 and parts[-1] == 0:
+                  parts.pop()
+              return tuple(parts)
+
+          max_str = sys.argv[1]
+          max_ver = parse_ver(max_str)
+          path = sys.argv[2]
+          if not os.path.isfile(path):
+              print(f"ERROR: file not found: {path}", file=sys.stderr)
+              sys.exit(1)
+          pat = re.compile(r"\bGLIBC_([0-9]+(?:\.[0-9]+)*)\b")
+          res = subprocess.run(["objdump", "-T", path], check=True, capture_output=True, text=True)
+          found = sorted(set(pat.findall(res.stdout)), key=parse_ver)
+          if not found:
+              print(f"ERROR: no GLIBC_ symbol versions found in {path}", file=sys.stderr)
+              sys.exit(1)
+          highest = found[-1]
+          too_new = [v for v in found if parse_ver(v) > max_ver]
+          print(f"{path}: max required GLIBC_{highest} (allowed <= GLIBC_{max_str}; tail={found[-5:]})")
+          if too_new:
+              print(f"ERROR: {path} requires GLIBC versions newer than {max_str}: {too_new}", file=sys.stderr)
+              sys.exit(1)
+          PY
+
       - name: Upload Linux preview artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -316,6 +455,7 @@ jobs:
       - name: Download preview artifacts
         uses: actions/download-artifact@v8
         with:
+          pattern: rolling-*
           path: dist
           merge-multiple: true
 
