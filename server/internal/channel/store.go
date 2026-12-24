@@ -559,12 +559,20 @@ func (s *Store) Delete(id string) error {
 }
 
 // Reset removes all non-root channels and restores the default root channel.
-func (s *Store) Reset() {
+func (s *Store) Reset() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := s.channels
 	s.channels = map[string]Channel{
 		RootChannelID: defaultRootChannel(s.now()),
 	}
+	if s.persistence != nil {
+		if err := s.persistence.Save(s.listLocked()); err != nil {
+			s.channels = prev
+			return fmt.Errorf("persist channel reset: %w", err)
+		}
+	}
+	return nil
 }
 
 func cloneChannel(ch Channel) Channel {
