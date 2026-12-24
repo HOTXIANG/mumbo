@@ -1,0 +1,27 @@
+{
+  "url": "ws://localhost:7880",
+  "token": "synthetic-test-token-not-a-jwt",
+  "channel_id": "general",
+  "room_name": "mumbo-general",
+  "identity": "alice",
+  "display_name": "Alice",
+  "audio_profile": "voice",
+  "audio_preset": {
+    "profile": "voice",
+    "max_bitrate_bps": 32000,
+    "stereo": false,
+    "dtx": true,
+    "red": true,
+    "in_band_fec": true,
+    "sample_rate_hz": 48000,
+    "recommended_aec": true,
+    "recommended_ns": true,
+    "recommended_agc": true,
+    "noise_cancellation_mode": "webrtc_ns"
+  },
+  "e2ee_enabled": false,
+  "e2ee_mode": "none",
+  "expires_at": "2026-12-24T13:00:00Z",
+  "token_ttl_seconds": 3600,
+  "server_time": "2026-12-24T12:00:00Z"
+}

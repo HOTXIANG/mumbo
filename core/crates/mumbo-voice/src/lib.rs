@@ -2299,7 +2299,10 @@ impl VoiceTransport for MockVoiceTransport {
     }
 }
 
+pub mod dsp;
 pub mod ffi;
+
+pub use dsp::*;
 
 /// Optional LiveKit adapter boundary compiled only when `--features livekit` is
 /// enabled. Keeps default desktop CI builds free of WebRTC/native dependencies.

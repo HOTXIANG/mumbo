@@ -134,75 +134,21 @@ jobs:
           BIN_DIR="$(cd clients/apple && swift build -c release --show-bin-path)"
           if [[ -x "${BIN_DIR}/MumboApp" ]]; then
             APP="dist/Mumbo.app"
-            rm -rf "${APP}"
-            mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Frameworks" "${APP}/Contents/Resources"
-            cp "${BIN_DIR}/MumboApp" "${APP}/Contents/MacOS/MumboApp"
-            chmod +x "${APP}/Contents/MacOS/MumboApp"
-
-            shopt -s nullglob
-            for fw in "${BIN_DIR}"/*.framework; do
-              if [[ -d "${fw}" ]]; then
-                ditto "${fw}" "${APP}/Contents/Frameworks/$(basename "${fw}")"
-              fi
-            done
-            for bundle in "${BIN_DIR}"/*.bundle; do
-              if [[ -d "${bundle}" ]]; then
-                bundle_name="$(basename "${bundle}")"
-                ditto "${bundle}" "${APP}/Contents/Resources/${bundle_name}"
-                chmod -R u+w "${APP}/Contents/Resources/${bundle_name}"
-              fi
-            done
-            shopt -u nullglob
-
-            if ! otool -l "${APP}/Contents/MacOS/MumboApp" | awk '/cmd LC_RPATH/{f=1; next} f && $1=="path"{print $2; f=0}' | grep -Fxq '@executable_path/../Frameworks'; then
-              install_name_tool -add_rpath '@executable_path/../Frameworks' "${APP}/Contents/MacOS/MumboApp"
-            fi
-
-            cat > "${APP}/Contents/Info.plist" <<'PLIST'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleExecutable</key>
-            <string>MumboApp</string>
-            <key>CFBundleIdentifier</key>
-            <string>cn.hotxiang.mumbo.apple.preview</string>
-            <key>CFBundleName</key>
-            <string>Mumbo</string>
-            <key>CFBundlePackageType</key>
-            <string>APPL</string>
-            <key>CFBundleShortVersionString</key>
-            <string>0.1.0-preview</string>
-            <key>LSMinimumSystemVersion</key>
-            <string>14.0</string>
-            <key>NSHighResolutionCapable</key>
-            <true/>
-            <key>NSMicrophoneUsageDescription</key>
-            <string>Mumbo requires microphone access for real-time voice communication.</string>
-          </dict>
-          </plist>
-          PLIST
-
-            shopt -s nullglob
-            for fw in "${APP}/Contents/Frameworks/"*.framework; do
-              codesign --force --deep --sign - "${fw}"
-            done
-            for bundle in "${APP}/Contents/Resources/"*.bundle; do
-              if [[ -f "${bundle}/Contents/Info.plist" ]]; then
-                codesign --force --deep --sign - "${bundle}"
-              else
-                echo "Skipping standalone codesign for flat resource bundle: ${bundle}"
-              fi
-            done
-            shopt -u nullglob
-            codesign --force --deep --sign - "${APP}"
+            ./scripts/package-macos-dmg.sh \
+              --mode app-only \
+              --single-arch \
+              --bin-dir "${BIN_DIR}" \
+              --output-dir dist \
+              --bundle-id cn.hotxiang.mumbo.apple.preview \
+              --version 0.1.0-preview \
+              --ad-hoc
 
             test -d "${APP}/Contents/Frameworks/RustLiveKitFFI.framework"
             test -d "${APP}/Contents/Frameworks/LiveKitWebRTC.framework"
             test -d "${APP}/Contents/Resources/MumboApple_MumboUI.bundle"
             test -d "${APP}/Contents/Resources/LiveKit_LiveKit.bundle"
             otool -l "${APP}/Contents/MacOS/MumboApp" | awk '/cmd LC_RPATH/{f=1; next} f && $1=="path"{print $2; f=0}' | grep -Fxq '@executable_path/../Frameworks'
-            codesign --verify --deep --strict --verbose=2 "${APP}"
+            codesign --verify --strict --verbose=2 "${APP}"
 
             smoke_log="$(mktemp)"
             smoke_rc=0
