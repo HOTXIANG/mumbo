@@ -1,5 +1,5 @@
 name: Feature Request
-description: Propose a new capability or enhancement for Mumbo.
+description: Propose a new capability or enhancement for Mumbo (cold-start executable spec).
 labels: ["enhancement"]
 body:
   - type: dropdown
@@ -20,10 +20,36 @@ body:
   - type: textarea
     id: problem
     attributes:
-      label: Problem / Motivation
-      description: What user or developer problem does this solve?
+      label: Background & Goal
+      description: What user or developer problem does this solve, and what is the desired outcome?
     validations:
       required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope & Code Entrypoints
+      description: Exact files, directories, APIs, or symbols expected to change.
+      placeholder: |
+        - `protocol/openapi.yaml`
+        - `server/internal/...`
+    validations:
+      required: true
+  - type: textarea
+    id: non_goals
+    attributes:
+      label: Non-Goals
+      description: Explicitly list what is out of scope and must not be changed.
+      placeholder: |
+        - Do not change unrelated client UI modules.
+    validations:
+      required: true
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Design Constraints & Dependencies
+      placeholder: |
+        - Depends on: None
+        - Related ADR: docs/adr/...
   - type: textarea
     id: proposal
     attributes:
@@ -32,11 +58,6 @@ body:
     validations:
       required: true
   - type: textarea
-    id: alternatives
-    attributes:
-      label: Alternatives Considered
-      description: Any other approaches considered and why you prefer this one.
-  - type: textarea
     id: acceptance
     attributes:
       label: Acceptance Criteria
@@ -44,3 +65,15 @@ body:
         - [ ] API updated in protocol/openapi.yaml (if applicable)
         - [ ] Unit/integration tests added
         - [ ] Docs updated
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification Commands
+      description: Copy-pasteable commands that verify this feature.
+      render: shell
+      placeholder: |
+        make test-server
+    validations:
+      required: true

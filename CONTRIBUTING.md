@@ -1,6 +1,16 @@
 # Contributing to Mumbo
 
-Thank you for contributing to Mumbo! Please read this guide before opening an issue or pull request.
+Thank you for contributing to Mumbo! Please read this guide and [`docs/DEVELOPMENT_RULES.md`](docs/DEVELOPMENT_RULES.md) before opening an issue or pull request.
+
+## Mandatory Development Workflow
+
+All human contributors and automated agents **MUST** follow [`docs/DEVELOPMENT_RULES.md`](docs/DEVELOPMENT_RULES.md):
+
+1. **Pre-Read:** Read [`AGENTS.md`](AGENTS.md), [`docs/DEVELOPMENT_RULES.md`](docs/DEVELOPMENT_RULES.md), and untracked `AGENTS.local.md` (if present; never commit it).
+2. **Issue-First & Zero-Context Executable:** Open a self-contained Issue (`scripts/agent-flow.sh issue-create` or `.github/ISSUE_TEMPLATE/agent_task.yml`) with Background & Goal, Scope & Code Entrypoints, Non-Goals, Dependencies, Acceptance Criteria checkboxes, and Verification Commands.
+3. **Claim & Isolate:** Run `scripts/agent-flow.sh claim <id> --agent <name>` to claim the Issue and work inside an isolated git worktree branched from `origin/main`. Never commit, push, or force-push directly to `main`.
+4. **PR Governance & CI-Gated Auto-Merge:** Submit via `scripts/agent-flow.sh pr-submit` (Conventional Commit title, `Closes #<id>` / `Part of #<id>`, concrete verification evidence). Same-repo non-draft PRs auto-merge (squash) once `Repo Hygiene & YAML Validation` and `CI Gate` pass, unless labeled `do-not-merge` or `status:blocked`.
+5. **Contract Sync & Security:** Keep `protocol/`, `server/`, `core/`, and affected clients synchronized; never commit secrets, local-only files, or build artifacts.
 
 ## Branch Naming
 
@@ -31,16 +41,17 @@ Examples:
 
 ## Pull Request Workflow & Review Checklist
 
-1. Link an existing Issue (`Closes #<id>` or `Part of #<id>`).
-2. Keep PRs focused on a single concern/module when possible.
-3. Update `protocol/openapi.yaml` in the same PR as any API change in `server/`, and keep `clients/apple` and `core/` models aligned.
-4. Ensure relevant CI checks pass (repo hygiene, server, apple, desktop, android, web).
-5. Fill out `.github/PULL_REQUEST_TEMPLATE.md` including concrete verification commands and results.
+1. Create a self-contained Issue first (`status:ready`) and link it (`Closes #<id>` or `Part of #<id>`).
+2. Use `scripts/agent-flow.sh claim <id> --agent <name>` so parallel agents never collide on the same Issue or branch.
+3. Keep PRs focused on a single concern/module when possible.
+4. Update `protocol/openapi.yaml` (and `protocol/mcp.yaml` when applicable) in the same PR as any API change in `server/`, and keep `clients/apple` and `core/` models aligned.
+5. Fill out `.github/PULL_REQUEST_TEMPLATE.md` including concrete verification commands and results (placeholder comments fail `pr-governance`).
+6. Same-repo non-draft PRs enable GitHub squash auto-merge automatically and merge as soon as `Repo Hygiene & YAML Validation` and `CI Gate` pass (add `do-not-merge` or `status:blocked` to opt out).
 
 ### Reviewer Checklist
 
-- Scope matches the linked Issue; no unrelated edits or stray binaries.
-- API/model contracts remain consistent across `protocol/openapi.yaml`, `server/`, `core/`, and clients.
+- Scope matches the linked Issue; no unrelated edits, stray binaries, or `*.local.md` files.
+- API/model contracts remain consistent across `protocol/openapi.yaml`, `protocol/mcp.yaml`, `server/`, `core/`, and clients.
 - No secrets, API keys (other than the standard local dev pair `devkey`/`secret` in dev configs), or personal paths committed.
 - Tests cover the changed behavior and pass cleanly.
 - Docs and ADRs updated if architecture, configuration, or public contracts change.
@@ -49,11 +60,12 @@ Examples:
 
 | Category | Labels |
 | --- | --- |
+| Workflow Status | `status:ready`, `status:needs-spec`, `status:in-progress`, `status:blocked`, `do-not-merge` |
 | Area | `area:server`, `area:apple`, `area:android`, `area:windows`, `area:linux`, `area:web`, `area:livekit`, `area:protocol`, `area:ci` |
 | Type | `type:migration` (plus standard `bug`, `enhancement`, `documentation`) |
 | Priority | `prio:p0` (blocker/outage), `prio:p1` (milestone critical), `prio:p2` (nice-to-have / backlog) |
 
-Use the YAML Issue forms under `.github/ISSUE_TEMPLATE/` so bugs, features, and platform tasks capture the required context.
+Use the YAML Issue forms under `.github/ISSUE_TEMPLATE/` (start with `agent_task.yml`) so bugs, features, and platform tasks remain cold-start executable.
 
 ## Native Client SDK Guidelines
 

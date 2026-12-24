@@ -40,6 +40,24 @@ body:
     validations:
       required: true
   - type: textarea
+    id: entrypoints
+    attributes:
+      label: Suspected Code Entrypoints
+      description: Files, directories, or endpoints likely involved (if known).
+      placeholder: |
+        - `server/internal/api/router.go`
+    validations:
+      required: true
+  - type: textarea
+    id: non_goals
+    attributes:
+      label: Non-Goals
+      description: Related areas that should NOT be refactored while fixing this bug.
+      placeholder: |
+        - Do not refactor unrelated modules.
+    validations:
+      required: true
+  - type: textarea
     id: environment
     attributes:
       label: Environment
@@ -47,6 +65,25 @@ body:
         - OS / version:
         - Commit SHA / release tag:
         - Go / Rust / Swift / Node / LiveKit version:
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      placeholder: |
+        - [ ] Root cause fixed without regressions.
+        - [ ] Regression test added covering the reproduction steps.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification Commands
+      description: Exact command(s) confirming the bug is fixed.
+      render: shell
+      placeholder: |
+        cd server && go test -race ./...
     validations:
       required: true
   - type: textarea

@@ -25,11 +25,15 @@ jobs:
             README.md
             CONTRIBUTING.md
             AGENTS.md
+            CLAUDE.md
             CODE_OF_CONDUCT.md
             SECURITY.md
             .editorconfig
             .gitignore
             Makefile
+            .github/copilot-instructions.md
+            .github/ISSUE_TEMPLATE/agent_task.yml
+            docs/DEVELOPMENT_RULES.md
             docs/ARCHITECTURE.md
             docs/ROADMAP.md
             docs/LOCAL_DEV.md
@@ -40,6 +44,9 @@ jobs:
             deploy/livekit.dev.yaml
             deploy/docker-compose.dev.yml
             scripts/dev-livekit.sh
+            scripts/agent-flow.sh
+            scripts/validate_governance.py
+            scripts/test_governance.py
           )
           missing=0
           for f in "${required[@]}"; do
@@ -83,12 +90,18 @@ jobs:
 
       - name: Validate shell scripts
         run: |
-          test -x scripts/dev-livekit.sh
-          bash -n scripts/dev-livekit.sh
+          for f in scripts/*.sh; do
+            echo "Checking $f"
+            test -x "$f"
+            bash -n "$f"
+          done
+
+      - name: Run governance unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
       - name: Check for forbidden tracked files
         run: |
-          bad=$(git ls-files | grep -E '(^|/)\.DS_Store$|(^|/)\.env(\.[^e]|$)' || true)
+          bad=$(git ls-files | grep -E '(^|/)\.DS_Store$|(^|/)\.env(\.[^e]|$)|(^|/)AGENTS\.local\.md$|(^|/)[^/]+\.local\.md$' || true)
           if [[ -n "$bad" ]]; then
             echo "::error::Forbidden files tracked in git:"
             echo "$bad"
