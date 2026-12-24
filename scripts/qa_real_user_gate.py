@@ -589,13 +589,24 @@ def evaluate_glibc_version(
     return GateResult("Linux Runtime Compat", "Tier B", "PASS", detail)
 
 
-def _cstr(buf: bytes, off: int) -> str:
-    end = buf.index(b"\x00", off)
+def _cstr(buf: bytes, off: int) -> str | None:
+    if off < 0 or off >= len(buf):
+        return None
+    end = buf.find(b"\x00", off)
+    if end == -1:
+        return None
     return buf[off:end].decode("utf-8", errors="replace")
 
 
+_GLIBC_VERSION_RE = re.compile(r"^GLIBC_[0-9]+(?:\.[0-9]+)*$")
+
+
 def extract_glibc_symbol_versions_from_elf_bytes(data: bytes) -> tuple[list[str], list[str]] | None:
-    """Parse ELF64 little-endian .gnu.version_r + .dynsym/.gnu.version into (required, weak)."""
+    """Parse ELF64 little-endian .gnu.version_r + .dynsym/.gnu.version into (required, weak).
+
+    Returns None on malformed, truncated, or incomplete ELF64 tables so callers
+    can fail closed rather than misclassifying a required symbol as weak.
+    """
     if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
         return None
     e_shoff = struct.unpack_from("<Q", data, 40)[0]
@@ -608,60 +619,87 @@ def extract_glibc_symbol_versions_from_elf_bytes(data: bytes) -> tuple[list[str]
     def shdr(i: int) -> tuple[int, ...]:
         return struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * e_shentsize)
 
-    shstr = shdr(e_shstrndx)
-    shstr_data = data[shstr[4]:shstr[4] + shstr[5]]
+    def sec_slice(s: tuple[int, ...]) -> bytes | None:
+        sh_offset, sh_size = s[4], s[5]
+        if sh_offset + sh_size > len(data):
+            return None
+        return data[sh_offset:sh_offset + sh_size]
+
+    shstr_data = sec_slice(shdr(e_shstrndx))
+    if shstr_data is None:
+        return None
+
     secs: dict[str, tuple[int, ...]] = {}
     for i in range(e_shnum):
         s = shdr(i)
-        secs[_cstr(shstr_data, s[0])] = s
+        name = _cstr(shstr_data, s[0])
+        if name is None:
+            return None
+        secs[name] = s
 
     if ".dynstr" not in secs or ".gnu.version_r" not in secs:
         return None
+    if ".dynsym" not in secs or ".gnu.version" not in secs:
+        return None
 
-    dynstr_s = secs[".dynstr"]
-    dynstr = data[dynstr_s[4]:dynstr_s[4] + dynstr_s[5]]
-    verneed_s = secs[".gnu.version_r"]
+    dynstr = sec_slice(secs[".dynstr"])
+    verneed_data = sec_slice(secs[".gnu.version_r"])
+    dynsym_s = secs[".dynsym"]
+    dynsym_data = sec_slice(dynsym_s)
+    ver_data = sec_slice(secs[".gnu.version"])
+    if dynstr is None or verneed_data is None or dynsym_data is None or ver_data is None:
+        return None
+
     ver_info: dict[int, tuple[str, int]] = {}
-    pos = verneed_s[4]
-    verneed_end = verneed_s[4] + verneed_s[5]
-    for _ in range(verneed_s[7]):
-        if pos + 16 > verneed_end:
+    required: set[str] = set()
+    weak: set[str] = set()
+    pos = 0
+    verneed_len = len(verneed_data)
+    for _ in range(secs[".gnu.version_r"][7]):
+        if pos + 16 > verneed_len:
             return None
-        _, vn_cnt, _, vn_aux, vn_next = struct.unpack_from("<HHIII", data, pos)
+        _, vn_cnt, _, vn_aux, vn_next = struct.unpack_from("<HHIII", verneed_data, pos)
         apos = pos + vn_aux
         for _ in range(vn_cnt):
-            if apos + 16 > verneed_end:
+            if apos + 16 > verneed_len:
                 return None
-            _, vna_flags, vna_other, vna_name, vna_next = struct.unpack_from("<IHHII", data, apos)
+            _, vna_flags, vna_other, vna_name, vna_next = struct.unpack_from("<IHHII", verneed_data, apos)
             vname = _cstr(dynstr, vna_name)
-            if vname.startswith("GLIBC_"):
+            if vname is None:
+                return None
+            if _GLIBC_VERSION_RE.match(vname):
                 ver_info[vna_other] = (vname, vna_flags)
+                if vna_flags & _VER_FLG_WEAK:
+                    weak.add(vname)
+                else:
+                    required.add(vname)
             if vna_next == 0:
                 break
+            if apos + vna_next > verneed_len:
+                return None
             apos += vna_next
         if vn_next == 0:
             break
+        if pos + vn_next > verneed_len:
+            return None
         pos += vn_next
 
-    required: set[str] = {v for v, f in ver_info.values() if not (f & _VER_FLG_WEAK)}
-    weak: set[str] = {v for v, f in ver_info.values() if (f & _VER_FLG_WEAK)}
+    entsize = dynsym_s[9]
+    if entsize < 24 or len(dynsym_data) % entsize != 0 or len(ver_data) % 2 != 0:
+        return None
+    n_syms = len(dynsym_data) // entsize
+    if n_syms != len(ver_data) // 2:
+        return None
+    for i in range(n_syms):
+        _, st_info, _, st_shndx, _, _ = struct.unpack_from("<IBBHQQ", dynsym_data, i * entsize)
+        vidx = struct.unpack_from("<H", ver_data, i * 2)[0] & 0x7FFF
+        if st_shndx == 0 and vidx in ver_info:
+            vname, _ = ver_info[vidx]
+            if (st_info >> 4) != _STB_WEAK:
+                required.add(vname)
 
-    if ".dynsym" in secs and ".gnu.version" in secs:
-        dynsym_s = secs[".dynsym"]
-        ver_s = secs[".gnu.version"]
-        dynsym_data = data[dynsym_s[4]:dynsym_s[4] + dynsym_s[5]]
-        ver_data = data[ver_s[4]:ver_s[4] + ver_s[5]]
-        entsize = dynsym_s[9] or 24
-        count = min(len(dynsym_data) // entsize, len(ver_data) // 2)
-        for i in range(count):
-            _, st_info, _, st_shndx, _, _ = struct.unpack_from("<IBBHQQ", dynsym_data, i * entsize)
-            vidx = struct.unpack_from("<H", ver_data, i * 2)[0] & 0x7FFF
-            if st_shndx == 0 and vidx in ver_info:
-                vname, _ = ver_info[vidx]
-                if (st_info >> 4) != _STB_WEAK:
-                    required.add(vname)
-                    weak.discard(vname)
-
+    # Any version referenced by at least one non-weak Vernaux or symbol is required.
+    weak -= required
     return sorted(required, key=_glibc_tuple), sorted(weak, key=_glibc_tuple)
 
 
@@ -700,7 +738,11 @@ def parse_readelf_glibc_versions(stdout: str) -> tuple[list[str], list[str]]:
 
 
 def extract_glibc_symbol_versions(path: pathlib.Path) -> tuple[list[str], list[str]]:
-    """Return (required_versions, weak_versions) for an ELF binary."""
+    """Return (required_versions, weak_versions) for an ELF binary.
+
+    When the primary ELF64 parser cannot verify both VER_FLG_WEAK and STB_WEAK,
+    fallbacks fail closed by classifying all discovered versions as required.
+    """
     parsed = extract_glibc_symbol_versions_from_elf_bytes(path.read_bytes())
     if parsed is not None:
         return parsed
@@ -714,12 +756,14 @@ def extract_glibc_symbol_versions(path: pathlib.Path) -> tuple[list[str], list[s
             continue
         if res.returncode == 0 and res.stdout:
             req, weak = parser(res.stdout)
-            if req or weak:
-                return req, weak
+            combined = sorted(set(req) | set(weak), key=_glibc_tuple)
+            if combined:
+                return combined, []
     return extract_glibc_versions_pure_python(path), []
 
 
 def extract_glibc_versions_with_tools(path: pathlib.Path) -> list[str] | None:
+    """Return all GLIBC versions discovered via readelf/objdump conservatively."""
     for cmd, parser in (
         (["readelf", "-V", str(path)], parse_readelf_glibc_versions),
         (["objdump", "-T", str(path)], parse_objdump_glibc_versions),
@@ -729,8 +773,8 @@ def extract_glibc_versions_with_tools(path: pathlib.Path) -> list[str] | None:
         except FileNotFoundError:
             continue
         if res.returncode == 0 and res.stdout:
-            req, _weak = parser(res.stdout)
-            return req
+            req, weak = parser(res.stdout)
+            return sorted(set(req) | set(weak), key=_glibc_tuple)
     return None
 
 

@@ -241,66 +241,15 @@ jobs:
         env:
           MAX_GLIBC_VERSION: "2.35"
         run: |
-          python3 - "$MAX_GLIBC_VERSION" \
+          python3 -B - "$MAX_GLIBC_VERSION" \
             core/target/release/libmumbo_core.so \
             core/target/release/libmumbo_voice.so <<'PY'
-          import os, struct, sys
-
-          def parse_ver(v: str) -> tuple[int, ...]:
-              parts = [int(p) for p in v.removeprefix("GLIBC_").split(".")]
-              while len(parts) > 2 and parts[-1] == 0:
-                  parts.pop()
-              return tuple(parts)
-
-          def inspect_elf_glibc(path: str) -> tuple[list[str], list[str]]:
-              data = open(path, "rb").read()
-              assert data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1, f"{path}: expected ELF64 LE"
-              e_shoff = struct.unpack_from("<Q", data, 40)[0]
-              e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
-              def shdr(i: int) -> tuple[int, ...]:
-                  return struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * e_shentsize)
-              shstr = shdr(e_shstrndx)
-              shstr_data = data[shstr[4]:shstr[4] + shstr[5]]
-              def cstr(buf: bytes, off: int) -> str:
-                  return buf[off:buf.index(b"\x00", off)].decode("utf-8", "replace")
-              secs = {cstr(shstr_data, shdr(i)[0]): shdr(i) for i in range(e_shnum)}
-              dynstr = data[secs[".dynstr"][4]:secs[".dynstr"][4] + secs[".dynstr"][5]]
-              verneed_s = secs[".gnu.version_r"]
-              ver_info: dict[int, tuple[str, int]] = {}
-              pos = verneed_s[4]
-              for _ in range(verneed_s[7]):
-                  _, vn_cnt, _, vn_aux, vn_next = struct.unpack_from("<HHIII", data, pos)
-                  apos = pos + vn_aux
-                  for _ in range(vn_cnt):
-                      _, vna_flags, vna_other, vna_name, vna_next = struct.unpack_from("<IHHII", data, apos)
-                      vname = cstr(dynstr, vna_name)
-                      if vname.startswith("GLIBC_"):
-                          ver_info[vna_other] = (vname, vna_flags)
-                      if vna_next == 0:
-                          break
-                      apos += vna_next
-                  if vn_next == 0:
-                      break
-                  pos += vn_next
-              required: set[str] = {v for v, f in ver_info.values() if not (f & 0x2)}
-              weak: set[str] = {v for v, f in ver_info.values() if (f & 0x2)}
-              dynsym_s = secs[".dynsym"]
-              ver_s = secs[".gnu.version"]
-              dynsym_data = data[dynsym_s[4]:dynsym_s[4] + dynsym_s[5]]
-              ver_data = data[ver_s[4]:ver_s[4] + ver_s[5]]
-              entsize = dynsym_s[9]
-              for i in range(len(dynsym_data) // entsize):
-                  _, st_info, _, st_shndx, _, _ = struct.unpack_from("<IBBHQQ", dynsym_data, i * entsize)
-                  vidx = struct.unpack_from("<H", ver_data, i * 2)[0] & 0x7FFF
-                  if st_shndx == 0 and vidx in ver_info:
-                      vname, _ = ver_info[vidx]
-                      if (st_info >> 4) != 2:  # not STB_WEAK -> treat as required
-                          required.add(vname)
-                          weak.discard(vname)
-              return sorted(required, key=parse_ver), sorted(weak, key=parse_ver)
+          import os, pathlib, sys
+          sys.path.insert(0, "scripts")
+          from qa_real_user_gate import _glibc_tuple, extract_glibc_symbol_versions_from_elf_bytes
 
           max_str = sys.argv[1]
-          max_ver = parse_ver(max_str)
+          max_ver = _glibc_tuple(max_str)
           paths = sys.argv[2:]
           if not paths:
               print("ERROR: no binaries provided for GLIBC version check", file=sys.stderr)
@@ -312,7 +261,12 @@ jobs:
                   print(f"ERROR: file not found: {path}", file=sys.stderr)
                   failed = True
                   continue
-              required, weak = inspect_elf_glibc(path)
+              parsed = extract_glibc_symbol_versions_from_elf_bytes(pathlib.Path(path).read_bytes())
+              if parsed is None:
+                  print(f"ERROR: failed to parse ELF64 symbol version tables in {path}", file=sys.stderr)
+                  failed = True
+                  continue
+              required, weak = parsed
               if not required and not weak:
                   print(f"ERROR: no GLIBC_ symbol versions found in {path}", file=sys.stderr)
                   failed = True
@@ -320,8 +274,8 @@ jobs:
               req_max = required[-1] if required else "none"
               weak_max = weak[-1] if weak else "none"
               print(f"{path}: required max {req_max} (tail={required[-5:]}), weak max {weak_max} (tail={weak[-5:]}); allowed <= GLIBC_{max_str}")
-              too_new_req = [v for v in required if parse_ver(v) > max_ver]
-              too_new_weak = [v for v in weak if parse_ver(v) > max_ver]
+              too_new_req = [v for v in required if _glibc_tuple(v) > max_ver]
+              too_new_weak = [v for v in weak if _glibc_tuple(v) > max_ver]
               if too_new_req or too_new_weak:
                   print(
                       f"ERROR: {path} exceeds GLIBC_{max_str} (required={too_new_req}, weak={too_new_weak})",
@@ -451,71 +405,24 @@ jobs:
             echo "clients/linux/Cargo.toml not present; skipping mumbo-linux GUI GLIBC check."
             exit 0
           fi
-          python3 - "$MAX_REQUIRED_GLIBC_VERSION" "$MAX_WEAK_GLIBC_VERSION" clients/linux/target/release/mumbo-linux <<'PY'
-          import os, struct, sys
-
-          def parse_ver(v: str) -> tuple[int, ...]:
-              parts = [int(p) for p in v.removeprefix("GLIBC_").split(".")]
-              while len(parts) > 2 and parts[-1] == 0:
-                  parts.pop()
-              return tuple(parts)
-
-          def inspect_elf_glibc(path: str) -> tuple[list[str], list[str]]:
-              data = open(path, "rb").read()
-              assert data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1, f"{path}: expected ELF64 LE"
-              e_shoff = struct.unpack_from("<Q", data, 40)[0]
-              e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
-              def shdr(i: int) -> tuple[int, ...]:
-                  return struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * e_shentsize)
-              shstr = shdr(e_shstrndx)
-              shstr_data = data[shstr[4]:shstr[4] + shstr[5]]
-              def cstr(buf: bytes, off: int) -> str:
-                  return buf[off:buf.index(b"\x00", off)].decode("utf-8", "replace")
-              secs = {cstr(shstr_data, shdr(i)[0]): shdr(i) for i in range(e_shnum)}
-              dynstr = data[secs[".dynstr"][4]:secs[".dynstr"][4] + secs[".dynstr"][5]]
-              verneed_s = secs[".gnu.version_r"]
-              ver_info: dict[int, tuple[str, int]] = {}
-              pos = verneed_s[4]
-              for _ in range(verneed_s[7]):
-                  _, vn_cnt, _, vn_aux, vn_next = struct.unpack_from("<HHIII", data, pos)
-                  apos = pos + vn_aux
-                  for _ in range(vn_cnt):
-                      _, vna_flags, vna_other, vna_name, vna_next = struct.unpack_from("<IHHII", data, apos)
-                      vname = cstr(dynstr, vna_name)
-                      if vname.startswith("GLIBC_"):
-                          ver_info[vna_other] = (vname, vna_flags)
-                      if vna_next == 0:
-                          break
-                      apos += vna_next
-                  if vn_next == 0:
-                      break
-                  pos += vn_next
-              required: set[str] = {v for v, f in ver_info.values() if not (f & 0x2)}
-              weak: set[str] = {v for v, f in ver_info.values() if (f & 0x2)}
-              dynsym_s = secs[".dynsym"]
-              ver_s = secs[".gnu.version"]
-              dynsym_data = data[dynsym_s[4]:dynsym_s[4] + dynsym_s[5]]
-              ver_data = data[ver_s[4]:ver_s[4] + ver_s[5]]
-              entsize = dynsym_s[9]
-              for i in range(len(dynsym_data) // entsize):
-                  _, st_info, _, st_shndx, _, _ = struct.unpack_from("<IBBHQQ", dynsym_data, i * entsize)
-                  vidx = struct.unpack_from("<H", ver_data, i * 2)[0] & 0x7FFF
-                  if st_shndx == 0 and vidx in ver_info:
-                      vname, _ = ver_info[vidx]
-                      if (st_info >> 4) != 2:  # not STB_WEAK -> treat as required
-                          required.add(vname)
-                          weak.discard(vname)
-              return sorted(required, key=parse_ver), sorted(weak, key=parse_ver)
+          python3 -B - "$MAX_REQUIRED_GLIBC_VERSION" "$MAX_WEAK_GLIBC_VERSION" clients/linux/target/release/mumbo-linux <<'PY'
+          import os, pathlib, sys
+          sys.path.insert(0, "scripts")
+          from qa_real_user_gate import _glibc_tuple, extract_glibc_symbol_versions_from_elf_bytes
 
           max_req_str = sys.argv[1]
           max_weak_str = sys.argv[2]
-          max_req = parse_ver(max_req_str)
-          max_weak = parse_ver(max_weak_str)
+          max_req = _glibc_tuple(max_req_str)
+          max_weak = _glibc_tuple(max_weak_str)
           path = sys.argv[3]
           if not os.path.isfile(path):
               print(f"ERROR: file not found: {path}", file=sys.stderr)
               sys.exit(1)
-          required, weak = inspect_elf_glibc(path)
+          parsed = extract_glibc_symbol_versions_from_elf_bytes(pathlib.Path(path).read_bytes())
+          if parsed is None:
+              print(f"ERROR: failed to parse ELF64 symbol version tables in {path}", file=sys.stderr)
+              sys.exit(1)
+          required, weak = parsed
           if not required and not weak:
               print(f"ERROR: no GLIBC_ symbol versions found in {path}", file=sys.stderr)
               sys.exit(1)
@@ -525,8 +432,8 @@ jobs:
               f"{path}: required max {req_max} (allowed <= GLIBC_{max_req_str}; tail={required[-5:]}), "
               f"weak max {weak_max} (allowed <= GLIBC_{max_weak_str}; tail={weak[-5:]})"
           )
-          too_new_req = [v for v in required if parse_ver(v) > max_req]
-          too_new_weak = [v for v in weak if parse_ver(v) > max_weak]
+          too_new_req = [v for v in required if _glibc_tuple(v) > max_req]
+          too_new_weak = [v for v in weak if _glibc_tuple(v) > max_weak]
           if too_new_req:
               print(f"ERROR: {path} requires GLIBC versions newer than {max_req_str}: {too_new_req}", file=sys.stderr)
               sys.exit(1)
