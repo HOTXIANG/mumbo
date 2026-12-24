@@ -1074,12 +1074,22 @@ public final class MumboAttachmentCache: @unchecked Sendable {
             .appendingPathComponent("mumbo-attachment-previews", isDirectory: true)
     }
 
-    public static func cacheKey(id: String, variant: MumboAttachmentVariant) -> String {
-        "\(id)|\(variant.rawValue)"
+    public static func cacheKey(
+        id: String,
+        variant: MumboAttachmentVariant,
+        serverKey: String = "",
+        identity: String = ""
+    ) -> String {
+        "\(serverKey)|\(identity)|\(id)|\(variant.rawValue)"
     }
 
-    public func get(id: String, variant: MumboAttachmentVariant) -> (data: Data, mimeType: String, eTag: String?)? {
-        let key = Self.cacheKey(id: id, variant: variant)
+    public func get(
+        id: String,
+        variant: MumboAttachmentVariant,
+        serverKey: String = "",
+        identity: String = ""
+    ) -> (data: Data, mimeType: String, eTag: String?)? {
+        let key = Self.cacheKey(id: id, variant: variant, serverKey: serverKey, identity: identity)
         lock.lock()
         defer { lock.unlock() }
         guard var entry = entries[key] else { return nil }
@@ -1089,9 +1099,17 @@ public final class MumboAttachmentCache: @unchecked Sendable {
         return (entry.data, entry.mimeType, entry.eTag)
     }
 
-    public func set(id: String, variant: MumboAttachmentVariant, data: Data, mimeType: String, eTag: String? = nil) {
+    public func set(
+        id: String,
+        variant: MumboAttachmentVariant,
+        data: Data,
+        mimeType: String,
+        eTag: String? = nil,
+        serverKey: String = "",
+        identity: String = ""
+    ) {
         guard data.count <= maxTotalBytes else { return }
-        let key = Self.cacheKey(id: id, variant: variant)
+        let key = Self.cacheKey(id: id, variant: variant, serverKey: serverKey, identity: identity)
         lock.lock()
         defer { lock.unlock() }
         if let existing = entries.removeValue(forKey: key) {
@@ -2557,7 +2575,7 @@ public enum MumboRestrictedMarkdown {
 
     private static let autoLinkRegex: NSRegularExpression? = {
         try? NSRegularExpression(
-            pattern: #"(?i)(?<![A-Za-z0-9+.\-])((?:https?|mumbo)://[^\s<>"]+|mailto:[^\s<>"]+)"#,
+            pattern: #"(?i)(?<![A-Za-z0-9+.\-:])((?:https?|mumbo)://[^\s<>"]+|mailto:[^\s<>"]+)"#,
             options: []
         )
     }()

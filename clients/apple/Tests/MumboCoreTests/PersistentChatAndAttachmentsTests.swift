@@ -452,4 +452,82 @@ final class PersistentChatAndAttachmentsTests: XCTestCase {
         XCTAssertEqual(g1.messages.map(\.body), ["a", "b"])
         XCTAssertEqual(g2.messages.map(\.body), ["c"])
     }
+
+    // MARK: - Same-server identity switch isolation
+
+    func testSameServerIdentitySwitchClearsMessagesCacheAndToken() async throws {
+        let (store, suite) = makeStore()
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        await connectAndJoin(store: store, token: "alice-jwt")
+        Issue325MockURLProtocol.handler = { req, body in
+            let path = req.url?.path ?? ""
+            if req.httpMethod == "POST", path.hasSuffix("/api/v1/direct-messages/bob") {
+                let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+                let clientID = (obj?["client_msg_id"] as? String) ?? ""
+                let json = """
+                {"message":{"id":"pm-alice","seq":1,"client_msg_id":"\(clientID)","scope":"direct","sender_identity":"alice","sender_display_name":"Alice","recipient_identity":"bob","body":"alice private","format":"plain","created_at":"2026-12-25T00:00:00Z"},"deduplicated":false}
+                """
+                return (self.httpResponse(url: req.url!, status: 201), Data(json.utf8))
+            }
+            if req.httpMethod == "GET", path.hasSuffix("/api/v1/attachments/att-private") {
+                return (
+                    self.httpResponse(
+                        url: req.url!,
+                        status: 200,
+                        headers: ["Content-Type": "image/jpeg", "ETag": "\"etag-alice\""]
+                    ),
+                    Data([0xFF, 0xD8, 0x01, 0xD9])
+                )
+            }
+            if path.hasSuffix("/api/v1/server") {
+                let json = #"{"name":"Test","version":"0.1.0","protocol_version":"1","livekit_url":"ws://localhost:7880","root_channel_id":"root","channel_count":2}"#
+                return (self.httpResponse(url: req.url!, status: 200), Data(json.utf8))
+            }
+            if path.hasSuffix("/api/v1/channels") {
+                let json = #"{"channels":[{"id":"root","parent_id":null,"name":"Root","description":"","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-25T00:00:00Z"}]}"#
+                return (self.httpResponse(url: req.url!, status: 200), Data(json.utf8))
+            }
+            if path.hasSuffix("/api/v1/presence") {
+                return (self.httpResponse(url: req.url!, status: 200), Data(#"{"participants":[]}"#.utf8))
+            }
+            if path.hasSuffix("/api/v1/events") {
+                return (self.httpResponse(url: req.url!, status: 404), Data(#"{"error":{"code":"not_found","message":"no sse"}}"#.utf8))
+            }
+            return (self.httpResponse(url: req.url!, status: 403), Data(#"{"error":{"code":"forbidden","message":"denied"}}"#.utf8))
+        }
+
+        _ = await store.sendDirectMessage(to: "bob", displayName: "Bob", body: "alice private")
+        let aliceBytes = try await store.loadAttachmentData(id: "att-private", variant: .thumb)
+        XCTAssertEqual(aliceBytes, Data([0xFF, 0xD8, 0x01, 0xD9]))
+        XCTAssertEqual(store.directMessages(for: "bob").count, 1)
+        XCTAssertGreaterThan(store.attachmentCache.cachedByteCount(), 0)
+
+        // Switch directly to a different identity on the SAME server without disconnecting first.
+        let charlie = MumboServerBookmark(name: "Test", baseURLString: baseURL.absoluteString, identity: "charlie", displayName: "Charlie")
+        await store.connect(to: charlie, autoJoinRoot: false)
+
+        XCTAssertTrue(store.directMessagesByPeer.isEmpty)
+        XCTAssertTrue(store.chatMessagesByChannel.isEmpty)
+        XCTAssertEqual(store.totalUnreadCount, 0)
+        XCTAssertEqual(store.attachmentCache.cachedByteCount(), 0)
+
+        // Without joining as charlie (no active join token), cached attachment MUST fail closed.
+        do {
+            _ = try await store.loadAttachmentData(id: "att-private", variant: .thumb)
+            XCTFail("Expected 401 unauthorized when no active join token is present")
+        } catch let MumboAPIError.httpError(code, _, _) {
+            XCTAssertEqual(code, 401)
+        }
+    }
+
+    func testAutoLinkRejectsPrefixedDangerousSchemeURL() {
+        let input = "Bad javascript:https://evil.example and good https://ok.example"
+        let runs = MumboRestrictedMarkdown.parseInlineWithAutoLinks(input)
+        let links = runs.compactMap { run -> URL? in
+            if case let .link(_, url) = run { return url }
+            return nil
+        }
+        XCTAssertEqual(links.map(\.absoluteString), ["https://ok.example"])
+    }
 }

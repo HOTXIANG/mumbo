@@ -421,9 +421,13 @@ public struct MumboAPIClient: Sendable {
             .replacingOccurrences(of: "\"", with: "_")
             .replacingOccurrences(of: "\r", with: "")
             .replacingOccurrences(of: "\n", with: "")
+        let safeMIMEType = mimeType
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         body.append(Data("--\(boundary)\r\n".utf8))
         body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeFilename)\"\r\n".utf8))
-        body.append(Data("Content-Type: \(mimeType)\r\n\r\n".utf8))
+        body.append(Data("Content-Type: \(safeMIMEType)\r\n\r\n".utf8))
         body.append(data)
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
 
@@ -467,7 +471,9 @@ public struct MumboAPIClient: Sendable {
                 message: "valid bearer join token is required"
             )
         }
-        let encodedID = trimmedID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? trimmedID
+        var pathSegmentAllowed = CharacterSet.urlPathAllowed
+        pathSegmentAllowed.remove(charactersIn: "/")
+        let encodedID = trimmedID.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) ?? trimmedID
         let path = variant == .thumb
             ? "api/v1/attachments/\(encodedID)?variant=thumb"
             : "api/v1/attachments/\(encodedID)"

@@ -382,7 +382,7 @@ public struct MessagesView: View {
                 if !message.body.isEmpty {
                     RestrictedMessageBodyView(
                         text: message.body,
-                        isMarkdown: message.format == .markdown || message.body.contains("http") || message.body.contains("mumbo://") || message.body.contains("mailto:")
+                        isMarkdown: message.format == .markdown
                     )
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)

@@ -1119,24 +1119,25 @@ public final class MumboSessionStore: ObservableObject {
             )
 
             let previousServerKey = currentServerKey
+            let previousIdentity = activeBookmark?.identity
             let nextServerKey = ParticipantAudioPreference.canonicalServerKey(
                 serverID: info.serverID,
                 baseURLString: normalizedBookmark.baseURLString
             )
-            let isSwitchingServer: Bool = {
+            let isSwitchingServerOrIdentity: Bool = {
                 guard let previousServerKey else { return false }
-                return previousServerKey != nextServerKey
+                return previousServerKey != nextServerKey || previousIdentity != normalizedBookmark.identity
             }()
 
-            if isSwitchingServer {
+            if isSwitchingServerOrIdentity {
                 await stopLoopback(silent: true)
             }
-            if activeChannelID != nil || connectionState != .disconnected || isSwitchingServer {
+            if activeChannelID != nil || connectionState != .disconnected || isSwitchingServerOrIdentity {
                 await voiceTransport.disconnect()
                 activeChannelID = nil
             }
 
-            if isSwitchingServer {
+            if isSwitchingServerOrIdentity {
                 clearServerScopedState()
             }
 
@@ -2105,7 +2106,8 @@ public final class MumboSessionStore: ObservableObject {
         }
         let normalized = clientMsgID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let list = chatMessagesByChannel[channelID],
-              let idx = list.firstIndex(where: { $0.clientMsgID == normalized }) else {
+              let idx = list.firstIndex(where: { $0.clientMsgID == normalized }),
+              list[idx].deliveryState == .failed else {
             return false
         }
         let retrying = list[idx].withDeliveryState(.sending, failureReason: nil)
@@ -2276,7 +2278,8 @@ public final class MumboSessionStore: ObservableObject {
         guard let apiClient, let token = activeJoinToken else { return false }
         let normalized = clientMsgID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let list = directMessagesByPeer[peerIdentity],
-              let idx = list.firstIndex(where: { $0.clientMsgID == normalized }) else {
+              let idx = list.firstIndex(where: { $0.clientMsgID == normalized }),
+              list[idx].deliveryState == .failed else {
             return false
         }
         let retrying = list[idx].withDeliveryState(.sending, failureReason: nil)
@@ -2350,20 +2353,22 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     /// Downloads an authenticated attachment (`thumb` or `original`) using in-memory LRU cache
-    /// with ETag revalidation. Never logs bearer JWTs.
+    /// scoped to `(serverKey, identity)` with ETag revalidation. Fails closed when no session
+    /// join token is active and never logs bearer JWTs.
     public func loadAttachmentData(
         id: String,
         variant: MumboAttachmentVariant = .thumb
     ) async throws -> Data {
-        let cached = attachmentCache.get(id: id, variant: variant)
         guard let apiClient, let token = activeJoinToken else {
-            if let cached { return cached.data }
             throw MumboAPIError.httpError(
                 statusCode: 401,
                 code: "unauthorized",
                 message: "join a channel to load attachments"
             )
         }
+        let serverKey = currentServerKey ?? ""
+        let identity = activeBookmark?.identity ?? ""
+        let cached = attachmentCache.get(id: id, variant: variant, serverKey: serverKey, identity: identity)
         let result = try await apiClient.downloadAttachment(
             id: id,
             variant: variant,
@@ -2375,7 +2380,15 @@ public final class MumboSessionStore: ObservableObject {
             if let cached { return cached.data }
             throw MumboAPIError.invalidResponse
         case let .data(data, mimeType, eTag):
-            attachmentCache.set(id: id, variant: variant, data: data, mimeType: mimeType, eTag: eTag)
+            attachmentCache.set(
+                id: id,
+                variant: variant,
+                data: data,
+                mimeType: mimeType,
+                eTag: eTag,
+                serverKey: serverKey,
+                identity: identity
+            )
             return data
         }
     }
@@ -2795,6 +2808,8 @@ public final class MumboSessionStore: ObservableObject {
         }) {
             let existing = list[existingIdx]
             if message.serverMessageID != nil && (existing.serverMessageID == nil || existing.deliveryState != .sent) {
+                let tsFormatter = ISO8601DateFormatter()
+                tsFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
                 list[existingIdx] = existing.reconciled(with: MumboMessage(
                     id: message.serverMessageID!,
                     seq: message.seq ?? existing.seq ?? 0,
@@ -2806,7 +2821,7 @@ public final class MumboSessionStore: ObservableObject {
                     body: message.body,
                     format: message.format,
                     attachmentIDs: message.attachmentIDs.isEmpty ? nil : message.attachmentIDs,
-                    createdAt: ISO8601DateFormatter().string(from: message.sentAt)
+                    createdAt: tsFormatter.string(from: message.sentAt)
                 ))
                 chatMessagesByChannel[targetChannelID] = list
             }
@@ -2862,6 +2877,8 @@ public final class MumboSessionStore: ObservableObject {
         }) {
             let existing = list[existingIdx]
             if message.serverMessageID != nil && (existing.serverMessageID == nil || existing.deliveryState != .sent) {
+                let tsFormatter = ISO8601DateFormatter()
+                tsFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
                 list[existingIdx] = existing.reconciled(with: MumboMessage(
                     id: message.serverMessageID!,
                     seq: message.seq ?? existing.seq ?? 0,
@@ -2873,7 +2890,7 @@ public final class MumboSessionStore: ObservableObject {
                     body: message.body,
                     format: message.format,
                     attachmentIDs: message.attachmentIDs.isEmpty ? nil : message.attachmentIDs,
-                    createdAt: ISO8601DateFormatter().string(from: message.sentAt)
+                    createdAt: tsFormatter.string(from: message.sentAt)
                 ))
                 directMessagesByPeer[peerIdentity] = list
             }
