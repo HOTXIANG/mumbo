@@ -267,10 +267,10 @@ final class MumboMCPTests: XCTestCase {
         let notifResp = await sendRPC(server, #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
         XCTAssertNil(notifResp)
 
-        // Tools list includes 19 canonical + 2 connected tools = 21.
+        // Tools list includes 21 canonical + 2 connected tools = 23.
         let toolsResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
         let toolsCount = toolsResp?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue?.count
-        XCTAssertEqual(toolsCount, 21)
+        XCTAssertEqual(toolsCount, 23)
 
         // Disconnected get_media_qos returns available=false and qos=null without fabricating metrics.
         let disconnectedQoS = await sendRPC(server, #"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"get_media_qos","arguments":{}}}"#)
@@ -341,7 +341,7 @@ final class MumboMCPTests: XCTestCase {
         XCTAssertEqual(okRPC?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["accepted"]?.boolValue, true)
 
         // Resources & prompts.
-        for uri in ["mumbo-client://state", "mumbo-client://channels", "mumbo-client://participants", "mumbo-client://events", "mumbo-client://media-qos", "mumbo-client://chat", "mumbo-client://audio"] {
+        for uri in ["mumbo-client://state", "mumbo-client://channels", "mumbo-client://participants", "mumbo-client://events", "mumbo-client://media-qos", "mumbo-client://chat", "mumbo-client://audio", "mumbo-client://audio-health"] {
             let rr = await sendRPC(server, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"resources/read\",\"params\":{\"uri\":\"\(uri)\"}}")
             XCTAssertNil(rr?.objectValue?["error"])
         }
@@ -385,10 +385,10 @@ final class MumboMCPTests: XCTestCase {
         XCTAssertTrue(ts.contains("T") && ts.hasSuffix("Z"))
         XCTAssertNil(ev0?["timestamp_ms"])
 
-        // tools/list inputSchema parity across the 11 canonical tools aligned by Issue #154.
+        // tools/list inputSchema parity across the canonical tools.
         let toolsResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":6,"method":"tools/list"}"#)
         let tools = toolsResp?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue ?? []
-        XCTAssertEqual(tools.count, 19)
+        XCTAssertEqual(tools.count, 21)
         func findTool(_ name: String) -> [String: JSONValue]? {
             tools.first(where: { $0.objectValue?["name"]?.stringValue == name })?.objectValue
         }
@@ -403,7 +403,9 @@ final class MumboMCPTests: XCTestCase {
             "client_list_events",
             "client_sync_channels",
             "client_simulate_participant",
-            "get_media_qos"
+            "get_media_qos",
+            "get_audio_health",
+            "query_diagnostics_logs"
         ]
         for toolName in canonicalToolNames {
             XCTAssertEqual(
@@ -426,10 +428,129 @@ final class MumboMCPTests: XCTestCase {
         XCTAssertEqual(syncItems?["required"], .array([.string("id"), .string("name"), .string("room_name")]))
         XCTAssertEqual(syncItems?["properties"]?.objectValue?["parent_id"]?.objectValue?["type"], .array([.string("string"), .string("null")]))
 
-        // resources/list includes description on mumbo-client://media-qos.
+        // resources/list includes description on mumbo-client://media-qos and mumbo-client://audio-health.
         let resResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":7,"method":"resources/list"}"#)
-        let mediaQoSRes = resResp?.objectValue?["result"]?.objectValue?["resources"]?.arrayValue?.first(where: { $0.objectValue?["uri"]?.stringValue == "mumbo-client://media-qos" })?.objectValue
+        let resources = resResp?.objectValue?["result"]?.objectValue?["resources"]?.arrayValue ?? []
+        XCTAssertEqual(resources.count, 8)
+        let mediaQoSRes = resources.first(where: { $0.objectValue?["uri"]?.stringValue == "mumbo-client://media-qos" })?.objectValue
         XCTAssertFalse((mediaQoSRes?["description"]?.stringValue ?? "").isEmpty)
+        let audioHealthRes = resources.first(where: { $0.objectValue?["uri"]?.stringValue == "mumbo-client://audio-health" })?.objectValue
+        XCTAssertFalse((audioHealthRes?["description"]?.stringValue ?? "").isEmpty)
+    }
+
+    @MainActor
+    func testAudioHealthAndDiagnosticsLogsFilterAndRedact() async throws {
+        let transport = MockVoiceTransport()
+        let session = MumboSessionController(
+            platform: "macos",
+            transport: transport,
+            diagnosticsLogBuffer: MumboDiagnosticsLogBuffer(policy: MumboLogPolicy(defaultLevel: .debug))
+        )
+        let server = MumboClientMCPServer(session: session)
+
+        // Default unavailable audio health returns 5s watchdog threshold and 32-bucket histograms.
+        let emptyResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_audio_health","arguments":{}}}"#)
+        let emptySC = try XCTUnwrap(emptyResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue)
+        XCTAssertEqual(emptySC["available"]?.boolValue, false)
+        XCTAssertEqual(emptySC["watchdog"]?.objectValue?["stall_threshold_ms"]?.intValue, 5_000)
+        XCTAssertEqual(emptySC["latency"]?.objectValue?["input"]?.objectValue?["buckets"]?.arrayValue?.count, 32)
+        XCTAssertEqual(emptySC["latency"]?.objectValue?["output"]?.objectValue?["buckets"]?.arrayValue?.count, 32)
+
+        // Wire real #343 watchdog & histogram types through MockVoiceTransport.
+        let hist = MumboAudioLatencyHistogram(sampleMask: 0)
+        hist.recordDurationNs(120_000)
+        hist.recordDurationNs(480_000)
+        var watchdog = MumboAudioHealthWatchdog()
+        watchdog.setActiveCall(true)
+        let tracker = MumboAudioCallbackHealthTracker(sampleMask: 0)
+        tracker.beginMonitoring(nowUptimeNs: 1_000_000_000)
+        let decision = watchdog.evaluate(snapshot: tracker.snapshot(), nowUptimeNs: 6_500_000_000, monitorInput: true)
+        guard case let .triggerRecovery(dirs, attempt, _, notifyUser) = decision else {
+            return XCTFail("Expected stall triggerRecovery decision")
+        }
+        XCTAssertTrue(notifyUser)
+
+        let join = JoinTokenResponse(
+            url: "ws://127.0.0.1:7880",
+            token: "fake-join-jwt",
+            channelID: "root",
+            roomName: "mumbo-root",
+            identity: "alice",
+            displayName: "Alice",
+            expiresAt: "2026-12-25T00:00:00Z"
+        )
+        try await session.connect(using: join)
+        transport.mockAudioHealth = MumboAudioHealthSnapshot(
+            watchdog: MumboAudioWatchdogSnapshot(
+                isActive: watchdog.isActiveCall,
+                isMonitoring: true,
+                stallThresholdMs: watchdog.stallThresholdNs / 1_000_000,
+                stalledDirections: Array(dirs),
+                backoffAttempt: attempt,
+                nextRecoveryAllowedInMs: 1_000,
+                alertEmitted: watchdog.didEmitAlertForCurrentEpisode,
+                inputMsSinceLastCallback: 5_500,
+                outputMsSinceLastCallback: 5_500
+            ),
+            inputLatency: hist.snapshot(),
+            outputLatency: .empty,
+            updatedAt: "2026-12-24T22:50:00Z"
+        )
+
+        let liveResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_audio_health","arguments":{}}}"#)
+        let liveSC = try XCTUnwrap(liveResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue)
+        XCTAssertEqual(liveSC["available"]?.boolValue, true)
+        XCTAssertEqual(liveSC["watchdog"]?.objectValue?["backoff_attempt"]?.intValue, 1)
+        XCTAssertEqual(liveSC["watchdog"]?.objectValue?["alert_emitted"]?.boolValue, true)
+        XCTAssertEqual(liveSC["latency"]?.objectValue?["input"]?.objectValue?["sample_count"]?.intValue, 2)
+        XCTAssertEqual(liveSC["latency"]?.objectValue?["input"]?.objectValue?["buckets"]?.arrayValue?.count, 32)
+
+        let resourceResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"mumbo-client://audio-health"}}"#)
+        let resourceText = try XCTUnwrap(resourceResp?.objectValue?["result"]?.objectValue?["contents"]?.arrayValue?.first?.objectValue?["text"]?.stringValue)
+        XCTAssertTrue(resourceText.contains("\"stalled_directions\""))
+
+        // Diagnostics log filtering & strict redaction (JWT, Bearer, password, secret, audio samples, raw IPs).
+        let fakeJWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.secretSignatureXYZ"
+        session.recordDiagnosticsLog(
+            level: .warning,
+            category: .audio,
+            message: "stall from 192.168.42.99 and fe80::1 Bearer my-bearer-secret password=\"my-pass\" secret=top-secret jwt=\(fakeJWT)",
+            metadata: [
+                "token": "raw-tok-123",
+                "password": "raw-pw-456",
+                "client_ip": "203.0.113.7",
+                "audio_samples": "[0.1, -0.2]",
+                "room": "mumbo-lab"
+            ]
+        )
+        session.recordDiagnosticsLog(
+            level: .error,
+            category: .security,
+            message: "auth failed from 10.20.30.40"
+        )
+
+        let logsResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"query_diagnostics_logs","arguments":{"level":"warning","category":"audio","limit":9999}}}"#)
+        let rawLogs = logsResp?.prettyJSONString() ?? ""
+        for leaked in [
+            "192.168.42.99", "fe80::1", "203.0.113.7", "10.20.30.40",
+            "my-bearer-secret", "my-pass", "top-secret", fakeJWT,
+            "raw-tok-123", "raw-pw-456", "[0.1, -0.2]", "fake-join-jwt"
+        ] {
+            XCTAssertFalse(rawLogs.contains(leaked), "Secret/IP leaked: \(leaked)")
+        }
+        let logsSC = try XCTUnwrap(logsResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue)
+        XCTAssertEqual(logsSC["count"]?.intValue, 1)
+        XCTAssertEqual(logsSC["filters"]?.objectValue?["limit"]?.intValue, 256)
+        let entryMeta = logsSC["entries"]?.arrayValue?.first?.objectValue?["metadata"]?.objectValue
+        XCTAssertEqual(entryMeta?["room"]?.stringValue, "mumbo-lab")
+        XCTAssertEqual(entryMeta?["audio_samples"]?.stringValue, "<redacted>")
+
+        let badFilter = await sendRPC(server, #"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"query_diagnostics_logs","arguments":{"level":"fatal"}}}"#)
+        XCTAssertEqual(badFilter?.objectValue?["result"]?.objectValue?["isError"]?.boolValue, true)
+
+        await session.disconnect()
+        let afterDisc = await sendRPC(server, #"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_audio_health","arguments":{}}}"#)
+        XCTAssertEqual(afterDisc?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["available"]?.boolValue, false)
     }
 
     @MainActor
@@ -540,7 +661,7 @@ final class MumboMCPTests: XCTestCase {
         let server = MumboClientMCPServer(session: session)
 
         let toolsResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
-        XCTAssertEqual(toolsResp?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue?.count, 21)
+        XCTAssertEqual(toolsResp?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue?.count, 23)
 
         let getResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"client_get_audio_rack","arguments":{}}}"#)
         XCTAssertEqual(getResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["safe_mode"]?.boolValue, false)
@@ -634,7 +755,7 @@ final class MumboMCPTests: XCTestCase {
             (initialTools?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue ?? [])
                 .compactMap { $0.objectValue?["name"]?.stringValue }
         )
-        XCTAssertEqual(initialToolNames.count, 19)
+        XCTAssertEqual(initialToolNames.count, 21)
         XCTAssertFalse(initialToolNames.contains("client_refresh_from_server"))
         XCTAssertFalse(initialToolNames.contains("client_join_channel"))
 
@@ -662,7 +783,7 @@ final class MumboMCPTests: XCTestCase {
             (connectedTools?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue ?? [])
                 .compactMap { $0.objectValue?["name"]?.stringValue }
         )
-        XCTAssertEqual(connectedToolNames.count, 21)
+        XCTAssertEqual(connectedToolNames.count, 23)
         XCTAssertTrue(connectedToolNames.contains("client_refresh_from_server"))
         XCTAssertTrue(connectedToolNames.contains("client_join_channel"))
 
@@ -711,7 +832,7 @@ final class MumboMCPTests: XCTestCase {
         XCTAssertNil(controller.identity)
 
         let postDiscTools = await sendRPC(server, #"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#)
-        XCTAssertEqual(postDiscTools?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue?.count, 19)
+        XCTAssertEqual(postDiscTools?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue?.count, 21)
     }
 
     @MainActor

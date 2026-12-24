@@ -187,6 +187,64 @@ public enum MicrophonePermissionError: LocalizedError, Equatable, Sendable {
     }
 }
 
+/// Snapshot of the 5s bidirectional audio callback watchdog state exposed to MCP diagnostics.
+public struct MumboAudioWatchdogSnapshot: Equatable, Sendable {
+    public let isActive: Bool
+    public let isMonitoring: Bool
+    public let stallThresholdMs: UInt64
+    public let stalledDirections: [MumboAudioDirection]
+    public let backoffAttempt: Int
+    public let nextRecoveryAllowedInMs: UInt64
+    public let alertEmitted: Bool
+    public let inputMsSinceLastCallback: UInt64?
+    public let outputMsSinceLastCallback: UInt64?
+
+    public static let idle = MumboAudioWatchdogSnapshot()
+
+    public init(
+        isActive: Bool = false,
+        isMonitoring: Bool = false,
+        stallThresholdMs: UInt64 = 5_000,
+        stalledDirections: [MumboAudioDirection] = [],
+        backoffAttempt: Int = 0,
+        nextRecoveryAllowedInMs: UInt64 = 0,
+        alertEmitted: Bool = false,
+        inputMsSinceLastCallback: UInt64? = nil,
+        outputMsSinceLastCallback: UInt64? = nil
+    ) {
+        self.isActive = isActive
+        self.isMonitoring = isMonitoring
+        self.stallThresholdMs = stallThresholdMs > 0 ? stallThresholdMs : 5_000
+        self.stalledDirections = Array(Set(stalledDirections)).sorted { $0.rawValue < $1.rawValue }
+        self.backoffAttempt = max(0, backoffAttempt)
+        self.nextRecoveryAllowedInMs = nextRecoveryAllowedInMs
+        self.alertEmitted = alertEmitted
+        self.inputMsSinceLastCallback = inputMsSinceLastCallback
+        self.outputMsSinceLastCallback = outputMsSinceLastCallback
+    }
+}
+
+/// Strictly redacted audio health snapshot combining the 5s callback watchdog state
+/// and bidirectional 32-bucket P95/P99 callback latency histograms.
+public struct MumboAudioHealthSnapshot: Equatable, Sendable {
+    public let watchdog: MumboAudioWatchdogSnapshot
+    public let inputLatency: MumboAudioLatencyHistogramSnapshot
+    public let outputLatency: MumboAudioLatencyHistogramSnapshot
+    public let updatedAt: String
+
+    public init(
+        watchdog: MumboAudioWatchdogSnapshot = .idle,
+        inputLatency: MumboAudioLatencyHistogramSnapshot = .empty,
+        outputLatency: MumboAudioLatencyHistogramSnapshot = .empty,
+        updatedAt: String = MediaQoSSnapshot.iso8601Now()
+    ) {
+        self.watchdog = watchdog
+        self.inputLatency = inputLatency
+        self.outputLatency = outputLatency
+        self.updatedAt = updatedAt
+    }
+}
+
 /// Abstraction boundary between Mumbo's SwiftUI client and the underlying voice transport.
 /// `LiveKitVoiceTransport` (in `MumboLiveKit`) conforms to this protocol using `livekit/client-sdk-swift`,
 /// while unit tests and SwiftUI previews use `MockVoiceTransport` offline.
@@ -216,6 +274,7 @@ public protocol VoiceTransport: AnyObject {
     var screenShareCaptureBackend: ScreenShareCaptureBackend? { get }
     var remoteVideoTracks: [RemoteVideoTrackInfo] { get }
     var currentMediaQoS: MediaQoSSnapshot? { get }
+    var currentAudioHealth: MumboAudioHealthSnapshot? { get }
     var loopbackMode: MumboLoopbackMode { get }
     var loopbackGain: Double { get }
     var isLoopbackActive: Bool { get }
@@ -366,6 +425,10 @@ public extension VoiceTransport {
         currentMediaQoS
     }
 
+    var currentAudioHealth: MumboAudioHealthSnapshot? {
+        nil
+    }
+
     func rotateE2EEKey(keyData: Data) async throws -> MumboE2EEKeyRotationEvent {
         try await rotateE2EEKey(keyData: keyData, keyIndex: nil)
     }
@@ -475,6 +538,11 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var lastScreenShareIncludeAppAudio: Bool = false
     public var mockConnectionStats: MumboConnectionStats?
     public var mockMediaQoS: MediaQoSSnapshot?
+    public var mockAudioHealth: MumboAudioHealthSnapshot?
+    public var currentAudioHealth: MumboAudioHealthSnapshot? {
+        guard case .connected = connectionState else { return nil }
+        return mockAudioHealth
+    }
     public var currentMediaQoS: MediaQoSSnapshot? {
         guard case .connected = connectionState else { return nil }
         if let mockMediaQoS {

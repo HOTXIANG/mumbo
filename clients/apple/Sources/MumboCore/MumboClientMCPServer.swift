@@ -350,6 +350,45 @@ public final class MumboClientMCPServer {
                 "qos": qosJSON
             ]))
 
+        case "get_audio_health":
+            toolResult = .json(session.audioHealthJSON())
+
+        case "query_diagnostics_logs":
+            let rawLevel = args["level"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            var minLevel: MumboLogLevel?
+            if !rawLevel.isEmpty {
+                guard let parsedLevel = MumboLogLevel(parsing: rawLevel) else {
+                    return wrapToolResult(.error("invalid level: expected one of verbose, debug, info, warning, error"))
+                }
+                minLevel = parsedLevel
+            }
+            let rawCategory = args["category"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            var category: MumboLogCategory?
+            if !rawCategory.isEmpty {
+                guard let parsedCategory = MumboLogCategory(parsing: rawCategory) else {
+                    return wrapToolResult(.error("invalid category: expected one of session, transport, audio, rack, network, ui, mcp, security"))
+                }
+                category = parsedCategory
+            }
+            let requested = args["limit"]?.intValue ?? 50
+            let limit = max(1, min(requested, MumboSessionController.maxEventLogCapacity))
+            let entries = session.diagnosticsLogBuffer.entries(
+                minLevel: minLevel,
+                category: category,
+                limit: limit
+            ).map(Self.redactDiagnosticsEntryForMCP)
+            let encodedEntries = (try? JSONValue.fromEncodable(entries)) ?? .array([])
+            toolResult = .json(.object([
+                "count": .int(entries.count),
+                "total_buffered": .int(session.diagnosticsLogBuffer.count),
+                "filters": .object([
+                    "level": minLevel.map { .string($0.label) } ?? .null,
+                    "category": category.map { .string($0.rawValue) } ?? .null,
+                    "limit": .int(limit)
+                ]),
+                "entries": encodedEntries
+            ]))
+
         case "client_set_transmit_mode":
             guard let mode = args["transmit_mode"]?.stringValue?.trimmingCharacters(in: .whitespaces),
                   mode == "vad" || mode == "ptt"
@@ -592,6 +631,8 @@ public final class MumboClientMCPServer {
             )
         case "mumbo-client://audio":
             return .success(session.audioStateJSON().prettyJSONString())
+        case "mumbo-client://audio-health":
+            return .success(session.audioHealthJSON().prettyJSONString())
         default:
             return .failure(MCPError(code: MCPConstants.invalidParamsCode, message: "unknown resource: \(uri)"))
         }
@@ -869,6 +910,38 @@ public final class MumboClientMCPServer {
                         "target_channel_id": .object(["type": .string("string")])
                     ])
                 ])
+            ),
+            MCPTool(
+                name: "get_audio_health",
+                description: "Read the client's strictly redacted audio health snapshot (5s watchdog stall state, recovery backoff status, and bidirectional input/output callback latency histogram with P95/P99 microseconds). Read-only, loopback/debug-only, and strictly redacted: never exposes raw IPs, JWTs, passwords, secrets, or audio samples.",
+                inputSchema: .object(["type": .string("object"), "additionalProperties": .bool(false), "properties": .object([:])])
+            ),
+            MCPTool(
+                name: "query_diagnostics_logs",
+                description: "Query the client's bounded, strictly redacted structured diagnostics log ring buffer. Supports filtering by minimum level, category, and limit (clamped 1..256, default 50). Never exposes raw IPs, JWTs, passwords, secrets, Bearer tokens, or audio samples.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "properties": .object([
+                        "level": .object([
+                            "type": .string("string"),
+                            "enum": .array([.string("verbose"), .string("debug"), .string("info"), .string("warning"), .string("error")])
+                        ]),
+                        "category": .object([
+                            "type": .string("string"),
+                            "enum": .array([
+                                .string("session"), .string("transport"), .string("audio"), .string("rack"),
+                                .string("network"), .string("ui"), .string("mcp"), .string("security")
+                            ])
+                        ]),
+                        "limit": .object([
+                            "type": .string("integer"),
+                            "minimum": .int(1),
+                            "maximum": .int(MumboSessionController.maxEventLogCapacity),
+                            "default": .int(50)
+                        ])
+                    ])
+                ])
             )
         ]
 
@@ -931,7 +1004,12 @@ public final class MumboClientMCPServer {
                 description: "Aggregated client media QoS snapshot without candidate IPs, TURN credentials, or room JWTs."
             ),
             MCPResource(uri: "mumbo-client://chat", name: "Client Chat Messages"),
-            MCPResource(uri: "mumbo-client://audio", name: "Client Audio Devices & Mode")
+            MCPResource(uri: "mumbo-client://audio", name: "Client Audio Devices & Mode"),
+            MCPResource(
+                uri: "mumbo-client://audio-health",
+                name: "Client Audio Health",
+                description: "Redacted 5s audio watchdog state and bidirectional P95/P99 callback latency histogram without raw IPs, JWTs, passwords, secrets, or audio samples."
+            )
         ]
     }
 
@@ -953,5 +1031,73 @@ public final class MumboClientMCPServer {
 
     private func encodeResponse(_ response: MCPResponse) -> Data? {
         try? encoder.encode(response)
+    }
+
+    private static let extraSensitiveKeys: Set<String> = [
+        "pcm",
+        "audio_samples",
+        "samples",
+        "raw_audio",
+        "ip",
+        "client_ip",
+        "remote_ip",
+        "candidate_ip",
+        "turn_credential"
+    ]
+
+    private static let ipv4Regex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: #"(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\d.])"#,
+            options: []
+        )
+    }()
+
+    private static let ipv6Regex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: #"(?<![A-Za-z0-9:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|:(?::[0-9a-fA-F]{1,4}){1,7}|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?:(?::[0-9a-fA-F]{1,4}){1,6})|::)(?![A-Za-z0-9:])"#,
+            options: []
+        )
+    }()
+
+    private static func scrubIPs(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        var out = ipv4Regex.stringByReplacingMatches(
+            in: text,
+            options: [],
+            range: NSRange(location: 0, length: (text as NSString).length),
+            withTemplate: "<redacted-ip>"
+        )
+        out = ipv6Regex.stringByReplacingMatches(
+            in: out,
+            options: [],
+            range: NSRange(location: 0, length: (out as NSString).length),
+            withTemplate: "<redacted-ip>"
+        )
+        return out
+    }
+
+    private static func redactDiagnosticsEntryForMCP(_ entry: MumboLogEntry) -> MumboLogEntry {
+        let base = MumboLogRedactor.redact(entry)
+        let safeMessage = scrubIPs(base.message)
+        var safeMeta: [String: String] = [:]
+        safeMeta.reserveCapacity(base.metadata.count)
+        for (key, value) in base.metadata {
+            let norm = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .replacingOccurrences(of: "-", with: "_")
+            if extraSensitiveKeys.contains(norm) {
+                safeMeta[key] = MumboLogRedactor.redactedValue
+            } else {
+                safeMeta[key] = scrubIPs(value)
+            }
+        }
+        return MumboLogEntry(
+            sequenceID: base.sequenceID,
+            timestampISO8601: base.timestampISO8601,
+            level: base.level,
+            category: base.category,
+            message: safeMessage,
+            metadata: safeMeta
+        )
     }
 }

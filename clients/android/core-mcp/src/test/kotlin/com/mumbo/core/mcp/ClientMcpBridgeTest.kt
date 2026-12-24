@@ -86,7 +86,7 @@ class ClientMcpBridgeTest {
     }
 
     @Test
-    fun `lists all 11 canonical tools 5 resources and 2 prompts`() {
+    fun `lists all 13 canonical tools 6 resources and 2 prompts`() {
         val bridge = ClientMcpBridge()
 
         val tools = callRpc(bridge, """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""")["result"]!!
@@ -105,10 +105,12 @@ class ClientMcpBridgeTest {
                 "client_sync_channels",
                 "client_simulate_participant",
                 "get_media_qos",
+                "get_audio_health",
+                "query_diagnostics_logs",
             ),
             tools.toSet(),
         )
-        assertEquals(11, tools.size)
+        assertEquals(13, tools.size)
 
         val resources = callRpc(bridge, """{"jsonrpc":"2.0","id":2,"method":"resources/list"}""")["result"]!!
             .jsonObject["resources"]!!.jsonArray
@@ -120,10 +122,11 @@ class ClientMcpBridgeTest {
                 "mumbo-client://participants",
                 "mumbo-client://events",
                 "mumbo-client://media-qos",
+                "mumbo-client://audio-health",
             ),
             resources.toSet(),
         )
-        assertEquals(5, resources.size)
+        assertEquals(6, resources.size)
 
         val prompts = callRpc(bridge, """{"jsonrpc":"2.0","id":3,"method":"prompts/list"}""")["result"]!!
             .jsonObject["prompts"]!!.jsonArray
@@ -427,5 +430,107 @@ class ClientMcpBridgeTest {
         assertFalse(rawResource.contains("candidate"))
         assertFalse(rawResource.contains("token"))
         assertFalse(rawResource.contains("turn_credential"))
+    }
+
+    @Test
+    fun `get_audio_health query_diagnostics_logs and resource filter and redact secrets and IPs`() {
+        val bridge = ClientMcpBridge(clock = { Instant.parse("2026-12-24T22:50:00Z") })
+
+        val empty = callTool(bridge, 1, "get_audio_health")["structuredContent"]!!.jsonObject
+        assertFalse(empty["available"]!!.jsonPrimitive.boolean)
+        assertEquals(5000, empty["watchdog"]!!.jsonObject["stall_threshold_ms"]!!.jsonPrimitive.int)
+        assertEquals(32, empty["latency"]!!.jsonObject["input"]!!.jsonObject["buckets"]!!.jsonArray.size)
+        assertEquals(32, empty["latency"]!!.jsonObject["output"]!!.jsonObject["buckets"]!!.jsonArray.size)
+
+        bridge.setAudioHealth(
+            AudioHealthSnapshot(
+                watchdog = AudioWatchdogSnapshot(
+                    isActive = true,
+                    isMonitoring = true,
+                    stallThresholdMs = 5000L,
+                    stalledDirections = listOf("output", "input", "input"),
+                    backoffAttempt = 2,
+                    nextRecoveryAllowedInMs = 2000L,
+                    alertEmitted = true,
+                    inputMsSinceLastCallback = 5400L,
+                    outputMsSinceLastCallback = 5200L,
+                ),
+                inputLatency = AudioLatencyHistogramSnapshot(
+                    sampleCount = 64L,
+                    avgUs = 120.5,
+                    maxUs = 900.0,
+                    p95Us = 512.0,
+                    p99Us = 256.0,
+                    buckets = listOf(0L, 4L, 60L),
+                ),
+                updatedAt = "2026-12-24T22:50:00Z",
+            ),
+        )
+
+        val live = callTool(bridge, 2, "get_audio_health")["structuredContent"]!!.jsonObject
+        assertTrue(live["available"]!!.jsonPrimitive.boolean)
+        val inputLat = live["latency"]!!.jsonObject["input"]!!.jsonObject
+        assertEquals(512.0, inputLat["p95_us"]!!.jsonPrimitive.double, 0.001)
+        assertEquals(512.0, inputLat["p99_us"]!!.jsonPrimitive.double, 0.001)
+        assertEquals(32, inputLat["buckets"]!!.jsonArray.size)
+
+        val resText = callRpc(
+            bridge,
+            """{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"mumbo-client://audio-health"}}""",
+        )["result"]!!.jsonObject["contents"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
+        assertTrue(resText.contains("stalled_directions"))
+
+        val fakeJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.secretSignatureXYZ"
+        bridge.recordDiagnosticsLog(
+            DiagnosticsLogLevel.WARNING,
+            DiagnosticsLogCategory.AUDIO,
+            "stall from 192.168.42.99 and fe80::1 Bearer my-bearer-secret password=\"my-pass\" secret=top-secret jwt=$fakeJwt",
+            mapOf(
+                "token" to "raw-tok-123",
+                "password" to "raw-pw-456",
+                "client_ip" to "203.0.113.7",
+                "audio_samples" to "[0.1, -0.2]",
+                "room" to "mumbo-lab",
+            ),
+        )
+        bridge.recordDiagnosticsLog(
+            DiagnosticsLogLevel.ERROR,
+            DiagnosticsLogCategory.SECURITY,
+            "auth failed from 10.20.30.40",
+        )
+
+        val logs = callTool(
+            bridge,
+            4,
+            "query_diagnostics_logs",
+            """{"level":"warning","category":"audio","limit":9999}""",
+        )["structuredContent"]!!.jsonObject
+        val rawLogs = logs.toString()
+        for (leaked in listOf(
+            "192.168.42.99",
+            "fe80::1",
+            "203.0.113.7",
+            "10.20.30.40",
+            "my-bearer-secret",
+            "my-pass",
+            "top-secret",
+            fakeJwt,
+            "raw-tok-123",
+            "raw-pw-456",
+            "[0.1, -0.2]",
+        )) {
+            assertFalse("Secret/IP leaked: $leaked", rawLogs.contains(leaked))
+        }
+        assertEquals(1, logs["count"]!!.jsonPrimitive.int)
+        assertEquals(256, logs["filters"]!!.jsonObject["limit"]!!.jsonPrimitive.int)
+        assertEquals("mumbo-lab", logs["entries"]!!.jsonArray[0].jsonObject["metadata"]!!.jsonObject["room"]!!.jsonPrimitive.content)
+        assertEquals("<redacted>", logs["entries"]!!.jsonArray[0].jsonObject["metadata"]!!.jsonObject["audio_samples"]!!.jsonPrimitive.content)
+
+        val badFilter = callTool(bridge, 5, "query_diagnostics_logs", """{"level":"fatal"}""")
+        assertTrue(badFilter["isError"]!!.jsonPrimitive.boolean)
+
+        callTool(bridge, 6, "client_disconnect")
+        val afterDisc = callTool(bridge, 7, "get_audio_health")["structuredContent"]!!.jsonObject
+        assertFalse(afterDisc["available"]!!.jsonPrimitive.boolean)
     }
 }

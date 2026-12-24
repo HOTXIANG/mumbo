@@ -96,6 +96,71 @@ export type MediaICEState =
   | "failed"
   | "closed";
 
+export type AudioDirection = "input" | "output";
+
+export type DiagnosticsLogLevel = "verbose" | "debug" | "info" | "warning" | "error";
+
+export type DiagnosticsLogCategory =
+  | "session"
+  | "transport"
+  | "audio"
+  | "rack"
+  | "network"
+  | "ui"
+  | "mcp"
+  | "security";
+
+/**
+ * 32-bucket logarithmic callback latency histogram snapshot.
+ * Contains only aggregate counts and microsecond durations — never audio samples.
+ */
+export interface AudioLatencyHistogramSnapshot {
+  sample_count: number;
+  avg_us: number;
+  max_us: number;
+  p95_us: number;
+  p99_us: number;
+  buckets: number[];
+}
+
+/**
+ * 5s bidirectional audio callback watchdog snapshot.
+ */
+export interface AudioWatchdogSnapshot {
+  is_active: boolean;
+  is_monitoring: boolean;
+  stall_threshold_ms: number;
+  stalled_directions: AudioDirection[];
+  backoff_attempt: number;
+  next_recovery_allowed_in_ms: number;
+  alert_emitted: boolean;
+  input_ms_since_last_callback: number | null;
+  output_ms_since_last_callback: number | null;
+}
+
+/**
+ * Strictly redacted audio health snapshot exposed by `get_audio_health` and
+ * `mumbo-client://audio-health`.
+ */
+export interface AudioHealthSnapshot {
+  watchdog: AudioWatchdogSnapshot;
+  input_latency: AudioLatencyHistogramSnapshot;
+  output_latency: AudioLatencyHistogramSnapshot;
+  updated_at: string;
+}
+
+/**
+ * Structured, strictly redacted diagnostics log record.
+ */
+export interface DiagnosticsLogEntry {
+  sequence_id: number;
+  timestamp: string;
+  level: DiagnosticsLogLevel;
+  category: DiagnosticsLogCategory;
+  message: string;
+  metadata: Record<string, string>;
+}
+
 /**
  * Standardized cross-platform client media QoS snapshot aligned with
  * `protocol/openapi.yaml`. Contains only aggregated network metrics and
@@ -281,7 +346,239 @@ export class MumboServerMCPClient {
 }
 
 const MAX_EVENT_LOG_CAPACITY = 256;
+const MAX_DIAGNOSTICS_LOG_CAPACITY = 512;
 const DEFAULT_EVENT_LIMIT = 50;
+const AUDIO_HEALTH_BUCKET_COUNT = 32;
+const DEFAULT_WATCHDOG_STALL_THRESHOLD_MS = 5000;
+const REDACTED_VALUE = "<redacted>";
+const REDACTED_IP = "<redacted-ip>";
+
+const LOG_LEVEL_RANK: Record<DiagnosticsLogLevel, number> = {
+  verbose: 0,
+  debug: 1,
+  info: 2,
+  warning: 3,
+  error: 4,
+};
+
+const VALID_LOG_LEVELS: readonly DiagnosticsLogLevel[] = [
+  "verbose",
+  "debug",
+  "info",
+  "warning",
+  "error",
+];
+
+const VALID_LOG_CATEGORIES: readonly DiagnosticsLogCategory[] = [
+  "session",
+  "transport",
+  "audio",
+  "rack",
+  "network",
+  "ui",
+  "mcp",
+  "security",
+];
+
+const SENSITIVE_DIAGNOSTICS_KEYS = new Set<string>([
+  "token",
+  "jwt",
+  "password",
+  "secret",
+  "authorization",
+  "api_key",
+  "apikey",
+  "access_token",
+  "refresh_token",
+  "livekit_api_secret",
+  "mumbo_mcp_auth_token",
+  "pcm",
+  "audio_samples",
+  "samples",
+  "raw_audio",
+  "ip",
+  "client_ip",
+  "remote_ip",
+  "candidate_ip",
+  "turn_credential",
+]);
+
+const BEARER_REGEX = /\b(Bearer)\s+([^\s,;"'<>\]\)]+)/gi;
+const JWT_REGEX = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]+={0,2}(?![A-Za-z0-9_=-])/g;
+const KEY_VALUE_SECRET_REGEX =
+  /(?<![A-Za-z0-9_])(livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|access[_-]token|refresh[_-]token|api[_-]?key|password|secret|token|jwt|turn[_-]credential)(\s*=\s*)("[^"]*"|'[^']*'|[^\s&,;"'<>\]\)]+)/gi;
+const COLON_SECRET_REGEX =
+  /(?<![A-Za-z0-9_])(["']?(?:livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|access[_-]token|refresh[_-]token|api[_-]?key|password|secret|token|jwt|turn[_-]credential)["']?)(\s*:\s*)("[^"]*"|'[^']*'|[^\s&,;"'<>\]\)]+)/gi;
+const IPV4_REGEX =
+  /(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\d.])/g;
+const IPV6_REGEX =
+  /(?<![A-Za-z0-9:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|:(?::[0-9a-fA-F]{1,4}){1,7}|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?:(?::[0-9a-fA-F]{1,4}){1,6})|::)(?![A-Za-z0-9:])/g;
+
+function normalizeKey(key: string): string {
+  return key.trim().toLowerCase().replace(/-/g, "_");
+}
+
+function isSensitiveDiagnosticsKey(key: string): boolean {
+  return SENSITIVE_DIAGNOSTICS_KEYS.has(normalizeKey(key));
+}
+
+function replaceQuotedSecret(_match: string, prefix: string, sep: string, rawValue: string): string {
+  if (rawValue.length >= 2 && rawValue.startsWith('"') && rawValue.endsWith('"')) {
+    return `${prefix}${sep}"${REDACTED_VALUE}"`;
+  }
+  if (rawValue.length >= 2 && rawValue.startsWith("'") && rawValue.endsWith("'")) {
+    return `${prefix}${sep}'${REDACTED_VALUE}'`;
+  }
+  return `${prefix}${sep}${REDACTED_VALUE}`;
+}
+
+function redactDiagnosticsText(input: string): string {
+  if (!input) return input;
+  let out = input.replace(BEARER_REGEX, `$1 ${REDACTED_VALUE}`);
+  out = out.replace(KEY_VALUE_SECRET_REGEX, replaceQuotedSecret);
+  out = out.replace(COLON_SECRET_REGEX, replaceQuotedSecret);
+  out = out.replace(JWT_REGEX, REDACTED_VALUE);
+  out = out.replace(IPV4_REGEX, REDACTED_IP);
+  out = out.replace(IPV6_REGEX, REDACTED_IP);
+  return out;
+}
+
+function redactDiagnosticsMetadata(metadata: Record<string, string>): Record<string, string> {
+  const sanitized: Record<string, string> = {};
+  for (const [key, value] of Object.entries(metadata)) {
+    if (isSensitiveDiagnosticsKey(key)) {
+      sanitized[key] = REDACTED_VALUE;
+    } else {
+      sanitized[key] = redactDiagnosticsText(String(value));
+    }
+  }
+  return sanitized;
+}
+
+function sanitizeFiniteNonNegative(value: number): number {
+  return Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function emptyLatencyHistogram(): AudioLatencyHistogramSnapshot {
+  return {
+    sample_count: 0,
+    avg_us: 0,
+    max_us: 0,
+    p95_us: 0,
+    p99_us: 0,
+    buckets: new Array<number>(AUDIO_HEALTH_BUCKET_COUNT).fill(0),
+  };
+}
+
+function sanitizeLatencyHistogram(h: AudioLatencyHistogramSnapshot): AudioLatencyHistogramSnapshot {
+  const buckets = new Array<number>(AUDIO_HEALTH_BUCKET_COUNT).fill(0);
+  const limit = Math.min(h.buckets.length, AUDIO_HEALTH_BUCKET_COUNT);
+  for (let i = 0; i < limit; i++) {
+    const val = h.buckets[i];
+    buckets[i] = Number.isFinite(val) && val > 0 ? Math.floor(val) : 0;
+  }
+  const p95 = sanitizeFiniteNonNegative(h.p95_us);
+  const p99 = Math.max(p95, sanitizeFiniteNonNegative(h.p99_us));
+  return {
+    sample_count: Number.isFinite(h.sample_count) && h.sample_count > 0 ? Math.floor(h.sample_count) : 0,
+    avg_us: sanitizeFiniteNonNegative(h.avg_us),
+    max_us: sanitizeFiniteNonNegative(h.max_us),
+    p95_us: p95,
+    p99_us: p99,
+    buckets,
+  };
+}
+
+function defaultWatchdogSnapshot(): AudioWatchdogSnapshot {
+  return {
+    is_active: false,
+    is_monitoring: false,
+    stall_threshold_ms: DEFAULT_WATCHDOG_STALL_THRESHOLD_MS,
+    stalled_directions: [],
+    backoff_attempt: 0,
+    next_recovery_allowed_in_ms: 0,
+    alert_emitted: false,
+    input_ms_since_last_callback: null,
+    output_ms_since_last_callback: null,
+  };
+}
+
+function sanitizeAudioHealth(snapshot: AudioHealthSnapshot): AudioHealthSnapshot {
+  const stalledSet = new Set<AudioDirection>();
+  for (const dir of snapshot.watchdog.stalled_directions) {
+    if (dir === "input" || dir === "output") stalledSet.add(dir);
+  }
+  const stalledDirections: AudioDirection[] = Array.from(stalledSet).sort();
+  const w = snapshot.watchdog;
+  const inputMs =
+    w.input_ms_since_last_callback === null
+      ? null
+      : Math.floor(sanitizeFiniteNonNegative(w.input_ms_since_last_callback));
+  const outputMs =
+    w.output_ms_since_last_callback === null
+      ? null
+      : Math.floor(sanitizeFiniteNonNegative(w.output_ms_since_last_callback));
+  return {
+    watchdog: {
+      is_active: w.is_active === true,
+      is_monitoring: w.is_monitoring === true,
+      stall_threshold_ms:
+        Number.isFinite(w.stall_threshold_ms) && w.stall_threshold_ms > 0
+          ? Math.floor(w.stall_threshold_ms)
+          : DEFAULT_WATCHDOG_STALL_THRESHOLD_MS,
+      stalled_directions: stalledDirections,
+      backoff_attempt:
+        Number.isFinite(w.backoff_attempt) && w.backoff_attempt > 0
+          ? Math.floor(w.backoff_attempt)
+          : 0,
+      next_recovery_allowed_in_ms: Math.floor(
+        sanitizeFiniteNonNegative(w.next_recovery_allowed_in_ms),
+      ),
+      alert_emitted: w.alert_emitted === true,
+      input_ms_since_last_callback: inputMs,
+      output_ms_since_last_callback: outputMs,
+    },
+    input_latency: sanitizeLatencyHistogram(snapshot.input_latency),
+    output_latency: sanitizeLatencyHistogram(snapshot.output_latency),
+    updated_at: snapshot.updated_at || new Date().toISOString(),
+  };
+}
+
+function inferLogCategory(eventType: string): DiagnosticsLogCategory {
+  if (
+    eventType.startsWith("audio_") ||
+    eventType === "transmit_mode_changed" ||
+    eventType.startsWith("loopback_") ||
+    eventType === "participant_audio_updated"
+  ) {
+    return "audio";
+  }
+  if (
+    eventType === "connected" ||
+    eventType === "disconnected" ||
+    eventType === "rpc_simulated"
+  ) {
+    return "transport";
+  }
+  if (eventType.startsWith("mcp_") || eventType === "session_initialized") {
+    return "mcp";
+  }
+  return "session";
+}
+
+function parseLogLevel(raw: string): DiagnosticsLogLevel | null {
+  const norm = raw.trim().toLowerCase();
+  return (VALID_LOG_LEVELS as readonly string[]).includes(norm)
+    ? (norm as DiagnosticsLogLevel)
+    : null;
+}
+
+function parseLogCategory(raw: string): DiagnosticsLogCategory | null {
+  const norm = raw.trim().toLowerCase();
+  return (VALID_LOG_CATEGORIES as readonly string[]).includes(norm)
+    ? (norm as DiagnosticsLogCategory)
+    : null;
+}
 
 const ERR_PARSE = -32700;
 const ERR_INVALID_REQUEST = -32600;
@@ -331,8 +628,11 @@ export class MumboWebClientMCPBridge {
     display_name: string;
   }> = [];
   private events: WebClientDebugEvent[] = [];
+  private diagnosticsLogs: DiagnosticsLogEntry[] = [];
   private mediaQoS: MediaQoSSnapshot | null = null;
+  private audioHealth: AudioHealthSnapshot | null = null;
   private nextEventId = 1;
+  private nextDiagnosticsLogId = 1;
   private nextChatId = 1;
 
   constructor(options: { platform?: string; serverUrl?: string | null } = {}) {
@@ -347,6 +647,60 @@ export class MumboWebClientMCPBridge {
 
   setMediaQoS(snapshot: MediaQoSSnapshot | null): void {
     this.mediaQoS = snapshot;
+  }
+
+  getAudioHealth(): AudioHealthSnapshot | null {
+    return this.audioHealth;
+  }
+
+  setAudioHealth(snapshot: AudioHealthSnapshot | null): void {
+    this.audioHealth = snapshot === null ? null : sanitizeAudioHealth(snapshot);
+  }
+
+  recordDiagnosticsLog(
+    level: DiagnosticsLogLevel,
+    category: DiagnosticsLogCategory,
+    message: string,
+    metadata: Record<string, string> = {},
+  ): DiagnosticsLogEntry {
+    const entry: DiagnosticsLogEntry = {
+      sequence_id: this.nextDiagnosticsLogId++,
+      timestamp: new Date().toISOString(),
+      level,
+      category,
+      message: redactDiagnosticsText(message),
+      metadata: redactDiagnosticsMetadata(metadata),
+    };
+    if (this.diagnosticsLogs.length >= MAX_DIAGNOSTICS_LOG_CAPACITY) {
+      this.diagnosticsLogs.shift();
+    }
+    this.diagnosticsLogs.push(entry);
+    return entry;
+  }
+
+  private buildAudioHealthPayload(): Record<string, unknown> {
+    if (this.audioHealth !== null) {
+      return {
+        available: true,
+        connection_state: this.connectionState,
+        watchdog: this.audioHealth.watchdog,
+        latency: {
+          input: this.audioHealth.input_latency,
+          output: this.audioHealth.output_latency,
+        },
+        updated_at: this.audioHealth.updated_at,
+      };
+    }
+    return {
+      available: false,
+      connection_state: this.connectionState,
+      watchdog: defaultWatchdogSnapshot(),
+      latency: {
+        input: emptyLatencyHistogram(),
+        output: emptyLatencyHistogram(),
+      },
+      updated_at: new Date().toISOString(),
+    };
   }
 
   getState(): WebClientDebugState {
@@ -530,6 +884,7 @@ export class MumboWebClientMCPBridge {
       case "client_disconnect":
         this.connectionState = { status: "disconnected" };
         this.mediaQoS = null;
+        this.audioHealth = null;
         this.recordEvent("disconnected", "voice transport disconnected");
         return jsonToolResult(this.getState());
 
@@ -656,6 +1011,62 @@ export class MumboWebClientMCPBridge {
           connection_state: this.connectionState,
           qos: this.mediaQoS,
         });
+
+      case "get_audio_health":
+        return jsonToolResult(this.buildAudioHealthPayload());
+
+      case "query_diagnostics_logs": {
+        let minLevel: DiagnosticsLogLevel | null = null;
+        if (typeof args.level === "string" && args.level.trim().length > 0) {
+          minLevel = parseLogLevel(args.level);
+          if (minLevel === null) {
+            return errorToolResult(
+              "invalid level: expected one of verbose, debug, info, warning, error",
+            );
+          }
+        }
+        let category: DiagnosticsLogCategory | null = null;
+        if (typeof args.category === "string" && args.category.trim().length > 0) {
+          category = parseLogCategory(args.category);
+          if (category === null) {
+            return errorToolResult(
+              "invalid category: expected one of session, transport, audio, rack, network, ui, mcp, security",
+            );
+          }
+        }
+        const rawLimit =
+          typeof args.limit === "number" && Number.isFinite(args.limit)
+            ? Math.floor(args.limit)
+            : DEFAULT_EVENT_LIMIT;
+        const limit = Math.max(1, Math.min(rawLimit, MAX_EVENT_LOG_CAPACITY));
+        const matched = this.diagnosticsLogs.filter((entry) => {
+          if (minLevel !== null && LOG_LEVEL_RANK[entry.level] < LOG_LEVEL_RANK[minLevel]) {
+            return false;
+          }
+          if (category !== null && entry.category !== category) {
+            return false;
+          }
+          return true;
+        });
+        const entries = matched.slice(-limit).map((entry) => ({
+          sequence_id: entry.sequence_id,
+          timestamp: entry.timestamp,
+          level: entry.level,
+          category: entry.category,
+          message: redactDiagnosticsText(entry.message),
+          metadata: redactDiagnosticsMetadata(entry.metadata),
+        }));
+        return jsonToolResult({
+          count: entries.length,
+          total_buffered: this.diagnosticsLogs.length,
+          filters: {
+            level: minLevel,
+            category,
+            limit,
+          },
+          entries,
+        });
+      }
 
       case "client_set_transmit_mode": {
         const mode = typeof args.transmit_mode === "string" ? args.transmit_mode.trim() : "";
@@ -879,6 +1290,8 @@ export class MumboWebClientMCPBridge {
           null,
           2,
         );
+      case "mumbo-client://audio-health":
+        return JSON.stringify(this.buildAudioHealthPayload(), null, 2);
       default:
         throw new RpcDispatchError(ERR_INVALID_PARAMS, `unknown resource: ${uri}`);
     }
@@ -896,6 +1309,15 @@ export class MumboWebClientMCPBridge {
       this.events.shift();
     }
     this.events.push(ev);
+
+    const metadata: Record<string, string> = {};
+    if (data !== undefined) {
+      for (const [k, v] of Object.entries(data)) {
+        if (typeof v === "string") metadata[k] = v;
+        else if (typeof v === "number" || typeof v === "boolean") metadata[k] = String(v);
+      }
+    }
+    this.recordDiagnosticsLog("info", inferLogCategory(type), `${type}: ${summary}`, metadata);
   }
 }
 
@@ -1151,6 +1573,34 @@ function webToolDefinitions(): McpToolDefinition[] {
         },
       },
     },
+    {
+      name: "get_audio_health",
+      description:
+        "Read the client's strictly redacted audio health snapshot (5s watchdog stall state, recovery backoff status, and bidirectional input/output callback latency histogram with P95/P99 microseconds). Read-only, loopback/debug-only, and strictly redacted: never exposes raw IPs, JWTs, passwords, secrets, or audio samples.",
+      inputSchema: { type: "object", additionalProperties: false, properties: {} },
+    },
+    {
+      name: "query_diagnostics_logs",
+      description:
+        "Query the client's bounded, strictly redacted structured diagnostics log ring buffer. Supports filtering by minimum level, category, and limit (clamped 1..256, default 50). Never exposes raw IPs, JWTs, passwords, secrets, Bearer tokens, or audio samples.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          level: { type: "string", enum: ["verbose", "debug", "info", "warning", "error"] },
+          category: {
+            type: "string",
+            enum: ["session", "transport", "audio", "rack", "network", "ui", "mcp", "security"],
+          },
+          limit: {
+            type: "integer",
+            minimum: 1,
+            maximum: MAX_EVENT_LOG_CAPACITY,
+            default: DEFAULT_EVENT_LIMIT,
+          },
+        },
+      },
+    },
   ];
 }
 
@@ -1168,6 +1618,13 @@ function webResourceDefinitions(): McpResourceDefinition[] {
     },
     { uri: "mumbo-client://chat", name: "Client Chat Messages", mimeType: "application/json" },
     { uri: "mumbo-client://audio", name: "Client Audio Devices & Mode", mimeType: "application/json" },
+    {
+      uri: "mumbo-client://audio-health",
+      name: "Client Audio Health",
+      mimeType: "application/json",
+      description:
+        "Redacted 5s audio watchdog state and bidirectional P95/P99 callback latency histogram without raw IPs, JWTs, passwords, secrets, or audio samples.",
+    },
   ];
 }
 
