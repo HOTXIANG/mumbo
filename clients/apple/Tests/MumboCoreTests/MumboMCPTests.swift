@@ -114,10 +114,16 @@ final class MumboMCPTests: XCTestCase {
         let notifResp = await sendRPC(server, #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
         XCTAssertNil(notifResp)
 
-        // Tools list includes 10 canonical + 2 connected tools = 12.
+        // Tools list includes 11 canonical + 2 connected tools = 13.
         let toolsResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
         let toolsCount = toolsResp?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue?.count
-        XCTAssertEqual(toolsCount, 12)
+        XCTAssertEqual(toolsCount, 13)
+
+        // Disconnected get_media_qos returns available=false and qos=null without fabricating metrics.
+        let disconnectedQoS = await sendRPC(server, #"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"get_media_qos","arguments":{}}}"#)
+        let disconnectedStructured = disconnectedQoS?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue
+        XCTAssertEqual(disconnectedStructured?["available"]?.boolValue, false)
+        XCTAssertEqual(disconnectedStructured?["qos"], .null)
 
         // Connected refresh & join channel.
         let refresh = await sendRPC(server, #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"client_refresh_from_server","arguments":{}}}"#)
@@ -144,8 +150,22 @@ final class MumboMCPTests: XCTestCase {
         let eventsText = events?.prettyJSONString() ?? ""
         XCTAssertFalse(eventsText.contains("jwt-secret"))
 
+        // Connected get_media_qos returns sanitized snapshot without raw JWTs, IPs, or TURN credentials.
+        let connectedQoS = await sendRPC(server, #"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"get_media_qos","arguments":{}}}"#)
+        let connectedStructured = connectedQoS?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue
+        XCTAssertEqual(connectedStructured?["available"]?.boolValue, true)
+        let qosObj = connectedStructured?["qos"]?.objectValue
+        XCTAssertEqual(qosObj?["transport_type"]?.stringValue, "udp")
+        XCTAssertEqual(qosObj?["ice_state"]?.stringValue, "connected")
+        XCTAssertEqual(qosObj?["connection_quality"]?.stringValue, "excellent")
+        let qosText = connectedQoS?.prettyJSONString() ?? ""
+        XCTAssertFalse(qosText.contains("jwt-secret"))
+        XCTAssertFalse(qosText.contains("127.0.0.1"))
+        XCTAssertFalse(qosText.lowercased().contains("password"))
+        XCTAssertFalse(qosText.lowercased().contains("credential"))
+
         // Resources & prompts.
-        for uri in ["mumbo-client://state", "mumbo-client://channels", "mumbo-client://participants", "mumbo-client://events"] {
+        for uri in ["mumbo-client://state", "mumbo-client://channels", "mumbo-client://participants", "mumbo-client://events", "mumbo-client://media-qos"] {
             let rr = await sendRPC(server, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"resources/read\",\"params\":{\"uri\":\"\(uri)\"}}")
             XCTAssertNil(rr?.objectValue?["error"])
         }
@@ -154,9 +174,11 @@ final class MumboMCPTests: XCTestCase {
             XCTAssertNil(pr?.objectValue?["error"])
         }
 
-        // Disconnect.
+        // Disconnect clears media QoS availability.
         let disc = await sendRPC(server, #"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"client_disconnect","arguments":{}}}"#)
         XCTAssertEqual(disc?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["connection_state"]?.objectValue?["status"]?.stringValue, "disconnected")
+        let afterDiscQoS = await sendRPC(server, #"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"get_media_qos","arguments":{}}}"#)
+        XCTAssertEqual(afterDiscQoS?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["available"]?.boolValue, false)
     }
 
     #if canImport(Network)

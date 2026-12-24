@@ -40,6 +40,42 @@ var (
 	ErrInvalidInput = errors.New("invalid channel input")
 )
 
+// E2EEMode identifies the application-layer SFrame encryption policy for a channel.
+// The control plane only stores this policy flag/mode and never accepts, stores,
+// or logs plaintext E2EE room keys.
+type E2EEMode string
+
+const (
+	// E2EEModeNone disables application-layer E2EE (transport-layer encryption only).
+	E2EEModeNone E2EEMode = "none"
+	// E2EEModeSFrameSharedKey selects client-managed shared-key SFrame E2EE.
+	E2EEModeSFrameSharedKey E2EEMode = "sframe_shared_key"
+	// E2EEModeSFrameRatchet is reserved for future per-participant ratcheting / MLS flows.
+	E2EEModeSFrameRatchet E2EEMode = "sframe_ratchet"
+)
+
+// NormalizeE2EEPolicy validates and normalizes (e2ee_enabled, e2ee_mode) pairs.
+func NormalizeE2EEPolicy(enabled bool, mode E2EEMode) (bool, E2EEMode, error) {
+	cleaned := E2EEMode(strings.TrimSpace(string(mode)))
+	if !enabled {
+		if cleaned == "" || cleaned == E2EEModeNone {
+			return false, E2EEModeNone, nil
+		}
+		return false, "", fmt.Errorf("%w: e2ee_mode %q requires e2ee_enabled=true", ErrInvalidInput, cleaned)
+	}
+	if cleaned == "" {
+		return true, E2EEModeSFrameSharedKey, nil
+	}
+	switch cleaned {
+	case E2EEModeSFrameSharedKey, E2EEModeSFrameRatchet:
+		return true, cleaned, nil
+	case E2EEModeNone:
+		return false, "", fmt.Errorf("%w: e2ee_mode cannot be %q when e2ee_enabled=true", ErrInvalidInput, cleaned)
+	default:
+		return false, "", fmt.Errorf("%w: unsupported e2ee_mode %q", ErrInvalidInput, cleaned)
+	}
+}
+
 // Channel represents a node in Mumbo's hierarchical channel tree.
 type Channel struct {
 	ID           string       `json:"id"`
@@ -50,6 +86,8 @@ type Channel struct {
 	MaxUsers     int          `json:"max_users"`
 	AudioProfile AudioProfile `json:"audio_profile,omitempty"`
 	Room         string       `json:"room_name"`
+	E2EEEnabled  bool         `json:"e2ee_enabled"`
+	E2EEMode     E2EEMode     `json:"e2ee_mode"`
 	CreatedAt    time.Time    `json:"created_at"`
 }
 
@@ -60,12 +98,14 @@ func (c Channel) RoomName() string {
 
 // CreateRequest describes parameters for creating a new channel.
 type CreateRequest struct {
-	ParentID     string `json:"parent_id"`
-	Name         string `json:"name"`
-	Description  string `json:"description"`
-	Position     int    `json:"position"`
-	MaxUsers     int    `json:"max_users"`
-	AudioProfile string `json:"audio_profile,omitempty"`
+	ParentID     string   `json:"parent_id"`
+	Name         string   `json:"name"`
+	Description  string   `json:"description"`
+	Position     int      `json:"position"`
+	MaxUsers     int      `json:"max_users"`
+	AudioProfile string   `json:"audio_profile,omitempty"`
+	E2EEEnabled  bool     `json:"e2ee_enabled"`
+	E2EEMode     E2EEMode `json:"e2ee_mode"`
 }
 
 // UpdateRequest describes an atomic partial update to an existing channel.
@@ -127,6 +167,12 @@ func NewPersistentStore(p Persistence) (*Store, error) {
 			return nil, fmt.Errorf("%w: persisted channel %q has invalid audio_profile", err, id)
 		}
 		cloned.AudioProfile = profile
+		e2eeEnabled, e2eeMode, err := NormalizeE2EEPolicy(cloned.E2EEEnabled, cloned.E2EEMode)
+		if err != nil {
+			return nil, fmt.Errorf("persisted channel %q: %w", id, err)
+		}
+		cloned.E2EEEnabled = e2eeEnabled
+		cloned.E2EEMode = e2eeMode
 		channels[id] = cloned
 	}
 
@@ -151,6 +197,8 @@ func defaultRootChannel(createdAt time.Time) Channel {
 		MaxUsers:     0,
 		AudioProfile: AudioProfileVoice,
 		Room:         DefaultRoomPrefix + RootChannelID,
+		E2EEEnabled:  false,
+		E2EEMode:     E2EEModeNone,
 		CreatedAt:    createdAt,
 	}
 }
@@ -255,6 +303,10 @@ func (s *Store) Create(req CreateRequest) (Channel, error) {
 	if err != nil {
 		return Channel{}, err
 	}
+	e2eeEnabled, e2eeMode, err := NormalizeE2EEPolicy(req.E2EEEnabled, req.E2EEMode)
+	if err != nil {
+		return Channel{}, err
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -283,6 +335,8 @@ func (s *Store) Create(req CreateRequest) (Channel, error) {
 		MaxUsers:     req.MaxUsers,
 		AudioProfile: audioProfile,
 		Room:         DefaultRoomPrefix + id,
+		E2EEEnabled:  e2eeEnabled,
+		E2EEMode:     e2eeMode,
 		CreatedAt:    s.now(),
 	}
 	s.channels[id] = ch

@@ -241,6 +241,10 @@ func (s *Server) handleAdminCreateToken(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	if ch.E2EEEnabled && (req.Agent || req.Recorder) {
+		writeError(w, http.StatusConflict, "e2ee_incompatible_grant", "agent and recorder tokens cannot join E2EE-enabled channels")
+		return
+	}
 
 	identity := strings.TrimSpace(req.Identity)
 	if identity == "" || utf8.RuneCountInString(identity) > maxIdentityLength {
@@ -326,6 +330,8 @@ func (s *Server) handleAdminCreateToken(w http.ResponseWriter, r *http.Request) 
 		RoomName:    res.RoomName,
 		Identity:    res.Identity,
 		DisplayName: res.DisplayName,
+		E2EEEnabled: ch.E2EEEnabled,
+		E2EEMode:    ch.E2EEMode,
 		ExpiresAt:   res.ExpiresAt,
 	})
 }
