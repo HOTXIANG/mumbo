@@ -525,19 +525,27 @@ func registerMumboAdminTools(
 		if current.Deafened && !targetMuted {
 			return ToolErrorResult("participant_deafened: cannot unmute a deafened participant; undeafen first"), nil
 		}
-		mutedSIDs := make([]string, 0, len(p.AudioTracks))
-		for _, tr := range p.AudioTracks {
-			if err := deps.Rooms.MutePublishedTrack(callCtx, roomName, identity, tr.SID, targetMuted); err != nil {
-				return ToolErrorResult(err.Error()), nil
-			}
-			mutedSIDs = append(mutedSIDs, tr.SID)
-		}
 		next := current
 		if current.Deafened {
 			next.Muted = true
 			next.WasMutedBeforeDeafen = true
 		} else {
 			next.Muted = targetMuted
+		}
+		canPublish := !next.Muted
+		if _, err := deps.Rooms.UpdateParticipant(callCtx, livekit.UpdateParticipantRequest{
+			RoomName:   roomName,
+			Identity:   identity,
+			Permission: &livekit.ParticipantPermissionUpdate{CanPublish: &canPublish},
+		}); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		mutedSIDs := make([]string, 0, len(p.AudioTracks))
+		for _, tr := range p.AudioTracks {
+			if err := deps.Rooms.MutePublishedTrack(callCtx, roomName, identity, tr.SID, targetMuted); err != nil {
+				return ToolErrorResult(err.Error()), nil
+			}
+			mutedSIDs = append(mutedSIDs, tr.SID)
 		}
 		if deps.PresenceTracker != nil {
 			deps.PresenceTracker.SetModerationState(roomName, identity, next)
@@ -618,10 +626,11 @@ func registerMumboAdminTools(
 			next = presence.ModerationState{Muted: restored, Deafened: false, WasMutedBeforeDeafen: false}
 		}
 		canSub := !next.Deafened
+		canPublish := !next.Muted
 		if _, err := deps.Rooms.UpdateParticipant(callCtx, livekit.UpdateParticipantRequest{
 			RoomName:   roomName,
 			Identity:   identity,
-			Permission: &livekit.ParticipantPermissionUpdate{CanSubscribe: &canSub},
+			Permission: &livekit.ParticipantPermissionUpdate{CanSubscribe: &canSub, CanPublish: &canPublish},
 		}); err != nil {
 			return ToolErrorResult(err.Error()), nil
 		}

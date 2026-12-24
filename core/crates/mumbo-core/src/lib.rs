@@ -124,6 +124,10 @@ pub struct PresenceParticipant {
     pub channel_id: String,
     pub room_name: String,
     pub is_muted: bool,
+    #[serde(default)]
+    pub server_muted: bool,
+    #[serde(default)]
+    pub server_deafened: bool,
     pub joined_at: String,
 }
 
@@ -606,7 +610,30 @@ mod tests {
         assert_eq!(presence.participants[0].channel_id, "root");
         assert_eq!(presence.participants[0].room_name, "mumbo-root");
         assert!(!presence.participants[0].is_muted);
+        assert!(!presence.participants[0].server_muted);
+        assert!(!presence.participants[0].server_deafened);
         assert_eq!(presence.participants[0].joined_at, "2026-12-24T12:00:00Z");
+
+        let moderated_presence: PresenceResponse = serde_json::from_str(
+            r#"{
+                "participants": [
+                    {
+                        "identity": "bob",
+                        "display_name": "Bob",
+                        "channel_id": "root",
+                        "room_name": "mumbo-root",
+                        "is_muted": true,
+                        "server_muted": true,
+                        "server_deafened": true,
+                        "joined_at": "2026-12-24T12:00:00Z"
+                    }
+                ]
+            }"#,
+        )
+        .expect("valid moderated PresenceResponse");
+        assert!(moderated_presence.participants[0].is_muted);
+        assert!(moderated_presence.participants[0].server_muted);
+        assert!(moderated_presence.participants[0].server_deafened);
 
         let empty_presence: PresenceResponse =
             serde_json::from_str(r#"{"participants":[]}"#).expect("valid empty PresenceResponse");

@@ -265,13 +265,20 @@ func TestEventsSSE_MultiSubscriberChannelAndPresenceMutationsAndHeartbeat(t *tes
 		t.Fatalf("unexpected presence join payload: %s", f1Join.data)
 	}
 
-	// Moderation mute/unmute updates participant mute flag and emits presence_updated.
+	// Moderation mute/deafen/unmute updates participant flags and emits presence_updated.
 	tracker.SetModerationState(created.RoomName(), "alice", presence.ModerationState{Muted: true})
 	f1Mute := waitForSSEFrame(t, frames1, func(f parsedSSEFrame) bool {
 		return f.event == "presence_updated" && strings.Contains(f.data, `"action":"participant_muted"`)
 	}, "sub1 presence muted")
-	if !strings.Contains(f1Mute.data, `"is_muted":true`) {
-		t.Fatalf("expected is_muted=true in mute event: %s", f1Mute.data)
+	if !strings.Contains(f1Mute.data, `"is_muted":true`) || !strings.Contains(f1Mute.data, `"server_muted":true`) || !strings.Contains(f1Mute.data, `"server_deafened":false`) {
+		t.Fatalf("expected is_muted=true, server_muted=true, server_deafened=false in mute event: %s", f1Mute.data)
+	}
+	tracker.SetModerationState(created.RoomName(), "alice", presence.ModerationState{Muted: true, Deafened: true, WasMutedBeforeDeafen: true})
+	f1Deafen := waitForSSEFrame(t, frames1, func(f parsedSSEFrame) bool {
+		return f.event == "presence_updated" && strings.Contains(f.data, `"action":"participant_deafened"`)
+	}, "sub1 presence deafened")
+	if !strings.Contains(f1Deafen.data, `"server_deafened":true`) || !strings.Contains(f1Deafen.data, `"server_muted":true`) {
+		t.Fatalf("expected server_deafened=true, server_muted=true in deafen event: %s", f1Deafen.data)
 	}
 
 	// Move participant emits presence_updated.

@@ -1105,8 +1105,11 @@ paths:
       operationId: adminMuteParticipant
       summary: Server-mute or unmute a participant's audio tracks
       description: |
-        Requires `moderator` role or higher. Invokes LiveKit `RoomService.MutePublishedTrack`.
-        Rejects unmuting a currently deafened participant with `409 Conflict`.
+        Requires `moderator` role or higher. Updates LiveKit `ParticipantPermission.CanPublish`
+        via `RoomService.UpdateParticipant` (preserving unrelated permissions) and invokes
+        `RoomService.MutePublishedTrack` on active audio tracks. Rejects unmuting a currently
+        deafened participant with `409 Conflict` so deafened users stay muted until undeafened.
+        Active moderation state is retained across reconnects.
       security:
         - adminSessionCookie: []
         - adminBearerAuth: []
@@ -1186,9 +1189,11 @@ paths:
       summary: Server-deafen or undeafen a participant
       description: |
         Requires `moderator` role or higher. Setting `deafened=true` forces `muted=true`,
-        preserves `was_muted_before_deafen`, sets `CanSubscribe: false` via LiveKit
-        `UpdateParticipant`, and mutes published audio tracks. Setting `deafened=false`
-        restores `CanSubscribe: true` and prior mute intent.
+        preserves `was_muted_before_deafen`, sets `CanSubscribe: false` and `CanPublish: false`
+        via LiveKit `UpdateParticipant` (preserving unrelated permissions), and mutes published
+        audio tracks. Setting `deafened=false` restores `CanSubscribe: true`, `CanPublish`
+        from prior mute intent, and track mute state. Active moderation state is retained
+        across reconnects.
       security:
         - adminSessionCookie: []
         - adminBearerAuth: []
@@ -2957,6 +2962,14 @@ components:
           type: string
         is_muted:
           type: boolean
+        server_muted:
+          type: boolean
+          default: false
+          description: Whether the participant is currently server-muted by moderation.
+        server_deafened:
+          type: boolean
+          default: false
+          description: Whether the participant is currently server-deafened by moderation (implies `server_muted=true`).
         metadata:
           type: string
         attributes:

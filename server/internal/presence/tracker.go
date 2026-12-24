@@ -24,12 +24,14 @@ type ModerationState struct {
 // Participant represents an active participant tracked in live room presence.
 // JSON tags match protocol/openapi.yaml and client contracts byte-for-byte.
 type Participant struct {
-	Identity    string    `json:"identity"`
-	DisplayName string    `json:"display_name"`
-	ChannelID   string    `json:"channel_id"`
-	RoomName    string    `json:"room_name"`
-	IsMuted     bool      `json:"is_muted"`
-	JoinedAt    time.Time `json:"joined_at"`
+	Identity       string    `json:"identity"`
+	DisplayName    string    `json:"display_name"`
+	ChannelID      string    `json:"channel_id"`
+	RoomName       string    `json:"room_name"`
+	IsMuted        bool      `json:"is_muted"`
+	ServerMuted    bool      `json:"server_muted"`
+	ServerDeafened bool      `json:"server_deafened"`
+	JoinedAt       time.Time `json:"joined_at"`
 }
 
 // WebhookRoom carries room metadata extracted from a LiveKit webhook payload.
@@ -341,7 +343,7 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 		hadParticipants := len(t.rooms[roomName]) > 0
 		delete(t.rooms, roomName)
 		delete(t.roomStartedAt, roomName)
-		delete(t.moderation, roomName)
+		t.pruneInactiveModerationLocked(roomName)
 		t.recordSourceLocked(events.PresenceSourceWebhook, now)
 		if hadParticipants {
 			listeners, changeEv = t.prepareChangeLocked("room_finished", roomName, channelID, "")
@@ -369,13 +371,16 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 				joinedAt = now
 			}
 		}
+		mod, _ := t.getModerationLocked(roomName, identity)
 		updated := Participant{
-			Identity:    identity,
-			DisplayName: displayName,
-			ChannelID:   channelID,
-			RoomName:    roomName,
-			IsMuted:     existing.IsMuted,
-			JoinedAt:    joinedAt,
+			Identity:       identity,
+			DisplayName:    displayName,
+			ChannelID:      channelID,
+			RoomName:       roomName,
+			IsMuted:        existing.IsMuted || mod.Muted,
+			ServerMuted:    mod.Muted,
+			ServerDeafened: mod.Deafened,
+			JoinedAt:       joinedAt,
 		}
 		room[identity] = updated
 		t.recordSourceLocked(events.PresenceSourceWebhook, now)
@@ -398,7 +403,7 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 				delete(t.roomStartedAt, roomName)
 			}
 		}
-		t.deleteModerationLocked(roomName, identity)
+		t.deleteModerationIfInactiveLocked(roomName, identity)
 		t.recordSourceLocked(events.PresenceSourceWebhook, now)
 		if removed {
 			listeners, changeEv = t.prepareChangeLocked(strings.TrimSpace(ev.Event), roomName, channelID, identity)
@@ -435,7 +440,10 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 				p.DisplayName = name
 			}
 		}
-		p.IsMuted = ev.Track.Muted
+		mod, _ := t.getModerationLocked(roomName, identity)
+		p.ServerMuted = mod.Muted
+		p.ServerDeafened = mod.Deafened
+		p.IsMuted = ev.Track.Muted || mod.Muted
 		room[identity] = p
 		t.recordSourceLocked(events.PresenceSourceWebhook, now)
 		if !existed || prev != p {
@@ -547,21 +555,22 @@ func (t *Tracker) Reconcile(
 	}
 
 	t.mu.Lock()
-	changed := !participantsEqualLocked(t.rooms, next)
-	// Preserve previously known room start timestamps and active moderation state.
+	// Preserve previously known room start timestamps and active moderation state
+	// (including muted/deafened users temporarily absent during reconnect).
 	for roomName := range nextStartedAt {
 		if prev, ok := t.roomStartedAt[roomName]; ok && !prev.IsZero() {
 			nextStartedAt[roomName] = prev
 		}
 	}
 	nextMod := make(map[string]map[string]ModerationState)
-	for roomName, roomMap := range next {
-		prevMod, ok := t.moderation[roomName]
-		if !ok {
-			continue
-		}
-		for identity := range roomMap {
-			if st, exists := prevMod[identity]; exists {
+	for roomName, prevMod := range t.moderation {
+		roomMap := next[roomName]
+		for identity, st := range prevMod {
+			if st.Deafened {
+				st.Muted = true
+			}
+			_, present := roomMap[identity]
+			if present || st.Muted || st.Deafened {
 				if nextMod[roomName] == nil {
 					nextMod[roomName] = make(map[string]ModerationState)
 				}
@@ -569,6 +578,18 @@ func (t *Tracker) Reconcile(
 			}
 		}
 	}
+	for roomName, roomMap := range next {
+		roomMod := nextMod[roomName]
+		for identity, p := range roomMap {
+			if st, exists := roomMod[identity]; exists {
+				p.ServerMuted = st.Muted
+				p.ServerDeafened = st.Deafened
+				p.IsMuted = p.IsMuted || st.Muted
+				roomMap[identity] = p
+			}
+		}
+	}
+	changed := !participantsEqualLocked(t.rooms, next)
 	t.rooms = next
 	t.roomStartedAt = nextStartedAt
 	t.moderation = nextMod
@@ -613,7 +634,8 @@ func (t *Tracker) RemoveRoom(roomName string) {
 	emitPresenceChange(listeners, changeEv)
 }
 
-// RemoveParticipant removes a single tracked participant and its moderation state.
+// RemoveParticipant removes a single tracked participant. Active server mute/deafen
+// moderation state is retained so reconnecting cannot bypass moderation.
 func (t *Tracker) RemoveParticipant(roomName, identity string) {
 	roomName = strings.TrimSpace(roomName)
 	identity = strings.TrimSpace(identity)
@@ -638,7 +660,7 @@ func (t *Tracker) RemoveParticipant(roomName, identity string) {
 			delete(t.roomStartedAt, roomName)
 		}
 	}
-	t.deleteModerationLocked(roomName, identity)
+	t.deleteModerationIfInactiveLocked(roomName, identity)
 	if removed {
 		listeners, changeEv = t.prepareChangeLocked("participant_removed", roomName, channelID, identity)
 	}
@@ -712,8 +734,9 @@ func (t *Tracker) GetModerationState(roomName, identity string) (ModerationState
 	return st, ok
 }
 
-// SetModerationState updates stored moderation state and mirrors Muted onto the
-// tracked participant's IsMuted flag when present.
+// SetModerationState updates stored moderation state and mirrors Muted/Deafened
+// onto the tracked participant when present, broadcasting presence_updated when
+// any effective mute/deafen flag changes.
 func (t *Tracker) SetModerationState(roomName, identity string, st ModerationState) {
 	roomName = strings.TrimSpace(roomName)
 	identity = strings.TrimSpace(identity)
@@ -724,23 +747,41 @@ func (t *Tracker) SetModerationState(roomName, identity string, st ModerationSta
 		st.Muted = true
 	}
 	t.mu.Lock()
-	if t.moderation[roomName] == nil {
-		t.moderation[roomName] = make(map[string]ModerationState)
+	if !st.Muted && !st.Deafened && !st.WasMutedBeforeDeafen {
+		t.deleteModerationLocked(roomName, identity)
+	} else {
+		if t.moderation[roomName] == nil {
+			t.moderation[roomName] = make(map[string]ModerationState)
+		}
+		t.moderation[roomName][identity] = st
 	}
-	t.moderation[roomName][identity] = st
 	var (
 		listeners []func(ChangeEvent)
 		changeEv  ChangeEvent
 	)
 	if room, ok := t.rooms[roomName]; ok {
-		if p, exists := room[identity]; exists && p.IsMuted != st.Muted {
-			p.IsMuted = st.Muted
-			room[identity] = p
-			action := "participant_unmuted"
-			if st.Muted {
-				action = "participant_muted"
+		if p, exists := room[identity]; exists {
+			prevMuted := p.IsMuted
+			prevServerMuted := p.ServerMuted
+			prevServerDeafened := p.ServerDeafened
+			if prevMuted != st.Muted || prevServerMuted != st.Muted || prevServerDeafened != st.Deafened {
+				p.IsMuted = st.Muted
+				p.ServerMuted = st.Muted
+				p.ServerDeafened = st.Deafened
+				room[identity] = p
+				var action string
+				switch {
+				case prevServerDeafened != st.Deafened && st.Deafened:
+					action = "participant_deafened"
+				case prevServerDeafened != st.Deafened && !st.Deafened:
+					action = "participant_undeafened"
+				case st.Muted:
+					action = "participant_muted"
+				default:
+					action = "participant_unmuted"
+				}
+				listeners, changeEv = t.prepareChangeLocked(action, roomName, p.ChannelID, identity)
 			}
-			listeners, changeEv = t.prepareChangeLocked(action, roomName, p.ChannelID, identity)
 		}
 	}
 	t.mu.Unlock()
@@ -890,12 +931,50 @@ func (t *Tracker) ensureRoomLocked(roomName string, now time.Time) map[string]Pa
 	return room
 }
 
+func (t *Tracker) getModerationLocked(roomName, identity string) (ModerationState, bool) {
+	roomMod, ok := t.moderation[roomName]
+	if !ok {
+		return ModerationState{}, false
+	}
+	st, ok := roomMod[identity]
+	if !ok {
+		return ModerationState{}, false
+	}
+	if st.Deafened {
+		st.Muted = true
+	}
+	return st, true
+}
+
 func (t *Tracker) deleteModerationLocked(roomName, identity string) {
 	roomMod, ok := t.moderation[roomName]
 	if !ok {
 		return
 	}
 	delete(roomMod, identity)
+	if len(roomMod) == 0 {
+		delete(t.moderation, roomName)
+	}
+}
+
+func (t *Tracker) deleteModerationIfInactiveLocked(roomName, identity string) {
+	st, ok := t.getModerationLocked(roomName, identity)
+	if !ok || st.Muted || st.Deafened {
+		return
+	}
+	t.deleteModerationLocked(roomName, identity)
+}
+
+func (t *Tracker) pruneInactiveModerationLocked(roomName string) {
+	roomMod, ok := t.moderation[roomName]
+	if !ok {
+		return
+	}
+	for identity, st := range roomMod {
+		if !st.Muted && !st.Deafened {
+			delete(roomMod, identity)
+		}
+	}
 	if len(roomMod) == 0 {
 		delete(t.moderation, roomName)
 	}

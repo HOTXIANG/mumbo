@@ -434,6 +434,27 @@ func (s *Server) handleAdminMuteParticipant(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	next := current
+	if current.Deafened {
+		// Explicit mute while deafened keeps mute active after undeafen.
+		next.Muted = true
+		next.WasMutedBeforeDeafen = true
+	} else {
+		next.Muted = targetMuted
+	}
+
+	canPublish := !next.Muted
+	if _, err := s.rooms.UpdateParticipant(ctx, livekit.UpdateParticipantRequest{
+		RoomName: roomName,
+		Identity: identity,
+		Permission: &livekit.ParticipantPermissionUpdate{
+			CanPublish: &canPublish,
+		},
+	}); err != nil {
+		writeLiveKitModerationError(w, s.logger, "mute", roomName, identity, err)
+		return
+	}
+
 	mutedSIDs := make([]string, 0, len(targetParticipant.AudioTracks))
 	for _, tr := range targetParticipant.AudioTracks {
 		if err := s.rooms.MutePublishedTrack(ctx, roomName, identity, tr.SID, targetMuted); err != nil {
@@ -443,14 +464,6 @@ func (s *Server) handleAdminMuteParticipant(w http.ResponseWriter, r *http.Reque
 		mutedSIDs = append(mutedSIDs, tr.SID)
 	}
 
-	next := current
-	if current.Deafened {
-		// Explicit mute while deafened keeps mute active after undeafen.
-		next.Muted = true
-		next.WasMutedBeforeDeafen = true
-	} else {
-		next.Muted = targetMuted
-	}
 	if s.presence != nil {
 		s.presence.SetModerationState(roomName, identity, next)
 	}
@@ -472,6 +485,7 @@ func (s *Server) handleAdminMuteParticipant(w http.ResponseWriter, r *http.Reque
 			"muted":                   next.Muted,
 			"deafened":                next.Deafened,
 			"was_muted_before_deafen": next.WasMutedBeforeDeafen,
+			"can_publish":             canPublish,
 			"muted_track_count":       len(mutedSIDs),
 		},
 	})
@@ -546,11 +560,13 @@ func (s *Server) handleAdminDeafenParticipant(w http.ResponseWriter, r *http.Req
 	}
 
 	canSubscribe := !next.Deafened
+	canPublish := !next.Muted
 	if _, err := s.rooms.UpdateParticipant(ctx, livekit.UpdateParticipantRequest{
 		RoomName: roomName,
 		Identity: identity,
 		Permission: &livekit.ParticipantPermissionUpdate{
 			CanSubscribe: &canSubscribe,
+			CanPublish:   &canPublish,
 		},
 	}); err != nil {
 		writeLiveKitModerationError(w, s.logger, "deafen", roomName, identity, err)
@@ -588,6 +604,7 @@ func (s *Server) handleAdminDeafenParticipant(w http.ResponseWriter, r *http.Req
 			"deafened":                next.Deafened,
 			"was_muted_before_deafen": next.WasMutedBeforeDeafen,
 			"can_subscribe":           canSubscribe,
+			"can_publish":             canPublish,
 			"muted_track_count":       len(mutedSIDs),
 		},
 	})

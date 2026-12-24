@@ -344,11 +344,39 @@ public struct MumboWorkspaceView: View {
     }
 
     private func macAudioToolbarButton(control: ToolbarAudioControl) -> some View {
+        let isLocked: Bool = {
+            switch control {
+            case .deafen: return store.isServerDeafened
+            case .mute: return store.isServerMuted || store.isServerDeafened
+            }
+        }()
+
         let title: String = {
             switch control {
-            case .deafen: return store.isDeafened ? "Undeafen" : "Deafen"
-            case .mute: return store.isMuted ? "Unmute" : "Mute"
+            case .deafen:
+                if store.isServerDeafened {
+                    return "Deafened by server moderator"
+                }
+                return store.isDeafened ? "Undeafen" : "Deafen"
+            case .mute:
+                if store.isServerDeafened {
+                    return "Muted and deafened by server moderator"
+                }
+                if store.isServerMuted {
+                    return "Muted by server moderator"
+                }
+                return store.isMuted ? "Unmute" : "Mute"
             }
+        }()
+
+        let tooltip: String = {
+            if isLocked {
+                switch control {
+                case .deafen: return "Deafened by server moderator — cannot undeafen locally"
+                case .mute: return "Muted by server moderator — cannot unmute locally"
+                }
+            }
+            return title
         }()
 
         return Button {
@@ -363,16 +391,22 @@ public struct MumboWorkspaceView: View {
             Group {
                 switch control {
                 case .deafen:
-                    Image(systemName: store.isDeafened ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        .font(.system(size: 16))
-                        .foregroundStyle(store.isDeafened ? Color.red : Color.primary)
-                case .mute:
-                    Image(systemName: store.isMuted ? "mic.slash.fill" : "mic.fill")
+                    Image(systemName: (store.isDeafened || store.isServerDeafened) ? "speaker.slash.fill" : "speaker.wave.2.fill")
                         .font(.system(size: 16))
                         .foregroundStyle(
-                            store.isDeafened
-                                ? Color.red
-                                : (store.isMuted ? Color.orange : Color.primary)
+                            store.isServerDeafened
+                                ? Color.blue
+                                : (store.isDeafened ? Color.red : Color.primary)
+                        )
+                case .mute:
+                    Image(systemName: (store.isMuted || store.isServerMuted || store.isServerDeafened) ? "mic.slash.fill" : "mic.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(
+                            (store.isServerMuted || store.isServerDeafened)
+                                ? Color.blue
+                                : (store.isDeafened
+                                    ? Color.red
+                                    : (store.isMuted ? Color.orange : Color.primary))
                         )
                 }
             }
@@ -381,8 +415,9 @@ public struct MumboWorkspaceView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
+        .disabled(isLocked)
         .accessibilityLabel(title)
-        .help(title)
+        .help(tooltip)
     }
 
     private var searchBar: some View {
@@ -543,10 +578,19 @@ public struct MumboWorkspaceView: View {
             }
 
             if isJoined {
+                let hardMuted = store.isMuted || store.isServerMuted || store.isServerDeafened || store.isDeafened
+                let micColor: Color = (store.isServerMuted || store.isServerDeafened)
+                    ? .blue
+                    : (store.isDeafened ? .red : (store.isMuted ? .orange : .green))
                 HStack(spacing: 10) {
-                    Image(systemName: store.isMuted ? "mic.slash.fill" : "mic.fill")
+                    Image(systemName: hardMuted ? "mic.slash.fill" : "mic.fill")
                         .font(.caption)
-                        .foregroundStyle(store.isMuted ? .orange : .green)
+                        .foregroundStyle(micColor)
+                        .accessibilityLabel(
+                            store.isServerDeafened
+                                ? "Muted and deafened by server moderator"
+                                : (store.isServerMuted ? "Muted by server moderator" : (hardMuted ? "Muted" : "Live microphone"))
+                        )
                     AudioBarView(level: store.localAudioLevel, lower: 0.08, upper: 0.25, height: 14)
                     Text("\(Int((Double(store.localAudioLevel) * 100).rounded()))%")
                         .font(.caption2.monospacedDigit())

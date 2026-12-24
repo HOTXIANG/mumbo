@@ -19,6 +19,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
+	"github.com/livekit/protocol/auth"
 	lkproto "github.com/livekit/protocol/livekit"
 )
 
@@ -121,8 +122,13 @@ func (m *mockModerationRoomManager) UpdateParticipant(_ context.Context, req liv
 	for i := range m.participants[req.RoomName] {
 		p := &m.participants[req.RoomName][i]
 		if p.Identity == req.Identity {
-			if req.Permission != nil && req.Permission.CanSubscribe != nil {
-				p.CanSubscribe = *req.Permission.CanSubscribe
+			if req.Permission != nil {
+				if req.Permission.CanSubscribe != nil {
+					p.CanSubscribe = *req.Permission.CanSubscribe
+				}
+				if req.Permission.CanPublish != nil {
+					p.CanPublish = *req.Permission.CanPublish
+				}
 			}
 			cp := *p
 			return &cp, nil
@@ -450,6 +456,68 @@ func TestAdminRoomsModerationAndChannelPatch(t *testing.T) {
 	if modResp.Muted == nil || !*modResp.Muted || modResp.Deafened == nil || !*modResp.Deafened || modResp.WasMutedBeforeDeafen == nil || *modResp.WasMutedBeforeDeafen {
 		t.Fatalf("unexpected deafen response: %+v", modResp)
 	}
+	if last := mockRooms.updateCalls[len(mockRooms.updateCalls)-1]; last.Permission == nil || last.Permission.CanSubscribe == nil || *last.Permission.CanSubscribe || last.Permission.CanPublish == nil || *last.Permission.CanPublish {
+		t.Fatalf("expected deafen to set CanSubscribe=false and CanPublish=false, got %+v", last.Permission)
+	}
+	// Public presence exposes server_muted and server_deafened synchronously.
+	presRec := doAdminRequest(t, h, http.MethodGet, "/api/v1/presence", "", "", nil)
+	if presRec.Code != http.StatusOK {
+		t.Fatalf("GET presence: want 200, got %d", presRec.Code)
+	}
+	var presResp presenceResponse
+	_ = json.Unmarshal(presRec.Body.Bytes(), &presResp)
+	foundAlice := false
+	for _, p := range presResp.Participants {
+		if p.Identity == "alice" {
+			foundAlice = true
+			if !p.IsMuted || !p.ServerMuted || !p.ServerDeafened {
+				t.Fatalf("expected alice server_muted=true, server_deafened=true in /api/v1/presence, got %+v", p)
+			}
+		}
+	}
+	if !foundAlice {
+		t.Fatalf("alice missing from /api/v1/presence: %+v", presResp.Participants)
+	}
+
+	// Reconnecting deafened user requesting /token receives JWT with canPublish=false and canSubscribe=false.
+	tracker.HandleWebhookEvent(presence.WebhookEvent{
+		Event:       "participant_left",
+		Room:        presence.WebhookRoom{Name: "mumbo-root"},
+		Participant: presence.WebhookParticipant{Identity: "alice"},
+	}, func(rn string) string {
+		if ch, ok := store.GetByRoomName(rn); ok {
+			return ch.ID
+		}
+		return ""
+	})
+	tokRec := doAdminRequest(t, h, http.MethodPost, "/api/v1/channels/root/token", "", "", map[string]any{"identity": "alice", "display_name": "Alice"})
+	if tokRec.Code != http.StatusOK {
+		t.Fatalf("POST token for deafened alice: want 200, got %d (%s)", tokRec.Code, tokRec.Body.String())
+	}
+	var tokResp joinTokenResponse
+	_ = json.Unmarshal(tokRec.Body.Bytes(), &tokResp)
+	verifier, err := auth.ParseAPIToken(tokResp.Token)
+	if err != nil {
+		t.Fatalf("ParseAPIToken: %v", err)
+	}
+	_, claims, err := verifier.Verify(cfg.LiveKitAPISecret)
+	if err != nil {
+		t.Fatalf("verify JWT: %v", err)
+	}
+	if claims.Video == nil || claims.Video.CanPublish == nil || *claims.Video.CanPublish || claims.Video.CanSubscribe == nil || *claims.Video.CanSubscribe {
+		t.Fatalf("expected deafened reconnect JWT to enforce canPublish=false and canSubscribe=false, got %+v", claims.Video)
+	}
+	// Restore alice into tracker for the rest of the test flow.
+	tracker.HandleWebhookEvent(presence.WebhookEvent{
+		Event:       "participant_joined",
+		Room:        presence.WebhookRoom{Name: "mumbo-root"},
+		Participant: presence.WebhookParticipant{Identity: "alice", Name: "Alice"},
+	}, func(rn string) string {
+		if ch, ok := store.GetByRoomName(rn); ok {
+			return ch.ID
+		}
+		return ""
+	})
 
 	// Re-deafen is idempotent and preserves was_muted_before_deafen=false.
 	rec = doAdminRequest(t, h, http.MethodPost, "/api/v1/admin/rooms/mumbo-root/participants/alice/deafen", "mod-sess", "mod-csrf", map[string]any{"deafened": true})
@@ -461,13 +529,13 @@ func TestAdminRoomsModerationAndChannelPatch(t *testing.T) {
 		t.Fatalf("re-deafen overwrote was_muted_before_deafen: %+v", modResp)
 	}
 
-	// Unmuting while deafened returns 409 Conflict.
+	// Unmuting while deafened returns 409 Conflict and preserves muted=true, deafened=true.
 	rec = doAdminRequest(t, h, http.MethodPost, "/api/v1/admin/rooms/mumbo-root/participants/alice/mute", "mod-sess", "mod-csrf", map[string]any{"muted": false})
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("unmute while deafened: want 409, got %d (%s)", rec.Code, rec.Body.String())
 	}
 
-	// Undeafen restores muted=false and can_subscribe=true.
+	// Undeafen restores muted=false, can_subscribe=true, and can_publish=true.
 	rec = doAdminRequest(t, h, http.MethodPost, "/api/v1/admin/rooms/mumbo-root/participants/alice/deafen", "mod-sess", "mod-csrf", map[string]any{"deafened": false})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("undeafen alice: want 200, got %d (%s)", rec.Code, rec.Body.String())
@@ -476,8 +544,32 @@ func TestAdminRoomsModerationAndChannelPatch(t *testing.T) {
 	if modResp.Muted == nil || *modResp.Muted || modResp.Deafened == nil || *modResp.Deafened || modResp.CanSubscribe == nil || !*modResp.CanSubscribe {
 		t.Fatalf("unexpected undeafen response: %+v", modResp)
 	}
+	if last := mockRooms.updateCalls[len(mockRooms.updateCalls)-1]; last.Permission == nil || last.Permission.CanSubscribe == nil || !*last.Permission.CanSubscribe || last.Permission.CanPublish == nil || !*last.Permission.CanPublish {
+		t.Fatalf("expected undeafen to restore CanSubscribe=true and CanPublish=true, got %+v", last.Permission)
+	}
 
-	// Deafen muted Bob, then undeafen -> restores muted=true.
+	// Explicit server-mute enforces CanPublish=false on SFU and /token reconnect.
+	rec = doAdminRequest(t, h, http.MethodPost, "/api/v1/admin/rooms/mumbo-root/participants/alice/mute", "mod-sess", "mod-csrf", map[string]any{"muted": true})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("mute alice: want 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if last := mockRooms.updateCalls[len(mockRooms.updateCalls)-1]; last.Permission == nil || last.Permission.CanPublish == nil || *last.Permission.CanPublish {
+		t.Fatalf("expected mute to set CanPublish=false, got %+v", last.Permission)
+	}
+	tokRec = doAdminRequest(t, h, http.MethodPost, "/api/v1/channels/root/token", "", "", map[string]any{"identity": "alice", "display_name": "Alice"})
+	_ = json.Unmarshal(tokRec.Body.Bytes(), &tokResp)
+	verifier, _ = auth.ParseAPIToken(tokResp.Token)
+	_, claims, _ = verifier.Verify(cfg.LiveKitAPISecret)
+	if claims.Video == nil || claims.Video.CanPublish == nil || *claims.Video.CanPublish || claims.Video.CanSubscribe == nil || !*claims.Video.CanSubscribe {
+		t.Fatalf("expected muted reconnect JWT to enforce canPublish=false and canSubscribe=true, got %+v", claims.Video)
+	}
+	// Clear alice's server mute for subsequent move/kick checks.
+	rec = doAdminRequest(t, h, http.MethodPost, "/api/v1/admin/rooms/mumbo-root/participants/alice/mute", "mod-sess", "mod-csrf", map[string]any{"muted": false})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unmute alice: want 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Deafen muted Bob, then undeafen -> restores muted=true and CanPublish=false.
 	rec = doAdminRequest(t, h, http.MethodPost, "/api/v1/admin/rooms/"+teamCh.RoomName()+"/participants/bob/deafen", "mod-sess", "mod-csrf", map[string]any{"deafened": true})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("deafen bob: want 200, got %d", rec.Code)
@@ -489,6 +581,9 @@ func TestAdminRoomsModerationAndChannelPatch(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &modResp)
 	if modResp.Muted == nil || !*modResp.Muted {
 		t.Fatalf("expected Bob mute=true restored after undeafen, got %+v", modResp)
+	}
+	if last := mockRooms.updateCalls[len(mockRooms.updateCalls)-1]; last.Permission == nil || last.Permission.CanSubscribe == nil || !*last.Permission.CanSubscribe || last.Permission.CanPublish == nil || *last.Permission.CanPublish {
+		t.Fatalf("expected Bob undeafen to restore CanSubscribe=true and keep CanPublish=false, got %+v", last.Permission)
 	}
 
 	// Move Alice into full Team channel (max_users=1, occupied by Bob) -> 409 before SFU call.

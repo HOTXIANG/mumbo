@@ -156,6 +156,8 @@ public protocol VoiceTransport: AnyObject {
     var connectionState: VoiceConnectionState { get }
     var isMuted: Bool { get }
     var isDeafened: Bool { get }
+    var isServerMuted: Bool { get }
+    var isServerDeafened: Bool { get }
     var localAudioLevel: Float { get }
     var participants: [MumboParticipant] { get }
     var inputDevices: [MumboAudioDevice] { get }
@@ -235,6 +237,9 @@ public protocol VoiceTransport: AnyObject {
 }
 
 public extension VoiceTransport {
+    var isServerMuted: Bool { false }
+    var isServerDeafened: Bool { false }
+
     func fetchMediaQoS() async -> MediaQoSSnapshot? {
         currentMediaQoS
     }
@@ -267,6 +272,12 @@ public final class MockVoiceTransport: VoiceTransport {
         didSet { onStateChange?() }
     }
     public private(set) var isDeafened: Bool = false {
+        didSet { onStateChange?() }
+    }
+    public private(set) var isServerMuted: Bool = false {
+        didSet { onStateChange?() }
+    }
+    public private(set) var isServerDeafened: Bool = false {
         didSet { onStateChange?() }
     }
     public var localAudioLevel: Float = 0.0 {
@@ -681,8 +692,24 @@ public final class MockVoiceTransport: VoiceTransport {
         }
     }
 
+    public func setServerModerationState(muted: Bool, deafened: Bool) {
+        let nextServerDeafened = deafened
+        let nextServerMuted = muted || deafened
+        isServerDeafened = nextServerDeafened
+        isServerMuted = nextServerMuted
+        if nextServerDeafened {
+            isDeafened = true
+            isMuted = true
+            localAudioLevel = 0.0
+        } else if nextServerMuted {
+            isMuted = true
+            localAudioLevel = 0.0
+        }
+        onStateChange?()
+    }
+
     public func setMuted(_ muted: Bool) async throws {
-        let effectiveMuted = isDeafened ? true : muted
+        let effectiveMuted = (isDeafened || isServerMuted || isServerDeafened) ? true : muted
         isMuted = effectiveMuted
         if effectiveMuted {
             localAudioLevel = 0.0
@@ -690,8 +717,12 @@ public final class MockVoiceTransport: VoiceTransport {
     }
 
     public func setDeafened(_ deafened: Bool) async throws {
-        isDeafened = deafened
-        if deafened {
+        let effectiveDeafened = isServerDeafened ? true : deafened
+        isDeafened = effectiveDeafened
+        if effectiveDeafened {
+            isMuted = true
+            localAudioLevel = 0.0
+        } else if isServerMuted {
             isMuted = true
             localAudioLevel = 0.0
         }
