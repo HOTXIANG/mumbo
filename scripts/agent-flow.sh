@@ -298,11 +298,13 @@ cmd_pr_check() {
 
   local changed_tmp
   changed_tmp="$(mktemp)"
-  trap 'rm -f "$changed_tmp"' RETURN
   git fetch origin main --quiet || true
   git diff --name-only origin/main...HEAD > "$changed_tmp"
 
-  python3 "$VALIDATOR" check-pr --title "$title" --body-file "$body_file" --changed-files-file "$changed_tmp"
+  local rc=0
+  python3 "$VALIDATOR" check-pr --title "$title" --body-file "$body_file" --changed-files-file "$changed_tmp" || rc=$?
+  rm -f "$changed_tmp"
+  return "$rc"
 }
 
 cmd_pr_submit() {
@@ -331,27 +333,32 @@ cmd_pr_submit() {
   local changed_tmp json_tmp
   changed_tmp="$(mktemp)"
   json_tmp="$(mktemp)"
-  trap 'rm -f "$changed_tmp" "$json_tmp"' RETURN
 
   git fetch origin main --quiet || true
   git diff --name-only origin/main...HEAD > "$changed_tmp"
 
-  python3 "$VALIDATOR" check-pr \
+  if ! python3 "$VALIDATOR" check-pr \
     --title "$title" \
     --body-file "$body_file" \
     --changed-files-file "$changed_tmp" \
-    --json > "$json_tmp" || {
-      cat "$json_tmp" >&2
-      die "PR governance validation failed"
-    }
+    --json > "$json_tmp"; then
+    cat "$json_tmp" >&2
+    rm -f "$changed_tmp" "$json_tmp"
+    die "PR governance validation failed"
+  fi
 
-  python3 - "$json_tmp" "$issue_num" <<'PY'
+  if ! python3 - "$json_tmp" "$issue_num" <<'PY'
 import json, sys
 data = json.loads(open(sys.argv[1], encoding="utf-8").read())
 target = int(sys.argv[2])
 if target not in data.get("issue_numbers", []):
     sys.exit(f"error: PR body must link target Issue #{target} (found: {data.get('issue_numbers', [])})")
 PY
+  then
+    rm -f "$changed_tmp" "$json_tmp"
+    exit 1
+  fi
+  rm -f "$changed_tmp" "$json_tmp"
 
   git push -u origin "$branch"
 
