@@ -13,7 +13,7 @@ Before sharing a rolling preview or release build with human testers, run the **
 | **3. Presence Reconciliation** | Tier A | `scripts/qa_real_user_gate.py` | Checks `GET /readyz` (`livekit`, `redis`, `persistence`) and validates `GET /api/v1/presence` JSON schema. |
 | **4. Remote Audio Playback** | Tier A | `scripts/qa_real_user_gate.py` | Performs a comment-stripped audit of `core/crates/mumbo-voice/src/livekit_adapter.rs` (`RoomEvent::TrackSubscribed`, `RoomEvent::TrackUnsubscribed`, and a remote playback sink such as `NativeAudioStream`), and optionally checks live `AUDIO`/`MICROPHONE` tracks via LiveKit Twirp `ListParticipants`. |
 | **5. LiveKit SFU Ready** | Tier A | `scripts/qa_real_user_gate.py` | Mints an HMAC-SHA256 admin JWT (`roomAdmin`, `roomList`) and verifies `POST /twirp/livekit.RoomService/ListRooms`. |
-| **Linux Runtime Compat** | Tier B | `scripts/qa_real_user_gate.py` | Optional `--linux-tarball` check inspecting `GLIBC_x.y` requirements inside `libmumbo_voice.so`, `libmumbo_core.so`, and `mumbo-linux` (`<= GLIBC_2.35` for Ubuntu 22.04 LTS compatibility). |
+| **Linux Runtime Compat** | Tier B | `scripts/qa_real_user_gate.py` | Optional `--linux-tarball` check inspecting ELF64 `GLIBC_x.y` requirements inside `libmumbo_voice.so`, `libmumbo_core.so`, and `mumbo-linux`. Shared libraries enforce required and weak `<= GLIBC_2.35` (Ubuntu 22.04 LTS); `mumbo-linux` enforces required `<= GLIBC_2.35` (currently `GLIBC_2.34`) and caps optional `VER_FLG_WEAK` references (such as `pidfd_spawnp`/`pidfd_getpid@GLIBC_2.39` from Rust `std::process::Command` linked on Ubuntu 24.04) at `<= GLIBC_2.39`. The GTK 4.12 / libadwaita 1.4 GUI binary still targets Ubuntu 24.04+. |
 
 ### Tier Policy
 
