@@ -50,6 +50,23 @@ LiveKit `v1.14.1` OSS supports explicit room-level worker dispatching via `Agent
 | `room.departure_timeout` | `20` s | Preserve participant slot during brief Wi-Fi ↔ cellular handoffs |
 | `room.enabled_codecs` | `audio/opus`, `audio/red` | Enable Opus voice resilience paired with client-side FEC/RED/DTX |
 
+## Optional Screen Sharing & Video Channels (ACL-Gated)
+
+Mumbo remains **audio-only by default**: newly created channels default to `allow_screen_share: false` and `allow_video: false`.
+
+- **SFU-enforced ACL (`VideoGrant.canPublishSources`):** When minting join tokens on `POST /api/v1/channels/{id}/token`, `mumbo-server` always narrows `canPublishSources` to `["microphone"]` by default. Enabling `allow_screen_share` adds `"screen_share"` and `"screen_share_audio"`; enabling `allow_video` adds `"camera"`.
+- **Optional video codecs & FlexFEC-03:** `livekit.prod.example.yaml` keeps the audio-only codec baseline active and includes commented entries for `video/vp8`, `video/vp9`, `video/h264`, `video/av1`, and optional `video/flexfec-03` weak-network FEC repair (LiveKit `v1.14.1+`).
+- **Bandwidth hygiene:** Video and screen-share publishers should enable Simulcast/SVC and Dynacast so streams pause automatically when no participant subscribes.
+- **Privacy invariant:** Screen sharing and camera capture must only start on explicit user action—never automatically on launch or room join.
+
+| Platform | Screen Capture Boundary | Notes |
+| --- | --- | --- |
+| macOS | ScreenCaptureKit | Native Swift SDK boundary (no Electron/WebView shell) |
+| iOS | ReplayKit | Broadcast Upload Extension boundary |
+| Android | MediaProjection | Contract-only in this milestone |
+| Linux | PipeWire | Contract-only in this milestone |
+| Web | `getDisplayMedia` | Contract-only in this milestone |
+
 ## Pre-Deployment Checklist
 
 1. Copy `livekit.prod.example.yaml` to a secret-managed path outside the repo (never commit live credentials).

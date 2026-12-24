@@ -587,12 +587,14 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	canPublishSources := livekit.PublishSourcesForChannel(ch.AllowScreenShare, ch.AllowVideo)
 	res, err := s.minter.MintJoinToken(livekit.TokenRequest{
-		Identity:    identity,
-		DisplayName: displayName,
-		RoomName:    ch.RoomName(),
-		Metadata:    req.Metadata,
-		Attributes:  attrs,
+		Identity:          identity,
+		DisplayName:       displayName,
+		RoomName:          ch.RoomName(),
+		Metadata:          req.Metadata,
+		Attributes:        attrs,
+		CanPublishSources: canPublishSources,
 	})
 	if err != nil {
 		s.metrics.RecordTokenMint(false)
