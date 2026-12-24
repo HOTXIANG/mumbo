@@ -12,6 +12,8 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+	"github.com/HOTXIANG/mumbo/server/internal/rbac"
+	"github.com/HOTXIANG/mumbo/server/internal/users"
 )
 
 // WithACLStore wires a custom acl.Store for inherited channel ACL persistence.
@@ -210,6 +212,13 @@ func (s *Server) buildChannelACLResponse(ctx context.Context, channelID string, 
 		inherited = []acl.InheritedRule{}
 	}
 	summary := acl.Evaluate(path, allACLs, subject)
+	if s.rbac != nil {
+		rolesMap, overridesMap, _, loadErr := s.loadPermissionState(ctx)
+		if loadErr == nil {
+			rbacSubj, _ := s.resolveRBACSubject(ctx, subject.Identity, subject.Roles, subject.IsAdmin)
+			summary = rbac.Evaluate(path, rolesMap, overridesMap, allACLs, rbacSubj)
+		}
+	}
 
 	return channelACLResponse{
 		ChannelID:        channelID,
@@ -222,19 +231,180 @@ func (s *Server) buildChannelACLResponse(ctx context.Context, channelID string, 
 	}, nil
 }
 
+func (s *Server) loadPermissionState(ctx context.Context) (
+	map[string]rbac.Role,
+	map[string]rbac.ChannelRoleOverrides,
+	map[string]acl.ChannelACL,
+	error,
+) {
+	rolesMap := map[string]rbac.Role{}
+	overridesMap := map[string]rbac.ChannelRoleOverrides{}
+	if s.rbac != nil {
+		loadedRoles, err := s.rbac.RolesMap(ctx)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		rolesMap = loadedRoles
+		loadedOverrides, err := s.rbac.ListChannelOverrides(ctx)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		overridesMap = loadedOverrides
+	}
+	aclMap := map[string]acl.ChannelACL{}
+	if s.acl != nil {
+		loadedACLs, err := s.acl.List(ctx)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		aclMap = loadedACLs
+	}
+	return rolesMap, overridesMap, aclMap, nil
+}
+
+func (s *Server) resolveRBACSubject(ctx context.Context, identity string, fallbackRoles []string, isAdmin bool) (rbac.Subject, bool) {
+	subj := rbac.Subject{
+		Identity: strings.TrimSpace(identity),
+		RoleIDs:  fallbackRoles,
+		IsAdmin:  isAdmin,
+	}
+	if s.users == nil || subj.Identity == "" {
+		return subj, false
+	}
+	u, err := s.users.GetByIdentity(ctx, subj.Identity)
+	if err != nil {
+		return subj, false
+	}
+	subj.RoleIDs = u.Roles
+	return subj, u.Status == users.StatusDeactivated
+}
+
 func (s *Server) evaluateChannelPermissions(ctx context.Context, channelID string, subject acl.Subject) (acl.EffectivePermissions, error) {
 	path, err := s.channels.Ancestors(channelID)
 	if err != nil {
 		return acl.EffectivePermissions{}, err
 	}
-	if s.acl == nil {
-		return acl.Evaluate(path, nil, subject), nil
-	}
-	allACLs, err := s.acl.List(ctx)
+	rolesMap, overridesMap, allACLs, err := s.loadPermissionState(ctx)
 	if err != nil {
 		return acl.EffectivePermissions{}, err
 	}
-	return acl.Evaluate(path, allACLs, subject), nil
+	rbacSubj, _ := s.resolveRBACSubject(ctx, subject.Identity, subject.Roles, subject.IsAdmin)
+	return rbac.Evaluate(path, rolesMap, overridesMap, allACLs, rbacSubj), nil
+}
+
+func (s *Server) removeLiveParticipant(ctx context.Context, ch channel.Channel, identity, reason string) *aclSyncError {
+	rmCtx, rmCancel := context.WithTimeout(ctx, roomCallTimeout)
+	err := s.rooms.RemoveParticipant(rmCtx, ch.RoomName(), identity)
+	rmCancel()
+	if err != nil && !errors.Is(err, livekit.ErrParticipantNotFound) && !livekit.IsUncreatedRoomError(err) {
+		return &aclSyncError{
+			ChannelID: ch.ID,
+			RoomName:  ch.RoomName(),
+			Identity:  identity,
+			Action:    "remove_participant",
+			Error:     err.Error(),
+		}
+	}
+	if s.presence != nil {
+		s.presence.RemoveParticipant(ch.RoomName(), identity)
+	}
+	if s.eventLog != nil {
+		s.eventLog.Record("acl_participant_removed", ch.ID, map[string]any{
+			"channel_id": ch.ID,
+			"room_name":  ch.RoomName(),
+			"identity":   identity,
+			"reason":     reason,
+		})
+	}
+	return nil
+}
+
+func (s *Server) applyParticipantPermissions(ctx context.Context, ch channel.Channel, p livekit.ParticipantSnapshot, perms acl.EffectivePermissions) []aclSyncError {
+	if !perms.Enter {
+		if syncErr := s.removeLiveParticipant(ctx, ch, p.Identity, "enter_denied_by_acl"); syncErr != nil {
+			return []aclSyncError{*syncErr}
+		}
+		return nil
+	}
+
+	sources := perms.PublishSources()
+	canPublish := len(sources) > 0
+	canPublishData := perms.CanPublishData()
+	var canSubscribe *bool
+	if s.presence != nil {
+		if mod, ok := s.presence.GetModerationState(ch.RoomName(), p.Identity); ok {
+			if mod.Deafened {
+				canPublish = false
+				sub := false
+				canSubscribe = &sub
+			} else if mod.Muted {
+				canPublish = false
+			}
+		}
+	}
+
+	updCtx, updCancel := context.WithTimeout(ctx, roomCallTimeout)
+	_, err := s.rooms.UpdateParticipant(updCtx, livekit.UpdateParticipantRequest{
+		RoomName: ch.RoomName(),
+		Identity: p.Identity,
+		Permission: &livekit.ParticipantPermissionUpdate{
+			CanSubscribe:      canSubscribe,
+			CanPublish:        &canPublish,
+			CanPublishData:    &canPublishData,
+			CanPublishSources: sources,
+			SetPublishSources: true,
+		},
+	})
+	updCancel()
+	if err != nil {
+		if errors.Is(err, livekit.ErrParticipantNotFound) || livekit.IsUncreatedRoomError(err) {
+			return nil
+		}
+		return []aclSyncError{{
+			ChannelID: ch.ID,
+			RoomName:  ch.RoomName(),
+			Identity:  p.Identity,
+			Action:    "update_participant",
+			Error:     err.Error(),
+		}}
+	}
+
+	var syncErrors []aclSyncError
+	tracks := p.Tracks
+	if len(tracks) == 0 && len(p.AudioTracks) > 0 {
+		tracks = make([]livekit.TrackSnapshot, len(p.AudioTracks))
+		for i, at := range p.AudioTracks {
+			if at.Source == "" {
+				at.Source = "microphone"
+			}
+			tracks[i] = at
+		}
+	}
+	for _, tr := range tracks {
+		if tr.Muted || strings.TrimSpace(tr.SID) == "" {
+			continue
+		}
+		source := strings.ToLower(strings.TrimSpace(tr.Source))
+		if source == "" && strings.EqualFold(tr.Type, "audio") {
+			source = "microphone"
+		}
+		if source == "" || perms.AllowsTrackSource(source) {
+			continue
+		}
+		muteCtx, muteCancel := context.WithTimeout(ctx, roomCallTimeout)
+		mErr := s.rooms.MutePublishedTrack(muteCtx, ch.RoomName(), p.Identity, tr.SID, true)
+		muteCancel()
+		if mErr != nil && !errors.Is(mErr, livekit.ErrParticipantNotFound) && !livekit.IsUncreatedRoomError(mErr) {
+			syncErrors = append(syncErrors, aclSyncError{
+				ChannelID: ch.ID,
+				RoomName:  ch.RoomName(),
+				Identity:  p.Identity,
+				Action:    "mute_published_track",
+				Error:     mErr.Error(),
+			})
+		}
+	}
+	return syncErrors
 }
 
 func (s *Server) syncChannelACLs(ctx context.Context, rootID string) ([]string, int, []aclSyncError) {
@@ -247,18 +417,14 @@ func (s *Server) syncChannelACLs(ctx context.Context, rootID string) ([]string, 
 		return affectedIDs, 0, syncErrors
 	}
 
-	allACLs := map[string]acl.ChannelACL{}
-	if s.acl != nil {
-		loaded, err := s.acl.List(ctx)
-		if err != nil {
-			syncErrors = append(syncErrors, aclSyncError{
-				ChannelID: rootID,
-				Action:    "load_acls",
-				Error:     err.Error(),
-			})
-			return affectedIDs, 0, syncErrors
-		}
-		allACLs = loaded
+	rolesMap, overridesMap, allACLs, err := s.loadPermissionState(ctx)
+	if err != nil {
+		syncErrors = append(syncErrors, aclSyncError{
+			ChannelID: rootID,
+			Action:    "load_acls",
+			Error:     err.Error(),
+		})
+		return affectedIDs, 0, syncErrors
 	}
 
 	synced := 0
@@ -295,113 +461,19 @@ func (s *Server) syncChannelACLs(ctx context.Context, rootID string) ([]string, 
 		}
 
 		for _, p := range participants {
-			perms := acl.Evaluate(path, allACLs, acl.Subject{Identity: p.Identity})
-			if !perms.Enter {
-				rmCtx, rmCancel := context.WithTimeout(ctx, roomCallTimeout)
-				err := s.rooms.RemoveParticipant(rmCtx, ch.RoomName(), p.Identity)
-				rmCancel()
-				if err != nil && !errors.Is(err, livekit.ErrParticipantNotFound) && !livekit.IsUncreatedRoomError(err) {
-					syncErrors = append(syncErrors, aclSyncError{
-						ChannelID: ch.ID,
-						RoomName:  ch.RoomName(),
-						Identity:  p.Identity,
-						Action:    "remove_participant",
-						Error:     err.Error(),
-					})
-					continue
+			subj, deactivated := s.resolveRBACSubject(ctx, p.Identity, nil, false)
+			if deactivated {
+				if rmErr := s.removeLiveParticipant(ctx, ch, p.Identity, "user_deactivated"); rmErr != nil {
+					syncErrors = append(syncErrors, *rmErr)
+				} else {
+					synced++
 				}
-				if s.presence != nil {
-					s.presence.RemoveParticipant(ch.RoomName(), p.Identity)
-				}
-				if s.eventLog != nil {
-					s.eventLog.Record("acl_participant_removed", ch.ID, map[string]any{
-						"channel_id": ch.ID,
-						"room_name":  ch.RoomName(),
-						"identity":   p.Identity,
-						"reason":     "enter_denied_by_acl",
-					})
-				}
-				synced++
 				continue
 			}
-
-			sources := perms.PublishSources()
-			canPublish := len(sources) > 0
-			canPublishData := perms.CanPublishData()
-			var canSubscribe *bool
-			if s.presence != nil {
-				if mod, ok := s.presence.GetModerationState(ch.RoomName(), p.Identity); ok {
-					if mod.Deafened {
-						canPublish = false
-						sub := false
-						canSubscribe = &sub
-					} else if mod.Muted {
-						canPublish = false
-					}
-				}
-			}
-
-			updCtx, updCancel := context.WithTimeout(ctx, roomCallTimeout)
-			_, err := s.rooms.UpdateParticipant(updCtx, livekit.UpdateParticipantRequest{
-				RoomName: ch.RoomName(),
-				Identity: p.Identity,
-				Permission: &livekit.ParticipantPermissionUpdate{
-					CanSubscribe:      canSubscribe,
-					CanPublish:        &canPublish,
-					CanPublishData:    &canPublishData,
-					CanPublishSources: sources,
-					SetPublishSources: true,
-				},
-			})
-			updCancel()
-			if err != nil {
-				if errors.Is(err, livekit.ErrParticipantNotFound) || livekit.IsUncreatedRoomError(err) {
-					continue
-				}
-				syncErrors = append(syncErrors, aclSyncError{
-					ChannelID: ch.ID,
-					RoomName:  ch.RoomName(),
-					Identity:  p.Identity,
-					Action:    "update_participant",
-					Error:     err.Error(),
-				})
+			perms := rbac.Evaluate(path, rolesMap, overridesMap, allACLs, subj)
+			if pErrs := s.applyParticipantPermissions(ctx, ch, p, perms); len(pErrs) > 0 {
+				syncErrors = append(syncErrors, pErrs...)
 				continue
-			}
-
-			// Mute any actively published tracks whose source is now disallowed.
-			tracks := p.Tracks
-			if len(tracks) == 0 && len(p.AudioTracks) > 0 {
-				tracks = make([]livekit.TrackSnapshot, len(p.AudioTracks))
-				for i, at := range p.AudioTracks {
-					if at.Source == "" {
-						at.Source = "microphone"
-					}
-					tracks[i] = at
-				}
-			}
-			for _, tr := range tracks {
-				if tr.Muted || strings.TrimSpace(tr.SID) == "" {
-					continue
-				}
-				source := strings.ToLower(strings.TrimSpace(tr.Source))
-				if source == "" && strings.EqualFold(tr.Type, "audio") {
-					source = "microphone"
-				}
-				if source == "" || perms.AllowsTrackSource(source) {
-					continue
-				}
-				muteCtx, muteCancel := context.WithTimeout(ctx, roomCallTimeout)
-				mErr := s.rooms.MutePublishedTrack(muteCtx, ch.RoomName(), p.Identity, tr.SID, true)
-				muteCancel()
-				if mErr != nil && !errors.Is(mErr, livekit.ErrParticipantNotFound) && !livekit.IsUncreatedRoomError(mErr) {
-					syncErrors = append(syncErrors, aclSyncError{
-						ChannelID: ch.ID,
-						RoomName:  ch.RoomName(),
-						Identity:  p.Identity,
-						Action:    "mute_published_track",
-						Error:     mErr.Error(),
-					})
-				}
 			}
 			synced++
 		}

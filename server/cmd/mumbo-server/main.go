@@ -28,6 +28,8 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/observability"
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
+	"github.com/HOTXIANG/mumbo/server/internal/rbac"
+	"github.com/HOTXIANG/mumbo/server/internal/users"
 )
 
 func main() {
@@ -130,6 +132,38 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	} else {
 		aclStore = acl.NewMemoryStore()
 		logger.Info("channel ACL persistence disabled; using in-memory store")
+	}
+
+	var rbacStore rbac.Store
+	rbacPath := cfg.RBACPath
+	if rbacPath == "" && cfg.DataPath != "" {
+		rbacPath = filepath.Join(filepath.Dir(cfg.DataPath), "rbac.json")
+	}
+	if rbacPath != "" {
+		rbacStore, err = rbac.NewFileStore(rbacPath)
+		if err != nil {
+			return err
+		}
+		logger.Info("RBAC persistence enabled", "rbac_path", rbacPath)
+	} else {
+		rbacStore = rbac.NewMemoryStore()
+		logger.Info("RBAC persistence disabled; using in-memory store")
+	}
+
+	var userStore users.Store
+	usersPath := cfg.UsersPath
+	if usersPath == "" && cfg.DataPath != "" {
+		usersPath = filepath.Join(filepath.Dir(cfg.DataPath), "users.json")
+	}
+	if usersPath != "" {
+		userStore, err = users.NewFileStore(usersPath)
+		if err != nil {
+			return err
+		}
+		logger.Info("registered users persistence enabled", "users_path", usersPath)
+	} else {
+		userStore = users.NewMemoryStore()
+		logger.Info("registered users persistence disabled; using in-memory store")
 	}
 
 	var auditStore audit.Store
@@ -305,6 +339,8 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		api.WithStartedAt(startedAt),
 		api.WithPolicyStore(policyStore),
 		api.WithACLStore(aclStore),
+		api.WithRBACStore(rbacStore),
+		api.WithUserStore(userStore),
 		api.WithAuditHook(newAuditHook(auditStore, logger)),
 		api.WithPolicyAuditHook(newPolicyAuditHook(auditStore, logger)),
 		api.WithDisconnectHook(newBanDisconnectHook(roomManager, tracker, logger)),

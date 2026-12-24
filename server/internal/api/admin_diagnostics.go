@@ -19,6 +19,8 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/mcp"
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
+	"github.com/HOTXIANG/mumbo/server/internal/rbac"
+	"github.com/HOTXIANG/mumbo/server/internal/users"
 )
 
 const maxWebhookFailures = 32
@@ -125,6 +127,21 @@ func NewAdminHandlerWithOptions(
 	if s.acl == nil {
 		s.acl = acl.NewMemoryStore()
 	}
+	if s.rbac == nil {
+		s.rbac = rbac.NewMemoryStore()
+	}
+	if s.users == nil {
+		s.users = users.NewMemoryStore()
+	}
+	if s.adminMutationLimiter == nil {
+		limit := cfg.AdminMutationRateLimitPerMin
+		if limit == 0 {
+			limit = defaultAdminMutationRateLimitPerMin
+		}
+		if limit > 0 {
+			s.adminMutationLimiter = newClientRateLimiter(limit, defaultRateLimitWindow, nil)
+		}
+	}
 	if s.startedAt.IsZero() {
 		s.startedAt = time.Now().UTC()
 	}
@@ -135,6 +152,8 @@ func NewAdminHandlerWithOptions(
 	s.registerAdminRoutes(mux)
 	s.registerAdminPolicyRoutes(mux)
 	s.registerAdminACLRoutes(mux)
+	s.registerAdminRBACRoutes(mux)
+	s.registerAdminUserRoutes(mux)
 	if ui := s.resolvedAdminUIHandler(); ui != nil {
 		mux.Handle("/", ui)
 	}
