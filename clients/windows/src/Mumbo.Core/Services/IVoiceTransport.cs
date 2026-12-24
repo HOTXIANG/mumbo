@@ -45,6 +45,28 @@ public interface IVoiceTransport
 
     Task SetOutputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default) =>
         Task.CompletedTask;
+
+    LoopbackMode LoopbackMode => LoopbackMode.Off;
+
+    double LoopbackGain => LoopbackDefaults.DefaultGain;
+
+    bool IsLoopbackUplinkPaused => false;
+
+    float LoopbackAudioLevel => 0f;
+
+    LoopbackTelemetry? LoopbackTelemetry => null;
+
+    Task SetLoopbackLocalAsync(bool enabled, CancellationToken cancellationToken = default) =>
+        Task.CompletedTask;
+
+    Task StartServerLoopbackAsync(LoopbackSessionResponse session, CancellationToken cancellationToken = default) =>
+        Task.CompletedTask;
+
+    Task StopLoopbackAsync(CancellationToken cancellationToken = default) =>
+        Task.CompletedTask;
+
+    Task SetLoopbackGainAsync(double gain, CancellationToken cancellationToken = default) =>
+        Task.CompletedTask;
 }
 
 /// <summary>
@@ -88,6 +110,18 @@ public sealed class MockVoiceTransport : IVoiceTransport
     public string? SelectedInputDeviceId { get; private set; }
 
     public string? SelectedOutputDeviceId { get; private set; }
+
+    public LoopbackMode LoopbackMode { get; private set; } = LoopbackMode.Off;
+
+    public double LoopbackGain { get; private set; } = LoopbackDefaults.DefaultGain;
+
+    public bool IsLoopbackUplinkPaused { get; private set; }
+
+    public float LoopbackAudioLevel => IsDeafened || LoopbackMode == LoopbackMode.Off ? 0f : _loopbackAudioLevel;
+
+    public LoopbackTelemetry? LoopbackTelemetry { get; private set; }
+
+    private float _loopbackAudioLevel;
 
     public IReadOnlyList<ParticipantState> Participants => _participants.AsReadOnly();
 
@@ -144,6 +178,12 @@ public sealed class MockVoiceTransport : IVoiceTransport
         ArgumentNullException.ThrowIfNull(token);
         cancellationToken.ThrowIfCancellationRequested();
 
+        // Always stop any active loopback before joining a normal channel.
+        LoopbackMode = LoopbackMode.Off;
+        IsLoopbackUplinkPaused = false;
+        _loopbackAudioLevel = 0f;
+        LoopbackTelemetry = null;
+
         ConnectionState = VoiceConnectionState.Connected;
         ActiveChannelId = token.ChannelId;
         ActiveRoomName = token.RoomName;
@@ -168,6 +208,10 @@ public sealed class MockVoiceTransport : IVoiceTransport
         ActiveChannelId = null;
         ActiveRoomName = null;
         IsTransmitting = false;
+        LoopbackMode = LoopbackMode.Off;
+        IsLoopbackUplinkPaused = false;
+        _loopbackAudioLevel = 0f;
+        LoopbackTelemetry = null;
         _participants.Clear();
 
         RaiseStateChanged();
@@ -206,8 +250,73 @@ public sealed class MockVoiceTransport : IVoiceTransport
     public Task SetTransmittingAsync(bool transmitting, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        IsTransmitting = transmitting && !IsMuted && !IsDeafened;
+        IsTransmitting = transmitting && !IsMuted && !IsDeafened && !IsLoopbackUplinkPaused;
         UpdateLocalParticipant();
+        RaiseStateChanged();
+        return Task.CompletedTask;
+    }
+
+    public Task SetLoopbackLocalAsync(bool enabled, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (enabled)
+        {
+            LoopbackMode = LoopbackMode.Local;
+            IsLoopbackUplinkPaused = true;
+            IsTransmitting = false;
+            LoopbackTelemetry = null;
+            UpdateLocalParticipant();
+        }
+        else if (LoopbackMode == LoopbackMode.Local)
+        {
+            LoopbackMode = LoopbackMode.Off;
+            IsLoopbackUplinkPaused = false;
+            _loopbackAudioLevel = 0f;
+            LoopbackTelemetry = null;
+        }
+
+        RaiseStateChanged();
+        return Task.CompletedTask;
+    }
+
+    public Task StartServerLoopbackAsync(LoopbackSessionResponse session, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(session.SessionId)
+            || string.IsNullOrWhiteSpace(session.Url)
+            || string.IsNullOrWhiteSpace(session.PublisherToken)
+            || string.IsNullOrWhiteSpace(session.SubscriberToken))
+        {
+            throw new ArgumentException("Loopback session parameters are incomplete.", nameof(session));
+        }
+
+        LoopbackMode = LoopbackMode.Server;
+        IsLoopbackUplinkPaused = true;
+        IsTransmitting = false;
+        LoopbackTelemetry = new LoopbackTelemetry(
+            AudioCodec: "opus",
+            AudioProfile: session.AudioProfile);
+        UpdateLocalParticipant();
+        RaiseStateChanged();
+        return Task.CompletedTask;
+    }
+
+    public Task StopLoopbackAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        LoopbackMode = LoopbackMode.Off;
+        IsLoopbackUplinkPaused = false;
+        _loopbackAudioLevel = 0f;
+        LoopbackTelemetry = null;
+        RaiseStateChanged();
+        return Task.CompletedTask;
+    }
+
+    public Task SetLoopbackGainAsync(double gain, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        LoopbackGain = LoopbackDefaults.ClampGain(gain);
         RaiseStateChanged();
         return Task.CompletedTask;
     }

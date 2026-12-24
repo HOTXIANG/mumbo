@@ -31,6 +31,228 @@ public enum MumboPTTHotkeyOption: Int, CaseIterable, Identifiable, Codable, Send
         case .rightCommand: return "Right Command"
         }
     }
+
+    public var isModifierKey: Bool {
+        switch self {
+        case .leftShift, .rightShift, .leftOption, .rightOption,
+             .leftControl, .rightControl, .leftCommand, .rightCommand:
+            return true
+        case .space, .returnKey, .tab:
+            return false
+        }
+    }
+}
+
+/// Platform-neutral modifier mask for Push-to-Talk bindings.
+public struct MumboPTTModifierFlags: OptionSet, Codable, Hashable, Sendable {
+    public let rawValue: UInt32
+
+    public init(rawValue: UInt32) {
+        self.rawValue = rawValue
+    }
+
+    public static let control = MumboPTTModifierFlags(rawValue: 1 << 0)
+    public static let option  = MumboPTTModifierFlags(rawValue: 1 << 1)
+    public static let shift   = MumboPTTModifierFlags(rawValue: 1 << 2)
+    public static let command = MumboPTTModifierFlags(rawValue: 1 << 3)
+
+    public static let allSupported: MumboPTTModifierFlags = [.control, .option, .shift, .command]
+
+    public var canonicalMask: MumboPTTModifierFlags {
+        intersection(.allSupported)
+    }
+
+    public var symbolPrefix: String {
+        var result = ""
+        if contains(.control) { result += "⌃" }
+        if contains(.option) { result += "⌥" }
+        if contains(.shift) { result += "⇧" }
+        if contains(.command) { result += "⌘" }
+        return result
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(UInt32.self)
+        self.init(rawValue: raw & Self.allSupported.rawValue)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(canonicalMask.rawValue)
+    }
+}
+
+/// Input category for a generalized Push-to-Talk binding.
+public enum MumboPTTBindingKind: String, CaseIterable, Codable, Hashable, Sendable {
+    case key
+    case modifier
+    case mouseButton = "mouse_button"
+}
+
+/// Generalized Push-to-Talk binding supporting regular keys (with optional modifiers),
+/// standalone modifier keys (including left/right distinction), and mouse side/extra buttons.
+public struct MumboPTTBinding: Codable, Equatable, Hashable, Sendable {
+    public static let defaultSpace = MumboPTTBinding(
+        kind: .key,
+        code: MumboPTTHotkeyOption.space.rawValue,
+        modifiers: []
+    )
+
+    public static let maxKeyCode = Int(UInt16.max)
+    public static let minNonPrimaryMouseButton = 2
+    public static let maxMouseButton = 31
+
+    /// macOS virtual key codes for standalone modifier keys.
+    public static let knownModifierKeyCodes: Set<Int> = [
+        54, // Right Command
+        55, // Left Command
+        56, // Left Shift
+        57, // Caps Lock
+        58, // Left Option
+        59, // Left Control
+        60, // Right Shift
+        61, // Right Option
+        62, // Right Control
+        63  // Function (Fn)
+    ]
+
+    public let kind: MumboPTTBindingKind
+    public let code: Int
+    public let modifiers: MumboPTTModifierFlags
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case code
+        case modifiers
+    }
+
+    public init(kind: MumboPTTBindingKind, code: Int, modifiers: MumboPTTModifierFlags = []) {
+        self.kind = kind
+        self.code = code
+        self.modifiers = kind == .modifier ? [] : modifiers.canonicalMask
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try container.decode(MumboPTTBindingKind.self, forKey: .kind)
+        let code = try container.decode(Int.self, forKey: .code)
+        let modifiers = try container.decodeIfPresent(MumboPTTModifierFlags.self, forKey: .modifiers) ?? []
+        self.init(kind: kind, code: code, modifiers: modifiers)
+    }
+
+    public static func fromLegacyKeyCode(_ keyCode: Int) -> MumboPTTBinding {
+        if knownModifierKeyCodes.contains(keyCode) {
+            return MumboPTTBinding(kind: .modifier, code: keyCode)
+        }
+        return MumboPTTBinding(kind: .key, code: keyCode)
+    }
+
+    public static func isKnownModifierKeyCode(_ keyCode: Int) -> Bool {
+        knownModifierKeyCodes.contains(keyCode)
+    }
+
+    /// Whether the binding carries a valid code for its input kind.
+    /// Primary mouse buttons (left = 0, right = 1) are rejected to avoid breaking UI interaction.
+    public var isValid: Bool {
+        switch kind {
+        case .key, .modifier:
+            return code >= 0 && code <= Self.maxKeyCode
+        case .mouseButton:
+            return code >= Self.minNonPrimaryMouseButton && code <= Self.maxMouseButton
+        }
+    }
+
+    /// Canonical display label suitable for menus, recorder pills, and accessibility labels.
+    public var displayName: String {
+        switch kind {
+        case .mouseButton:
+            let base: String
+            switch code {
+            case 2: base = "Middle Mouse"
+            case 3: base = "Mouse 4 (Back)"
+            case 4: base = "Mouse 5 (Forward)"
+            default: base = "Mouse Button \(code + 1)"
+            }
+            return modifiers.isEmpty ? base : "\(modifiers.symbolPrefix)\(base)"
+        case .modifier:
+            return Self.keyName(for: code)
+        case .key:
+            let base = Self.keyName(for: code)
+            return modifiers.isEmpty ? base : "\(modifiers.symbolPrefix)\(base)"
+        }
+    }
+
+    /// Evaluates whether an incoming input event should activate this binding.
+    /// Auto-repeated key-down events are ignored so press transitions stay edge-triggered.
+    public func matchesPress(_ event: MumboPTTInputEvent) -> Bool {
+        switch (kind, event) {
+        case let (.key, .keyDown(eventCode, eventModifiers, isAutoRepeat)):
+            guard !isAutoRepeat, eventCode == code else { return false }
+            if modifiers.isEmpty {
+                return true
+            }
+            return eventModifiers.canonicalMask.isSuperset(of: modifiers)
+        case let (.modifier, .modifierChanged(eventCode, isDown, _)):
+            return isDown && eventCode == code
+        case let (.mouseButton, .mouseDown(button, eventModifiers)):
+            guard button == code else { return false }
+            if modifiers.isEmpty {
+                return true
+            }
+            return eventModifiers.canonicalMask.isSuperset(of: modifiers)
+        default:
+            return false
+        }
+    }
+
+    /// Evaluates whether an incoming input event should release this binding.
+    /// Releases match on the underlying key/button code alone so lifting a modifier first
+    /// can never leave Push-to-Talk stuck active.
+    public func matchesRelease(_ event: MumboPTTInputEvent) -> Bool {
+        switch (kind, event) {
+        case let (.key, .keyUp(eventCode)):
+            return eventCode == code
+        case let (.modifier, .modifierChanged(eventCode, isDown, _)):
+            return !isDown && eventCode == code
+        case let (.mouseButton, .mouseUp(button)):
+            return button == code
+        default:
+            return false
+        }
+    }
+
+    private static func keyName(for keyCode: Int) -> String {
+        if let option = MumboPTTHotkeyOption(rawValue: keyCode) {
+            return option.displayName
+        }
+        return macOSKeyCodeNames[keyCode] ?? "Key \(keyCode)"
+    }
+
+    private static let macOSKeyCodeNames: [Int: String] = [
+        0: "A", 1: "S", 2: "D", 3: "F", 4: "H", 5: "G", 6: "Z", 7: "X", 8: "C", 9: "V",
+        11: "B", 12: "Q", 13: "W", 14: "E", 15: "R", 16: "Y", 17: "T",
+        18: "1", 19: "2", 20: "3", 21: "4", 22: "6", 23: "5", 24: "=", 25: "9",
+        26: "7", 27: "-", 28: "8", 29: "0", 30: "]", 31: "O", 32: "U", 33: "[",
+        34: "I", 35: "P", 37: "L", 38: "J", 39: "'", 40: "K", 41: ";", 42: "\\",
+        43: ",", 44: "/", 45: "N", 46: "M", 47: ".",
+        50: "`", 51: "Delete", 53: "Escape", 57: "Caps Lock", 63: "Fn",
+        64: "F17", 79: "F18", 80: "F19", 90: "F20",
+        96: "F5", 97: "F6", 98: "F7", 99: "F3", 100: "F8", 101: "F9",
+        103: "F11", 105: "F13", 106: "F16", 107: "F14", 109: "F10",
+        111: "F12", 113: "F15", 114: "Help", 115: "Home", 116: "Page Up",
+        117: "Forward Delete", 118: "F4", 119: "End", 120: "F2", 121: "Page Down",
+        122: "F1", 123: "Left Arrow", 124: "Right Arrow", 125: "Down Arrow", 126: "Up Arrow"
+    ]
+}
+
+/// Normalized input event fed to PTT binding matching, routing, and the key recorder state machine.
+public enum MumboPTTInputEvent: Equatable, Sendable {
+    case keyDown(code: Int, modifiers: MumboPTTModifierFlags, isAutoRepeat: Bool = false)
+    case keyUp(code: Int)
+    case modifierChanged(code: Int, isDown: Bool, modifiers: MumboPTTModifierFlags)
+    case mouseDown(button: Int, modifiers: MumboPTTModifierFlags)
+    case mouseUp(button: Int)
 }
 
 public enum MumboColorSchemeOption: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -52,11 +274,19 @@ public enum MumboColorSchemeOption: String, CaseIterable, Identifiable, Codable,
 @MainActor
 public final class MumboPreferencesStore: ObservableObject {
     nonisolated public static let defaultParticipantAudioStorageKey = "mumbo.prefs.participantAudio.v1"
+    /// Locked audio pipeline sample rate (`#28-D2=A`).
+    nonisolated public static let lockedSampleRateHz: Int = 48_000
+    /// Unified 48 kHz buffer size tiers (`#28-D2=A`).
+    nonisolated public static let supportedBufferFrameTiers: [Int] = [64, 128, 256, 480, 512, 1024, 2048]
+    nonisolated public static let globalOutputVolumeRange: ClosedRange<Double> = 0.0...2.0
+    nonisolated public static let globalOutputVolumeDefault: Double = 1.0
+    nonisolated public static let globalOutputVolumeDetentTolerance: Double = ParticipantAudioPreference.unitySnapTolerance
     nonisolated public static let defaultChannelDisplayStorageKey = "mumbo.prefs.channelDisplay.v1"
 
     private enum Keys {
         static let colorSchemeOption = "mumbo.prefs.colorSchemeOption"
         static let pttHotkeyCode = "mumbo.prefs.pttHotkeyCode"
+        static let pttBinding = "mumbo.prefs.pttBinding.v1"
         static let vadLowerThreshold = "mumbo.prefs.vadLowerThreshold"
         static let vadUpperThreshold = "mumbo.prefs.vadUpperThreshold"
         static let vadSilenceHoldMs = "mumbo.prefs.vadSilenceHoldMs"
@@ -71,19 +301,52 @@ public final class MumboPreferencesStore: ObservableObject {
         static let transmitMode = "mumbo.prefs.transmitMode"
         static let prioritySpeakerDuckingEnabled = "mumbo.prefs.prioritySpeakerDuckingEnabled"
         static let prioritySpeakerDuckFactor = "mumbo.prefs.prioritySpeakerDuckFactor"
+        static let globalOutputVolume = "mumbo.prefs.globalOutputVolume"
+        static let speakerOutputPreferred = "mumbo.prefs.speakerOutputPreferred"
         static let showHiddenChannels = "mumbo.prefs.showHiddenChannels"
     }
 
     private let userDefaults: UserDefaults
     private let participantAudioStorageKey: String
     private let channelDisplayStorageKey: String
+    private var isSyncingPTTBinding = false
 
     @Published public var colorSchemeOption: MumboColorSchemeOption {
         didSet { userDefaults.set(colorSchemeOption.rawValue, forKey: Keys.colorSchemeOption) }
     }
 
     @Published public var pttHotkeyCode: Int {
-        didSet { userDefaults.set(pttHotkeyCode, forKey: Keys.pttHotkeyCode) }
+        didSet {
+            userDefaults.set(pttHotkeyCode, forKey: Keys.pttHotkeyCode)
+            guard !isSyncingPTTBinding else { return }
+            let migrated = MumboPTTBinding.fromLegacyKeyCode(pttHotkeyCode)
+            if pttBinding != migrated {
+                isSyncingPTTBinding = true
+                pttBinding = migrated
+                isSyncingPTTBinding = false
+            }
+        }
+    }
+
+    /// Generalized Push-to-Talk binding (regular key + modifiers, standalone modifier, or mouse side button).
+    /// Automatically stays synchronized with legacy `pttHotkeyCode` for keyboard bindings.
+    @Published public var pttBinding: MumboPTTBinding {
+        didSet {
+            let normalized = pttBinding.isValid ? pttBinding : .defaultSpace
+            if normalized != pttBinding {
+                pttBinding = normalized
+                return
+            }
+            if let data = try? JSONEncoder().encode(normalized) {
+                userDefaults.set(data, forKey: Keys.pttBinding)
+            }
+            guard !isSyncingPTTBinding else { return }
+            if normalized.kind != .mouseButton && pttHotkeyCode != normalized.code {
+                isSyncingPTTBinding = true
+                pttHotkeyCode = normalized.code
+                isSyncingPTTBinding = false
+            }
+        }
     }
 
     @Published public var vadLowerThreshold: Float {
@@ -183,10 +446,22 @@ public final class MumboPreferencesStore: ObservableObject {
 
     @Published public var pluginHostBufferFrames: Int {
         didSet {
-            let clamped = min(max(128, pluginHostBufferFrames), 2048)
-            if clamped != pluginHostBufferFrames { pluginHostBufferFrames = clamped; return }
-            userDefaults.set(clamped, forKey: Keys.pluginHostBufferFrames)
+            let snapped = Self.nearestBufferFrameTier(to: pluginHostBufferFrames)
+            if snapped != pluginHostBufferFrames { pluginHostBufferFrames = snapped; return }
+            userDefaults.set(snapped, forKey: Keys.pluginHostBufferFrames)
         }
+    }
+
+    @Published public var globalOutputVolume: Double {
+        didSet {
+            let snapped = Self.snapGlobalOutputVolume(globalOutputVolume)
+            if snapped != globalOutputVolume { globalOutputVolume = snapped; return }
+            userDefaults.set(snapped, forKey: Keys.globalOutputVolume)
+        }
+    }
+
+    @Published public var speakerOutputPreferred: Bool {
+        didSet { userDefaults.set(speakerOutputPreferred, forKey: Keys.speakerOutputPreferred) }
     }
 
     @Published public var showPTTButton: Bool {
@@ -234,7 +509,22 @@ public final class MumboPreferencesStore: ObservableObject {
             .flatMap(MumboColorSchemeOption.init(rawValue:)) ?? .system
 
         let savedHotkey = userDefaults.object(forKey: Keys.pttHotkeyCode) as? Int
-        self.pttHotkeyCode = savedHotkey ?? MumboPTTHotkeyOption.space.rawValue
+        let resolvedHotkey = savedHotkey ?? MumboPTTHotkeyOption.space.rawValue
+        let savedBinding: MumboPTTBinding? = {
+            guard let data = userDefaults.data(forKey: Keys.pttBinding),
+                  let decoded = try? JSONDecoder().decode(MumboPTTBinding.self, from: data),
+                  decoded.isValid else {
+                return nil
+            }
+            return decoded
+        }()
+        if let savedBinding {
+            self.pttBinding = savedBinding
+            self.pttHotkeyCode = savedBinding.kind == .mouseButton ? resolvedHotkey : savedBinding.code
+        } else {
+            self.pttBinding = MumboPTTBinding.fromLegacyKeyCode(resolvedHotkey)
+            self.pttHotkeyCode = resolvedHotkey
+        }
 
         let savedLower = userDefaults.object(forKey: Keys.vadLowerThreshold) as? Float ?? 0.08
         let savedUpper = userDefaults.object(forKey: Keys.vadUpperThreshold) as? Float ?? 0.25
@@ -272,7 +562,18 @@ public final class MumboPreferencesStore: ObservableObject {
         self.voiceProcessingEnabled = userDefaults.object(forKey: Keys.voiceProcessingEnabled) as? Bool ?? true
 
         let savedFrames = userDefaults.object(forKey: Keys.pluginHostBufferFrames) as? Int ?? 480
-        self.pluginHostBufferFrames = min(max(128, savedFrames), 2048)
+        self.pluginHostBufferFrames = Self.nearestBufferFrameTier(to: savedFrames)
+
+        let savedGlobalVolume: Double = {
+            if let num = userDefaults.object(forKey: Keys.globalOutputVolume) as? NSNumber,
+               CFGetTypeID(num) != CFBooleanGetTypeID() {
+                return num.doubleValue
+            }
+            return Self.globalOutputVolumeDefault
+        }()
+        self.globalOutputVolume = Self.snapGlobalOutputVolume(savedGlobalVolume)
+
+        self.speakerOutputPreferred = userDefaults.object(forKey: Keys.speakerOutputPreferred) as? Bool ?? true
 
         self.showPTTButton = userDefaults.object(forKey: Keys.showPTTButton) as? Bool ?? false
         self.transmitMode = userDefaults.string(forKey: Keys.transmitMode)
@@ -502,6 +803,73 @@ public final class MumboPreferencesStore: ObservableObject {
     private static func clampDuckFactor(_ raw: Double) -> Double {
         if raw.isNaN { return 0.25 }
         return min(1.0, max(0.0, raw))
+    }
+
+    // MARK: - Unified 48 kHz Buffer Tiers & Global Output Volume Helpers
+
+    nonisolated public static func nearestBufferFrameTier(to rawFrames: Int) -> Int {
+        if rawFrames <= supportedBufferFrameTiers[0] {
+            return supportedBufferFrameTiers[0]
+        }
+        if let last = supportedBufferFrameTiers.last, rawFrames >= last {
+            return last
+        }
+        var best = supportedBufferFrameTiers[0]
+        var bestDistance = abs(best - rawFrames)
+        for tier in supportedBufferFrameTiers.dropFirst() {
+            let distance = abs(tier - rawFrames)
+            if distance < bestDistance {
+                best = tier
+                bestDistance = distance
+            }
+        }
+        return best
+    }
+
+    nonisolated public static func bufferTierLabel(
+        for frames: Int,
+        sampleRateHz: Int = lockedSampleRateHz
+    ) -> String {
+        let rate = max(1, sampleRateHz)
+        let ms = (Double(frames) * 1_000.0) / Double(rate)
+        if abs(ms - ms.rounded()) < 0.05 {
+            return "\(frames) frames (\(Int(ms.rounded())) ms)"
+        }
+        return String(format: "%d frames (%.1f ms)", frames, ms)
+    }
+
+    nonisolated public static func clampGlobalOutputVolume(_ raw: Double) -> Double {
+        if raw.isNaN {
+            return globalOutputVolumeDefault
+        }
+        if raw <= globalOutputVolumeRange.lowerBound {
+            return globalOutputVolumeRange.lowerBound
+        }
+        if raw >= globalOutputVolumeRange.upperBound {
+            return globalOutputVolumeRange.upperBound
+        }
+        return raw
+    }
+
+    nonisolated public static func snapGlobalOutputVolume(
+        _ raw: Double,
+        tolerance: Double = globalOutputVolumeDetentTolerance
+    ) -> Double {
+        let clamped = clampGlobalOutputVolume(raw)
+        let effectiveTolerance = (tolerance.isNaN || tolerance < 0) ? 0.0 : tolerance
+        if abs(clamped - globalOutputVolumeDefault) <= effectiveTolerance + 1e-12 {
+            return globalOutputVolumeDefault
+        }
+        return clamped
+    }
+
+    nonisolated public static func isGlobalOutputVolumeAtUnityDetent(
+        _ raw: Double,
+        tolerance: Double = globalOutputVolumeDetentTolerance
+    ) -> Bool {
+        let clamped = clampGlobalOutputVolume(raw)
+        let effectiveTolerance = (tolerance.isNaN || tolerance < 0) ? 0.0 : tolerance
+        return abs(clamped - globalOutputVolumeDefault) <= effectiveTolerance + 1e-12
     }
 
     private static func clampSidetoneVolumePercent(_ raw: Double) -> Double {

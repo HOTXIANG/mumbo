@@ -525,7 +525,7 @@ type publicStatusResponse struct {
 	Version               string `json:"version"`
 	ChannelCount          int    `json:"channel_count"`
 	ActiveUsers           *int   `json:"active_users,omitempty"`
-	MaxUsers              int    `json:"max_users"`
+	MaxUsers              *int   `json:"max_users,omitempty"`
 	AllowAnonymous        bool   `json:"allow_anonymous"`
 	ServerLoopbackEnabled bool   `json:"server_loopback_enabled"`
 	ServerTime            string `json:"server_time"`
@@ -640,9 +640,13 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var activeUsers *int
-	if s.cfg.PublicStatsEnabled {
-		_, _, activeParticipants := s.operationalCounts()
-		activeUsers = &activeParticipants
+	var maxUsersPtr *int
+	if s.cfg.StatusExposeCounts {
+		maxUsersPtr = &maxUsers
+		if s.cfg.PublicStatsEnabled {
+			_, _, activeParticipants := s.operationalCounts()
+			activeUsers = &activeParticipants
+		}
 	}
 
 	allowAnonymous := true
@@ -660,7 +664,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Version:               s.cfg.ServerVersion,
 		ChannelCount:          channelCount,
 		ActiveUsers:           activeUsers,
-		MaxUsers:              maxUsers,
+		MaxUsers:              maxUsersPtr,
 		AllowAnonymous:        allowAnonymous,
 		ServerLoopbackEnabled: s.cfg.ServerLoopbackEnabled,
 		ServerTime:            time.Now().UTC().Format(time.RFC3339),
