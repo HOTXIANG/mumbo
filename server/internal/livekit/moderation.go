@@ -22,11 +22,14 @@ var (
 
 // ParticipantPermissionUpdate specifies partial permission updates for a participant.
 // Nil fields preserve existing values fetched from LiveKit when updating permissions.
+// Set SetPublishSources=true to replace canPublishSources (including clearing it when empty).
 type ParticipantPermissionUpdate struct {
-	CanSubscribe   *bool
-	CanPublish     *bool
-	CanPublishData *bool
-	CanUpdateMeta  *bool
+	CanSubscribe      *bool
+	CanPublish        *bool
+	CanPublishData    *bool
+	CanUpdateMeta     *bool
+	CanPublishSources []string
+	SetPublishSources bool
 }
 
 // UpdateParticipantRequest captures parameters for LiveKit RoomService.UpdateParticipant.
@@ -281,6 +284,21 @@ func (m *TwirpRoomManager) mergeParticipantPermission(
 	if patch.CanUpdateMeta != nil {
 		base.CanUpdateMetadata = *patch.CanUpdateMeta
 	}
+	if patch.SetPublishSources {
+		normSources, err := NormalizePublishSources(patch.CanPublishSources)
+		if err != nil {
+			return nil, err
+		}
+		if len(normSources) == 0 {
+			base.CanPublishSources = nil
+		} else {
+			protoSources := make([]lkproto.TrackSource, 0, len(normSources))
+			for _, name := range normSources {
+				protoSources = append(protoSources, validPublishSources[name])
+			}
+			base.CanPublishSources = protoSources
+		}
+	}
 	return base, nil
 }
 
@@ -322,16 +340,25 @@ func participantSnapshotFromProto(roomName string, p *lkproto.ParticipantInfo) P
 		attrs = maps.Clone(rawAttrs)
 	}
 	var audioTracks []TrackSnapshot
+	var allTracks []TrackSnapshot
 	for _, t := range p.GetTracks() {
-		if t == nil || t.GetType() != lkproto.TrackType_AUDIO {
+		if t == nil {
 			continue
 		}
-		if sid := strings.TrimSpace(t.GetSid()); sid != "" {
-			audioTracks = append(audioTracks, TrackSnapshot{
-				SID:   sid,
-				Type:  "audio",
-				Muted: t.GetMuted(),
-			})
+		sid := strings.TrimSpace(t.GetSid())
+		if sid == "" {
+			continue
+		}
+		snap := TrackSnapshot{
+			SID:    sid,
+			Type:   strings.ToLower(t.GetType().String()),
+			Source: strings.ToLower(t.GetSource().String()),
+			Muted:  t.GetMuted(),
+		}
+		allTracks = append(allTracks, snap)
+		if t.GetType() == lkproto.TrackType_AUDIO {
+			snap.Type = "audio"
+			audioTracks = append(audioTracks, snap)
 		}
 	}
 	return ParticipantSnapshot{
@@ -351,6 +378,7 @@ func participantSnapshotFromProto(roomName string, p *lkproto.ParticipantInfo) P
 		Agent:               agent,
 		Recorder:            recorder,
 		AudioTracks:         audioTracks,
+		Tracks:              allTracks,
 		JoinedAt:            participantJoinedAt(p),
 	}
 }

@@ -34,6 +34,27 @@ fn default_e2ee_mode() -> String {
     "none".to_string()
 }
 
+/// Caller effective permissions summary aligned with `protocol/openapi.yaml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectivePermissions {
+    #[serde(default)]
+    pub traverse: bool,
+    #[serde(default)]
+    pub enter: bool,
+    #[serde(default)]
+    pub speak: bool,
+    #[serde(default)]
+    pub text_message: bool,
+    #[serde(default)]
+    pub screen_share: bool,
+    #[serde(default)]
+    pub screen_share_audio: bool,
+    #[serde(default)]
+    pub camera: bool,
+    #[serde(default)]
+    pub write_acl: bool,
+}
+
 /// Channel model matching `protocol/openapi.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
@@ -61,6 +82,8 @@ pub struct Channel {
     pub e2ee_mode: String,
     #[serde(default)]
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub my_permissions: Option<EffectivePermissions>,
 }
 
 /// Response payload from `GET /api/v1/channels`.
@@ -755,6 +778,7 @@ mod tests {
             e2ee_enabled: false,
             e2ee_mode: default_e2ee_mode(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
+            my_permissions: None,
         }
     }
 

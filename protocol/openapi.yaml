@@ -147,7 +147,25 @@ paths:
       tags: [channels]
       operationId: listChannels
       summary: List channels
-      description: Returns all channels in deterministic tree order (by position, then name and id).
+      description: |
+        Returns all channels in deterministic tree order (by position, then name and id).
+        Each channel includes `my_permissions` evaluated for the optional caller identity
+        (`?identity=...` or `X-Mumbo-Identity` header), defaulting to the `everyone` rule set.
+      parameters:
+        - name: identity
+          in: query
+          required: false
+          description: Optional caller identity used to evaluate `my_permissions`
+          schema:
+            type: string
+            maxLength: 128
+        - name: X-Mumbo-Identity
+          in: header
+          required: false
+          description: Optional caller identity header fallback when `identity` query param is omitted
+          schema:
+            type: string
+            maxLength: 128
       responses:
         "200":
           description: Channel list
@@ -2483,6 +2501,141 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/admin/channels/{id}/acl:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Channel identifier
+        schema:
+          type: string
+          minLength: 1
+    get:
+      tags: [admin]
+      operationId: adminGetChannelACL
+      summary: Get channel ACL rules and effective summary
+      description: |
+        Requires `viewer` role or higher. Returns explicit rules configured on this channel,
+        read-only rules inherited from ancestor channels (stopping at any `inherit_parent_acl=false`
+        boundary), and the evaluated `effective_summary`.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: identity
+          in: query
+          required: false
+          description: Optional identity to preview effective permissions for
+          schema:
+            type: string
+            maxLength: 128
+        - name: role
+          in: query
+          required: false
+          description: Optional role hint paired with `identity`
+          schema:
+            type: string
+            maxLength: 64
+      responses:
+        "200":
+          description: Channel ACL state
+          headers:
+            ETag:
+              description: Current ACL version (quoted integer, present when version > 0)
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChannelACLResponse"
+        "401":
+          description: Missing or invalid admin authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient admin role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    put:
+      tags: [admin]
+      operationId: adminPutChannelACL
+      summary: Atomically replace channel ACL rules
+      description: |
+        Requires `admin` role. Atomically validates, persists, and applies the channel ACL.
+        Unknown permission names fail closed with `400 invalid_acl`. After persistence, the
+        control plane performs synchronous best-effort LiveKit `RoomService` synchronization
+        for affected online participants (this channel and descendants), returning any per-user
+        failures in `sync_errors`. Server `admin` principals implicitly retain `write_acl` to
+        prevent lockout.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          description: Optional quoted ACL version for optimistic concurrency control
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PutChannelACLRequest"
+      responses:
+        "200":
+          description: Updated channel ACL state and LiveKit sync summary
+          headers:
+            ETag:
+              description: Updated ACL version (quoted integer)
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PutChannelACLResponse"
+        "400":
+          description: Invalid ACL payload or unknown permission name
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid admin authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient admin role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Optimistic version conflict
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/admin/channels/{id}/token:
     parameters:
       - name: id
@@ -3216,6 +3369,212 @@ components:
         created_at:
           type: string
           format: date-time
+        my_permissions:
+          $ref: "#/components/schemas/EffectivePermissions"
+
+    ACLPermission:
+      type: string
+      enum:
+        - traverse
+        - enter
+        - speak
+        - text_message
+        - screen_share
+        - screen_share_audio
+        - camera
+        - write_acl
+
+    ACLTargetType:
+      type: string
+      enum:
+        - everyone
+        - role
+        - identity
+
+    ACLRule:
+      type: object
+      additionalProperties: false
+      required:
+        - target_type
+      properties:
+        id:
+          type: string
+          maxLength: 64
+        target_type:
+          $ref: "#/components/schemas/ACLTargetType"
+        target:
+          type: string
+          maxLength: 128
+        inherit_to_children:
+          type: boolean
+          default: false
+        allow:
+          type: array
+          items:
+            $ref: "#/components/schemas/ACLPermission"
+        deny:
+          type: array
+          items:
+            $ref: "#/components/schemas/ACLPermission"
+
+    InheritedACLRule:
+      type: object
+      additionalProperties: false
+      required:
+        - source_channel_id
+        - rule
+      properties:
+        source_channel_id:
+          type: string
+        rule:
+          $ref: "#/components/schemas/ACLRule"
+
+    EffectivePermissions:
+      type: object
+      additionalProperties: false
+      required:
+        - traverse
+        - enter
+        - speak
+        - text_message
+        - screen_share
+        - screen_share_audio
+        - camera
+        - write_acl
+      properties:
+        traverse:
+          type: boolean
+        enter:
+          type: boolean
+        speak:
+          type: boolean
+        text_message:
+          type: boolean
+        screen_share:
+          type: boolean
+        screen_share_audio:
+          type: boolean
+        camera:
+          type: boolean
+        write_acl:
+          type: boolean
+
+    ChannelACLResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - channel_id
+        - inherit_parent_acl
+        - rules
+        - inherited_rules
+        - version
+        - updated_at
+        - effective_summary
+      properties:
+        channel_id:
+          type: string
+        inherit_parent_acl:
+          type: boolean
+        rules:
+          type: array
+          items:
+            $ref: "#/components/schemas/ACLRule"
+        inherited_rules:
+          type: array
+          items:
+            $ref: "#/components/schemas/InheritedACLRule"
+        version:
+          type: integer
+          format: int64
+        updated_at:
+          type: string
+          format: date-time
+        effective_summary:
+          $ref: "#/components/schemas/EffectivePermissions"
+
+    PutChannelACLRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - rules
+      properties:
+        inherit_parent_acl:
+          type: boolean
+          default: true
+        rules:
+          type: array
+          items:
+            $ref: "#/components/schemas/ACLRule"
+        version:
+          type: integer
+          format: int64
+          minimum: 0
+
+    ACLSyncError:
+      type: object
+      additionalProperties: false
+      required:
+        - channel_id
+        - room_name
+        - action
+        - error
+      properties:
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        identity:
+          type: string
+        action:
+          type: string
+        error:
+          type: string
+
+    PutChannelACLResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - channel_id
+        - inherit_parent_acl
+        - rules
+        - inherited_rules
+        - version
+        - updated_at
+        - effective_summary
+        - affected_channel_ids
+        - synced_participants
+        - sync_errors
+      properties:
+        channel_id:
+          type: string
+        inherit_parent_acl:
+          type: boolean
+        rules:
+          type: array
+          items:
+            $ref: "#/components/schemas/ACLRule"
+        inherited_rules:
+          type: array
+          items:
+            $ref: "#/components/schemas/InheritedACLRule"
+        version:
+          type: integer
+          format: int64
+        updated_at:
+          type: string
+          format: date-time
+        effective_summary:
+          $ref: "#/components/schemas/EffectivePermissions"
+        affected_channel_ids:
+          type: array
+          items:
+            type: string
+        synced_participants:
+          type: integer
+        sync_errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/ACLSyncError"
 
     ChannelListResponse:
       type: object

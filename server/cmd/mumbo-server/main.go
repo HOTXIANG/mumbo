@@ -8,11 +8,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/HOTXIANG/mumbo/server/internal/acl"
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
 	"github.com/HOTXIANG/mumbo/server/internal/adminui"
 	"github.com/HOTXIANG/mumbo/server/internal/api"
@@ -96,6 +98,22 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		logger.Info("policy persistence disabled; using in-memory store")
 	}
 
+	var aclStore acl.Store
+	aclPath := cfg.ACLPath
+	if aclPath == "" && cfg.DataPath != "" {
+		aclPath = filepath.Join(filepath.Dir(cfg.DataPath), "acls.json")
+	}
+	if aclPath != "" {
+		aclStore, err = acl.NewFileStore(aclPath)
+		if err != nil {
+			return err
+		}
+		logger.Info("channel ACL persistence enabled", "acl_path", aclPath)
+	} else {
+		aclStore = acl.NewMemoryStore()
+		logger.Info("channel ACL persistence disabled; using in-memory store")
+	}
+
 	var auditStore audit.Store
 	if cfg.AuditPath != "" {
 		jsonlStore, err := audit.NewJSONLStore(cfg.AuditPath)
@@ -122,6 +140,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		mcpServer := mcp.NewMumboServer(cfg, store, minter, eventLog, mcpPresence)
 		mcpServer.SetDependencies(mcp.Dependencies{
 			Policy:          policyStore,
+			ACL:             aclStore,
 			Audit:           auditStore,
 			Health:          healthChecker,
 			PresenceTracker: tracker,
@@ -212,6 +231,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 			Ingress:         roomManager,
 			Agents:          roomManager,
 			Policy:          policyStore,
+			ACL:             aclStore,
 			Audit:           auditStore,
 			Health:          healthChecker,
 			PresenceTracker: tracker,
@@ -235,6 +255,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		api.WithMetrics(metrics),
 		api.WithStartedAt(startedAt),
 		api.WithPolicyStore(policyStore),
+		api.WithACLStore(aclStore),
 		api.WithAuditHook(newAuditHook(auditStore, logger)),
 		api.WithPolicyAuditHook(newPolicyAuditHook(auditStore, logger)),
 		api.WithDisconnectHook(newBanDisconnectHook(roomManager, tracker, logger)),

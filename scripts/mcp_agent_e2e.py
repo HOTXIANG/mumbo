@@ -433,7 +433,7 @@ def run_server_stdio_suite(server_bin: Path) -> dict[str, Any]:
         init = cli.rpc("initialize", {"protocolVersion": "2025-03-26"})
         assert_true(init["serverInfo"]["name"] == "mumbo-server", "Unexpected stdio server name")
         tools = cli.rpc("tools/list")["tools"]
-        assert_true(len(tools) == 44, f"Expected 44 tools in stdio mode, got {len(tools)}")
+        assert_true(len(tools) == 46, f"Expected 46 tools in stdio mode, got {len(tools)}")
         ch = cli.call_tool("create_channel", {"name": "Stdio Room"})["structuredContent"]
         tok = cli.call_tool("mint_join_token", {"channel_id": ch["id"], "identity": "stdio-user"})["structuredContent"]["token"]
         ev = cli.call_tool("list_events")

@@ -372,6 +372,87 @@ func (s *Store) listLocked() []Channel {
 	return result
 }
 
+// Ancestors returns the ordered channel chain from root (or highest reachable
+// ancestor) down to id, inclusive. Returns ErrNotFound if id does not exist.
+func (s *Store) Ancestors(id string) ([]Channel, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, ErrNotFound
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if _, ok := s.channels[id]; !ok {
+		return nil, ErrNotFound
+	}
+
+	reversed := make([]Channel, 0, 4)
+	visited := make(map[string]struct{}, 4)
+	curr := id
+	for curr != "" {
+		if _, seen := visited[curr]; seen {
+			break
+		}
+		visited[curr] = struct{}{}
+		ch, ok := s.channels[curr]
+		if !ok {
+			break
+		}
+		reversed = append(reversed, cloneChannel(ch))
+		if ch.ParentID == nil {
+			break
+		}
+		curr = *ch.ParentID
+	}
+
+	path := make([]Channel, len(reversed))
+	for i := range reversed {
+		path[i] = reversed[len(reversed)-1-i]
+	}
+	return path, nil
+}
+
+// DescendantIDs returns id followed by all descendant channel IDs in
+// deterministic DFS order. Returns ErrNotFound if id does not exist.
+func (s *Store) DescendantIDs(id string) ([]string, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, ErrNotFound
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if _, ok := s.channels[id]; !ok {
+		return nil, ErrNotFound
+	}
+
+	childrenByParent := make(map[string][]Channel, len(s.channels))
+	for _, ch := range s.channels {
+		if ch.ParentID != nil {
+			childrenByParent[*ch.ParentID] = append(childrenByParent[*ch.ParentID], cloneChannel(ch))
+		}
+	}
+	for parentID := range childrenByParent {
+		sortChannels(childrenByParent[parentID])
+	}
+
+	ids := make([]string, 0, 4)
+	visited := make(map[string]struct{}, 4)
+	var walk func(currID string)
+	walk = func(currID string) {
+		if _, seen := visited[currID]; seen {
+			return
+		}
+		visited[currID] = struct{}{}
+		ids = append(ids, currID)
+		for _, child := range childrenByParent[currID] {
+			walk(child.ID)
+		}
+	}
+	walk(id)
+	return ids, nil
+}
+
 // Create validates and inserts a new channel into the tree.
 func (s *Store) Create(req CreateRequest) (Channel, error) {
 	name := strings.TrimSpace(req.Name)
