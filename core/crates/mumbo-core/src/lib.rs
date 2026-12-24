@@ -156,6 +156,8 @@ pub struct JoinTokenRequest {
     pub metadata: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<String>,
 }
 
 /// Response payload from `POST /api/v1/channels/{id}/token`.
@@ -316,6 +318,160 @@ pub struct MessageListResponse {
     pub has_more: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_cursor: Option<ReadCursor>,
+}
+
+/// Identity provider classification aligned with `protocol/openapi.yaml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthIdentityProvider {
+    Guest,
+    Passphrase,
+    Invite,
+    Local,
+    Oidc,
+    Passkey,
+}
+
+/// Reserved external federation identity binding (Phase 2 OIDC/Passkey).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthExternalIdentity {
+    pub provider: AuthIdentityProvider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
+}
+
+/// Secret-free user identity payload returned by auth endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthUser {
+    pub user_id: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    pub provider: AuthIdentityProvider,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_identities: Vec<AuthExternalIdentity>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub last_seen_at: String,
+}
+
+/// Request payload for `POST /api/v1/auth/session`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthSessionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+/// Response payload from `POST /api/v1/auth/session` and `POST /api/v1/auth/refresh`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthSessionResponse {
+    pub user: AuthUser,
+    pub access_token: String,
+    pub access_expires_at: String,
+    pub refresh_token: String,
+    pub refresh_expires_at: String,
+    pub family_id: String,
+    pub auth_method: String,
+}
+
+/// Request payload for `POST /api/v1/auth/refresh`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthRefreshRequest {
+    pub refresh_token: String,
+}
+
+/// Request payload for `POST /api/v1/auth/logout`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthLogoutRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+}
+
+/// Response payload from `GET /api/v1/auth/me`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthMeResponse {
+    pub user: AuthUser,
+    pub family_id: String,
+    pub access_expires_at: String,
+    pub auth_method: String,
+}
+
+/// Secret-free invite metadata returned by `/api/v1/admin/invites`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminInvite {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub max_uses: i32,
+    pub uses: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    pub created_at: String,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_by: Option<String>,
+    pub updated_at: String,
+    pub version: i64,
+    pub active: bool,
+}
+
+/// Response payload from `GET /api/v1/admin/invites`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminInviteListResponse {
+    pub invites: Vec<AdminInvite>,
+}
+
+/// Request payload for `POST /api/v1/admin/invites`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminCreateInviteRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub max_uses: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+/// Response payload from `POST /api/v1/admin/invites`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminCreateInviteResponse {
+    pub invite: AdminInvite,
+    pub code: String,
+}
+
+/// Request payload for `PATCH /api/v1/admin/invites/{id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminUpdateInviteRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_uses: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
 }
 
 /// Recursive channel tree node derived from a flat channel list.
@@ -1697,5 +1853,48 @@ mod tests {
         let v = serde_json::to_value(&req).expect("serialize CreateMessageRequest");
         assert_eq!(v["format"], "plain");
         assert!(v.get("sender_identity").is_none());
+    }
+
+    #[test]
+    fn deserializes_auth_and_invite_dtos() {
+        let sess_json = r#"{
+            "user": {
+                "user_id": "usr_0123456789abcdef",
+                "display_name": "Alice",
+                "provider": "invite",
+                "created_at": "2026-12-25T00:00:00Z",
+                "updated_at": "2026-12-25T00:00:00Z",
+                "last_seen_at": "2026-12-25T00:00:00Z"
+            },
+            "access_token": "mbs_example",
+            "access_expires_at": "2026-12-25T00:15:00Z",
+            "refresh_token": "mbr_example",
+            "refresh_expires_at": "2027-01-24T00:00:00Z",
+            "family_id": "fam_0123456789abcdef",
+            "auth_method": "invite"
+        }"#;
+        let sess: AuthSessionResponse =
+            serde_json::from_str(sess_json).expect("valid AuthSessionResponse");
+        assert_eq!(sess.user.provider, AuthIdentityProvider::Invite);
+        assert_eq!(sess.user.user_id, "usr_0123456789abcdef");
+
+        let inv_json = r#"{
+            "invite": {
+                "id": "inv_0123456789abcdef",
+                "label": "VIP",
+                "max_uses": 1,
+                "uses": 0,
+                "created_at": "2026-12-25T00:00:00Z",
+                "expires_at": null,
+                "updated_at": "2026-12-25T00:00:00Z",
+                "version": 1,
+                "active": true
+            },
+            "code": "mbi_example"
+        }"#;
+        let inv: AdminCreateInviteResponse =
+            serde_json::from_str(inv_json).expect("valid AdminCreateInviteResponse");
+        assert_eq!(inv.invite.max_uses, 1);
+        assert!(inv.invite.active);
     }
 }

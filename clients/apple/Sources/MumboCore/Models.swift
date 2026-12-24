@@ -400,6 +400,7 @@ public struct JoinTokenRequest: Codable, Equatable, Sendable {
     public let displayName: String
     public let metadata: String
     public let password: String?
+    public let passphrase: String?
     public let attributes: [String: String]?
 
     enum CodingKeys: String, CodingKey {
@@ -407,6 +408,7 @@ public struct JoinTokenRequest: Codable, Equatable, Sendable {
         case displayName = "display_name"
         case metadata
         case password
+        case passphrase
         case attributes
     }
 
@@ -415,13 +417,353 @@ public struct JoinTokenRequest: Codable, Equatable, Sendable {
         displayName: String = "",
         metadata: String = "",
         password: String? = nil,
+        passphrase: String? = nil,
         attributes: [String: String]? = nil
     ) {
         self.identity = identity
         self.displayName = displayName
         self.metadata = metadata
         self.password = password
+        self.passphrase = passphrase
         self.attributes = attributes
+    }
+}
+
+// MARK: - Hybrid Auth & Invite DTOs (aligned with protocol/openapi.yaml)
+
+public enum AuthIdentityProvider: String, Codable, Equatable, Hashable, Sendable {
+    case guest
+    case passphrase
+    case invite
+    case local
+    case oidc
+    case passkey
+}
+
+public struct AuthExternalIdentity: Codable, Equatable, Hashable, Sendable {
+    public let provider: AuthIdentityProvider
+    public let issuer: String?
+    public let subject: String
+    public let verifiedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case issuer
+        case subject
+        case verifiedAt = "verified_at"
+    }
+
+    public init(
+        provider: AuthIdentityProvider,
+        issuer: String? = nil,
+        subject: String,
+        verifiedAt: String? = nil
+    ) {
+        self.provider = provider
+        self.issuer = issuer
+        self.subject = subject
+        self.verifiedAt = verifiedAt
+    }
+}
+
+public struct AuthUser: Codable, Identifiable, Equatable, Hashable, Sendable {
+    public var id: String { userID }
+    public let userID: String
+    public let displayName: String
+    public let username: String?
+    public let provider: AuthIdentityProvider
+    public let externalIdentities: [AuthExternalIdentity]?
+    public let createdAt: String
+    public let updatedAt: String
+    public let lastSeenAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case userID = "user_id"
+        case displayName = "display_name"
+        case username
+        case provider
+        case externalIdentities = "external_identities"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+        case lastSeenAt = "last_seen_at"
+    }
+
+    public init(
+        userID: String,
+        displayName: String,
+        username: String? = nil,
+        provider: AuthIdentityProvider,
+        externalIdentities: [AuthExternalIdentity]? = nil,
+        createdAt: String,
+        updatedAt: String,
+        lastSeenAt: String
+    ) {
+        self.userID = userID
+        self.displayName = displayName
+        self.username = username
+        self.provider = provider
+        self.externalIdentities = externalIdentities
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.lastSeenAt = lastSeenAt
+    }
+}
+
+public struct AuthSessionRequest: Codable, Equatable, Sendable {
+    public let mode: String?
+    public let displayName: String?
+    public let passphrase: String?
+    public let inviteCode: String?
+    public let username: String?
+    public let password: String?
+
+    enum CodingKeys: String, CodingKey {
+        case mode
+        case displayName = "display_name"
+        case passphrase
+        case inviteCode = "invite_code"
+        case username
+        case password
+    }
+
+    public init(
+        mode: String? = nil,
+        displayName: String? = nil,
+        passphrase: String? = nil,
+        inviteCode: String? = nil,
+        username: String? = nil,
+        password: String? = nil
+    ) {
+        self.mode = mode
+        self.displayName = displayName
+        self.passphrase = passphrase
+        self.inviteCode = inviteCode
+        self.username = username
+        self.password = password
+    }
+}
+
+public struct AuthSessionResponse: Codable, Equatable, Sendable {
+    public let user: AuthUser
+    public let accessToken: String
+    public let accessExpiresAt: String
+    public let refreshToken: String
+    public let refreshExpiresAt: String
+    public let familyID: String
+    public let authMethod: String
+
+    enum CodingKeys: String, CodingKey {
+        case user
+        case accessToken = "access_token"
+        case accessExpiresAt = "access_expires_at"
+        case refreshToken = "refresh_token"
+        case refreshExpiresAt = "refresh_expires_at"
+        case familyID = "family_id"
+        case authMethod = "auth_method"
+    }
+
+    public init(
+        user: AuthUser,
+        accessToken: String,
+        accessExpiresAt: String,
+        refreshToken: String,
+        refreshExpiresAt: String,
+        familyID: String,
+        authMethod: String
+    ) {
+        self.user = user
+        self.accessToken = accessToken
+        self.accessExpiresAt = accessExpiresAt
+        self.refreshToken = refreshToken
+        self.refreshExpiresAt = refreshExpiresAt
+        self.familyID = familyID
+        self.authMethod = authMethod
+    }
+}
+
+public struct AuthRefreshRequest: Codable, Equatable, Sendable {
+    public let refreshToken: String
+
+    enum CodingKeys: String, CodingKey {
+        case refreshToken = "refresh_token"
+    }
+
+    public init(refreshToken: String) {
+        self.refreshToken = refreshToken
+    }
+}
+
+public struct AuthLogoutRequest: Codable, Equatable, Sendable {
+    public let refreshToken: String?
+
+    enum CodingKeys: String, CodingKey {
+        case refreshToken = "refresh_token"
+    }
+
+    public init(refreshToken: String? = nil) {
+        self.refreshToken = refreshToken
+    }
+}
+
+public struct AuthMeResponse: Codable, Equatable, Sendable {
+    public let user: AuthUser
+    public let familyID: String
+    public let accessExpiresAt: String
+    public let authMethod: String
+
+    enum CodingKeys: String, CodingKey {
+        case user
+        case familyID = "family_id"
+        case accessExpiresAt = "access_expires_at"
+        case authMethod = "auth_method"
+    }
+
+    public init(
+        user: AuthUser,
+        familyID: String,
+        accessExpiresAt: String,
+        authMethod: String
+    ) {
+        self.user = user
+        self.familyID = familyID
+        self.accessExpiresAt = accessExpiresAt
+        self.authMethod = authMethod
+    }
+}
+
+public struct AdminInvite: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let label: String?
+    public let note: String?
+    public let maxUses: Int
+    public let uses: Int
+    public let createdBy: String?
+    public let createdAt: String
+    public let expiresAt: String?
+    public let revokedAt: String?
+    public let revokedBy: String?
+    public let updatedAt: String
+    public let version: Int64
+    public let active: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case label
+        case note
+        case maxUses = "max_uses"
+        case uses
+        case createdBy = "created_by"
+        case createdAt = "created_at"
+        case expiresAt = "expires_at"
+        case revokedAt = "revoked_at"
+        case revokedBy = "revoked_by"
+        case updatedAt = "updated_at"
+        case version
+        case active
+    }
+
+    public init(
+        id: String,
+        label: String? = nil,
+        note: String? = nil,
+        maxUses: Int = 0,
+        uses: Int = 0,
+        createdBy: String? = nil,
+        createdAt: String,
+        expiresAt: String? = nil,
+        revokedAt: String? = nil,
+        revokedBy: String? = nil,
+        updatedAt: String,
+        version: Int64 = 1,
+        active: Bool = true
+    ) {
+        self.id = id
+        self.label = label
+        self.note = note
+        self.maxUses = maxUses
+        self.uses = uses
+        self.createdBy = createdBy
+        self.createdAt = createdAt
+        self.expiresAt = expiresAt
+        self.revokedAt = revokedAt
+        self.revokedBy = revokedBy
+        self.updatedAt = updatedAt
+        self.version = version
+        self.active = active
+    }
+}
+
+public struct AdminInviteListResponse: Codable, Equatable, Sendable {
+    public let invites: [AdminInvite]
+
+    public init(invites: [AdminInvite]) {
+        self.invites = invites
+    }
+}
+
+public struct AdminCreateInviteRequest: Codable, Equatable, Sendable {
+    public let label: String?
+    public let note: String?
+    public let maxUses: Int?
+    public let expiresAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case label
+        case note
+        case maxUses = "max_uses"
+        case expiresAt = "expires_at"
+    }
+
+    public init(
+        label: String? = nil,
+        note: String? = nil,
+        maxUses: Int? = nil,
+        expiresAt: String? = nil
+    ) {
+        self.label = label
+        self.note = note
+        self.maxUses = maxUses
+        self.expiresAt = expiresAt
+    }
+}
+
+public struct AdminCreateInviteResponse: Codable, Equatable, Sendable {
+    public let invite: AdminInvite
+    public let code: String
+
+    public init(invite: AdminInvite, code: String) {
+        self.invite = invite
+        self.code = code
+    }
+}
+
+public struct AdminUpdateInviteRequest: Codable, Equatable, Sendable {
+    public let label: String?
+    public let note: String?
+    public let maxUses: Int?
+    public let expiresAt: String?
+    public let version: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case label
+        case note
+        case maxUses = "max_uses"
+        case expiresAt = "expires_at"
+        case version
+    }
+
+    public init(
+        label: String? = nil,
+        note: String? = nil,
+        maxUses: Int? = nil,
+        expiresAt: String? = nil,
+        version: Int64? = nil
+    ) {
+        self.label = label
+        self.note = note
+        self.maxUses = maxUses
+        self.expiresAt = expiresAt
+        self.version = version
     }
 }
 

@@ -15,14 +15,25 @@ const RedactedValue = "[REDACTED]"
 const maxRedactDepth = 16
 
 var (
-	jwtPattern    = regexp.MustCompile(`eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`)
-	bearerPattern = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{4,}`)
+	jwtPattern         = regexp.MustCompile(`eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`)
+	bearerPattern      = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{4,}`)
+	mumboSecretPattern = regexp.MustCompile(`\bmb[sri]_[A-Za-z0-9_-]{16,}`)
 
 	sensitiveKeyTokens = []string{
 		"secret",
 		"token",
 		"password",
 		"passwd",
+		"passphrase",
+		"invite_code",
+		"invitecode",
+		"invite-code",
+		"invite_secret",
+		"invitesecret",
+		"invite-secret",
+		"code_hash",
+		"codehash",
+		"code-hash",
 		"authorization",
 		"cookie",
 		"jwt",
@@ -58,7 +69,8 @@ func IsSensitiveKey(key string) bool {
 	return false
 }
 
-// RedactString masks JWT-shaped substrings and Bearer token values inside s.
+// RedactString masks JWT-shaped substrings, Bearer token values, and opaque
+// Mumbo auth/invite secret prefixes inside s.
 func RedactString(s string) string {
 	if s == "" {
 		return s
@@ -68,6 +80,9 @@ func RedactString(s string) string {
 	}
 	if strings.Contains(strings.ToLower(s), "bearer ") {
 		s = bearerPattern.ReplaceAllString(s, "Bearer "+RedactedValue)
+	}
+	if strings.Contains(s, "mb") && strings.Contains(s, "_") {
+		s = mumboSecretPattern.ReplaceAllString(s, RedactedValue)
 	}
 	return s
 }

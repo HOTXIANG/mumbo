@@ -58,6 +58,11 @@ type adminConfigResponse struct {
 	AdminListenAddr          adminStringField  `json:"admin_listen_addr"`
 	AdminCookieSecure        adminBoolField    `json:"admin_cookie_secure"`
 	AdminBootstrapToken      adminSecretField  `json:"admin_bootstrap_token"`
+	AuthMode                 adminStringField  `json:"auth_mode"`
+	InstancePassphraseHash   adminSecretField  `json:"instance_passphrase_hash"`
+	AuthAccessTokenTTLSecs   adminIntField     `json:"auth_access_token_ttl_seconds"`
+	AuthRefreshTokenTTLSecs  adminIntField     `json:"auth_refresh_token_ttl_seconds"`
+	AuthAllowLocalAccounts   adminBoolField    `json:"auth_allow_local_accounts"`
 	TrustedProxies           adminStringsField `json:"trusted_proxies"`
 }
 
@@ -175,6 +180,27 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, _ *http.Request) {
 			Configured: strings.TrimSpace(cfg.AdminBootstrapToken) != "",
 			Redacted:   true,
 			Source:     bootstrapSource,
+		},
+		AuthMode: adminStringField{
+			Value:  string(cfg.EffectiveAuthMode()),
+			Source: cfg.FieldSource("MUMBO_AUTH_MODE"),
+		},
+		InstancePassphraseHash: adminSecretField{
+			Configured: strings.TrimSpace(cfg.InstancePassphraseHash) != "",
+			Redacted:   true,
+			Source:     cfg.FieldSource("MUMBO_INSTANCE_PASSPHRASE_HASH"),
+		},
+		AuthAccessTokenTTLSecs: adminIntField{
+			Value:  int64(cfg.AuthAccessTokenTTL.Seconds()),
+			Source: cfg.FieldSource("MUMBO_AUTH_ACCESS_TOKEN_TTL"),
+		},
+		AuthRefreshTokenTTLSecs: adminIntField{
+			Value:  int64(cfg.AuthRefreshTokenTTL.Seconds()),
+			Source: cfg.FieldSource("MUMBO_AUTH_REFRESH_TOKEN_TTL"),
+		},
+		AuthAllowLocalAccounts: adminBoolField{
+			Value:  cfg.AuthAllowLocalAccounts,
+			Source: cfg.FieldSource("MUMBO_AUTH_ALLOW_LOCAL_ACCOUNTS"),
 		},
 		TrustedProxies: adminStringsField{
 			Value:  proxies,

@@ -212,33 +212,92 @@ public struct MumboAPIClient: Sendable {
         _ = try await perform(method: "DELETE", path: "api/v1/channels/\(encodedID)")
     }
 
+    // MARK: - Hybrid auth & session lifecycle
+
+    public func createAuthSession(_ request: AuthSessionRequest) async throws -> AuthSessionResponse {
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/auth/session",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData
+        )
+        return try decode(AuthSessionResponse.self, from: data)
+    }
+
+    public func refreshAuthSession(_ request: AuthRefreshRequest) async throws -> AuthSessionResponse {
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/auth/refresh",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData
+        )
+        return try decode(AuthSessionResponse.self, from: data)
+    }
+
+    public func logoutAuthSession(
+        accessToken: String? = nil,
+        refreshToken: String? = nil
+    ) async throws {
+        var bodyData: Data?
+        if let refreshToken {
+            bodyData = try encoder.encode(AuthLogoutRequest(refreshToken: refreshToken))
+        }
+        _ = try await perform(
+            method: "POST",
+            path: "api/v1/auth/logout",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: accessToken
+        )
+    }
+
+    public func fetchAuthMe(accessToken: String) async throws -> AuthMeResponse {
+        let data = try await perform(
+            method: "GET",
+            path: "api/v1/auth/me",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: accessToken
+        )
+        return try decode(AuthMeResponse.self, from: data)
+    }
+
     public func requestJoinToken(
         channelID: String,
-        request: JoinTokenRequest
+        request: JoinTokenRequest,
+        bearerToken: String? = nil
     ) async throws -> JoinTokenResponse {
         let encodedID = channelID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelID
-        return try await send(
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
             method: "POST",
             path: "api/v1/channels/\(encodedID)/token",
-            body: request
+            bodyData: bodyData,
+            bearerToken: bearerToken
         )
+        return try decode(JoinTokenResponse.self, from: data)
     }
 
     /// Requests a refreshed LiveKit join token via `POST /api/v1/channels/{id}/token/refresh`,
     /// falling back cleanly to `POST /api/v1/channels/{id}/token` when the server returns HTTP 404.
     public func refreshJoinToken(
         channelID: String,
-        request: JoinTokenRequest
+        request: JoinTokenRequest,
+        bearerToken: String? = nil
     ) async throws -> JoinTokenResponse {
         let encodedID = channelID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelID
         do {
-            return try await send(
+            let bodyData = try encoder.encode(request)
+            let data = try await perform(
                 method: "POST",
                 path: "api/v1/channels/\(encodedID)/token/refresh",
-                body: request
+                bodyData: bodyData,
+                bearerToken: bearerToken
             )
+            return try decode(JoinTokenResponse.self, from: data)
         } catch let MumboAPIError.httpError(statusCode, _, _) where statusCode == 404 {
-            return try await requestJoinToken(channelID: channelID, request: request)
+            return try await requestJoinToken(channelID: channelID, request: request, bearerToken: bearerToken)
         }
     }
 

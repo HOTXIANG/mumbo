@@ -125,6 +125,7 @@ func NewAdminHandlerWithOptions(
 	if s.acl == nil {
 		s.acl = acl.NewMemoryStore()
 	}
+	s.initAuthService()
 	if s.startedAt.IsZero() {
 		s.startedAt = time.Now().UTC()
 	}
@@ -135,6 +136,7 @@ func NewAdminHandlerWithOptions(
 	s.registerAdminRoutes(mux)
 	s.registerAdminPolicyRoutes(mux)
 	s.registerAdminACLRoutes(mux)
+	s.registerAdminInviteRoutes(mux)
 	if ui := s.resolvedAdminUIHandler(); ui != nil {
 		mux.Handle("/", ui)
 	}
