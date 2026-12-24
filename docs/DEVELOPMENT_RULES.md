@@ -8,8 +8,8 @@ These rules are **mandatory** for every human contributor and automated coding a
 
 ## 1. Mandatory Pre-Read / 开发前必读
 
-- **EN:** Every agent and contributor **MUST** read [`AGENTS.md`](../AGENTS.md) and [`docs/DEVELOPMENT_RULES.md`](DEVELOPMENT_RULES.md) before starting any development, refactoring, bug fix, or documentation task.
-- **ZH:** 所有 Agent 与贡献者在开始任何开发、重构、缺陷修复或文档任务前，**必须**先阅读 [`AGENTS.md`](../AGENTS.md) 与 [`docs/DEVELOPMENT_RULES.md`](DEVELOPMENT_RULES.md)。
+- **EN:** Every agent and contributor **MUST** read [`AGENTS.md`](../AGENTS.md) and [`docs/DEVELOPMENT_RULES.md`](DEVELOPMENT_RULES.md) before starting any development, refactoring, bug fix, or documentation task. If an untracked `AGENTS.local.md` exists in the repository root, also read it for local-only development/build machines and environment notes (**never** commit `AGENTS.local.md` or `*.local.md`).
+- **ZH:** 所有 Agent 与贡献者在开始任何开发、重构、缺陷修复或文档任务前，**必须**先阅读 [`AGENTS.md`](../AGENTS.md) 与 [`docs/DEVELOPMENT_RULES.md`](DEVELOPMENT_RULES.md)。如果仓库根目录存在未追踪的本地文件 `AGENTS.local.md`，也必须一并阅读其中的本机环境与远程构建/测试机说明（**严禁**提交 `AGENTS.local.md` 或 `*.local.md`）。
 
 ## 2. Issue-First / 先提 Issue 再开发
 
@@ -65,7 +65,7 @@ These rules are **mandatory** for every human contributor and automated coding a
 
 ## Quick Checklist / 提交前快速自查
 
-- [ ] Read `AGENTS.md` and `docs/DEVELOPMENT_RULES.md` before starting / 开发前已阅读必读规范
+- [ ] Read `AGENTS.md`, `docs/DEVELOPMENT_RULES.md`, and local `AGENTS.local.md` (if present) before starting / 开发前已阅读必读规范及本地 `AGENTS.local.md`（如有）
 - [ ] GitHub Issue created first with scope, acceptance criteria, and labels / 已先创建 Issue 并明确范围与验收标准
 - [ ] Working on a Conventional branch created from `origin/main` / 在基于 `origin/main` 的规范分支上开发
 - [ ] PR links the Issue (`Closes #<id>` or `Part of #<id>`) / PR 已关联 Issue
