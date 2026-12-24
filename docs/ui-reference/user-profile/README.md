@@ -1,10 +1,11 @@
 # User Profile Inspector, Avatar Cache & Bio Editor UI Reference（Apple 基准规范）
 
 > **来源基线**：`clients/apple/`（macOS 14+ / iOS 17+，SwiftUI + Material/Glass 分层，纯合成演示数据）。  
-> **关联 Issue**：`#327`（Apple 实现与参考归档），前置后端 API：`#350`（`31d1296`），前置聊天/附件/Markdown 基线：`#325`（`1ed1edc`）。  
+> **关联 Issue**：`#327`（Apple 实现与参考归档），前置后端 API：`#350`（`31d1296`），前置聊天/附件/Markdown 基线：`#325`（`1ed1edc`）。
+> **Follow-up screenshots**：`#365`（待交互式 macOS/iOS 环境补拍浅/深色 PNG 截图）。  
 > **跨端规范**：Android / Windows / Linux / Web 须严格遵循 [`docs/UI_DESIGN_RULES.md`](../../UI_DESIGN_RULES.md) 与 [`docs/ui-reference/neomumble/design-tokens.md`](../neomumble/design-tokens.md)，使用各自原生 UI SDK 忠实复刻以下视觉效果、布局比例、语义色彩与交互逻辑（禁止套壳 WebView/Electron/Flutter）。
 
-> **截图归档说明**：当前执行环境为无头 CI/CLI 隔离工作树，未直接采集实时交互式 macOS/iOS 模拟器浅/深色 PNG 截图（且遵循仓库规范严禁提交占位 PNG）。待交互式 macOS/iOS 渲染环境可用时，补齐 `screenshots/` 下浅/深色合成数据截图：
+> **截图归档说明**：当前执行环境为无头 CI/CLI 隔离工作树，未直接采集实时交互式 macOS/iOS 模拟器浅/深色 PNG 截图（且遵循仓库规范严禁提交占位 PNG）。后续补图已追踪至 Follow-up screenshots: `#365`，待交互式 macOS/iOS 渲染环境可用时补齐 `screenshots/` 下浅/深色合成数据截图：
 > - `inspector-popover-light.png` / `inspector-popover-dark.png`
 > - `inspector-reset-bio-sheet-light.png` / `inspector-reset-bio-sheet-dark.png`
 > - `preferences-profile-edit-light.png` / `preferences-profile-edit-dark.png`
@@ -27,7 +28,7 @@
 
 ### 动效与过渡
 - 行内说话光环过渡：`.easeOut(duration: 0.10)`。
-- 头像加载完成后在后台批量解码（`MumboAvatarDecodeBatcher`，并发上限 4，LRU 上限 128）再回传主线程绘制，避免滚动与多用户切换掉帧。
+- 头像加载完成后在后台批量解码（`MumboAvatarDecodeBatcher`，并发上限 4，LRU 上限 128）再回传主线程绘制，避免滚动与多用户切换掉帧；解码缓存键采用长度前缀 SHA-256 `(serverKey, identity, userID, versionKey, maxPixelSize)`，并在 `syncScope` / `clearServerScopedState()`（`sessionScopeGeneration` 递增）时清空缓存与取消在途解码任务，防止跨服/跨身份同 `userID` 头像复用泄露。
 
 ---
 

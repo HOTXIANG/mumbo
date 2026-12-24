@@ -657,12 +657,18 @@ public struct MumboAPIClient: Sendable {
         request.httpMethod = "GET"
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue(Self.bearerHeaderValue(trimmedToken), forHTTPHeaderField: "Authorization")
-        if let rawETag = ifNoneMatch?
-            .replacingOccurrences(of: "\r", with: "")
-            .replacingOccurrences(of: "\n", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawETag.isEmpty {
-            request.setValue(rawETag, forHTTPHeaderField: "If-None-Match")
+        if let ifNoneMatch {
+            guard !ifNoneMatch.unicodeScalars.contains(where: { $0 == "\r" || $0 == "\n" }) else {
+                throw MumboAPIError.httpError(
+                    statusCode: 400,
+                    code: "invalid_header",
+                    message: "If-None-Match header contains disallowed control characters"
+                )
+            }
+            let trimmedETag = ifNoneMatch.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedETag.isEmpty {
+                request.setValue(trimmedETag, forHTTPHeaderField: "If-None-Match")
+            }
         }
 
         let (data, response) = try await session.data(for: request)
@@ -743,6 +749,13 @@ public struct MumboAPIClient: Sendable {
     }
 
     private static func requireBearerToken(_ token: String) throws -> String {
+        guard !token.unicodeScalars.contains(where: { $0 == "\r" || $0 == "\n" }) else {
+            throw MumboAPIError.httpError(
+                statusCode: 401,
+                code: "unauthorized",
+                message: "valid bearer token is required"
+            )
+        }
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw MumboAPIError.httpError(

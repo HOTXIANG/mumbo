@@ -79,6 +79,66 @@ final class AvatarCompressionAndDecodeTests: XCTestCase {
         XCTAssertNotNil(cached)
     }
 
+    func testAvatarDecodeBatcherIsolatesSameUserIDAcrossServersAndIdentities() async throws {
+        let batcher = MumboAvatarDecodeBatcher(maxCachedEntries: 16, maxConcurrentDecodes: 2)
+        let img1 = try makeSyntheticPNG(width: 128, height: 128)
+
+        // Length-prefixed decode keys prevent delimiter collisions.
+        XCTAssertNotEqual(
+            MumboAvatarDecodeBatcher.scopedCacheKey(serverKey: "a|b", identity: "c", userID: "bob", versionKey: nil, maxPixelSize: 128),
+            MumboAvatarDecodeBatcher.scopedCacheKey(serverKey: "a", identity: "b|c", userID: "bob", versionKey: nil, maxPixelSize: 128)
+        )
+
+        let decodedA = await batcher.decode(
+            data: img1,
+            serverKey: "srv-1",
+            identity: "alice",
+            userID: "bob",
+            versionKey: nil,
+            maxPixelSize: 128
+        )
+        XCTAssertNotNil(decodedA)
+        let countA = await batcher.cachedEntryCount()
+        XCTAssertEqual(countA, 1)
+
+        // Same userID & nil versionKey on a DIFFERENT server must clear prior cache and NOT reuse stale CGImage.
+        let crossServerMiss = await batcher.decode(
+            data: Data(),
+            serverKey: "srv-2",
+            identity: "alice",
+            userID: "bob",
+            versionKey: nil,
+            maxPixelSize: 128
+        )
+        XCTAssertNil(crossServerMiss)
+        let countAfterServerSwitch = await batcher.cachedEntryCount()
+        XCTAssertEqual(countAfterServerSwitch, 0)
+
+        // Re-populate under srv-2/alice, then switch identity on SAME server.
+        let decodedB = await batcher.decode(
+            data: img1,
+            serverKey: "srv-2",
+            identity: "alice",
+            userID: "bob",
+            versionKey: nil,
+            maxPixelSize: 128
+        )
+        XCTAssertNotNil(decodedB)
+        let genBefore = await batcher.currentScopeGeneration()
+
+        let sameServerDiffIdentityMiss = await batcher.decode(
+            data: Data(),
+            serverKey: "srv-2",
+            identity: "carol",
+            userID: "bob",
+            versionKey: nil,
+            maxPixelSize: 128
+        )
+        XCTAssertNil(sameServerDiffIdentityMiss)
+        let genAfter = await batcher.currentScopeGeneration()
+        XCTAssertGreaterThan(genAfter, genBefore)
+    }
+
     func testBioRestrictedMarkdownRendersSafeLinksAndNeutralizesXSS() {
         let bio = "Hi **Alice**! <script>alert(1)</script> [bad](javascript:alert(1)) [ok](https://mumbo.example) mumbo://demo.local/root"
         let blocks = MumboRestrictedMarkdown.parse(bio, detectAutoLinks: true)

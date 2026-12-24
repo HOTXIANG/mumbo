@@ -32,6 +32,9 @@ public struct ChannelTreeView: View {
     public let isPriorityDuckingEnabled: Bool
     public let serverLatencyMs: Int?
     public let serverLatencyTier: MumboLatencyTier
+    public let avatarServerKey: String
+    public let avatarIdentity: String
+    public let sessionScopeGeneration: UInt64
     public let userProfilesByID: [String: MumboUserProfile]
     public let avatarVersionsByID: [String: String]
     public let onLoadUserProfile: ((String) async throws -> MumboUserProfile)?
@@ -72,6 +75,9 @@ public struct ChannelTreeView: View {
         isPriorityDuckingEnabled: Bool = true,
         serverLatencyMs: Int? = nil,
         serverLatencyTier: MumboLatencyTier = .unreachable,
+        avatarServerKey: String = "",
+        avatarIdentity: String = "",
+        sessionScopeGeneration: UInt64 = 0,
         userProfilesByID: [String: MumboUserProfile] = [:],
         avatarVersionsByID: [String: String] = [:],
         onLoadUserProfile: ((String) async throws -> MumboUserProfile)? = nil,
@@ -107,6 +113,9 @@ public struct ChannelTreeView: View {
         self.isPriorityDuckingEnabled = isPriorityDuckingEnabled
         self.serverLatencyMs = serverLatencyMs
         self.serverLatencyTier = serverLatencyTier
+        self.avatarServerKey = avatarServerKey
+        self.avatarIdentity = avatarIdentity
+        self.sessionScopeGeneration = sessionScopeGeneration
         self.userProfilesByID = userProfilesByID
         self.avatarVersionsByID = avatarVersionsByID
         self.onLoadUserProfile = onLoadUserProfile
@@ -182,6 +191,9 @@ public struct ChannelTreeView: View {
                             onToggleIgnoreParticipant: onToggleIgnoreParticipant,
                             isParticipantIgnored: isParticipantIgnored,
                             isPriorityDuckingEnabled: isPriorityDuckingEnabled,
+                            avatarServerKey: avatarServerKey,
+                            avatarIdentity: avatarIdentity,
+                            sessionScopeGeneration: sessionScopeGeneration,
                             userProfilesByID: userProfilesByID,
                             avatarVersionsByID: avatarVersionsByID,
                             onLoadUserProfile: onLoadUserProfile,
@@ -259,6 +271,9 @@ public struct ChannelTreeView: View {
                         onToggleIgnoreParticipant: onToggleIgnoreParticipant,
                         isParticipantIgnored: isParticipantIgnored,
                         isPriorityDuckingEnabled: isPriorityDuckingEnabled,
+                        avatarServerKey: avatarServerKey,
+                        avatarIdentity: avatarIdentity,
+                        sessionScopeGeneration: sessionScopeGeneration,
                         userProfilesByID: userProfilesByID,
                         avatarVersionsByID: avatarVersionsByID,
                         onLoadUserProfile: onLoadUserProfile,
@@ -337,6 +352,9 @@ private struct ChannelRowView: View {
     let onToggleIgnoreParticipant: ((MumboParticipant) -> Void)?
     let isParticipantIgnored: ((String) -> Bool)?
     let isPriorityDuckingEnabled: Bool
+    let avatarServerKey: String
+    let avatarIdentity: String
+    let sessionScopeGeneration: UInt64
     let userProfilesByID: [String: MumboUserProfile]
     let avatarVersionsByID: [String: String]
     let onLoadUserProfile: ((String) async throws -> MumboUserProfile)?
@@ -549,6 +567,9 @@ private struct ChannelRowView: View {
                             }
                         }
                     ),
+                    avatarServerKey: avatarServerKey,
+                    avatarIdentity: avatarIdentity,
+                    sessionScopeGeneration: sessionScopeGeneration,
                     userProfile: userProfilesByID[participant.id],
                     avatarVersionKey: avatarVersionsByID[participant.id],
                     onLoadUserProfile: onLoadUserProfile,
@@ -585,6 +606,9 @@ private struct UserRowView: View {
     let depth: Int
     @Binding var isShowingAudioPopover: Bool
     @Binding var isShowingProfilePopover: Bool
+    let avatarServerKey: String
+    let avatarIdentity: String
+    let sessionScopeGeneration: UInt64
     let userProfile: MumboUserProfile?
     let avatarVersionKey: String?
     let onLoadUserProfile: ((String) async throws -> MumboUserProfile)?
@@ -619,6 +643,9 @@ private struct UserRowView: View {
                 userID: participant.id,
                 displayName: participant.displayName,
                 isTalking: participant.effectiveIsTalking,
+                serverKey: avatarServerKey,
+                identity: avatarIdentity,
+                sessionScopeGeneration: sessionScopeGeneration,
                 avatarVersionKey: avatarVersionKey,
                 loadAvatar: onLoadUserAvatar
             )
@@ -681,6 +708,9 @@ private struct UserRowView: View {
             UserProfileInspectorPopover(
                 participant: participant,
                 initialProfile: userProfile,
+                serverKey: avatarServerKey,
+                identity: avatarIdentity,
+                sessionScopeGeneration: sessionScopeGeneration,
                 avatarVersionKey: avatarVersionKey,
                 onLoadProfile: onLoadUserProfile,
                 onLoadAvatar: onLoadUserAvatar,
@@ -826,6 +856,9 @@ private struct TalkingAvatarView: View {
     let userID: String
     let displayName: String
     let isTalking: Bool
+    let serverKey: String
+    let identity: String
+    let sessionScopeGeneration: UInt64
     let avatarVersionKey: String?
     let loadAvatar: ((String, String?) async throws -> Data?)?
 
@@ -835,6 +868,9 @@ private struct TalkingAvatarView: View {
                 userID: userID,
                 displayName: displayName,
                 size: MumboChannelMetrics.contentHeight,
+                serverKey: serverKey,
+                identity: identity,
+                sessionScopeGeneration: sessionScopeGeneration,
                 versionKey: avatarVersionKey,
                 isTalking: isTalking,
                 loadAvatar: loadAvatar

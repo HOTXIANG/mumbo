@@ -160,7 +160,8 @@ public enum MumboAvatarCompressor {
 // MARK: - Batched Off-Main-Thread Avatar Decode Cache
 
 /// Actor that decodes avatar images strictly off the main thread in bounded concurrent batches
-/// and caches decoded `CGImage` bitmaps keyed by `(scopeKey, maxPixelSize)`.
+/// and caches decoded `CGImage` bitmaps keyed by a length-prefixed SHA-256 digest over
+/// `(serverKey, identity, userID, versionKey, maxPixelSize)`.
 public actor MumboAvatarDecodeBatcher {
     public static let shared = MumboAvatarDecodeBatcher()
 
@@ -169,6 +170,8 @@ public actor MumboAvatarDecodeBatcher {
     private var activeDecodeCount: Int = 0
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var accessCounter: UInt64 = 0
+    private var scopeGeneration: UInt64 = 0
+    private var activeScopeKey: String?
     private var decodedCache: [String: (image: CGImage, lastAccess: UInt64)] = [:]
     private var inFlightTasks: [String: Task<CGImage?, Never>] = [:]
 
@@ -177,12 +180,75 @@ public actor MumboAvatarDecodeBatcher {
         self.maxConcurrentDecodes = max(1, maxConcurrentDecodes)
     }
 
+    public static func scopedCacheKey(
+        serverKey: String,
+        identity: String,
+        userID: String,
+        versionKey: String?,
+        maxPixelSize: Int
+    ) -> String {
+        MumboAvatarCache.scopedDecodeDigest(
+            serverKey: serverKey,
+            identity: identity,
+            targetUserID: userID,
+            versionKey: versionKey,
+            maxPixelSize: maxPixelSize
+        )
+    }
+
+    /// Synchronizes the batcher with the active `(serverKey, identity)` scope.
+    /// Clears all cached bitmaps and cancels in-flight decodes when the scope changes.
+    public func syncScope(serverKey: String, identity: String) {
+        let nextScope = "\(serverKey.utf8.count):\(serverKey)|\(identity.utf8.count):\(identity)"
+        if activeScopeKey != nextScope {
+            clearAll()
+            activeScopeKey = nextScope
+        }
+    }
+
+    public func currentScopeGeneration() -> UInt64 {
+        scopeGeneration
+    }
+
+    public func decode(
+        data: Data,
+        serverKey: String,
+        identity: String,
+        userID: String,
+        versionKey: String? = nil,
+        maxPixelSize: Int = 160
+    ) async -> CGImage? {
+        syncScope(serverKey: serverKey, identity: identity)
+        let fullKey = Self.scopedCacheKey(
+            serverKey: serverKey,
+            identity: identity,
+            userID: userID,
+            versionKey: versionKey,
+            maxPixelSize: maxPixelSize
+        )
+        return await decodeWithFullKey(data: data, fullKey: fullKey, maxPixelSize: maxPixelSize)
+    }
+
     public func decode(
         data: Data,
         cacheKey: String,
         maxPixelSize: Int = 160
     ) async -> CGImage? {
-        let fullKey = "\(cacheKey)|\(max(32, maxPixelSize))"
+        let fullKey = Self.scopedCacheKey(
+            serverKey: "",
+            identity: "",
+            userID: cacheKey,
+            versionKey: nil,
+            maxPixelSize: maxPixelSize
+        )
+        return await decodeWithFullKey(data: data, fullKey: fullKey, maxPixelSize: maxPixelSize)
+    }
+
+    private func decodeWithFullKey(
+        data: Data,
+        fullKey: String,
+        maxPixelSize: Int
+    ) async -> CGImage? {
         if var entry = decodedCache[fullKey] {
             accessCounter &+= 1
             entry.lastAccess = accessCounter
@@ -193,6 +259,7 @@ public actor MumboAvatarDecodeBatcher {
             return await existingTask.value
         }
 
+        let capturedGeneration = scopeGeneration
         let boundedSize = max(32, maxPixelSize)
         let task = Task<CGImage?, Never> { [weak self] in
             guard let self else { return nil }
@@ -216,6 +283,9 @@ public actor MumboAvatarDecodeBatcher {
 
         inFlightTasks[fullKey] = task
         let image = await task.value
+        guard capturedGeneration == scopeGeneration else {
+            return nil
+        }
         inFlightTasks.removeValue(forKey: fullKey)
 
         if let image {
@@ -250,6 +320,8 @@ public actor MumboAvatarDecodeBatcher {
     }
 
     public func clearAll() {
+        scopeGeneration &+= 1
+        activeScopeKey = nil
         decodedCache.removeAll()
         for task in inFlightTasks.values {
             task.cancel()
@@ -298,6 +370,9 @@ public struct MumboAvatarView: View {
     public let userID: String
     public let displayName: String
     public let size: CGFloat
+    public let serverKey: String
+    public let identity: String
+    public let sessionScopeGeneration: UInt64
     public let versionKey: String?
     public let isTalking: Bool
     public let loadAvatar: ((String, String?) async throws -> Data?)?
@@ -309,6 +384,9 @@ public struct MumboAvatarView: View {
         userID: String,
         displayName: String,
         size: CGFloat = 20,
+        serverKey: String = "",
+        identity: String = "",
+        sessionScopeGeneration: UInt64 = 0,
         versionKey: String? = nil,
         isTalking: Bool = false,
         loadAvatar: ((String, String?) async throws -> Data?)? = nil
@@ -316,13 +394,16 @@ public struct MumboAvatarView: View {
         self.userID = userID
         self.displayName = displayName
         self.size = size
+        self.serverKey = serverKey
+        self.identity = identity
+        self.sessionScopeGeneration = sessionScopeGeneration
         self.versionKey = versionKey
         self.isTalking = isTalking
         self.loadAvatar = loadAvatar
     }
 
     private var taskKey: String {
-        "\(userID)|\(versionKey ?? "")"
+        "\(sessionScopeGeneration):\(MumboAvatarCache.scopedDecodeDigest(serverKey: serverKey, identity: identity, targetUserID: userID, versionKey: versionKey, maxPixelSize: max(64, Int((size * 3).rounded()))))"
     }
 
     public var body: some View {
@@ -359,25 +440,31 @@ public struct MumboAvatarView: View {
     private func fetchAndDecodeIfNeeded() async {
         guard let loadAvatar else { return }
         if lastLoadedKey == taskKey && decodedImage != nil { return }
+        let capturedKey = taskKey
+        decodedImage = nil
         do {
             guard let data = try await loadAvatar(userID, versionKey) else {
-                decodedImage = nil
-                lastLoadedKey = taskKey
+                if !Task.isCancelled && capturedKey == taskKey {
+                    decodedImage = nil
+                    lastLoadedKey = capturedKey
+                }
                 return
             }
             let pixelTarget = max(64, Int((size * 3).rounded()))
-            let cacheKey = "\(userID)|\(versionKey ?? "v0")"
             let cg = await MumboAvatarDecodeBatcher.shared.decode(
                 data: data,
-                cacheKey: cacheKey,
+                serverKey: serverKey,
+                identity: identity,
+                userID: userID,
+                versionKey: versionKey,
                 maxPixelSize: pixelTarget
             )
-            if !Task.isCancelled {
+            if !Task.isCancelled && capturedKey == taskKey {
                 decodedImage = cg
-                lastLoadedKey = taskKey
+                lastLoadedKey = capturedKey
             }
         } catch {
-            if !Task.isCancelled {
+            if !Task.isCancelled && capturedKey == taskKey {
                 decodedImage = nil
             }
         }
@@ -389,6 +476,9 @@ public struct MumboAvatarView: View {
 public struct UserProfileInspectorPopover: View {
     public let participant: MumboParticipant
     public let initialProfile: MumboUserProfile?
+    public let serverKey: String
+    public let identity: String
+    public let sessionScopeGeneration: UInt64
     public let avatarVersionKey: String?
     public let onLoadProfile: ((String) async throws -> MumboUserProfile)?
     public let onLoadAvatar: ((String, String?) async throws -> Data?)?
@@ -408,6 +498,9 @@ public struct UserProfileInspectorPopover: View {
     public init(
         participant: MumboParticipant,
         initialProfile: MumboUserProfile? = nil,
+        serverKey: String = "",
+        identity: String = "",
+        sessionScopeGeneration: UInt64 = 0,
         avatarVersionKey: String? = nil,
         onLoadProfile: ((String) async throws -> MumboUserProfile)? = nil,
         onLoadAvatar: ((String, String?) async throws -> Data?)? = nil,
@@ -417,6 +510,9 @@ public struct UserProfileInspectorPopover: View {
     ) {
         self.participant = participant
         self.initialProfile = initialProfile
+        self.serverKey = serverKey
+        self.identity = identity
+        self.sessionScopeGeneration = sessionScopeGeneration
         self.avatarVersionKey = avatarVersionKey
         self.onLoadProfile = onLoadProfile
         self.onLoadAvatar = onLoadAvatar
@@ -475,6 +571,9 @@ public struct UserProfileInspectorPopover: View {
                 userID: participant.id,
                 displayName: effectiveDisplayName,
                 size: 56,
+                serverKey: serverKey,
+                identity: identity,
+                sessionScopeGeneration: sessionScopeGeneration,
                 versionKey: effectiveAvatarVersion,
                 isTalking: participant.effectiveIsTalking,
                 loadAvatar: onLoadAvatar
@@ -761,6 +860,9 @@ public struct SelfProfilePreferencesSection: View {
                     userID: selfIdentity ?? "",
                     displayName: displayNameDraft.isEmpty ? (selfIdentity ?? "User") : displayNameDraft,
                     size: 72,
+                    serverKey: store.currentServerKey ?? "",
+                    identity: selfIdentity ?? "",
+                    sessionScopeGeneration: store.sessionScopeGeneration,
                     versionKey: selfIdentity.flatMap { store.avatarVersionsByID[$0] },
                     loadAvatar: { id, etag in
                         try await store.loadUserAvatarData(userID: id, knownETag: etag)
@@ -982,12 +1084,15 @@ public struct SelfProfilePreferencesSection: View {
         }
 
         do {
-            let rawData = try Data(contentsOf: url)
-            let compressed = try await MumboAvatarCompressor.compressOffMainThread(
-                data: rawData,
-                filename: url.lastPathComponent,
-                cropToSquare: cropToSquare
-            )
+            let shouldCrop = cropToSquare
+            let compressed = try await Task.detached(priority: .userInitiated) {
+                let rawData = try Data(contentsOf: url)
+                return try MumboAvatarCompressor.compressSync(
+                    data: rawData,
+                    filename: url.lastPathComponent,
+                    cropToSquare: shouldCrop
+                )
+            }.value
             _ = try await store.uploadSelfAvatar(data: compressed.data, contentType: compressed.mimeType)
             let sizeText = ByteCountFormatter.string(fromByteCount: Int64(compressed.data.count), countStyle: .file)
             lastCompressedSummary = "Uploaded \(compressed.width)×\(compressed.height) · \(sizeText) JPEG"

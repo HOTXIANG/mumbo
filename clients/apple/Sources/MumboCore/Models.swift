@@ -4728,7 +4728,7 @@ public enum MumboProfileValidation {
         guard !trimmed.isEmpty else {
             throw MumboProfileValidationError.invalidUserID("user id is required")
         }
-        guard trimmed.count <= MumboProfileLimits.maxUserIDLength else {
+        guard trimmed.unicodeScalars.count <= MumboProfileLimits.maxUserIDLength else {
             throw MumboProfileValidationError.invalidUserID("exceeds \(MumboProfileLimits.maxUserIDLength) characters")
         }
         guard trimmed != "." && trimmed != ".." else {
@@ -4792,9 +4792,10 @@ public enum MumboProfileValidation {
         guard data.count <= maxBytes else {
             throw MumboProfileValidationError.avatarTooLarge(maxBytes: maxBytes, actualBytes: data.count)
         }
+        guard !contentType.unicodeScalars.contains(where: { $0 == "\r" || $0 == "\n" }) else {
+            throw MumboProfileValidationError.unsupportedAvatarMIMEType("invalid header characters")
+        }
         let cleanedMIME = contentType
-            .replacingOccurrences(of: "\r", with: "")
-            .replacingOccurrences(of: "\n", with: "")
             .split(separator: ";", maxSplits: 1)
             .first
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
@@ -4857,6 +4858,28 @@ public final class MumboAvatarCache: @unchecked Sendable {
         targetUserID: String
     ) -> String {
         let payload = "\(serverKey.utf8.count):\(serverKey)|\(identity.utf8.count):\(identity)|\(targetUserID.utf8.count):\(targetUserID)"
+        let digest = SHA256.hash(data: Data(payload.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Length-prefixed SHA-256 digest over `(serverKey, identity, targetUserID, versionKey, maxPixelSize)`
+    /// for in-memory decoded avatar caches so no delimiter collision or cross-session reuse can occur.
+    public static func scopedDecodeDigest(
+        serverKey: String,
+        identity: String,
+        targetUserID: String,
+        versionKey: String?,
+        maxPixelSize: Int
+    ) -> String {
+        let ver = versionKey ?? ""
+        let sizeStr = String(max(32, maxPixelSize))
+        let payload = [
+            "\(serverKey.utf8.count):\(serverKey)",
+            "\(identity.utf8.count):\(identity)",
+            "\(targetUserID.utf8.count):\(targetUserID)",
+            "\(ver.utf8.count):\(ver)",
+            "\(sizeStr.utf8.count):\(sizeStr)"
+        ].joined(separator: "|")
         let digest = SHA256.hash(data: Data(payload.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }

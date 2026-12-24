@@ -459,6 +459,9 @@ public struct MumboWorkspaceView: View {
                     isPriorityDuckingEnabled: preferences.prioritySpeakerDuckingEnabled,
                     serverLatencyMs: store.serverLatencyMs,
                     serverLatencyTier: store.activeServerLatencyTier,
+                    avatarServerKey: store.currentServerKey ?? "",
+                    avatarIdentity: store.activeBookmark?.identity ?? "",
+                    sessionScopeGeneration: store.sessionScopeGeneration,
                     userProfilesByID: store.userProfilesByID,
                     avatarVersionsByID: store.avatarVersionsByID,
                     onLoadUserProfile: { userID in
@@ -475,6 +478,9 @@ public struct MumboWorkspaceView: View {
                         )
                     }
                 )
+                .onChange(of: store.sessionScopeGeneration) { _, _ in
+                    Task { await MumboAvatarDecodeBatcher.shared.clearAll() }
+                }
                 Divider()
                 sidebarFooter
             }

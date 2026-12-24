@@ -254,20 +254,23 @@ final class UserProfileAndAvatarTests: XCTestCase {
             return (self.httpResponse(url: req.url!, status: 404), Data("{}".utf8))
         }
 
-        // CRLF header injection in Content-Type is rejected outright (fail-closed).
-        do {
-            _ = try await client.uploadUserAvatar(
-                userID: "alice",
-                data: fakeJPEG,
-                contentType: "image/jpeg\r\nX-Injected: 1",
-                bearerToken: "tok"
-            )
-            XCTFail("Expected CRLF-injected MIME type to be rejected")
-        } catch let error as MumboProfileValidationError {
-            if case .unsupportedAvatarMIMEType = error {
-                // expected
-            } else {
-                XCTFail("Unexpected validation error: \(error)")
+        // CRLF header injection in Content-Type is rejected outright (fail-closed),
+        // both before and after a `;` parameter separator.
+        for badMIME in ["image/jpeg\r\nX-Injected: 1", "image/jpeg;\r\nX-Injected: 1"] {
+            do {
+                _ = try await client.uploadUserAvatar(
+                    userID: "alice",
+                    data: fakeJPEG,
+                    contentType: badMIME,
+                    bearerToken: "tok"
+                )
+                XCTFail("Expected CRLF-injected MIME type to be rejected: \(badMIME)")
+            } catch let error as MumboProfileValidationError {
+                if case .unsupportedAvatarMIMEType = error {
+                    // expected
+                } else {
+                    XCTFail("Unexpected validation error: \(error)")
+                }
             }
         }
 
@@ -396,7 +399,9 @@ final class UserProfileAndAvatarTests: XCTestCase {
         XCTAssertGreaterThan(cache.cachedDiskByteCount(), 0)
 
         // Switching identity on the SAME server clears profiles, avatar versions, and disk+memory cache.
+        let genBeforeSwitch = store.sessionScopeGeneration
         await connectAndJoin(store: store, identity: "carol", displayName: "Carol", token: "tok-carol")
+        XCTAssertGreaterThan(store.sessionScopeGeneration, genBeforeSwitch)
         XCTAssertTrue(store.userProfilesByID.isEmpty)
         XCTAssertTrue(store.avatarVersionsByID.isEmpty)
         XCTAssertEqual(cache.cachedMemoryByteCount(), 0)

@@ -245,6 +245,7 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var attachmentsByID: [String: MumboAttachment] = [:]
     @Published public private(set) var userProfilesByID: [String: MumboUserProfile] = [:]
     @Published public private(set) var avatarVersionsByID: [String: String] = [:]
+    @Published public private(set) var sessionScopeGeneration: UInt64 = 0
     @Published public private(set) var textStreamEventsByChannel: [String: [MumboTextMessage]] = [:]
     @Published public private(set) var byteStreamsByChannel: [String: [MumboByteStreamMessage]] = [:]
     @Published public private(set) var byteTransferProgress: [MumboByteTransferProgress] = []
@@ -1274,6 +1275,7 @@ public final class MumboSessionStore: ObservableObject {
         userProfilesByID = [:]
         avatarVersionsByID = [:]
         avatarCache.clearAll()
+        sessionScopeGeneration &+= 1
         hasLoadedInitialPresence = false
         activeJoinToken = nil
         textStreamEventsByChannel = [:]
@@ -2450,7 +2452,7 @@ public final class MumboSessionStore: ObservableObject {
 
         guard currentServerKey ?? "" == serverKey,
               activeBookmark?.identity ?? "" == identity,
-              activeJoinToken != nil else {
+              activeJoinToken == token else {
             return profile
         }
         userProfilesByID[validatedID] = profile
@@ -2488,7 +2490,7 @@ public final class MumboSessionStore: ObservableObject {
         )
         guard currentServerKey ?? "" == serverKey,
               activeBookmark?.identity ?? "" == selfID,
-              activeJoinToken != nil else {
+              activeJoinToken == token else {
             return updated
         }
         userProfilesByID[selfID] = updated
@@ -2518,7 +2520,7 @@ public final class MumboSessionStore: ObservableObject {
         )
         guard currentServerKey ?? "" == serverKey,
               activeBookmark?.identity ?? "" == selfID,
-              activeJoinToken != nil else {
+              activeJoinToken == token else {
             return response
         }
         let formattedETag = MumboAvatarCache.formatStrongETag(response.eTag)
@@ -2561,7 +2563,7 @@ public final class MumboSessionStore: ObservableObject {
         try await apiClient.deleteUserAvatar(userID: selfID, bearerToken: token)
         guard currentServerKey ?? "" == serverKey,
               activeBookmark?.identity ?? "" == selfID,
-              activeJoinToken != nil else {
+              activeJoinToken == token else {
             return
         }
         avatarCache.invalidate(targetUserID: selfID, serverKey: serverKey, identity: selfID)
@@ -2611,12 +2613,17 @@ public final class MumboSessionStore: ObservableObject {
             )
             switch result {
             case .notModified:
+                guard currentServerKey ?? "" == serverKey,
+                      activeBookmark?.identity ?? "" == identity,
+                      activeJoinToken == token else {
+                    return nil
+                }
                 if let cached { return cached.data }
                 throw MumboAPIError.invalidResponse
             case let .data(data, mimeType, eTag):
                 guard currentServerKey ?? "" == serverKey,
                       activeBookmark?.identity ?? "" == identity,
-                      activeJoinToken != nil else {
+                      activeJoinToken == token else {
                     return nil
                 }
                 let formattedETag = MumboAvatarCache.formatStrongETag(eTag)
@@ -2636,7 +2643,7 @@ public final class MumboSessionStore: ObservableObject {
         } catch let MumboAPIError.httpError(statusCode, _, _) where statusCode == 404 {
             if currentServerKey ?? "" == serverKey,
                activeBookmark?.identity ?? "" == identity,
-               activeJoinToken != nil {
+               activeJoinToken == token {
                 avatarCache.invalidate(targetUserID: validatedID, serverKey: serverKey, identity: identity)
                 avatarVersionsByID.removeValue(forKey: validatedID)
             }
