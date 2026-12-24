@@ -2,11 +2,12 @@
 //!
 //! Shares protocol DTOs, deterministic hierarchical channel-tree logic, and the
 //! client MCP debug bridge directly with [`mumbo_core`] (zero FFI overhead).
-//! Headless modules (`api`, `state`, `voice`) compile and run offline tests on
-//! any platform; the native GTK4/libadwaita UI lives in [`views`] behind the
-//! `gui` feature flag.
+//! Headless modules (`api`, `hotkey`, `state`, `voice`) compile and run offline
+//! tests on any platform; the native GTK4/libadwaita UI lives in [`views`]
+//! behind the `gui` feature flag.
 
 pub mod api;
+pub mod hotkey;
 pub mod mcp_bridge;
 pub mod state;
 pub mod voice;

@@ -156,6 +156,7 @@ public sealed partial class MainWindow : Window
         _isHotKeyPttActive = false;
         if (hadActivePtt)
         {
+            _hotKeyService.ForceRelease(PttReleaseReason.Teardown);
             _ = _session.SetPushToTalkActiveAsync(false);
         }
 
@@ -174,13 +175,29 @@ public sealed partial class MainWindow : Window
     {
         DispatcherQueue?.TryEnqueue(async () =>
         {
-            if (_isClosed || _session.TransmitMode != TransmitMode.PushToTalk)
+            if (_isClosed
+                || _session.TransmitMode != TransmitMode.PushToTalk
+                || _session.VoiceState != VoiceConnectionState.Connected
+                || _session.IsMuted
+                || _session.IsDeafened
+                || _session.IsLocalServerMuted
+                || _session.IsLocalServerDeafened)
             {
+                _hotKeyService.ForceRelease(PttReleaseReason.Disconnected);
                 return;
             }
 
             _isHotKeyPttActive = true;
-            await _session.SetPushToTalkActiveAsync(true);
+            try
+            {
+                await _session.SetPushToTalkActiveAsync(true);
+            }
+            catch (Exception ex)
+            {
+                _isHotKeyPttActive = false;
+                _hotKeyService.ForceRelease(PttReleaseReason.Disconnected);
+                ShowErrorBar("PTT failed", ex.Message);
+            }
         });
     }
 
@@ -194,11 +211,37 @@ public sealed partial class MainWindow : Window
             }
 
             _isHotKeyPttActive = false;
-            if (_session.TransmitMode == TransmitMode.PushToTalk)
+            try
             {
                 await _session.SetPushToTalkActiveAsync(false);
             }
+            catch (Exception ex)
+            {
+                ShowErrorBar("PTT release failed", ex.Message);
+            }
         });
+    }
+
+    private void ForceReleaseHotKeyPttIfNeeded(bool connected, bool muted)
+    {
+        if (!_isHotKeyPttActive && !_hotKeyService.IsHotKeyDown)
+        {
+            return;
+        }
+
+        bool canTransmit = connected
+            && _session.VoiceState == VoiceConnectionState.Connected
+            && _session.TransmitMode == TransmitMode.PushToTalk
+            && !muted;
+        if (!canTransmit)
+        {
+            PttReleaseReason reason = _session.TransmitMode != TransmitMode.PushToTalk
+                ? PttReleaseReason.ModeChanged
+                : PttReleaseReason.Disconnected;
+            _isHotKeyPttActive = false;
+            _hotKeyService.ForceRelease(reason);
+            _ = _session.SetPushToTalkActiveAsync(false);
+        }
     }
 
     private void OnSessionPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -329,6 +372,7 @@ public sealed partial class MainWindow : Window
         PttButton.Visibility = isPtt ? Visibility.Visible : Visibility.Collapsed;
         PttButton.IsEnabled = isPtt && _session.VoiceState == VoiceConnectionState.Connected && !muted;
         VadModeHintText.Text = isPtt ? "PTT" : "VAD";
+        ForceReleaseHotKeyPttIfNeeded(connected, muted);
     }
 
     private void UpdateBookmarksList()
