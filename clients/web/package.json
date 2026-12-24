@@ -6,10 +6,23 @@
   "description": "Optional TypeScript web client for Mumbo (LiveKit JS SDK + Mumbo Go Control Plane)",
   "license": "Apache-2.0",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./events": "./src/events.ts",
+    "./livekit": "./src/livekit-transport.ts",
+    "./mcp": "./src/mcp.ts",
+    "./session": "./src/session.ts"
+  },
+  "peerDependencies": {
+    "livekit-client": "^2.9.0"
+  },
+  "peerDependenciesMeta": {
+    "livekit-client": {
+      "optional": true
+    }
   },
   "scripts": {
     "check": "tsc --noEmit",
-    "build": "tsc"
+    "build": "tsc",
+    "test": "node --test test/*.test.ts"
   }
 }
