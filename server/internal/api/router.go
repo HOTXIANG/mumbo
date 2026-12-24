@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+	"github.com/HOTXIANG/mumbo/server/internal/presence"
 )
 
 const (
@@ -20,6 +22,7 @@ const (
 	maxIdentityLength = 128
 	maxDisplayNameLen = 128
 	maxMetadataLength = 2048
+	roomCallTimeout   = 5 * time.Second
 )
 
 // Server wires HTTP routes for the Mumbo control plane API.
@@ -28,7 +31,27 @@ type Server struct {
 	channels *channel.Store
 	minter   livekit.TokenMinter
 	webhooks livekit.WebhookVerifier
+	rooms    livekit.RoomManager
+	presence *presence.Tracker
 	logger   *slog.Logger
+}
+
+// Option configures optional dependencies on Server.
+type Option func(*Server)
+
+// WithRoomManager wires a LiveKit RoomManager for best-effort room lifecycle calls.
+func WithRoomManager(rm livekit.RoomManager) Option {
+	return func(s *Server) {
+		s.rooms = rm
+	}
+}
+
+// WithPresenceTracker wires a live presence Tracker for webhooks, capacity checks,
+// and GET /api/v1/presence.
+func WithPresenceTracker(pt *presence.Tracker) Option {
+	return func(s *Server) {
+		s.presence = pt
+	}
 }
 
 // NewHandler constructs the configured HTTP handler for mumbo-server.
@@ -38,6 +61,19 @@ func NewHandler(
 	minter livekit.TokenMinter,
 	webhooks livekit.WebhookVerifier,
 	logger *slog.Logger,
+) http.Handler {
+	return NewHandlerWithOptions(cfg, channels, minter, webhooks, logger)
+}
+
+// NewHandlerWithOptions constructs the configured HTTP handler with optional
+// RoomManager and presence Tracker dependencies.
+func NewHandlerWithOptions(
+	cfg config.Config,
+	channels *channel.Store,
+	minter livekit.TokenMinter,
+	webhooks livekit.WebhookVerifier,
+	logger *slog.Logger,
+	opts ...Option,
 ) http.Handler {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -49,6 +85,11 @@ func NewHandler(
 		webhooks: webhooks,
 		logger:   logger,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
@@ -57,6 +98,7 @@ func NewHandler(
 	mux.HandleFunc("POST /api/v1/channels", s.handleCreateChannel)
 	mux.HandleFunc("DELETE /api/v1/channels/{id}", s.handleDeleteChannel)
 	mux.HandleFunc("POST /api/v1/channels/{id}/token", s.handleCreateToken)
+	mux.HandleFunc("GET /api/v1/presence", s.handleListPresence)
 	mux.HandleFunc("POST /api/v1/webhooks/livekit", s.handleLiveKitWebhook)
 	return s.loggingMiddleware(mux)
 }
@@ -76,6 +118,10 @@ type serverInfoResponse struct {
 
 type channelListResponse struct {
 	Channels []channel.Channel `json:"channels"`
+}
+
+type presenceResponse struct {
+	Participants []presence.Participant `json:"participants"`
 }
 
 type createTokenRequest struct {
@@ -126,6 +172,14 @@ func (s *Server) handleListChannels(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, channelListResponse{Channels: s.channels.List()})
 }
 
+func (s *Server) handleListPresence(w http.ResponseWriter, _ *http.Request) {
+	participants := []presence.Participant{}
+	if s.presence != nil {
+		participants = s.presence.ListParticipants()
+	}
+	writeJSON(w, http.StatusOK, presenceResponse{Participants: participants})
+}
+
 func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 	var req channel.CreateRequest
 	if err := decodeJSON(w, r, &req); err != nil {
@@ -149,6 +203,18 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.rooms != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), roomCallTimeout)
+		defer cancel()
+		if err := s.rooms.EnsureRoom(ctx, ch.RoomName(), ch.MaxUsers); err != nil {
+			s.logger.Warn("best-effort livekit room creation failed",
+				"channel_id", ch.ID,
+				"room_name", ch.RoomName(),
+				"error", err,
+			)
+		}
+	}
+
 	writeJSON(w, http.StatusCreated, ch)
 }
 
@@ -159,6 +225,7 @@ func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	existing, lookupErr := s.channels.Get(id)
 	if err := s.channels.Delete(id); err != nil {
 		switch {
 		case errors.Is(err, channel.ErrRootProtected):
@@ -172,6 +239,23 @@ func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "internal_error", "failed to delete channel")
 		}
 		return
+	}
+
+	if lookupErr == nil {
+		if s.presence != nil {
+			s.presence.RemoveRoom(existing.RoomName())
+		}
+		if s.rooms != nil {
+			ctx, cancel := context.WithTimeout(r.Context(), roomCallTimeout)
+			defer cancel()
+			if err := s.rooms.DeleteRoom(ctx, existing.RoomName()); err != nil {
+				s.logger.Warn("best-effort livekit room deletion failed",
+					"channel_id", existing.ID,
+					"room_name", existing.RoomName(),
+					"error", err,
+				)
+			}
+		}
 	}
 
 	w.WriteHeader(http.StatusNoContent)
@@ -215,6 +299,14 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if ch.MaxUsers > 0 && s.presence != nil {
+		if !s.presence.HasParticipant(ch.RoomName(), identity) &&
+			s.presence.RoomParticipantCount(ch.RoomName()) >= ch.MaxUsers {
+			writeError(w, http.StatusConflict, "channel_full", "channel has reached max_users capacity")
+			return
+		}
+	}
+
 	res, err := s.minter.MintJoinToken(livekit.TokenRequest{
 		Identity:    identity,
 		DisplayName: displayName,
@@ -250,16 +342,29 @@ func (s *Server) handleLiveKitWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var event struct {
-		Event string `json:"event"`
+	if len(strings.TrimSpace(string(body))) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_body", "webhook payload must be valid JSON")
+		return
 	}
-	if len(strings.TrimSpace(string(body))) == 0 || json.Unmarshal(body, &event) != nil {
+	event, err := presence.ParseWebhookEvent(body)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_body", "webhook payload must be valid JSON")
 		return
 	}
 
-	s.logger.Info("accepted livekit webhook", "event", event.Event)
+	if s.presence != nil {
+		s.presence.HandleWebhookEvent(event, s.resolveChannelID)
+	}
+
+	s.logger.Info("accepted livekit webhook", "event", event.Event, "room_name", event.Room.Name)
 	writeJSON(w, http.StatusOK, webhookAckResponse{Received: true})
+}
+
+func (s *Server) resolveChannelID(roomName string) string {
+	if ch, ok := s.channels.GetByRoomName(roomName); ok {
+		return ch.ID
+	}
+	return ""
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {

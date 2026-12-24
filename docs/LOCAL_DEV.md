@@ -30,10 +30,10 @@ make dev-livekit
 Under the hood, the script checks `$LIVEKIT_SRC_DIR/cmd/server` and runs:
 
 ```bash
-go run ./cmd/server --dev
+go run ./cmd/server --dev --config deploy/livekit.local.yaml
 ```
 
-(Default dev credentials: API key `devkey`, API secret `secret`, URL `ws://127.0.0.1:7880`.)
+(Default dev credentials: API key `devkey`, API secret `secret`, URL `ws://127.0.0.1:7880`, webhook URL `http://127.0.0.1:8080/api/v1/webhooks/livekit`.)
 
 ### Option B: Docker Compose (`deploy/docker-compose.dev.yml`)
 
@@ -64,11 +64,14 @@ Or run directly with explicit environment variables:
 ```bash
 cd server
 MUMBO_LISTEN_ADDR=:8080 \
+MUMBO_DATA_PATH=./data/channels.json \
 LIVEKIT_URL=ws://127.0.0.1:7880 \
 LIVEKIT_API_KEY=devkey \
 LIVEKIT_API_SECRET=secret \
 go run ./cmd/mumbo-server
 ```
+
+`MUMBO_DATA_PATH` defaults to `./data/channels.json` for atomic JSON persistence across restarts. Set `MUMBO_DATA_PATH=""` to run with an in-memory channel store.
 
 Quick smoke test:
 
@@ -76,6 +79,7 @@ Quick smoke test:
 curl http://127.0.0.1:8080/healthz
 curl http://127.0.0.1:8080/api/v1/server
 curl http://127.0.0.1:8080/api/v1/channels
+curl http://127.0.0.1:8080/api/v1/presence
 curl -X POST http://127.0.0.1:8080/api/v1/channels/root/token \
   -H 'Content-Type: application/json' \
   -d '{"identity":"alice","display_name":"Alice"}'

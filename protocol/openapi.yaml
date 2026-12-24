@@ -23,6 +23,8 @@ tags:
     description: Hierarchical channel tree management
   - name: tokens
     description: LiveKit room join token minting
+  - name: presence
+    description: Live participant presence across channels
   - name: webhooks
     description: Inbound LiveKit webhook events
 
@@ -210,12 +212,43 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Channel has reached its configured max_users capacity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "500":
           description: Token minting failed
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/presence:
+    get:
+      tags: [presence]
+      operationId: listPresence
+      summary: List active participants
+      description: |
+        Returns all active participants across channels, sorted deterministically by
+        (channel_id, lowercase display_name, identity). Always returns a JSON array
+        (empty `[]` when no participants are connected).
+      responses:
+        "200":
+          description: Active participants list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PresenceResponse"
+              example:
+                participants:
+                  - identity: alice
+                    display_name: Alice
+                    channel_id: root
+                    room_name: mumbo-root
+                    is_muted: false
+                    joined_at: "2026-12-24T12:00:00Z"
 
   /api/v1/webhooks/livekit:
     post:
@@ -414,6 +447,41 @@ components:
         expires_at:
           type: string
           format: date-time
+
+    PresenceParticipant:
+      type: object
+      additionalProperties: false
+      required:
+        - identity
+        - display_name
+        - channel_id
+        - room_name
+        - is_muted
+        - joined_at
+      properties:
+        identity:
+          type: string
+        display_name:
+          type: string
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        is_muted:
+          type: boolean
+        joined_at:
+          type: string
+          format: date-time
+
+    PresenceResponse:
+      type: object
+      additionalProperties: false
+      required: [participants]
+      properties:
+        participants:
+          type: array
+          items:
+            $ref: "#/components/schemas/PresenceParticipant"
 
     LiveKitWebhookEvent:
       type: object
