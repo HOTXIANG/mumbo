@@ -57,6 +57,28 @@ static inline void mumbo_atomic_u64_store_release(mumbo_atomic_u64_t *a, uint64_
     atomic_store_explicit(&a->value, v, memory_order_release);
 }
 
+static inline uint64_t mumbo_atomic_u64_fetch_add_relaxed(mumbo_atomic_u64_t *a, uint64_t delta) {
+    return atomic_fetch_add_explicit(&a->value, delta, memory_order_relaxed);
+}
+
+static inline uint64_t mumbo_atomic_u64_exchange_relaxed(mumbo_atomic_u64_t *a, uint64_t v) {
+    return atomic_exchange_explicit(&a->value, v, memory_order_relaxed);
+}
+
+static inline void mumbo_atomic_u64_fetch_max_relaxed(mumbo_atomic_u64_t *a, uint64_t candidate) {
+    uint64_t current = atomic_load_explicit(&a->value, memory_order_relaxed);
+    while (candidate > current) {
+        if (atomic_compare_exchange_weak_explicit(
+                &a->value,
+                &current,
+                candidate,
+                memory_order_relaxed,
+                memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
 static inline uint64_t mumbo_monotonic_now_ns(void) {
 #if defined(__APPLE__)
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);

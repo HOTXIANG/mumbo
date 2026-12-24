@@ -83,6 +83,13 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public var onE2EEKeyRotation: ((MumboE2EEKeyRotationEvent) -> Void)?
     public var onE2EEDecryptionFailure: ((MumboE2EEDecryptionFailureEvent) -> Void)?
     public var onAudioHealthWarning: ((String) -> Void)?
+    public var onAudioRouteFallback: ((String) -> Void)?
+    public private(set) var globalOutputVolume: Double = MumboPreferencesStore.globalOutputVolumeDefault
+    public private(set) var isSpeakerOutputPreferred: Bool = true
+    public var audioHealthLatencySnapshot: (input: MumboAudioLatencyHistogramSnapshot, output: MumboAudioLatencyHistogramSnapshot) {
+        let tracker = LiveKitAudioRackBridge.shared.healthTracker
+        return (input: tracker.latencySnapshot(for: .input), output: tracker.latencySnapshot(for: .output))
+    }
     public var chatTransportMode: MumboChatTransportMode = .textStream
     public let audioSessionCoordinator: MumboAudioSessionCoordinator
     public var inStreamAudioGatingEnabled: Bool = true
@@ -102,6 +109,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var healthWatchdogTask: Task<Void, Never>?
     private var healthWatchdog = MumboAudioHealthWatchdog()
     private var bluetoothMuteLock = MumboBluetoothMuteIntentLock()
+    private var routeChangeDebouncer = MumboAudioRouteChangeDebouncer()
+    private var routeDebounceTask: Task<Void, Never>?
+    private var lastKnownSelectedInputName: String?
+    private var lastKnownSelectedOutputName: String?
     private var currentTransmitMode: MumboTransmitMode = .vad
     private var isPTTActive: Bool = false
 
@@ -354,6 +365,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
         startObservingAudioDevices()
         refreshAudioDevices()
+        routeChangeDebouncer.setBaseline(currentRouteFingerprint())
+        #if os(iOS)
+        AudioManager.shared.isSpeakerOutputPreferred = isSpeakerOutputPreferred
+        #endif
 
         do {
             // 4-whitelist serial ownership handoff: reclaim any local monitor engine BEFORE LiveKit owns AudioManager.
@@ -433,6 +448,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             }
             sfuChannelMediaACL = Self.channelMediaACL(from: newRoom.localParticipant.permissions)
             refreshAudioDevices()
+            routeChangeDebouncer.setBaseline(currentRouteFingerprint())
             startObservingRouteChanges()
             startHealthWatchdog()
             startMeteringLoop()
@@ -1114,17 +1130,21 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             queue: .main
         ) { [weak self] notification in
             guard let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
-                  let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason),
-                  reason == .newDeviceAvailable
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason)
             else {
                 return
             }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.bluetoothMuteLock.lock(
-                    savedMuted: self.isMuted,
-                    nowUptimeNs: mumboMonotonicNowNs()
-                )
+                if reason == .newDeviceAvailable {
+                    self.bluetoothMuteLock.lock(
+                        savedMuted: self.isMuted,
+                        nowUptimeNs: mumboMonotonicNowNs()
+                    )
+                }
+                if reason == .oldDeviceUnavailable || reason == .newDeviceAvailable || reason == .categoryChange {
+                    self.handleAudioDeviceUpdate()
+                }
             }
         }
         #endif
@@ -1340,6 +1360,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
         manager.inputDevice = device
         refreshAudioDevices()
+        routeChangeDebouncer.setBaseline(currentRouteFingerprint())
         onStateChange?()
     }
 
@@ -1350,6 +1371,25 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
         manager.outputDevice = device
         refreshAudioDevices()
+        routeChangeDebouncer.setBaseline(currentRouteFingerprint())
+        onStateChange?()
+    }
+
+    public func setGlobalOutputVolume(_ volume: Double) {
+        let resolved = MumboPreferencesStore.snapGlobalOutputVolume(volume)
+        guard abs(resolved - globalOutputVolume) > 0.000_001 else { return }
+        globalOutputVolume = resolved
+        if let room {
+            applyAllRemoteAudioPlayoutVolumes(in: room)
+        }
+        onStateChange?()
+    }
+
+    public func setSpeakerOutputPreferred(_ preferred: Bool) {
+        isSpeakerOutputPreferred = preferred
+        #if os(iOS)
+        AudioManager.shared.isSpeakerOutputPreferred = preferred
+        #endif
         onStateChange?()
     }
 
@@ -1925,22 +1965,142 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
     }
 
-    // MARK: - Audio Devices
+    // MARK: - Audio Devices & Route-Change Debounce
 
     private func startObservingAudioDevices() {
         AudioManager.shared.onDeviceUpdate = { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refreshAudioDevices()
-                self?.onStateChange?()
+                self?.handleAudioDeviceUpdate()
             }
         }
     }
 
     private func stopObservingAudioDevices() {
         AudioManager.shared.onDeviceUpdate = nil
+        routeDebounceTask?.cancel()
+        routeDebounceTask = nil
+        routeChangeDebouncer.reset()
+        lastKnownSelectedInputName = nil
+        lastKnownSelectedOutputName = nil
     }
 
-    private func refreshAudioDevices() {
+    private func currentRouteFingerprint() -> MumboAudioRouteFingerprint {
+        let manager = AudioManager.shared
+        #if os(macOS)
+        let currentInputID = selectedInputDeviceID ?? manager.inputDevice.deviceId
+        let currentOutputID = selectedOutputDeviceID ?? manager.outputDevice.deviceId
+        let inputAlive = manager.inputDevices.contains { $0.deviceId == currentInputID }
+        let outputAlive = manager.outputDevices.contains { $0.deviceId == currentOutputID }
+        let sampleRateHz = LiveKitAudioRackBridge.shared.inputLevelSnapshot().sampleRateHz
+        let inputChannels = LiveKitAudioRackBridge.shared.inputLevelSnapshot().hasProcessedFrames ? 1 : 0
+        let outputChannels = LiveKitAudioRackBridge.shared.outputLevelSnapshot().hasProcessedFrames ? 1 : 0
+        return MumboAudioRouteFingerprint(
+            selectedInputDeviceID: currentInputID,
+            selectedOutputDeviceID: currentOutputID,
+            isSelectedInputAlive: inputAlive,
+            isSelectedOutputAlive: outputAlive,
+            sampleRateHz: sampleRateHz,
+            inputChannels: inputChannels,
+            outputChannels: outputChannels
+        )
+        #elseif os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        let currentInputID = session.currentRoute.inputs.first?.uid
+        let currentOutputID = session.currentRoute.outputs.first?.uid
+        return MumboAudioRouteFingerprint(
+            selectedInputDeviceID: currentInputID,
+            selectedOutputDeviceID: currentOutputID,
+            isSelectedInputAlive: currentInputID != nil,
+            isSelectedOutputAlive: currentOutputID != nil,
+            sampleRateHz: Int(session.sampleRate.rounded()),
+            inputChannels: session.inputNumberOfChannels,
+            outputChannels: session.outputNumberOfChannels
+        )
+        #else
+        return MumboAudioRouteFingerprint(
+            selectedInputDeviceID: selectedInputDeviceID,
+            selectedOutputDeviceID: selectedOutputDeviceID,
+            isSelectedInputAlive: true,
+            isSelectedOutputAlive: true,
+            sampleRateHz: MumboPreferencesStore.lockedSampleRateHz,
+            inputChannels: 1,
+            outputChannels: 1
+        )
+        #endif
+    }
+
+    private func handleAudioDeviceUpdate() {
+        // Capture next fingerprint comparing ONLY selected device IDs, liveness, sample rate, and channels.
+        let nextFingerprint = currentRouteFingerprint()
+        refreshAudioDeviceListsOnly()
+
+        let decision = routeChangeDebouncer.ingest(nextFingerprint, nowUptimeNs: mumboMonotonicNowNs())
+        applyRouteChangeDecision(decision)
+    }
+
+    private func applyRouteChangeDecision(_ decision: MumboAudioRouteChangeDecision) {
+        switch decision {
+        case .ignoredUnchanged:
+            routeDebounceTask?.cancel()
+            routeDebounceTask = nil
+            onStateChange?()
+
+        case let .debouncePending(deadlineUptimeNs):
+            routeDebounceTask?.cancel()
+            let now = mumboMonotonicNowNs()
+            let waitNs = deadlineUptimeNs > now ? (deadlineUptimeNs - now) : 0
+            routeDebounceTask = Task { @MainActor [weak self] in
+                if waitNs > 0 {
+                    try? await Task.sleep(nanoseconds: waitNs)
+                }
+                guard !Task.isCancelled, let self else { return }
+                let polled = self.routeChangeDebouncer.poll(nowUptimeNs: mumboMonotonicNowNs())
+                self.applyRouteChangeDecision(polled)
+            }
+
+        case let .fallbackToDefault(directions, _):
+            routeDebounceTask?.cancel()
+            routeDebounceTask = nil
+            performRouteFallbackToSystemDefault(directions: directions)
+
+        case .rebuildRequired:
+            routeDebounceTask?.cancel()
+            routeDebounceTask = nil
+            refreshAudioDevices()
+            routeChangeDebouncer.setBaseline(currentRouteFingerprint())
+            onStateChange?()
+        }
+    }
+
+    private func performRouteFallbackToSystemDefault(directions: Set<MumboAudioDirection>) {
+        var names: [MumboAudioDirection: String] = [:]
+        if directions.contains(.input), let name = lastKnownSelectedInputName, !name.isEmpty {
+            names[.input] = name
+        }
+        if directions.contains(.output), let name = lastKnownSelectedOutputName, !name.isEmpty {
+            names[.output] = name
+        }
+
+        let manager = AudioManager.shared
+        #if os(macOS)
+        if directions.contains(.input) {
+            manager.inputDevice = manager.defaultInputDevice
+        }
+        if directions.contains(.output) {
+            manager.outputDevice = manager.defaultOutputDevice
+        }
+        #endif
+        refreshAudioDevices()
+        routeChangeDebouncer.setBaseline(currentRouteFingerprint())
+        let message = MumboAudioRouteChangeDebouncer.fallbackToastMessage(
+            directions: directions,
+            deviceNames: names
+        )
+        onAudioRouteFallback?(message)
+        onStateChange?()
+    }
+
+    private func refreshAudioDeviceListsOnly() {
         let manager = AudioManager.shared
         inputDevices = manager.inputDevices.map {
             MumboAudioDevice(id: $0.deviceId, name: $0.name, isDefault: $0.isDefault)
@@ -1948,8 +2108,15 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         outputDevices = manager.outputDevices.map {
             MumboAudioDevice(id: $0.deviceId, name: $0.name, isDefault: $0.isDefault)
         }
+    }
+
+    private func refreshAudioDevices() {
+        let manager = AudioManager.shared
+        refreshAudioDeviceListsOnly()
         selectedInputDeviceID = manager.inputDevice.deviceId
         selectedOutputDeviceID = manager.outputDevice.deviceId
+        lastKnownSelectedInputName = inputDevices.first(where: { $0.id == selectedInputDeviceID })?.name
+        lastKnownSelectedOutputName = outputDevices.first(where: { $0.id == selectedOutputDeviceID })?.name
     }
 
     // MARK: - Audio Metering
@@ -3022,9 +3189,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     ) {
         let resolvedSnapshots = snapshots ?? makeDuckingParticipants(in: room)
         let volumesByID = duckingController.effectiveVolumes(for: resolvedSnapshots, isLocalDeafened: isDeafened)
+        let globalGain = isDeafened ? 0.0 : MumboPreferencesStore.clampGlobalOutputVolume(globalOutputVolume)
         let updates: [(RemoteAudioTrack, Double)] = room.remoteParticipants.values.flatMap { participant in
             let remoteID = participant.identity?.stringValue ?? ""
-            let volume = volumesByID[remoteID] ?? effectiveVolume(for: remoteID, in: room)
+            let baseVolume = volumesByID[remoteID] ?? effectiveVolume(for: remoteID, in: room)
+            let volume = ParticipantAudioPreference.clampVolume(baseVolume * globalGain)
             return participant.trackPublications.values.compactMap { publication -> (RemoteAudioTrack, Double)? in
                 guard publication.kind == .audio,
                       let track = publication.track as? RemoteAudioTrack else { return nil }

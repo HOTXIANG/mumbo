@@ -363,6 +363,12 @@ public final class MumboSessionStore: ObservableObject {
             guard let self else { return }
             self.isRecording = recording
         }
+        self.voiceTransport.onAudioRouteFallback = { [weak self] message in
+            self?.showToast(message, type: .info, cooldownKey: "audio-route-fallback")
+        }
+        self.voiceTransport.onAudioHealthWarning = { [weak self] message in
+            self?.showToast(message, type: .info, cooldownKey: "audio-health-warning")
+        }
         self.voiceTransport.onE2EEStateChange = { [weak self] _ in
             self?.syncE2EEFromTransport(clearErrorOnActive: true)
         }
@@ -418,6 +424,16 @@ public final class MumboSessionStore: ObservableObject {
                 )
             }
             .store(in: &preferencesCancellables)
+        preferences.$globalOutputVolume
+            .sink { [weak self] volume in
+                self?.voiceTransport.setGlobalOutputVolume(volume)
+            }
+            .store(in: &preferencesCancellables)
+        preferences.$speakerOutputPreferred
+            .sink { [weak self] preferred in
+                self?.voiceTransport.setSpeakerOutputPreferred(preferred)
+            }
+            .store(in: &preferencesCancellables)
     }
 
     private func syncDuckingConfigToTransport() {
@@ -427,6 +443,8 @@ public final class MumboSessionStore: ObservableObject {
                 duckFactor: preferences.prioritySpeakerDuckFactor
             )
         )
+        voiceTransport.setGlobalOutputVolume(preferences.globalOutputVolume)
+        voiceTransport.setSpeakerOutputPreferred(preferences.speakerOutputPreferred)
     }
 
     private func syncPrioritySpeakerOverridesToTransport() {

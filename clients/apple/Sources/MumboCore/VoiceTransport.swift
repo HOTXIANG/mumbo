@@ -223,6 +223,8 @@ public protocol VoiceTransport: AnyObject {
     var onStateChange: (() -> Void)? { get set }
     var onMediaStateChange: (() -> Void)? { get set }
     var onRecordingStateChange: ((Bool) -> Void)? { get set }
+    var onAudioRouteFallback: ((String) -> Void)? { get set }
+    var onAudioHealthWarning: ((String) -> Void)? { get set }
     var onSDKReconnecting: (() -> Void)? { get set }
     var onSDKReconnected: (() -> Void)? { get set }
     var onDisconnectedWithReason: ((MumboDisconnectReason) -> Void)? { get set }
@@ -257,6 +259,8 @@ public protocol VoiceTransport: AnyObject {
     func setParticipantLocalMuted(id: String, muted: Bool) async
     func setPrioritySpeakerDuckingConfig(_ config: PrioritySpeakerDuckingConfig)
     func setPrioritySpeakerOverrides(_ participantIDs: Set<String>)
+    func setGlobalOutputVolume(_ volume: Double)
+    func setSpeakerOutputPreferred(_ preferred: Bool)
     func setAudioProcessingConfig(_ config: AudioProcessingConfig) async throws
     func setNoiseCancellationProvider(_ provider: (any NoiseCancellationProvider)?) async
     func sendChatMessage(_ text: String) async throws
@@ -309,6 +313,20 @@ public extension VoiceTransport {
         get { nil }
         set {}
     }
+
+    var onAudioRouteFallback: ((String) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    var onAudioHealthWarning: ((String) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    func setGlobalOutputVolume(_ volume: Double) {}
+
+    func setSpeakerOutputPreferred(_ preferred: Bool) {}
 
     func fetchMediaQoS() async -> MediaQoSSnapshot? {
         currentMediaQoS
@@ -416,6 +434,8 @@ public final class MockVoiceTransport: VoiceTransport {
     public var onStateChange: (() -> Void)?
     public var onMediaStateChange: (() -> Void)?
     public var onRecordingStateChange: ((Bool) -> Void)?
+    public var onAudioRouteFallback: ((String) -> Void)?
+    public var onAudioHealthWarning: ((String) -> Void)?
     public var onSDKReconnecting: (() -> Void)?
     public var onSDKReconnected: (() -> Void)?
     public var onDisconnectedWithReason: ((MumboDisconnectReason) -> Void)?
@@ -462,6 +482,8 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var locallyMutedParticipantIDsAtLastConnect: Set<String> = []
     public private(set) var prioritySpeakerDuckingConfig: PrioritySpeakerDuckingConfig = .default
     public private(set) var prioritySpeakerOverrides: Set<String> = []
+    public private(set) var globalOutputVolume: Double = MumboPreferencesStore.globalOutputVolumeDefault
+    public private(set) var isSpeakerOutputPreferred: Bool = true
     public private(set) var sentChatMessages: [String] = []
     public private(set) var sentTextStreams: [MumboTextMessage] = []
     public private(set) var sentByteStreams: [MumboByteStreamMessage] = []
@@ -1031,6 +1053,14 @@ public final class MockVoiceTransport: VoiceTransport {
 
     public func setPrioritySpeakerOverrides(_ participantIDs: Set<String>) {
         prioritySpeakerOverrides = participantIDs
+    }
+
+    public func setGlobalOutputVolume(_ volume: Double) {
+        globalOutputVolume = MumboPreferencesStore.snapGlobalOutputVolume(volume)
+    }
+
+    public func setSpeakerOutputPreferred(_ preferred: Bool) {
+        isSpeakerOutputPreferred = preferred
     }
 
     public func setAudioProcessingConfig(_ config: AudioProcessingConfig) async throws {

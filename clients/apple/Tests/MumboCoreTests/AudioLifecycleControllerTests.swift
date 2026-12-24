@@ -734,4 +734,238 @@ final class AudioLifecycleControllerTests: XCTestCase {
             .healthy
         )
     }
+
+    // MARK: - 32-Bucket Lock-Free Callback Latency Histogram
+
+    func testLatencyHistogramBucketMappingAndEmptySnapshot() {
+        let histogram = MumboAudioLatencyHistogram()
+        XCTAssertEqual(histogram.snapshot(), .empty)
+        XCTAssertEqual(histogram.snapshot().buckets.count, 32)
+
+        XCTAssertEqual(MumboAudioLatencyHistogram.bucketIndex(forMicroseconds: 0), 0)
+        XCTAssertEqual(MumboAudioLatencyHistogram.bucketIndex(forMicroseconds: 1), 1)
+        XCTAssertEqual(MumboAudioLatencyHistogram.bucketIndex(forMicroseconds: 2), 2)
+        XCTAssertEqual(MumboAudioLatencyHistogram.bucketIndex(forMicroseconds: 3), 2)
+        XCTAssertEqual(MumboAudioLatencyHistogram.bucketIndex(forMicroseconds: 4), 3)
+        XCTAssertEqual(MumboAudioLatencyHistogram.bucketIndex(forMicroseconds: 511), 9)
+        XCTAssertEqual(MumboAudioLatencyHistogram.bucketIndex(forMicroseconds: 512), 10)
+        XCTAssertEqual(MumboAudioLatencyHistogram.bucketIndex(forMicroseconds: 1 << 30), 31)
+        XCTAssertEqual(MumboAudioLatencyHistogram.bucketIndex(forMicroseconds: .max), 31)
+    }
+
+    func testLatencyHistogramPercentilesAvgMaxAndReset() {
+        let histogram = MumboAudioLatencyHistogram()
+
+        // 95 samples at 50 us (bucket 6: [32, 64))
+        for _ in 0..<95 {
+            histogram.recordDurationNs(50_000)
+        }
+        // 4 samples at 300 us (bucket 9: [256, 512))
+        for _ in 0..<4 {
+            histogram.recordDurationNs(300_000)
+        }
+        // 1 sample at 1_500 us (bucket 11: [1024, 2048))
+        histogram.recordDurationNs(1_500_000)
+
+        let snap = histogram.snapshot()
+        XCTAssertEqual(snap.sampleCount, 100)
+        XCTAssertEqual(snap.buckets.reduce(0, +), 100)
+        // Exact average: (95*50 + 4*300 + 1*1500) / 100 = 74.5 us
+        XCTAssertEqual(snap.avgMicroseconds, 74.5, accuracy: 0.001)
+        XCTAssertEqual(snap.maxMicroseconds, 1_500.0, accuracy: 0.001)
+        // Rank 95 falls in bucket 6 -> upper bound 64 us
+        XCTAssertEqual(snap.p95Microseconds, 64.0, accuracy: 0.001)
+        // Rank 99 falls in bucket 9 -> upper bound 512 us
+        XCTAssertEqual(snap.p99Microseconds, 512.0, accuracy: 0.001)
+        XCTAssertLessThanOrEqual(snap.p95Microseconds, snap.p99Microseconds)
+        XCTAssertLessThanOrEqual(snap.p99Microseconds, snap.maxMicroseconds)
+
+        histogram.reset()
+        XCTAssertEqual(histogram.snapshot(), .empty)
+    }
+
+    func testLatencyHistogramSamplesOneInEightCallbacks() {
+        let tracker = MumboAudioCallbackHealthTracker()
+        tracker.beginMonitoring(nowUptimeNs: 1_000_000_000)
+
+        var sampledCount = 0
+        for _ in 0..<80 {
+            if tracker.shouldSampleInputLatency() {
+                sampledCount += 1
+                tracker.recordInputCallbackDuration(120_000)
+            }
+        }
+        XCTAssertEqual(sampledCount, 10)
+        let inputSnap = tracker.latencySnapshot(for: .input)
+        XCTAssertEqual(inputSnap.sampleCount, 10)
+        XCTAssertEqual(inputSnap.avgMicroseconds, 120.0, accuracy: 0.001)
+        XCTAssertEqual(tracker.latencySnapshot(for: .output), .empty)
+
+        // beginMonitoring resets both histograms cleanly
+        tracker.beginMonitoring(nowUptimeNs: 2_000_000_000)
+        XCTAssertEqual(tracker.latencySnapshot(for: .input), .empty)
+    }
+
+    func testLatencyHistogramConcurrentStressZeroRace() {
+        let histogram = MumboAudioLatencyHistogram()
+        let group = DispatchGroup()
+        let writerIterations = 2_000
+
+        for writer in 0..<4 {
+            group.enter()
+            DispatchQueue.global(qos: .userInteractive).async {
+                for i in 0..<writerIterations {
+                    histogram.recordDurationNs(UInt64(((writer + 1) * 10 + (i % 50)) * 1_000))
+                }
+                group.leave()
+            }
+        }
+
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            for _ in 0..<500 {
+                let s = histogram.snapshot()
+                XCTAssertTrue(s.avgMicroseconds.isFinite)
+                XCTAssertLessThanOrEqual(s.p95Microseconds, s.p99Microseconds)
+                XCTAssertLessThanOrEqual(s.p99Microseconds, s.maxMicroseconds)
+            }
+            group.leave()
+        }
+
+        XCTAssertEqual(group.wait(timeout: .now() + 5.0), .success)
+        let finalSnap = histogram.snapshot()
+        XCTAssertEqual(finalSnap.sampleCount, UInt64(4 * writerIterations))
+        XCTAssertEqual(finalSnap.buckets.reduce(0, +), UInt64(4 * writerIterations))
+    }
+
+    // MARK: - Route-Change Debounce & Hot-Plug Fallback
+
+    func testRouteChangeDebouncerIgnoresUnrelatedChurnAndCapsDeadline() {
+        let base = MumboAudioRouteFingerprint(
+            selectedInputDeviceID: "usb-mic",
+            selectedOutputDeviceID: "studio-dac",
+            isSelectedInputAlive: true,
+            isSelectedOutputAlive: true,
+            sampleRateHz: 48_000,
+            inputChannels: 1,
+            outputChannels: 2
+        )
+        var debouncer = MumboAudioRouteChangeDebouncer(
+            debounceIntervalSeconds: 0.15,
+            maxDeadlineSeconds: 0.60
+        )
+        debouncer.setBaseline(base)
+
+        // Identical fingerprint (e.g., unrelated peripheral plugged or VPIO metadata update) is ignored.
+        XCTAssertEqual(debouncer.ingest(base, nowUptimeNs: 1_000_000_000), .ignoredUnchanged)
+
+        // Rapid format bursts push debounce forward, but are strictly capped at pendingSince + 600ms.
+        let t0: UInt64 = 10_000_000_000
+        let changedRate = MumboAudioRouteFingerprint(
+            selectedInputDeviceID: "usb-mic",
+            selectedOutputDeviceID: "studio-dac",
+            isSelectedInputAlive: true,
+            isSelectedOutputAlive: true,
+            sampleRateHz: 44_100,
+            inputChannels: 1,
+            outputChannels: 2
+        )
+        let d1 = debouncer.ingest(changedRate, nowUptimeNs: t0)
+        XCTAssertEqual(d1, .debouncePending(deadlineUptimeNs: t0 + 150_000_000))
+
+        // At +100ms, deadline slides to +250ms.
+        XCTAssertEqual(
+            debouncer.ingest(changedRate, nowUptimeNs: t0 + 100_000_000),
+            .debouncePending(deadlineUptimeNs: t0 + 250_000_000)
+        )
+
+        // At +500ms, desired +650ms is capped strictly at +600ms.
+        XCTAssertEqual(
+            debouncer.ingest(changedRate, nowUptimeNs: t0 + 500_000_000),
+            .debouncePending(deadlineUptimeNs: t0 + 600_000_000)
+        )
+
+        // Polling 1ns before cap still waits; at cap emits rebuildRequired(.formatChanged).
+        XCTAssertEqual(
+            debouncer.poll(nowUptimeNs: t0 + 599_999_999),
+            .debouncePending(deadlineUptimeNs: t0 + 600_000_000)
+        )
+        XCTAssertEqual(
+            debouncer.poll(nowUptimeNs: t0 + 600_000_000),
+            .rebuildRequired(reason: .formatChanged)
+        )
+
+        // Transient change reverting to baseline cancels pending debounce without rebuilding.
+        let t2: UInt64 = 20_000_000_000
+        let transient = MumboAudioRouteFingerprint(
+            selectedInputDeviceID: "usb-mic",
+            selectedOutputDeviceID: "studio-dac",
+            isSelectedInputAlive: true,
+            isSelectedOutputAlive: true,
+            sampleRateHz: 96_000,
+            inputChannels: 1,
+            outputChannels: 2
+        )
+        XCTAssertEqual(
+            debouncer.ingest(transient, nowUptimeNs: t2),
+            .debouncePending(deadlineUptimeNs: t2 + 150_000_000)
+        )
+        XCTAssertEqual(debouncer.ingest(changedRate, nowUptimeNs: t2 + 50_000_000), .ignoredUnchanged)
+        XCTAssertEqual(debouncer.poll(nowUptimeNs: t2 + 500_000_000), .ignoredUnchanged)
+    }
+
+    func testRouteChangeDebouncerUnplugFallbackAndToastMessages() {
+        let base = MumboAudioRouteFingerprint(
+            selectedInputDeviceID: "headset-mic",
+            selectedOutputDeviceID: "headset-out",
+            isSelectedInputAlive: true,
+            isSelectedOutputAlive: true,
+            sampleRateHz: 48_000,
+            inputChannels: 1,
+            outputChannels: 2
+        )
+        var debouncer = MumboAudioRouteChangeDebouncer(
+            debounceIntervalSeconds: 0.15,
+            maxDeadlineSeconds: 0.60
+        )
+        debouncer.setBaseline(base)
+
+        let unpluggedInput = MumboAudioRouteFingerprint(
+            selectedInputDeviceID: "headset-mic",
+            selectedOutputDeviceID: "headset-out",
+            isSelectedInputAlive: false,
+            isSelectedOutputAlive: true,
+            sampleRateHz: 48_000,
+            inputChannels: 1,
+            outputChannels: 2
+        )
+        let t0: UInt64 = 1_000_000_000
+        XCTAssertEqual(
+            debouncer.ingest(unpluggedInput, nowUptimeNs: t0),
+            .debouncePending(deadlineUptimeNs: t0 + 150_000_000)
+        )
+        XCTAssertEqual(
+            debouncer.poll(nowUptimeNs: t0 + 150_000_000),
+            .fallbackToDefault(directions: [.input], reason: .deviceUnplugged)
+        )
+
+        XCTAssertEqual(
+            MumboAudioRouteChangeDebouncer.fallbackToastMessage(
+                directions: [.input],
+                deviceNames: [.input: "Headset Mic"]
+            ),
+            "Microphone \"Headset Mic\" disconnected. Switched to System Default."
+        )
+        XCTAssertEqual(
+            MumboAudioRouteChangeDebouncer.fallbackToastMessage(
+                directions: [.output],
+                deviceNames: [.output: "Studio DAC"]
+            ),
+            "Speaker \"Studio DAC\" disconnected. Switched to System Default."
+        )
+        XCTAssertEqual(
+            MumboAudioRouteChangeDebouncer.fallbackToastMessage(directions: [.input, .output]),
+            "Audio devices disconnected. Switched to System Default."
+        )
+    }
 }

@@ -102,6 +102,23 @@ final class MumboAtomicU64: @unchecked Sendable {
     func storeRelease(_ value: UInt64) {
         mumbo_atomic_u64_store_release(storage, value)
     }
+
+    @inline(__always)
+    @discardableResult
+    func fetchAddRelaxed(_ delta: UInt64) -> UInt64 {
+        mumbo_atomic_u64_fetch_add_relaxed(storage, delta)
+    }
+
+    @inline(__always)
+    func fetchMaxRelaxed(_ candidate: UInt64) {
+        mumbo_atomic_u64_fetch_max_relaxed(storage, candidate)
+    }
+
+    @inline(__always)
+    @discardableResult
+    func exchangeRelaxed(_ value: UInt64) -> UInt64 {
+        mumbo_atomic_u64_exchange_relaxed(storage, value)
+    }
 }
 
 // MARK: - In-Stream VAD / PTT Audio Gating
@@ -1027,7 +1044,188 @@ public struct MumboAudioCallbackHealthSnapshot: Equatable, Sendable {
     }
 }
 
-/// Lock-free, zero-allocation, zero-ObjC bidirectional audio callback timestamp tracker.
+// MARK: - 32-Bucket Lock-Free Logarithmic Callback Latency Histogram
+
+/// Snapshot of audio callback latency statistics read off the real-time thread.
+public struct MumboAudioLatencyHistogramSnapshot: Equatable, Sendable {
+    public static let empty = MumboAudioLatencyHistogramSnapshot(
+        sampleCount: 0,
+        avgMicroseconds: 0.0,
+        maxMicroseconds: 0.0,
+        p95Microseconds: 0.0,
+        p99Microseconds: 0.0,
+        buckets: Array(repeating: 0, count: MumboAudioLatencyHistogram.bucketCount)
+    )
+
+    public let sampleCount: UInt64
+    public let avgMicroseconds: Double
+    public let maxMicroseconds: Double
+    public let p95Microseconds: Double
+    public let p99Microseconds: Double
+    public let buckets: [UInt64]
+
+    public init(
+        sampleCount: UInt64,
+        avgMicroseconds: Double,
+        maxMicroseconds: Double,
+        p95Microseconds: Double,
+        p99Microseconds: Double,
+        buckets: [UInt64]
+    ) {
+        self.sampleCount = sampleCount
+        self.avgMicroseconds = avgMicroseconds
+        self.maxMicroseconds = maxMicroseconds
+        self.p95Microseconds = p95Microseconds
+        self.p99Microseconds = p99Microseconds
+        self.buckets = buckets
+    }
+}
+
+/// 32-bucket lock-free logarithmic audio callback latency histogram.
+///
+/// Real-time callback path invariants:
+/// - Samples `1/8` callbacks by default via atomic sequence counter (`(seq & 7) == 0`).
+/// - Zero heap allocations, zero locks, zero Objective-C sends, `O(1)` bucket indexing via `CLZ`.
+/// - Bucket layout (microseconds):
+///   - `0`: `[0, 1)` us
+///   - `b` (`1...30`): `[2^(b-1), 2^b)` us
+///   - `31`: `[2^30, ∞)` us
+public final class MumboAudioLatencyHistogram: @unchecked Sendable {
+    public static let bucketCount = 32
+    /// Default sampling stride mask (`0x7` => sample 1 in 8 callbacks).
+    public static let defaultSampleMask: UInt64 = 0x7
+
+    private let buckets: UnsafeMutablePointer<mumbo_atomic_u64_t>
+    private let sampleCount = MumboAtomicU64(0)
+    private let totalDurationNs = MumboAtomicU64(0)
+    private let maxDurationNs = MumboAtomicU64(0)
+    private let callbackSequence = MumboAtomicU64(0)
+    private let sampleMask: UInt64
+
+    public init(sampleMask: UInt64 = defaultSampleMask) {
+        self.sampleMask = sampleMask
+        buckets = .allocate(capacity: Self.bucketCount)
+        for idx in 0..<Self.bucketCount {
+            mumbo_atomic_u64_init(buckets.advanced(by: idx), 0)
+        }
+    }
+
+    deinit {
+        buckets.deallocate()
+    }
+
+    /// Maps a duration in microseconds to a logarithmic bucket index in `0..<32` in `O(1)`.
+    @inline(__always)
+    public static func bucketIndex(forMicroseconds us: UInt64) -> Int {
+        if us == 0 { return 0 }
+        let idx = 64 - us.leadingZeroBitCount
+        return idx < bucketCount ? idx : (bucketCount - 1)
+    }
+
+    /// Returns the exclusive upper bound in microseconds for a bucket index (`0..<31`).
+    /// For overflow bucket `31`, callers clamp to the observed maximum.
+    @inline(__always)
+    public static func bucketUpperBoundMicroseconds(for index: Int) -> Double {
+        if index <= 0 { return 1.0 }
+        if index >= bucketCount - 1 { return Double(UInt64(1) << 30) }
+        return Double(UInt64(1) << index)
+    }
+
+    /// Advances the callback sequence counter and returns `true` for sampled callbacks (`1/8` by default).
+    /// Lock-free, zero-allocation, zero-ObjC.
+    @inline(__always)
+    public func shouldSampleCallback() -> Bool {
+        let seq = callbackSequence.fetchAddRelaxed(1)
+        return (seq & sampleMask) == 0
+    }
+
+    /// Records a callback duration in nanoseconds unconditionally on the real-time thread.
+    /// Lock-free, zero-allocation, zero-ObjC.
+    @inline(__always)
+    public func recordDurationNs(_ durationNs: UInt64) {
+        let us = durationNs / 1_000
+        let index = Self.bucketIndex(forMicroseconds: us)
+        _ = mumbo_atomic_u64_fetch_add_relaxed(buckets.advanced(by: index), 1)
+        sampleCount.fetchAddRelaxed(1)
+        totalDurationNs.fetchAddRelaxed(durationNs)
+        maxDurationNs.fetchMaxRelaxed(durationNs)
+    }
+
+    /// Convenience helper sampling `1/8` callbacks before recording.
+    @inline(__always)
+    @discardableResult
+    public func recordSampleIfDue(durationNs: UInt64) -> Bool {
+        guard shouldSampleCallback() else { return false }
+        recordDurationNs(durationNs)
+        return true
+    }
+
+    /// Resets all buckets and aggregates. Call off the real-time thread (e.g., session start/stop).
+    public func reset() {
+        for idx in 0..<Self.bucketCount {
+            mumbo_atomic_u64_store_relaxed(buckets.advanced(by: idx), 0)
+        }
+        sampleCount.storeRelaxed(0)
+        totalDurationNs.storeRelaxed(0)
+        maxDurationNs.storeRelaxed(0)
+        callbackSequence.storeRelaxed(0)
+    }
+
+    /// Reads a consistent off-thread snapshot computing `avg / max / P95 / P99` in microseconds.
+    public func snapshot() -> MumboAudioLatencyHistogramSnapshot {
+        var counts = [UInt64](repeating: 0, count: Self.bucketCount)
+        var bucketSum: UInt64 = 0
+        for idx in 0..<Self.bucketCount {
+            let c = mumbo_atomic_u64_load_relaxed(buckets.advanced(by: idx))
+            counts[idx] = c
+            bucketSum = bucketSum &+ c
+        }
+        let recordedCount = sampleCount.loadRelaxed()
+        let effectiveCount = bucketSum > 0 ? bucketSum : recordedCount
+        guard effectiveCount > 0 else {
+            return .empty
+        }
+        let totalNs = totalDurationNs.loadRelaxed()
+        let maxNs = maxDurationNs.loadRelaxed()
+        let avgUs = (Double(totalNs) / Double(max(1, recordedCount))) / 1_000.0
+        let maxUs = Double(maxNs) / 1_000.0
+        let p95Us = Self.percentile(0.95, counts: counts, total: effectiveCount, maxUs: maxUs)
+        let p99Us = max(p95Us, Self.percentile(0.99, counts: counts, total: effectiveCount, maxUs: maxUs))
+        return MumboAudioLatencyHistogramSnapshot(
+            sampleCount: recordedCount,
+            avgMicroseconds: avgUs.isFinite ? min(avgUs, maxUs) : 0.0,
+            maxMicroseconds: maxUs.isFinite ? maxUs : 0.0,
+            p95Microseconds: p95Us.isFinite ? p95Us : 0.0,
+            p99Microseconds: p99Us.isFinite ? p99Us : 0.0,
+            buckets: counts
+        )
+    }
+
+    private static func percentile(
+        _ q: Double,
+        counts: [UInt64],
+        total: UInt64,
+        maxUs: Double
+    ) -> Double {
+        guard total > 0 else { return 0.0 }
+        let targetRank = max(1, min(total, UInt64((Double(total) * q).rounded(.up))))
+        var cumulative: UInt64 = 0
+        for idx in 0..<counts.count {
+            let count = counts[idx]
+            if count == 0 { continue }
+            cumulative = cumulative &+ count
+            if cumulative >= targetRank {
+                if idx == counts.count - 1 {
+                    return maxUs
+                }
+                return min(maxUs, bucketUpperBoundMicroseconds(for: idx))
+            }
+        }
+        return maxUs
+    }
+}
+
+/// Lock-free, zero-allocation, zero-ObjC bidirectional audio callback timestamp & latency tracker.
 /// Silent frames MUST still call `recordInputCallback()` / `recordOutputCallback()` so silence
 /// is never mistaken for a stalled audio callback.
 public final class MumboAudioCallbackHealthTracker: @unchecked Sendable {
@@ -1035,10 +1233,17 @@ public final class MumboAudioCallbackHealthTracker: @unchecked Sendable {
     private let monitoringStartedNs = MumboAtomicU64(0)
     private let lastInputNs = MumboAtomicU64(0)
     private let lastOutputNs = MumboAtomicU64(0)
+    public let inputLatencyHistogram: MumboAudioLatencyHistogram
+    public let outputLatencyHistogram: MumboAudioLatencyHistogram
 
-    public init() {}
+    public init(sampleMask: UInt64 = MumboAudioLatencyHistogram.defaultSampleMask) {
+        self.inputLatencyHistogram = MumboAudioLatencyHistogram(sampleMask: sampleMask)
+        self.outputLatencyHistogram = MumboAudioLatencyHistogram(sampleMask: sampleMask)
+    }
 
     public func beginMonitoring(nowUptimeNs: UInt64 = mumboMonotonicNowNs()) {
+        inputLatencyHistogram.reset()
+        outputLatencyHistogram.reset()
         monitoringStartedNs.storeRelaxed(nowUptimeNs)
         lastInputNs.storeRelease(nowUptimeNs)
         lastOutputNs.storeRelease(nowUptimeNs)
@@ -1059,6 +1264,37 @@ public final class MumboAudioCallbackHealthTracker: @unchecked Sendable {
     @inline(__always)
     public func recordOutputCallback(uptimeNs: UInt64 = mumboMonotonicNowNs()) {
         lastOutputNs.storeRelease(uptimeNs)
+    }
+
+    /// Lock-free 1/8 sampling check for capture (`input`) latency measurement.
+    @inline(__always)
+    public func shouldSampleInputLatency() -> Bool {
+        inputLatencyHistogram.shouldSampleCallback()
+    }
+
+    /// Lock-free 1/8 sampling check for playout (`masterBus`) latency measurement.
+    @inline(__always)
+    public func shouldSampleOutputLatency() -> Bool {
+        outputLatencyHistogram.shouldSampleCallback()
+    }
+
+    /// Records a sampled capture callback duration in nanoseconds.
+    @inline(__always)
+    public func recordInputCallbackDuration(_ durationNs: UInt64) {
+        inputLatencyHistogram.recordDurationNs(durationNs)
+    }
+
+    /// Records a sampled playout callback duration in nanoseconds.
+    @inline(__always)
+    public func recordOutputCallbackDuration(_ durationNs: UInt64) {
+        outputLatencyHistogram.recordDurationNs(durationNs)
+    }
+
+    public func latencySnapshot(for direction: MumboAudioDirection) -> MumboAudioLatencyHistogramSnapshot {
+        switch direction {
+        case .input: return inputLatencyHistogram.snapshot()
+        case .output: return outputLatencyHistogram.snapshot()
+        }
     }
 
     public func snapshot() -> MumboAudioCallbackHealthSnapshot {
@@ -1215,5 +1451,188 @@ public struct MumboBluetoothMuteIntentLock: Equatable, Sendable {
     public mutating func userExplicitlySetMute(_ muted: Bool) {
         savedMutedIntent = muted
         lockExpiresAtUptimeNs = 0
+    }
+}
+
+// MARK: - Route-Change Debounce & Selected-Device Hot-Plug Fallback Controller
+
+/// Minimal route fingerprint comparing ONLY the selected device IDs, their liveness,
+/// sample rate, and channel counts. Unrelated peripheral arrivals/removals and VPIO
+/// aggregate metadata updates intentionally produce identical fingerprints.
+public struct MumboAudioRouteFingerprint: Equatable, Sendable {
+    public let selectedInputDeviceID: String?
+    public let selectedOutputDeviceID: String?
+    public let isSelectedInputAlive: Bool
+    public let isSelectedOutputAlive: Bool
+    public let sampleRateHz: Int
+    public let inputChannels: Int
+    public let outputChannels: Int
+
+    public init(
+        selectedInputDeviceID: String?,
+        selectedOutputDeviceID: String?,
+        isSelectedInputAlive: Bool,
+        isSelectedOutputAlive: Bool,
+        sampleRateHz: Int,
+        inputChannels: Int,
+        outputChannels: Int
+    ) {
+        self.selectedInputDeviceID = selectedInputDeviceID
+        self.selectedOutputDeviceID = selectedOutputDeviceID
+        self.isSelectedInputAlive = isSelectedInputAlive
+        self.isSelectedOutputAlive = isSelectedOutputAlive
+        self.sampleRateHz = max(0, sampleRateHz)
+        self.inputChannels = max(0, inputChannels)
+        self.outputChannels = max(0, outputChannels)
+    }
+}
+
+public enum MumboAudioRouteChangeReason: String, Equatable, Sendable {
+    case deviceUnplugged = "device_unplugged"
+    case deviceChanged = "device_changed"
+    case formatChanged = "format_changed"
+}
+
+public enum MumboAudioRouteChangeDecision: Equatable, Sendable {
+    case ignoredUnchanged
+    case debouncePending(deadlineUptimeNs: UInt64)
+    case rebuildRequired(reason: MumboAudioRouteChangeReason)
+    case fallbackToDefault(directions: Set<MumboAudioDirection>, reason: MumboAudioRouteChangeReason)
+}
+
+/// Deterministic debouncer for audio route-change events with a strict max-deadline cap.
+/// Prevents rebuild loops on unrelated peripheral churn or rapid VPIO aggregate format updates,
+/// while guaranteeing selected-device unplug falls back to System Default within `maxDeadlineSeconds`.
+public struct MumboAudioRouteChangeDebouncer: Equatable, Sendable {
+    public static let defaultDebounceIntervalSeconds: TimeInterval = 0.15
+    public static let defaultMaxDeadlineSeconds: TimeInterval = 0.60
+
+    public let debounceIntervalNs: UInt64
+    public let maxDeadlineNs: UInt64
+    public private(set) var baseline: MumboAudioRouteFingerprint?
+    public private(set) var pendingFingerprint: MumboAudioRouteFingerprint?
+    public private(set) var pendingSinceUptimeNs: UInt64 = 0
+    public private(set) var scheduledDeadlineUptimeNs: UInt64 = 0
+
+    public init(
+        debounceIntervalSeconds: TimeInterval = defaultDebounceIntervalSeconds,
+        maxDeadlineSeconds: TimeInterval = defaultMaxDeadlineSeconds
+    ) {
+        let clampedDebounce = debounceIntervalSeconds.isFinite && debounceIntervalSeconds >= 0
+            ? debounceIntervalSeconds
+            : Self.defaultDebounceIntervalSeconds
+        let clampedMax = maxDeadlineSeconds.isFinite && maxDeadlineSeconds >= clampedDebounce
+            ? maxDeadlineSeconds
+            : max(clampedDebounce, Self.defaultMaxDeadlineSeconds)
+        self.debounceIntervalNs = mumboSecondsToNs(clampedDebounce)
+        self.maxDeadlineNs = mumboSecondsToNs(clampedMax)
+    }
+
+    /// Sets the active route fingerprint baseline and cancels any pending transition.
+    public mutating func setBaseline(_ fingerprint: MumboAudioRouteFingerprint) {
+        baseline = fingerprint
+        clearPending()
+    }
+
+    public mutating func reset() {
+        baseline = nil
+        clearPending()
+    }
+
+    /// Evaluates an incoming route snapshot against the current baseline.
+    public mutating func ingest(
+        _ next: MumboAudioRouteFingerprint,
+        nowUptimeNs: UInt64
+    ) -> MumboAudioRouteChangeDecision {
+        guard let currentBaseline = baseline else {
+            baseline = next
+            clearPending()
+            return .ignoredUnchanged
+        }
+
+        if next == currentBaseline {
+            clearPending()
+            return .ignoredUnchanged
+        }
+
+        if pendingFingerprint == nil {
+            pendingSinceUptimeNs = nowUptimeNs
+        }
+        pendingFingerprint = next
+
+        let capDeadline = mumboSaturatingAddNs(pendingSinceUptimeNs, maxDeadlineNs)
+        let desiredDeadline = mumboSaturatingAddNs(nowUptimeNs, debounceIntervalNs)
+        let effectiveDeadline = min(desiredDeadline, capDeadline)
+        scheduledDeadlineUptimeNs = effectiveDeadline
+
+        if nowUptimeNs >= effectiveDeadline {
+            baseline = next
+            clearPending()
+            return Self.classifyDecision(from: currentBaseline, to: next)
+        }
+        return .debouncePending(deadlineUptimeNs: effectiveDeadline)
+    }
+
+    /// Advances the debouncer at `nowUptimeNs`, emitting the final action once the deadline is reached.
+    public mutating func poll(nowUptimeNs: UInt64) -> MumboAudioRouteChangeDecision {
+        guard let next = pendingFingerprint else {
+            return .ignoredUnchanged
+        }
+        if nowUptimeNs < scheduledDeadlineUptimeNs {
+            return .debouncePending(deadlineUptimeNs: scheduledDeadlineUptimeNs)
+        }
+        let previous = baseline
+        baseline = next
+        clearPending()
+        return Self.classifyDecision(from: previous, to: next)
+    }
+
+    /// Formats a non-blocking toast message for automatic System Default fallback.
+    public static func fallbackToastMessage(
+        directions: Set<MumboAudioDirection>,
+        deviceNames: [MumboAudioDirection: String] = [:]
+    ) -> String {
+        let hasInput = directions.contains(.input)
+        let hasOutput = directions.contains(.output)
+        if hasInput && hasOutput {
+            return "Audio devices disconnected. Switched to System Default."
+        }
+        if hasInput {
+            if let name = deviceNames[.input], !name.isEmpty {
+                return "Microphone \"\(name)\" disconnected. Switched to System Default."
+            }
+            return "Microphone disconnected. Switched to System Default."
+        }
+        if let name = deviceNames[.output], !name.isEmpty {
+            return "Speaker \"\(name)\" disconnected. Switched to System Default."
+        }
+        return "Speaker disconnected. Switched to System Default."
+    }
+
+    private mutating func clearPending() {
+        pendingFingerprint = nil
+        pendingSinceUptimeNs = 0
+        scheduledDeadlineUptimeNs = 0
+    }
+
+    private static func classifyDecision(
+        from previous: MumboAudioRouteFingerprint?,
+        to next: MumboAudioRouteFingerprint
+    ) -> MumboAudioRouteChangeDecision {
+        var unplugged = Set<MumboAudioDirection>()
+        if !next.isSelectedInputAlive && (previous?.isSelectedInputAlive ?? true) {
+            unplugged.insert(.input)
+        }
+        if !next.isSelectedOutputAlive && (previous?.isSelectedOutputAlive ?? true) {
+            unplugged.insert(.output)
+        }
+        if !unplugged.isEmpty {
+            return .fallbackToDefault(directions: unplugged, reason: .deviceUnplugged)
+        }
+        if previous?.selectedInputDeviceID != next.selectedInputDeviceID
+            || previous?.selectedOutputDeviceID != next.selectedOutputDeviceID {
+            return .rebuildRequired(reason: .deviceChanged)
+        }
+        return .rebuildRequired(reason: .formatChanged)
     }
 }
