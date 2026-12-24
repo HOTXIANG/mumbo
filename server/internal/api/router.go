@@ -40,6 +40,7 @@ type Server struct {
 	mcpPresence       *events.PresenceStore
 	mcpServer         *mcp.Server
 	admin             *adminauth.Service
+	auditHook         AuditHook
 	sharedAdminRoutes bool
 	logger            *slog.Logger
 }
@@ -68,6 +69,13 @@ func WithSharedAdminRoutes(enabled bool) Option {
 func WithRoomManager(rm livekit.RoomManager) Option {
 	return func(s *Server) {
 		s.rooms = rm
+	}
+}
+
+// WithChannelStore wires a channel.Store (useful for NewAdminHandlerWithOptions).
+func WithChannelStore(cs *channel.Store) Option {
+	return func(s *Server) {
+		s.channels = cs
 	}
 }
 
@@ -157,6 +165,9 @@ func NewHandlerWithOptions(
 	if s.eventLog == nil {
 		s.eventLog = events.NewLog(events.DefaultLogCapacity)
 	}
+	if s.presence != nil && s.mcpPresence == nil {
+		s.mcpPresence = events.NewPresenceStoreWithBackend(s.presence)
+	}
 	if s.mcpPresence == nil {
 		s.mcpPresence = events.NewPresenceStore()
 	}
@@ -206,6 +217,13 @@ func NewHandlerWithOptions(
 // routes (intended for MUMBO_ADMIN_LISTEN_ADDR). It returns nil when admin is not
 // explicitly enabled with a non-empty bootstrap token.
 func NewAdminHandler(cfg config.Config, svc *adminauth.Service, logger *slog.Logger) http.Handler {
+	return NewAdminHandlerWithOptions(cfg, svc, logger)
+}
+
+// NewAdminHandlerWithOptions constructs a dedicated HTTP handler serving only
+// /api/v1/admin/* routes with optional shared server dependencies (rooms,
+// presence, channels, event log, and audit hook).
+func NewAdminHandlerWithOptions(cfg config.Config, svc *adminauth.Service, logger *slog.Logger, opts ...Option) http.Handler {
 	if !cfg.AdminReady() {
 		return nil
 	}
@@ -229,6 +247,20 @@ func NewAdminHandler(cfg config.Config, svc *adminauth.Service, logger *slog.Log
 		cfg:    cfg,
 		admin:  svc,
 		logger: logger,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	if s.eventLog == nil {
+		s.eventLog = events.NewLog(events.DefaultLogCapacity)
+	}
+	if s.presence != nil && s.mcpPresence == nil {
+		s.mcpPresence = events.NewPresenceStoreWithBackend(s.presence)
+	}
+	if s.mcpPresence == nil {
+		s.mcpPresence = events.NewPresenceStore()
 	}
 	mux := http.NewServeMux()
 	s.registerAdminRoutes(mux)
@@ -511,8 +543,9 @@ func (s *Server) handleLiveKitWebhook(w http.ResponseWriter, r *http.Request) {
 
 	if s.presence != nil {
 		s.presence.HandleWebhookEvent(event, s.resolveChannelID)
+	} else {
+		s.mcpPresence.ApplyWebhook(event.Event, event.Room.Name, event.Participant.Identity, event.Participant.Name)
 	}
-	s.mcpPresence.ApplyWebhook(event.Event, event.Room.Name, event.Participant.Identity, event.Participant.Name)
 	s.eventLog.Record("webhook_received", event.Event, map[string]any{
 		"event":                event.Event,
 		"room_name":            event.Room.Name,

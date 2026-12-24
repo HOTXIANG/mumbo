@@ -78,7 +78,8 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	}
 
 	eventLog := events.NewLog(events.DefaultLogCapacity)
-	mcpPresence := events.NewPresenceStore()
+	tracker := presence.NewTracker()
+	mcpPresence := events.NewPresenceStoreWithBackend(tracker)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -101,8 +102,6 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	if err != nil {
 		return err
 	}
-
-	tracker := presence.NewTracker()
 
 	reconcileCtx, cancelReconcile := context.WithTimeout(context.Background(), reconcileTimeout)
 	reconcileInitialPresence(reconcileCtx, roomManager, store, tracker, logger)
@@ -156,7 +155,16 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 
 	var adminSrv *http.Server
 	if useDedicatedAdmin {
-		adminHandler := api.NewAdminHandler(cfg, adminSvc, logger)
+		adminHandler := api.NewAdminHandlerWithOptions(
+			cfg,
+			adminSvc,
+			logger,
+			api.WithChannelStore(store),
+			api.WithRoomManager(roomManager),
+			api.WithPresenceTracker(tracker),
+			api.WithEventLog(eventLog),
+			api.WithPresenceStore(mcpPresence),
+		)
 		if adminHandler != nil {
 			adminSrv = &http.Server{
 				Addr:              cfg.AdminListenAddr,

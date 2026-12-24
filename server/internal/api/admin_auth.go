@@ -35,6 +35,8 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/admin/auth/logout", wrap(s.admin.RequireRole(adminauth.RoleViewer, http.HandlerFunc(s.handleAdminLogout))))
 	mux.Handle("GET /api/v1/admin/auth/me", wrap(s.admin.RequireRole(adminauth.RoleViewer, http.HandlerFunc(s.handleAdminMe))))
 	mux.Handle("GET /api/v1/admin/config", wrap(s.admin.RequireRole(adminauth.RoleViewer, http.HandlerFunc(s.handleAdminConfig))))
+	s.registerAdminRoomRoutes(mux)
+	s.registerAdminChannelRoutes(mux)
 }
 
 func adminSecurityHeadersMiddleware(next http.Handler) http.Handler {

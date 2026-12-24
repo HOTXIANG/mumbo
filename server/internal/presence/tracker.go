@@ -8,8 +8,18 @@ import (
 	"sync"
 	"time"
 
+	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 )
+
+// ModerationState tracks server-side mute/deafen moderation intent for a participant.
+// Deafen invariant: Deafened == true always implies Muted == true, while
+// WasMutedBeforeDeafen preserves prior mute intent for restoration on undeafen.
+type ModerationState struct {
+	Muted                bool `json:"muted"`
+	Deafened             bool `json:"deafened"`
+	WasMutedBeforeDeafen bool `json:"was_muted_before_deafen"`
+}
 
 // Participant represents an active participant tracked in live room presence.
 // JSON tags match protocol/openapi.yaml and client contracts byte-for-byte.
@@ -100,18 +110,30 @@ func ParseWebhookEvent(body []byte) (WebhookEvent, error) {
 }
 
 // Tracker maintains thread-safe live participant presence keyed by room name
-// and participant identity.
+// and participant identity. It also satisfies events.PresenceBackend so MCP and
+// HTTP/admin APIs share a single canonical source of truth.
 type Tracker struct {
-	mu    sync.RWMutex
-	rooms map[string]map[string]Participant
-	now   func() time.Time
+	mu            sync.RWMutex
+	rooms         map[string]map[string]Participant
+	roomStartedAt map[string]time.Time
+	moderation    map[string]map[string]ModerationState
+	lastSource    string
+	lastUpdatedAt time.Time
+	staleAfter    time.Duration
+	now           func() time.Time
 }
+
+var _ events.PresenceBackend = (*Tracker)(nil)
 
 // NewTracker creates an empty presence Tracker.
 func NewTracker() *Tracker {
 	return &Tracker{
-		rooms: make(map[string]map[string]Participant),
-		now:   func() time.Time { return time.Now().UTC() },
+		rooms:         make(map[string]map[string]Participant),
+		roomStartedAt: make(map[string]time.Time),
+		moderation:    make(map[string]map[string]ModerationState),
+		lastSource:    events.PresenceSourceNone,
+		staleAfter:    events.DefaultPresenceStaleAfter,
+		now:           func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -127,18 +149,21 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	now := t.now().UTC()
 	switch strings.TrimSpace(ev.Event) {
 	case "room_started":
-		if _, ok := t.rooms[roomName]; !ok {
-			t.rooms[roomName] = make(map[string]Participant)
-		}
+		t.ensureRoomLocked(roomName, now)
+		t.recordSourceLocked(events.PresenceSourceWebhook, now)
 	case "room_finished":
 		delete(t.rooms, roomName)
+		delete(t.roomStartedAt, roomName)
+		delete(t.moderation, roomName)
+		t.recordSourceLocked(events.PresenceSourceWebhook, now)
 	case "participant_joined":
 		if identity == "" {
 			return
 		}
-		room := t.ensureRoomLocked(roomName)
+		room := t.ensureRoomLocked(roomName, now)
 		existing, existed := room[identity]
 		displayName := strings.TrimSpace(ev.Participant.Name)
 		if displayName == "" {
@@ -153,7 +178,7 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 			if existed && !existing.JoinedAt.IsZero() {
 				joinedAt = existing.JoinedAt
 			} else {
-				joinedAt = t.now().UTC()
+				joinedAt = now
 			}
 		}
 		room[identity] = Participant{
@@ -164,6 +189,7 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 			IsMuted:     existing.IsMuted,
 			JoinedAt:    joinedAt,
 		}
+		t.recordSourceLocked(events.PresenceSourceWebhook, now)
 	case "participant_left", "participant_connection_aborted":
 		if identity == "" {
 			return
@@ -172,13 +198,16 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 			delete(room, identity)
 			if len(room) == 0 {
 				delete(t.rooms, roomName)
+				delete(t.roomStartedAt, roomName)
 			}
 		}
+		t.deleteModerationLocked(roomName, identity)
+		t.recordSourceLocked(events.PresenceSourceWebhook, now)
 	case "track_published":
 		if identity == "" || !isAudioTrack(ev.Track) {
 			return
 		}
-		room := t.ensureRoomLocked(roomName)
+		room := t.ensureRoomLocked(roomName, now)
 		p, existed := room[identity]
 		if !existed {
 			displayName := strings.TrimSpace(ev.Participant.Name)
@@ -187,7 +216,7 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 			}
 			joinedAt := ev.Participant.JoinedAt.UTC()
 			if ev.Participant.JoinedAt.IsZero() {
-				joinedAt = t.now().UTC()
+				joinedAt = now
 			}
 			p = Participant{
 				Identity:    identity,
@@ -206,6 +235,7 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 		}
 		p.IsMuted = ev.Track.Muted
 		room[identity] = p
+		t.recordSourceLocked(events.PresenceSourceWebhook, now)
 	case "track_unpublished":
 		if identity == "" || !isAudioTrack(ev.Track) {
 			return
@@ -220,7 +250,21 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 		}
 		p.IsMuted = true
 		room[identity] = p
+		t.recordSourceLocked(events.PresenceSourceWebhook, now)
 	}
+}
+
+// ApplyWebhookEvent satisfies events.PresenceBackend by applying a simplified
+// webhook event (used by MCP debug tools and bridged callers).
+func (t *Tracker) ApplyWebhookEvent(event, roomName, participantIdentity, participantName string) {
+	t.HandleWebhookEvent(WebhookEvent{
+		Event: event,
+		Room:  WebhookRoom{Name: roomName},
+		Participant: WebhookParticipant{
+			Identity: participantIdentity,
+			Name:     participantName,
+		},
+	}, nil)
 }
 
 // Reconcile replaces tracker state with a fresh snapshot from LiveKit.
@@ -229,7 +273,9 @@ func (t *Tracker) Reconcile(
 	participantsByRoom map[string][]livekit.ParticipantSnapshot,
 	resolveChannel func(roomName string) string,
 ) {
+	now := t.now().UTC()
 	next := make(map[string]map[string]Participant, len(rooms))
+	nextStartedAt := make(map[string]time.Time, len(rooms))
 	for _, r := range rooms {
 		roomName := strings.TrimSpace(r.Name)
 		if roomName == "" {
@@ -237,6 +283,7 @@ func (t *Tracker) Reconcile(
 		}
 		if _, ok := next[roomName]; !ok {
 			next[roomName] = make(map[string]Participant)
+			nextStartedAt[roomName] = now
 		}
 	}
 
@@ -249,6 +296,7 @@ func (t *Tracker) Reconcile(
 		if !ok {
 			roomMap = make(map[string]Participant, len(participants))
 			next[trimmedRoom] = roomMap
+			nextStartedAt[trimmedRoom] = now
 		}
 		channelID := resolveChannelID(resolveChannel, trimmedRoom)
 		for _, p := range participants {
@@ -262,7 +310,7 @@ func (t *Tracker) Reconcile(
 			}
 			joinedAt := p.JoinedAt.UTC()
 			if p.JoinedAt.IsZero() {
-				joinedAt = t.now().UTC()
+				joinedAt = now
 			}
 			roomMap[identity] = Participant{
 				Identity:    identity,
@@ -275,11 +323,43 @@ func (t *Tracker) Reconcile(
 		}
 		if len(roomMap) == 0 {
 			delete(next, trimmedRoom)
+			delete(nextStartedAt, trimmedRoom)
 		}
 	}
 
 	t.mu.Lock()
+	// Preserve previously known room start timestamps and active moderation state.
+	for roomName := range nextStartedAt {
+		if prev, ok := t.roomStartedAt[roomName]; ok && !prev.IsZero() {
+			nextStartedAt[roomName] = prev
+		}
+	}
+	nextMod := make(map[string]map[string]ModerationState)
+	for roomName, roomMap := range next {
+		prevMod, ok := t.moderation[roomName]
+		if !ok {
+			continue
+		}
+		for identity := range roomMap {
+			if st, exists := prevMod[identity]; exists {
+				if nextMod[roomName] == nil {
+					nextMod[roomName] = make(map[string]ModerationState)
+				}
+				nextMod[roomName][identity] = st
+			}
+		}
+	}
 	t.rooms = next
+	t.roomStartedAt = nextStartedAt
+	t.moderation = nextMod
+	t.recordSourceLocked(events.PresenceSourceLiveKitPoll, now)
+	t.mu.Unlock()
+}
+
+// RecordPollRefresh marks the tracker as refreshed by a live LiveKit poll.
+func (t *Tracker) RecordPollRefresh() {
+	t.mu.Lock()
+	t.recordSourceLocked(events.PresenceSourceLiveKitPoll, t.now().UTC())
 	t.mu.Unlock()
 }
 
@@ -291,7 +371,118 @@ func (t *Tracker) RemoveRoom(roomName string) {
 	}
 	t.mu.Lock()
 	delete(t.rooms, roomName)
+	delete(t.roomStartedAt, roomName)
+	delete(t.moderation, roomName)
 	t.mu.Unlock()
+}
+
+// RemoveParticipant removes a single tracked participant and its moderation state.
+func (t *Tracker) RemoveParticipant(roomName, identity string) {
+	roomName = strings.TrimSpace(roomName)
+	identity = strings.TrimSpace(identity)
+	if roomName == "" || identity == "" {
+		return
+	}
+	t.mu.Lock()
+	if room, ok := t.rooms[roomName]; ok {
+		delete(room, identity)
+		if len(room) == 0 {
+			delete(t.rooms, roomName)
+			delete(t.roomStartedAt, roomName)
+		}
+	}
+	t.deleteModerationLocked(roomName, identity)
+	t.mu.Unlock()
+}
+
+// MoveParticipant moves a tracked participant and its moderation state between rooms.
+func (t *Tracker) MoveParticipant(fromRoom, identity, toRoom, toChannelID string) {
+	fromRoom = strings.TrimSpace(fromRoom)
+	identity = strings.TrimSpace(identity)
+	toRoom = strings.TrimSpace(toRoom)
+	if fromRoom == "" || identity == "" || toRoom == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	now := t.now().UTC()
+	var moved Participant
+	var found bool
+	if room, ok := t.rooms[fromRoom]; ok {
+		if p, exists := room[identity]; exists {
+			moved = p
+			found = true
+			delete(room, identity)
+			if len(room) == 0 {
+				delete(t.rooms, fromRoom)
+				delete(t.roomStartedAt, fromRoom)
+			}
+		}
+	}
+	if !found {
+		moved = Participant{
+			Identity:    identity,
+			DisplayName: identity,
+			JoinedAt:    now,
+		}
+	}
+	moved.RoomName = toRoom
+	moved.ChannelID = strings.TrimSpace(toChannelID)
+	dest := t.ensureRoomLocked(toRoom, now)
+	dest[identity] = moved
+
+	if modRoom, ok := t.moderation[fromRoom]; ok {
+		if st, exists := modRoom[identity]; exists {
+			if t.moderation[toRoom] == nil {
+				t.moderation[toRoom] = make(map[string]ModerationState)
+			}
+			t.moderation[toRoom][identity] = st
+			t.deleteModerationLocked(fromRoom, identity)
+		}
+	}
+}
+
+// GetModerationState returns the stored moderation state for (roomName, identity).
+func (t *Tracker) GetModerationState(roomName, identity string) (ModerationState, bool) {
+	roomName = strings.TrimSpace(roomName)
+	identity = strings.TrimSpace(identity)
+	if roomName == "" || identity == "" {
+		return ModerationState{}, false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	roomMod, ok := t.moderation[roomName]
+	if !ok {
+		return ModerationState{}, false
+	}
+	st, ok := roomMod[identity]
+	return st, ok
+}
+
+// SetModerationState updates stored moderation state and mirrors Muted onto the
+// tracked participant's IsMuted flag when present.
+func (t *Tracker) SetModerationState(roomName, identity string, st ModerationState) {
+	roomName = strings.TrimSpace(roomName)
+	identity = strings.TrimSpace(identity)
+	if roomName == "" || identity == "" {
+		return
+	}
+	if st.Deafened {
+		st.Muted = true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.moderation[roomName] == nil {
+		t.moderation[roomName] = make(map[string]ModerationState)
+	}
+	t.moderation[roomName][identity] = st
+	if room, ok := t.rooms[roomName]; ok {
+		if p, exists := room[identity]; exists {
+			p.IsMuted = st.Muted
+			room[identity] = p
+		}
+	}
 }
 
 // RoomParticipantCount returns the number of active participants in the given room.
@@ -303,6 +494,62 @@ func (t *Tracker) RoomParticipantCount(roomName string) int {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return len(t.rooms[roomName])
+}
+
+// ActiveRoomCount satisfies events.PresenceBackend.
+func (t *Tracker) ActiveRoomCount() int {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return len(t.rooms)
+}
+
+// Freshness reports the origin and staleness of the current presence state.
+func (t *Tracker) Freshness() events.PresenceFreshness {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return events.ComputePresenceFreshness(t.lastSource, t.lastUpdatedAt, t.staleAfter, t.now())
+}
+
+// RoomSnapshots satisfies events.PresenceBackend by returning a sorted deep copy
+// of all active rooms and their participants.
+func (t *Tracker) RoomSnapshots() []events.RoomPresence {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	out := make([]events.RoomPresence, 0, len(t.rooms))
+	for roomName, room := range t.rooms {
+		out = append(out, t.buildRoomPresenceLocked(roomName, room))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].RoomName < out[j].RoomName
+	})
+	return out
+}
+
+// RoomSnapshot satisfies events.PresenceBackend for a single room lookup.
+func (t *Tracker) RoomSnapshot(roomName string) (events.RoomPresence, bool) {
+	roomName = strings.TrimSpace(roomName)
+	if roomName == "" {
+		return events.RoomPresence{}, false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	room, ok := t.rooms[roomName]
+	if !ok {
+		return events.RoomPresence{}, false
+	}
+	return t.buildRoomPresenceLocked(roomName, room), true
+}
+
+// Reset satisfies events.PresenceBackend by clearing all tracked presence state.
+func (t *Tracker) Reset() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	clear(t.rooms)
+	clear(t.roomStartedAt)
+	clear(t.moderation)
+	t.lastSource = events.PresenceSourceNone
+	t.lastUpdatedAt = time.Time{}
 }
 
 // HasParticipant reports whether identity is currently tracked in roomName.
@@ -350,13 +597,48 @@ func (t *Tracker) ListParticipants() []Participant {
 	return out
 }
 
-func (t *Tracker) ensureRoomLocked(roomName string) map[string]Participant {
+func (t *Tracker) ensureRoomLocked(roomName string, now time.Time) map[string]Participant {
 	room, ok := t.rooms[roomName]
 	if !ok {
 		room = make(map[string]Participant)
 		t.rooms[roomName] = room
+		if _, hasStart := t.roomStartedAt[roomName]; !hasStart {
+			t.roomStartedAt[roomName] = now
+		}
 	}
 	return room
+}
+
+func (t *Tracker) deleteModerationLocked(roomName, identity string) {
+	roomMod, ok := t.moderation[roomName]
+	if !ok {
+		return
+	}
+	delete(roomMod, identity)
+	if len(roomMod) == 0 {
+		delete(t.moderation, roomName)
+	}
+}
+
+func (t *Tracker) recordSourceLocked(source string, now time.Time) {
+	t.lastSource = source
+	t.lastUpdatedAt = now
+}
+
+func (t *Tracker) buildRoomPresenceLocked(roomName string, room map[string]Participant) events.RoomPresence {
+	participants := make(map[string]events.ParticipantPresence, len(room))
+	for id, p := range room {
+		participants[id] = events.ParticipantPresence{
+			Identity:    p.Identity,
+			DisplayName: p.DisplayName,
+			JoinedAt:    p.JoinedAt.UTC(),
+		}
+	}
+	return events.RoomPresence{
+		RoomName:     roomName,
+		StartedAt:    t.roomStartedAt[roomName].UTC(),
+		Participants: participants,
+	}
 }
 
 func resolveChannelID(fn func(roomName string) string, roomName string) string {

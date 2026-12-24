@@ -139,18 +139,70 @@ type RoomPresence struct {
 	Participants map[string]ParticipantPresence `json:"participants"`
 }
 
-// PresenceStore tracks live room and participant state reconciled from LiveKit webhooks.
-type PresenceStore struct {
-	mu    sync.RWMutex
-	rooms map[string]*RoomPresence
-	now   func() time.Time
+const (
+	// PresenceSourceNone indicates no presence update has been observed yet.
+	PresenceSourceNone = "none"
+	// PresenceSourceWebhook indicates presence was last updated from a LiveKit webhook.
+	PresenceSourceWebhook = "webhook"
+	// PresenceSourceLiveKitPoll indicates presence was last updated by polling LiveKit.
+	PresenceSourceLiveKitPoll = "livekit_poll"
+	// DefaultPresenceStaleAfter is the default threshold before presence is flagged stale.
+	DefaultPresenceStaleAfter = 2 * time.Minute
+)
+
+// PresenceFreshness describes the origin and recency of a presence snapshot.
+type PresenceFreshness struct {
+	Source        string     `json:"source"`
+	LastUpdatedAt *time.Time `json:"last_updated_at,omitempty"`
+	Stale         bool       `json:"stale"`
+	Warning       string     `json:"warning,omitempty"`
 }
 
-// NewPresenceStore constructs an empty thread-safe PresenceStore.
+// PresenceBackend allows PresenceStore to delegate reads and mutations to a
+// single canonical presence tracker without introducing a duplicate store.
+type PresenceBackend interface {
+	RoomSnapshots() []RoomPresence
+	RoomSnapshot(roomName string) (RoomPresence, bool)
+	ActiveRoomCount() int
+	ApplyWebhookEvent(event, roomName, participantIdentity, participantName string)
+	Freshness() PresenceFreshness
+	Reset()
+}
+
+// PresenceStore tracks live room and participant state reconciled from LiveKit webhooks.
+// When constructed with NewPresenceStoreWithBackend, all operations delegate to
+// that shared backend so MCP and HTTP/admin APIs read one canonical source of truth.
+type PresenceStore struct {
+	mu            sync.RWMutex
+	backend       PresenceBackend
+	rooms         map[string]*RoomPresence
+	lastSource    string
+	lastUpdatedAt time.Time
+	staleAfter    time.Duration
+	now           func() time.Time
+}
+
+// NewPresenceStore constructs an empty thread-safe standalone PresenceStore.
 func NewPresenceStore() *PresenceStore {
 	return &PresenceStore{
-		rooms: make(map[string]*RoomPresence),
-		now:   func() time.Time { return time.Now().UTC() },
+		rooms:      make(map[string]*RoomPresence),
+		lastSource: PresenceSourceNone,
+		staleAfter: DefaultPresenceStaleAfter,
+		now:        func() time.Time { return time.Now().UTC() },
+	}
+}
+
+// NewPresenceStoreWithBackend constructs a PresenceStore backed by a shared
+// canonical PresenceBackend (such as presence.Tracker).
+func NewPresenceStoreWithBackend(backend PresenceBackend) *PresenceStore {
+	if backend == nil {
+		return NewPresenceStore()
+	}
+	return &PresenceStore{
+		backend:    backend,
+		lastSource: PresenceSourceNone,
+		staleAfter: DefaultPresenceStaleAfter,
+		now:        func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -158,6 +210,10 @@ func NewPresenceStore() *PresenceStore {
 // participant_joined, and participant_left webhook events.
 func (p *PresenceStore) ApplyWebhook(event, roomName, participantIdentity, participantName string) {
 	if p == nil {
+		return
+	}
+	if p.backend != nil {
+		p.backend.ApplyWebhookEvent(event, roomName, participantIdentity, participantName)
 		return
 	}
 	event = strings.TrimSpace(event)
@@ -181,8 +237,12 @@ func (p *PresenceStore) ApplyWebhook(event, roomName, participantIdentity, parti
 				Participants: make(map[string]ParticipantPresence),
 			}
 		}
+		p.lastSource = PresenceSourceWebhook
+		p.lastUpdatedAt = now
 	case "room_finished":
 		delete(p.rooms, roomName)
+		p.lastSource = PresenceSourceWebhook
+		p.lastUpdatedAt = now
 	case "participant_joined":
 		if participantIdentity == "" {
 			return
@@ -205,6 +265,8 @@ func (p *PresenceStore) ApplyWebhook(event, roomName, participantIdentity, parti
 			DisplayName: displayName,
 			JoinedAt:    now,
 		}
+		p.lastSource = PresenceSourceWebhook
+		p.lastUpdatedAt = now
 	case "participant_left":
 		if participantIdentity == "" {
 			return
@@ -212,6 +274,8 @@ func (p *PresenceStore) ApplyWebhook(event, roomName, participantIdentity, parti
 		if room, ok := p.rooms[roomName]; ok {
 			delete(room.Participants, participantIdentity)
 		}
+		p.lastSource = PresenceSourceWebhook
+		p.lastUpdatedAt = now
 	}
 }
 
@@ -219,6 +283,9 @@ func (p *PresenceStore) ApplyWebhook(event, roomName, participantIdentity, parti
 func (p *PresenceStore) Snapshot() []RoomPresence {
 	if p == nil {
 		return []RoomPresence{}
+	}
+	if p.backend != nil {
+		return p.backend.RoomSnapshots()
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -238,6 +305,9 @@ func (p *PresenceStore) Room(roomName string) (RoomPresence, bool) {
 	if p == nil {
 		return RoomPresence{}, false
 	}
+	if p.backend != nil {
+		return p.backend.RoomSnapshot(roomName)
+	}
 	roomName = strings.TrimSpace(roomName)
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -254,9 +324,29 @@ func (p *PresenceStore) ActiveRoomCount() int {
 	if p == nil {
 		return 0
 	}
+	if p.backend != nil {
+		return p.backend.ActiveRoomCount()
+	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return len(p.rooms)
+}
+
+// Freshness reports the origin and staleness of the underlying presence state.
+func (p *PresenceStore) Freshness() PresenceFreshness {
+	if p == nil {
+		return PresenceFreshness{
+			Source:  PresenceSourceNone,
+			Stale:   true,
+			Warning: "presence store is not configured",
+		}
+	}
+	if p.backend != nil {
+		return p.backend.Freshness()
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return ComputePresenceFreshness(p.lastSource, p.lastUpdatedAt, p.staleAfter, p.now())
 }
 
 // Reset clears all tracked rooms and participants.
@@ -264,9 +354,44 @@ func (p *PresenceStore) Reset() {
 	if p == nil {
 		return
 	}
+	if p.backend != nil {
+		p.backend.Reset()
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	clear(p.rooms)
+	p.lastSource = PresenceSourceNone
+	p.lastUpdatedAt = time.Time{}
+}
+
+// ComputePresenceFreshness builds a standardized PresenceFreshness indicator.
+func ComputePresenceFreshness(source string, lastUpdated time.Time, staleAfter time.Duration, now time.Time) PresenceFreshness {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		source = PresenceSourceNone
+	}
+	if staleAfter <= 0 {
+		staleAfter = DefaultPresenceStaleAfter
+	}
+	if lastUpdated.IsZero() {
+		return PresenceFreshness{
+			Source:  source,
+			Stale:   true,
+			Warning: "presence has not been updated from webhook or livekit_poll yet",
+		}
+	}
+	ts := lastUpdated.UTC()
+	stale := now.UTC().Sub(ts) > staleAfter
+	f := PresenceFreshness{
+		Source:        source,
+		LastUpdatedAt: &ts,
+		Stale:         stale,
+	}
+	if stale {
+		f.Warning = "presence snapshot is stale; awaiting fresh webhook or livekit_poll update"
+	}
+	return f
 }
 
 func cloneRoomPresence(room *RoomPresence) RoomPresence {
