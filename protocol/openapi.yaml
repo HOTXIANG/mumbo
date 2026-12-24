@@ -211,6 +211,23 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Access denied by active ban (`error.code=banned`) or enforced allowlist (`error.code=not_allowlisted`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                banned:
+                  value:
+                    error:
+                      code: banned
+                      message: access denied by active ban
+                not_allowlisted:
+                  value:
+                    error:
+                      code: not_allowlisted
+                      message: identity is not on the allowlist
         "404":
           description: Channel not found
           content:
@@ -551,6 +568,545 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Admin endpoints disabled (fail-closed)
+
+  /api/v1/admin/bans:
+    get:
+      tags: [admin]
+      operationId: listAdminBans
+      summary: List identity and IP/CIDR ban rules
+      description: |
+        Requires `viewer` role or higher. `ip_cidr` values are masked for `viewer`
+        and `moderator` roles and returned unmasked only for `admin`.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: include_expired
+          in: query
+          required: false
+          description: Include expired bans when true (defaults to false)
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: List of ban rules
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminBanListResponse"
+        "400":
+          description: Invalid query parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Admin endpoints disabled (fail-closed)
+    post:
+      tags: [admin]
+      operationId: createAdminBan
+      summary: Create an identity or IP/CIDR ban rule
+      description: |
+        Requires `moderator` role for identity-only bans and `admin` role when
+        `ip_cidr` is specified. Strictly parses IPv4/IPv6 addresses and CIDRs via
+        `net/netip`, rejecting malformed addresses, invalid zones, or out-of-range
+        prefix lengths with `400` (`error.code=invalid_ip_cidr`). When both
+        `identity` and `ip_cidr` are present, token minting denies if either matches.
+        Setting `disconnect_active: true` invokes the optional active-session kick
+        hook when wired.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: X-CSRF-Token
+          in: header
+          required: false
+          description: Required for cookie-authenticated requests
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminCreateBanRequest"
+      responses:
+        "201":
+          description: Ban created
+          headers:
+            ETag:
+              description: Quoted integer optimistic-concurrency version of the created ban
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminBan"
+        "400":
+          description: Invalid request payload or malformed IPv4/IPv6 CIDR (`invalid_ip_cidr`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Disallowed Origin, invalid CSRF token, or insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Admin endpoints disabled (fail-closed)
+
+  /api/v1/admin/bans/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Ban identifier
+        schema:
+          type: string
+          minLength: 1
+    get:
+      tags: [admin]
+      operationId: getAdminBan
+      summary: Get a single ban rule
+      description: Requires `viewer` role or higher. `ip_cidr` is masked unless caller is `admin`.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      responses:
+        "200":
+          description: Ban rule
+          headers:
+            ETag:
+              description: Quoted integer optimistic-concurrency version
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminBan"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Ban not found or admin endpoints disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      tags: [admin]
+      operationId: updateAdminBan
+      summary: Partially update a ban rule
+      description: |
+        Requires `moderator` role for identity-only bans and `admin` role when the
+        existing ban has `ip_cidr` or the request modifies `ip_cidr`. Supports
+        optimistic concurrency via `If-Match` header or JSON `version` field.
+        Passing `"expires_at": null` clears expiry to make the ban permanent.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          description: Expected quoted integer version for optimistic concurrency control
+          schema:
+            type: string
+        - name: X-CSRF-Token
+          in: header
+          required: false
+          description: Required for cookie-authenticated requests
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminUpdateBanRequest"
+      responses:
+        "200":
+          description: Ban updated
+          headers:
+            ETag:
+              description: Updated quoted integer version
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminBan"
+        "400":
+          description: Invalid payload, malformed IPv4/IPv6 CIDR, or conflicting version precondition
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Disallowed Origin, invalid CSRF token, or insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Ban not found or admin endpoints disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Optimistic concurrency version conflict (`error.code=version_conflict`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      tags: [admin]
+      operationId: deleteAdminBan
+      summary: Delete a ban rule
+      description: |
+        Requires `moderator` role for identity-only bans and `admin` role for IP/CIDR
+        bans. Supports optimistic concurrency via `If-Match` header or `?version=<n>`.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: version
+          in: query
+          required: false
+          description: Expected positive integer version for optimistic concurrency control
+          schema:
+            type: integer
+            minimum: 1
+        - name: If-Match
+          in: header
+          required: false
+          description: Expected quoted integer version for optimistic concurrency control
+          schema:
+            type: string
+        - name: X-CSRF-Token
+          in: header
+          required: false
+          description: Required for cookie-authenticated requests
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Ban deleted
+        "400":
+          description: Invalid or conflicting version precondition
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Disallowed Origin, invalid CSRF token, or insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Ban not found or admin endpoints disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Optimistic concurrency version conflict (`error.code=version_conflict`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/allowlist:
+    get:
+      tags: [admin]
+      operationId: getAdminAllowlist
+      summary: Get allowlist mode and entries
+      description: Requires `viewer` role or higher.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      responses:
+        "200":
+          description: Current allowlist state
+          headers:
+            ETag:
+              description: Quoted integer version of the allowlist state
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminAllowlistState"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Admin endpoints disabled (fail-closed)
+    put:
+      tags: [admin]
+      operationId: setAdminAllowlistMode
+      summary: Toggle allowlist enforcement mode
+      description: Requires `admin` role. Switches allowlist mode between `off` and `enforce`.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          description: Expected quoted integer allowlist state version
+          schema:
+            type: string
+        - name: X-CSRF-Token
+          in: header
+          required: false
+          description: Required for cookie-authenticated requests
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminSetAllowlistModeRequest"
+      responses:
+        "200":
+          description: Allowlist mode updated
+          headers:
+            ETag:
+              description: Updated quoted integer allowlist state version
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminAllowlistState"
+        "400":
+          description: Invalid mode or conflicting version precondition
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Disallowed Origin, invalid CSRF token, or insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Admin endpoints disabled (fail-closed)
+        "409":
+          description: Optimistic concurrency version conflict (`error.code=version_conflict`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/allowlist/{identity}:
+    parameters:
+      - name: identity
+        in: path
+        required: true
+        description: Participant identity to allowlist
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+    post:
+      tags: [admin]
+      operationId: upsertAdminAllowlistEntry
+      summary: Add or update an allowlist entry
+      description: Requires `admin` role. Atomically inserts or updates a single identity entry.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          description: Expected quoted integer entry version when updating
+          schema:
+            type: string
+        - name: X-CSRF-Token
+          in: header
+          required: false
+          description: Required for cookie-authenticated requests
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminUpsertAllowlistEntryRequest"
+      responses:
+        "200":
+          description: Existing allowlist entry updated
+          headers:
+            ETag:
+              description: Updated quoted integer entry version
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminAllowlistEntryResponse"
+        "201":
+          description: New allowlist entry created
+          headers:
+            ETag:
+              description: Quoted integer entry version
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminAllowlistEntryResponse"
+        "400":
+          description: Invalid payload or conflicting version precondition
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Disallowed Origin, invalid CSRF token, or insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Admin endpoints disabled (fail-closed)
+        "409":
+          description: Optimistic concurrency version conflict (`error.code=version_conflict`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      tags: [admin]
+      operationId: deleteAdminAllowlistEntry
+      summary: Remove an allowlist entry
+      description: Requires `admin` role. Supports optimistic concurrency via `If-Match` header or `?version=<n>`.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: version
+          in: query
+          required: false
+          description: Expected positive integer entry version
+          schema:
+            type: integer
+            minimum: 1
+        - name: If-Match
+          in: header
+          required: false
+          description: Expected quoted integer entry version
+          schema:
+            type: string
+        - name: X-CSRF-Token
+          in: header
+          required: false
+          description: Required for cookie-authenticated requests
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Allowlist entry deleted
+        "400":
+          description: Invalid or conflicting version precondition
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Disallowed Origin, invalid CSRF token, or insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Allowlist entry not found or admin endpoints disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Optimistic concurrency version conflict (`error.code=version_conflict`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
 components:
   securitySchemes:
@@ -1006,3 +1562,183 @@ components:
           $ref: "#/components/schemas/AdminSecretField"
         trusted_proxies:
           $ref: "#/components/schemas/AdminStringsField"
+
+    AdminBan:
+      type: object
+      additionalProperties: false
+      required: [id, reason, expires_at, version, created_at, updated_at]
+      properties:
+        id:
+          type: string
+        identity:
+          type: string
+        ip_cidr:
+          type: string
+          description: Canonical IPv4/IPv6 CIDR for `admin`; masked string for `viewer` and `moderator`
+        reason:
+          type: string
+          maxLength: 512
+        expires_at:
+          type: ["string", "null"]
+          format: date-time
+          description: Expiry timestamp in UTC, or `null` for permanent bans
+        version:
+          type: integer
+          minimum: 1
+        created_by:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        disconnected_count:
+          type: integer
+          minimum: 0
+          description: Present on create responses when `disconnect_active=true`
+
+    AdminBanListResponse:
+      type: object
+      additionalProperties: false
+      required: [bans]
+      properties:
+        bans:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminBan"
+
+    AdminCreateBanRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        identity:
+          type: string
+          maxLength: 128
+        ip_cidr:
+          type: string
+          description: IPv4/IPv6 address or CIDR prefix (strictly parsed with `net/netip`; requires `admin` role)
+        reason:
+          type: string
+          maxLength: 512
+        expires_at:
+          type: ["string", "null"]
+          format: date-time
+          description: Optional UTC expiry timestamp (`null` or omitted = permanent)
+        disconnect_active:
+          type: boolean
+          description: When true, invokes the optional active-session disconnect hook if wired
+
+    AdminUpdateBanRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        identity:
+          type: string
+          maxLength: 128
+        ip_cidr:
+          type: string
+        reason:
+          type: string
+          maxLength: 512
+        expires_at:
+          type: ["string", "null"]
+          format: date-time
+          description: Set a UTC timestamp, or explicit `null` to clear expiry (make permanent)
+        version:
+          type: integer
+          minimum: 1
+          description: Optional expected version for optimistic concurrency control
+
+    AdminAllowlistMode:
+      type: string
+      enum: [off, enforce]
+
+    AdminAllowlistEntry:
+      type: object
+      additionalProperties: false
+      required: [identity, version, created_at, updated_at]
+      properties:
+        identity:
+          type: string
+          maxLength: 128
+        note:
+          type: string
+          maxLength: 512
+        version:
+          type: integer
+          minimum: 1
+        created_by:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    AdminAllowlistEntryResponse:
+      type: object
+      additionalProperties: false
+      required: [identity, version, created_at, updated_at, allowlist_version]
+      properties:
+        identity:
+          type: string
+          maxLength: 128
+        note:
+          type: string
+          maxLength: 512
+        version:
+          type: integer
+          minimum: 1
+        created_by:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        allowlist_version:
+          type: integer
+          minimum: 1
+
+    AdminAllowlistState:
+      type: object
+      additionalProperties: false
+      required: [mode, version, updated_at, entries]
+      properties:
+        mode:
+          $ref: "#/components/schemas/AdminAllowlistMode"
+        version:
+          type: integer
+          minimum: 1
+        updated_at:
+          type: string
+          format: date-time
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminAllowlistEntry"
+
+    AdminSetAllowlistModeRequest:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      properties:
+        mode:
+          $ref: "#/components/schemas/AdminAllowlistMode"
+        version:
+          type: integer
+          minimum: 1
+
+    AdminUpsertAllowlistEntryRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        note:
+          type: string
+          maxLength: 512
+        version:
+          type: integer
+          minimum: 1

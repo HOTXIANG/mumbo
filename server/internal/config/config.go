@@ -29,6 +29,8 @@ const (
 	DefaultTokenTTL = 2 * time.Hour
 	// DefaultDataPath is the default JSON file path for durable channel storage.
 	DefaultDataPath = "./data/channels.json"
+	// DefaultPolicyPath keeps policy storage in memory by default when empty.
+	DefaultPolicyPath = ""
 	// DefaultLiveKitRPCTimeout is the default HTTP timeout per LiveKit Twirp RPC call.
 	DefaultLiveKitRPCTimeout = 5 * time.Second
 	// DefaultLiveKitRPCMaxAttempts is the default maximum attempts per LiveKit Twirp RPC call.
@@ -63,6 +65,7 @@ type Config struct {
 	LiveKitRPCRetryBaseDelay time.Duration
 	LiveKitRPCRetryMaxDelay  time.Duration
 	DataPath                 string
+	PolicyPath               string
 	ServerName               string
 	ServerVersion            string
 	ProtocolVersion          string
@@ -123,6 +126,13 @@ func LoadFromEnv() (Config, error) {
 		sources["MUMBO_DATA_PATH"] = "env"
 	}
 
+	policyPath := DefaultPolicyPath
+	sources["MUMBO_POLICY_PATH"] = "default"
+	if raw, ok := os.LookupEnv("MUMBO_POLICY_PATH"); ok {
+		policyPath = strings.TrimSpace(raw)
+		sources["MUMBO_POLICY_PATH"] = "env"
+	}
+
 	adminListenAddr := DefaultAdminListenAddr
 	sources["MUMBO_ADMIN_LISTEN_ADDR"] = "default"
 	if raw, ok := os.LookupEnv("MUMBO_ADMIN_LISTEN_ADDR"); ok {
@@ -147,6 +157,7 @@ func LoadFromEnv() (Config, error) {
 		LiveKitRPCRetryBaseDelay: DefaultLiveKitRPCRetryBaseDelay,
 		LiveKitRPCRetryMaxDelay:  DefaultLiveKitRPCRetryMaxDelay,
 		DataPath:                 dataPath,
+		PolicyPath:               policyPath,
 		ServerName:               getStr("MUMBO_SERVER_NAME", DefaultServerName),
 		ServerVersion:            getStr("MUMBO_SERVER_VERSION", DefaultServerVersion),
 		ProtocolVersion:          DefaultProtocolVersion,

@@ -17,6 +17,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/mcp"
+	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
 )
 
@@ -40,6 +41,9 @@ type Server struct {
 	mcpPresence       *events.PresenceStore
 	mcpServer         *mcp.Server
 	admin             *adminauth.Service
+	policy            policy.Store
+	disconnectHook    DisconnectHook
+	policyAuditHook   PolicyAuditHook
 	sharedAdminRoutes bool
 	logger            *slog.Logger
 }
@@ -160,6 +164,9 @@ func NewHandlerWithOptions(
 	if s.mcpPresence == nil {
 		s.mcpPresence = events.NewPresenceStore()
 	}
+	if s.policy == nil {
+		s.policy = policy.NewMemoryStore()
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
@@ -197,6 +204,7 @@ func NewHandlerWithOptions(
 			}
 		}
 		s.registerAdminRoutes(mux)
+		s.registerAdminPolicyRoutes(mux)
 	}
 
 	return s.loggingMiddleware(mux)
@@ -206,33 +214,7 @@ func NewHandlerWithOptions(
 // routes (intended for MUMBO_ADMIN_LISTEN_ADDR). It returns nil when admin is not
 // explicitly enabled with a non-empty bootstrap token.
 func NewAdminHandler(cfg config.Config, svc *adminauth.Service, logger *slog.Logger) http.Handler {
-	if !cfg.AdminReady() {
-		return nil
-	}
-	if logger == nil {
-		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
-	}
-	if svc == nil {
-		var err error
-		svc, err = adminauth.NewService(adminauth.Options{
-			BootstrapToken: cfg.AdminBootstrapToken,
-			TrustedProxies: cfg.TrustedProxies,
-			CookiePath:     adminauth.DefaultCookiePath,
-			CookieSecure:   cfg.AdminCookieSecure,
-		})
-		if err != nil {
-			logger.Warn("admin listener disabled due to invalid admin auth configuration")
-			return nil
-		}
-	}
-	s := &Server{
-		cfg:    cfg,
-		admin:  svc,
-		logger: logger,
-	}
-	mux := http.NewServeMux()
-	s.registerAdminRoutes(mux)
-	return s.loggingMiddleware(mux)
+	return NewAdminHandlerWithOptions(cfg, svc, logger)
 }
 
 type healthResponse struct {
@@ -447,6 +429,10 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	}
 	if utf8.RuneCountInString(req.Metadata) > maxMetadataLength {
 		writeError(w, http.StatusBadRequest, "invalid_metadata", "metadata exceeds maximum length")
+		return
+	}
+
+	if !s.enforceTokenAccessPolicy(w, r, ch.ID, identity) {
 		return
 	}
 

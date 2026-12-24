@@ -20,6 +20,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/mcp"
+	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
 )
 
@@ -80,6 +81,18 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	eventLog := events.NewLog(events.DefaultLogCapacity)
 	mcpPresence := events.NewPresenceStore()
 
+	var policyStore policy.Store
+	if cfg.PolicyPath != "" {
+		policyStore, err = policy.NewFileStore(cfg.PolicyPath)
+		if err != nil {
+			return err
+		}
+		logger.Info("policy persistence enabled", "policy_path", cfg.PolicyPath)
+	} else {
+		policyStore = policy.NewMemoryStore()
+		logger.Info("policy persistence disabled; using in-memory store")
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -131,6 +144,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		api.WithPresenceTracker(tracker),
 		api.WithEventLog(eventLog),
 		api.WithPresenceStore(mcpPresence),
+		api.WithPolicyStore(policyStore),
 		api.WithSharedAdminRoutes(!useDedicatedAdmin),
 	}
 	if adminSvc != nil {
@@ -156,7 +170,13 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 
 	var adminSrv *http.Server
 	if useDedicatedAdmin {
-		adminHandler := api.NewAdminHandler(cfg, adminSvc, logger)
+		adminHandler := api.NewAdminHandlerWithOptions(
+			cfg,
+			adminSvc,
+			logger,
+			api.WithEventLog(eventLog),
+			api.WithPolicyStore(policyStore),
+		)
 		if adminHandler != nil {
 			adminSrv = &http.Server{
 				Addr:              cfg.AdminListenAddr,
