@@ -1030,4 +1030,199 @@ final class AudioLifecycleControllerTests: XCTestCase {
         )
         XCTAssertTrue(unchanged.isEmpty)
     }
+
+    // MARK: - Issue #298: Gain + Soft Limiter, Silence Hold Bounds, Continuous Mode & Onboarding Handoff
+
+    func testInStreamAudioGateMicGainAndSoftLimiter() {
+        let gate = MumboInStreamAudioGate(mode: .continuous, blankingSeconds: 0.0)
+        gate.setInputGain(2.0) // 200%
+
+        // Quiet signal doubles cleanly within knee
+        withBuffer(frames: 4, fill: 0.25) { base, ptrs in
+            XCTAssertTrue(gate.processInPlace(channels: base, channelCount: 1, frameCount: 4, sampleRateHz: 48_000))
+            XCTAssertEqual(ptrs[0][0], 0.5, accuracy: 1e-6)
+        }
+
+        // Loud signal at 200% is softly limited strictly below 1.0 without NaN/Inf
+        withBuffer(frames: 4, fill: 0.9) { base, ptrs in
+            XCTAssertTrue(gate.processInPlace(channels: base, channelCount: 1, frameCount: 4, sampleRateHz: 48_000))
+            XCTAssertTrue(ptrs[0][0].isFinite)
+            XCTAssertGreaterThan(ptrs[0][0], 0.9)
+            XCTAssertLessThanOrEqual(ptrs[0][0], 1.0)
+            XCTAssertLessThanOrEqual(gate.meterSnapshot().outputPeak, 1.0)
+        }
+
+        // LiveKit Int16-scaled Float32 buffer preserves scale while soft-limiting peaks
+        let scale: Float = 1.0 / 32_768.0
+        withBuffer(frames: 4, fill: 28_000.0) { base, ptrs in
+            XCTAssertTrue(gate.processInPlace(channels: base, channelCount: 1, frameCount: 4, sampleRateHz: 48_000, sampleScale: scale))
+            XCTAssertTrue(ptrs[0][0].isFinite)
+            XCTAssertGreaterThan(ptrs[0][0], 29_491.0) // > 0.9 full-scale
+            XCTAssertLessThanOrEqual(ptrs[0][0], 32_768.0)
+        }
+
+        // 0% gain produces silence
+        gate.setInputGain(0.0)
+        withBuffer(frames: 4, fill: 0.7) { base, ptrs in
+            XCTAssertTrue(gate.processInPlace(channels: base, channelCount: 1, frameCount: 4, sampleRateHz: 48_000))
+            XCTAssertEqual(ptrs[0][0], 0.0)
+            XCTAssertEqual(gate.meterSnapshot().rawInputPeak, 0.0)
+        }
+
+        // Out-of-range gain clamps cleanly
+        gate.setInputGain(5.0)
+        XCTAssertEqual(gate.inputGain, 2.0)
+        gate.setInputGain(-1.0)
+        XCTAssertEqual(gate.inputGain, 0.0)
+        gate.setInputGain(.nan)
+        XCTAssertEqual(gate.inputGain, 1.0)
+    }
+
+    func testInStreamAudioGateSilenceHold0msAnd300msBoundaries() {
+        // 0ms hold closes immediately on drop below lower threshold
+        let zeroHoldGate = MumboInStreamAudioGate(
+            mode: .vad,
+            vadConfiguration: MumboVADConfiguration(
+                lowerThreshold: 0.10,
+                upperThreshold: 0.25,
+                holdDurationSeconds: 0.0,
+                minAttackSamples: 1
+            ),
+            blankingSeconds: 0.0
+        )
+        withBuffer(frames: 480, fill: 0.4) { base, _ in
+            XCTAssertTrue(zeroHoldGate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000))
+        }
+        withBuffer(frames: 480, fill: 0.05) { base, ptrs in
+            XCTAssertFalse(zeroHoldGate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000))
+            XCTAssertEqual(ptrs[0][0], 0.0)
+        }
+
+        // 300ms hold @ 48kHz = 14_400 frames = 30 buffers of 480 frames
+        let maxHoldGate = MumboInStreamAudioGate(
+            mode: .vad,
+            vadConfiguration: MumboVADConfiguration(
+                lowerThreshold: 0.10,
+                upperThreshold: 0.25,
+                holdDurationSeconds: 0.30,
+                minAttackSamples: 1
+            ),
+            blankingSeconds: 0.0
+        )
+        withBuffer(frames: 480, fill: 0.4) { base, _ in
+            XCTAssertTrue(maxHoldGate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000))
+        }
+        for frame in 0..<29 {
+            withBuffer(frames: 480, fill: 0.05) { base, _ in
+                XCTAssertTrue(
+                    maxHoldGate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000),
+                    "Expected gate open during hold buffer \(frame)"
+                )
+            }
+        }
+        withBuffer(frames: 480, fill: 0.05) { base, ptrs in
+            XCTAssertFalse(maxHoldGate.processInPlace(channels: base, channelCount: 1, frameCount: 480, sampleRateHz: 48_000))
+            XCTAssertEqual(ptrs[0][0], 0.0)
+        }
+    }
+
+    @MainActor
+    func testVADOnboardingHandoffColdWelcomeAndPreferencesSync() throws {
+        let suiteName = "com.mumbo.vad298.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let driver = RecordingAudioSessionDriver()
+        let coordinator = MumboAudioSessionCoordinator(driver: driver)
+        let transport = MockVoiceTransport()
+        let prefs = MumboPreferencesStore(userDefaults: defaults)
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            audioSessionCoordinator: coordinator,
+            userDefaults: defaults,
+            preferences: prefs
+        )
+
+        // Cold start on Welcome screen must never activate the microphone
+        XCTAssertEqual(coordinator.currentMode, .idleAmbient)
+        XCTAssertTrue(driver.actions.isEmpty)
+        XCTAssertEqual(transport.microphoneCaptureActivatedCount, 0)
+
+        // Preferences sync continuous mode, silence hold, mic gain, and sidetone
+        prefs.transmitMode = .continuous
+        prefs.vadSilenceHoldMs = 240
+        prefs.inputMicGainPercent = 165.0
+        prefs.sidetoneEnabled = true
+        prefs.sidetoneVolumePercent = 70.0
+        prefs.hasCompletedVADOnboarding = true
+
+        XCTAssertEqual(store.transmitMode, .continuous)
+        XCTAssertEqual(transport.lastTransmitMode, .continuous)
+        XCTAssertEqual(transport.lastVADConfiguration.holdDurationSeconds, 0.24, accuracy: 1e-6)
+        XCTAssertEqual(transport.lastInputMicGain, 1.65, accuracy: 1e-5)
+
+        // Reload from UserDefaults verifies persistence & clamping
+        let reloaded = MumboPreferencesStore(userDefaults: defaults)
+        XCTAssertEqual(reloaded.transmitMode, .continuous)
+        XCTAssertEqual(reloaded.vadSilenceHoldMs, 240)
+        XCTAssertEqual(reloaded.inputMicGainPercent, 165.0, accuracy: 1e-6)
+        XCTAssertTrue(reloaded.sidetoneEnabled)
+        XCTAssertEqual(reloaded.sidetoneVolumePercent, 70.0, accuracy: 1e-6)
+        XCTAssertTrue(reloaded.hasCompletedVADOnboarding)
+
+        reloaded.vadSilenceHoldMs = 999
+        reloaded.inputMicGainPercent = 500.0
+        reloaded.sidetoneVolumePercent = -20.0
+        XCTAssertEqual(reloaded.vadSilenceHoldMs, 300)
+        XCTAssertEqual(reloaded.inputMicGainPercent, 200.0)
+        XCTAssertEqual(reloaded.sidetoneVolumePercent, 0.0)
+
+        // Seamless 5s preserve-token handoff: inputSettings -> vadOnboarding -> dismiss
+        try store.acquireAudioLease(.inputSettings)
+        XCTAssertEqual(driver.actions, ["startLocalMonitor"])
+
+        let token = store.beginVADOnboardingHandoff(timeoutSeconds: 5.0)
+        store.releaseAudioLease(.inputSettings)
+        XCTAssertEqual(coordinator.currentMode, .localMonitor)
+        XCTAssertEqual(driver.actions, ["startLocalMonitor"]) // no stop/start glitch
+
+        try store.enterVADOnboarding(preserveToken: token)
+        XCTAssertEqual(coordinator.currentMode, .localMonitor)
+        XCTAssertEqual(driver.actions, ["startLocalMonitor"])
+
+        store.exitVADOnboarding()
+        XCTAssertEqual(coordinator.currentMode, .idleAmbient)
+        XCTAssertEqual(driver.actions, ["startLocalMonitor", "stopLocalMonitor", "deactivateToAmbient"])
+
+        // Permission-denied path cancels unconsumed token cleanly
+        driver.permissionStatus = .denied
+        let deniedToken = store.beginVADOnboardingHandoff(timeoutSeconds: 5.0)
+        XCTAssertThrowsError(try store.enterVADOnboarding(preserveToken: deniedToken)) { error in
+            XCTAssertEqual(error as? MumboAudioSessionError, .microphonePermissionDenied)
+        }
+        store.exitVADOnboarding(unconsumedToken: deniedToken)
+        XCTAssertEqual(coordinator.currentMode, .idleAmbient)
+    }
+
+    func testVADOnboardingHandoffTimeoutAutoReleases() {
+        let driver = RecordingAudioSessionDriver()
+        let coordinator = MumboAudioSessionCoordinator(driver: driver)
+
+        try? coordinator.acquire(.inputSettings)
+        XCTAssertEqual(coordinator.currentMode, .localMonitor)
+
+        _ = coordinator.beginVADOnboardingHandoff(timeoutSeconds: 0.05)
+        coordinator.release(.inputSettings)
+        XCTAssertEqual(coordinator.currentMode, .localMonitor)
+
+        let exp = expectation(description: "preserve token auto-releases on timeout")
+        coordinator.setModeChangeHandler { mode in
+            if mode == .idleAmbient {
+                exp.fulfill()
+            }
+        }
+        wait(for: [exp], timeout: 2.0)
+        XCTAssertEqual(coordinator.currentMode, .idleAmbient)
+        XCTAssertEqual(driver.actions, ["startLocalMonitor", "stopLocalMonitor", "deactivateToAmbient"])
+    }
 }

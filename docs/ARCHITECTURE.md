@@ -91,6 +91,8 @@ See [`architecture/neomumble-ui-migration.md`](architecture/neomumble-ui-migrati
 | Linux | `clients/linux/` | Rust + GTK4 / libadwaita | LiveKit Rust SDK | `core/mumbo-core` |
 | Web (optional) | `clients/web/` | TypeScript | LiveKit JS SDK | Generated/typed OpenAPI + MCP client |
 
+See [`architecture/cross-platform-parity-and-livekit-fork.md`](architecture/cross-platform-parity-and-livekit-fork.md) for the complete cross-platform capability parity matrix, OS-level exemption checklist, lean `core/` ownership boundary (`#32-D1=A`), and `HOTXIANG/livekit` sync/fork-change governance policy.
+
 ---
 
 ## 7. OSS LiveKit Compatibility: Fast Channel Switch & Cross-Channel Boundary

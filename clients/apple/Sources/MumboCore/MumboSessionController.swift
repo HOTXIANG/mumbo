@@ -57,6 +57,7 @@ public final class MumboSessionController {
     public var onNotice: ((String, MumboToastType, Bool) -> Void)?
     public private(set) var transmitMode: String = "vad"
     public private(set) var isTransmitting: Bool = false
+    public private(set) var loopbackStatus: MumboLoopbackStatus = .off
     public private(set) var chatMessages: [[String: JSONValue]] = []
     public private(set) var participantAudio: [String: [String: JSONValue]] = [:]
     public private(set) var inputDevices: [[String: JSONValue]] = [
@@ -89,6 +90,7 @@ public final class MumboSessionController {
     private let isoFormatter: ISO8601DateFormatter
     private weak var boundStore: MumboSessionStore?
     private var storeBinding: AnyCancellable?
+    private var loopbackBinding: AnyCancellable?
 
     public init(
         platform: String = "apple",
@@ -209,12 +211,53 @@ public final class MumboSessionController {
                 identity: bookmark?.identity
             )
         }
+        updateLoopbackStatus(store.loopbackStatus)
+        loopbackBinding = Publishers.MergeMany([
+            store.$loopbackMode.map { _ in () }.eraseToAnyPublisher(),
+            store.$isLoopbackActive.map { _ in () }.eraseToAnyPublisher(),
+            store.$loopbackGain.map { _ in () }.eraseToAnyPublisher(),
+            store.$activeLoopbackSessionID.map { _ in () }.eraseToAnyPublisher(),
+            store.$loopbackAudioLevel.map { _ in () }.eraseToAnyPublisher(),
+            store.$loopbackTelemetry.map { _ in () }.eraseToAnyPublisher(),
+            store.$loopbackError.map { _ in () }.eraseToAnyPublisher(),
+            store.$isChannelUplinkPausedForLoopback.map { _ in () }.eraseToAnyPublisher(),
+            store.$isDeafened.map { _ in () }.eraseToAnyPublisher(),
+            store.$isServerDeafened.map { _ in () }.eraseToAnyPublisher()
+        ])
+        .sink { [weak self, weak store] in
+            guard let self, let store else { return }
+            self.updateLoopbackStatus(store.loopbackStatus)
+        }
     }
 
     public func unbindStore() {
         storeBinding?.cancel()
         storeBinding = nil
+        loopbackBinding?.cancel()
+        loopbackBinding = nil
         boundStore = nil
+    }
+
+    /// Updates read-only loopback status exposed through MCP snapshots and emits a redacted
+    /// debug event when mode, active flag, or session ID changes.
+    public func updateLoopbackStatus(_ status: MumboLoopbackStatus) {
+        let previous = loopbackStatus
+        loopbackStatus = status
+        if previous.mode != status.mode
+            || previous.isActive != status.isActive
+            || previous.activeSessionID != status.activeSessionID {
+            recordEvent(
+                type: "loopback_state_changed",
+                summary: "\(status.mode.rawValue) (active=\(status.isActive))",
+                data: [
+                    "mode": .string(status.mode.rawValue),
+                    "is_active": .bool(status.isActive),
+                    "is_uplink_paused": .bool(status.isUplinkPaused),
+                    "is_output_muted": .bool(status.isOutputMuted),
+                    "active_session_id": status.activeSessionID.map(JSONValue.string) ?? .null
+                ]
+            )
+        }
     }
 
     public func syncFromStore(
@@ -1317,7 +1360,8 @@ public final class MumboSessionController {
             "output_devices": .array(outputDevices.map(JSONValue.object)),
             "selected_input_device_id": selectedInputDeviceID.map(JSONValue.string) ?? .null,
             "selected_output_device_id": selectedOutputDeviceID.map(JSONValue.string) ?? .null,
-            "participant_audio": .object(participantAudio.mapValues(JSONValue.object))
+            "participant_audio": .object(participantAudio.mapValues(JSONValue.object)),
+            "loopback": loopbackStatus.jsonValue()
         ])
     }
 
@@ -1337,6 +1381,7 @@ public final class MumboSessionController {
             "is_deafened": .bool(isDeafened),
             "transmit_mode": .string(transmitMode),
             "is_transmitting": .bool(isTransmitting),
+            "loopback": loopbackStatus.jsonValue(),
             "channel_count": .int(channels.count),
             "participant_count": .int(participants.count),
             "chat_count": .int(chatMessages.count),

@@ -18,6 +18,7 @@ public struct PreferencesView: View {
     @ObservedObject var rackManager: AudioPluginRackManager
 
     @State private var showingMixer = false
+    @State private var pendingVADToken: MumboAudioPreserveToken?
 
     public init(
         store: MumboSessionStore,
@@ -44,11 +45,25 @@ public struct PreferencesView: View {
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
         #if os(macOS)
-        .frame(minWidth: 500, minHeight: 420)
+        .frame(minWidth: 520, minHeight: 540)
         #endif
         .sheet(isPresented: $showingMixer) {
             AudioPluginMixerView(rackManager: rackManager, store: store)
         }
+        .sheet(item: $pendingVADToken) { token in
+            VADOnboardingView(
+                store: store,
+                preferences: preferences,
+                preserveToken: token
+            )
+        }
+    }
+
+    private var silenceHoldBinding: Binding<Double> {
+        Binding(
+            get: { Double(preferences.vadSilenceHoldMs) },
+            set: { preferences.vadSilenceHoldMs = MumboVADConfiguration.snapSilenceHoldMs(Int($0.rounded())) }
+        )
     }
 
     private var audioTab: some View {
@@ -61,12 +76,36 @@ public struct PreferencesView: View {
                     height: 20
                 )
                 HStack {
+                    Text("Input Mic Gain")
+                        .font(.caption)
+                    Slider(
+                        value: $preferences.inputMicGainPercent,
+                        in: MumboMicGainLimiter.minPercent...MumboMicGainLimiter.maxPercent,
+                        step: 5
+                    )
+                    Text("\(Int(preferences.inputMicGainPercent.rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .frame(width: 44, alignment: .trailing)
+                    if abs(preferences.inputMicGainPercent - 100.0) > 0.5 {
+                        Button("100%") {
+                            preferences.inputMicGainPercent = 100.0
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption2)
+                    }
+                }
+                if preferences.inputMicGainPercent > 100.0 {
+                    Text("Soft-knee limiter protects output above 90% peak when mic gain exceeds 100%.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                HStack {
                     Text("Silence Below")
                         .font(.caption)
-                    Slider(value: $preferences.vadLowerThreshold, in: 0.0...0.8)
+                    Slider(value: $preferences.vadLowerThreshold, in: 0.0...0.95)
                     Text("\(Int((preferences.vadLowerThreshold * 100).rounded()))%")
                         .font(.caption.monospacedDigit())
-                        .frame(width: 36, alignment: .trailing)
+                        .frame(width: 40, alignment: .trailing)
                 }
                 HStack {
                     Text("Speech Above")
@@ -74,7 +113,25 @@ public struct PreferencesView: View {
                     Slider(value: $preferences.vadUpperThreshold, in: 0.05...1.0)
                     Text("\(Int((preferences.vadUpperThreshold * 100).rounded()))%")
                         .font(.caption.monospacedDigit())
-                        .frame(width: 36, alignment: .trailing)
+                        .frame(width: 40, alignment: .trailing)
+                }
+                HStack {
+                    Text("Silence Hold")
+                        .font(.caption)
+                    Slider(
+                        value: silenceHoldBinding,
+                        in: Double(MumboVADConfiguration.silenceHoldRangeMs.lowerBound)...Double(MumboVADConfiguration.silenceHoldRangeMs.upperBound),
+                        step: Double(MumboVADConfiguration.silenceHoldStepMs)
+                    )
+                    Text("\(preferences.vadSilenceHoldMs) ms")
+                        .font(.caption.monospacedDigit())
+                        .frame(width: 50, alignment: .trailing)
+                }
+                Button {
+                    InteractionFeedback.action()
+                    pendingVADToken = store.beginVADOnboardingHandoff()
+                } label: {
+                    Label("Show VAD Tutorial Again", systemImage: "waveform.badge.mic")
                 }
             }
 
@@ -82,10 +139,13 @@ public struct PreferencesView: View {
                 Picker("Mode", selection: $preferences.transmitMode) {
                     Text("Voice Activity").tag(MumboTransmitMode.vad)
                     Text("Push to Talk").tag(MumboTransmitMode.ptt)
+                    Text("Continuous").tag(MumboTransmitMode.continuous)
                 }
                 .pickerStyle(.segmented)
                 .onChange(of: preferences.transmitMode) { _, mode in
-                    store.transmitMode = mode
+                    if store.transmitMode != mode {
+                        store.transmitMode = mode
+                    }
                 }
 
                 if preferences.transmitMode == .ptt {
@@ -105,6 +165,10 @@ public struct PreferencesView: View {
                         .onChange(of: preferences.showPTTButton) { _, show in
                             store.showPTTButton = show
                         }
+                } else if preferences.transmitMode == .continuous {
+                    Text("Continuous mode transmits whenever you are unmuted and not deafened.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -142,8 +206,29 @@ public struct PreferencesView: View {
                 #endif
             }
 
+            Section("Sidetone") {
+                Toggle("Enable Sidetone", isOn: $preferences.sidetoneEnabled)
+                if preferences.sidetoneEnabled {
+                    HStack {
+                        Text("Sidetone Volume")
+                            .font(.caption)
+                        Slider(value: $preferences.sidetoneVolumePercent, in: 0.0...100.0, step: 5.0)
+                        Text("\(Int(preferences.sidetoneVolumePercent.rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .frame(width: 40, alignment: .trailing)
+                    }
+                }
+                Text("Preference is persisted for your local monitor level. Audible AU sidetone DSP bus routing is scheduled separately.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Voice Processing") {
                 Toggle("Echo Cancellation / Noise Suppression", isOn: $preferences.voiceProcessingEnabled)
+            }
+
+            Section("Audio Loopback Test") {
+                AudioLoopbackSectionView(store: store, preferences: preferences)
             }
         }
         #if os(macOS)

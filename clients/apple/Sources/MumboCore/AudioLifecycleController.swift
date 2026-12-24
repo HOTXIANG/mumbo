@@ -127,6 +127,7 @@ public enum MumboInStreamTransmitMode: UInt32, CaseIterable, Codable, Sendable {
         switch transmitMode {
         case .vad: self = .vad
         case .ptt: self = .ptt
+        case .continuous: self = .continuous
         }
     }
 }
@@ -209,6 +210,7 @@ public final class MumboInStreamAudioGate: @unchecked Sendable {
     private let selfMuted = MumboAtomicU32(0)
     private let deafened = MumboAtomicU32(0)
     private let pttActive = MumboAtomicU32(0)
+    private let inputGainBits = MumboAtomicU32(Float(1.0).bitPattern)
     private let lowerThresholdBits: MumboAtomicU32
     private let upperThresholdBits: MumboAtomicU32
     private let holdDurationMs: MumboAtomicU32
@@ -278,6 +280,17 @@ public final class MumboInStreamAudioGate: @unchecked Sendable {
         pttActive.storeRelease(active ? 1 : 0)
     }
 
+    /// Sets the `0–200%` input microphone gain (`0.0...2.0`), applied with soft-knee limiting.
+    public func setInputGain(_ gain: Float) {
+        let clamped = MumboMicGainLimiter.sanitizeGain(gain)
+        inputGainBits.storeRelease(clamped.bitPattern)
+    }
+
+    /// Current sanitized input microphone gain (`0.0...2.0`).
+    public var inputGain: Float {
+        MumboMicGainLimiter.sanitizeGain(Float(bitPattern: inputGainBits.loadRelaxed()))
+    }
+
     public func updateVADConfiguration(_ configuration: MumboVADConfiguration) {
         let clamped = configuration.clampedForInStreamGating()
         lowerThresholdBits.storeRelaxed(clamped.lowerThreshold.bitPattern)
@@ -345,6 +358,9 @@ public final class MumboInStreamAudioGate: @unchecked Sendable {
         let safeRate = UInt64(max(1, sampleRateHz))
         let safeScale: Float = (sampleScale.isFinite && sampleScale > 0) ? sampleScale : 0.0
         let frameCountU64 = UInt64(frameCount)
+        let rawGain = Float(bitPattern: inputGainBits.loadAcquire())
+        let safeGain: Float = rawGain.isFinite ? min(max(MumboMicGainLimiter.minGain, rawGain), MumboMicGainLimiter.maxGain) : 0.0
+        let invScale: Float = safeScale > 0 ? (1.0 / safeScale) : 0.0
 
         // Detect mode switch generation bump and start brief blanking window to prevent jumps.
         let currentGen = configGeneration.loadAcquire()
@@ -362,9 +378,10 @@ public final class MumboInStreamAudioGate: @unchecked Sendable {
             }
         }
 
-        // Single-pass level computation and NaN/±Infinity sanitization.
+        // Single-pass gain + soft-limiter, NaN/±Infinity sanitization, and level computation.
         var sumSquares: Double = 0.0
         var peak: Float = 0.0
+        let needsGainOrLimit = (safeGain != 1.0)
         for ch in 0..<channelCount {
             let buf = channels[ch]
             for i in 0..<frameCount {
@@ -373,15 +390,15 @@ public final class MumboInStreamAudioGate: @unchecked Sendable {
                     buf[i] = 0.0
                     continue
                 }
-                var normalized = raw * safeScale
-                if normalized > 1.0 {
-                    normalized = 1.0
-                } else if normalized < -1.0 {
-                    normalized = -1.0
+                let normalized = raw * safeScale
+                let limited = MumboMicGainLimiter.apply(normalizedSample: normalized, gain: safeGain)
+                if needsGainOrLimit || abs(normalized) > MumboMicGainLimiter.knee {
+                    let outSample = limited * invScale
+                    buf[i] = outSample.isFinite ? outSample : 0.0
                 }
-                let absVal = abs(normalized)
+                let absVal = abs(limited)
                 if absVal > peak { peak = absVal }
-                sumSquares += Double(normalized * normalized)
+                sumSquares += Double(limited * limited)
             }
         }
         let totalSamples = Double(channelCount * frameCount)
@@ -964,6 +981,34 @@ public final class MumboAudioSessionCoordinator: @unchecked Sendable {
         if let notification {
             notification.handler?(notification.mode)
         }
+    }
+
+    // MARK: - VAD Onboarding Wizard Handoff Helpers
+
+    /// Begins a `5s` preserve-token handoff from `.inputSettings` to `.vadOnboarding`
+    /// so the local microphone monitor stays warm without stop/start glitching.
+    public func beginVADOnboardingHandoff(
+        timeoutSeconds: TimeInterval = defaultPreserveTimeoutSeconds
+    ) -> MumboAudioPreserveToken {
+        beginPreserveHandoff(
+            from: .inputSettings,
+            to: .vadOnboarding,
+            timeoutSeconds: timeoutSeconds
+        )
+    }
+
+    /// Acquires `.vadOnboarding`, consuming an optional preserve token issued from `.inputSettings`.
+    public func enterVADOnboarding(preserveToken: MumboAudioPreserveToken? = nil) throws {
+        try acquire(.vadOnboarding, preserveToken: preserveToken)
+    }
+
+    /// Releases `.vadOnboarding` and cancels any unconsumed preserve token so the microphone
+    /// cleanly deactivates to `.idleAmbient` when no other lease remains.
+    public func exitVADOnboarding(unconsumedToken: MumboAudioPreserveToken? = nil) {
+        if let token = unconsumedToken {
+            cancelPreserveHandoff(token)
+        }
+        release(.vadOnboarding)
     }
 
     private func cancelExpiryLocked(for tokenID: UUID) {

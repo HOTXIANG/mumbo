@@ -366,3 +366,93 @@ func TestAncestorsAndDescendantIDs(t *testing.T) {
 		t.Fatalf("expected ErrNotFound for missing descendants, got %v", err)
 	}
 }
+
+func TestTemporaryLeafHelpersAndDeleteIfTemporaryLeaf(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "channels.json")
+	pers, err := NewJSONFilePersistence(path)
+	if err != nil {
+		t.Fatalf("NewJSONFilePersistence: %v", err)
+	}
+	store, err := NewPersistentStore(pers)
+	if err != nil {
+		t.Fatalf("NewPersistentStore: %v", err)
+	}
+
+	perm, err := store.Create(CreateRequest{Name: "Permanent"})
+	if err != nil {
+		t.Fatalf("create permanent: %v", err)
+	}
+	tempParent, err := store.Create(CreateRequest{Name: "TempParent", Temporary: true})
+	if err != nil {
+		t.Fatalf("create tempParent: %v", err)
+	}
+	tempChild, err := store.Create(CreateRequest{ParentID: tempParent.ID, Name: "TempChild", Temporary: true})
+	if err != nil {
+		t.Fatalf("create tempChild: %v", err)
+	}
+	tempLeaf, err := store.Create(CreateRequest{Name: "TempLeaf", Temporary: true})
+	if err != nil {
+		t.Fatalf("create tempLeaf: %v", err)
+	}
+
+	if store.IsTemporaryLeaf(RootChannelID) {
+		t.Fatal("root must never be a temporary leaf")
+	}
+	if store.IsTemporaryLeaf(perm.ID) {
+		t.Fatal("permanent channel must never be a temporary leaf")
+	}
+	if store.IsTemporaryLeaf(tempParent.ID) {
+		t.Fatal("temporary channel with children must not be a temporary leaf")
+	}
+	if !store.IsTemporaryLeaf(tempChild.ID) || !store.IsTemporaryLeaf(tempLeaf.ID) {
+		t.Fatal("expected tempChild and tempLeaf to be temporary leaves")
+	}
+
+	leaves := store.TemporaryLeafChannels()
+	if len(leaves) != 2 {
+		t.Fatalf("expected 2 temporary leaves, got %d (%+v)", len(leaves), leaves)
+	}
+
+	var deletedEvents []ChangeEvent
+	store.AddChangeListener(func(ev ChangeEvent) {
+		if ev.Type == EventDeleted {
+			deletedEvents = append(deletedEvents, ev)
+		}
+	})
+
+	if _, err := store.DeleteIfTemporaryLeaf(RootChannelID); !errors.Is(err, ErrRootProtected) {
+		t.Fatalf("expected ErrRootProtected, got %v", err)
+	}
+	if _, err := store.DeleteIfTemporaryLeaf(perm.ID); !errors.Is(err, ErrNotTemporary) {
+		t.Fatalf("expected ErrNotTemporary, got %v", err)
+	}
+	if _, err := store.DeleteIfTemporaryLeaf(tempParent.ID); !errors.Is(err, ErrHasChildren) {
+		t.Fatalf("expected ErrHasChildren, got %v", err)
+	}
+	if _, err := store.DeleteIfTemporaryLeaf("missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+
+	deleted, err := store.DeleteIfTemporaryLeaf(tempChild.ID)
+	if err != nil {
+		t.Fatalf("DeleteIfTemporaryLeaf(tempChild): %v", err)
+	}
+	if deleted.ID != tempChild.ID {
+		t.Fatalf("unexpected deleted channel: %+v", deleted)
+	}
+	if !store.IsTemporaryLeaf(tempParent.ID) {
+		t.Fatal("tempParent should become eligible once its only child is removed")
+	}
+	if len(deletedEvents) != 1 || deletedEvents[0].ChannelID != tempChild.ID {
+		t.Fatalf("expected 1 EventDeleted for %q, got %+v", tempChild.ID, deletedEvents)
+	}
+
+	// Verify deletion persisted to disk.
+	reloaded, err := NewPersistentStore(pers)
+	if err != nil {
+		t.Fatalf("reload store: %v", err)
+	}
+	if _, err := reloaded.Get(tempChild.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected tempChild deleted after reload, got %v", err)
+	}
+}

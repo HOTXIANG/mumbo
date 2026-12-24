@@ -216,6 +216,12 @@ public protocol VoiceTransport: AnyObject {
     var screenShareCaptureBackend: ScreenShareCaptureBackend? { get }
     var remoteVideoTracks: [RemoteVideoTrackInfo] { get }
     var currentMediaQoS: MediaQoSSnapshot? { get }
+    var loopbackMode: MumboLoopbackMode { get }
+    var loopbackGain: Double { get }
+    var isLoopbackActive: Bool { get }
+    var loopbackAudioLevel: Float { get }
+    var loopbackTelemetry: MumboLoopbackTelemetry? { get }
+    var onLoopbackTelemetryUpdate: ((MumboLoopbackTelemetry?) -> Void)? { get set }
     var e2eeState: MumboE2EEState { get }
     var e2eeConfiguration: MumboE2EEConfiguration { get }
     var e2eeKeyIndex: Int32 { get }
@@ -249,6 +255,7 @@ public protocol VoiceTransport: AnyObject {
     func setPushToTalkActive(_ active: Bool) async
     func setTransmitMode(_ mode: MumboTransmitMode)
     func setVADConfiguration(_ configuration: MumboVADConfiguration)
+    func setInputMicGain(_ gain: Float)
     func setChannelMediaACL(_ acl: ChannelMediaACL)
     func setScreenShareEnabled(_ enabled: Bool, includeAppAudio: Bool) async throws
     func setCameraEnabled(_ enabled: Bool) async throws
@@ -289,9 +296,34 @@ public protocol VoiceTransport: AnyObject {
     ) async throws -> String
     func fetchConnectionStats() async -> MumboConnectionStats?
     func fetchMediaQoS() async -> MediaQoSSnapshot?
+    func startLocalLoopback(gain: Double, deafened: Bool) async throws
+    func startServerLoopback(session: LoopbackSessionResponse, gain: Double, deafened: Bool) async throws
+    func stopLoopback() async
+    func setLoopbackGain(_ gain: Double)
+    func setLoopbackOutputMuted(_ muted: Bool)
+    func setChannelUplinkPaused(_ paused: Bool) async
+    func fetchLoopbackTelemetry() async -> MumboLoopbackTelemetry?
 }
 
 public extension VoiceTransport {
+    var loopbackMode: MumboLoopbackMode { .off }
+    var loopbackGain: Double { MumboLoopbackDefaults.defaultGain }
+    var isLoopbackActive: Bool { false }
+    var loopbackAudioLevel: Float { 0.0 }
+    var loopbackTelemetry: MumboLoopbackTelemetry? { nil }
+    var onLoopbackTelemetryUpdate: ((MumboLoopbackTelemetry?) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    func startLocalLoopback(gain: Double, deafened: Bool) async throws {}
+    func startServerLoopback(session: LoopbackSessionResponse, gain: Double, deafened: Bool) async throws {}
+    func stopLoopback() async {}
+    func setLoopbackGain(_ gain: Double) {}
+    func setLoopbackOutputMuted(_ muted: Bool) {}
+    func setChannelUplinkPaused(_ paused: Bool) async {}
+    func fetchLoopbackTelemetry() async -> MumboLoopbackTelemetry? { loopbackTelemetry }
+
     var isServerMuted: Bool { false }
     var isServerDeafened: Bool { false }
 
@@ -302,6 +334,8 @@ public extension VoiceTransport {
     func setTransmitMode(_ mode: MumboTransmitMode) {}
 
     func setVADConfiguration(_ configuration: MumboVADConfiguration) {}
+
+    func setInputMicGain(_ gain: Float) {}
 
     func setPrioritySpeakerDuckingConfig(_ config: PrioritySpeakerDuckingConfig) {}
 
@@ -408,6 +442,32 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var isScreenShareEnabled: Bool = false
     public private(set) var isCameraEnabled: Bool = false
     public private(set) var isRecording: Bool = false
+    public private(set) var loopbackMode: MumboLoopbackMode = .off {
+        didSet { onStateChange?() }
+    }
+    public private(set) var loopbackGain: Double = MumboLoopbackDefaults.defaultGain
+    public private(set) var isLoopbackActive: Bool = false {
+        didSet { onStateChange?() }
+    }
+    public private(set) var isLoopbackOutputMuted: Bool = false
+    public private(set) var isChannelUplinkPaused: Bool = false
+    public var loopbackAudioLevel: Float = 0.0 {
+        didSet { onStateChange?() }
+    }
+    public private(set) var loopbackTelemetry: MumboLoopbackTelemetry? {
+        didSet {
+            onLoopbackTelemetryUpdate?(loopbackTelemetry)
+            onStateChange?()
+        }
+    }
+    public var onLoopbackTelemetryUpdate: ((MumboLoopbackTelemetry?) -> Void)?
+    public var mockLoopbackTelemetry: MumboLoopbackTelemetry?
+    public var nextLoopbackError: Error?
+    public private(set) var startLocalLoopbackCallCount: Int = 0
+    public private(set) var startServerLoopbackCallCount: Int = 0
+    public private(set) var stopLoopbackCallCount: Int = 0
+    public private(set) var lastLoopbackSessionID: String?
+    public private(set) var lastLoopbackAudioProfile: ChannelAudioProfile?
     public private(set) var screenShareCaptureBackend: ScreenShareCaptureBackend?
     public private(set) var remoteVideoTracks: [RemoteVideoTrackInfo] = []
     public private(set) var screenShareActivationCount: Int = 0
@@ -484,6 +544,9 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var prioritySpeakerOverrides: Set<String> = []
     public private(set) var globalOutputVolume: Double = MumboPreferencesStore.globalOutputVolumeDefault
     public private(set) var isSpeakerOutputPreferred: Bool = true
+    public private(set) var lastTransmitMode: MumboTransmitMode = .vad
+    public private(set) var lastVADConfiguration: MumboVADConfiguration = .default
+    public private(set) var lastInputMicGain: Float = 1.0
     public private(set) var sentChatMessages: [String] = []
     public private(set) var sentTextStreams: [MumboTextMessage] = []
     public private(set) var sentByteStreams: [MumboByteStreamMessage] = []
@@ -591,11 +654,108 @@ public final class MockVoiceTransport: VoiceTransport {
         participantVolumes.removeAll()
         locallyMutedParticipantIDs.removeAll()
         await clearE2EEKeys()
+        await stopLoopback()
         onRecordingStateChange?(false)
         lastDisconnectReason = .userInitiated
         mediaPlaneState = .disconnected
         connectionState = .disconnected
         onMediaStateChange?()
+    }
+
+    // MARK: - Audio Loopback Monitoring (Mock)
+
+    public func startLocalLoopback(gain: Double, deafened: Bool) async throws {
+        if let error = nextLoopbackError {
+            nextLoopbackError = nil
+            throw error
+        }
+        startLocalLoopbackCallCount += 1
+        loopbackGain = MumboLoopbackDefaults.clampGain(gain)
+        isLoopbackOutputMuted = deafened || isDeafened || isServerDeafened
+        isChannelUplinkPaused = true
+        lastLoopbackSessionID = nil
+        lastLoopbackAudioProfile = nil
+        loopbackTelemetry = nil
+        loopbackMode = .local
+        isLoopbackActive = true
+        if isLoopbackOutputMuted {
+            loopbackAudioLevel = 0.0
+        }
+    }
+
+    public func startServerLoopback(
+        session: LoopbackSessionResponse,
+        gain: Double,
+        deafened: Bool
+    ) async throws {
+        if let error = nextLoopbackError {
+            nextLoopbackError = nil
+            throw error
+        }
+        startServerLoopbackCallCount += 1
+        loopbackGain = MumboLoopbackDefaults.clampGain(gain)
+        isLoopbackOutputMuted = deafened || isDeafened || isServerDeafened
+        isChannelUplinkPaused = true
+        lastLoopbackSessionID = session.sessionID
+        lastLoopbackAudioProfile = session.audioProfile
+        loopbackMode = .server
+        isLoopbackActive = true
+        loopbackTelemetry = mockLoopbackTelemetry ?? MumboLoopbackTelemetry(
+            rttMs: 14.0,
+            jitterMs: 1.8,
+            packetLossRatio: 0.0,
+            audioCodec: "audio/opus",
+            audioProfile: session.audioProfile,
+            bitrateKbps: session.audioProfile == .musicHiFi ? 256.0 : (session.audioProfile == .lowBandwidth ? 24.0 : 64.0),
+            connectionQuality: .excellent
+        )
+        if isLoopbackOutputMuted {
+            loopbackAudioLevel = 0.0
+        }
+    }
+
+    public func stopLoopback() async {
+        stopLoopbackCallCount += 1
+        loopbackMode = .off
+        isLoopbackActive = false
+        isLoopbackOutputMuted = isDeafened || isServerDeafened
+        isChannelUplinkPaused = false
+        lastLoopbackSessionID = nil
+        lastLoopbackAudioProfile = nil
+        loopbackAudioLevel = 0.0
+        loopbackTelemetry = nil
+    }
+
+    public func setLoopbackGain(_ gain: Double) {
+        let clamped = MumboLoopbackDefaults.clampGain(gain)
+        guard abs(loopbackGain - clamped) > 0.000_001 else { return }
+        loopbackGain = clamped
+        onStateChange?()
+    }
+
+    public func setLoopbackOutputMuted(_ muted: Bool) {
+        isLoopbackOutputMuted = muted
+        if muted && loopbackAudioLevel != 0.0 {
+            loopbackAudioLevel = 0.0
+        }
+    }
+
+    public func setChannelUplinkPaused(_ paused: Bool) async {
+        isChannelUplinkPaused = paused
+        if paused && localAudioLevel != 0.0 {
+            localAudioLevel = 0.0
+        }
+    }
+
+    public func fetchLoopbackTelemetry() async -> MumboLoopbackTelemetry? {
+        guard loopbackMode == .server, isLoopbackActive else {
+            return nil
+        }
+        if let mockLoopbackTelemetry {
+            loopbackTelemetry = mockLoopbackTelemetry
+            return mockLoopbackTelemetry
+        }
+        return loopbackTelemetry
     }
 
     public func configureE2EE(_ configuration: MumboE2EEConfiguration, initialKey: MumboE2EEKeyMaterial?) async throws {
@@ -1045,6 +1205,18 @@ public final class MockVoiceTransport: VoiceTransport {
             participants[idx].isLocalMuted = muted
         }
         onStateChange?()
+    }
+
+    public func setTransmitMode(_ mode: MumboTransmitMode) {
+        lastTransmitMode = mode
+    }
+
+    public func setVADConfiguration(_ configuration: MumboVADConfiguration) {
+        lastVADConfiguration = configuration
+    }
+
+    public func setInputMicGain(_ gain: Float) {
+        lastInputMicGain = MumboMicGainLimiter.sanitizeGain(gain)
     }
 
     public func setPrioritySpeakerDuckingConfig(_ config: PrioritySpeakerDuckingConfig) {

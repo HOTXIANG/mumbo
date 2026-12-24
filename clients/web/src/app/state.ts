@@ -1,0 +1,489 @@
+/**
+ * Pure, zero-dependency UI state models and formatting helpers for Mumbo Web.
+ * Aligned with docs/ui-reference/neomumble/design-tokens.md and screens-catalog.md.
+ *
+ * Compatible with TypeScript `strict: true` + `verbatimModuleSyntax: true`
+ * and Node 22+/24+ native type stripping.
+ */
+
+import type {
+  Channel,
+  ChannelNode,
+  MediaConnectionQuality,
+  MediaQoSSnapshot,
+  PresenceParticipant,
+  PublicEvent,
+  ServerInfo,
+  WebConnectionState,
+} from "../index.ts";
+import type { WebTransmitMode } from "../session.ts";
+import { buildChannelTree, filterChannelTree } from "../index.ts";
+
+export type ThemePreference = "system" | "light" | "dark";
+export type LatencyTone = "good" | "warn" | "bad" | "unknown";
+export type ToastTone = "info" | "success" | "error";
+export type CompactPane = "channels" | "chat";
+export type ChatDeliveryStatus = "sent" | "pending" | "failed";
+
+export interface ToastNotice {
+  id: string;
+  tone: ToastTone;
+  title: string;
+  detail?: string;
+  createdAtMs: number;
+  durationMs: number;
+}
+
+export interface ChatMessageEntry {
+  id: string;
+  channelId: string;
+  kind: "chat" | "system";
+  senderId: string;
+  senderName: string;
+  body: string;
+  sentAtIso: string;
+  status: ChatDeliveryStatus;
+  errorMessage?: string;
+}
+
+export interface ChatMessageGroup {
+  key: string;
+  kind: "chat" | "system";
+  senderId: string;
+  senderName: string;
+  isSelf: boolean;
+  items: Array<{
+    entry: ChatMessageEntry;
+    showTimestamp: boolean;
+    timeLabel: string;
+  }>;
+}
+
+export interface ParticipantAudioPreference {
+  gain: number;
+  muted: boolean;
+}
+
+export interface WebAppViewState {
+  theme: ThemePreference;
+  serverUrl: string;
+  displayName: string;
+  identity: string;
+  inviteChannelId: string | null;
+  inviteChannelName: string | null;
+  serverInfo: ServerInfo | null;
+  serverRttMs: number | null;
+  eventStreamState: "idle" | "connecting" | "open" | "reconnecting" | "closed";
+  serverConnected: boolean;
+  serverConnecting: boolean;
+  serverError: string | null;
+  channels: Channel[];
+  participants: PresenceParticipant[];
+  selectedChannelId: string | null;
+  joinedChannelId: string | null;
+  joinedRoomName: string | null;
+  connectionState: WebConnectionState;
+  isMuted: boolean;
+  isDeafened: boolean;
+  transmitMode: WebTransmitMode;
+  isPttPressed: boolean;
+  isRecording: boolean;
+  e2eeEnabled: boolean;
+  connectionQuality: MediaConnectionQuality;
+  activeSpeakerIds: string[];
+  qos: MediaQoSSnapshot | null;
+  channelQuery: string;
+  collapsedChannelIds: string[];
+  messagesByChannel: Record<string, ChatMessageEntry[]>;
+  participantAudio: Record<string, ParticipantAudioPreference>;
+  toasts: ToastNotice[];
+}
+
+export const SPLIT_DEACTIVATE_WIDTH_PX = 602;
+export const SPLIT_ACTIVATE_WIDTH_PX = 626;
+export const CHAT_AUTO_SCROLL_THRESHOLD_PX = 24;
+export const CHAT_OPTIMISTIC_TIMEOUT_MS = 15_000;
+export const VOLUME_SNAP_TARGET = 1.0;
+export const VOLUME_SNAP_TOLERANCE = 0.025;
+export const VOLUME_MIN = 0.0;
+export const VOLUME_MAX = 2.0;
+export const TOAST_SYSTEM_DURATION_MS = 3_000;
+export const TOAST_CHAT_DURATION_MS = 6_000;
+
+export const INITIAL_WEB_APP_STATE: WebAppViewState = {
+  theme: "system",
+  serverUrl: "http://127.0.0.1:8080",
+  displayName: "",
+  identity: "",
+  inviteChannelId: null,
+  inviteChannelName: null,
+  serverInfo: null,
+  serverRttMs: null,
+  eventStreamState: "idle",
+  serverConnected: false,
+  serverConnecting: false,
+  serverError: null,
+  channels: [],
+  participants: [],
+  selectedChannelId: null,
+  joinedChannelId: null,
+  joinedRoomName: null,
+  connectionState: { status: "disconnected" },
+  isMuted: false,
+  isDeafened: false,
+  transmitMode: "vad",
+  isPttPressed: false,
+  isRecording: false,
+  e2eeEnabled: false,
+  connectionQuality: "unknown",
+  activeSpeakerIds: [],
+  qos: null,
+  channelQuery: "",
+  collapsedChannelIds: [],
+  messagesByChannel: {},
+  participantAudio: {},
+  toasts: [],
+};
+
+/**
+ * Classifies RTT latency per docs/ui-reference/neomumble/design-tokens.md §3.2:
+ * green <= 125ms, yellow 126-250ms, red > 250ms.
+ */
+export function classifyLatencyTone(rttMs: number | null | undefined): LatencyTone {
+  if (typeof rttMs !== "number" || !Number.isFinite(rttMs) || rttMs < 0) {
+    return "unknown";
+  }
+  if (rttMs <= 125) return "good";
+  if (rttMs <= 250) return "warn";
+  return "bad";
+}
+
+export function isChannelFull(channel: Pick<Channel, "max_users">, userCount: number): boolean {
+  return channel.max_users > 0 && userCount >= channel.max_users;
+}
+
+/**
+ * Applies the NeoMumble magnetic snap at 100% gain (|v - 1.0| <= 0.025 -> 1.0)
+ * while clamping to livekit-transport.ts RemoteTrackAudioMixer bounds [0.0, 2.0].
+ */
+export function snapVolumeGain(raw: number): number {
+  if (!Number.isFinite(raw)) return VOLUME_SNAP_TARGET;
+  const clamped = Math.max(VOLUME_MIN, Math.min(VOLUME_MAX, raw));
+  if (Math.abs(clamped - VOLUME_SNAP_TARGET) <= VOLUME_SNAP_TOLERANCE) {
+    return VOLUME_SNAP_TARGET;
+  }
+  return Math.round(clamped * 100) / 100;
+}
+
+/**
+ * Computes next split-view mode with hysteresis from ChannelView.swift:
+ * deactivate below 602px, activate above 626px.
+ */
+export function computeSplitViewEnabled(widthPx: number, currentlySplit: boolean): boolean {
+  if (!Number.isFinite(widthPx)) return currentlySplit;
+  if (currentlySplit) {
+    return widthPx >= SPLIT_DEACTIVATE_WIDTH_PX;
+  }
+  return widthPx > SPLIT_ACTIVATE_WIDTH_PX;
+}
+
+export function sanitizeIdentity(displayName: string, fallbackPrefix = "guest"): string {
+  const cleaned = displayName
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
+  if (cleaned.length > 0) return cleaned;
+  return `${fallbackPrefix}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export function buildParticipantMapByChannel(
+  participants: readonly PresenceParticipant[],
+): Record<string, PresenceParticipant[]> {
+  const map: Record<string, PresenceParticipant[]> = {};
+  for (const participant of participants) {
+    if (participant.hidden) continue;
+    const list = map[participant.channel_id] ?? [];
+    list.push(participant);
+    map[participant.channel_id] = list;
+  }
+  for (const list of Object.values(map)) {
+    list.sort((a, b) => {
+      const aName = (a.display_name || a.identity).toLowerCase();
+      const bName = (b.display_name || b.identity).toLowerCase();
+      if (aName !== bName) return aName < bName ? -1 : 1;
+      return a.identity.localeCompare(b.identity);
+    });
+  }
+  return map;
+}
+
+export function buildFilteredChannelTree(
+  channels: Channel[],
+  participants: readonly PresenceParticipant[],
+  query: string,
+): ChannelNode[] {
+  const tree = buildChannelTree(channels);
+  if (query.trim().length === 0) return tree;
+  const termsByChannel: Record<string, string[]> = {};
+  for (const participant of participants) {
+    if (participant.hidden) continue;
+    const terms = termsByChannel[participant.channel_id] ?? [];
+    terms.push(participant.display_name, participant.identity);
+    termsByChannel[participant.channel_id] = terms;
+  }
+  return filterChannelTree(tree, query, termsByChannel);
+}
+
+/**
+ * Applies a public SSE event from GET /api/v1/events to local channels/presence arrays.
+ */
+export function applyPublicEvent(
+  channels: readonly Channel[],
+  participants: readonly PresenceParticipant[],
+  event: PublicEvent,
+): { channels: Channel[]; participants: PresenceParticipant[]; systemNotice?: string } {
+  switch (event.type) {
+    case "channel_created": {
+      if (!event.channel) return { channels: [...channels], participants: [...participants] };
+      const exists = channels.some((c) => c.id === event.channel!.id);
+      const next = exists
+        ? channels.map((c) => (c.id === event.channel!.id ? event.channel! : c))
+        : [...channels, event.channel];
+      return { channels: next, participants: [...participants] };
+    }
+    case "channel_updated": {
+      if (!event.channel) return { channels: [...channels], participants: [...participants] };
+      const exists = channels.some((c) => c.id === event.channel!.id);
+      const next = exists
+        ? channels.map((c) => (c.id === event.channel!.id ? event.channel! : c))
+        : [...channels, event.channel];
+      return { channels: next, participants: [...participants] };
+    }
+    case "channel_deleted": {
+      const targetId = event.channel_id ?? event.channel?.id;
+      if (!targetId) return { channels: [...channels], participants: [...participants] };
+      return {
+        channels: channels.filter((c) => c.id !== targetId),
+        participants: participants.filter((p) => p.channel_id !== targetId),
+      };
+    }
+    case "presence_updated": {
+      if (Array.isArray(event.participants)) {
+        return { channels: [...channels], participants: [...event.participants] };
+      }
+      return { channels: [...channels], participants: [...participants] };
+    }
+    default:
+      return { channels: [...channels], participants: [...participants] };
+  }
+}
+
+function formatMinuteKey(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso.slice(0, 16);
+  const h = String(date.getHours()).padStart(2, "0");
+  const m = String(date.getMinutes()).padStart(2, "0");
+  return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()} ${h}:${m}`;
+}
+
+export function formatShortTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const h = String(date.getHours()).padStart(2, "0");
+  const m = String(date.getMinutes()).padStart(2, "0");
+  return `${h}:${m}`;
+}
+
+/**
+ * Groups consecutive messages from the same sender into visual bubbles and shows
+ * timestamps only when crossing a minute boundary or at the end of a group
+ * (per screens-catalog.md §5). Adjacent identical system events are deduplicated.
+ */
+export function groupChatMessages(
+  entries: readonly ChatMessageEntry[],
+  selfIdentity: string | null,
+): ChatMessageGroup[] {
+  const groups: ChatMessageGroup[] = [];
+  for (const entry of entries) {
+    if (entry.kind === "system") {
+      const prev = groups[groups.length - 1];
+      if (prev && prev.kind === "system" && prev.items[0]?.entry.body === entry.body) {
+        continue;
+      }
+      groups.push({
+        key: `sys-${entry.id}`,
+        kind: "system",
+        senderId: "system",
+        senderName: "System",
+        isSelf: false,
+        items: [{ entry, showTimestamp: false, timeLabel: formatShortTime(entry.sentAtIso) }],
+      });
+      continue;
+    }
+
+    const prev = groups[groups.length - 1];
+    if (prev && prev.kind === "chat" && prev.senderId === entry.senderId) {
+      prev.items.push({ entry, showTimestamp: false, timeLabel: formatShortTime(entry.sentAtIso) });
+    } else {
+      groups.push({
+        key: `grp-${entry.id}`,
+        kind: "chat",
+        senderId: entry.senderId,
+        senderName: entry.senderName,
+        isSelf: selfIdentity !== null && entry.senderId === selfIdentity,
+        items: [{ entry, showTimestamp: false, timeLabel: formatShortTime(entry.sentAtIso) }],
+      });
+    }
+  }
+
+  for (const group of groups) {
+    if (group.kind !== "chat") continue;
+    for (let i = 0; i < group.items.length; i += 1) {
+      const curr = group.items[i];
+      const next = group.items[i + 1];
+      if (!next) {
+        curr.showTimestamp = true;
+      } else if (formatMinuteKey(curr.entry.sentAtIso) !== formatMinuteKey(next.entry.sentAtIso)) {
+        curr.showTimestamp = true;
+      }
+    }
+  }
+  return groups;
+}
+
+export interface TextSegment {
+  type: "text" | "link";
+  value: string;
+}
+
+const SAFE_URL_RE = /https?:\/\/[^\s<>"')]+/g;
+
+/**
+ * Splits plain text into literal text and safe `http(s)` link segments so chat
+ * bubbles never rely on `dangerouslySetInnerHTML`.
+ */
+export function tokenizeSafeMessageLinks(text: string): TextSegment[] {
+  const segments: TextSegment[] = [];
+  let lastIndex = 0;
+  SAFE_URL_RE.lastIndex = 0;
+  let match: RegExpExecArray | null = SAFE_URL_RE.exec(text);
+  while (match !== null) {
+    if (match.index > lastIndex) {
+      segments.push({ type: "text", value: text.slice(lastIndex, match.index) });
+    }
+    const rawUrl = match[0];
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        segments.push({ type: "link", value: parsed.toString() });
+      } else {
+        segments.push({ type: "text", value: rawUrl });
+      }
+    } catch {
+      segments.push({ type: "text", value: rawUrl });
+    }
+    lastIndex = match.index + rawUrl.length;
+    match = SAFE_URL_RE.exec(text);
+  }
+  if (lastIndex < text.length) {
+    segments.push({ type: "text", value: text.slice(lastIndex) });
+  }
+  return segments.length > 0 ? segments : [{ type: "text", value: text }];
+}
+
+export interface FormattedQoSRow {
+  label: string;
+  value: string;
+  tone?: LatencyTone;
+}
+
+export function formatQoSRows(qos: MediaQoSSnapshot | null): FormattedQoSRow[] {
+  if (!qos) {
+    return [
+      { label: "Quality", value: "Unavailable" },
+      { label: "RTT", value: "—" },
+      { label: "Jitter", value: "—" },
+      { label: "Packet Loss", value: "—" },
+      { label: "Bitrate", value: "—" },
+      { label: "Codec", value: "—" },
+      { label: "Transport", value: "—" },
+      { label: "ICE State", value: "—" },
+    ];
+  }
+  const lossPct =
+    qos.packet_loss_ratio !== null ? `${(qos.packet_loss_ratio * 100).toFixed(2)}%` : "—";
+  return [
+    {
+      label: "Quality",
+      value: qos.connection_quality.charAt(0).toUpperCase() + qos.connection_quality.slice(1),
+      tone:
+        qos.connection_quality === "excellent" || qos.connection_quality === "good"
+          ? "good"
+          : qos.connection_quality === "poor"
+            ? "warn"
+            : qos.connection_quality === "lost"
+              ? "bad"
+              : "unknown",
+    },
+    {
+      label: "RTT",
+      value: qos.rtt_ms !== null ? `${qos.rtt_ms.toFixed(1)} ms` : "—",
+      tone: classifyLatencyTone(qos.rtt_ms),
+    },
+    {
+      label: "Jitter",
+      value: qos.jitter_ms !== null ? `${qos.jitter_ms.toFixed(1)} ms` : "—",
+    },
+    {
+      label: "Packet Loss",
+      value: lossPct,
+      tone:
+        qos.packet_loss_ratio === null
+          ? "unknown"
+          : qos.packet_loss_ratio <= 0.01
+            ? "good"
+            : qos.packet_loss_ratio <= 0.05
+              ? "warn"
+              : "bad",
+    },
+    {
+      label: "Bitrate",
+      value: qos.bitrate_kbps !== null ? `${qos.bitrate_kbps.toFixed(1)} kbps` : "—",
+    },
+    {
+      label: "Codec",
+      value: qos.audio_codec ? qos.audio_codec.toUpperCase() : "—",
+    },
+    {
+      label: "Transport",
+      value: qos.transport_type.toUpperCase(),
+    },
+    {
+      label: "ICE State",
+      value: qos.ice_state.charAt(0).toUpperCase() + qos.ice_state.slice(1),
+    },
+  ];
+}
+
+export function formatAudioProfileBadge(profile: Channel["audio_profile"]): string | null {
+  switch (profile) {
+    case "music_hifi":
+      return "Hi-Fi";
+    case "low_bandwidth":
+      return "Low BW";
+    default:
+      return null;
+  }
+}
+
+export function getInitials(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) return "?";
+  const parts = trimmed.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return trimmed.slice(0, 2).toUpperCase();
+}
