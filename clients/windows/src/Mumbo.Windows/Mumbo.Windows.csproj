@@ -14,6 +14,7 @@
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <MumboCoreNativeDir>$(MSBuildThisFileDirectory)..\..\..\..\core\target\release</MumboCoreNativeDir>
   </PropertyGroup>
 
