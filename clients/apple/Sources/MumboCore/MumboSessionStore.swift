@@ -226,6 +226,7 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var selectedOutputDeviceID: String?
     @Published public private(set) var participantVolumes: [String: Double] = [:]
     @Published public private(set) var locallyMutedParticipantIDs: Set<String> = []
+    @Published public private(set) var participantSocialPreferences: [String: ParticipantSocialPreference] = [:]
     @Published public private(set) var pinnedChannelIDs: Set<String> = []
     @Published public private(set) var hiddenChannelIDs: Set<String> = []
     @Published public private(set) var showHiddenChannels: Bool = false
@@ -516,6 +517,7 @@ public final class MumboSessionStore: ObservableObject {
         observePreferences()
         syncPreferencesToTransport()
         if let serverKey = currentServerKey {
+            loadPersistedParticipantSocialPreferences(forServerKey: serverKey)
             loadPersistedParticipantAudio(forServerKey: serverKey)
             Task { [weak self] in
                 guard let self else { return }
@@ -536,6 +538,15 @@ public final class MumboSessionStore: ObservableObject {
                 self?.voiceTransport.setPrioritySpeakerDuckingConfig(
                     PrioritySpeakerDuckingConfig(isEnabled: enabled, duckFactor: factor)
                 )
+            }
+            .store(in: &preferencesCancellables)
+        preferences.$participantSocialPreferencesByServer
+            .sink { [weak self] allByServer in
+                guard let self, let serverKey = self.currentServerKey else { return }
+                let updated = allByServer[serverKey] ?? [:]
+                if self.participantSocialPreferences != updated {
+                    self.participantSocialPreferences = updated
+                }
             }
             .store(in: &preferencesCancellables)
         preferences.$globalOutputVolume
@@ -855,20 +866,14 @@ public final class MumboSessionStore: ObservableObject {
 
     public func chatMessages(for channelID: String) -> [MumboChatMessage] {
         let messages = chatMessagesByChannel[channelID] ?? []
-        if ignoredParticipantIDs.isEmpty {
-            return messages
-        }
         return messages.filter { message in
-            message.kind == .systemEvent || !ignoredParticipantIDs.contains(message.senderID)
+            message.kind == .systemEvent || !shouldSuppressMessage(from: message.senderID)
         }
     }
 
     public func directMessages(for peerIdentity: String) -> [MumboChatMessage] {
         let messages = directMessagesByPeer[peerIdentity] ?? []
-        if ignoredParticipantIDs.isEmpty {
-            return messages
-        }
-        return messages.filter { !ignoredParticipantIDs.contains($0.senderID) }
+        return messages.filter { !shouldSuppressMessage(from: $0.senderID) }
     }
 
     /// Returns merged chronological channel chat plus any cross-channel direct message cards
@@ -877,7 +882,7 @@ public final class MumboSessionStore: ObservableObject {
         let channelMsgs = chatMessages(for: channelID)
         let pmMsgs = directMessagesByPeer.values
             .flatMap { $0 }
-            .filter { ignoredParticipantIDs.isEmpty || !ignoredParticipantIDs.contains($0.senderID) }
+            .filter { !shouldSuppressMessage(from: $0.senderID) }
         if pmMsgs.isEmpty {
             return channelMsgs
         }
@@ -920,20 +925,36 @@ public final class MumboSessionStore: ObservableObject {
         }
     }
 
-    public func isParticipantIgnored(_ identity: String) -> Bool {
-        ignoredParticipantIDs.contains(identity)
-    }
-
     public func setParticipantIgnored(id: String, ignored: Bool) {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != activeBookmark?.identity else { return }
-        if ignored {
-            ignoredParticipantIDs.insert(trimmed)
-        } else {
-            ignoredParticipantIDs.remove(trimmed)
-        }
+        let effectiveMuted: Bool
         if let serverKey = currentServerKey {
-            preferences.setParticipantIgnored(serverKey: serverKey, identity: trimmed, ignored: ignored)
+            preferences.setParticipantIgnored(serverKey: serverKey, identity: trimmed, isIgnored: ignored)
+            participantSocialPreferences = preferences.participantSocialPreferences(forServerKey: serverKey)
+            ignoredParticipantIDs = preferences.ignoredParticipants(forServerKey: serverKey)
+            effectiveMuted = preferences.effectiveParticipantLocalMuted(serverKey: serverKey, identity: trimmed)
+        } else {
+            var current = participantSocialPreferences[trimmed] ?? .default
+            current.isIgnored = ignored
+            current.ignoreVoiceUnmuteOverride = false
+            updateInMemorySocialPreference(current, identity: trimmed)
+            if ignored {
+                ignoredParticipantIDs.insert(trimmed)
+            } else {
+                ignoredParticipantIDs.remove(trimmed)
+            }
+            effectiveMuted = ignored
+        }
+        if effectiveMuted {
+            locallyMutedParticipantIDs.insert(trimmed)
+        } else {
+            locallyMutedParticipantIDs.remove(trimmed)
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            await self.voiceTransport.setParticipantLocalMuted(id: trimmed, muted: effectiveMuted)
+            self.syncFromTransport()
         }
     }
 
@@ -950,11 +971,140 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     public func textStreamEvents(for channelID: String) -> [MumboTextMessage] {
-        textStreamEventsByChannel[channelID] ?? []
+        (textStreamEventsByChannel[channelID] ?? []).filter { !shouldSuppressMessage(from: $0.senderID) }
     }
 
     public func byteStreams(for channelID: String) -> [MumboByteStreamMessage] {
         byteStreamsByChannel[channelID] ?? []
+    }
+
+    // MARK: - Local Friends, Ignore-with-Mute Linkage & User Notes
+
+    public func socialPreference(for identity: String) -> ParticipantSocialPreference {
+        let trimmed = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .default }
+        return participantSocialPreferences[trimmed] ?? .default
+    }
+
+    public func isParticipantFriend(_ identity: String) -> Bool {
+        socialPreference(for: identity).isFriend
+    }
+
+    public func isParticipantIgnored(_ identity: String) -> Bool {
+        let trimmed = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return socialPreference(for: trimmed).isIgnored || ignoredParticipantIDs.contains(trimmed)
+    }
+
+    public func participantNote(for identity: String) -> String? {
+        socialPreference(for: identity).note
+    }
+
+    public func displayLabel(for identity: String, serverDisplayName: String) -> String {
+        socialPreference(for: identity).resolvedDisplayLabel(serverDisplayName: serverDisplayName)
+    }
+
+    /// Returns `true` when chat/PM messages from `senderIdentity` should be suppressed locally.
+    /// Self messages are never suppressed.
+    public func shouldSuppressMessage(from senderIdentity: String) -> Bool {
+        let trimmed = senderIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if let localIdentity = activeBookmark?.identity.trimmingCharacters(in: .whitespacesAndNewlines),
+           !localIdentity.isEmpty,
+           trimmed == localIdentity {
+            return false
+        }
+        return isParticipantIgnored(trimmed)
+    }
+
+    public func filterVisibleChatMessages(_ messages: [MumboChatMessage]) -> [MumboChatMessage] {
+        messages.filter { !shouldSuppressMessage(from: $0.senderID) }
+    }
+
+    /// Filters control-plane channel, direct (PM), and tree messages, suppressing ignored senders.
+    public func filterVisibleMessages(_ messages: [MumboMessage]) -> [MumboMessage] {
+        messages.filter { !shouldSuppressMessage(from: $0.senderIdentity) }
+    }
+
+    public func setParticipantFriend(id: String, isFriend: Bool) {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != activeBookmark?.identity else { return }
+        if let serverKey = currentServerKey {
+            preferences.setParticipantFriend(serverKey: serverKey, identity: trimmed, isFriend: isFriend)
+            participantSocialPreferences = preferences.participantSocialPreferences(forServerKey: serverKey)
+        } else {
+            var current = participantSocialPreferences[trimmed] ?? .default
+            current.isFriend = isFriend
+            updateInMemorySocialPreference(current, identity: trimmed)
+        }
+    }
+
+    /// Ignores or un-ignores a participant by `(canonicalServerKey, userIdentity)`.
+    /// Ignoring suppresses channel/PM messages and defaults to local voice mute;
+    /// un-ignoring restores the participant's persisted non-ignore local audio mute state.
+    public func setParticipantIgnored(id: String, isIgnored: Bool) async {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != activeBookmark?.identity else { return }
+
+        let effectiveMuted: Bool
+        if let serverKey = currentServerKey {
+            preferences.setParticipantIgnored(serverKey: serverKey, identity: trimmed, isIgnored: isIgnored)
+            participantSocialPreferences = preferences.participantSocialPreferences(forServerKey: serverKey)
+            ignoredParticipantIDs = preferences.ignoredParticipants(forServerKey: serverKey)
+            effectiveMuted = preferences.effectiveParticipantLocalMuted(serverKey: serverKey, identity: trimmed)
+        } else {
+            var current = participantSocialPreferences[trimmed] ?? .default
+            current.isIgnored = isIgnored
+            current.ignoreVoiceUnmuteOverride = false
+            updateInMemorySocialPreference(current, identity: trimmed)
+            if isIgnored {
+                ignoredParticipantIDs.insert(trimmed)
+            } else {
+                ignoredParticipantIDs.remove(trimmed)
+            }
+            effectiveMuted = isIgnored
+        }
+
+        if effectiveMuted {
+            locallyMutedParticipantIDs.insert(trimmed)
+        } else {
+            locallyMutedParticipantIDs.remove(trimmed)
+        }
+        await voiceTransport.setParticipantLocalMuted(id: trimmed, muted: effectiveMuted)
+        syncFromTransport()
+    }
+
+    /// Sets or clears a custom local note for `(canonicalServerKey, userIdentity)`.
+    /// Clearing the note (`nil` or whitespace-only) reverts the displayed label back to the server display name.
+    @discardableResult
+    public func setParticipantNote(id: String, note: String?) -> String? {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = ParticipantSocialPreference.normalizeNote(note)
+        if let serverKey = currentServerKey {
+            let stored = preferences.setParticipantNote(serverKey: serverKey, identity: trimmed, note: normalized)
+            participantSocialPreferences = preferences.participantSocialPreferences(forServerKey: serverKey)
+            return stored
+        } else {
+            var current = participantSocialPreferences[trimmed] ?? .default
+            current.note = normalized
+            updateInMemorySocialPreference(current, identity: trimmed)
+            return normalized
+        }
+    }
+
+    private func updateInMemorySocialPreference(_ pref: ParticipantSocialPreference, identity: String) {
+        let normalized = ParticipantSocialPreference(
+            isFriend: pref.isFriend,
+            isIgnored: pref.isIgnored,
+            ignoreVoiceUnmuteOverride: pref.ignoreVoiceUnmuteOverride,
+            note: pref.note
+        )
+        if normalized.isDefault {
+            participantSocialPreferences.removeValue(forKey: identity)
+        } else {
+            participantSocialPreferences[identity] = normalized
+        }
     }
 
     public func hasSeenMessage(id: UUID, in channelID: String) -> Bool {
@@ -1173,6 +1323,7 @@ public final class MumboSessionStore: ObservableObject {
             hasLoadedInitialPresence = true
             syncServerModerationFromPresence()
             channelFilterText = ""
+            loadPersistedParticipantSocialPreferences(forServerKey: nextServerKey)
             loadPersistedParticipantAudio(forServerKey: nextServerKey)
             loadPersistedChannelDisplayPreferences(forServerURL: normalizedBookmark.baseURLString)
             ignoredParticipantIDs = preferences.ignoredParticipants(forServerKey: nextServerKey)
@@ -1289,6 +1440,7 @@ public final class MumboSessionStore: ObservableObject {
         seenTextStreamKeysByChannel = [:]
         participantVolumes = [:]
         locallyMutedParticipantIDs = []
+        participantSocialPreferences = [:]
         pinnedChannelIDs = []
         hiddenChannelIDs = []
         pendingPasswordPrompt = nil
@@ -1301,6 +1453,10 @@ public final class MumboSessionStore: ObservableObject {
         isRecording = false
         e2eeStatus = .disabled
         voiceTransport.setPrioritySpeakerOverrides([])
+    }
+
+    private func loadPersistedParticipantSocialPreferences(forServerKey serverKey: String) {
+        participantSocialPreferences = preferences.participantSocialPreferences(forServerKey: serverKey)
     }
 
     private func loadPersistedChannelDisplayPreferences(forServerURL baseURLString: String) {
@@ -1318,6 +1474,14 @@ public final class MumboSessionStore: ObservableObject {
                 volumes[identity] = pref.volume
             }
             if pref.isLocallyMuted {
+                muted.insert(identity)
+            }
+        }
+        // Apply ignore-linked default local voice mute while honoring any independent unmute override.
+        for (identity, social) in participantSocialPreferences where social.isIgnored {
+            if social.ignoreVoiceUnmuteOverride {
+                muted.remove(identity)
+            } else {
                 muted.insert(identity)
             }
         }
@@ -2033,26 +2197,59 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     public func setParticipantLocalMuted(id: String, muted: Bool) async {
-        if let serverKey = currentServerKey {
-            preferences.setParticipantLocalMuted(serverKey: serverKey, identity: id, muted: muted)
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if isParticipantIgnored(trimmed) {
+            // Preserve ignore state while recording an independent manual per-user voice mute/unmute override.
+            if let serverKey = currentServerKey {
+                preferences.setParticipantIgnoreVoiceUnmuteOverride(
+                    serverKey: serverKey,
+                    identity: trimmed,
+                    unmutedOverride: !muted
+                )
+                if !muted {
+                    preferences.setParticipantLocalMuted(serverKey: serverKey, identity: trimmed, muted: false)
+                }
+                participantSocialPreferences = preferences.participantSocialPreferences(forServerKey: serverKey)
+            } else {
+                var current = participantSocialPreferences[trimmed] ?? .default
+                current.ignoreVoiceUnmuteOverride = !muted
+                updateInMemorySocialPreference(current, identity: trimmed)
+            }
+        } else if let serverKey = currentServerKey {
+            preferences.setParticipantLocalMuted(serverKey: serverKey, identity: trimmed, muted: muted)
         }
         if muted {
-            locallyMutedParticipantIDs.insert(id)
+            locallyMutedParticipantIDs.insert(trimmed)
         } else {
-            locallyMutedParticipantIDs.remove(id)
+            locallyMutedParticipantIDs.remove(trimmed)
         }
-        await voiceTransport.setParticipantLocalMuted(id: id, muted: muted)
+        await voiceTransport.setParticipantLocalMuted(id: trimmed, muted: muted)
         syncFromTransport()
     }
 
     public func resetParticipantAudio(id: String) async {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
         if let serverKey = currentServerKey {
-            preferences.resetParticipantAudioPreference(serverKey: serverKey, identity: id)
+            preferences.resetParticipantAudioPreference(serverKey: serverKey, identity: trimmed)
+            if isParticipantIgnored(trimmed) {
+                preferences.setParticipantIgnoreVoiceUnmuteOverride(
+                    serverKey: serverKey,
+                    identity: trimmed,
+                    unmutedOverride: true
+                )
+                participantSocialPreferences = preferences.participantSocialPreferences(forServerKey: serverKey)
+            }
+        } else if isParticipantIgnored(trimmed) {
+            var current = participantSocialPreferences[trimmed] ?? .default
+            current.ignoreVoiceUnmuteOverride = true
+            updateInMemorySocialPreference(current, identity: trimmed)
         }
-        participantVolumes.removeValue(forKey: id)
-        locallyMutedParticipantIDs.remove(id)
-        await voiceTransport.setParticipantVolume(id: id, volume: ParticipantAudioPreference.defaultVolume)
-        await voiceTransport.setParticipantLocalMuted(id: id, muted: false)
+        participantVolumes.removeValue(forKey: trimmed)
+        locallyMutedParticipantIDs.remove(trimmed)
+        await voiceTransport.setParticipantVolume(id: trimmed, volume: ParticipantAudioPreference.defaultVolume)
+        await voiceTransport.setParticipantLocalMuted(id: trimmed, muted: false)
         syncFromTransport()
     }
 

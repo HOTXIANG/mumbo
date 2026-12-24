@@ -25,6 +25,10 @@ public struct ChannelTreeView: View {
     public let onSetParticipantLocalMuted: ((String, Bool) -> Void)?
     public let onResetParticipantAudio: ((String) -> Void)?
     public let onOpenAudioMixer: ((MumboParticipant) -> Void)?
+    public let socialPreferences: [String: ParticipantSocialPreference]
+    public let onSetParticipantFriend: ((String, Bool) -> Void)?
+    public let onSetParticipantIgnored: ((String, Bool) -> Void)?
+    public let onSetParticipantNote: ((String, String?) -> Void)?
     public let unreadCountsByChannel: [String: Int]
     public let onSendDirectMessage: ((MumboParticipant) -> Void)?
     public let onToggleIgnoreParticipant: ((MumboParticipant) -> Void)?
@@ -34,7 +38,7 @@ public struct ChannelTreeView: View {
     public let serverLatencyTier: MumboLatencyTier
 
     @State private var collapsedChannelIDs: Set<String> = []
-    @State private var popoverParticipantID: String?
+    @State private var activeUserPopover: UserPopoverTarget?
 
     public init(
         nodes: [MumboChannelNode],
@@ -59,6 +63,10 @@ public struct ChannelTreeView: View {
         onSetParticipantLocalMuted: ((String, Bool) -> Void)? = nil,
         onResetParticipantAudio: ((String) -> Void)? = nil,
         onOpenAudioMixer: ((MumboParticipant) -> Void)? = nil,
+        socialPreferences: [String: ParticipantSocialPreference] = [:],
+        onSetParticipantFriend: ((String, Bool) -> Void)? = nil,
+        onSetParticipantIgnored: ((String, Bool) -> Void)? = nil,
+        onSetParticipantNote: ((String, String?) -> Void)? = nil,
         unreadCountsByChannel: [String: Int] = [:],
         onSendDirectMessage: ((MumboParticipant) -> Void)? = nil,
         onToggleIgnoreParticipant: ((MumboParticipant) -> Void)? = nil,
@@ -89,6 +97,10 @@ public struct ChannelTreeView: View {
         self.onSetParticipantLocalMuted = onSetParticipantLocalMuted
         self.onResetParticipantAudio = onResetParticipantAudio
         self.onOpenAudioMixer = onOpenAudioMixer
+        self.socialPreferences = socialPreferences
+        self.onSetParticipantFriend = onSetParticipantFriend
+        self.onSetParticipantIgnored = onSetParticipantIgnored
+        self.onSetParticipantNote = onSetParticipantNote
         self.unreadCountsByChannel = unreadCountsByChannel
         self.onSendDirectMessage = onSendDirectMessage
         self.onToggleIgnoreParticipant = onToggleIgnoreParticipant
@@ -145,7 +157,7 @@ public struct ChannelTreeView: View {
                             isRoot: channel.id == rootChannelID,
                             participants: participants,
                             deletable: deletable,
-                            popoverParticipantID: $popoverParticipantID,
+                            activeUserPopover: $activeUserPopover,
                             onToggleCollapse: {},
                             onSelect: { onSelectChannel(channel) },
                             onJoin: { (onJoinChannel ?? onSelectChannel)(channel) },
@@ -160,6 +172,10 @@ public struct ChannelTreeView: View {
                             onSetParticipantLocalMuted: onSetParticipantLocalMuted,
                             onResetParticipantAudio: onResetParticipantAudio,
                             onOpenAudioMixer: onOpenAudioMixer,
+                            socialPreferences: socialPreferences,
+                            onSetParticipantFriend: onSetParticipantFriend,
+                            onSetParticipantIgnored: onSetParticipantIgnored,
+                            onSetParticipantNote: onSetParticipantNote,
                             unreadCount: unreadCountsByChannel[channel.id] ?? 0,
                             onSendDirectMessage: onSendDirectMessage,
                             onToggleIgnoreParticipant: onToggleIgnoreParticipant,
@@ -194,7 +210,7 @@ public struct ChannelTreeView: View {
                         isRoot: entry.node.id == rootChannelID,
                         participants: participants,
                         deletable: deletable,
-                        popoverParticipantID: $popoverParticipantID,
+                        activeUserPopover: $activeUserPopover,
                         onToggleCollapse: {
                             withAnimation(.easeInOut(duration: 0.16)) {
                                 toggleCollapse(entry.node.id)
@@ -231,6 +247,10 @@ public struct ChannelTreeView: View {
                         onSetParticipantLocalMuted: onSetParticipantLocalMuted,
                         onResetParticipantAudio: onResetParticipantAudio,
                         onOpenAudioMixer: onOpenAudioMixer,
+                        socialPreferences: socialPreferences,
+                        onSetParticipantFriend: onSetParticipantFriend,
+                        onSetParticipantIgnored: onSetParticipantIgnored,
+                        onSetParticipantNote: onSetParticipantNote,
                         unreadCount: unreadCountsByChannel[entry.node.id] ?? 0,
                         onSendDirectMessage: onSendDirectMessage,
                         onToggleIgnoreParticipant: onToggleIgnoreParticipant,
@@ -277,6 +297,20 @@ public struct ChannelTreeView: View {
     }
 }
 
+private enum UserRowPopoverKind: String, Identifiable, Equatable {
+    case audio
+    case note
+
+    var id: String { rawValue }
+}
+
+private struct UserPopoverTarget: Identifiable, Equatable {
+    let participantID: String
+    let kind: UserRowPopoverKind
+
+    var id: String { "\(participantID)-\(kind.rawValue)" }
+}
+
 private struct ChannelRowView: View {
     let node: MumboChannelNode
     let depth: Int
@@ -288,7 +322,7 @@ private struct ChannelRowView: View {
     let isRoot: Bool
     let participants: [MumboParticipant]
     let deletable: Bool
-    @Binding var popoverParticipantID: String?
+    @Binding var activeUserPopover: UserPopoverTarget?
     let onToggleCollapse: () -> Void
     let onSelect: () -> Void
     let onJoin: () -> Void
@@ -303,6 +337,10 @@ private struct ChannelRowView: View {
     let onSetParticipantLocalMuted: ((String, Bool) -> Void)?
     let onResetParticipantAudio: ((String) -> Void)?
     let onOpenAudioMixer: ((MumboParticipant) -> Void)?
+    let socialPreferences: [String: ParticipantSocialPreference]
+    let onSetParticipantFriend: ((String, Bool) -> Void)?
+    let onSetParticipantIgnored: ((String, Bool) -> Void)?
+    let onSetParticipantNote: ((String, String?) -> Void)?
     let unreadCount: Int
     let onSendDirectMessage: ((MumboParticipant) -> Void)?
     let onToggleIgnoreParticipant: ((MumboParticipant) -> Void)?
@@ -495,13 +533,19 @@ private struct ChannelRowView: View {
                 UserRowView(
                     participant: participant,
                     depth: depth,
-                    isShowingAudioPopover: Binding(
-                        get: { popoverParticipantID == participant.id },
-                        set: { showing in
-                            if showing {
-                                popoverParticipantID = participant.id
-                            } else if popoverParticipantID == participant.id {
-                                popoverParticipantID = nil
+                    socialPreference: participant.isSelf ? .default : (socialPreferences[participant.id] ?? .default),
+                    activePopoverKind: Binding(
+                        get: {
+                            guard let target = activeUserPopover, target.participantID == participant.id else {
+                                return nil
+                            }
+                            return target.kind
+                        },
+                        set: { kind in
+                            if let kind {
+                                activeUserPopover = UserPopoverTarget(participantID: participant.id, kind: kind)
+                            } else if activeUserPopover?.participantID == participant.id {
+                                activeUserPopover = nil
                             }
                         }
                     ),
@@ -516,6 +560,15 @@ private struct ChannelRowView: View {
                     },
                     onOpenAudioMixer: onOpenAudioMixer.map { handler in
                         { handler(participant) }
+                    },
+                    onSetFriend: onSetParticipantFriend.map { handler in
+                        { isFriend in handler(participant.id, isFriend) }
+                    },
+                    onSetIgnored: onSetParticipantIgnored.map { handler in
+                        { isIgnored in handler(participant.id, isIgnored) }
+                    },
+                    onSetNote: onSetParticipantNote.map { handler in
+                        { note in handler(participant.id, note) }
                     },
                     isIgnored: isParticipantIgnored?(participant.id) ?? false,
                     onSendDirectMessage: onSendDirectMessage.map { handler in
@@ -534,11 +587,15 @@ private struct ChannelRowView: View {
 private struct UserRowView: View {
     let participant: MumboParticipant
     let depth: Int
-    @Binding var isShowingAudioPopover: Bool
+    let socialPreference: ParticipantSocialPreference
+    @Binding var activePopoverKind: UserRowPopoverKind?
     let onSetVolume: ((Double) -> Void)?
     let onSetLocalMuted: ((Bool) -> Void)?
     let onResetAudio: (() -> Void)?
     let onOpenAudioMixer: (() -> Void)?
+    let onSetFriend: ((Bool) -> Void)?
+    let onSetIgnored: ((Bool) -> Void)?
+    let onSetNote: ((String?) -> Void)?
     let isIgnored: Bool
     let onSendDirectMessage: (() -> Void)?
     let onToggleIgnore: (() -> Void)?
@@ -552,6 +609,56 @@ private struct UserRowView: View {
         !participant.isSelf && (onSetVolume != nil || onSetLocalMuted != nil || onOpenAudioMixer != nil)
     }
 
+    private var hasSocialControls: Bool {
+        !participant.isSelf && (onSetFriend != nil || onSetIgnored != nil || onSetNote != nil)
+    }
+
+    private var isFriendHighlighted: Bool {
+        !participant.isSelf && socialPreference.isFriend && !socialPreference.isIgnored
+    }
+
+    private var displayLabel: String {
+        participant.isSelf
+            ? participant.displayName
+            : socialPreference.resolvedDisplayLabel(serverDisplayName: participant.displayName)
+    }
+
+    private var nameForegroundColor: Color {
+        if participant.isSelf {
+            return Color.cyan
+        }
+        if participant.effectiveIsTalking {
+            return Color.green
+        }
+        if socialPreference.isIgnored {
+            return Color.secondary
+        }
+        if isFriendHighlighted {
+            return Color.pink
+        }
+        return Color.primary
+    }
+
+    private var rowBackgroundFill: Color {
+        if participant.effectiveIsTalking {
+            return Color.green.opacity(0.11)
+        }
+        if isFriendHighlighted {
+            return Color.pink.opacity(0.08)
+        }
+        return .clear
+    }
+
+    private var rowBorderStroke: Color {
+        if participant.effectiveIsTalking {
+            return Color.green.opacity(0.28)
+        }
+        if isFriendHighlighted {
+            return Color.pink.opacity(0.24)
+        }
+        return .clear
+    }
+
     var body: some View {
         HStack(spacing: 6) {
             Spacer().frame(width: indentWidth)
@@ -560,11 +667,28 @@ private struct UserRowView: View {
                 isTalking: participant.effectiveIsTalking
             )
 
-            Text(participant.displayName)
+            Text(displayLabel)
                 .font(.system(size: MumboChannelMetrics.fontSize, weight: participant.effectiveIsTalking ? .semibold : .medium))
-                .foregroundStyle(participant.isSelf ? Color.cyan : (participant.effectiveIsTalking ? Color.green : .primary))
+                .foregroundStyle(nameForegroundColor)
                 .shadow(radius: participant.isSelf ? 1 : 0)
                 .lineLimit(1)
+                .truncationMode(.tail)
+
+            if isFriendHighlighted {
+                Image(systemName: "heart.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.pink)
+                    .accessibilityLabel("Friend")
+                    .help("Local Friend")
+            }
+
+            if !participant.isSelf, let note = socialPreference.note {
+                Image(systemName: "note.text")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Custom note: \(note)")
+                    .help("Note: \(note)")
+            }
 
             if isIgnored {
                 Image(systemName: "eye.slash.fill")
@@ -597,42 +721,64 @@ private struct UserRowView: View {
         }
         .padding(.vertical, 2)
         .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
+        .opacity(socialPreference.isIgnored ? 0.62 : 1.0)
         .background(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(participant.effectiveIsTalking ? Color.green.opacity(0.11) : .clear)
+                .fill(rowBackgroundFill)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(participant.effectiveIsTalking ? Color.green.opacity(0.28) : .clear, lineWidth: 1)
+                .strokeBorder(rowBorderStroke, lineWidth: 1)
         )
         .animation(.easeOut(duration: 0.10), value: participant.effectiveIsTalking)
         .contentShape(Rectangle())
         .onTapGesture {
             if hasAudioControls {
-                isShowingAudioPopover = true
+                activePopoverKind = .audio
+            } else if onSetNote != nil && !participant.isSelf {
+                activePopoverKind = .note
             }
         }
-        .popover(isPresented: $isShowingAudioPopover) {
-            UserAudioSettingsPopover(
-                participant: participant,
-                isPriorityDuckingEnabled: isPriorityDuckingEnabled,
-                onSetVolume: { onSetVolume?($0) },
-                onSetLocalMuted: { onSetLocalMuted?($0) },
-                onResetAudio: {
-                    if let onResetAudio {
-                        onResetAudio()
-                    } else {
-                        onSetVolume?(ParticipantAudioPreference.defaultVolume)
-                        onSetLocalMuted?(false)
+        .popover(item: $activePopoverKind) { kind in
+            switch kind {
+            case .audio:
+                UserAudioSettingsPopover(
+                    participant: participant,
+                    socialPreference: socialPreference,
+                    isPriorityDuckingEnabled: isPriorityDuckingEnabled,
+                    onSetVolume: { onSetVolume?($0) },
+                    onSetLocalMuted: { onSetLocalMuted?($0) },
+                    onResetAudio: {
+                        if let onResetAudio {
+                            onResetAudio()
+                        } else {
+                            onSetVolume?(ParticipantAudioPreference.defaultVolume)
+                            onSetLocalMuted?(false)
+                        }
+                    },
+                    onOpenAudioMixer: onOpenAudioMixer.map { handler in
+                        {
+                            activePopoverKind = nil
+                            handler()
+                        }
+                    },
+                    onSetFriend: onSetFriend,
+                    onSetIgnored: onSetIgnored,
+                    onSetNote: onSetNote
+                )
+            case .note:
+                UserNoteEditorPopover(
+                    participant: participant,
+                    initialNote: socialPreference.note,
+                    onSaveNote: { updated in
+                        onSetNote?(updated)
+                        activePopoverKind = nil
+                    },
+                    onCancel: {
+                        activePopoverKind = nil
                     }
-                },
-                onOpenAudioMixer: onOpenAudioMixer.map { handler in
-                    {
-                        isShowingAudioPopover = false
-                        handler()
-                    }
-                }
-            )
+                )
+            }
         }
         .contextMenu {
             if !participant.isSelf, let onSendDirectMessage {
@@ -642,8 +788,57 @@ private struct UserRowView: View {
                     Label("Direct Message", systemImage: "envelope")
                 }
             }
-            if !participant.isSelf, let onToggleIgnore {
-                Button {
+            if hasSocialControls {
+                if let onSetFriend {
+                    Button {
+                        onSetFriend(!socialPreference.isFriend)
+                    } label: {
+                        Label(
+                            socialPreference.isFriend ? "Remove Friend" : "Add Friend",
+                            systemImage: socialPreference.isFriend ? "heart.slash" : "heart"
+                        )
+                    }
+                }
+                if let onSetNote {
+                    Button {
+                        activePopoverKind = .note
+                    } label: {
+                        Label(
+                            socialPreference.note == nil ? "Add Note…" : "Edit Note…",
+                            systemImage: "note.text"
+                        )
+                    }
+                    if socialPreference.note != nil {
+                        Button {
+                            onSetNote(nil)
+                        } label: {
+                            Label("Clear Note", systemImage: "xmark.circle")
+                        }
+                    }
+                }
+                if let onSetIgnored {
+                    Divider()
+                    Button(role: socialPreference.isIgnored ? nil : .destructive) {
+                        onSetIgnored(!socialPreference.isIgnored)
+                    } label: {
+                        Label(
+                            socialPreference.isIgnored ? "Unignore User" : "Ignore User",
+                            systemImage: socialPreference.isIgnored ? "eye" : "eye.slash"
+                        )
+                    }
+                } else if let onToggleIgnore {
+                    Divider()
+                    Button(role: isIgnored ? nil : .destructive) {
+                        onToggleIgnore()
+                    } label: {
+                        Label(
+                            isIgnored ? "Unignore User" : "Ignore User",
+                            systemImage: isIgnored ? "eye" : "eye.slash"
+                        )
+                    }
+                }
+            } else if !participant.isSelf, let onToggleIgnore {
+                Button(role: isIgnored ? nil : .destructive) {
                     onToggleIgnore()
                 } label: {
                     Label(
@@ -653,16 +848,22 @@ private struct UserRowView: View {
                 }
             }
             if hasAudioControls {
+                if hasSocialControls {
+                    Divider()
+                }
                 Button {
                     onSetLocalMuted?(!participant.isLocalMuted)
                 } label: {
+                    let unmuteLabel = socialPreference.isIgnored
+                        ? "Unmute Locally (Override)"
+                        : "Unmute Locally"
                     Label(
-                        participant.isLocalMuted ? "Unmute Locally" : "Local Mute",
+                        participant.isLocalMuted ? unmuteLabel : "Local Mute",
                         systemImage: participant.isLocalMuted ? "speaker.wave.2.fill" : "speaker.slash.fill"
                     )
                 }
                 Button {
-                    isShowingAudioPopover = true
+                    activePopoverKind = .audio
                 } label: {
                     Label("Audio Settings…", systemImage: "slider.horizontal.3")
                 }
@@ -673,6 +874,17 @@ private struct UserRowView: View {
     @ViewBuilder
     private var statusIcons: some View {
         HStack(spacing: 4) {
+            if !participant.isSelf && socialPreference.isIgnored {
+                Image(systemName: "eye.slash.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Ignored user")
+                    .help(
+                        socialPreference.ignoreVoiceUnmuteOverride
+                            ? "Ignored (chat hidden; voice manually unmuted)"
+                            : "Ignored (chat hidden and locally muted)"
+                    )
+            }
             if participant.isLocalMuted {
                 Image(systemName: "speaker.slash.fill")
                     .font(.system(size: 11))
@@ -745,33 +957,124 @@ private struct TalkingAvatarView: View {
     }
 }
 
+private struct UserNoteEditorPopover: View {
+    let participant: MumboParticipant
+    let initialNote: String?
+    let onSaveNote: (String?) -> Void
+    let onCancel: () -> Void
+
+    @State private var draftNote: String
+
+    init(
+        participant: MumboParticipant,
+        initialNote: String?,
+        onSaveNote: @escaping (String?) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.participant = participant
+        self.initialNote = initialNote
+        self.onSaveNote = onSaveNote
+        self.onCancel = onCancel
+        _draftNote = State(initialValue: initialNote ?? "")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 6) {
+                Image(systemName: "note.text")
+                    .foregroundStyle(Color.accentColor)
+                Text("Note for \(participant.displayName)")
+                    .font(.headline)
+                    .lineLimit(1)
+            }
+
+            TextField("Custom note (e.g. Raid Leader)", text: $draftNote)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit {
+                    onSaveNote(draftNote)
+                }
+
+            HStack {
+                Text("Clearing the note reverts to \(participant.displayName).")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                Spacer()
+                Text("\(min(draftNote.count, ParticipantSocialPreference.maxNoteLength))/\(ParticipantSocialPreference.maxNoteLength)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 8) {
+                if initialNote != nil || !draftNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button("Clear Note", role: .destructive) {
+                        draftNote = ""
+                        onSaveNote(nil)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                Spacer()
+                Button("Cancel", action: onCancel)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Button("Save") {
+                    onSaveNote(draftNote)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        }
+        .padding(16)
+        .frame(width: 280)
+    }
+}
+
 private struct UserAudioSettingsPopover: View {
     let participant: MumboParticipant
+    let socialPreference: ParticipantSocialPreference
     let isPriorityDuckingEnabled: Bool
     let onSetVolume: (Double) -> Void
     let onSetLocalMuted: (Bool) -> Void
     let onResetAudio: () -> Void
     let onOpenAudioMixer: (() -> Void)?
+    let onSetFriend: ((Bool) -> Void)?
+    let onSetIgnored: ((Bool) -> Void)?
+    let onSetNote: ((String?) -> Void)?
 
     @State private var volume: Double
     @State private var isLocalMuted: Bool
+    @State private var isFriend: Bool
+    @State private var isIgnored: Bool
+    @State private var draftNote: String
 
     init(
         participant: MumboParticipant,
+        socialPreference: ParticipantSocialPreference = .default,
         isPriorityDuckingEnabled: Bool = true,
         onSetVolume: @escaping (Double) -> Void,
         onSetLocalMuted: @escaping (Bool) -> Void,
         onResetAudio: @escaping () -> Void = {},
-        onOpenAudioMixer: (() -> Void)? = nil
+        onOpenAudioMixer: (() -> Void)? = nil,
+        onSetFriend: ((Bool) -> Void)? = nil,
+        onSetIgnored: ((Bool) -> Void)? = nil,
+        onSetNote: ((String?) -> Void)? = nil
     ) {
         self.participant = participant
+        self.socialPreference = socialPreference
         self.isPriorityDuckingEnabled = isPriorityDuckingEnabled
         self.onSetVolume = onSetVolume
         self.onSetLocalMuted = onSetLocalMuted
         self.onResetAudio = onResetAudio
         self.onOpenAudioMixer = onOpenAudioMixer
+        self.onSetFriend = onSetFriend
+        self.onSetIgnored = onSetIgnored
+        self.onSetNote = onSetNote
         _volume = State(initialValue: ParticipantAudioPreference.clampVolume(participant.localVolume))
         _isLocalMuted = State(initialValue: participant.isLocalMuted)
+        _isFriend = State(initialValue: socialPreference.isFriend)
+        _isIgnored = State(initialValue: socialPreference.isIgnored)
+        _draftNote = State(initialValue: socialPreference.note ?? "")
     }
 
     private var isUnitySnapped: Bool {
@@ -782,11 +1085,19 @@ private struct UserAudioSettingsPopover: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 6) {
                 Image(systemName: "person.fill")
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(isFriend && !isIgnored ? Color.pink : Color.accentColor)
                 Text(participant.displayName)
                     .font(.headline)
                     .lineLimit(1)
                 Spacer()
+                if isFriend && !isIgnored {
+                    Label("Friend", systemImage: "heart.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.pink)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.pink.opacity(0.14), in: Capsule())
+                }
                 if participant.isPrioritySpeaker {
                     Label("Priority", systemImage: "star.fill")
                         .font(.caption2.weight(.semibold))
@@ -828,12 +1139,25 @@ private struct UserAudioSettingsPopover: View {
                 )
             }
 
-            Toggle("Local Mute", isOn: $isLocalMuted)
-                .onChange(of: isLocalMuted) { _, muted in
-                    onSetLocalMuted(muted)
-                }
+            Toggle(
+                "Local Mute",
+                isOn: Binding(
+                    get: { isLocalMuted },
+                    set: { muted in
+                        isLocalMuted = muted
+                        onSetLocalMuted(muted)
+                    }
+                )
+            )
+            .onChange(of: participant.isLocalMuted) { _, updated in
+                isLocalMuted = updated
+            }
 
-            if participant.isPrioritySpeaker {
+            if isIgnored && !isLocalMuted {
+                Text("Manual voice unmute override active while user remains ignored in chat.")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            } else if participant.isPrioritySpeaker {
                 Text("Priority Speaker — locally muting prevents ducking other participants.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -841,6 +1165,62 @@ private struct UserAudioSettingsPopover: View {
                 Text("Ducking active when a Priority Speaker speaks in this channel.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+            }
+
+            if onSetFriend != nil || onSetIgnored != nil || onSetNote != nil {
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    if let onSetFriend {
+                        Toggle("Local Friend", isOn: $isFriend)
+                            .onChange(of: isFriend) { _, value in
+                                onSetFriend(value)
+                            }
+                    }
+
+                    if let onSetIgnored {
+                        Toggle("Ignore User", isOn: $isIgnored)
+                            .onChange(of: isIgnored) { _, value in
+                                onSetIgnored(value)
+                                if value {
+                                    isLocalMuted = true
+                                }
+                            }
+                        if isIgnored {
+                            Text("Hides channel & PM messages and defaults to local voice mute.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if let onSetNote {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("User Note")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
+                                TextField("Add custom note…", text: $draftNote)
+                                    .textFieldStyle(.roundedBorder)
+                                    .onSubmit {
+                                        onSetNote(draftNote)
+                                    }
+                                Button("Save") {
+                                    onSetNote(draftNote)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            if !draftNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Button("Clear Note", role: .destructive) {
+                                    draftNote = ""
+                                    onSetNote(nil)
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.caption2)
+                            }
+                        }
+                    }
+                }
             }
 
             Divider()

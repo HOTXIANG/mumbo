@@ -271,6 +271,100 @@ public enum MumboColorSchemeOption: String, CaseIterable, Identifiable, Codable,
     }
 }
 
+/// Canonical per-user local social preference persisted under `(canonicalServerKey, userIdentity)`.
+/// Keyed strictly by `(canonicalServerKey, userIdentity)` — never X.509 `userHash` or transient LiveKit `participant.sid`.
+public struct ParticipantSocialPreference: Codable, Equatable, Hashable, Sendable {
+    public static let maxNoteLength: Int = 200
+    public static let `default` = ParticipantSocialPreference()
+
+    public var isFriend: Bool
+    public var isIgnored: Bool
+    /// When `isIgnored` is `true`, local voice mute is applied by default unless the user
+    /// explicitly sets this independent manual unmute override to `true`.
+    public var ignoreVoiceUnmuteOverride: Bool
+    public var note: String?
+
+    enum CodingKeys: String, CodingKey {
+        case isFriend = "is_friend"
+        case isIgnored = "is_ignored"
+        case ignoreVoiceUnmuteOverride = "ignore_voice_unmute_override"
+        case note
+    }
+
+    public init(
+        isFriend: Bool = false,
+        isIgnored: Bool = false,
+        ignoreVoiceUnmuteOverride: Bool = false,
+        note: String? = nil
+    ) {
+        self.isFriend = isFriend
+        self.isIgnored = isIgnored
+        self.ignoreVoiceUnmuteOverride = isIgnored ? ignoreVoiceUnmuteOverride : false
+        self.note = Self.normalizeNote(note)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let isFriend = (try? container.decodeIfPresent(Bool.self, forKey: .isFriend)) ?? false
+        let isIgnored = (try? container.decodeIfPresent(Bool.self, forKey: .isIgnored)) ?? false
+        let rawOverride = (try? container.decodeIfPresent(Bool.self, forKey: .ignoreVoiceUnmuteOverride)) ?? false
+        let rawNote = try? container.decodeIfPresent(String.self, forKey: .note)
+        self.init(
+            isFriend: isFriend,
+            isIgnored: isIgnored,
+            ignoreVoiceUnmuteOverride: rawOverride,
+            note: rawNote
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(isFriend, forKey: .isFriend)
+        try container.encode(isIgnored, forKey: .isIgnored)
+        try container.encode(isIgnored ? ignoreVoiceUnmuteOverride : false, forKey: .ignoreVoiceUnmuteOverride)
+        try container.encodeIfPresent(Self.normalizeNote(note), forKey: .note)
+    }
+
+    /// Returns `true` when all social fields match unmodified defaults and can be pruned from storage.
+    public var isDefault: Bool {
+        !isFriend && !isIgnored && !ignoreVoiceUnmuteOverride && Self.normalizeNote(note) == nil
+    }
+
+    /// Returns `true` when ignoring this user should default-mute their local voice playout.
+    public var isVoiceMutedByIgnore: Bool {
+        isIgnored && !ignoreVoiceUnmuteOverride
+    }
+
+    /// Resolves effective local voice mute by combining audio preference with ignore-linked
+    /// default mute and any independent manual unmute override.
+    public func effectiveLocalMuted(audioPreference: ParticipantAudioPreference) -> Bool {
+        if isIgnored {
+            return !ignoreVoiceUnmuteOverride
+        }
+        return audioPreference.isLocallyMuted
+    }
+
+    /// Returns the displayed label for a participant: appends the custom note when present,
+    /// and reverts to `serverDisplayName` when the note is cleared or empty.
+    public func resolvedDisplayLabel(serverDisplayName: String) -> String {
+        if let normalized = Self.normalizeNote(note) {
+            return "\(serverDisplayName) (\(normalized))"
+        }
+        return serverDisplayName
+    }
+
+    /// Trims whitespace/newlines, returns `nil` when empty, and clamps length to `maxNoteLength`.
+    public static func normalizeNote(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.count > maxNoteLength {
+            return String(trimmed.prefix(maxNoteLength))
+        }
+        return trimmed
+    }
+}
+
 public struct MumboNotificationPreferences: Codable, Equatable, Sendable {
     public static let defaults = MumboNotificationPreferences()
 
@@ -318,6 +412,7 @@ public struct MumboNotificationPreferences: Codable, Equatable, Sendable {
 @MainActor
 public final class MumboPreferencesStore: ObservableObject {
     nonisolated public static let defaultParticipantAudioStorageKey = "mumbo.prefs.participantAudio.v1"
+    nonisolated public static let defaultParticipantSocialStorageKey = "mumbo.prefs.participantSocial.v1"
     /// Locked audio pipeline sample rate (`#28-D2=A`).
     nonisolated public static let lockedSampleRateHz: Int = 48_000
     /// Unified 48 kHz buffer size tiers (`#28-D2=A`).
@@ -357,6 +452,7 @@ public final class MumboPreferencesStore: ObservableObject {
 
     private let userDefaults: UserDefaults
     private let participantAudioStorageKey: String
+    private let participantSocialStorageKey: String
     private let channelDisplayStorageKey: String
     private let ignoredParticipantsStorageKey: String
     private var isSyncingPTTBinding = false
@@ -554,6 +650,11 @@ public final class MumboPreferencesStore: ObservableObject {
     /// Default entries (`volume == 1.0 && !isLocallyMuted`) and empty server maps are pruned automatically.
     @Published public private(set) var participantAudioPreferencesByServer: [String: [String: ParticipantAudioPreference]]
 
+    /// Persisted per-user local friends, ignore entries (with optional voice-unmute override),
+    /// and custom user notes grouped strictly by canonical `serverKey` -> `userIdentity`.
+    /// Default entries and empty server maps are pruned automatically.
+    @Published public private(set) var participantSocialPreferencesByServer: [String: [String: ParticipantSocialPreference]]
+
     /// Whether locally hidden channels are shown in the channel tree.
     @Published public var showHiddenChannels: Bool {
         didSet { userDefaults.set(showHiddenChannels, forKey: Keys.showHiddenChannels) }
@@ -569,12 +670,14 @@ public final class MumboPreferencesStore: ObservableObject {
         userDefaults: UserDefaults = .standard,
         participantAudioStorageKey: String = MumboPreferencesStore.defaultParticipantAudioStorageKey,
         channelDisplayStorageKey: String = MumboPreferencesStore.defaultChannelDisplayStorageKey,
-        ignoredParticipantsStorageKey: String = MumboPreferencesStore.defaultIgnoredParticipantsStorageKey
+        ignoredParticipantsStorageKey: String = MumboPreferencesStore.defaultIgnoredParticipantsStorageKey,
+        participantSocialStorageKey: String = MumboPreferencesStore.defaultParticipantSocialStorageKey
     ) {
         self.userDefaults = userDefaults
         self.participantAudioStorageKey = participantAudioStorageKey
         self.channelDisplayStorageKey = channelDisplayStorageKey
         self.ignoredParticipantsStorageKey = ignoredParticipantsStorageKey
+        self.participantSocialStorageKey = participantSocialStorageKey
 
         self.colorSchemeOption = userDefaults.string(forKey: Keys.colorSchemeOption)
             .flatMap(MumboColorSchemeOption.init(rawValue:)) ?? .system
@@ -670,6 +773,10 @@ public final class MumboPreferencesStore: ObservableObject {
             from: userDefaults,
             key: participantAudioStorageKey
         )
+        self.participantSocialPreferencesByServer = Self.loadParticipantSocialPreferences(
+            from: userDefaults,
+            key: participantSocialStorageKey
+        )
         self.showHiddenChannels = userDefaults.object(forKey: Keys.showHiddenChannels) as? Bool ?? false
         self.channelDisplayPreferencesByServer = Self.loadChannelDisplayPreferences(
             from: userDefaults,
@@ -685,7 +792,13 @@ public final class MumboPreferencesStore: ObservableObject {
 
     public func ignoredParticipants(forServerKey serverKey: String) -> Set<String> {
         guard let normalizedServer = Self.normalizedComponent(serverKey) else { return [] }
-        return ignoredParticipantIDsByServer[normalizedServer] ?? []
+        var combined = ignoredParticipantIDsByServer[normalizedServer] ?? []
+        if let social = participantSocialPreferencesByServer[normalizedServer] {
+            for (identity, pref) in social where pref.isIgnored {
+                combined.insert(identity)
+            }
+        }
+        return combined
     }
 
     public func isParticipantIgnored(serverKey: String, identity: String) -> Bool {
@@ -694,12 +807,12 @@ public final class MumboPreferencesStore: ObservableObject {
     }
 
     public func setParticipantIgnored(serverKey: String, identity: String, ignored: Bool) {
-        guard let normalizedServer = Self.normalizedComponent(serverKey),
-              let normalizedIdentity = Self.normalizedComponent(identity) else {
-            return
-        }
+        setParticipantIgnored(serverKey: serverKey, identity: identity, isIgnored: ignored)
+    }
+
+    private func syncIgnoredParticipantID(_ normalizedIdentity: String, serverKey normalizedServer: String, isIgnored: Bool) {
         var current = ignoredParticipantIDsByServer[normalizedServer] ?? []
-        if ignored {
+        if isIgnored {
             current.insert(normalizedIdentity)
         } else {
             current.remove(normalizedIdentity)
@@ -1178,5 +1291,205 @@ public final class MumboPreferencesStore: ObservableObject {
             return ParticipantAudioPreference(volume: volume, isLocallyMuted: muted)
         }
         return nil
+    }
+
+    // MARK: - Canonical Per-User Social Lists & Notes Persistence
+
+    public var storedParticipantSocialEntryCount: Int {
+        participantSocialPreferencesByServer.values.reduce(0) { $0 + $1.count }
+    }
+
+    public func participantSocialPreference(serverKey: String, identity: String) -> ParticipantSocialPreference {
+        guard let normalizedServer = Self.normalizedComponent(serverKey),
+              let normalizedIdentity = Self.normalizedComponent(identity) else {
+            return .default
+        }
+        return participantSocialPreferencesByServer[normalizedServer]?[normalizedIdentity] ?? .default
+    }
+
+    public func participantSocialPreferences(forServerKey serverKey: String) -> [String: ParticipantSocialPreference] {
+        guard let normalizedServer = Self.normalizedComponent(serverKey) else {
+            return [:]
+        }
+        return participantSocialPreferencesByServer[normalizedServer] ?? [:]
+    }
+
+    public func isParticipantFriend(serverKey: String, identity: String) -> Bool {
+        participantSocialPreference(serverKey: serverKey, identity: identity).isFriend
+    }
+
+    public func participantNote(serverKey: String, identity: String) -> String? {
+        participantSocialPreference(serverKey: serverKey, identity: identity).note
+    }
+
+    /// Computes effective local voice mute combining audio preference with ignore-linked
+    /// default mute and any independent manual unmute override.
+    public func effectiveParticipantLocalMuted(serverKey: String, identity: String) -> Bool {
+        let social = participantSocialPreference(serverKey: serverKey, identity: identity)
+        let audio = participantAudioPreference(serverKey: serverKey, identity: identity)
+        return social.effectiveLocalMuted(audioPreference: audio)
+    }
+
+    public func setParticipantFriend(
+        serverKey: String,
+        identity: String,
+        isFriend: Bool
+    ) {
+        guard let normalizedServer = Self.normalizedComponent(serverKey),
+              let normalizedIdentity = Self.normalizedComponent(identity) else {
+            return
+        }
+        var current = participantSocialPreferencesByServer[normalizedServer]?[normalizedIdentity] ?? .default
+        current.isFriend = isFriend
+        storeParticipantSocialPreference(current, serverKey: normalizedServer, identity: normalizedIdentity)
+    }
+
+    /// Sets or clears ignore state for `(serverKey, identity)`.
+    /// Ignoring a user resets `ignoreVoiceUnmuteOverride` to `false` so local voice mute applies by default.
+    public func setParticipantIgnored(
+        serverKey: String,
+        identity: String,
+        isIgnored: Bool
+    ) {
+        guard let normalizedServer = Self.normalizedComponent(serverKey),
+              let normalizedIdentity = Self.normalizedComponent(identity) else {
+            return
+        }
+        var current = participantSocialPreferencesByServer[normalizedServer]?[normalizedIdentity] ?? .default
+        current.isIgnored = isIgnored
+        current.ignoreVoiceUnmuteOverride = false
+        storeParticipantSocialPreference(current, serverKey: normalizedServer, identity: normalizedIdentity)
+        syncIgnoredParticipantID(normalizedIdentity, serverKey: normalizedServer, isIgnored: isIgnored)
+    }
+
+    /// Persists an independent manual per-user voice unmute override while the user remains ignored.
+    public func setParticipantIgnoreVoiceUnmuteOverride(
+        serverKey: String,
+        identity: String,
+        unmutedOverride: Bool
+    ) {
+        guard let normalizedServer = Self.normalizedComponent(serverKey),
+              let normalizedIdentity = Self.normalizedComponent(identity) else {
+            return
+        }
+        var current = participantSocialPreferencesByServer[normalizedServer]?[normalizedIdentity] ?? .default
+        guard current.isIgnored else { return }
+        current.ignoreVoiceUnmuteOverride = unmutedOverride
+        storeParticipantSocialPreference(current, serverKey: normalizedServer, identity: normalizedIdentity)
+    }
+
+    /// Sets or clears a custom local note for `(serverKey, identity)`.
+    /// Passing `nil` or whitespace-only clears the note and reverts display back to the server display name.
+    @discardableResult
+    public func setParticipantNote(
+        serverKey: String,
+        identity: String,
+        note: String?
+    ) -> String? {
+        let normalizedNote = ParticipantSocialPreference.normalizeNote(note)
+        guard let normalizedServer = Self.normalizedComponent(serverKey),
+              let normalizedIdentity = Self.normalizedComponent(identity) else {
+            return normalizedNote
+        }
+        var current = participantSocialPreferencesByServer[normalizedServer]?[normalizedIdentity] ?? .default
+        current.note = normalizedNote
+        storeParticipantSocialPreference(current, serverKey: normalizedServer, identity: normalizedIdentity)
+        return normalizedNote
+    }
+
+    public func resetParticipantSocialPreference(serverKey: String, identity: String) {
+        guard let normalizedServer = Self.normalizedComponent(serverKey),
+              let normalizedIdentity = Self.normalizedComponent(identity) else {
+            return
+        }
+        storeParticipantSocialPreference(.default, serverKey: normalizedServer, identity: normalizedIdentity)
+    }
+
+    private func storeParticipantSocialPreference(
+        _ preference: ParticipantSocialPreference,
+        serverKey: String,
+        identity: String
+    ) {
+        var next = participantSocialPreferencesByServer
+        let normalized = ParticipantSocialPreference(
+            isFriend: preference.isFriend,
+            isIgnored: preference.isIgnored,
+            ignoreVoiceUnmuteOverride: preference.ignoreVoiceUnmuteOverride,
+            note: preference.note
+        )
+        if normalized.isDefault {
+            next[serverKey]?.removeValue(forKey: identity)
+            if next[serverKey]?.isEmpty == true {
+                next.removeValue(forKey: serverKey)
+            }
+        } else {
+            next[serverKey, default: [:]][identity] = normalized
+        }
+        participantSocialPreferencesByServer = next
+        persistParticipantSocialPreferences()
+    }
+
+    private func persistParticipantSocialPreferences() {
+        if participantSocialPreferencesByServer.isEmpty {
+            userDefaults.removeObject(forKey: participantSocialStorageKey)
+            return
+        }
+        if let data = try? JSONEncoder().encode(participantSocialPreferencesByServer) {
+            userDefaults.set(data, forKey: participantSocialStorageKey)
+        }
+    }
+
+    /// Tolerantly loads persisted per-user social lists and notes.
+    /// Corrupted bytes, legacy flat dictionaries, or malformed individual entries fall back safely
+    /// without crashing and without leaking unkeyed entries across servers.
+    private static func loadParticipantSocialPreferences(
+        from userDefaults: UserDefaults,
+        key: String
+    ) -> [String: [String: ParticipantSocialPreference]] {
+        guard let data = userDefaults.data(forKey: key),
+              let rawRoot = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            return [:]
+        }
+
+        var sanitized: [String: [String: ParticipantSocialPreference]] = [:]
+        for (rawServerKey, rawServerValue) in rawRoot {
+            guard let serverKey = normalizedComponent(rawServerKey),
+                  let rawUsers = rawServerValue as? [String: Any] else {
+                continue
+            }
+
+            var validUsers: [String: ParticipantSocialPreference] = [:]
+            for (rawIdentity, rawPrefValue) in rawUsers {
+                guard let identity = normalizedComponent(rawIdentity),
+                      let pref = decodeTolerantSocialPreference(rawPrefValue),
+                      !pref.isDefault else {
+                    continue
+                }
+                validUsers[identity] = pref
+            }
+
+            if !validUsers.isEmpty {
+                sanitized[serverKey] = validUsers
+            }
+        }
+        return sanitized
+    }
+
+    private static func decodeTolerantSocialPreference(_ rawValue: Any) -> ParticipantSocialPreference? {
+        guard let dict = rawValue as? [String: Any] else {
+            return nil
+        }
+        let isFriend = (dict["is_friend"] as? Bool) ?? (dict["isFriend"] as? Bool) ?? false
+        let isIgnored = (dict["is_ignored"] as? Bool) ?? (dict["isIgnored"] as? Bool) ?? false
+        let unmuteOverride = (dict["ignore_voice_unmute_override"] as? Bool)
+            ?? (dict["ignoreVoiceUnmuteOverride"] as? Bool)
+            ?? false
+        let note = dict["note"] as? String
+        return ParticipantSocialPreference(
+            isFriend: isFriend,
+            isIgnored: isIgnored,
+            ignoreVoiceUnmuteOverride: unmuteOverride,
+            note: note
+        )
     }
 }

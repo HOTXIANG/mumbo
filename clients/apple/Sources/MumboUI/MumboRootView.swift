@@ -452,6 +452,16 @@ public struct MumboWorkspaceView: View {
                     onOpenAudioMixer: { _ in
                         showingAudioMixer = true
                     },
+                    socialPreferences: store.participantSocialPreferences,
+                    onSetParticipantFriend: { id, isFriend in
+                        store.setParticipantFriend(id: id, isFriend: isFriend)
+                    },
+                    onSetParticipantIgnored: { id, isIgnored in
+                        Task { await store.setParticipantIgnored(id: id, isIgnored: isIgnored) }
+                    },
+                    onSetParticipantNote: { id, note in
+                        store.setParticipantNote(id: id, note: note)
+                    },
                     unreadCountsByChannel: store.unreadCountsByChannel,
                     onSendDirectMessage: { participant in
                         directMessageTarget = MessagesView.DirectMessageTarget(
@@ -463,7 +473,7 @@ public struct MumboWorkspaceView: View {
                     },
                     onToggleIgnoreParticipant: { participant in
                         let next = !store.isParticipantIgnored(participant.id)
-                        store.setParticipantIgnored(id: participant.id, ignored: next)
+                        Task { await store.setParticipantIgnored(id: participant.id, isIgnored: next) }
                     },
                     isParticipantIgnored: { id in
                         store.isParticipantIgnored(id)
@@ -809,6 +819,7 @@ public struct MumboWorkspaceView: View {
                     messages: store.timelineMessages(for: channel.id),
                     isJoined: isJoined,
                     localIdentity: store.activeBookmark?.identity,
+                    socialPreferences: store.participantSocialPreferences,
                     hasMoreHistory: store.chatHistoryHasMoreByChannel[channel.id] ?? false,
                     isLoadingHistory: store.isLoadingChatHistoryByChannel.contains(channel.id),
                     attachmentsByID: store.attachmentsByID,
