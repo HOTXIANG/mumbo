@@ -3516,3 +3516,120 @@ components:
           type: boolean
         recorder:
           type: boolean
+
+    MediaConnectionQuality:
+      type: string
+      enum: [unknown, excellent, good, poor, lost]
+      description: Aggregated client media connection quality enum.
+
+    MediaTransportType:
+      type: string
+      enum: [unknown, udp, tcp, turn, webtransport]
+      description: |
+        Coarse media transport type without exposing raw candidate IPs, ports,
+        TURN server URLs, or credentials.
+
+    MediaICEState:
+      type: string
+      enum: [unknown, new, checking, connected, completed, disconnected, failed, closed]
+      description: W3C ICE transport state (or `unknown` when unavailable).
+
+    MediaQoSSnapshot:
+      type: object
+      additionalProperties: false
+      required: [connection_quality, transport_type, ice_state, updated_at]
+      description: |
+        Standardized cross-platform client media QoS snapshot. Contains only
+        aggregated network metrics and transport/ICE state enums; MUST NOT
+        expose raw candidate IPs, TURN credentials, or room JWTs.
+      properties:
+        connection_quality:
+          $ref: "#/components/schemas/MediaConnectionQuality"
+        rtt_ms:
+          type: ["number", "null"]
+          minimum: 0
+          description: Round-trip time in milliseconds, or null when unavailable.
+        jitter_ms:
+          type: ["number", "null"]
+          minimum: 0
+          description: Audio receive jitter in milliseconds, or null when unavailable.
+        packet_loss_ratio:
+          type: ["number", "null"]
+          minimum: 0
+          maximum: 1
+          description: Packet loss ratio in [0.0, 1.0], or null when unavailable.
+        bitrate_kbps:
+          type: ["number", "null"]
+          minimum: 0
+          description: Combined audio media bitrate in kbps, or null when unavailable.
+        audio_codec:
+          type: ["string", "null"]
+          maxLength: 64
+          description: Active audio codec MIME type (e.g. `audio/opus`), or null when unavailable.
+        transport_type:
+          $ref: "#/components/schemas/MediaTransportType"
+        ice_state:
+          $ref: "#/components/schemas/MediaICEState"
+        updated_at:
+          type: string
+          format: date-time
+          description: RFC3339 timestamp when this snapshot was sampled.
+
+    VoiceConnectionState:
+      type: object
+      description: |
+        Client voice transport connection state aligned across Apple
+        `MumboSessionController`, Rust `VoiceConnectionState`, and Web
+        `WebConnectionState`.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [status]
+          properties:
+            status:
+              type: string
+              const: disconnected
+        - type: object
+          additionalProperties: false
+          required: [status, room_name]
+          properties:
+            status:
+              type: string
+              const: connecting
+            room_name:
+              type: string
+        - type: object
+          additionalProperties: false
+          required: [status, room_name]
+          properties:
+            status:
+              type: string
+              const: connected
+            room_name:
+              type: string
+        - type: object
+          additionalProperties: false
+          required: [status, message]
+          properties:
+            status:
+              type: string
+              const: failed
+            message:
+              type: string
+
+    MediaQoSResponse:
+      type: object
+      additionalProperties: false
+      required: [available, connection_state, qos]
+      description: |
+        Client MCP debug bridge envelope returned by `get_media_qos` and
+        `mumbo-client://media-qos`.
+      properties:
+        available:
+          type: boolean
+        connection_state:
+          $ref: "#/components/schemas/VoiceConnectionState"
+        qos:
+          oneOf:
+            - $ref: "#/components/schemas/MediaQoSSnapshot"
+            - type: "null"

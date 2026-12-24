@@ -339,6 +339,15 @@ public final class MumboClientMCPServer {
                 toolResult = .error("action must be 'upsert' or 'remove'")
             }
 
+        case "get_media_qos":
+            let qos = await session.fetchMediaQoS()
+            let qosJSON: JSONValue = qos.flatMap { try? JSONValue.fromEncodable($0) } ?? .null
+            toolResult = .json(.object([
+                "available": .bool(qos != nil),
+                "connection_state": session.connectionStateJSON(),
+                "qos": qosJSON
+            ]))
+
         case "client_refresh_from_server" where session.apiClient != nil:
             do {
                 try await session.refreshFromServer()
@@ -419,6 +428,16 @@ public final class MumboClientMCPServer {
                 JSONValue.object([
                     "count": .int(session.eventLog.count),
                     "events": items
+                ]).prettyJSONString()
+            )
+        case "mumbo-client://media-qos":
+            let qos = session.currentMediaQoS
+            let qosJSON: JSONValue = qos.flatMap { try? JSONValue.fromEncodable($0) } ?? .null
+            return .success(
+                JSONValue.object([
+                    "available": .bool(qos != nil),
+                    "connection_state": session.connectionStateJSON(),
+                    "qos": qosJSON
                 ]).prettyJSONString()
             )
         default:
@@ -564,6 +583,11 @@ public final class MumboClientMCPServer {
                         "talking_state": .object(["type": .string("string"), "enum": .array([.string("passive"), .string("talking")])])
                     ])
                 ])
+            ),
+            MCPTool(
+                name: "get_media_qos",
+                description: "Read the client's standardized MediaQoSSnapshot (connection quality, RTT, jitter, packet loss ratio, bitrate, audio codec, transport type, ICE state, updated_at). Read-only, loopback/debug-only, and strictly redacted: never exposes candidate IPs, TURN credentials, or room JWTs.",
+                inputSchema: .object(["type": .string("object"), "additionalProperties": .bool(false), "properties": .object([:])])
             )
         ]
 
@@ -597,7 +621,8 @@ public final class MumboClientMCPServer {
             MCPResource(uri: "mumbo-client://state", name: "Client Session State"),
             MCPResource(uri: "mumbo-client://channels", name: "Client Channel Tree"),
             MCPResource(uri: "mumbo-client://participants", name: "Client Participants"),
-            MCPResource(uri: "mumbo-client://events", name: "Client Debug Events")
+            MCPResource(uri: "mumbo-client://events", name: "Client Debug Events"),
+            MCPResource(uri: "mumbo-client://media-qos", name: "Client Media QoS")
         ]
     }
 
