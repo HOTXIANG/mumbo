@@ -1246,7 +1246,16 @@ public final class MumboLockFreePCMRingBuffer: @unchecked Sendable {
         return Int(min(used, capacityU32))
     }
 
-    /// Control-thread reset when playback stops (never call concurrently with active producer/consumer).
+    /// Consumer-only drain: discards queued frames by advancing `readIndex` to the current
+    /// `writeIndex` without mutating `writeIndex`, `activeSourceChannels`, or `storage`.
+    /// Safe to call after stopping the consumer render callback even while the producer may still run.
+    public func drain() {
+        let w = writeIndex.loadAcquire()
+        readIndex.storeRelease(w)
+    }
+
+    /// Full reset when both producer and consumer are confirmed completely stopped and detached.
+    /// Never call concurrently with an active producer (`writeNonInterleaved`) or consumer (`readNonInterleaved`).
     public func reset() {
         readIndex.storeRelease(0)
         writeIndex.storeRelease(0)

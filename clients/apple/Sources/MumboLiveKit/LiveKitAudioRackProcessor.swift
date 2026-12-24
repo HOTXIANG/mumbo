@@ -15,6 +15,8 @@ private final class MumboLocalSidetonePlayer: @unchecked Sendable {
     private var sourceNode: AVAudioSourceNode?
     private var configuredRate: Int = 0
     private var configuredChannels: Int = 0
+    private var failedRate: Int = 0
+    private var failedChannels: Int = 0
     private var _isRunning = false
 
     init(ringBuffer: MumboLockFreePCMRingBuffer) {
@@ -51,8 +53,11 @@ private final class MumboLocalSidetonePlayer: @unchecked Sendable {
         if _isRunning && configuredRate == clampedRate && configuredChannels == clampedChannels {
             return
         }
+        if !_isRunning && failedRate == clampedRate && failedChannels == clampedChannels {
+            return
+        }
 
-        stopLocked(resetRing: configuredRate != clampedRate || configuredChannels != clampedChannels)
+        stopLocked(drainRing: configuredRate != clampedRate || configuredChannels != clampedChannels, clearFailure: true)
 
         guard let format = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
@@ -94,14 +99,19 @@ private final class MumboLocalSidetonePlayer: @unchecked Sendable {
             sourceNode = node
             configuredRate = clampedRate
             configuredChannels = clampedChannels
+            failedRate = 0
+            failedChannels = 0
             _isRunning = true
         } catch {
             // Headless environments or unavailable output routes fail open without crashing.
+            // Record the failing format so the 100ms maintenance timer does not recreate engines endlessly.
             newEngine.stop()
             engine = nil
             sourceNode = nil
             configuredRate = 0
             configuredChannels = 0
+            failedRate = clampedRate
+            failedChannels = clampedChannels
             _isRunning = false
         }
     }
@@ -109,10 +119,10 @@ private final class MumboLocalSidetonePlayer: @unchecked Sendable {
     func stop() {
         controlLock.lock()
         defer { controlLock.unlock() }
-        stopLocked(resetRing: true)
+        stopLocked(drainRing: true, clearFailure: true)
     }
 
-    private func stopLocked(resetRing: Bool) {
+    private func stopLocked(drainRing: Bool, clearFailure: Bool) {
         if let engine {
             engine.stop()
             if let sourceNode {
@@ -123,9 +133,14 @@ private final class MumboLocalSidetonePlayer: @unchecked Sendable {
         sourceNode = nil
         configuredRate = 0
         configuredChannels = 0
+        if clearFailure {
+            failedRate = 0
+            failedChannels = 0
+        }
         _isRunning = false
-        if resetRing {
-            ringBuffer.reset()
+        if drainRing {
+            // Consumer-only drain preserves SPSC single-writer ownership even if capture is still in flight.
+            ringBuffer.drain()
         }
     }
 }
@@ -694,9 +709,9 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         lock.unlock()
 
         stopMaintenanceTimer()
-        sidetonePlayer.stop()
         AudioManager.shared.capturePostProcessingDelegate = nil
         AudioManager.shared.renderPreProcessingDelegate = nil
+        sidetonePlayer.stop()
         inputProcessor.resetMeter()
         masterBusProcessor.resetMeter()
         sidechainBus.reset()

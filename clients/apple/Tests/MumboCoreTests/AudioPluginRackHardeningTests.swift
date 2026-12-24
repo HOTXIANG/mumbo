@@ -707,6 +707,76 @@ final class AudioPluginRackHardeningTests: XCTestCase {
         XCTAssertEqual(drainL[200], 0.0, accuracy: 0.0001)
         XCTAssertEqual(drainL[255], 55.0 / 200.0, accuracy: 0.0001)
         XCTAssertEqual(ring.availableFrames, 0)
+
+        // 4. Consumer-only drain() discards queued frames safely without corrupting producer writes.
+        chunkL.withUnsafeMutableBufferPointer { lBuf in
+            chunkR.withUnsafeMutableBufferPointer { rBuf in
+                var ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                ptrs.withUnsafeMutableBufferPointer { p in
+                    XCTAssertEqual(ring.writeNonInterleaved(channels: p.baseAddress!, channelCount: 2, frameCount: 120), 120)
+                }
+            }
+        }
+        XCTAssertEqual(ring.availableFrames, 120)
+        ring.drain()
+        XCTAssertEqual(ring.availableFrames, 0)
+
+        // Subsequent write/read remains aligned and bit-accurate after drain().
+        var postL: [Float] = [0.1, 0.2, 0.3, 0.4]
+        var postR: [Float] = [-0.1, -0.2, -0.3, -0.4]
+        postL.withUnsafeMutableBufferPointer { lBuf in
+            postR.withUnsafeMutableBufferPointer { rBuf in
+                var ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                ptrs.withUnsafeMutableBufferPointer { p in
+                    XCTAssertEqual(ring.writeNonInterleaved(channels: p.baseAddress!, channelCount: 2, frameCount: 4), 4)
+                }
+            }
+        }
+        var postOutL = [Float](repeating: 0, count: 4)
+        var postOutR = [Float](repeating: 0, count: 4)
+        postOutL.withUnsafeMutableBufferPointer { lBuf in
+            postOutR.withUnsafeMutableBufferPointer { rBuf in
+                var ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                ptrs.withUnsafeMutableBufferPointer { p in
+                    XCTAssertEqual(ring.readNonInterleaved(channels: p.baseAddress!, channelCount: 2, frameCount: 4), 4)
+                }
+            }
+        }
+        XCTAssertEqual(postOutL[0], 0.1, accuracy: 0.0001)
+        XCTAssertEqual(postOutL[3], 0.4, accuracy: 0.0001)
+        XCTAssertEqual(postOutR[0], -0.1, accuracy: 0.0001)
+        XCTAssertEqual(postOutR[3], -0.4, accuracy: 0.0001)
+
+        // Concurrent producer write + consumer drain() stress test (zero crashes, finite output).
+        let producerDone = expectation(description: "producer finished")
+        let stopProducer = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+        stopProducer.initialize(to: 0)
+        defer {
+            stopProducer.deinitialize(count: 1)
+            stopProducer.deallocate()
+        }
+        DispatchQueue.global(qos: .userInteractive).async {
+            var bufL = [Float](repeating: 0.3, count: 64)
+            var bufR = [Float](repeating: -0.3, count: 64)
+            bufL.withUnsafeMutableBufferPointer { lBuf in
+                bufR.withUnsafeMutableBufferPointer { rBuf in
+                    var ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                    ptrs.withUnsafeMutableBufferPointer { p in
+                        while MumboLockFreeAtomics.loadInt32(stopProducer) == 0 {
+                            ring.writeNonInterleaved(channels: p.baseAddress!, channelCount: 2, frameCount: 64)
+                        }
+                    }
+                }
+            }
+            producerDone.fulfill()
+        }
+        for _ in 0..<200 {
+            ring.drain()
+        }
+        MumboLockFreeAtomics.storeInt32(1, to: stopProducer)
+        wait(for: [producerDone], timeout: 5.0)
+        ring.drain()
+        XCTAssertEqual(ring.availableFrames, 0)
     }
 
     func testPluginCategoryAutoAndCustomOverridesAndUnavailableSidechain() throws {
