@@ -21,10 +21,11 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the process diagram, threading model,
 ## Prerequisites
 
 - **Rust toolchain** (`rustup` stable, edition 2021).
-- For the native GUI (`default` feature `gui`):
-  - **Ubuntu / Debian**: `sudo apt-get install libgtk-4-dev libadwaita-1-dev pkg-config`
+- For the native GUI (`default` feature `gui` / `--features gui`), **GTK >= 4.12** (`gtk4` feature `v4_12`) and **libadwaita >= 1.4** (`libadwaita` feature `v1_4`) are required (see `Cargo.toml`):
+  - **Ubuntu 24.04+ / Debian**: `sudo apt-get install libgtk-4-dev libadwaita-1-dev pkg-config`
   - **Fedora**: `sudo dnf install gtk4-devel libadwaita-devel pkgconf-pkg-config`
   - **Arch**: `sudo pacman -S gtk4 libadwaita pkgconf`
+  - **Note**: Ubuntu 22.04 LTS ships GTK 4.6 and libadwaita 1.1, which are too old for `--features gui`. Use Ubuntu 24.04+ (or an equivalent newer distro) for GUI builds, or pass `--no-default-features` for headless builds and tests without GTK4/libadwaita.
 
 ## Build & Test
 
