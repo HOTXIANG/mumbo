@@ -127,19 +127,19 @@ const (
 
 // Config holds runtime configuration for mumbo-server.
 type Config struct {
-	ListenAddr                    string
-	LiveKitURL                    string
-	LiveKitAPIKey                 string
-	LiveKitAPISecret              string
-	LiveKitRPCTimeout             time.Duration
-	LiveKitRPCMaxAttempts         int
-	LiveKitRPCRetryBaseDelay      time.Duration
-	LiveKitRPCRetryMaxDelay       time.Duration
-	LiveKitTokenRevocationEnabled bool
-	LiveKitTokenRevocationTTL     time.Duration
-	DataPath                      string
-	PolicyPath                    string
-	ACLPath                       string
+	ListenAddr                      string
+	LiveKitURL                      string
+	LiveKitAPIKey                   string
+	LiveKitAPISecret                string
+	LiveKitRPCTimeout               time.Duration
+	LiveKitRPCMaxAttempts           int
+	LiveKitRPCRetryBaseDelay        time.Duration
+	LiveKitRPCRetryMaxDelay         time.Duration
+	LiveKitTokenRevocationEnabled   bool
+	LiveKitTokenRevocationTTL       time.Duration
+	DataPath                        string
+	PolicyPath                      string
+	ACLPath                         string
 	AuditPath                       string
 	MessagePath                     string
 	AttachmentDir                   string
@@ -153,41 +153,41 @@ type Config struct {
 	AttachmentCleanupInterval       time.Duration
 	AttachmentUploadRateLimitPerMin int
 	AttachmentThumbMaxDim           int
-	ServerName                    string
-	ServerVersion                 string
-	ProtocolVersion               string
-	ReadHeaderTimeout             time.Duration
-	ReadTimeout                   time.Duration
-	WriteTimeout                  time.Duration
-	IdleTimeout                   time.Duration
-	ShutdownTimeout               time.Duration
-	TokenTTL                      time.Duration
-	MCPEnabled                    bool
-	MCPPath                       string
-	MCPAuthToken                  string
-	MCPAllowDebugTools            bool
-	MCPAllowAdminTools            bool
-	AdminEnabled                  bool
-	AdminListenAddr               string
-	AdminBootstrapToken           string
-	AdminBootstrapTokenFile       string
-	AdminCookieSecure             bool
-	AdminMountPath                string
-	AdminUIDir                    string
-	MetricsAddr                   string
-	RedisAddr                     string
-	TrustedProxies                []netip.Prefix
-	TokenRateLimitPerMin          int
-	ChannelCreateRateLimitPerMin  int
-	MessageRateLimitPerMin        int
-	TreeBroadcastRateLimitPerMin  int
-	PublicStatsEnabled            bool
-	ServerLoopbackEnabled         bool
-	StatusRateLimitPerMin         int
-	PresenceReconcileInterval     time.Duration
-	TempChannelGracePeriod        time.Duration
-	IdentityConflictPolicy        string
-	sources                       map[string]string
+	ServerName                      string
+	ServerVersion                   string
+	ProtocolVersion                 string
+	ReadHeaderTimeout               time.Duration
+	ReadTimeout                     time.Duration
+	WriteTimeout                    time.Duration
+	IdleTimeout                     time.Duration
+	ShutdownTimeout                 time.Duration
+	TokenTTL                        time.Duration
+	MCPEnabled                      bool
+	MCPPath                         string
+	MCPAuthToken                    string
+	MCPAllowDebugTools              bool
+	MCPAllowAdminTools              bool
+	AdminEnabled                    bool
+	AdminListenAddr                 string
+	AdminBootstrapToken             string
+	AdminBootstrapTokenFile         string
+	AdminCookieSecure               bool
+	AdminMountPath                  string
+	AdminUIDir                      string
+	MetricsAddr                     string
+	RedisAddr                       string
+	TrustedProxies                  []netip.Prefix
+	TokenRateLimitPerMin            int
+	ChannelCreateRateLimitPerMin    int
+	MessageRateLimitPerMin          int
+	TreeBroadcastRateLimitPerMin    int
+	PublicStatsEnabled              bool
+	ServerLoopbackEnabled           bool
+	StatusRateLimitPerMin           int
+	PresenceReconcileInterval       time.Duration
+	TempChannelGracePeriod          time.Duration
+	IdentityConflictPolicy          string
+	sources                         map[string]string
 }
 
 // IsValidIdentityConflictPolicy reports whether raw is a supported
@@ -301,19 +301,19 @@ func LoadFromEnv() (Config, error) {
 	}
 
 	cfg := Config{
-		ListenAddr:                    getStr("MUMBO_LISTEN_ADDR", DefaultListenAddr),
-		LiveKitURL:                    getStr("LIVEKIT_URL", DefaultLiveKitURL),
-		LiveKitAPIKey:                 getStr("LIVEKIT_API_KEY", DefaultLiveKitAPIKey),
-		LiveKitAPISecret:              getStr("LIVEKIT_API_SECRET", DefaultLiveKitAPISecret),
-		LiveKitRPCTimeout:             DefaultLiveKitRPCTimeout,
-		LiveKitRPCMaxAttempts:         DefaultLiveKitRPCMaxAttempts,
-		LiveKitRPCRetryBaseDelay:      DefaultLiveKitRPCRetryBaseDelay,
-		LiveKitRPCRetryMaxDelay:       DefaultLiveKitRPCRetryMaxDelay,
-		LiveKitTokenRevocationEnabled: DefaultLiveKitTokenRevocationEnabled,
-		LiveKitTokenRevocationTTL:     DefaultLiveKitTokenRevocationTTL,
-		DataPath:                      dataPath,
-		PolicyPath:                    policyPath,
-		ACLPath:                       aclPath,
+		ListenAddr:                      getStr("MUMBO_LISTEN_ADDR", DefaultListenAddr),
+		LiveKitURL:                      getStr("LIVEKIT_URL", DefaultLiveKitURL),
+		LiveKitAPIKey:                   getStr("LIVEKIT_API_KEY", DefaultLiveKitAPIKey),
+		LiveKitAPISecret:                getStr("LIVEKIT_API_SECRET", DefaultLiveKitAPISecret),
+		LiveKitRPCTimeout:               DefaultLiveKitRPCTimeout,
+		LiveKitRPCMaxAttempts:           DefaultLiveKitRPCMaxAttempts,
+		LiveKitRPCRetryBaseDelay:        DefaultLiveKitRPCRetryBaseDelay,
+		LiveKitRPCRetryMaxDelay:         DefaultLiveKitRPCRetryMaxDelay,
+		LiveKitTokenRevocationEnabled:   DefaultLiveKitTokenRevocationEnabled,
+		LiveKitTokenRevocationTTL:       DefaultLiveKitTokenRevocationTTL,
+		DataPath:                        dataPath,
+		PolicyPath:                      policyPath,
+		ACLPath:                         aclPath,
 		AuditPath:                       auditPath,
 		MessagePath:                     messagePath,
 		AttachmentDir:                   attachmentDir,
@@ -327,38 +327,38 @@ func LoadFromEnv() (Config, error) {
 		AttachmentCleanupInterval:       DefaultAttachmentCleanupInterval,
 		AttachmentUploadRateLimitPerMin: DefaultAttachmentUploadRateLimitPerMin,
 		AttachmentThumbMaxDim:           DefaultAttachmentThumbMaxDim,
-		ServerName:                    getStr("MUMBO_SERVER_NAME", DefaultServerName),
-		ServerVersion:                 getStr("MUMBO_SERVER_VERSION", DefaultServerVersion),
-		ProtocolVersion:               DefaultProtocolVersion,
-		ReadHeaderTimeout:             5 * time.Second,
-		ReadTimeout:                   15 * time.Second,
-		WriteTimeout:                  15 * time.Second,
-		IdleTimeout:                   60 * time.Second,
-		ShutdownTimeout:               10 * time.Second,
-		TokenTTL:                      DefaultTokenTTL,
-		MCPEnabled:                    DefaultMCPEnabled,
-		MCPPath:                       getStr("MUMBO_MCP_PATH", DefaultMCPPath),
-		MCPAuthToken:                  mcpAuthToken,
-		MCPAllowDebugTools:            DefaultMCPAllowDebugTools,
-		MCPAllowAdminTools:            DefaultMCPAllowAdminTools,
-		AdminEnabled:                  DefaultAdminEnabled,
-		AdminListenAddr:               adminListenAddr,
-		AdminCookieSecure:             DefaultAdminCookieSecure,
-		AdminMountPath:                normalizeMountPath(getStr("MUMBO_ADMIN_MOUNT_PATH", DefaultAdminMountPath)),
-		AdminUIDir:                    getStr("MUMBO_ADMIN_UI_DIR", DefaultAdminUIDir),
-		MetricsAddr:                   getStr("MUMBO_METRICS_ADDR", DefaultMetricsAddr),
-		RedisAddr:                     getStr("MUMBO_REDIS_ADDR", DefaultRedisAddr),
-		TokenRateLimitPerMin:          DefaultTokenRateLimitPerMin,
-		ChannelCreateRateLimitPerMin:  DefaultChannelCreateRateLimitPerMin,
-		MessageRateLimitPerMin:        DefaultMessageRateLimitPerMin,
-		TreeBroadcastRateLimitPerMin:  DefaultTreeBroadcastRateLimitPerMin,
-		PublicStatsEnabled:            DefaultPublicStatsEnabled,
-		ServerLoopbackEnabled:         DefaultServerLoopbackEnabled,
-		StatusRateLimitPerMin:         DefaultStatusRateLimitPerMin,
-		PresenceReconcileInterval:     DefaultPresenceReconcileInterval,
-		TempChannelGracePeriod:        DefaultTempChannelGracePeriod,
-		IdentityConflictPolicy:        DefaultIdentityConflictPolicy,
-		sources:                       sources,
+		ServerName:                      getStr("MUMBO_SERVER_NAME", DefaultServerName),
+		ServerVersion:                   getStr("MUMBO_SERVER_VERSION", DefaultServerVersion),
+		ProtocolVersion:                 DefaultProtocolVersion,
+		ReadHeaderTimeout:               5 * time.Second,
+		ReadTimeout:                     15 * time.Second,
+		WriteTimeout:                    15 * time.Second,
+		IdleTimeout:                     60 * time.Second,
+		ShutdownTimeout:                 10 * time.Second,
+		TokenTTL:                        DefaultTokenTTL,
+		MCPEnabled:                      DefaultMCPEnabled,
+		MCPPath:                         getStr("MUMBO_MCP_PATH", DefaultMCPPath),
+		MCPAuthToken:                    mcpAuthToken,
+		MCPAllowDebugTools:              DefaultMCPAllowDebugTools,
+		MCPAllowAdminTools:              DefaultMCPAllowAdminTools,
+		AdminEnabled:                    DefaultAdminEnabled,
+		AdminListenAddr:                 adminListenAddr,
+		AdminCookieSecure:               DefaultAdminCookieSecure,
+		AdminMountPath:                  normalizeMountPath(getStr("MUMBO_ADMIN_MOUNT_PATH", DefaultAdminMountPath)),
+		AdminUIDir:                      getStr("MUMBO_ADMIN_UI_DIR", DefaultAdminUIDir),
+		MetricsAddr:                     getStr("MUMBO_METRICS_ADDR", DefaultMetricsAddr),
+		RedisAddr:                       getStr("MUMBO_REDIS_ADDR", DefaultRedisAddr),
+		TokenRateLimitPerMin:            DefaultTokenRateLimitPerMin,
+		ChannelCreateRateLimitPerMin:    DefaultChannelCreateRateLimitPerMin,
+		MessageRateLimitPerMin:          DefaultMessageRateLimitPerMin,
+		TreeBroadcastRateLimitPerMin:    DefaultTreeBroadcastRateLimitPerMin,
+		PublicStatsEnabled:              DefaultPublicStatsEnabled,
+		ServerLoopbackEnabled:           DefaultServerLoopbackEnabled,
+		StatusRateLimitPerMin:           DefaultStatusRateLimitPerMin,
+		PresenceReconcileInterval:       DefaultPresenceReconcileInterval,
+		TempChannelGracePeriod:          DefaultTempChannelGracePeriod,
+		IdentityConflictPolicy:          DefaultIdentityConflictPolicy,
+		sources:                         sources,
 	}
 	sources["MUMBO_TEMP_CHANNEL_GRACE_PERIOD"] = "default"
 	sources["MUMBO_IDENTITY_CONFLICT_POLICY"] = "default"
