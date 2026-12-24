@@ -15,6 +15,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
 	"github.com/HOTXIANG/mumbo/server/internal/events"
+	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/mcp"
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
 )
@@ -88,6 +89,18 @@ func NewAdminHandlerWithOptions(
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
+		}
+	}
+	if s.rooms != nil {
+		if s.egress == nil {
+			if em, ok := s.rooms.(livekit.EgressManager); ok {
+				s.egress = em
+			}
+		}
+		if s.ingress == nil {
+			if im, ok := s.rooms.(livekit.IngressManager); ok {
+				s.ingress = im
+			}
 		}
 	}
 	if s.eventLog == nil {

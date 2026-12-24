@@ -6,7 +6,7 @@ Configuration files for running the LiveKit SFU and Mumbo Go control plane.
 
 - `livekit.local.yaml` — Host-local development configuration (`devkey`/`secret` only, never for production). Mirrors `livekit.dev.yaml` with `rtc.tcp_port: 7881` and `room.departure_timeout: 20`, targeting `127.0.0.1:8080`.
 - `livekit.dev.yaml` — Docker Compose development configuration (`devkey`/`secret` only, never for production). Includes `rtc.tcp_port: 7881` fallback and `room.departure_timeout: 20` for brief reconnect testing.
-- `docker-compose.dev.yml` — Local dev stack (`Redis 7`, pinned `livekit/livekit-server:v1.14.1`, optional `mumbo-server` profile).
+- `docker-compose.dev.yml` — Local dev stack (`Redis 7`, pinned `livekit/livekit-server:v1.14.1`, optional `mumbo-server` profile, and optional `media-ext` profile for `livekit/egress` and `livekit/ingress`).
 - `livekit.prod.example.yaml` — Production template tuned for weak and restrictive networks, with commented `token_revocation` guidance.
 
 ## LiveKit Version Baseline & Upgrade Policy
@@ -62,6 +62,23 @@ Mumbo exposes optional per-channel `audio_profile` presets (defaulting to `voice
 
 - **DAW Rack Compatibility:** `music_hifi` disables DTX (`TF_NO_DTX`), enables stereo high-bitrate Opus, and recommends turning off voice NS/AGC so dynamic range and AUv3 DSP racks are preserved.
 - **OSS vs Cloud Boundary (Krisp NC / BVC):** Enhanced server-side/SDK Krisp Noise Cancellation (NC) and Background Voice Cancellation (BVC) are **LiveKit Cloud-only** licensed features and are **not** bundled with OSS self-hosted LiveKit SFU. Mumbo must never hard-depend on Krisp. OSS deployments rely on WebRTC AEC/NS/AGC plus the pluggable client-side `NoiseCancellationProvider` boundary (`none`, `webrtc_ns`, `plugin_optional`).
+
+## Optional Media Extensions (`media-ext`: Egress & Ingress)
+
+`livekit/egress` (recording/transcoding) and `livekit/ingress` (RTMP/WHIP/URL ingest) run as **optional external companion containers (`EXT`)** and are disabled by default so the core dev stack stays lightweight.
+
+Start them explicitly with the `media-ext` Compose profile:
+
+```bash
+docker compose -f deploy/docker-compose.dev.yml --profile media-ext up -d
+```
+
+- **Redis dependency:** Both services coordinate jobs and state with `livekit-server` over the existing `redis` service (`redis:6379`). Redis must be healthy before starting `egress` or `ingress`.
+- **Resource requirements:** `egress` launches headless Chromium/GStreamer pipelines (`cap_add: [SYS_ADMIN]`) and typically needs **2+ vCPUs and 2–4 GiB RAM per concurrent room composite recording**. `ingress` transcoding typically needs **1–2+ vCPUs and 1–2 GiB RAM** per active stream.
+- **Security boundaries:**
+  - Egress is **fail-closed (`409 Conflict`)** on channels where `e2ee_enabled=true` (no server-side plaintext recording of E2EE rooms).
+  - Never commit or hardcode object storage credentials (`s3.access_key` / `s3.secret`), RTMP `stream_key`, or signed JWTs. Inject storage secrets via environment variables or a secret manager; Mumbo redacts them from responses, event rings, and audit logs.
+  - Default dev ports bind `127.0.0.1:1935` (RTMP) and `127.0.0.1:8085` (WHIP).
 
 ## Optional Screen Sharing & Video Channels (ACL-Gated)
 
