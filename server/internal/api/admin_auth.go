@@ -35,8 +35,13 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/v1/admin/auth/logout", wrap(s.admin.RequireRole(adminauth.RoleViewer, http.HandlerFunc(s.handleAdminLogout))))
 	mux.Handle("GET /api/v1/admin/auth/me", wrap(s.admin.RequireRole(adminauth.RoleViewer, http.HandlerFunc(s.handleAdminMe))))
 	mux.Handle("GET /api/v1/admin/config", wrap(s.admin.RequireRole(adminauth.RoleViewer, http.HandlerFunc(s.handleAdminConfig))))
+	mux.Handle("GET /api/v1/admin/overview", wrap(s.admin.RequireRole(adminauth.RoleViewer, http.HandlerFunc(s.handleAdminOverview))))
+	if s.metrics != nil {
+		mux.Handle("GET /metrics", wrap(s.admin.RequireRole(adminauth.RoleViewer, s.metrics.Handler())))
+	}
 	s.registerAdminRoomRoutes(mux)
 	s.registerAdminChannelRoutes(mux)
+	s.registerAdminDiagnosticRoutes(mux)
 }
 
 func adminSecurityHeadersMiddleware(next http.Handler) http.Handler {
@@ -49,6 +54,7 @@ func adminSecurityHeadersMiddleware(next http.Handler) http.Handler {
 
 func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	if !adminauth.IsAllowedOrigin(r.Header.Get("Origin"), r.Host) {
+		s.recordAudit(r, "anonymous", "", "admin.login", "session", "forbidden_origin", "denied", nil)
 		writeError(w, http.StatusForbidden, "forbidden_origin", "Origin header is not allowed")
 		return
 	}
@@ -69,17 +75,23 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 				seconds = 1
 			}
 			w.Header().Set("Retry-After", strconv.Itoa(seconds))
+			s.recordAudit(r, "anonymous", "", "admin.login", "session", "rate_limited", "denied", nil)
 			writeError(w, http.StatusTooManyRequests, "rate_limited", "too many login attempts; retry later")
 		case errors.Is(err, adminauth.ErrInvalidCredentials):
+			s.recordAudit(r, "anonymous", "", "admin.login", "session", "invalid_credentials", "denied", nil)
 			writeError(w, http.StatusUnauthorized, "invalid_credentials", "invalid admin credentials")
 		default:
 			s.logger.Error("admin login failed", "error", "session store error")
+			s.recordAudit(r, "anonymous", "", "admin.login", "session", "internal_error", "error", nil)
 			writeError(w, http.StatusInternalServerError, "internal_error", "failed to create admin session")
 		}
 		return
 	}
 
 	s.admin.SetSessionCookie(w, r, sess.ID, sess.ExpiresAt)
+	s.recordAudit(r, sess.Subject, string(sess.Role), "admin.login", "session", "", "success", map[string]any{
+		"auth_method": string(sess.AuthMethod),
+	})
 	expiresAt := sess.ExpiresAt.UTC()
 	writeJSON(w, http.StatusOK, adminSessionResponse{
 		Subject:    sess.Subject,
@@ -95,6 +107,11 @@ func (s *Server) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 		s.logger.Error("admin logout failed", "error", "session store error")
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to terminate admin session")
 		return
+	}
+	if principal, ok := adminauth.PrincipalFromContext(r.Context()); ok {
+		s.recordAudit(r, principal.Subject, string(principal.Role), "admin.logout", "session", "", "success", map[string]any{
+			"auth_method": string(principal.AuthMethod),
+		})
 	}
 	s.admin.ClearSessionCookie(w, r)
 	w.WriteHeader(http.StatusNoContent)

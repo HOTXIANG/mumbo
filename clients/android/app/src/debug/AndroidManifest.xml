@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Allow plain HTTP/WS to local dev mumbo-server and LiveKit in debug builds only. -->
+    <application android:usesCleartextTraffic="true" />
+</manifest>

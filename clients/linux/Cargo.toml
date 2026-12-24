@@ -1,0 +1,27 @@
+[package]
+name = "mumbo-linux"
+description = "Native Linux GTK4/libadwaita desktop client for Mumbo sharing core/crates/mumbo-core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/HOTXIANG/mumbo"
+
+[lib]
+name = "mumbo_linux"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mumbo-linux"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[features]
+default = ["gui"]
+gui = ["dep:gtk4", "dep:libadwaita"]
+
+[dependencies]
+mumbo-core = { path = "../../core/crates/mumbo-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+gtk4 = { version = "0.9", features = ["v4_12"], optional = true }
+libadwaita = { version = "0.7", features = ["v1_4"], optional = true }

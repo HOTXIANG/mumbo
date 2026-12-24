@@ -29,6 +29,8 @@ const (
 	DefaultTokenTTL = 2 * time.Hour
 	// DefaultDataPath is the default JSON file path for durable channel storage.
 	DefaultDataPath = "./data/channels.json"
+	// DefaultAuditPath keeps audit logs in memory by default (empty path).
+	DefaultAuditPath = ""
 	// DefaultLiveKitRPCTimeout is the default HTTP timeout per LiveKit Twirp RPC call.
 	DefaultLiveKitRPCTimeout = 5 * time.Second
 	// DefaultLiveKitRPCMaxAttempts is the default maximum attempts per LiveKit Twirp RPC call.
@@ -50,6 +52,11 @@ const (
 	DefaultAdminListenAddr = "127.0.0.1:8090"
 	// DefaultAdminCookieSecure controls the Secure attribute on admin cookies when not over TLS.
 	DefaultAdminCookieSecure = false
+	// DefaultMetricsAddr keeps the dedicated Prometheus metrics listener disabled by default.
+	DefaultMetricsAddr = ""
+	// DefaultRedisAddr keeps the optional Redis readiness probe disabled by default.
+	// When set, expects a host:port TCP address without a redis:// scheme prefix.
+	DefaultRedisAddr = ""
 )
 
 // Config holds runtime configuration for mumbo-server.
@@ -63,6 +70,7 @@ type Config struct {
 	LiveKitRPCRetryBaseDelay time.Duration
 	LiveKitRPCRetryMaxDelay  time.Duration
 	DataPath                 string
+	AuditPath                string
 	ServerName               string
 	ServerVersion            string
 	ProtocolVersion          string
@@ -81,6 +89,8 @@ type Config struct {
 	AdminBootstrapToken      string
 	AdminBootstrapTokenFile  string
 	AdminCookieSecure        bool
+	MetricsAddr              string
+	RedisAddr                string
 	TrustedProxies           []netip.Prefix
 	sources                  map[string]string
 }
@@ -123,6 +133,13 @@ func LoadFromEnv() (Config, error) {
 		sources["MUMBO_DATA_PATH"] = "env"
 	}
 
+	auditPath := DefaultAuditPath
+	sources["MUMBO_AUDIT_PATH"] = "default"
+	if raw, ok := os.LookupEnv("MUMBO_AUDIT_PATH"); ok {
+		auditPath = strings.TrimSpace(raw)
+		sources["MUMBO_AUDIT_PATH"] = "env"
+	}
+
 	adminListenAddr := DefaultAdminListenAddr
 	sources["MUMBO_ADMIN_LISTEN_ADDR"] = "default"
 	if raw, ok := os.LookupEnv("MUMBO_ADMIN_LISTEN_ADDR"); ok {
@@ -147,6 +164,7 @@ func LoadFromEnv() (Config, error) {
 		LiveKitRPCRetryBaseDelay: DefaultLiveKitRPCRetryBaseDelay,
 		LiveKitRPCRetryMaxDelay:  DefaultLiveKitRPCRetryMaxDelay,
 		DataPath:                 dataPath,
+		AuditPath:                auditPath,
 		ServerName:               getStr("MUMBO_SERVER_NAME", DefaultServerName),
 		ServerVersion:            getStr("MUMBO_SERVER_VERSION", DefaultServerVersion),
 		ProtocolVersion:          DefaultProtocolVersion,
@@ -163,6 +181,8 @@ func LoadFromEnv() (Config, error) {
 		AdminEnabled:             DefaultAdminEnabled,
 		AdminListenAddr:          adminListenAddr,
 		AdminCookieSecure:        DefaultAdminCookieSecure,
+		MetricsAddr:              getStr("MUMBO_METRICS_ADDR", DefaultMetricsAddr),
+		RedisAddr:                getStr("MUMBO_REDIS_ADDR", DefaultRedisAddr),
 		sources:                  sources,
 	}
 

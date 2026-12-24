@@ -88,6 +88,8 @@ func TestLoadFromEnvAdminAndTrustedProxies(t *testing.T) {
 	t.Setenv("MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE", "")
 	t.Setenv("MUMBO_ADMIN_COOKIE_SECURE", "")
 	t.Setenv("MUMBO_TRUSTED_PROXIES", "")
+	t.Setenv("MUMBO_METRICS_ADDR", "")
+	t.Setenv("MUMBO_REDIS_ADDR", "")
 
 	// Fail-closed defaults.
 	cfg, err := LoadFromEnv()
@@ -96,6 +98,9 @@ func TestLoadFromEnvAdminAndTrustedProxies(t *testing.T) {
 	}
 	if cfg.AdminEnabled || cfg.AdminReady() {
 		t.Fatal("expected admin disabled by default")
+	}
+	if cfg.MetricsAddr != "" || cfg.RedisAddr != "" {
+		t.Fatalf("expected empty default metrics/redis addr, got metrics=%q redis=%q", cfg.MetricsAddr, cfg.RedisAddr)
 	}
 	if cfg.AdminListenAddr != DefaultAdminListenAddr {
 		t.Fatalf("expected default AdminListenAddr %q, got %q", DefaultAdminListenAddr, cfg.AdminListenAddr)
@@ -172,5 +177,29 @@ func TestLoadFromEnvAdminAndTrustedProxies(t *testing.T) {
 		if _, err := LoadFromEnv(); err == nil {
 			t.Fatalf("expected error for malformed MUMBO_TRUSTED_PROXIES=%q", bad)
 		}
+	}
+}
+
+func TestLoadFromEnvAuditPath(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+	t.Setenv("MUMBO_AUDIT_PATH", "")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv default audit path: %v", err)
+	}
+	if cfg.AuditPath != "" {
+		t.Fatalf("expected empty default AuditPath, got %q", cfg.AuditPath)
+	}
+
+	t.Setenv("MUMBO_AUDIT_PATH", "/tmp/mumbo-audit.jsonl")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv custom audit path: %v", err)
+	}
+	if cfg.AuditPath != "/tmp/mumbo-audit.jsonl" || cfg.FieldSource("MUMBO_AUDIT_PATH") != "env" {
+		t.Fatalf("unexpected AuditPath config: %q (%s)", cfg.AuditPath, cfg.FieldSource("MUMBO_AUDIT_PATH"))
 	}
 }
