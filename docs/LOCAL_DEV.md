@@ -11,7 +11,7 @@ This guide covers running the LiveKit SFU, the Mumbo Go control plane (`server/`
 - **LiveKit CLI (`lk`)**: `brew install livekit-cli` (optional, useful for testing rooms/tokens)
 - **Rust**: `rustup` with `cargo`, `rustfmt`, and `clippy` (for `core/` and `clients/linux/`)
 - **Swift / Xcode**: Xcode 15+ or Swift 5.9+ (for `clients/apple/` on macOS)
-- **Node.js / pnpm**: optional (only if working on `clients/web/`)
+- **Node.js / pnpm**: optional (only needed for `admin/` ops panel or `clients/web/`; default `go build` is Node-free)
 - **Docker**: optional (for Option B below, or Redis 7)
 
 ---
@@ -91,6 +91,57 @@ Verify server tests and lint:
 make test-server
 make lint
 ```
+
+### Admin Ops Panel (`admin/`)
+
+The standalone operations panel is disabled by default (fail-closed) and never binds to ports `8081`–`8083` (reserved for client MCP debug bridges). Supported local topologies:
+
+1. **Offline Mock Mode (no backend required)**:
+   ```bash
+   make dev-admin-mock
+   ```
+   Open the Vite dev URL and toggle Mock Mode on the login screen (demo token: `mock-admin-token`).
+
+2. **Vite Dev Proxy → Local `mumbo-server`**:
+   ```bash
+   # Terminal 1: enable admin listener on 127.0.0.1:8090
+   MUMBO_ADMIN_ENABLED=true \
+   MUMBO_ADMIN_BOOTSTRAP_TOKEN=dev-admin-token \
+   MUMBO_ADMIN_LISTEN_ADDR=127.0.0.1:8090 \
+   make dev-server
+
+   # Terminal 2: proxy /api, /readyz, /healthz to 127.0.0.1:8090
+   MUMBO_ADMIN_API_TARGET=http://127.0.0.1:8090 make dev-admin
+   ```
+
+3. **Dedicated Loopback Listener with Disk Override (`MUMBO_ADMIN_UI_DIR`)**:
+   ```bash
+   cd admin && npm run build
+   MUMBO_ADMIN_ENABLED=true \
+   MUMBO_ADMIN_BOOTSTRAP_TOKEN=dev-admin-token \
+   MUMBO_ADMIN_LISTEN_ADDR=127.0.0.1:8090 \
+   MUMBO_ADMIN_UI_DIR="$PWD/dist" \
+   make dev-server
+   ```
+
+4. **Single-Binary Embedded Build (`-tags adminui`)**:
+   ```bash
+   make build-admin-embedded
+   cd server && \
+     MUMBO_ADMIN_ENABLED=true \
+     MUMBO_ADMIN_BOOTSTRAP_TOKEN=dev-admin-token \
+     MUMBO_ADMIN_LISTEN_ADDR=127.0.0.1:8090 \
+     ./mumbo-server
+   ```
+   To serve the panel under a sub-path on the main listener instead of `127.0.0.1:8090`, set `MUMBO_ADMIN_LISTEN_ADDR=""` and `MUMBO_ADMIN_MOUNT_PATH=/admin`.
+
+   For production TLS termination and IP allowlisting in front of `127.0.0.1:8090`, see [`deploy/Caddyfile.admin.example`](../deploy/Caddyfile.admin.example).
+
+   Verify admin UI and embed smoke test:
+   ```bash
+   make test-admin
+   cd server && go test -race -tags adminui ./internal/adminui/...
+   ```
 
 ### AI-Native MCP Servers
 

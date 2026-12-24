@@ -35,8 +35,8 @@ services:
   mumbo-server:
     profiles: ["server"]
     build:
-      context: ../server
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: server/Dockerfile
     container_name: mumbo-server
     depends_on:
       - livekit
@@ -45,6 +45,13 @@ services:
       LIVEKIT_URL: "ws://livekit:7880"
       LIVEKIT_API_KEY: "devkey"
       LIVEKIT_API_SECRET: "secret"
+      # Optional operator admin panel (disabled by default / fail-closed):
+      # MUMBO_ADMIN_ENABLED: "true"
+      # MUMBO_ADMIN_LISTEN_ADDR: "127.0.0.1:8090"
+      # MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE: "/run/secrets/mumbo_admin_token"
+      # MUMBO_ADMIN_COOKIE_SECURE: "false"
+      # Optional opt-in sub-path mounting when not using a dedicated listener:
+      # MUMBO_ADMIN_MOUNT_PATH: "/admin"
       # Optional readiness & Prometheus metrics settings (disabled by default):
       # MUMBO_REDIS_ADDR expects host:port without a redis:// scheme prefix.
       # MUMBO_REDIS_ADDR: "redis:6379"

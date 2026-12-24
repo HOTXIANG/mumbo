@@ -132,21 +132,25 @@ public struct JoinTokenRequest: Codable, Equatable, Sendable {
     public let identity: String
     public let displayName: String
     public let metadata: String
+    public let attributes: [String: String]?
 
     enum CodingKeys: String, CodingKey {
         case identity
         case displayName = "display_name"
         case metadata
+        case attributes
     }
 
     public init(
         identity: String,
         displayName: String = "",
-        metadata: String = ""
+        metadata: String = "",
+        attributes: [String: String]? = nil
     ) {
         self.identity = identity
         self.displayName = displayName
         self.metadata = metadata
+        self.attributes = attributes
     }
 }
 
@@ -195,6 +199,11 @@ public struct PresenceParticipant: Codable, Identifiable, Equatable, Sendable {
     public let channelID: String
     public let roomName: String
     public let isMuted: Bool
+    public let metadata: String?
+    public let attributes: [String: String]?
+    public let hidden: Bool?
+    public let agent: Bool?
+    public let recorder: Bool?
     public let joinedAt: String
 
     enum CodingKeys: String, CodingKey {
@@ -203,6 +212,11 @@ public struct PresenceParticipant: Codable, Identifiable, Equatable, Sendable {
         case channelID = "channel_id"
         case roomName = "room_name"
         case isMuted = "is_muted"
+        case metadata
+        case attributes
+        case hidden
+        case agent
+        case recorder
         case joinedAt = "joined_at"
     }
 
@@ -212,6 +226,11 @@ public struct PresenceParticipant: Codable, Identifiable, Equatable, Sendable {
         channelID: String,
         roomName: String,
         isMuted: Bool = false,
+        metadata: String? = nil,
+        attributes: [String: String]? = nil,
+        hidden: Bool? = nil,
+        agent: Bool? = nil,
+        recorder: Bool? = nil,
         joinedAt: String
     ) {
         self.identity = identity
@@ -219,6 +238,11 @@ public struct PresenceParticipant: Codable, Identifiable, Equatable, Sendable {
         self.channelID = channelID
         self.roomName = roomName
         self.isMuted = isMuted
+        self.metadata = metadata
+        self.attributes = attributes
+        self.hidden = hidden
+        self.agent = agent
+        self.recorder = recorder
         self.joinedAt = joinedAt
     }
 }
@@ -557,6 +581,10 @@ public struct MumboParticipant: Identifiable, Codable, Equatable, Sendable {
     public var isLocalMuted: Bool
     public var localVolume: Double
     public var audioLevel: Float
+    public var attributes: [String: String]?
+    public var isHidden: Bool?
+    public var isAgent: Bool?
+    public var isRecorder: Bool?
 
     public init(
         id: String,
@@ -568,7 +596,11 @@ public struct MumboParticipant: Identifiable, Codable, Equatable, Sendable {
         isSelf: Bool = false,
         isLocalMuted: Bool = false,
         localVolume: Double = 1.0,
-        audioLevel: Float = 0.0
+        audioLevel: Float = 0.0,
+        attributes: [String: String]? = nil,
+        isHidden: Bool? = nil,
+        isAgent: Bool? = nil,
+        isRecorder: Bool? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -580,5 +612,42 @@ public struct MumboParticipant: Identifiable, Codable, Equatable, Sendable {
         self.isLocalMuted = isLocalMuted
         self.localVolume = localVolume
         self.audioLevel = audioLevel
+        self.attributes = attributes
+        self.isHidden = isHidden
+        self.isAgent = isAgent
+        self.isRecorder = isRecorder
+    }
+}
+
+public struct MumboRoomMetadata: Codable, Equatable, Sendable {
+    public let roomName: String
+    public let metadata: String
+
+    enum CodingKeys: String, CodingKey {
+        case roomName = "room_name"
+        case metadata
+    }
+
+    public init(roomName: String, metadata: String) {
+        self.roomName = roomName
+        self.metadata = metadata
+    }
+}
+
+public struct MumboSubscriptionUpdateRequest: Codable, Equatable, Sendable {
+    public let trackSIDs: [String]
+    public let subscribe: Bool
+    public let reason: String
+
+    enum CodingKeys: String, CodingKey {
+        case trackSIDs = "track_sids"
+        case subscribe
+        case reason
+    }
+
+    public init(trackSIDs: [String], subscribe: Bool, reason: String = "") {
+        self.trackSIDs = trackSIDs
+        self.subscribe = subscribe
+        self.reason = reason
     }
 }

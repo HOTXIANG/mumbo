@@ -56,6 +56,7 @@ export function App() {
   const [route, setRoute] = useState<AppRoute>(() =>
     typeof window !== "undefined" ? parseRoute(window.location.hash) : "dashboard",
   );
+  const [selectedRoomName, setSelectedRoomName] = useState<string | null>(null);
   const [isMock, setIsMock] = useState(false);
   const [mockScenario, setMockScenario] = useState<MockScenario>("healthy");
   const [mockRole, setMockRole] = useState<AdminRole>("admin");
@@ -214,6 +215,14 @@ export function App() {
     }
   }, []);
 
+  const handleInspectRoom = useCallback(
+    (roomName: string) => {
+      setSelectedRoomName(roomName);
+      navigate("rooms");
+    },
+    [navigate],
+  );
+
   const handleLoginCookie = useCallback(
     async (token: string) => {
       const nextSession = await client.login(token);
@@ -325,6 +334,7 @@ export function App() {
     >
       <RouteContent
         route={route}
+        client={client}
         role={session.role}
         locale={locale}
         overview={overview}
@@ -332,6 +342,8 @@ export function App() {
         webhooks={webhooks}
         sparklines={sparklines}
         referenceNowMs={isMock ? MOCK_REFERENCE_MS : undefined}
+        selectedRoomName={selectedRoomName}
+        onInspectRoom={handleInspectRoom}
       />
     </Shell>
   );

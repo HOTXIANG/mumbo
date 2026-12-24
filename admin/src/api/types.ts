@@ -157,3 +157,244 @@ export type MockScenario =
   | "security-warnings"
   | "unauthorized"
   | "forbidden";
+
+export interface AuditEntry {
+  id: string;
+  timestamp: string;
+  actor: string;
+  role: string;
+  action: string;
+  target: string;
+  reason?: string;
+  client_ip?: string;
+  outcome: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface AuditPageResponse {
+  entries: AuditEntry[];
+  next_cursor?: string;
+}
+
+export interface AuditQueryParams {
+  actor?: string;
+  action?: string;
+  target?: string;
+  since?: string;
+  until?: string;
+  cursor?: string;
+  limit?: number;
+}
+
+export interface DiagnosticEvent {
+  id: number;
+  timestamp: string;
+  type: string;
+  summary: string;
+  data?: Record<string, unknown>;
+}
+
+export interface SSELagPayload {
+  reason: "replay_gap" | "slow_consumer";
+  after_id?: number;
+  dropped?: number;
+}
+
+export type EventStreamStatus =
+  | "idle"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "paused"
+  | "error"
+  | "stopped";
+
+export interface MCPToolCallStats {
+  name: string;
+  calls: number;
+  errors: number;
+  last_call_at?: string;
+}
+
+export interface MCPDiagnosticsResponse {
+  enabled: boolean;
+  endpoint: string;
+  debug_tools: boolean;
+  auth_required: boolean;
+  registered_tools: string[];
+  registered_resources: string[];
+  registered_prompts: string[];
+  total_calls: number;
+  total_errors: number;
+  last_call_at?: string;
+  tool_stats: MCPToolCallStats[];
+}
+
+export interface AdminBan {
+  id: string;
+  identity?: string;
+  ip_cidr?: string;
+  reason: string;
+  expires_at: string | null;
+  version: number;
+  created_by?: string;
+  created_at: string;
+  updated_at: string;
+  disconnected_count?: number;
+}
+
+export interface AdminBanListResponse {
+  bans: AdminBan[];
+}
+
+export interface AdminCreateBanRequest {
+  identity?: string;
+  ip_cidr?: string;
+  reason?: string;
+  expires_at?: string | null;
+  disconnect_active?: boolean;
+}
+
+export interface AdminUpdateBanRequest {
+  identity?: string;
+  ip_cidr?: string;
+  reason?: string;
+  expires_at?: string | null;
+  version?: number;
+}
+
+export type AdminAllowlistMode = "off" | "enforce";
+
+export interface AdminAllowlistEntry {
+  identity: string;
+  note?: string;
+  version: number;
+  created_by?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminAllowlistEntryResponse extends AdminAllowlistEntry {
+  allowlist_version: number;
+}
+
+export interface AdminAllowlistState {
+  mode: AdminAllowlistMode;
+  version: number;
+  updated_at: string;
+  entries: AdminAllowlistEntry[];
+}
+
+export interface AdminSetAllowlistModeRequest {
+  mode: AdminAllowlistMode;
+  version?: number;
+}
+
+export interface AdminUpsertAllowlistEntryRequest {
+  note?: string;
+  version?: number;
+}
+
+export type PresenceFreshnessSource = "none" | "webhook" | "livekit_poll";
+
+export type ModerationAction = "kick" | "mute" | "deafen" | "move";
+
+export interface Channel {
+  id: string;
+  parent_id: string | null;
+  name: string;
+  description: string;
+  position: number;
+  max_users: number;
+  room_name: string;
+  created_at: string;
+}
+
+export interface ChannelListResponse {
+  channels: Channel[];
+}
+
+export interface UpdateChannelRequest {
+  parent_id?: string;
+  name?: string;
+  description?: string;
+  position?: number;
+  max_users?: number;
+}
+
+export interface AdminRoomSummary {
+  room_name: string;
+  channel_id?: string;
+  channel_name?: string;
+  num_participants: number;
+  max_participants: number;
+  active: boolean;
+  started_at?: string;
+}
+
+export interface AdminRoomsResponse {
+  rooms: AdminRoomSummary[];
+  active_count: number;
+  total_users: number;
+  source: PresenceFreshnessSource;
+  last_updated_at?: string;
+  stale: boolean;
+  warning?: string;
+}
+
+export interface AdminParticipantSummary {
+  identity: string;
+  display_name: string;
+  channel_id?: string;
+  room_name: string;
+  is_muted: boolean;
+  is_deafened: boolean;
+  was_muted_before_deafen: boolean;
+  can_subscribe?: boolean;
+  can_publish?: boolean;
+  joined_at: string;
+}
+
+export interface AdminRoomParticipantsResponse {
+  room_name: string;
+  channel_id?: string;
+  participants: AdminParticipantSummary[];
+  source: PresenceFreshnessSource;
+  last_updated_at?: string;
+  stale: boolean;
+  warning?: string;
+}
+
+export interface AdminKickRequest {
+  reason?: string;
+}
+
+export interface AdminMuteRequest {
+  muted: boolean;
+  reason?: string;
+}
+
+export interface AdminDeafenRequest {
+  deafened: boolean;
+  reason?: string;
+}
+
+export interface AdminMoveRequest {
+  target_channel_id: string;
+  reason?: string;
+}
+
+export interface AdminModerationResponse {
+  room_name: string;
+  identity: string;
+  action: ModerationAction;
+  reason?: string;
+  ok: boolean;
+  muted?: boolean;
+  deafened?: boolean;
+  was_muted_before_deafen?: boolean;
+  can_subscribe?: boolean;
+  muted_track_sids?: string[];
+  target_channel_id?: string;
+  destination_room?: string;
+}

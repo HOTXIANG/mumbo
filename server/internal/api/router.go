@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
+	"github.com/HOTXIANG/mumbo/server/internal/adminui"
 	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
@@ -27,7 +28,6 @@ const (
 	maxJSONBodyBytes  = 1 << 20 // 1 MiB
 	maxIdentityLength = 128
 	maxDisplayNameLen = 128
-	maxMetadataLength = 2048
 	roomCallTimeout   = 5 * time.Second
 )
 
@@ -45,6 +45,7 @@ type Server struct {
 	mcpPresence       *events.PresenceStore
 	mcpServer         *mcp.Server
 	admin             *adminauth.Service
+	adminUI           http.Handler
 	policy            policy.Store
 	disconnectHook    DisconnectHook
 	policyAuditHook   PolicyAuditHook
@@ -65,6 +66,14 @@ type Option func(*Server)
 func WithAdminService(svc *adminauth.Service) Option {
 	return func(s *Server) {
 		s.admin = svc
+	}
+}
+
+// WithAdminUIHandler wires a pre-constructed static SPA handler for the admin
+// ops panel (served on the dedicated admin listener or opt-in MUMBO_ADMIN_MOUNT_PATH).
+func WithAdminUIHandler(h http.Handler) Option {
+	return func(s *Server) {
+		s.adminUI = h
 	}
 }
 
@@ -264,9 +273,45 @@ func NewHandlerWithOptions(
 		}
 		s.registerAdminRoutes(mux)
 		s.registerAdminPolicyRoutes(mux)
+		if cfg.AdminMountPath != "" {
+			s.mountAdminUI(mux, cfg.AdminMountPath)
+		}
 	}
 
 	return s.loggingMiddleware(s.metricsMiddleware(mux))
+}
+
+func (s *Server) resolvedAdminUIHandler() http.Handler {
+	if s.adminUI != nil {
+		return s.adminUI
+	}
+	h, err := adminui.NewHandler(adminui.Options{UIDir: s.cfg.AdminUIDir})
+	if err != nil {
+		s.logger.Warn("admin UI handler disabled due to invalid configuration", "error", err)
+		return nil
+	}
+	return h
+}
+
+func (s *Server) mountAdminUI(mux *http.ServeMux, mountPath string) {
+	ui := s.resolvedAdminUIHandler()
+	if ui == nil {
+		return
+	}
+	mount := strings.TrimRight(strings.TrimSpace(mountPath), "/")
+	if mount == "" || mount == "/" {
+		return
+	}
+	mux.HandleFunc("GET "+mount, func(w http.ResponseWriter, r *http.Request) {
+		target := mount + "/"
+		if r.URL.RawQuery != "" {
+			target += "?" + r.URL.RawQuery
+		}
+		adminui.SetSecurityHeaders(w.Header())
+		w.Header().Set("Cache-Control", adminui.CacheControlNoStore)
+		http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+	})
+	mux.Handle(mount+"/", http.StripPrefix(mount, ui))
 }
 
 // NewAdminHandler constructs a dedicated HTTP handler serving only /api/v1/admin/*
@@ -299,9 +344,10 @@ type presenceResponse struct {
 }
 
 type createTokenRequest struct {
-	Identity    string `json:"identity"`
-	DisplayName string `json:"display_name"`
-	Metadata    string `json:"metadata"`
+	Identity    string            `json:"identity"`
+	DisplayName string            `json:"display_name"`
+	Metadata    string            `json:"metadata"`
+	Attributes  map[string]string `json:"attributes,omitempty"`
 }
 
 type joinTokenResponse struct {
@@ -486,8 +532,13 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_display_name", "display_name exceeds maximum length")
 		return
 	}
-	if utf8.RuneCountInString(req.Metadata) > maxMetadataLength {
-		writeError(w, http.StatusBadRequest, "invalid_metadata", "metadata exceeds maximum length")
+	if err := livekit.ValidateMetadata(req.Metadata); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_metadata", err.Error())
+		return
+	}
+	attrs, err := livekit.ValidateAttributes(req.Attributes)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_attributes", err.Error())
 		return
 	}
 
@@ -508,11 +559,19 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		DisplayName: displayName,
 		RoomName:    ch.RoomName(),
 		Metadata:    req.Metadata,
+		Attributes:  attrs,
 	})
 	if err != nil {
 		s.metrics.RecordTokenMint(false)
-		s.logger.Error("mint livekit token failed", "channel_id", ch.ID, "error", err)
-		writeError(w, http.StatusInternalServerError, "token_mint_failed", "failed to issue join token")
+		switch {
+		case errors.Is(err, livekit.ErrInvalidMetadata):
+			writeError(w, http.StatusBadRequest, "invalid_metadata", err.Error())
+		case errors.Is(err, livekit.ErrInvalidAttributes):
+			writeError(w, http.StatusBadRequest, "invalid_attributes", err.Error())
+		default:
+			s.logger.Error("mint livekit token failed", "channel_id", ch.ID, "error", err)
+			writeError(w, http.StatusInternalServerError, "token_mint_failed", "failed to issue join token")
+		}
 		return
 	}
 

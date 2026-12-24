@@ -1,15 +1,47 @@
-import { OpsAPIError } from "./client.ts";
+import { OpsAPIError, hasRole } from "./client.ts";
 import type { OpsAPIClient } from "./client.ts";
+import { isBanExpired, maskIPCIDR, validateIPCIDR } from "../features/bans/validation.ts";
 import type {
+  EventStreamCallbacks,
+  EventStreamSubscription,
+} from "../features/events/sse.ts";
+import type {
+  AdminAllowlistEntry,
+  AdminAllowlistEntryResponse,
+  AdminAllowlistState,
   AdminAuthMethod,
+  AdminBan,
+  AdminBanListResponse,
   AdminConfigResponse,
+  AdminCreateBanRequest,
+  AdminDeafenRequest,
+  AdminKickRequest,
+  AdminModerationResponse,
+  AdminMoveRequest,
+  AdminMuteRequest,
   AdminOverviewResponse,
+  AdminParticipantSummary,
   AdminRole,
+  AdminRoomParticipantsResponse,
+  AdminRoomSummary,
+  AdminRoomsResponse,
   AdminSessionResponse,
+  AdminSetAllowlistModeRequest,
+  AdminUpdateBanRequest,
+  AdminUpsertAllowlistEntryRequest,
+  AuditEntry,
+  AuditPageResponse,
+  AuditQueryParams,
   AuthState,
+  Channel,
+  ChannelListResponse,
   DashboardSparklines,
+  DiagnosticEvent,
+  MCPDiagnosticsResponse,
   MockScenario,
+  PresenceFreshnessSource,
   ReadinessResponse,
+  UpdateChannelRequest,
   WebhookDiagnosticsResponse,
 } from "./types.ts";
 
@@ -166,6 +198,11 @@ function buildWebhookDiagnostics(scenario: MockScenario): WebhookDiagnosticsResp
           reason: "invalid_signature",
           summary: "webhook signature verification failed",
         },
+        {
+          timestamp: "2026-12-24T11:46:10Z",
+          reason: "invalid_body",
+          summary: "malformed webhook JSON payload rejected",
+        },
       ],
     };
   }
@@ -185,6 +222,309 @@ function buildWebhookDiagnostics(scenario: MockScenario): WebhookDiagnosticsResp
     last_verified_at: "2026-12-24T11:59:20Z",
     recent_failures: [],
   };
+}
+
+function buildMCPDiagnostics(scenario: MockScenario): MCPDiagnosticsResponse {
+  const securityWarning = scenario === "security-warnings";
+  const degraded = scenario === "degraded-livekit";
+  const tools = [
+    "server_info",
+    "list_channels",
+    "list_presence",
+    "get_room_state",
+    ...(securityWarning ? ["debug_dump_state"] : []),
+  ];
+  const toolStats = [
+    { name: "server_info", calls: 214, errors: 0, last_call_at: "2026-12-24T11:59:10Z" },
+    { name: "list_channels", calls: 268, errors: 0, last_call_at: "2026-12-24T11:58:42Z" },
+    { name: "list_presence", calls: 118, errors: degraded ? 7 : 1, last_call_at: "2026-12-24T11:59:05Z" },
+    { name: "get_room_state", calls: 42, errors: degraded ? 2 : 1, last_call_at: "2026-12-24T11:55:21Z" },
+  ];
+  return {
+    enabled: true,
+    endpoint: "/mcp",
+    debug_tools: securityWarning,
+    auth_required: !securityWarning,
+    registered_tools: tools,
+    registered_resources: ["mumbo://server/info", "mumbo://channels/tree", "mumbo://presence/active"],
+    registered_prompts: ["diagnose_voice_room", "summarize_channel_layout"],
+    total_calls: toolStats.reduce((sum, item) => sum + item.calls, 0),
+    total_errors: toolStats.reduce((sum, item) => sum + item.errors, 0),
+    last_call_at: "2026-12-24T11:59:10Z",
+    tool_stats: toolStats,
+  };
+}
+
+function buildInitialBans(): AdminBan[] {
+  return [
+    {
+      id: "ban-001",
+      identity: "spam-bot-01",
+      reason: "Automated flooding in lobby",
+      expires_at: "2027-01-10T00:00:00Z",
+      version: 2,
+      created_by: "bootstrap-admin",
+      created_at: "2026-12-20T09:15:00Z",
+      updated_at: "2026-12-22T14:30:00Z",
+    },
+    {
+      id: "ban-002",
+      ip_cidr: "203.0.113.0/24",
+      reason: "Repeated unauthorized token requests",
+      expires_at: null,
+      version: 1,
+      created_by: "bootstrap-admin",
+      created_at: "2026-12-18T11:00:00Z",
+      updated_at: "2026-12-18T11:00:00Z",
+    },
+    {
+      id: "ban-003",
+      identity: "abusive-relay",
+      ip_cidr: "2001:db8:abcd::/48",
+      reason: "Disruptive audio injection",
+      expires_at: "2027-02-01T12:00:00Z",
+      version: 1,
+      created_by: "bootstrap-admin",
+      created_at: "2026-12-23T16:40:00Z",
+      updated_at: "2026-12-23T16:40:00Z",
+    },
+    {
+      id: "ban-004",
+      identity: "expired-guest",
+      reason: "Temporary cooldown (expired)",
+      expires_at: "2026-12-01T00:00:00Z",
+      version: 1,
+      created_by: "bootstrap-admin",
+      created_at: "2026-11-28T08:00:00Z",
+      updated_at: "2026-11-28T08:00:00Z",
+    },
+  ];
+}
+
+function buildInitialAllowlist(): AdminAllowlistState {
+  return {
+    mode: "off",
+    version: 3,
+    updated_at: "2026-12-24T10:20:00Z",
+    entries: [
+      {
+        identity: "alice",
+        note: "On-call voice engineer",
+        version: 1,
+        created_by: "bootstrap-admin",
+        created_at: "2026-12-10T09:00:00Z",
+        updated_at: "2026-12-10T09:00:00Z",
+      },
+      {
+        identity: "bob",
+        note: "Release coordinator",
+        version: 2,
+        created_by: "bootstrap-admin",
+        created_at: "2026-12-12T15:30:00Z",
+        updated_at: "2026-12-21T11:10:00Z",
+      },
+    ],
+  };
+}
+
+function buildMockAuditEntries(): AuditEntry[] {
+  return [
+    {
+      id: "aud-012",
+      timestamp: "2026-12-24T11:58:05Z",
+      actor: "webhook-verifier",
+      role: "system",
+      action: "webhook.rejected",
+      target: "livekit",
+      reason: "invalid_signature",
+      client_ip: "198.51.*.*",
+      outcome: "denied",
+      metadata: { reason: "invalid_signature", auth_header: "[REDACTED]" },
+    },
+    {
+      id: "aud-011",
+      timestamp: "2026-12-24T11:50:12Z",
+      actor: "bootstrap-admin",
+      role: "admin",
+      action: "ban.create",
+      target: "ban-003",
+      reason: "Disruptive audio injection",
+      client_ip: "127.0.0.1",
+      outcome: "ok",
+      metadata: { identity: "abusive-relay", ip_cidr_masked: "2001:db8::*/48", disconnect_active: true },
+    },
+    {
+      id: "aud-010",
+      timestamp: "2026-12-24T11:42:00Z",
+      actor: "mod-carol",
+      role: "moderator",
+      action: "participant.mute",
+      target: "mumbo-general/charlie",
+      reason: "Open mic feedback",
+      client_ip: "192.0.*.*",
+      outcome: "ok",
+      metadata: { muted: true },
+    },
+    {
+      id: "aud-009",
+      timestamp: "2026-12-24T11:30:44Z",
+      actor: "bootstrap-admin",
+      role: "admin",
+      action: "allowlist.upsert",
+      target: "bob",
+      reason: "Release coordinator access",
+      client_ip: "127.0.0.1",
+      outcome: "ok",
+      metadata: { version: 2 },
+    },
+    {
+      id: "aud-008",
+      timestamp: "2026-12-24T11:15:09Z",
+      actor: "mod-carol",
+      role: "moderator",
+      action: "participant.kick",
+      target: "mumbo-lobby/spam-bot-01",
+      reason: "Flooding lobby",
+      client_ip: "192.0.*.*",
+      outcome: "ok",
+      metadata: { room_name: "mumbo-lobby" },
+    },
+    {
+      id: "aud-007",
+      timestamp: "2026-12-24T10:55:00Z",
+      actor: "bootstrap-admin",
+      role: "admin",
+      action: "channel.update",
+      target: "general",
+      reason: "Adjust max_users capacity",
+      client_ip: "127.0.0.1",
+      outcome: "ok",
+      metadata: { max_users: 50 },
+    },
+    {
+      id: "aud-006",
+      timestamp: "2026-12-24T10:20:00Z",
+      actor: "bootstrap-admin",
+      role: "admin",
+      action: "allowlist.mode",
+      target: "allowlist",
+      reason: "Reset mode to off after maintenance",
+      client_ip: "127.0.0.1",
+      outcome: "ok",
+      metadata: { mode: "off", version: 3 },
+    },
+    {
+      id: "aud-005",
+      timestamp: "2026-12-24T09:50:18Z",
+      actor: "viewer-dan",
+      role: "viewer",
+      action: "auth.login",
+      target: "admin-session",
+      client_ip: "192.0.*.*",
+      outcome: "ok",
+      metadata: { auth_method: "session", token: "[REDACTED]" },
+    },
+    {
+      id: "aud-004",
+      timestamp: "2026-12-24T09:30:00Z",
+      actor: "bootstrap-admin",
+      role: "admin",
+      action: "ban.update",
+      target: "ban-001",
+      reason: "Extended ban duration",
+      client_ip: "127.0.0.1",
+      outcome: "ok",
+      metadata: { version: 2 },
+    },
+    {
+      id: "aud-003",
+      timestamp: "2026-12-24T09:12:41Z",
+      actor: "unknown",
+      role: "none",
+      action: "auth.login",
+      target: "admin-session",
+      reason: "invalid credentials",
+      client_ip: "203.0.*.*",
+      outcome: "denied",
+      metadata: { bootstrap_token: "[REDACTED]" },
+    },
+    {
+      id: "aud-002",
+      timestamp: "2026-12-24T08:45:00Z",
+      actor: "bootstrap-admin",
+      role: "admin",
+      action: "ban.create",
+      target: "ban-002",
+      reason: "Repeated unauthorized token requests",
+      client_ip: "127.0.0.1",
+      outcome: "ok",
+      metadata: { ip_cidr_masked: "203.0.*.*/24" },
+    },
+    {
+      id: "aud-001",
+      timestamp: "2026-12-24T08:00:00Z",
+      actor: "system",
+      role: "system",
+      action: "server.start",
+      target: "mumbo-server",
+      client_ip: "127.0.0.1",
+      outcome: "ok",
+      metadata: { version: "0.4.2" },
+    },
+  ];
+}
+
+function buildMockEvents(scenario: MockScenario): DiagnosticEvent[] {
+  const base: DiagnosticEvent[] = [
+    {
+      id: 101,
+      timestamp: "2026-12-24T11:55:00Z",
+      type: "room_started",
+      summary: "Room mumbo-general started",
+      data: { room_name: "mumbo-general", channel_id: "general" },
+    },
+    {
+      id: 102,
+      timestamp: "2026-12-24T11:56:12Z",
+      type: "participant_joined",
+      summary: "alice joined mumbo-general",
+      data: { identity: "alice", channel_id: "general" },
+    },
+    {
+      id: 103,
+      timestamp: "2026-12-24T11:57:05Z",
+      type: "ban_created",
+      summary: "Ban rule ban-003 created for abusive-relay",
+      data: { ban_id: "ban-003", ip_cidr_masked: "2001:db8::*/48" },
+    },
+    {
+      id: 104,
+      timestamp: "2026-12-24T11:58:00Z",
+      type: scenario === "security-warnings" ? "webhook_rejected" : "participant_muted",
+      summary:
+        scenario === "security-warnings"
+          ? "Webhook rejected: invalid_signature"
+          : "mod-carol muted charlie in mumbo-general",
+      data:
+        scenario === "security-warnings"
+          ? { reason: "invalid_signature", authorization: "[REDACTED]" }
+          : { identity: "charlie", muted: true },
+    },
+    {
+      id: 105,
+      timestamp: "2026-12-24T11:59:10Z",
+      type: scenario === "degraded-livekit" ? "health_not_ready" : "mcp_tool_call",
+      summary:
+        scenario === "degraded-livekit"
+          ? "LiveKit readiness probe returned not_ready (2004 ms)"
+          : "MCP tool server_info completed",
+      data:
+        scenario === "degraded-livekit"
+          ? { component: "livekit", latency_ms: 2004 }
+          : { tool: "server_info", duration_ms: 4 },
+    },
+  ];
+  return base;
 }
 
 export function getMockSparklines(scenario: MockScenario): DashboardSparklines {
@@ -225,6 +565,175 @@ export interface MockOpsAPIClientOptions {
   role?: AdminRole;
   authMethod?: AdminAuthMethod;
   onUnauthorized?: () => void;
+  sseEmitIntervalMs?: number;
+}
+
+function buildInitialChannels(): Channel[] {
+  return [
+    {
+      id: "root",
+      parent_id: null,
+      name: "Root",
+      description: "Default server lobby",
+      position: 0,
+      max_users: 0,
+      room_name: "mumbo-root",
+      created_at: "2026-12-01T00:00:00Z",
+    },
+    {
+      id: "ch-lobby",
+      parent_id: "root",
+      name: "Lobby",
+      description: "Open community voice hangout",
+      position: 1,
+      max_users: 20,
+      room_name: "mumbo-ch-lobby",
+      created_at: "2026-12-01T00:05:00Z",
+    },
+    {
+      id: "ch-ops",
+      parent_id: "root",
+      name: "Operations",
+      description: "Incident response and engineering coordination",
+      position: 2,
+      max_users: 10,
+      room_name: "mumbo-ch-ops",
+      created_at: "2026-12-01T00:10:00Z",
+    },
+    {
+      id: "ch-ops-warroom",
+      parent_id: "ch-ops",
+      name: "War Room",
+      description: "High-priority incident bridge (capacity capped)",
+      position: 0,
+      max_users: 2,
+      room_name: "mumbo-ch-ops-warroom",
+      created_at: "2026-12-02T08:00:00Z",
+    },
+    {
+      id: "ch-ops-standup",
+      parent_id: "ch-ops",
+      name: "Daily Standup",
+      description: "Short morning sync room",
+      position: 1,
+      max_users: 8,
+      room_name: "mumbo-ch-ops-standup",
+      created_at: "2026-12-02T08:15:00Z",
+    },
+    {
+      id: "ch-gaming",
+      parent_id: "root",
+      name: "Gaming",
+      description: "Casual squad channels",
+      position: 3,
+      max_users: 12,
+      room_name: "mumbo-ch-gaming",
+      created_at: "2026-12-03T10:00:00Z",
+    },
+    {
+      id: "ch-gaming-alpha",
+      parent_id: "ch-gaming",
+      name: "Squad Alpha",
+      description: "Competitive 5-stack room",
+      position: 0,
+      max_users: 5,
+      room_name: "mumbo-ch-gaming-alpha",
+      created_at: "2026-12-03T10:15:00Z",
+    },
+  ];
+}
+
+function buildInitialParticipants(): Record<string, AdminParticipantSummary[]> {
+  return {
+    "mumbo-root": [
+      {
+        identity: "alice",
+        display_name: "Alice Chen",
+        channel_id: "root",
+        room_name: "mumbo-root",
+        is_muted: false,
+        is_deafened: false,
+        was_muted_before_deafen: false,
+        can_subscribe: true,
+        can_publish: true,
+        joined_at: "2026-12-24T11:42:00Z",
+      },
+      {
+        identity: "bob",
+        display_name: "Bob Rivera",
+        channel_id: "root",
+        room_name: "mumbo-root",
+        is_muted: true,
+        is_deafened: false,
+        was_muted_before_deafen: false,
+        can_subscribe: true,
+        can_publish: true,
+        joined_at: "2026-12-24T11:45:00Z",
+      },
+    ],
+    "mumbo-ch-lobby": [
+      {
+        identity: "carol",
+        display_name: "Carol Lin",
+        channel_id: "ch-lobby",
+        room_name: "mumbo-ch-lobby",
+        is_muted: true,
+        is_deafened: true,
+        was_muted_before_deafen: false,
+        can_subscribe: false,
+        can_publish: true,
+        joined_at: "2026-12-24T11:20:00Z",
+      },
+      {
+        identity: "dave",
+        display_name: "Dave Patel",
+        channel_id: "ch-lobby",
+        room_name: "mumbo-ch-lobby",
+        is_muted: true,
+        is_deafened: true,
+        was_muted_before_deafen: true,
+        can_subscribe: false,
+        can_publish: true,
+        joined_at: "2026-12-24T11:25:00Z",
+      },
+    ],
+    "mumbo-ch-ops-warroom": [
+      {
+        identity: "oncall-1",
+        display_name: "Eve Morgan",
+        channel_id: "ch-ops-warroom",
+        room_name: "mumbo-ch-ops-warroom",
+        is_muted: false,
+        is_deafened: false,
+        was_muted_before_deafen: false,
+        can_subscribe: true,
+        can_publish: true,
+        joined_at: "2026-12-24T11:10:00Z",
+      },
+      {
+        identity: "oncall-2",
+        display_name: "Frank Wu",
+        channel_id: "ch-ops-warroom",
+        room_name: "mumbo-ch-ops-warroom",
+        is_muted: false,
+        is_deafened: false,
+        was_muted_before_deafen: false,
+        can_subscribe: true,
+        can_publish: true,
+        joined_at: "2026-12-24T11:12:00Z",
+      },
+    ],
+  };
+}
+
+const MAX_MOCK_REASON_LENGTH = 256;
+
+function validateMockReason(reason?: string): string {
+  const trimmed = (reason ?? "").trim();
+  if (trimmed.length > MAX_MOCK_REASON_LENGTH) {
+    throw new OpsAPIError(400, "invalid_request", "reason must be at most 256 characters");
+  }
+  return trimmed;
 }
 
 export class MockOpsAPIClient implements OpsAPIClient {
@@ -234,12 +743,23 @@ export class MockOpsAPIClient implements OpsAPIClient {
   #bearerToken: string | null = null;
   #csrfToken: string | null = null;
   #unauthorizedListener: (() => void) | null;
+  #sseEmitIntervalMs: number;
+  #bans: AdminBan[] = buildInitialBans();
+  #nextBanSeq = 5;
+  #allowlist: AdminAllowlistState = buildInitialAllowlist();
+  #auditEntries: AuditEntry[] = buildMockAuditEntries();
+  #nextEventId = 106;
+  #channels: Channel[];
+  #participantsByRoom: Record<string, AdminParticipantSummary[]>;
 
   constructor(options: MockOpsAPIClientOptions = {}) {
     this.#scenario = options.scenario ?? "healthy";
     this.#role = options.role ?? "admin";
     this.#authMethod = options.authMethod ?? "session";
     this.#unauthorizedListener = options.onUnauthorized ?? null;
+    this.#sseEmitIntervalMs = options.sseEmitIntervalMs ?? 3_500;
+    this.#channels = buildInitialChannels();
+    this.#participantsByRoom = buildInitialParticipants();
   }
 
   get scenario(): MockScenario {
@@ -325,6 +845,756 @@ export class MockOpsAPIClient implements OpsAPIClient {
     return clone(buildWebhookDiagnostics(this.#scenario));
   }
 
+  async getMCPDiagnostics(): Promise<MCPDiagnosticsResponse> {
+    this.#assertAuthorized();
+    return clone(buildMCPDiagnostics(this.#scenario));
+  }
+
+  async listAudit(query: AuditQueryParams = {}): Promise<AuditPageResponse> {
+    this.#assertAuthorized();
+    const limit = Math.min(200, Math.max(1, Math.floor(query.limit ?? 5)));
+    const actorFilter = query.actor?.trim().toLowerCase() ?? "";
+    const actionFilter = query.action?.trim().toLowerCase() ?? "";
+    const targetFilter = query.target?.trim().toLowerCase() ?? "";
+    const sinceMs = query.since ? Date.parse(query.since) : NaN;
+    const untilMs = query.until ? Date.parse(query.until) : NaN;
+
+    if (query.since && !Number.isFinite(sinceMs)) {
+      throw new OpsAPIError(400, "invalid_since", "since must be a valid RFC3339 timestamp");
+    }
+    if (query.until && !Number.isFinite(untilMs)) {
+      throw new OpsAPIError(400, "invalid_until", "until must be a valid RFC3339 timestamp");
+    }
+    if (Number.isFinite(sinceMs) && Number.isFinite(untilMs) && sinceMs > untilMs) {
+      throw new OpsAPIError(400, "invalid_time_range", "since must not be after until");
+    }
+
+    const filtered = this.#auditEntries.filter((entry) => {
+      if (actorFilter && !entry.actor.toLowerCase().includes(actorFilter)) return false;
+      if (actionFilter && !entry.action.toLowerCase().includes(actionFilter)) return false;
+      if (targetFilter && !entry.target.toLowerCase().includes(targetFilter)) return false;
+      const entryMs = Date.parse(entry.timestamp);
+      if (Number.isFinite(sinceMs) && entryMs < sinceMs) return false;
+      if (Number.isFinite(untilMs) && entryMs > untilMs) return false;
+      return true;
+    });
+
+    let startIndex = 0;
+    if (query.cursor) {
+      if (!/^idx:\d+$/.test(query.cursor)) {
+        throw new OpsAPIError(400, "invalid_cursor", "invalid audit cursor");
+      }
+      startIndex = Number.parseInt(query.cursor.slice(4), 10);
+    }
+    const page = filtered.slice(startIndex, startIndex + limit);
+    const nextIndex = startIndex + page.length;
+    return {
+      entries: clone(page),
+      next_cursor: nextIndex < filtered.length ? `idx:${nextIndex}` : undefined,
+    };
+  }
+
+  subscribeEvents(options: EventStreamCallbacks): EventStreamSubscription {
+    let closed = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const typeFilter = (options.types ?? [])
+      .map((item) => item.trim().toLowerCase())
+      .filter(Boolean);
+    const afterId =
+      options.lastEventId && /^\d+$/.test(options.lastEventId)
+        ? Number.parseInt(options.lastEventId, 10)
+        : 0;
+
+    const matches = (ev: DiagnosticEvent) =>
+      typeFilter.length === 0 ||
+      typeFilter.some((f) => ev.type.toLowerCase() === f || ev.type.toLowerCase().includes(f));
+
+    options.onStatus?.("connecting");
+    const initTimer = setTimeout(() => {
+      if (closed) return;
+      if (this.#scenario === "unauthorized") {
+        this.#unauthorizedListener?.();
+        options.onStatus?.("error", { message: "Unauthorized (401)" });
+        return;
+      }
+      if (this.#scenario === "forbidden") {
+        options.onStatus?.("error", { message: "Forbidden (403)" });
+        return;
+      }
+      options.onStatus?.("connected");
+
+      if ((this.#scenario === "degraded-livekit" || this.#scenario === "security-warnings") && afterId > 0) {
+        options.onLag?.({ reason: "replay_gap", after_id: afterId });
+      }
+
+      for (const ev of buildMockEvents(this.#scenario)) {
+        if (ev.id > afterId && matches(ev)) {
+          options.onEvent(clone(ev));
+        }
+      }
+
+      if (this.#sseEmitIntervalMs > 0) {
+        timer = setInterval(() => {
+          if (closed) return;
+          const id = this.#nextEventId++;
+          const sampleTypes = ["participant_joined", "participant_left", "mcp_tool_call"];
+          const chosen = sampleTypes[id % sampleTypes.length];
+          const ev: DiagnosticEvent = {
+            id,
+            timestamp: new Date().toISOString(),
+            type: chosen,
+            summary:
+              chosen === "mcp_tool_call"
+                ? "MCP tool list_channels completed"
+                : chosen === "participant_joined"
+                  ? `guest-${id} joined mumbo-root`
+                  : `guest-${id - 1} left mumbo-root`,
+            data: { simulated: true, seq: id },
+          };
+          if (matches(ev)) options.onEvent(ev);
+        }, this.#sseEmitIntervalMs);
+      }
+    }, 10);
+
+    return {
+      close() {
+        closed = true;
+        clearTimeout(initTimer);
+        if (timer) clearInterval(timer);
+        options.onStatus?.("stopped");
+      },
+    };
+  }
+
+  async listBans(options: { includeExpired?: boolean } = {}): Promise<AdminBanListResponse> {
+    this.#assertAuthorized();
+    const list = this.#bans
+      .filter((ban) => options.includeExpired || !isBanExpired(ban.expires_at, MOCK_REFERENCE_MS))
+      .map((ban) => this.#redactBan(ban));
+    return { bans: clone(list) };
+  }
+
+  async getBan(id: string): Promise<AdminBan> {
+    this.#assertAuthorized();
+    const found = this.#bans.find((b) => b.id === id);
+    if (!found) throw new OpsAPIError(404, "not_found", "ban not found");
+    return clone(this.#redactBan(found));
+  }
+
+  async createBan(req: AdminCreateBanRequest): Promise<AdminBan> {
+    this.#assertAuthorized();
+    const hasIP = Boolean(req.ip_cidr?.trim());
+    this.#requireRole(hasIP ? "admin" : "moderator");
+
+    const identity = req.identity?.trim() ?? "";
+    let ipCIDR = "";
+    if (hasIP) {
+      const checked = validateIPCIDR(req.ip_cidr!);
+      if (!checked.valid || !checked.canonical) {
+        throw new OpsAPIError(400, "invalid_ip_cidr", checked.error ?? "invalid ip_cidr");
+      }
+      ipCIDR = checked.canonical;
+    }
+    if (!identity && !ipCIDR) {
+      throw new OpsAPIError(400, "invalid_request", "identity or ip_cidr is required");
+    }
+
+    const now = new Date().toISOString();
+    const ban: AdminBan = {
+      id: `ban-${String(this.#nextBanSeq++).padStart(3, "0")}`,
+      identity: identity || undefined,
+      ip_cidr: ipCIDR || undefined,
+      reason: (req.reason ?? "").trim() || "No reason provided",
+      expires_at: req.expires_at ?? null,
+      version: 1,
+      created_by: this.#session().subject,
+      created_at: now,
+      updated_at: now,
+      disconnected_count: req.disconnect_active ? 1 : undefined,
+    };
+    this.#bans = [ban, ...this.#bans];
+    this.#appendAudit("ban.create", ban.id, ban.reason, {
+      identity: ban.identity,
+      ip_cidr_masked: ban.ip_cidr ? maskIPCIDR(ban.ip_cidr) : undefined,
+    });
+    return clone(this.#redactBan(ban));
+  }
+
+  async updateBan(
+    id: string,
+    req: AdminUpdateBanRequest,
+    expectedVersion?: number,
+  ): Promise<AdminBan> {
+    this.#assertAuthorized();
+    const idx = this.#bans.findIndex((b) => b.id === id);
+    if (idx === -1) throw new OpsAPIError(404, "not_found", "ban not found");
+    const existing = this.#bans[idx];
+
+    const touchesIP = Boolean(existing.ip_cidr) || req.ip_cidr !== undefined;
+    this.#requireRole(touchesIP ? "admin" : "moderator");
+
+    const checkVer = expectedVersion ?? req.version;
+    if (checkVer !== undefined && checkVer > 0 && checkVer !== existing.version) {
+      throw new OpsAPIError(
+        409,
+        "version_conflict",
+        `ban version mismatch: expected ${checkVer}, current ${existing.version}`,
+      );
+    }
+
+    let nextIP = existing.ip_cidr;
+    if (req.ip_cidr !== undefined) {
+      const trimmed = req.ip_cidr.trim();
+      if (!trimmed) {
+        nextIP = undefined;
+      } else {
+        const checked = validateIPCIDR(trimmed);
+        if (!checked.valid || !checked.canonical) {
+          throw new OpsAPIError(400, "invalid_ip_cidr", checked.error ?? "invalid ip_cidr");
+        }
+        nextIP = checked.canonical;
+      }
+    }
+    const nextIdentity = req.identity !== undefined ? req.identity.trim() || undefined : existing.identity;
+    if (!nextIdentity && !nextIP) {
+      throw new OpsAPIError(400, "invalid_request", "identity or ip_cidr is required");
+    }
+
+    const updated: AdminBan = {
+      ...existing,
+      identity: nextIdentity,
+      ip_cidr: nextIP,
+      reason: req.reason !== undefined ? req.reason.trim() : existing.reason,
+      expires_at: req.expires_at !== undefined ? req.expires_at : existing.expires_at,
+      version: existing.version + 1,
+      updated_at: new Date().toISOString(),
+    };
+    this.#bans[idx] = updated;
+    this.#appendAudit("ban.update", updated.id, updated.reason, { version: updated.version });
+    return clone(this.#redactBan(updated));
+  }
+
+  async deleteBan(id: string, expectedVersion?: number): Promise<void> {
+    this.#assertAuthorized();
+    const idx = this.#bans.findIndex((b) => b.id === id);
+    if (idx === -1) throw new OpsAPIError(404, "not_found", "ban not found");
+    const existing = this.#bans[idx];
+    this.#requireRole(existing.ip_cidr ? "admin" : "moderator");
+
+    if (expectedVersion !== undefined && expectedVersion > 0 && expectedVersion !== existing.version) {
+      throw new OpsAPIError(
+        409,
+        "version_conflict",
+        `ban version mismatch: expected ${expectedVersion}, current ${existing.version}`,
+      );
+    }
+    this.#bans.splice(idx, 1);
+    this.#appendAudit("ban.delete", id, existing.reason, { version: existing.version });
+  }
+
+  async getAllowlist(): Promise<AdminAllowlistState> {
+    this.#assertAuthorized();
+    return clone(this.#allowlist);
+  }
+
+  async setAllowlistMode(
+    req: AdminSetAllowlistModeRequest,
+    expectedVersion?: number,
+  ): Promise<AdminAllowlistState> {
+    this.#assertAuthorized();
+    this.#requireRole("admin");
+    const checkVer = expectedVersion ?? req.version;
+    if (checkVer !== undefined && checkVer > 0 && checkVer !== this.#allowlist.version) {
+      throw new OpsAPIError(
+        409,
+        "version_conflict",
+        `allowlist version mismatch: expected ${checkVer}, current ${this.#allowlist.version}`,
+      );
+    }
+    this.#allowlist = {
+      ...this.#allowlist,
+      mode: req.mode,
+      version: this.#allowlist.version + 1,
+      updated_at: new Date().toISOString(),
+    };
+    this.#appendAudit("allowlist.mode", "allowlist", `mode set to ${req.mode}`, {
+      mode: req.mode,
+      version: this.#allowlist.version,
+    });
+    return clone(this.#allowlist);
+  }
+
+  async upsertAllowlistEntry(
+    identity: string,
+    req: AdminUpsertAllowlistEntryRequest,
+    expectedVersion?: number,
+  ): Promise<AdminAllowlistEntryResponse> {
+    this.#assertAuthorized();
+    this.#requireRole("admin");
+    const trimmed = identity.trim();
+    if (!trimmed) {
+      throw new OpsAPIError(400, "invalid_request", "identity is required");
+    }
+    const idx = this.#allowlist.entries.findIndex(
+      (e) => e.identity.toLowerCase() === trimmed.toLowerCase(),
+    );
+    const now = new Date().toISOString();
+    let entry: AdminAllowlistEntry;
+    if (idx === -1) {
+      entry = {
+        identity: trimmed,
+        note: req.note?.trim() || undefined,
+        version: 1,
+        created_by: this.#session().subject,
+        created_at: now,
+        updated_at: now,
+      };
+      this.#allowlist.entries.push(entry);
+    } else {
+      const existing = this.#allowlist.entries[idx];
+      const checkVer = expectedVersion ?? req.version;
+      if (checkVer !== undefined && checkVer > 0 && checkVer !== existing.version) {
+        throw new OpsAPIError(
+          409,
+          "version_conflict",
+          `allowlist entry version mismatch: expected ${checkVer}, current ${existing.version}`,
+        );
+      }
+      entry = {
+        ...existing,
+        note: req.note !== undefined ? req.note.trim() || undefined : existing.note,
+        version: existing.version + 1,
+        updated_at: now,
+      };
+      this.#allowlist.entries[idx] = entry;
+    }
+    this.#allowlist.version += 1;
+    this.#allowlist.updated_at = now;
+    this.#appendAudit("allowlist.upsert", entry.identity, entry.note ?? "", {
+      version: entry.version,
+    });
+    return clone({ ...entry, allowlist_version: this.#allowlist.version });
+  }
+
+  async deleteAllowlistEntry(identity: string, expectedVersion?: number): Promise<void> {
+    this.#assertAuthorized();
+    this.#requireRole("admin");
+    const idx = this.#allowlist.entries.findIndex(
+      (e) => e.identity.toLowerCase() === identity.trim().toLowerCase(),
+    );
+    if (idx === -1) throw new OpsAPIError(404, "not_found", "allowlist entry not found");
+    const existing = this.#allowlist.entries[idx];
+    if (expectedVersion !== undefined && expectedVersion > 0 && expectedVersion !== existing.version) {
+      throw new OpsAPIError(
+        409,
+        "version_conflict",
+        `allowlist entry version mismatch: expected ${expectedVersion}, current ${existing.version}`,
+      );
+    }
+    this.#allowlist.entries.splice(idx, 1);
+    this.#allowlist.version += 1;
+    this.#allowlist.updated_at = new Date().toISOString();
+    this.#appendAudit("allowlist.delete", existing.identity, "removed from allowlist", {
+      version: existing.version,
+    });
+  }
+
+  #redactBan(ban: AdminBan): AdminBan {
+    if (!ban.ip_cidr || hasRole(this.#role, "admin")) {
+      return ban;
+    }
+    return {
+      ...ban,
+      ip_cidr: maskIPCIDR(ban.ip_cidr),
+    };
+  }
+
+  #requireRole(required: AdminRole): void {
+    if (!hasRole(this.#role, required)) {
+      throw new OpsAPIError(403, "forbidden", `requires ${required} role`);
+    }
+  }
+
+  #appendAudit(action: string, target: string, reason: string, metadata?: Record<string, unknown>): void {
+    const nextNum = this.#auditEntries.length + 1;
+    this.#auditEntries.unshift({
+      id: `aud-${String(nextNum).padStart(3, "0")}`,
+      timestamp: new Date().toISOString(),
+      actor: this.#session().subject,
+      role: this.#role,
+      action,
+      target,
+      reason: reason || undefined,
+      client_ip: "127.0.0.1",
+      outcome: "ok",
+      metadata,
+    });
+  }
+
+  async listChannels(): Promise<ChannelListResponse> {
+    return clone({ channels: this.#channels });
+  }
+
+  async updateChannel(channelId: string, req: UpdateChannelRequest): Promise<Channel> {
+    this.#assertAuthorized();
+    this.#assertRole("moderator");
+
+    const id = channelId.trim();
+    const index = this.#channels.findIndex((c) => c.id === id);
+    if (index === -1) {
+      throw new OpsAPIError(404, "channel_not_found", `channel "${id}" not found`);
+    }
+
+    const current = this.#channels[index];
+    const next: Channel = { ...current };
+
+    if (req.name !== undefined) {
+      const trimmedName = req.name.trim();
+      if (!trimmedName || trimmedName.length > 64) {
+        throw new OpsAPIError(400, "invalid_channel", "channel name must be 1-64 characters");
+      }
+      if (current.id === "root" && trimmedName !== current.name) {
+        throw new OpsAPIError(400, "root_channel_protected", "root channel cannot be renamed");
+      }
+      next.name = trimmedName;
+    }
+
+    if (req.parent_id !== undefined) {
+      const nextParent = req.parent_id.trim();
+      if (!nextParent) {
+        throw new OpsAPIError(400, "invalid_channel", "parent_id cannot be empty");
+      }
+      if (current.id === "root") {
+        throw new OpsAPIError(400, "root_channel_protected", "root channel cannot be reparented");
+      }
+      if (nextParent === current.id) {
+        throw new OpsAPIError(400, "channel_cycle", "channel cannot be its own parent");
+      }
+      const parentExists = this.#channels.some((c) => c.id === nextParent);
+      if (!parentExists) {
+        throw new OpsAPIError(404, "parent_not_found", `parent channel "${nextParent}" not found`);
+      }
+      if (this.#isDescendant(nextParent, current.id)) {
+        throw new OpsAPIError(400, "channel_cycle", "cannot move channel beneath one of its descendants");
+      }
+      next.parent_id = nextParent;
+    }
+
+    if (req.description !== undefined) {
+      if (req.description.length > 512) {
+        throw new OpsAPIError(400, "invalid_channel", "description must be at most 512 characters");
+      }
+      next.description = req.description;
+    }
+
+    if (req.position !== undefined) {
+      if (!Number.isInteger(req.position) || req.position < 0) {
+        throw new OpsAPIError(400, "invalid_channel", "position must be a non-negative integer");
+      }
+      next.position = req.position;
+    }
+
+    if (req.max_users !== undefined) {
+      if (!Number.isInteger(req.max_users) || req.max_users < 0) {
+        throw new OpsAPIError(400, "invalid_channel", "max_users must be a non-negative integer");
+      }
+      next.max_users = req.max_users;
+    }
+
+    const duplicate = this.#channels.some(
+      (c) =>
+        c.id !== next.id &&
+        c.parent_id === next.parent_id &&
+        c.name.toLowerCase() === next.name.toLowerCase(),
+    );
+    if (duplicate) {
+      throw new OpsAPIError(
+        409,
+        "duplicate_channel_name",
+        `sibling channel named "${next.name}" already exists`,
+      );
+    }
+
+    this.#channels[index] = next;
+    return clone(next);
+  }
+
+  async listRooms(): Promise<AdminRoomsResponse> {
+    this.#assertAuthorized();
+    const rooms: AdminRoomSummary[] = this.#channels.map((ch) => {
+      const participants = this.#participantsByRoom[ch.room_name] ?? [];
+      const active = participants.length > 0;
+      const earliestJoin = active
+        ? participants.map((p) => p.joined_at).sort()[0]
+        : undefined;
+      return {
+        room_name: ch.room_name,
+        channel_id: ch.id,
+        channel_name: ch.name,
+        num_participants: participants.length,
+        max_participants: ch.max_users,
+        active,
+        started_at: earliestJoin,
+      };
+    });
+
+    rooms.sort((a, b) => a.room_name.localeCompare(b.room_name));
+    const freshness = this.#mockFreshness();
+    return clone({
+      rooms,
+      active_count: rooms.filter((r) => r.active).length,
+      total_users: rooms.reduce((sum, r) => sum + r.num_participants, 0),
+      ...freshness,
+    });
+  }
+
+  async listRoomParticipants(roomName: string): Promise<AdminRoomParticipantsResponse> {
+    this.#assertAuthorized();
+    const room = roomName.trim();
+    if (!room) {
+      throw new OpsAPIError(400, "invalid_room_name", "room name is required");
+    }
+    const ch = this.#channels.find((c) => c.room_name === room);
+    const participants = [...(this.#participantsByRoom[room] ?? [])].sort((a, b) => {
+      const nameCmp = a.display_name.toLowerCase().localeCompare(b.display_name.toLowerCase());
+      return nameCmp !== 0 ? nameCmp : a.identity.localeCompare(b.identity);
+    });
+    const freshness = this.#mockFreshness();
+    return clone({
+      room_name: room,
+      channel_id: ch?.id,
+      participants,
+      ...freshness,
+    });
+  }
+
+  async kickParticipant(
+    roomName: string,
+    identity: string,
+    req: AdminKickRequest = {},
+  ): Promise<AdminModerationResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("moderator");
+    const reason = validateMockReason(req.reason);
+    const list = this.#participantsByRoom[roomName] ?? [];
+    const idx = list.findIndex((p) => p.identity === identity);
+    if (idx === -1) {
+      throw new OpsAPIError(
+        404,
+        "participant_not_found",
+        `participant "${identity}" not found in "${roomName}"`,
+      );
+    }
+    list.splice(idx, 1);
+    return clone({
+      room_name: roomName,
+      identity,
+      action: "kick",
+      reason: reason || undefined,
+      ok: true,
+    });
+  }
+
+  async muteParticipant(
+    roomName: string,
+    identity: string,
+    req: AdminMuteRequest,
+  ): Promise<AdminModerationResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("moderator");
+    const reason = validateMockReason(req.reason);
+    const participant = this.#findParticipantOrThrow(roomName, identity);
+
+    if (participant.is_deafened && !req.muted) {
+      throw new OpsAPIError(
+        409,
+        "participant_deafened",
+        "cannot unmute a deafened participant; undeafen first",
+      );
+    }
+
+    if (participant.is_deafened) {
+      participant.is_muted = true;
+      participant.was_muted_before_deafen = true;
+    } else {
+      participant.is_muted = req.muted;
+    }
+
+    return clone({
+      room_name: roomName,
+      identity,
+      action: "mute",
+      reason: reason || undefined,
+      ok: true,
+      muted: participant.is_muted,
+      deafened: participant.is_deafened,
+      was_muted_before_deafen: participant.was_muted_before_deafen,
+      muted_track_sids: [`TR_audio_${identity}`],
+    });
+  }
+
+  async deafenParticipant(
+    roomName: string,
+    identity: string,
+    req: AdminDeafenRequest,
+  ): Promise<AdminModerationResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("moderator");
+    const reason = validateMockReason(req.reason);
+    const participant = this.#findParticipantOrThrow(roomName, identity);
+
+    if (req.deafened) {
+      const wasMuted = participant.is_deafened
+        ? participant.was_muted_before_deafen
+        : participant.is_muted;
+      participant.is_deafened = true;
+      participant.is_muted = true;
+      participant.was_muted_before_deafen = wasMuted;
+      participant.can_subscribe = false;
+    } else {
+      const restoredMuted = participant.is_deafened
+        ? participant.was_muted_before_deafen
+        : participant.is_muted;
+      participant.is_deafened = false;
+      participant.is_muted = restoredMuted;
+      participant.was_muted_before_deafen = false;
+      participant.can_subscribe = true;
+    }
+
+    return clone({
+      room_name: roomName,
+      identity,
+      action: "deafen",
+      reason: reason || undefined,
+      ok: true,
+      muted: participant.is_muted,
+      deafened: participant.is_deafened,
+      was_muted_before_deafen: participant.was_muted_before_deafen,
+      can_subscribe: participant.can_subscribe,
+      muted_track_sids: [`TR_audio_${identity}`],
+    });
+  }
+
+  async moveParticipant(
+    roomName: string,
+    identity: string,
+    req: AdminMoveRequest,
+  ): Promise<AdminModerationResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("moderator");
+    const reason = validateMockReason(req.reason);
+    const targetChannelId = req.target_channel_id.trim();
+    if (!targetChannelId) {
+      throw new OpsAPIError(400, "invalid_request", "target_channel_id is required");
+    }
+
+    const target = this.#channels.find((c) => c.id === targetChannelId);
+    if (!target) {
+      throw new OpsAPIError(404, "channel_not_found", `channel "${targetChannelId}" not found`);
+    }
+    if (target.room_name === roomName) {
+      throw new OpsAPIError(400, "invalid_request", "participant is already in target channel");
+    }
+
+    const sourceList = this.#participantsByRoom[roomName] ?? [];
+    const idx = sourceList.findIndex((p) => p.identity === identity);
+    if (idx === -1) {
+      throw new OpsAPIError(
+        404,
+        "participant_not_found",
+        `participant "${identity}" not found in "${roomName}"`,
+      );
+    }
+
+    const destList = this.#participantsByRoom[target.room_name] ?? [];
+    if (target.max_users > 0 && destList.length >= target.max_users) {
+      throw new OpsAPIError(
+        409,
+        "channel_full",
+        `target channel "${target.name}" has reached max_users capacity (${target.max_users})`,
+      );
+    }
+
+    const [participant] = sourceList.splice(idx, 1);
+    participant.room_name = target.room_name;
+    participant.channel_id = target.id;
+    destList.push(participant);
+    this.#participantsByRoom[target.room_name] = destList;
+
+    return clone({
+      room_name: roomName,
+      identity,
+      action: "move",
+      reason: reason || undefined,
+      ok: true,
+      target_channel_id: target.id,
+      destination_room: target.room_name,
+    });
+  }
+
+  #findParticipantOrThrow(roomName: string, identity: string): AdminParticipantSummary {
+    const list = this.#participantsByRoom[roomName] ?? [];
+    const found = list.find((p) => p.identity === identity);
+    if (!found) {
+      throw new OpsAPIError(
+        404,
+        "participant_not_found",
+        `participant "${identity}" not found in "${roomName}"`,
+      );
+    }
+    return found;
+  }
+
+  #isDescendant(candidateId: string, ancestorId: string): boolean {
+    let current = this.#channels.find((c) => c.id === candidateId);
+    const seen = new Set<string>();
+    while (current && current.parent_id) {
+      if (current.parent_id === ancestorId) return true;
+      if (seen.has(current.id)) return false;
+      seen.add(current.id);
+      current = this.#channels.find((c) => c.id === current!.parent_id);
+    }
+    return false;
+  }
+
+  #mockFreshness(): {
+    source: PresenceFreshnessSource;
+    last_updated_at: string;
+    stale: boolean;
+    warning?: string;
+  } {
+    if (this.#scenario === "degraded-livekit") {
+      return {
+        source: "webhook",
+        last_updated_at: "2026-12-24T11:48:00Z",
+        stale: true,
+        warning: "livekit poll failed, serving cached presence",
+      };
+    }
+    if (this.#scenario === "security-warnings") {
+      return {
+        source: "webhook",
+        last_updated_at: "2026-12-24T11:55:00Z",
+        stale: true,
+        warning: "presence data is older than freshness threshold",
+      };
+    }
+    return {
+      source: "livekit_poll",
+      last_updated_at: MOCK_REFERENCE_TIME,
+      stale: false,
+    };
+  }
+
+  #assertRole(required: AdminRole): void {
+    if (!hasRole(this.#role, required)) {
+      throw new OpsAPIError(
+        403,
+        "forbidden",
+        `role "${this.#role}" lacks required permission "${required}"`,
+      );
+    }
+  }
   #session(): AdminSessionResponse {
     return {
       subject: this.#authMethod === "bearer" ? "mock-bearer-operator" : "bootstrap-admin",

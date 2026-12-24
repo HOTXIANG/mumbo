@@ -1826,6 +1826,223 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/admin/rooms/{roomName}/metadata:
+    parameters:
+      - name: roomName
+        in: path
+        required: true
+        description: LiveKit room name
+        schema:
+          type: string
+          minLength: 1
+    put:
+      tags: [admin]
+      operationId: adminUpdateRoomMetadata
+      summary: Update LiveKit room metadata
+      description: |
+        Requires `moderator` role or higher. Enforces a strict 2048-byte UTF-8 limit
+        and invokes LiveKit `RoomService.UpdateRoomMetadata`.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminUpdateRoomMetadataRequest"
+      responses:
+        "200":
+          description: Room metadata updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminRoomMetadataResponse"
+        "400":
+          description: Invalid room name, payload, or metadata exceeding 2048 bytes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden Origin, CSRF failure, or insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Room not found or admin disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: LiveKit SFU error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: LiveKit room manager unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/rooms/{roomName}/participants/{identity}/subscriptions:
+    parameters:
+      - name: roomName
+        in: path
+        required: true
+        description: LiveKit room name
+        schema:
+          type: string
+          minLength: 1
+      - name: identity
+        in: path
+        required: true
+        description: Target participant identity
+        schema:
+          type: string
+          minLength: 1
+    post:
+      tags: [admin]
+      operationId: adminUpdateSubscriptions
+      summary: Force-subscribe or unsubscribe a participant from specific tracks
+      description: |
+        Requires `moderator` role or higher. Invokes LiveKit
+        `RoomService.UpdateSubscriptions` with deduplicated track SIDs.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminUpdateSubscriptionsRequest"
+      responses:
+        "200":
+          description: Participant subscriptions updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminUpdateSubscriptionsResponse"
+        "400":
+          description: Invalid request or empty track SIDs
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden Origin, CSRF failure, or insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Participant not found or admin disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: LiveKit SFU error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: LiveKit room manager unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/channels/{id}/token:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Channel identifier
+        schema:
+          type: string
+          minLength: 1
+    post:
+      tags: [admin]
+      operationId: adminCreateChannelToken
+      summary: Issue a fine-grained or privileged LiveKit join token
+      description: |
+        Requires `admin` role. Allows server-side issuance of fine-grained `VideoGrant`
+        claims (`can_publish_sources`, `can_update_own_metadata`,
+        `can_subscribe_metrics`, `hidden`, `agent`, `recorder`) and validated
+        participant attributes. Public callers on `POST /api/v1/channels/{id}/token`
+        cannot request privileged flags.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminCreateTokenRequest"
+      responses:
+        "200":
+          description: Signed LiveKit join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JoinTokenResponse"
+        "400":
+          description: Invalid identity, metadata, attributes, or publish sources
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden Origin, CSRF failure, or insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found or admin disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Token minting failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: LiveKit token minter unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
 components:
   securitySchemes:
     adminSessionCookie:
@@ -1961,7 +2178,19 @@ components:
         metadata:
           type: string
           maxLength: 2048
-          description: Optional opaque participant metadata forwarded to LiveKit
+          description: Optional opaque participant metadata forwarded to LiveKit (max 2048 UTF-8 bytes)
+        attributes:
+          type: object
+          maxProperties: 64
+          additionalProperties:
+            type: string
+          description: |
+            Optional custom participant attributes forwarded to LiveKit. Keys using
+            the reserved `lk.` prefix (case-insensitive), empty/whitespace keys, keys
+            over 128 bytes, or cumulative key+value sizes over 2048 UTF-8 bytes are
+            rejected with `400 invalid_attributes`. Privileged `VideoGrant` fields
+            (`agent`, `recorder`, `hidden`, `can_subscribe_metrics`,
+            `can_publish_sources`) are forbidden on this public endpoint.
 
     JoinTokenResponse:
       type: object
@@ -2012,6 +2241,18 @@ components:
         room_name:
           type: string
         is_muted:
+          type: boolean
+        metadata:
+          type: string
+        attributes:
+          type: object
+          additionalProperties:
+            type: string
+        hidden:
+          type: boolean
+        agent:
+          type: boolean
+        recorder:
           type: boolean
         joined_at:
           type: string
@@ -2678,6 +2919,8 @@ components:
           minimum: 0
         active:
           type: boolean
+        metadata:
+          type: string
         started_at:
           type: string
           format: date-time
@@ -2743,6 +2986,29 @@ components:
           type: boolean
         can_publish:
           type: boolean
+        can_publish_data:
+          type: boolean
+        can_publish_sources:
+          type: array
+          items:
+            type: string
+            enum: [camera, microphone, screen_share, screen_share_audio]
+        can_update_metadata:
+          type: boolean
+        can_subscribe_metrics:
+          type: boolean
+        hidden:
+          type: boolean
+        agent:
+          type: boolean
+        recorder:
+          type: boolean
+        metadata:
+          type: string
+        attributes:
+          type: object
+          additionalProperties:
+            type: string
         joined_at:
           type: string
           format: date-time
@@ -3033,6 +3299,110 @@ components:
         version:
           type: integer
           minimum: 1
+
+    AdminUpdateRoomMetadataRequest:
+      type: object
+      additionalProperties: false
+      required: [metadata]
+      properties:
+        metadata:
+          type: string
+          maxLength: 2048
+          description: Updated room metadata (max 2048 UTF-8 bytes)
+        reason:
+          type: string
+          maxLength: 256
+
+    AdminRoomMetadataResponse:
+      type: object
+      additionalProperties: false
+      required: [room_name, metadata, ok]
+      properties:
+        room_name:
+          type: string
+        metadata:
+          type: string
+        ok:
+          type: boolean
+
+    AdminUpdateSubscriptionsRequest:
+      type: object
+      additionalProperties: false
+      required: [track_sids, subscribe]
+      properties:
+        track_sids:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            minLength: 1
+        subscribe:
+          type: boolean
+        reason:
+          type: string
+          maxLength: 256
+
+    AdminUpdateSubscriptionsResponse:
+      type: object
+      additionalProperties: false
+      required: [room_name, identity, track_sids, subscribe, ok]
+      properties:
+        room_name:
+          type: string
+        identity:
+          type: string
+        track_sids:
+          type: array
+          items:
+            type: string
+        subscribe:
+          type: boolean
+        ok:
+          type: boolean
+
+    AdminCreateTokenRequest:
+      type: object
+      additionalProperties: false
+      required: [identity]
+      properties:
+        identity:
+          type: string
+          minLength: 1
+          maxLength: 128
+        display_name:
+          type: string
+          maxLength: 128
+        metadata:
+          type: string
+          maxLength: 2048
+          description: Optional participant metadata (max 2048 UTF-8 bytes)
+        attributes:
+          type: object
+          maxProperties: 64
+          additionalProperties:
+            type: string
+          description: Optional custom attributes (`lk.` prefix rejected; max 2048 total UTF-8 bytes)
+        can_publish:
+          type: boolean
+        can_subscribe:
+          type: boolean
+        can_publish_data:
+          type: boolean
+        can_publish_sources:
+          type: array
+          items:
+            type: string
+            enum: [camera, microphone, screen_share, screen_share_audio]
+        can_update_own_metadata:
+          type: boolean
+        can_subscribe_metrics:
+          type: boolean
+        hidden:
+          type: boolean
+        agent:
+          type: boolean
+        recorder:
+          type: boolean
 
     MediaConnectionQuality:
       type: string

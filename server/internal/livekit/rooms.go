@@ -44,6 +44,7 @@ type RoomSnapshot struct {
 	Name            string
 	NumParticipants uint32
 	MaxParticipants uint32
+	Metadata        string
 }
 
 // TrackSnapshot captures minimal live track state from LiveKit.
@@ -55,18 +56,27 @@ type TrackSnapshot struct {
 
 // ParticipantSnapshot captures minimal live participant state from LiveKit.
 type ParticipantSnapshot struct {
-	Identity     string
-	Name         string
-	RoomName     string
-	IsMuted      bool
-	CanSubscribe bool
-	CanPublish   bool
-	AudioTracks  []TrackSnapshot
-	JoinedAt     time.Time
+	Identity            string
+	Name                string
+	RoomName            string
+	Metadata            string
+	Attributes          map[string]string
+	IsMuted             bool
+	CanSubscribe        bool
+	CanPublish          bool
+	CanPublishData      bool
+	CanPublishSources   []string
+	CanUpdateMetadata   bool
+	CanSubscribeMetrics bool
+	Hidden              bool
+	Agent               bool
+	Recorder            bool
+	AudioTracks         []TrackSnapshot
+	JoinedAt            time.Time
 }
 
 // RoomManager manages LiveKit room lifecycle, queries live room state, and
-// performs room moderation actions via LiveKit RoomService RPCs.
+// performs room moderation and ACL actions via LiveKit RoomService RPCs.
 type RoomManager interface {
 	EnsureRoom(ctx context.Context, roomName string, maxUsers int) error
 	DeleteRoom(ctx context.Context, roomName string) error
@@ -76,6 +86,8 @@ type RoomManager interface {
 	MutePublishedTrack(ctx context.Context, roomName, identity, trackSID string, muted bool) error
 	UpdateParticipant(ctx context.Context, req UpdateParticipantRequest) (*ParticipantSnapshot, error)
 	MoveParticipant(ctx context.Context, roomName, identity, destinationRoom string) error
+	UpdateRoomMetadata(ctx context.Context, roomName, metadata string) (*RoomSnapshot, error)
+	UpdateSubscriptions(ctx context.Context, roomName, identity string, trackSIDs []string, subscribe bool) error
 }
 
 // RoomManagerOption configures a TwirpRoomManager.
@@ -299,6 +311,7 @@ func (m *TwirpRoomManager) ListRooms(ctx context.Context) ([]RoomSnapshot, error
 				Name:            r.GetName(),
 				NumParticipants: r.GetNumParticipants(),
 				MaxParticipants: r.GetMaxParticipants(),
+				Metadata:        r.GetMetadata(),
 			})
 		}
 		return nil
