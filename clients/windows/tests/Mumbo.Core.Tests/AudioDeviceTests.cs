@@ -1,0 +1,500 @@
+using System.Text.Json;
+using Mumbo.Core.Models;
+using Mumbo.Core.Services;
+using Xunit;
+
+namespace Mumbo.Core.Tests;
+
+public sealed class AudioDeviceTests
+{
+    [Fact]
+    public async Task NativeVoiceTransport_ListAndSwitchAudioDevicesAsync_OffloadsOffCallerThread()
+    {
+        nint fakeHandle = new(77777);
+        int listThreadId = -1;
+        int setInputThreadId = -1;
+        int setOutputThreadId = -1;
+        bool failSwitch = false;
+
+        using var transport = new NativeVoiceTransport(
+            fakeHandle,
+            connectNative: (_, _) => 0,
+            disconnectNative: _ => 0,
+            destroyNative: _ => { },
+            stateJsonProvider: () => """{"state":"Disconnected","last_error":"WASAPI endpoint unavailable"}""",
+            listAudioDevicesNative: _ =>
+            {
+                listThreadId = Environment.CurrentManagedThreadId;
+                return JsonSerializer.Serialize(new
+                {
+                    inputs = new[]
+                    {
+                        new { id = "mic-1", name = "USB Mic", kind = "input", index = 0, is_default = true },
+                    },
+                    outputs = new[]
+                    {
+                        new { id = "spk-1", name = "Studio Monitors", kind = "output", index = 0, is_default = true },
+                    },
+                });
+            },
+            setInputDeviceNative: (_, _) =>
+            {
+                setInputThreadId = Environment.CurrentManagedThreadId;
+                return failSwitch ? -7 : 0;
+            },
+            setOutputDeviceNative: (_, _) =>
+            {
+                setOutputThreadId = Environment.CurrentManagedThreadId;
+                return failSwitch ? -8 : 0;
+            });
+
+        int callerThreadId = -1;
+        AudioDeviceList? devices = null;
+        await RunOnDedicatedThreadAsync(() =>
+        {
+            callerThreadId = Environment.CurrentManagedThreadId;
+            devices = transport.ListAudioDevicesAsync().GetAwaiter().GetResult();
+            transport.SetInputDeviceAsync("mic-1").GetAwaiter().GetResult();
+            transport.SetOutputDeviceAsync("spk-1").GetAwaiter().GetResult();
+        });
+
+        Assert.NotNull(devices);
+        Assert.Single(devices!.Inputs);
+        Assert.Single(devices.Outputs);
+        Assert.NotEqual(callerThreadId, listThreadId);
+        Assert.NotEqual(callerThreadId, setInputThreadId);
+        Assert.NotEqual(callerThreadId, setOutputThreadId);
+        Assert.Equal("mic-1", transport.SelectedInputDeviceId);
+        Assert.Equal("spk-1", transport.SelectedOutputDeviceId);
+
+        // Native last_error detail is surfaced when switching fails.
+        failSwitch = true;
+        InvalidOperationException inputEx = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => transport.SetInputDeviceAsync("mic-1"));
+        Assert.Contains("WASAPI endpoint unavailable", inputEx.Message);
+        InvalidOperationException outputEx = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => transport.SetOutputDeviceAsync("spk-1"));
+        Assert.Contains("WASAPI endpoint unavailable", outputEx.Message);
+
+        // Pre-cancelled token throws immediately.
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => transport.ListAudioDevicesAsync(cts.Token));
+    }
+
+    [Fact]
+    public async Task SessionStore_RefreshAndSwitchAudioDevicesAsync_OffloadsOffCallerThread()
+    {
+        int listThreadId = -1;
+        int setInputThreadId = -1;
+        int setOutputThreadId = -1;
+
+        var transport = new RecordingVoiceTransport(
+            listHandler: () =>
+            {
+                listThreadId = Environment.CurrentManagedThreadId;
+                return new AudioDeviceList(
+                    Inputs: [new AudioDeviceInfo("mic-1", "Desk Mic", "input", 0, IsDefault: true)],
+                    Outputs: [new AudioDeviceInfo("spk-1", "Headphones", "output", 0, IsDefault: true)]);
+            },
+            setInputHandler: _ => setInputThreadId = Environment.CurrentManagedThreadId,
+            setOutputHandler: _ => setOutputThreadId = Environment.CurrentManagedThreadId);
+
+        using var session = new MumboSessionStore(transport, new StubBookmarkStore());
+
+        int callerThreadId = -1;
+        await RunOnDedicatedThreadAsync(() =>
+        {
+            callerThreadId = Environment.CurrentManagedThreadId;
+            session.RefreshAudioDevicesAsync().GetAwaiter().GetResult();
+            session.SetInputDeviceAsync("mic-1").GetAwaiter().GetResult();
+            session.SetOutputDeviceAsync("spk-1").GetAwaiter().GetResult();
+        });
+
+        Assert.NotEqual(callerThreadId, listThreadId);
+        Assert.NotEqual(callerThreadId, setInputThreadId);
+        Assert.NotEqual(callerThreadId, setOutputThreadId);
+        Assert.False(session.IsRefreshingAudioDevices);
+        Assert.Null(session.LastAudioDeviceError);
+        Assert.Equal("mic-1", session.SelectedInputDeviceId);
+        Assert.Equal("spk-1", session.SelectedOutputDeviceId);
+    }
+
+    [Fact]
+    public async Task SessionStore_RefreshAudioDevicesAsync_UsesFallbackWhenNativeReturnsEmpty()
+    {
+        var transport = new RecordingVoiceTransport(listHandler: () => AudioDeviceList.Empty);
+        var fallback = new StubAudioDeviceEnumerator(new AudioDeviceList(
+            Inputs:
+            [
+                new AudioDeviceInfo("{0.0.1.00000000}.{mic-a}", "WinRT USB Mic", "input", 0, IsDefault: true),
+            ],
+            Outputs:
+            [
+                new AudioDeviceInfo("{0.0.0.00000000}.{spk-a}", "WinRT Speakers", "output", 0, IsDefault: true),
+                new AudioDeviceInfo("{0.0.0.00000000}.{spk-b}", "WinRT Headset", "output", 1, IsDefault: false),
+            ]));
+
+        using var session = new MumboSessionStore(
+            transport,
+            new StubBookmarkStore(),
+            audioDeviceEnumerator: fallback);
+
+        await session.RefreshAudioDevicesAsync();
+
+        Assert.Equal(1, fallback.EnumerateCalls);
+        Assert.Single(session.InputDevices);
+        Assert.Equal("WinRT USB Mic", session.InputDevices[0].Name);
+        Assert.Equal(2, session.OutputDevices.Count);
+        Assert.Null(session.LastAudioDeviceError);
+        Assert.NotNull(session.AudioDeviceStatusMessage);
+        Assert.Contains("fallback", session.AudioDeviceStatusMessage!, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task SessionStore_RefreshAudioDevicesAsync_MergesPartialNativeWithFallback()
+    {
+        var transport = new RecordingVoiceTransport(listHandler: () => new AudioDeviceList(
+            Inputs: [new AudioDeviceInfo("native-mic", "Native Mic", "input", 0, IsDefault: true)],
+            Outputs: []));
+
+        var fallback = new StubAudioDeviceEnumerator(new AudioDeviceList(
+            Inputs: [new AudioDeviceInfo("winrt-mic", "WinRT Mic", "input", 0, IsDefault: true)],
+            Outputs: [new AudioDeviceInfo("winrt-spk", "WinRT Speakers", "output", 0, IsDefault: true)]));
+
+        using var session = new MumboSessionStore(
+            transport,
+            new StubBookmarkStore(),
+            audioDeviceEnumerator: fallback);
+
+        await session.RefreshAudioDevicesAsync();
+
+        // Native inputs are kept; missing outputs are filled from fallback.
+        Assert.Single(session.InputDevices);
+        Assert.Equal("native-mic", session.InputDevices[0].Id);
+        Assert.Single(session.OutputDevices);
+        Assert.Equal("winrt-spk", session.OutputDevices[0].Id);
+        Assert.Null(session.LastAudioDeviceError);
+    }
+
+    [Fact]
+    public async Task SessionStore_RefreshAudioDevicesAsync_FallsBackAndSurfacesErrorWhenNativeThrows()
+    {
+        var transport = new RecordingVoiceTransport(
+            listHandler: () => throw new InvalidOperationException("COM STA initialization failed"));
+
+        var fallback = new StubAudioDeviceEnumerator(new AudioDeviceList(
+            Inputs: [new AudioDeviceInfo("winrt-mic", "WinRT Mic", "input", 0, IsDefault: true)],
+            Outputs: [new AudioDeviceInfo("winrt-spk", "WinRT Speakers", "output", 0, IsDefault: true)]));
+
+        using var session = new MumboSessionStore(
+            transport,
+            new StubBookmarkStore(),
+            audioDeviceEnumerator: fallback);
+
+        await session.RefreshAudioDevicesAsync();
+
+        Assert.Single(session.InputDevices);
+        Assert.Single(session.OutputDevices);
+        Assert.Equal("COM STA initialization failed", session.LastAudioDeviceError);
+        Assert.NotNull(session.AudioDeviceStatusMessage);
+        Assert.Contains("COM STA initialization failed", session.AudioDeviceStatusMessage!);
+        Assert.Contains("fallback", session.AudioDeviceStatusMessage!, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task SessionStore_RefreshAudioDevicesAsync_SurfacesErrorWhenBothNativeAndFallbackFail()
+    {
+        var transport = new RecordingVoiceTransport(
+            listHandler: () => throw new InvalidOperationException("Native audio failure"));
+        var fallback = new StubAudioDeviceEnumerator(
+            enumerateHandler: () => throw new InvalidOperationException("WinRT enumeration failure"));
+
+        using var session = new MumboSessionStore(
+            transport,
+            new StubBookmarkStore(),
+            audioDeviceEnumerator: fallback);
+
+        await session.RefreshAudioDevicesAsync();
+
+        Assert.Empty(session.InputDevices);
+        Assert.Empty(session.OutputDevices);
+        Assert.False(session.IsRefreshingAudioDevices);
+        Assert.NotNull(session.LastAudioDeviceError);
+        Assert.Contains("Native audio failure", session.LastAudioDeviceError!);
+        Assert.Contains("WinRT enumeration failure", session.LastAudioDeviceError!);
+        Assert.NotNull(session.AudioDeviceStatusMessage);
+        Assert.Contains("Native audio failure", session.AudioDeviceStatusMessage!);
+    }
+
+    [Fact]
+    public async Task SessionStore_AudioDeviceEnumerator_DevicesChangedTriggersRefreshAndUnsubscribesOnDispose()
+    {
+        var transport = new RecordingVoiceTransport(listHandler: () => AudioDeviceList.Empty);
+        var fallback = new StubAudioDeviceEnumerator(new AudioDeviceList(
+            Inputs: [new AudioDeviceInfo("mic-1", "Mic 1", "input", 0, IsDefault: true)],
+            Outputs: [new AudioDeviceInfo("spk-1", "Spk 1", "output", 0, IsDefault: true)]));
+
+        var session = new MumboSessionStore(
+            transport,
+            new StubBookmarkStore(),
+            audioDeviceEnumerator: fallback);
+
+        await session.RefreshAudioDevicesAsync();
+        Assert.Single(session.InputDevices);
+
+        var updatedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(MumboSessionStore.InputDevices) && session.InputDevices.Count == 2)
+            {
+                updatedTcs.TrySetResult();
+            }
+        };
+
+        fallback.SetDevices(new AudioDeviceList(
+            Inputs:
+            [
+                new AudioDeviceInfo("mic-1", "Mic 1", "input", 0, IsDefault: true),
+                new AudioDeviceInfo("mic-2", "USB Mic", "input", 1, IsDefault: false),
+            ],
+            Outputs: [new AudioDeviceInfo("spk-1", "Spk 1", "output", 0, IsDefault: true)]));
+        fallback.RaiseDevicesChanged();
+
+        await updatedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(2, session.InputDevices.Count);
+
+        int callsBeforeDispose = fallback.EnumerateCalls;
+        session.Dispose();
+        fallback.RaiseDevicesChanged();
+        await Task.Delay(50);
+        Assert.Equal(callsBeforeDispose, fallback.EnumerateCalls);
+    }
+
+    [Fact]
+    public async Task SessionStore_RestoreAudioDevicePreferencesAsync_DoesNotClobberOnTransientEmptyEnumeration()
+    {
+        var transport = new RecordingVoiceTransport(listHandler: () => AudioDeviceList.Empty);
+        var prefStore = new StubAudioDevicePreferenceStore(
+            new AudioDevicePreferences(InputDeviceId: "saved-mic", OutputDeviceId: "saved-spk"));
+
+        using var session = new MumboSessionStore(
+            transport,
+            new StubBookmarkStore(),
+            audioDevicePreferenceStore: prefStore);
+
+        await session.RestoreAudioDevicePreferencesAsync();
+
+        Assert.Equal("saved-mic", session.SelectedInputDeviceId);
+        Assert.Equal("saved-spk", session.SelectedOutputDeviceId);
+        Assert.Null(session.LatestToast);
+        Assert.NotNull(session.AudioDeviceStatusMessage);
+        Assert.Contains("No audio", session.AudioDeviceStatusMessage!);
+    }
+
+    [Fact]
+    public async Task SessionStore_SetInputAndOutputDeviceAsync_PersistsSelectionAndSurfacesSwitchErrors()
+    {
+        bool failSwitch = false;
+        var transport = new RecordingVoiceTransport(
+            listHandler: () => new AudioDeviceList(
+                Inputs:
+                [
+                    new AudioDeviceInfo("mic-1", "Built-in Mic", "input", 0, IsDefault: true),
+                    new AudioDeviceInfo("mic-2", "USB Mic", "input", 1, IsDefault: false),
+                ],
+                Outputs:
+                [
+                    new AudioDeviceInfo("spk-1", "Speakers", "output", 0, IsDefault: true),
+                    new AudioDeviceInfo("spk-2", "Headset", "output", 1, IsDefault: false),
+                ]),
+            setInputHandler: id =>
+            {
+                if (failSwitch && id is not null)
+                {
+                    throw new InvalidOperationException("Input device busy");
+                }
+            },
+            setOutputHandler: id =>
+            {
+                if (failSwitch && id is not null)
+                {
+                    throw new InvalidOperationException("Output device busy");
+                }
+            });
+
+        var prefStore = new StubAudioDevicePreferenceStore();
+        using var session = new MumboSessionStore(
+            transport,
+            new StubBookmarkStore(),
+            audioDevicePreferenceStore: prefStore);
+
+        await session.RefreshAudioDevicesAsync();
+        await session.SetInputDeviceAsync("mic-2");
+        await session.SetOutputDeviceAsync("spk-2");
+
+        Assert.Equal("mic-2", session.SelectedInputDeviceId);
+        Assert.Equal("spk-2", session.SelectedOutputDeviceId);
+        Assert.Equal("mic-2", prefStore.Saved?.InputDeviceId);
+        Assert.Equal("spk-2", prefStore.Saved?.OutputDeviceId);
+        Assert.Null(session.LastAudioDeviceError);
+
+        failSwitch = true;
+        await session.SetInputDeviceAsync("mic-1");
+        Assert.Null(session.SelectedInputDeviceId);
+        Assert.Equal("Input device busy", session.LastAudioDeviceError);
+        Assert.NotNull(session.AudioDeviceStatusMessage);
+        Assert.Contains("Input device busy", session.AudioDeviceStatusMessage!);
+        Assert.Equal(ToastSeverity.Warning, session.LatestToast?.Severity);
+
+        await session.SetOutputDeviceAsync("spk-1");
+        Assert.Null(session.SelectedOutputDeviceId);
+        Assert.Equal("Output device busy", session.LastAudioDeviceError);
+        Assert.NotNull(session.AudioDeviceStatusMessage);
+        Assert.Contains("Output device busy", session.AudioDeviceStatusMessage!);
+    }
+
+    private static Task RunOnDedicatedThreadAsync(Action action)
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                action();
+                tcs.SetResult();
+            }
+            catch (Exception ex)
+            {
+                tcs.SetException(ex);
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "AudioDeviceTests-CallerThread",
+        };
+        thread.Start();
+        return tcs.Task;
+    }
+
+    private sealed class RecordingVoiceTransport(
+        Func<AudioDeviceList> listHandler,
+        Action<string?>? setInputHandler = null,
+        Action<string?>? setOutputHandler = null) : IVoiceTransport
+    {
+        public VoiceConnectionState ConnectionState => VoiceConnectionState.Disconnected;
+
+        public string? ActiveChannelId => null;
+
+        public string? ActiveRoomName => null;
+
+        public bool IsMuted => false;
+
+        public bool IsDeafened => false;
+
+        public bool IsTransmitting => false;
+
+        public string? SelectedInputDeviceId { get; private set; }
+
+        public string? SelectedOutputDeviceId { get; private set; }
+
+        public IReadOnlyList<ParticipantState> Participants => [];
+
+        public event EventHandler? StateChanged
+        {
+            add { }
+            remove { }
+        }
+
+        public AudioDeviceList ListAudioDevices() => listHandler();
+
+        public Task SetInputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            setInputHandler?.Invoke(deviceId);
+            SelectedInputDeviceId = deviceId;
+            return Task.CompletedTask;
+        }
+
+        public Task SetOutputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            setOutputHandler?.Invoke(deviceId);
+            SelectedOutputDeviceId = deviceId;
+            return Task.CompletedTask;
+        }
+
+        public Task ConnectAsync(JoinTokenResponse token, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task DisconnectAsync(CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task SetMutedAsync(bool muted, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task SetDeafenedAsync(bool deafened, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+
+        public Task SetTransmittingAsync(bool transmitting, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+    }
+
+    private sealed class StubAudioDeviceEnumerator : IAudioDeviceEnumerator
+    {
+        private readonly Func<AudioDeviceList>? _enumerateHandler;
+        private AudioDeviceList _devices;
+        private int _enumerateCalls;
+
+        public StubAudioDeviceEnumerator(AudioDeviceList initialDevices)
+        {
+            _devices = initialDevices;
+        }
+
+        public StubAudioDeviceEnumerator(Func<AudioDeviceList> enumerateHandler)
+        {
+            _devices = AudioDeviceList.Empty;
+            _enumerateHandler = enumerateHandler;
+        }
+
+        public int EnumerateCalls => Volatile.Read(ref _enumerateCalls);
+
+        public event EventHandler? DevicesChanged;
+
+        public void SetDevices(AudioDeviceList devices) => _devices = devices;
+
+        public void RaiseDevicesChanged() => DevicesChanged?.Invoke(this, EventArgs.Empty);
+
+        public Task<AudioDeviceList> EnumerateDevicesAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Interlocked.Increment(ref _enumerateCalls);
+            AudioDeviceList result = _enumerateHandler is not null ? _enumerateHandler() : _devices;
+            return Task.FromResult(result);
+        }
+    }
+
+    private sealed class StubBookmarkStore : IBookmarkStore
+    {
+        private List<ServerBookmark> _items = [];
+
+        public IReadOnlyList<ServerBookmark> Load() => _items.AsReadOnly();
+
+        public void Save(IReadOnlyList<ServerBookmark> bookmarks) => _items = [.. bookmarks];
+    }
+
+    private sealed class StubAudioDevicePreferenceStore : IAudioDevicePreferenceStore
+    {
+        public StubAudioDevicePreferenceStore(AudioDevicePreferences? initial = null)
+        {
+            Saved = initial;
+        }
+
+        public AudioDevicePreferences? Saved { get; private set; }
+
+        public AudioDevicePreferences Load() => Saved ?? new AudioDevicePreferences();
+
+        public void Save(AudioDevicePreferences preferences) => Saved = preferences;
+    }
+}
