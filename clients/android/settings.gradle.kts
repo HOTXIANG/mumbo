@@ -38,4 +38,5 @@ rootProject.name = "mumbo-android"
 include(":app")
 include(":core-network")
 include(":core-voice")
+include(":core-mcp")
 include(":feature-channels")
