@@ -88,6 +88,7 @@ type RoomManager interface {
 	MoveParticipant(ctx context.Context, roomName, identity, destinationRoom string) error
 	UpdateRoomMetadata(ctx context.Context, roomName, metadata string) (*RoomSnapshot, error)
 	UpdateSubscriptions(ctx context.Context, roomName, identity string, trackSIDs []string, subscribe bool) error
+	SendData(ctx context.Context, roomName string, data []byte, kind lkproto.DataPacket_Kind, topic string, destinationIdentities []string) error
 }
 
 // RoomManagerOption configures a TwirpRoomManager.
@@ -170,6 +171,7 @@ type TwirpRoomManager struct {
 	jitterFn       func() float64
 	httpClient     lkproto.HTTPClient
 	client         lkproto.RoomService
+	agents         lkproto.AgentDispatchService
 }
 
 // NormalizeHTTPBaseURL converts ws:// and wss:// URLs into http:// and https://
@@ -233,6 +235,7 @@ func NewTwirpRoomManager(livekitURL, apiKey, apiSecret string, opts ...RoomManag
 		m.httpClient = newDefaultHTTPClient(m.httpTimeout)
 	}
 	m.client = lkproto.NewRoomServiceProtobufClient(m.baseURL, m.httpClient)
+	m.agents = lkproto.NewAgentDispatchServiceProtobufClient(m.baseURL, m.httpClient)
 	return m, nil
 }
 
