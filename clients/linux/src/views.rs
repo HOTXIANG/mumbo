@@ -25,6 +25,7 @@ use mumbo_core::mcp::VoiceConnectionState;
 use mumbo_core::{CreateChannelRequest, JoinTokenRequest};
 
 use crate::api::{should_clear_last_event_id, DecodedSseEvent, MumboApiClient, StdSseTransport};
+use crate::hotkey::{PttReleaseReason, PttSource};
 use crate::state::{
     MumboSessionState, ServerBookmark, SessionError, SessionSnapshot, ToastMessage, ToastSeverity,
 };
@@ -55,6 +56,7 @@ struct Widgets {
     delete_button: gtk::Button,
     mute_button: gtk::ToggleButton,
     deafen_button: gtk::ToggleButton,
+    audio_bar: gtk::Box,
     disconnect_button: gtk::Button,
     refresh_button: gtk::Button,
 }
@@ -283,6 +285,7 @@ pub fn build_main_window(app: &adw::Application) {
         delete_button,
         mute_button,
         deafen_button,
+        audio_bar,
         disconnect_button,
         refresh_button,
     };
@@ -300,6 +303,22 @@ pub fn build_main_window(app: &adw::Application) {
 
     wire_signals(&ctx, &connect_button, &create_button, &search_entry);
 
+    // Probe Wayland GlobalShortcuts portal / X11 fallback off the UI thread so startup never blocks.
+    spawn_background_task(&ctx, move |session, tx| {
+        let backend = crate::hotkey::probe_current_ptt_backend();
+        let snapshot = match session.lock() {
+            Ok(mut guard) => {
+                guard.set_ptt_backend(backend);
+                guard.snapshot()
+            }
+            Err(_) => return,
+        };
+        let _ = tx.send(UiUpdate {
+            snapshot,
+            toast: None,
+        });
+    });
+
     // Poll background updates and async voice backend snapshots onto the GTK main thread.
     let ctx_poll = Rc::clone(&ctx);
     glib::timeout_add_local(Duration::from_millis(50), move || {
@@ -307,6 +326,7 @@ pub fn build_main_window(app: &adw::Application) {
             apply_update(&ctx_poll, update);
         }
         let maybe_voice_snapshot = if let Ok(mut guard) = ctx_poll.session.try_lock() {
+            let _ = guard.check_ptt_failsafe();
             if guard.is_connected() {
                 guard.sync_voice_state();
                 let next = guard.snapshot();
@@ -315,6 +335,7 @@ pub fn build_main_window(app: &adw::Application) {
                     || next.active_channel_id != prev.active_channel_id
                     || next.local_participants != prev.local_participants
                     || next.is_transmitting != prev.is_transmitting
+                    || next.ptt_backend != prev.ptt_backend
                 {
                     Some(next)
                 } else {
@@ -340,7 +361,88 @@ pub fn build_main_window(app: &adw::Application) {
         .content(&toast_overlay)
         .build();
 
+    wire_ptt_window_events(&window, &ctx);
     window.present();
+}
+
+fn wire_ptt_window_events(window: &adw::ApplicationWindow, ctx: &Rc<UiContext>) {
+    let key_controller = gtk::EventControllerKey::new();
+
+    let ctx_press = Rc::clone(ctx);
+    key_controller.connect_key_pressed(move |_, keyval, _, mods| {
+        let Some(name) = keyval.name() else {
+            return glib::Propagation::Proceed;
+        };
+        let ctrl = mods.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+        let shift = mods.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+        let alt = mods.contains(gtk::gdk::ModifierType::ALT_MASK);
+        let super_key = mods.contains(gtk::gdk::ModifierType::SUPER_MASK);
+        let snapshot = if let Ok(mut state) = ctx_press.session.lock() {
+            if state
+                .ptt_hotkey()
+                .matches_press(name.as_str(), ctrl, shift, alt, super_key)
+            {
+                let _ = state.handle_ptt_key_event(PttSource::WindowFocus, true);
+                Some(state.snapshot())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(snap) = snapshot {
+            apply_snapshot(&ctx_press, snap);
+        }
+        glib::Propagation::Proceed
+    });
+
+    let ctx_release = Rc::clone(ctx);
+    key_controller.connect_key_released(move |_, keyval, _, _| {
+        let Some(name) = keyval.name() else {
+            return;
+        };
+        let snapshot = if let Ok(mut state) = ctx_release.session.lock() {
+            if state.ptt_hotkey().matches_release(name.as_str()) {
+                let _ = state.handle_ptt_key_event(PttSource::WindowFocus, false);
+                Some(state.snapshot())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(snap) = snapshot {
+            apply_snapshot(&ctx_release, snap);
+        }
+    });
+
+    window.add_controller(key_controller);
+
+    // Force PTT release on focus loss when operating in WindowFocusFallback mode.
+    let ctx_focus = Rc::clone(ctx);
+    window.connect_is_active_notify(move |win| {
+        if win.is_active() {
+            return;
+        }
+        let snapshot = if let Ok(mut state) = ctx_focus.session.lock() {
+            let _ = state.handle_window_focus_lost();
+            Some(state.snapshot())
+        } else {
+            None
+        };
+        if let Some(snap) = snapshot {
+            apply_snapshot(&ctx_focus, snap);
+        }
+    });
+
+    // Always release PTT cleanly during window teardown.
+    let ctx_close = Rc::clone(ctx);
+    window.connect_close_request(move |_| {
+        if let Ok(mut state) = ctx_close.session.lock() {
+            let _ = state.force_release_ptt(PttReleaseReason::Teardown);
+        }
+        glib::Propagation::Proceed
+    });
 }
 
 fn wire_signals(
@@ -758,6 +860,11 @@ fn apply_snapshot(ctx: &UiContext, snapshot: SessionSnapshot) {
     *ctx.syncing_audio.borrow_mut() = true;
     ctx.widgets.mute_button.set_active(snapshot.is_muted);
     ctx.widgets.deafen_button.set_active(snapshot.is_deafened);
+    ctx.widgets.audio_bar.set_tooltip_text(Some(&format!(
+        "PTT: {} ({})",
+        snapshot.ptt_hotkey.display_label(),
+        snapshot.ptt_backend.label()
+    )));
     *ctx.syncing_audio.borrow_mut() = false;
 
     if !snapshot.is_connected {

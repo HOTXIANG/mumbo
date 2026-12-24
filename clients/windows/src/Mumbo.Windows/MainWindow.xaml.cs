@@ -269,6 +269,7 @@ public sealed partial class MainWindow : Window
         FloatingPtt.ForceRelease();
         if (hadActivePtt)
         {
+            _hotKeyService.ForceRelease(PttReleaseReason.Teardown);
             _ = _session.SetPushToTalkActiveAsync(false);
         }
 
@@ -362,8 +363,15 @@ public sealed partial class MainWindow : Window
     {
         DispatcherQueue?.TryEnqueue(async () =>
         {
-            if (_isClosed || _session.TransmitMode != TransmitMode.PushToTalk)
+            if (_isClosed
+                || _session.TransmitMode != TransmitMode.PushToTalk
+                || _session.VoiceState != VoiceConnectionState.Connected
+                || _session.IsMuted
+                || _session.IsDeafened
+                || _session.IsLocalServerMuted
+                || _session.IsLocalServerDeafened)
             {
+                _hotKeyService.ForceRelease(PttReleaseReason.Disconnected);
                 return;
             }
 
@@ -374,6 +382,8 @@ public sealed partial class MainWindow : Window
             }
             catch (Exception ex)
             {
+                _isHotKeyPttActive = false;
+                _hotKeyService.ForceRelease(PttReleaseReason.Disconnected);
                 ToastBanner.Show(ToastKind.Error, "PTT failed", ex.Message);
             }
         });
@@ -389,18 +399,37 @@ public sealed partial class MainWindow : Window
             }
 
             _isHotKeyPttActive = false;
-            if (_session.TransmitMode == TransmitMode.PushToTalk)
+            try
             {
-                try
-                {
-                    await _session.SetPushToTalkActiveAsync(false);
-                }
-                catch (Exception ex)
-                {
-                    ToastBanner.Show(ToastKind.Error, "PTT release failed", ex.Message);
-                }
+                await _session.SetPushToTalkActiveAsync(false);
+            }
+            catch (Exception ex)
+            {
+                ToastBanner.Show(ToastKind.Error, "PTT release failed", ex.Message);
             }
         });
+    }
+
+    private void ForceReleaseHotKeyPttIfNeeded(bool connected, bool muted)
+    {
+        if (!_isHotKeyPttActive && !_hotKeyService.IsHotKeyDown)
+        {
+            return;
+        }
+
+        bool canTransmit = connected
+            && _session.VoiceState == VoiceConnectionState.Connected
+            && _session.TransmitMode == TransmitMode.PushToTalk
+            && !muted;
+        if (!canTransmit)
+        {
+            PttReleaseReason reason = _session.TransmitMode != TransmitMode.PushToTalk
+                ? PttReleaseReason.ModeChanged
+                : PttReleaseReason.Disconnected;
+            _isHotKeyPttActive = false;
+            _hotKeyService.ForceRelease(reason);
+            _ = _session.SetPushToTalkActiveAsync(false);
+        }
     }
 
     private void OnSessionPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -605,6 +634,7 @@ public sealed partial class MainWindow : Window
         bool isPtt = _session.TransmitMode == TransmitMode.PushToTalk;
         VadModeButton.IsChecked = !isPtt;
         PttModeButton.IsChecked = isPtt;
+        ForceReleaseHotKeyPttIfNeeded(connected, muted);
 
         if (_preferencesWindow is not null)
         {

@@ -184,6 +184,8 @@ mod tests {
             is_deafened: false,
             is_transmitting: true,
             transmit_mode: TransmitMode::PushToTalk,
+            ptt_backend: crate::hotkey::PttBackend::WindowFocusFallback,
+            ptt_hotkey: crate::hotkey::GlobalHotkeyBinding::default_ptt(),
             presence: Vec::new(),
             local_participants: vec![ParticipantState {
                 identity: "alice".to_string(),
