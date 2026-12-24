@@ -9,7 +9,9 @@ import { DashboardView } from "../features/dashboard/DashboardView.tsx";
 import { EventsView } from "../features/events/EventsView.tsx";
 import { MCPDiagnosticsView } from "../features/mcp/MCPDiagnosticsView.tsx";
 import { MediaOpsView } from "../features/media/MediaOpsView.tsx";
+import { RolesView } from "../features/roles/RolesView.tsx";
 import { RoomsView } from "../features/rooms/RoomsView.tsx";
+import { UsersView } from "../features/users/UsersView.tsx";
 import { WebhooksView } from "../features/webhooks/WebhooksView.tsx";
 import type { Locale } from "../i18n/messages.ts";
 import { t } from "../i18n/messages.ts";
@@ -74,6 +76,14 @@ export function RouteContent({
 
   if (route === "media") {
     return <MediaOpsView client={client} role={role} locale={locale} />;
+  }
+
+  if (route === "users") {
+    return <UsersView client={client} role={role} locale={locale} />;
+  }
+
+  if (route === "roles") {
+    return <RolesView client={client} role={role} locale={locale} />;
   }
 
   if (route === "dashboard") {
