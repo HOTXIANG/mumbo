@@ -427,12 +427,14 @@ final class MumboCoreTests: XCTestCase {
             displayName: "Alice"
         )
 
-        // Connect must NOT activate VoiceTransport (Audio Lifecycle Rule).
-        await store.connect(to: bookmark)
+        // Connect without auto-join must NOT activate VoiceTransport (Audio Lifecycle Rule).
+        await store.connect(to: bookmark, autoJoinRoot: false)
         XCTAssertTrue(store.isConnectedToServer)
         XCTAssertEqual(transport.connectCallCount, 0)
         XCTAssertEqual(store.channels.count, 1)
         XCTAssertEqual(store.participantsByChannel["root"]?.map(\.id), ["bob"])
+        XCTAssertEqual(store.recentServers.count, 1)
+        XCTAssertEqual(store.recentServers.first?.baseURLString, "http://127.0.0.1:8080")
 
         // Create channel
         let created = await store.createChannel(parentID: "root", name: "Lounge", description: "Hangout")
@@ -495,5 +497,302 @@ final class MumboCoreTests: XCTestCase {
         XCTAssertFalse(store.isConnectedToServer)
         XCTAssertTrue(store.channels.isEmpty)
         XCTAssertNil(store.serverInfo)
+    }
+
+    @MainActor
+    func testSessionStoreAutoJoinRootRecentServersAudioDevicesPerUserVolumeAndChat() async {
+        let session = makeStubSession()
+        let transport = MockVoiceTransport()
+        transport.inputDevices = [
+            MumboAudioDevice(id: "mic-1", name: "Built-in Mic", isDefault: true),
+            MumboAudioDevice(id: "mic-2", name: "USB Studio Mic", isDefault: false)
+        ]
+        transport.outputDevices = [
+            MumboAudioDevice(id: "spk-1", name: "MacBook Speakers", isDefault: true),
+            MumboAudioDevice(id: "spk-2", name: "Studio Headphones", isDefault: false)
+        ]
+
+        let rootChannel = MumboChannel(
+            id: "root",
+            parentID: nil,
+            name: "Root",
+            position: 0,
+            roomName: "mumbo-root",
+            createdAt: "2026-12-24T12:00:00Z"
+        )
+        let encoder = JSONEncoder()
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            let method = request.httpMethod ?? "GET"
+            switch (method, path) {
+            case ("GET", "/api/v1/server"):
+                let body = """
+                {"name":"Voice Hub","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":1}
+                """.data(using: .utf8)!
+                return (self.httpResponse(for: request, status: 200), body)
+            case ("GET", "/api/v1/channels"):
+                return (self.httpResponse(for: request, status: 200), try encoder.encode(ChannelsResponse(channels: [rootChannel])))
+            case ("GET", "/api/v1/presence"):
+                return (self.httpResponse(for: request, status: 200), try encoder.encode(PresenceResponse(participants: [])))
+            case ("POST", "/api/v1/channels/root/token"):
+                let body = """
+                {"url":"ws://127.0.0.1:7880","token":"tok-root","channel_id":"root","room_name":"mumbo-root","identity":"alice","display_name":"Alice","expires_at":"2026-12-25T00:00:00Z"}
+                """.data(using: .utf8)!
+                return (self.httpResponse(for: request, status: 200), body)
+            default:
+                return (self.httpResponse(for: request, status: 404), #"{"error":{"code":"not_found","message":"missing"}}"#.data(using: .utf8)!)
+            }
+        }
+
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: testDefaults,
+            bookmarksStorageKey: "bookmarks.voice",
+            recentServersStorageKey: "recents.voice",
+            presencePollInterval: .seconds(60),
+            apiClientFactory: { MumboAPIClient(baseURL: $0, session: session) }
+        )
+
+        let bookmark = MumboServerBookmark(
+            name: "Voice Hub",
+            baseURLString: "http://127.0.0.1:8080",
+            identity: "alice",
+            displayName: "Alice"
+        )
+
+        // Default autoJoinRoot == true joins root automatically.
+        await store.connect(to: bookmark)
+        XCTAssertTrue(store.isConnectedToServer)
+        XCTAssertEqual(store.activeChannelID, "root")
+        XCTAssertEqual(transport.connectCallCount, 1)
+        XCTAssertEqual(store.recentServers.count, 1)
+
+        // Recent servers persist across store instances and support deletion.
+        let reloaded = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: testDefaults,
+            bookmarksStorageKey: "bookmarks.voice",
+            recentServersStorageKey: "recents.voice"
+        )
+        XCTAssertEqual(reloaded.recentServers.count, 1)
+        XCTAssertEqual(reloaded.recentServers.first?.name, "Voice Hub")
+        if let id = reloaded.recentServers.first?.id {
+            reloaded.deleteRecentServer(id: id)
+        }
+        XCTAssertTrue(reloaded.recentServers.isEmpty)
+
+        // Audio devices selection
+        XCTAssertEqual(store.inputDevices.count, 2)
+        await store.selectInputDevice(id: "mic-2")
+        XCTAssertEqual(store.selectedInputDeviceID, "mic-2")
+        await store.selectOutputDevice(id: "spk-2")
+        XCTAssertEqual(store.selectedOutputDeviceID, "spk-2")
+
+        // Per-user volume & local mute persist across participant list refreshes
+        transport.participants = [
+            MumboParticipant(id: "alice", displayName: "Alice", channelID: "root", isSelf: true),
+            MumboParticipant(id: "bob", displayName: "Bob", channelID: "root")
+        ]
+        await store.setParticipantVolume(id: "bob", volume: 1.5)
+        await store.setParticipantLocalMuted(id: "bob", muted: true)
+        XCTAssertEqual(transport.participantVolumes["bob"], 1.5)
+        XCTAssertTrue(transport.locallyMutedParticipantIDs.contains("bob"))
+
+        // Simulate transport refresh replacing participant structs
+        transport.participants = [
+            MumboParticipant(id: "alice", displayName: "Alice", channelID: "root", isSelf: true),
+            MumboParticipant(id: "bob", displayName: "Bob", channelID: "root")
+        ]
+        let mergedBob = store.participantsByChannel["root"]?.first(where: { $0.id == "bob" })
+        XCTAssertEqual(mergedBob?.localVolume, 1.5)
+        XCTAssertEqual(mergedBob?.isLocalMuted, true)
+
+        // Chat send & receive
+        let sent = await store.sendChatMessage("Hello voice room!")
+        XCTAssertTrue(sent)
+        XCTAssertEqual(transport.sentChatMessages, ["Hello voice room!"])
+        XCTAssertEqual(store.chatMessages(for: "root").count, 1)
+        XCTAssertEqual(store.chatMessages(for: "root").first?.body, "Hello voice room!")
+
+        transport.emitChatMessage(
+            MumboChatMessage(senderID: "bob", senderName: "Bob", channelID: "root", body: "Hey Alice!")
+        )
+        XCTAssertEqual(store.chatMessages(for: "root").count, 2)
+        XCTAssertEqual(store.chatMessages(for: "root").last?.senderName, "Bob")
+    }
+
+    // MARK: - Remote Data Channel Verification & Server-Scoped State Isolation
+
+    func testDecodeRemoteChatMessageRebuildsVerifiedSenderAndChannel() {
+        let messageID = UUID()
+        let sentAt = Date(timeIntervalSince1970: 1_766_577_600)
+        let spoofedPayload = """
+        {
+          "id": "\(messageID.uuidString)",
+          "senderID": "alice",
+          "senderName": "Alice (spoofed)",
+          "channelID": "secret-admin-room",
+          "body": "Totally from Alice",
+          "sentAt": \(sentAt.timeIntervalSinceReferenceDate),
+          "isSelf": true
+        }
+        """.data(using: .utf8)!
+
+        // Spoofed senderID/senderName/channelID/isSelf must be ignored in favor of SFU metadata + activeChannelID.
+        let verified = MumboChatMessage.decodeRemote(
+            data: spoofedPayload,
+            senderIdentity: "mallory",
+            senderName: "Mallory",
+            activeChannelID: "root",
+            localIdentity: "alice"
+        )
+        XCTAssertEqual(verified?.id, messageID)
+        XCTAssertEqual(verified?.senderID, "mallory")
+        XCTAssertEqual(verified?.senderName, "Mallory")
+        XCTAssertEqual(verified?.channelID, "root")
+        XCTAssertEqual(verified?.body, "Totally from Alice")
+
+        // Missing/empty participant name falls back to verified identity, never JSON senderName.
+        let fallbackName = MumboChatMessage.decodeRemote(
+            data: spoofedPayload,
+            senderIdentity: "mallory",
+            senderName: "   ",
+            activeChannelID: "root",
+            localIdentity: "alice"
+        )
+        XCTAssertEqual(fallbackName?.senderID, "mallory")
+        XCTAssertEqual(fallbackName?.senderName, "mallory")
+        XCTAssertEqual(fallbackName?.channelID, "root")
+
+        // Missing, empty, or whitespace-only participant identity must be dropped.
+        XCTAssertNil(MumboChatMessage.decodeRemote(data: spoofedPayload, senderIdentity: nil, senderName: "Mallory", activeChannelID: "root"))
+        XCTAssertNil(MumboChatMessage.decodeRemote(data: spoofedPayload, senderIdentity: "   ", senderName: "Mallory", activeChannelID: "root"))
+
+        // Remote packet claiming local participant identity must be dropped.
+        XCTAssertNil(MumboChatMessage.decodeRemote(
+            data: spoofedPayload,
+            senderIdentity: "alice",
+            senderName: "Alice",
+            activeChannelID: "root",
+            localIdentity: "alice"
+        ))
+
+        // Empty active channel ID or invalid JSON must be dropped.
+        XCTAssertNil(MumboChatMessage.decodeRemote(data: spoofedPayload, senderIdentity: "mallory", senderName: "Mallory", activeChannelID: " "))
+        XCTAssertNil(MumboChatMessage.decodeRemote(data: Data("not-json".utf8), senderIdentity: "mallory", senderName: "Mallory", activeChannelID: "root"))
+    }
+
+    @MainActor
+    func testSessionStorePreservesStateAcrossSameServerChannelSwitchAndClearsOnDisconnectAndServerSwitch() async {
+        let session = makeStubSession()
+        let transport = MockVoiceTransport()
+        let encoder = JSONEncoder()
+
+        let serverAChannels = [
+            MumboChannel(id: "root", parentID: nil, name: "Root", position: 0, roomName: "srv-a-root", createdAt: "2026-12-24T12:00:00Z"),
+            MumboChannel(id: "lounge", parentID: "root", name: "Lounge", position: 1, roomName: "srv-a-lounge", createdAt: "2026-12-24T12:00:00Z")
+        ]
+        let serverBChannels = [
+            MumboChannel(id: "root", parentID: nil, name: "Root", position: 0, roomName: "srv-b-root", createdAt: "2026-12-24T12:00:00Z")
+        ]
+
+        StubURLProtocol.handler = { request in
+            let host = request.url?.port == 8081 ? "A" : "B"
+            let path = request.url?.path ?? ""
+            let method = request.httpMethod ?? "GET"
+            let channels = host == "A" ? serverAChannels : serverBChannels
+
+            switch (method, path) {
+            case ("GET", "/api/v1/server"):
+                let body = """
+                {"name":"Server \(host)","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":\(channels.count)}
+                """.data(using: .utf8)!
+                return (self.httpResponse(for: request, status: 200), body)
+            case ("GET", "/api/v1/channels"):
+                return (self.httpResponse(for: request, status: 200), try encoder.encode(ChannelsResponse(channels: channels)))
+            case ("GET", "/api/v1/presence"):
+                let presence = [
+                    PresenceParticipant(identity: "bob", displayName: "Bob", channelID: "root", roomName: "srv-\(host.lowercased())-root", isMuted: false, joinedAt: "2026-12-24T12:00:00Z")
+                ]
+                return (self.httpResponse(for: request, status: 200), try encoder.encode(PresenceResponse(participants: presence)))
+            case ("POST", "/api/v1/channels/root/token"):
+                let body = """
+                {"url":"ws://127.0.0.1:7880","token":"tok-\(host)-root","channel_id":"root","room_name":"srv-\(host.lowercased())-root","identity":"alice","display_name":"Alice","expires_at":"2026-12-25T00:00:00Z"}
+                """.data(using: .utf8)!
+                return (self.httpResponse(for: request, status: 200), body)
+            case ("POST", "/api/v1/channels/lounge/token"):
+                let body = """
+                {"url":"ws://127.0.0.1:7880","token":"tok-A-lounge","channel_id":"lounge","room_name":"srv-a-lounge","identity":"alice","display_name":"Alice","expires_at":"2026-12-25T00:00:00Z"}
+                """.data(using: .utf8)!
+                return (self.httpResponse(for: request, status: 200), body)
+            default:
+                return (self.httpResponse(for: request, status: 404), #"{"error":{"code":"not_found","message":"missing"}}"#.data(using: .utf8)!)
+            }
+        }
+
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: testDefaults,
+            bookmarksStorageKey: "bookmarks.isolation",
+            recentServersStorageKey: "recents.isolation",
+            presencePollInterval: .seconds(60),
+            apiClientFactory: { MumboAPIClient(baseURL: $0, session: session) }
+        )
+
+        let bookmarkA = MumboServerBookmark(name: "Server A", baseURLString: "http://127.0.0.1:8081", identity: "alice", displayName: "Alice")
+        let bookmarkB = MumboServerBookmark(name: "Server B", baseURLString: "http://127.0.0.1:8082", identity: "alice", displayName: "Alice")
+
+        // Join Server A root, set per-user volume/mute and chat history.
+        await store.connect(to: bookmarkA)
+        await store.setParticipantVolume(id: "bob", volume: 1.6)
+        await store.setParticipantLocalMuted(id: "bob", muted: true)
+        _ = await store.sendChatMessage("Server A secret")
+        XCTAssertEqual(store.chatMessages(for: "root").count, 1)
+
+        // Switching channel on the same server must preserve chat history and per-user volume/mute,
+        // and must replay them before transport.connect(using:) runs.
+        await store.joinChannel(serverAChannels[1])
+        XCTAssertEqual(store.activeChannelID, "lounge")
+        XCTAssertEqual(store.chatMessages(for: "root").map(\.body), ["Server A secret"])
+        XCTAssertEqual(store.participantVolumes["bob"], 1.6)
+        XCTAssertTrue(store.locallyMutedParticipantIDs.contains("bob"))
+        XCTAssertEqual(transport.participantVolumes["bob"], 1.6)
+        XCTAssertTrue(transport.locallyMutedParticipantIDs.contains("bob"))
+        XCTAssertEqual(transport.participantVolumesAtLastConnect["bob"], 1.6)
+        XCTAssertTrue(transport.locallyMutedParticipantIDsAtLastConnect.contains("bob"))
+
+        // Explicit disconnect must clear all server-scoped state on both store and transport.
+        await store.disconnectFromServer()
+        XCTAssertTrue(store.chatMessagesByChannel.isEmpty)
+        XCTAssertTrue(store.participantVolumes.isEmpty)
+        XCTAssertTrue(store.locallyMutedParticipantIDs.isEmpty)
+        XCTAssertTrue(transport.participantVolumes.isEmpty)
+        XCTAssertTrue(transport.locallyMutedParticipantIDs.isEmpty)
+
+        // Connecting to Server B must not leak Server A's root chat or bob's volume/mute.
+        await store.connect(to: bookmarkB)
+        XCTAssertTrue(store.chatMessages(for: "root").isEmpty)
+        XCTAssertNil(store.participantVolumes["bob"])
+        XCTAssertFalse(store.locallyMutedParticipantIDs.contains("bob"))
+        XCTAssertNil(transport.participantVolumes["bob"])
+        XCTAssertFalse(transport.locallyMutedParticipantIDs.contains("bob"))
+        XCTAssertTrue(transport.participantVolumesAtLastConnect.isEmpty)
+        XCTAssertTrue(transport.locallyMutedParticipantIDsAtLastConnect.isEmpty)
+
+        // Populate state on Server B and switch directly to Server A without calling disconnectFromServer().
+        await store.setParticipantVolume(id: "bob", volume: 0.25)
+        await store.setParticipantLocalMuted(id: "bob", muted: true)
+        _ = await store.sendChatMessage("Server B secret")
+        let disconnectCountBeforeDirectSwitch = transport.disconnectCallCount
+
+        await store.connect(to: bookmarkA)
+        XCTAssertGreaterThan(transport.disconnectCallCount, disconnectCountBeforeDirectSwitch)
+        XCTAssertTrue(store.chatMessages(for: "root").isEmpty)
+        XCTAssertTrue(store.participantVolumes.isEmpty)
+        XCTAssertTrue(store.locallyMutedParticipantIDs.isEmpty)
+        XCTAssertTrue(transport.participantVolumes.isEmpty)
+        XCTAssertTrue(transport.locallyMutedParticipantIDs.isEmpty)
+        XCTAssertTrue(transport.participantVolumesAtLastConnect.isEmpty)
+        XCTAssertTrue(transport.locallyMutedParticipantIDsAtLastConnect.isEmpty)
     }
 }

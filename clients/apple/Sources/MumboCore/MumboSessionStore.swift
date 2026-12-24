@@ -4,10 +4,13 @@ import Foundation
 @MainActor
 public final class MumboSessionStore: ObservableObject {
     nonisolated public static let defaultBookmarksStorageKey = "mumbo.server.bookmarks.v1"
+    nonisolated public static let defaultRecentServersStorageKey = "mumbo.server.recents.v1"
+    nonisolated private static let maxRecentServers = 10
 
     // MARK: - Published State
 
     @Published public var bookmarks: [MumboServerBookmark]
+    @Published public private(set) var recentServers: [MumboRecentServer]
     @Published public private(set) var activeBookmark: MumboServerBookmark?
     @Published public private(set) var serverInfo: MumboServerInfo?
     @Published public private(set) var channels: [MumboChannel] = []
@@ -15,6 +18,14 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var activeChannelID: String?
     @Published public private(set) var connectionState: VoiceConnectionState = .disconnected
     @Published public private(set) var liveParticipants: [MumboParticipant] = []
+    @Published public private(set) var localAudioLevel: Float = 0.0
+    @Published public private(set) var inputDevices: [MumboAudioDevice] = []
+    @Published public private(set) var outputDevices: [MumboAudioDevice] = []
+    @Published public private(set) var selectedInputDeviceID: String?
+    @Published public private(set) var selectedOutputDeviceID: String?
+    @Published public private(set) var participantVolumes: [String: Double] = [:]
+    @Published public private(set) var locallyMutedParticipantIDs: Set<String> = []
+    @Published public private(set) var chatMessagesByChannel: [String: [MumboChatMessage]] = [:]
     @Published public private(set) var isMuted: Bool = false
     @Published public private(set) var isDeafened: Bool = false
     @Published public var transmitMode: MumboTransmitMode = .vad
@@ -33,6 +44,7 @@ public final class MumboSessionStore: ObservableObject {
     public let voiceTransport: VoiceTransport
     private let userDefaults: UserDefaults
     private let bookmarksStorageKey: String
+    private let recentServersStorageKey: String
     private let apiClientFactory: @Sendable (URL) -> MumboAPIClient
     private let presencePollInterval: Duration
     private var apiClient: MumboAPIClient?
@@ -45,18 +57,24 @@ public final class MumboSessionStore: ObservableObject {
         voiceTransport: VoiceTransport? = nil,
         userDefaults: UserDefaults = .standard,
         bookmarksStorageKey: String = MumboSessionStore.defaultBookmarksStorageKey,
+        recentServersStorageKey: String = MumboSessionStore.defaultRecentServersStorageKey,
         presencePollInterval: Duration = .seconds(5),
         apiClientFactory: @escaping @Sendable (URL) -> MumboAPIClient = { MumboAPIClient(baseURL: $0) }
     ) {
         self.voiceTransport = voiceTransport ?? MockVoiceTransport()
         self.userDefaults = userDefaults
         self.bookmarksStorageKey = bookmarksStorageKey
+        self.recentServersStorageKey = recentServersStorageKey
         self.presencePollInterval = presencePollInterval
         self.apiClientFactory = apiClientFactory
         self.bookmarks = Self.loadBookmarks(from: userDefaults, key: bookmarksStorageKey)
+        self.recentServers = Self.loadRecentServers(from: userDefaults, key: recentServersStorageKey)
 
         self.voiceTransport.onStateChange = { [weak self] in
             self?.syncFromTransport()
+        }
+        self.voiceTransport.onChatMessageReceived = { [weak self] message in
+            self?.appendChatMessage(message)
         }
         syncFromTransport()
     }
@@ -70,6 +88,7 @@ public final class MumboSessionStore: ObservableObject {
 
     public var participantsByChannel: [String: [MumboParticipant]] {
         var grouped: [String: [MumboParticipant]] = [:]
+        let localIdentity = activeBookmark?.identity
 
         let hasLiveRoom: Bool = {
             if case .connected = connectionState, activeChannelID != nil {
@@ -82,6 +101,7 @@ public final class MumboSessionStore: ObservableObject {
             if hasLiveRoom, participant.channelID == activeChannelID {
                 continue
             }
+            let isSelf = (participant.identity == localIdentity)
             grouped[participant.channelID, default: []].append(
                 MumboParticipant(
                     id: participant.identity,
@@ -89,25 +109,31 @@ public final class MumboSessionStore: ObservableObject {
                     channelID: participant.channelID,
                     isMuted: participant.isMuted,
                     isDeafened: false,
-                    talkingState: .passive
+                    talkingState: .passive,
+                    isSelf: isSelf,
+                    isLocalMuted: isSelf ? false : locallyMutedParticipantIDs.contains(participant.identity),
+                    localVolume: isSelf ? 1.0 : (participantVolumes[participant.identity] ?? 1.0),
+                    audioLevel: 0.0
                 )
             )
         }
 
         if hasLiveRoom, let activeChannelID {
             grouped[activeChannelID] = liveParticipants.map { participant in
-                var copy = participant
-                if copy.channelID.isEmpty {
-                    copy = MumboParticipant(
-                        id: copy.id,
-                        displayName: copy.displayName,
-                        channelID: activeChannelID,
-                        isMuted: copy.isMuted,
-                        isDeafened: copy.isDeafened,
-                        talkingState: copy.talkingState
-                    )
-                }
-                return copy
+                let isSelf = participant.isSelf || (participant.id == localIdentity)
+                let resolvedChannelID = participant.channelID.isEmpty ? activeChannelID : participant.channelID
+                return MumboParticipant(
+                    id: participant.id,
+                    displayName: participant.displayName,
+                    channelID: resolvedChannelID,
+                    isMuted: participant.isMuted,
+                    isDeafened: participant.isDeafened,
+                    talkingState: participant.talkingState,
+                    isSelf: isSelf,
+                    isLocalMuted: isSelf ? false : (locallyMutedParticipantIDs.contains(participant.id) || participant.isLocalMuted),
+                    localVolume: isSelf ? 1.0 : (participantVolumes[participant.id] ?? participant.localVolume),
+                    audioLevel: participant.audioLevel
+                )
             }
         }
 
@@ -143,6 +169,10 @@ public final class MumboSessionStore: ObservableObject {
         channels.filter { $0.parentID == channelID }.count
     }
 
+    public func chatMessages(for channelID: String) -> [MumboChatMessage] {
+        chatMessagesByChannel[channelID] ?? []
+    }
+
     // MARK: - Server Connection & Health
 
     public func pingServer(baseURL: URL) async -> Int? {
@@ -164,7 +194,26 @@ public final class MumboSessionStore: ObservableObject {
         }
     }
 
-    public func connect(to bookmark: MumboServerBookmark) async {
+    public func pingLatency(baseURL: URL) async -> Int? {
+        let client = apiClientFactory(baseURL)
+        let clock = ContinuousClock()
+        let start = clock.now
+        do {
+            _ = try await client.healthz()
+            let elapsed = start.duration(to: clock.now)
+            return max(
+                0,
+                Int(
+                    elapsed.components.seconds * 1000
+                        + elapsed.components.attoseconds / 1_000_000_000_000_000
+                )
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    public func connect(to bookmark: MumboServerBookmark, autoJoinRoot: Bool = true) async {
         let trimmedURL = bookmark.baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmedURL),
               let scheme = url.scheme?.lowercased(),
@@ -213,10 +262,23 @@ public final class MumboSessionStore: ObservableObject {
                 )
             )
 
-            // Disconnect any previous voice room without touching microphone on Welcome -> Server transition.
-            if activeChannelID != nil || connectionState != .disconnected {
+            let isSwitchingServer: Bool = {
+                guard let previous = activeBookmark else { return false }
+                func normalize(_ raw: String) -> String {
+                    var value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    while value.hasSuffix("/") { value.removeLast() }
+                    return value
+                }
+                return normalize(previous.baseURLString) != normalize(normalizedBookmark.baseURLString)
+            }()
+
+            if activeChannelID != nil || connectionState != .disconnected || isSwitchingServer {
                 await voiceTransport.disconnect()
                 activeChannelID = nil
+            }
+
+            if isSwitchingServer {
+                clearServerScopedState()
             }
 
             apiClient = client
@@ -225,8 +287,15 @@ public final class MumboSessionStore: ObservableObject {
             channels = fetchedChannels
             serverParticipants = fetchedPresence
             channelFilterText = ""
+            recordRecentServer(from: normalizedBookmark, serverName: info.name)
             startPresencePolling()
-            showToast("Connected to \(info.name)", type: .success)
+
+            if autoJoinRoot,
+               let rootChannel = fetchedChannels.first(where: { $0.id == info.rootChannelID }) ?? fetchedChannels.first {
+                await joinChannel(rootChannel)
+            } else {
+                showToast("Connected to \(info.name)", type: .success)
+            }
         } catch {
             showToast("Failed to connect: \(error.localizedDescription)", type: .error)
         }
@@ -255,9 +324,17 @@ public final class MumboSessionStore: ObservableObject {
         serverParticipants = []
         activeChannelID = nil
         liveParticipants = []
+        localAudioLevel = 0.0
         connectionState = .disconnected
         channelFilterText = ""
+        clearServerScopedState()
         showToast("Disconnected from server", type: .info)
+    }
+
+    private func clearServerScopedState() {
+        chatMessagesByChannel = [:]
+        participantVolumes = [:]
+        locallyMutedParticipantIDs = []
     }
 
     // MARK: - Voice Channel Actions
@@ -268,8 +345,9 @@ public final class MumboSessionStore: ObservableObject {
             return
         }
 
+        let previousLoading = isLoading
         isLoading = true
-        defer { isLoading = false }
+        defer { isLoading = previousLoading }
 
         do {
             let tokenResponse = try await apiClient.requestJoinToken(
@@ -280,8 +358,20 @@ public final class MumboSessionStore: ObservableObject {
                 )
             )
 
-            if activeChannelID != nil && activeChannelID != channel.id {
+            if activeChannelID != nil || connectionState != .disconnected {
                 await voiceTransport.disconnect()
+            }
+
+            // Replay server-scoped per-user volume/mute before connect() so
+            // LiveKitVoiceTransport applies them immediately upon room join
+            // and never drops them if post-connect audio toggles throw.
+            // Assign activeChannelID after replay so syncFromTransport()
+            // running while still .disconnected does not clear it.
+            for (participantID, volume) in participantVolumes {
+                await voiceTransport.setParticipantVolume(id: participantID, volume: volume)
+            }
+            for participantID in locallyMutedParticipantIDs {
+                await voiceTransport.setParticipantLocalMuted(id: participantID, muted: true)
             }
 
             activeChannelID = channel.id
@@ -385,7 +475,7 @@ public final class MumboSessionStore: ObservableObject {
         }
     }
 
-    // MARK: - Audio Controls
+    // MARK: - Audio Controls & Devices
 
     public func toggleMute() async {
         let nextMuted = !isMuted
@@ -414,6 +504,62 @@ public final class MumboSessionStore: ObservableObject {
         await applyAudioStateToTransport()
     }
 
+    public func selectInputDevice(id: String) async {
+        do {
+            try await voiceTransport.selectInputDevice(id: id)
+            syncFromTransport()
+        } catch {
+            showToast("Failed to switch microphone: \(error.localizedDescription)", type: .error)
+        }
+    }
+
+    public func selectOutputDevice(id: String) async {
+        do {
+            try await voiceTransport.selectOutputDevice(id: id)
+            syncFromTransport()
+        } catch {
+            showToast("Failed to switch speaker: \(error.localizedDescription)", type: .error)
+        }
+    }
+
+    public func setParticipantVolume(id: String, volume: Double) async {
+        let clamped = min(2.0, max(0.0, volume))
+        participantVolumes[id] = clamped
+        await voiceTransport.setParticipantVolume(id: id, volume: clamped)
+        syncFromTransport()
+    }
+
+    public func setParticipantLocalMuted(id: String, muted: Bool) async {
+        if muted {
+            locallyMutedParticipantIDs.insert(id)
+        } else {
+            locallyMutedParticipantIDs.remove(id)
+        }
+        await voiceTransport.setParticipantLocalMuted(id: id, muted: muted)
+        syncFromTransport()
+    }
+
+    public func sendChatMessage(_ text: String) async -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        guard case .connected = connectionState, activeChannelID != nil else {
+            showToast("Join a voice channel to send chat messages.", type: .error)
+            return false
+        }
+        do {
+            try await voiceTransport.sendChatMessage(trimmed)
+            return true
+        } catch {
+            showToast("Message failed: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
+    private func appendChatMessage(_ message: MumboChatMessage) {
+        let targetChannelID = message.channelID.isEmpty ? (activeChannelID ?? "root") : message.channelID
+        chatMessagesByChannel[targetChannelID, default: []].append(message)
+    }
+
     private func applyAudioStateToTransport() async {
         guard case .connected = voiceTransport.connectionState else { return }
         do {
@@ -430,6 +576,11 @@ public final class MumboSessionStore: ObservableObject {
     private func syncFromTransport() {
         connectionState = voiceTransport.connectionState
         liveParticipants = voiceTransport.participants
+        localAudioLevel = voiceTransport.localAudioLevel
+        inputDevices = voiceTransport.inputDevices
+        outputDevices = voiceTransport.outputDevices
+        selectedInputDeviceID = voiceTransport.selectedInputDeviceID
+        selectedOutputDeviceID = voiceTransport.selectedOutputDeviceID
         if case .disconnected = voiceTransport.connectionState {
             if activeChannelID != nil {
                 activeChannelID = nil
@@ -437,7 +588,7 @@ public final class MumboSessionStore: ObservableObject {
         }
     }
 
-    // MARK: - Bookmarks Persistence
+    // MARK: - Bookmarks & Recent Servers Persistence
 
     public func addBookmark(_ bookmark: MumboServerBookmark) {
         bookmarks.append(bookmark)
@@ -455,6 +606,27 @@ public final class MumboSessionStore: ObservableObject {
         persistBookmarks()
     }
 
+    public func deleteRecentServer(id: String) {
+        recentServers.removeAll { $0.id == id }
+        persistRecentServers()
+    }
+
+    private func recordRecentServer(from bookmark: MumboServerBookmark, serverName: String) {
+        let entry = MumboRecentServer(
+            name: bookmark.name.isEmpty ? serverName : bookmark.name,
+            baseURLString: bookmark.baseURLString,
+            identity: bookmark.identity,
+            displayName: bookmark.displayName,
+            lastConnectedAt: Date()
+        )
+        recentServers.removeAll { $0.id == entry.id }
+        recentServers.insert(entry, at: 0)
+        if recentServers.count > Self.maxRecentServers {
+            recentServers = Array(recentServers.prefix(Self.maxRecentServers))
+        }
+        persistRecentServers()
+    }
+
     private func persistBookmarks() {
         if let data = try? JSONEncoder().encode(bookmarks) {
             userDefaults.set(data, forKey: bookmarksStorageKey)
@@ -465,6 +637,20 @@ public final class MumboSessionStore: ObservableObject {
         guard let data = userDefaults.data(forKey: key),
               let decoded = try? JSONDecoder().decode([MumboServerBookmark].self, from: data) else {
             return [.localDevDefault]
+        }
+        return decoded
+    }
+
+    private func persistRecentServers() {
+        if let data = try? JSONEncoder().encode(recentServers) {
+            userDefaults.set(data, forKey: recentServersStorageKey)
+        }
+    }
+
+    private static func loadRecentServers(from userDefaults: UserDefaults, key: String) -> [MumboRecentServer] {
+        guard let data = userDefaults.data(forKey: key),
+              let decoded = try? JSONDecoder().decode([MumboRecentServer].self, from: data) else {
+            return []
         }
         return decoded
     }

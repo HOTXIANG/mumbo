@@ -1,7 +1,7 @@
 import MumboCore
 import SwiftUI
 
-/// Hierarchical channel tree preserving NeoMumble's compact macOS / touch-friendly iOS metrics.
+/// Hierarchical channel tree ported from NeoMumble's `ChannelRowView` / `UserRowView` / `TalkingAvatarView`.
 public struct ChannelTreeView: View {
     public let nodes: [MumboChannelNode]
     public let activeChannelID: String?
@@ -13,8 +13,11 @@ public struct ChannelTreeView: View {
     public let onCreateSubchannel: ((MumboChannel) -> Void)?
     public let onDeleteChannel: ((MumboChannel) -> Void)?
     public let canDeleteChannel: ((MumboChannel) -> Bool)?
+    public let onSetParticipantVolume: ((String, Double) -> Void)?
+    public let onSetParticipantLocalMuted: ((String, Bool) -> Void)?
 
     @State private var collapsedChannelIDs: Set<String> = []
+    @State private var popoverParticipantID: String?
 
     public init(
         nodes: [MumboChannelNode],
@@ -26,7 +29,9 @@ public struct ChannelTreeView: View {
         onJoinChannel: ((MumboChannel) -> Void)? = nil,
         onCreateSubchannel: ((MumboChannel) -> Void)? = nil,
         onDeleteChannel: ((MumboChannel) -> Void)? = nil,
-        canDeleteChannel: ((MumboChannel) -> Bool)? = nil
+        canDeleteChannel: ((MumboChannel) -> Bool)? = nil,
+        onSetParticipantVolume: ((String, Double) -> Void)? = nil,
+        onSetParticipantLocalMuted: ((String, Bool) -> Void)? = nil
     ) {
         self.nodes = nodes
         self.activeChannelID = activeChannelID
@@ -38,6 +43,8 @@ public struct ChannelTreeView: View {
         self.onCreateSubchannel = onCreateSubchannel
         self.onDeleteChannel = onDeleteChannel
         self.canDeleteChannel = canDeleteChannel
+        self.onSetParticipantVolume = onSetParticipantVolume
+        self.onSetParticipantLocalMuted = onSetParticipantLocalMuted
     }
 
     public var body: some View {
@@ -60,8 +67,11 @@ public struct ChannelTreeView: View {
                         isCollapsed: collapsedChannelIDs.contains(entry.node.id),
                         participants: participants,
                         deletable: deletable,
+                        popoverParticipantID: $popoverParticipantID,
                         onToggleCollapse: {
-                            toggleCollapse(entry.node.id)
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                toggleCollapse(entry.node.id)
+                            }
                         },
                         onSelect: {
                             onSelectChannel(channel)
@@ -74,13 +84,16 @@ public struct ChannelTreeView: View {
                         },
                         onDelete: onDeleteChannel.map { handler in
                             { handler(channel) }
-                        }
+                        },
+                        onSetParticipantVolume: onSetParticipantVolume,
+                        onSetParticipantLocalMuted: onSetParticipantLocalMuted
                     )
                 }
             }
             .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
             .padding(.vertical, MumboChannelMetrics.rowPaddingVertical)
         }
+        .modifier(ChannelTopScrollEdgeModifier(hasContent: !nodes.isEmpty))
     }
 
     private func toggleCollapse(_ id: String) {
@@ -114,71 +127,76 @@ private struct ChannelRowView: View {
     let isCollapsed: Bool
     let participants: [MumboParticipant]
     let deletable: Bool
+    @Binding var popoverParticipantID: String?
     let onToggleCollapse: () -> Void
     let onSelect: () -> Void
     let onJoin: () -> Void
     let onCreateSubchannel: (() -> Void)?
     let onDelete: (() -> Void)?
-
-    private var rowBackgroundColor: Color {
-        if isActive {
-            return Color.accentColor.opacity(0.18)
-        }
-        if isSelected {
-            return Color.primary.opacity(0.08)
-        }
-        return .clear
-    }
+    let onSetParticipantVolume: ((String, Double) -> Void)?
+    let onSetParticipantLocalMuted: ((String, Bool) -> Void)?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
+                Spacer().frame(width: CGFloat(depth) * MumboChannelMetrics.indentUnit)
+
                 if !node.children.isEmpty {
                     Button(action: onToggleCollapse) {
-                        Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: MumboChannelMetrics.arrowSize, weight: .bold))
                             .foregroundStyle(.secondary)
-                            .frame(width: 14, height: 14)
+                            .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                            .frame(width: MumboChannelMetrics.arrowWidth, height: MumboChannelMetrics.contentHeight)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(isCollapsed ? "Expand \(node.channel.name)" : "Collapse \(node.channel.name)")
                 } else {
-                    Spacer().frame(width: 14)
+                    Color.clear.frame(width: MumboChannelMetrics.arrowWidth, height: MumboChannelMetrics.contentHeight)
                 }
 
-                Image(systemName: isActive ? "waveform.circle.fill" : "speaker.wave.2")
-                    .font(.system(size: MumboChannelMetrics.iconSize))
-                    .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                Image(systemName: "number")
+                    .font(.system(size: MumboChannelMetrics.channelIconSize, weight: .semibold))
+                    .foregroundStyle(isActive ? .green : .secondary)
+                    .frame(width: MumboChannelMetrics.channelIconWidth, height: MumboChannelMetrics.contentHeight)
 
                 Text(node.channel.name)
-                    .font(.system(size: MumboChannelMetrics.fontSize, weight: isActive ? .semibold : .regular))
+                    .font(.system(size: MumboChannelMetrics.fontSize, weight: .medium))
+                    .foregroundStyle(isActive ? .green : .primary)
+                    .shadow(
+                        color: isActive ? .green.opacity(0.35) : .clear,
+                        radius: isActive ? 1.2 : 0,
+                        x: 0,
+                        y: 0
+                    )
                     .lineLimit(1)
 
                 Spacer()
 
                 if node.channel.maxUsers > 0 {
                     Text("\(participants.count)/\(node.channel.maxUsers)")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(participants.count >= node.channel.maxUsers ? .orange : .secondary)
+                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(participants.count >= node.channel.maxUsers ? .red : .secondary)
                         .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.systemGray5, in: Capsule())
+                        .frame(minHeight: 20)
+                        .background(Color.primary.opacity(0.12), in: Capsule())
                 } else if !participants.isEmpty {
                     Text("\(participants.count)")
-                        .font(.caption2.monospacedDigit())
+                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.systemGray5, in: Capsule())
+                        .frame(minHeight: 20)
+                        .background(Color.primary.opacity(0.12), in: Capsule())
                 }
             }
-            .padding(.leading, CGFloat(depth) * MumboChannelMetrics.indentUnit)
             .padding(.vertical, MumboChannelMetrics.rowPaddingVertical)
             .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
             .frame(minHeight: MumboChannelMetrics.contentHeight)
-            .background(
-                rowBackgroundColor,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .modifier(
+                TintedGlassRowModifier(
+                    isHighlighted: isActive || isSelected,
+                    highlightColor: isActive ? .blue : .gray
+                )
             )
             .contentShape(Rectangle())
             .onTapGesture(count: 2, perform: onJoin)
@@ -202,24 +220,209 @@ private struct ChannelRowView: View {
             }
 
             ForEach(participants) { participant in
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(participant.talkingState == .talking ? Color.green : Color.systemGray3)
-                        .frame(width: 8, height: 8)
-                    Text(participant.displayName)
-                        .font(.system(size: MumboChannelMetrics.fontSize - 1))
-                        .foregroundStyle(participant.talkingState == .talking ? .primary : .secondary)
-                        .lineLimit(1)
-                    Spacer()
-                    if participant.isMuted || participant.isDeafened {
-                        Image(systemName: participant.isDeafened ? "speaker.slash.fill" : "mic.slash.fill")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                UserRowView(
+                    participant: participant,
+                    depth: depth,
+                    isShowingAudioPopover: Binding(
+                        get: { popoverParticipantID == participant.id },
+                        set: { showing in
+                            if showing {
+                                popoverParticipantID = participant.id
+                            } else if popoverParticipantID == participant.id {
+                                popoverParticipantID = nil
+                            }
+                        }
+                    ),
+                    onSetVolume: onSetParticipantVolume.map { handler in
+                        { volume in handler(participant.id, volume) }
+                    },
+                    onSetLocalMuted: onSetParticipantLocalMuted.map { handler in
+                        { muted in handler(participant.id, muted) }
                     }
-                }
-                .padding(.leading, CGFloat(depth + 1) * MumboChannelMetrics.indentUnit + 20)
-                .padding(.vertical, 2)
+                )
             }
         }
+    }
+}
+
+private struct UserRowView: View {
+    let participant: MumboParticipant
+    let depth: Int
+    @Binding var isShowingAudioPopover: Bool
+    let onSetVolume: ((Double) -> Void)?
+    let onSetLocalMuted: ((Bool) -> Void)?
+
+    private var indentWidth: CGFloat {
+        CGFloat(depth) * MumboChannelMetrics.indentUnit + MumboChannelMetrics.arrowWidth + 10
+    }
+
+    private var hasAudioControls: Bool {
+        !participant.isSelf && (onSetVolume != nil || onSetLocalMuted != nil)
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Spacer().frame(width: indentWidth)
+
+            TalkingAvatarView(
+                isTalking: participant.talkingState == .talking && !participant.isLocalMuted
+            )
+
+            Text(participant.displayName)
+                .font(.system(size: MumboChannelMetrics.fontSize, weight: .medium))
+                .foregroundStyle(participant.isSelf ? Color.cyan : .primary)
+                .shadow(radius: participant.isSelf ? 1 : 0)
+                .lineLimit(1)
+
+            if !participant.isSelf && abs(participant.localVolume - 1.0) > 0.01 {
+                Text("\(Int((participant.localVolume * 100).rounded()))%")
+                    .font(.system(size: 9, weight: .bold).monospacedDigit())
+                    .foregroundStyle(participant.localVolume > 1.0 ? .orange : .gray)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Color.primary.opacity(0.08), in: Capsule())
+            }
+
+            Spacer()
+
+            statusIcons
+        }
+        .padding(.vertical, 2)
+        .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if hasAudioControls {
+                isShowingAudioPopover = true
+            }
+        }
+        .popover(isPresented: $isShowingAudioPopover) {
+            UserAudioSettingsPopover(
+                participant: participant,
+                onSetVolume: { onSetVolume?($0) },
+                onSetLocalMuted: { onSetLocalMuted?($0) }
+            )
+        }
+        .contextMenu {
+            if hasAudioControls {
+                Button {
+                    onSetLocalMuted?(!participant.isLocalMuted)
+                } label: {
+                    Label(
+                        participant.isLocalMuted ? "Unmute Locally" : "Local Mute",
+                        systemImage: participant.isLocalMuted ? "speaker.wave.2.fill" : "speaker.slash.fill"
+                    )
+                }
+                Button {
+                    isShowingAudioPopover = true
+                } label: {
+                    Label("Audio Settings…", systemImage: "slider.horizontal.3")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var statusIcons: some View {
+        HStack(spacing: 4) {
+            if participant.isLocalMuted {
+                Image(systemName: "speaker.slash.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.yellow)
+            }
+            if participant.isDeafened {
+                Image(systemName: "speaker.slash.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
+                Image(systemName: "mic.slash.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
+            } else if participant.isMuted {
+                Image(systemName: "mic.slash.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+            }
+        }
+    }
+}
+
+private struct TalkingAvatarView: View {
+    let isTalking: Bool
+
+    var body: some View {
+        Image(systemName: "person.fill")
+            .font(.system(size: MumboChannelMetrics.iconSize))
+            .foregroundStyle(isTalking ? .green : .gray)
+            .shadow(color: isTalking ? Color.green.opacity(0.78) : .clear, radius: isTalking ? 6 : 0)
+            .frame(width: MumboChannelMetrics.contentHeight, height: MumboChannelMetrics.contentHeight, alignment: .center)
+            .animation(.easeInOut(duration: 0.18), value: isTalking)
+    }
+}
+
+private struct UserAudioSettingsPopover: View {
+    let participant: MumboParticipant
+    let onSetVolume: (Double) -> Void
+    let onSetLocalMuted: (Bool) -> Void
+
+    @State private var volume: Double
+    @State private var isLocalMuted: Bool
+
+    init(
+        participant: MumboParticipant,
+        onSetVolume: @escaping (Double) -> Void,
+        onSetLocalMuted: @escaping (Bool) -> Void
+    ) {
+        self.participant = participant
+        self.onSetVolume = onSetVolume
+        self.onSetLocalMuted = onSetLocalMuted
+        _volume = State(initialValue: participant.localVolume)
+        _isLocalMuted = State(initialValue: participant.isLocalMuted)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Image(systemName: "person.fill")
+                    .foregroundStyle(Color.accentColor)
+                Text(participant.displayName)
+                    .font(.headline)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Volume")
+                        .font(.subheadline)
+                    Spacer()
+                    Text("\(Int((volume * 100).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(volume > 1.0 ? .orange : .secondary)
+                }
+
+                Slider(value: $volume, in: 0.0...2.0, step: 0.05)
+                    .onChange(of: volume) { _, newValue in
+                        onSetVolume(newValue)
+                    }
+            }
+
+            Toggle("Local Mute", isOn: $isLocalMuted)
+                .onChange(of: isLocalMuted) { _, muted in
+                    onSetLocalMuted(muted)
+                }
+
+            HStack {
+                Spacer()
+                Button("Reset 100%") {
+                    volume = 1.0
+                    isLocalMuted = false
+                    onSetVolume(1.0)
+                    onSetLocalMuted(false)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(16)
+        .frame(width: 260)
     }
 }

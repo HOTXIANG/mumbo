@@ -59,6 +59,10 @@ public enum MumboChannelMetrics {
     public static let contentHeight: CGFloat = 24.0
     public static let fontSize: CGFloat = 13.0
     public static let iconSize: CGFloat = 14.0
+    public static let arrowSize: CGFloat = 10.0
+    public static let arrowWidth: CGFloat = 14.0
+    public static let channelIconSize: CGFloat = 13.0
+    public static let channelIconWidth: CGFloat = 16.0
     public static let indentUnit: CGFloat = 12.0
     public static let splitThreshold: CGFloat = 550.0
     #else
@@ -68,7 +72,348 @@ public enum MumboChannelMetrics {
     public static let contentHeight: CGFloat = 27.0
     public static let fontSize: CGFloat = 16.0
     public static let iconSize: CGFloat = 18.0
+    public static let arrowSize: CGFloat = 11.0
+    public static let arrowWidth: CGFloat = 18.0
+    public static let channelIconSize: CGFloat = 15.0
+    public static let channelIconWidth: CGFloat = 20.0
     public static let indentUnit: CGFloat = 16.0
     public static let splitThreshold: CGFloat = 700.0
     #endif
+}
+
+// MARK: - Bundled NeoMumble Glass Logo Assets
+
+public enum MumboLogoVariant: String {
+    case purpleGlass = "TransparentLogoPurpleGlass"
+    case darkGlass = "TransparentLogoDarkGlass"
+    case brightGlass = "TransparentLogoBrightGlass"
+}
+
+public enum MumboAssets {
+    public static func loadLogoImage(_ variant: MumboLogoVariant) -> PlatformImage? {
+        guard let url = Bundle.module.url(forResource: variant.rawValue, withExtension: "png") else {
+            return nil
+        }
+        #if canImport(UIKit)
+        return UIImage(contentsOfFile: url.path)
+        #elseif canImport(AppKit)
+        return NSImage(contentsOf: url)
+        #else
+        return nil
+        #endif
+    }
+}
+
+public struct MumboLogoView: View {
+    public let size: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init(size: CGFloat) {
+        self.size = size
+    }
+
+    private var preferredVariant: MumboLogoVariant {
+        colorScheme == .light ? .purpleGlass : .darkGlass
+    }
+
+    private var glowColor: Color {
+        colorScheme == .light
+            ? Color(red: 0.55, green: 0.50, blue: 1.0).opacity(0.16)
+            : Color.white.opacity(0.18)
+    }
+
+    private var glowRadius: CGFloat {
+        colorScheme == .light ? 7 : 9
+    }
+
+    public var body: some View {
+        ZStack {
+            if colorScheme == .dark {
+                Ellipse()
+                    .fill(Color.black.opacity(0.22))
+                    .frame(width: size, height: size * 0.84)
+                    .blur(radius: 14)
+                    .offset(y: 6)
+            }
+
+            if let image = MumboAssets.loadLogoImage(preferredVariant) {
+                Image(platformImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: size, height: size)
+                    .shadow(color: glowColor, radius: glowRadius, x: 0, y: 0)
+                    .shadow(color: glowColor.opacity(0.30), radius: glowRadius * 0.35, x: 0, y: 0)
+            } else {
+                Image(systemName: "waveform.circle.fill")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: size * 0.72, height: size * 0.72)
+                    .foregroundStyle(Color.accentColor)
+                    .shadow(color: glowColor, radius: glowRadius, x: 0, y: 0)
+            }
+        }
+    }
+}
+
+// MARK: - NeoMumble Liquid Glass / Material Modifiers (Cross-SDK Safe)
+
+public struct ChannelTopScrollEdgeModifier: ViewModifier {
+    public var alwaysTransparent: Bool
+    public var hasContent: Bool
+
+    public init(alwaysTransparent: Bool = false, hasContent: Bool = true) {
+        self.alwaysTransparent = alwaysTransparent
+        self.hasContent = hasContent
+    }
+
+    public func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            if alwaysTransparent {
+                content.scrollEdgeEffectHidden(true, for: .top)
+            } else {
+                content
+                    .scrollEdgeEffectStyle(hasContent ? .soft : .automatic, for: .top)
+                    .scrollEdgeEffectHidden(!hasContent, for: .top)
+            }
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
+/// Applies Liquid Glass when compiled & run on iOS 26+/macOS 26+,
+/// falling back cleanly to `.regularMaterial` on earlier SDKs/OSes.
+public struct GlassEffectModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    public var cornerRadius: CGFloat
+
+    public init(cornerRadius: CGFloat = 12) {
+        self.cornerRadius = cornerRadius
+    }
+
+    public func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            content
+                .glassEffect(.regular.interactive(), in: .rect(cornerRadius: cornerRadius))
+                .shadow(
+                    color: colorScheme == .light ? .black.opacity(0.10) : .clear,
+                    radius: colorScheme == .light ? 8 : 0,
+                    x: 0,
+                    y: colorScheme == .light ? 3 : 0
+                )
+        } else {
+            fallbackBody(content)
+        }
+        #else
+        fallbackBody(content)
+        #endif
+    }
+
+    private func fallbackBody(_ content: Content) -> some View {
+        content
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+            .shadow(
+                color: colorScheme == .light ? .black.opacity(0.08) : .clear,
+                radius: colorScheme == .light ? 6 : 0,
+                x: 0,
+                y: colorScheme == .light ? 2 : 0
+            )
+    }
+}
+
+/// Red-tinted glass capsule for destructive / disconnect actions.
+public struct RedGlassCapsuleModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init() {}
+
+    public func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            content
+                .glassEffect(.regular.tint(.red.opacity(0.5)).interactive(), in: Capsule())
+                .shadow(
+                    color: colorScheme == .light ? .black.opacity(0.10) : .clear,
+                    radius: colorScheme == .light ? 7 : 0,
+                    x: 0,
+                    y: colorScheme == .light ? 2 : 0
+                )
+        } else {
+            fallbackBody(content)
+        }
+        #else
+        fallbackBody(content)
+        #endif
+    }
+
+    private func fallbackBody(_ content: Content) -> some View {
+        content
+            .background(.red.opacity(0.6), in: Capsule())
+            .shadow(
+                color: colorScheme == .light ? .black.opacity(0.08) : .clear,
+                radius: colorScheme == .light ? 5 : 0,
+                x: 0,
+                y: colorScheme == .light ? 2 : 0
+            )
+    }
+}
+
+/// Tinted glass row highlight for channel & user rows.
+public struct TintedGlassRowModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    public var isHighlighted: Bool
+    public var highlightColor: Color
+    public var cornerRadius: CGFloat
+
+    #if os(iOS)
+    public static let defaultCornerRadius: CGFloat = 13
+    #else
+    public static let defaultCornerRadius: CGFloat = 12
+    #endif
+
+    public init(
+        isHighlighted: Bool,
+        highlightColor: Color = .blue,
+        cornerRadius: CGFloat = TintedGlassRowModifier.defaultCornerRadius
+    ) {
+        self.isHighlighted = isHighlighted
+        self.highlightColor = highlightColor
+        self.cornerRadius = cornerRadius
+    }
+
+    public func body(content: Content) -> some View {
+        let highlightTint: Color = colorScheme == .light
+            ? highlightColor.opacity(0.28)
+            : highlightColor.opacity(0.5)
+
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            if ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 26 {
+                content
+                    .glassEffect(
+                        .clear.interactive().tint(isHighlighted ? highlightTint : .clear),
+                        in: .rect(cornerRadius: cornerRadius)
+                    )
+                    .shadow(
+                        color: colorScheme == .light ? .black.opacity(isHighlighted ? 0.08 : 0.06) : .clear,
+                        radius: colorScheme == .light ? 4 : 0,
+                        x: 0,
+                        y: colorScheme == .light ? 1 : 0
+                    )
+            } else {
+                content
+                    .glassEffect(
+                        .regular.tint(isHighlighted ? highlightTint : .clear).interactive(),
+                        in: .rect(cornerRadius: cornerRadius)
+                    )
+                    .shadow(
+                        color: colorScheme == .light ? .black.opacity(isHighlighted ? 0.08 : 0.06) : .clear,
+                        radius: colorScheme == .light ? 4 : 0,
+                        x: 0,
+                        y: colorScheme == .light ? 1 : 0
+                    )
+            }
+        } else {
+            fallbackBody(content)
+        }
+        #else
+        fallbackBody(content)
+        #endif
+    }
+
+    private func fallbackBody(_ content: Content) -> some View {
+        content
+            .background(
+                isHighlighted
+                    ? (colorScheme == .light ? highlightColor.opacity(0.16) : highlightColor.opacity(0.15))
+                    : (colorScheme == .light ? Color.black.opacity(0.05) : Color.clear),
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            )
+            .shadow(
+                color: colorScheme == .light ? .black.opacity(isHighlighted ? 0.07 : 0.05) : .clear,
+                radius: colorScheme == .light ? 3 : 0,
+                x: 0,
+                y: colorScheme == .light ? 1 : 0
+            )
+    }
+}
+
+/// Clear glass effect with rounded rect shape (server rows & cards).
+public struct ClearGlassModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    public var cornerRadius: CGFloat
+    public var lightTintColor: Color
+    public var lightTintOpacity: Double
+    public var lightFallbackOverlayOpacity: Double
+    public var lightShadowOpacity: Double
+    public var lightShadowRadius: CGFloat
+    public var lightShadowYOffset: CGFloat
+
+    public init(
+        cornerRadius: CGFloat = 12,
+        lightTintColor: Color = .black,
+        lightTintOpacity: Double = 0.12,
+        lightFallbackOverlayOpacity: Double = 0.05,
+        lightShadowOpacity: Double = 0.10,
+        lightShadowRadius: CGFloat = 7,
+        lightShadowYOffset: CGFloat = 2
+    ) {
+        self.cornerRadius = cornerRadius
+        self.lightTintColor = lightTintColor
+        self.lightTintOpacity = lightTintOpacity
+        self.lightFallbackOverlayOpacity = lightFallbackOverlayOpacity
+        self.lightShadowOpacity = lightShadowOpacity
+        self.lightShadowRadius = lightShadowRadius
+        self.lightShadowYOffset = lightShadowYOffset
+    }
+
+    public func body(content: Content) -> some View {
+        let subtleTint: Color = colorScheme == .light
+            ? lightTintColor.opacity(lightTintOpacity)
+            : .clear
+
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            content
+                .glassEffect(
+                    .clear.interactive().tint(subtleTint),
+                    in: .rect(cornerRadius: cornerRadius)
+                )
+                .shadow(
+                    color: colorScheme == .light ? .black.opacity(lightShadowOpacity) : .clear,
+                    radius: colorScheme == .light ? lightShadowRadius : 0,
+                    x: 0,
+                    y: colorScheme == .light ? lightShadowYOffset : 0
+                )
+        } else {
+            fallbackBody(content)
+        }
+        #else
+        fallbackBody(content)
+        #endif
+    }
+
+    private func fallbackBody(_ content: Content) -> some View {
+        content
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(colorScheme == .light ? Color.black.opacity(lightFallbackOverlayOpacity) : Color.clear)
+            )
+            .shadow(
+                color: colorScheme == .light ? .black.opacity(lightShadowOpacity * 0.8) : .clear,
+                radius: colorScheme == .light ? max(lightShadowRadius - 2, 0) : 0,
+                x: 0,
+                y: colorScheme == .light ? lightShadowYOffset : 0
+            )
+    }
 }

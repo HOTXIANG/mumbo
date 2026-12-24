@@ -4,27 +4,43 @@ import MumboCore
 
 /// `VoiceTransport` implementation backed by `livekit/client-sdk-swift` v2.
 ///
-/// Obeys NeoMumble's Audio Lifecycle Rule: the LiveKit `Room` and microphone
-/// capture are only created/enabled when `connect(using:)` is invoked.
+/// Obeys NeoMumble's Audio Lifecycle Rule: the LiveKit `Room`, `AudioManager`
+/// observer, and microphone capture are only activated when `connect(using:)` runs.
 @MainActor
 public final class LiveKitVoiceTransport: VoiceTransport {
+    private static let chatTopic = "mumbo.chat"
+    private static let meteringInterval: Duration = .milliseconds(80)
+
     public private(set) var connectionState: VoiceConnectionState = .disconnected {
         didSet { onStateChange?() }
     }
     public private(set) var isMuted: Bool = false
     public private(set) var isDeafened: Bool = false
+    public private(set) var localAudioLevel: Float = 0.0
     public private(set) var participants: [MumboParticipant] = []
+    public private(set) var inputDevices: [MumboAudioDevice] = []
+    public private(set) var outputDevices: [MumboAudioDevice] = []
+    public private(set) var selectedInputDeviceID: String?
+    public private(set) var selectedOutputDeviceID: String?
     public var onStateChange: (() -> Void)?
+    public var onChatMessageReceived: ((MumboChatMessage) -> Void)?
 
     private var room: Room?
     private var delegateProxy: RoomDelegateProxy?
+    private var meteringTask: Task<Void, Never>?
     private var activeChannelID: String = ""
     private var activeRoomName: String = ""
+    private var participantVolumes: [String: Double] = [:]
+    private var locallyMutedParticipantIDs: Set<String> = []
+    private var volumeGeneration: UInt64 = 0
+    private var latestVolumeGenerationByTrack: [ObjectIdentifier: UInt64] = [:]
+    private var volumeUpdateTask: Task<Void, Never>?
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
 
     public init() {}
 
     public func connect(using joinToken: JoinTokenResponse) async throws {
-        // Always tear down any prior room before joining a new channel.
         if room != nil {
             await disconnect()
         }
@@ -40,21 +56,30 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         self.room = newRoom
         self.delegateProxy = proxy
 
+        startObservingAudioDevices()
+        refreshAudioDevices()
+
         do {
             try await newRoom.connect(url: joinToken.url, token: joinToken.token)
-            applyRemoteAudioPlayoutMute(isDeafened, in: newRoom)
+            applyAllRemoteAudioPlayoutVolumes(in: newRoom)
 
             let shouldEnableMic = !isMuted && !isDeafened
             try await newRoom.localParticipant.setMicrophone(enabled: shouldEnableMic)
 
             connectionState = .connected(roomName: joinToken.roomName)
+            refreshAudioDevices()
+            startMeteringLoop()
             rebuildParticipants()
         } catch {
+            stopMeteringLoop()
+            stopObservingAudioDevices()
+            resetRemoteVolumeQueue()
             newRoom.remove(delegate: proxy)
             await newRoom.disconnect()
             self.room = nil
             self.delegateProxy = nil
             self.participants = []
+            self.localAudioLevel = 0.0
             self.activeChannelID = ""
             self.activeRoomName = ""
             connectionState = .failed(error.localizedDescription)
@@ -63,6 +88,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     public func disconnect() async {
+        stopMeteringLoop()
+        stopObservingAudioDevices()
+        resetRemoteVolumeQueue()
+
         let existingRoom = room
         let existingProxy = delegateProxy
 
@@ -71,6 +100,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         activeChannelID = ""
         activeRoomName = ""
         participants = []
+        localAudioLevel = 0.0
+        participantVolumes.removeAll()
+        locallyMutedParticipantIDs.removeAll()
 
         if let existingRoom {
             if let existingProxy {
@@ -84,6 +116,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     public func setMuted(_ muted: Bool) async throws {
         isMuted = muted
+        if muted {
+            localAudioLevel = 0.0
+        }
         if let room, case .connected = connectionState {
             let shouldEnableMic = !muted && !isDeafened
             try await room.localParticipant.setMicrophone(enabled: shouldEnableMic)
@@ -95,9 +130,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         isDeafened = deafened
         if deafened {
             isMuted = true
+            localAudioLevel = 0.0
         }
         if let room {
-            applyRemoteAudioPlayoutMute(deafened, in: room)
+            applyAllRemoteAudioPlayoutVolumes(in: room)
             if case .connected = connectionState {
                 let shouldEnableMic = !isMuted && !deafened
                 try await room.localParticipant.setMicrophone(enabled: shouldEnableMic)
@@ -106,29 +142,208 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         rebuildParticipants()
     }
 
+    public func selectInputDevice(id: String) async throws {
+        let manager = AudioManager.shared
+        guard let device = manager.inputDevices.first(where: { $0.deviceId == id }) else {
+            return
+        }
+        manager.inputDevice = device
+        refreshAudioDevices()
+        onStateChange?()
+    }
+
+    public func selectOutputDevice(id: String) async throws {
+        let manager = AudioManager.shared
+        guard let device = manager.outputDevices.first(where: { $0.deviceId == id }) else {
+            return
+        }
+        manager.outputDevice = device
+        refreshAudioDevices()
+        onStateChange?()
+    }
+
+    public func setParticipantVolume(id: String, volume: Double) async {
+        let clamped = min(2.0, max(0.0, volume))
+        participantVolumes[id] = clamped
+        if let room {
+            applyRemoteAudioVolume(for: id, in: room)
+        }
+        rebuildParticipants()
+    }
+
+    public func setParticipantLocalMuted(id: String, muted: Bool) async {
+        if muted {
+            locallyMutedParticipantIDs.insert(id)
+        } else {
+            locallyMutedParticipantIDs.remove(id)
+        }
+        if let room {
+            applyRemoteAudioVolume(for: id, in: room)
+        }
+        rebuildParticipants()
+    }
+
+    public func sendChatMessage(_ text: String) async throws {
+        guard let room, case .connected = connectionState else {
+            throw LiveKitError(.invalidState, message: "Not connected to a voice room.")
+        }
+        let senderID = room.localParticipant.identity?.stringValue ?? "local"
+        let senderName = (room.localParticipant.name?.isEmpty == false)
+            ? room.localParticipant.name!
+            : senderID
+        let message = MumboChatMessage(
+            senderID: senderID,
+            senderName: senderName,
+            channelID: activeChannelID,
+            body: text
+        )
+        let data = try encoder.encode(message)
+        try await room.localParticipant.publish(
+            data: data,
+            options: DataPublishOptions(topic: Self.chatTopic, reliable: true)
+        )
+        onChatMessageReceived?(message)
+    }
+
+    // MARK: - Audio Devices
+
+    private func startObservingAudioDevices() {
+        AudioManager.shared.onDeviceUpdate = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshAudioDevices()
+                self?.onStateChange?()
+            }
+        }
+    }
+
+    private func stopObservingAudioDevices() {
+        AudioManager.shared.onDeviceUpdate = nil
+    }
+
+    private func refreshAudioDevices() {
+        let manager = AudioManager.shared
+        inputDevices = manager.inputDevices.map {
+            MumboAudioDevice(id: $0.deviceId, name: $0.name, isDefault: $0.isDefault)
+        }
+        outputDevices = manager.outputDevices.map {
+            MumboAudioDevice(id: $0.deviceId, name: $0.name, isDefault: $0.isDefault)
+        }
+        selectedInputDeviceID = manager.inputDevice.deviceId
+        selectedOutputDeviceID = manager.outputDevice.deviceId
+    }
+
+    // MARK: - Audio Metering
+
+    private func startMeteringLoop() {
+        stopMeteringLoop()
+        meteringTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.meteringInterval)
+                guard !Task.isCancelled, let self, let room = self.room else { break }
+                self.pollAudioLevels(in: room)
+            }
+        }
+    }
+
+    private func stopMeteringLoop() {
+        meteringTask?.cancel()
+        meteringTask = nil
+    }
+
+    private func pollAudioLevels(in room: Room) {
+        let unclampedLocal = (isMuted || isDeafened) ? Float(0.0) : max(0.0, min(1.0, room.localParticipant.audioLevel))
+        let rawLocal: Float = unclampedLocal < 0.015 ? 0.0 : unclampedLocal
+        var changed = abs(rawLocal - localAudioLevel) > 0.015 || (rawLocal == 0.0 && localAudioLevel != 0.0)
+        if changed {
+            localAudioLevel = rawLocal
+        }
+
+        let currentLocalTalking = room.localParticipant.isSpeaking || rawLocal > 0.05
+        let localID = room.localParticipant.identity?.stringValue
+
+        var updated = participants
+        for idx in updated.indices {
+            if updated[idx].id == localID {
+                let nextState: MumboTalkingState = (isMuted || isDeafened) ? .passive : (currentLocalTalking ? .talking : .passive)
+                if updated[idx].talkingState != nextState
+                    || abs(updated[idx].audioLevel - rawLocal) > 0.015
+                    || (rawLocal == 0.0 && updated[idx].audioLevel != 0.0) {
+                    updated[idx].talkingState = nextState
+                    updated[idx].audioLevel = rawLocal
+                    changed = true
+                }
+            } else if let remote = room.remoteParticipants.values.first(where: { $0.identity?.stringValue == updated[idx].id }) {
+                let unclampedRemote = max(0.0, min(1.0, remote.audioLevel))
+                let rawRemote: Float = unclampedRemote < 0.015 ? 0.0 : unclampedRemote
+                let nextState: MumboTalkingState = (remote.isSpeaking || rawRemote > 0.05) ? .talking : .passive
+                if updated[idx].talkingState != nextState
+                    || abs(updated[idx].audioLevel - rawRemote) > 0.015
+                    || (rawRemote == 0.0 && updated[idx].audioLevel != 0.0) {
+                    updated[idx].talkingState = nextState
+                    updated[idx].audioLevel = rawRemote
+                    changed = true
+                }
+            }
+        }
+
+        if changed {
+            participants = updated
+            onStateChange?()
+        }
+    }
+
     // MARK: - Participant & Audio Sync
 
     fileprivate func handleRoomDidUpdateParticipants() {
         rebuildParticipants()
     }
 
-    fileprivate func handleRoomDidSubscribeRemoteTrack(_ publication: RemoteTrackPublication) {
+    fileprivate func handleRoomDidSubscribeRemoteTrack(
+        participant: RemoteParticipant,
+        publication: RemoteTrackPublication
+    ) {
         if publication.kind == .audio, let audioTrack = publication.track as? RemoteAudioTrack {
-            let targetVolume: Double = isDeafened ? 0.0 : 1.0
-            Task.detached(priority: .userInitiated) {
-                audioTrack.volume = targetVolume
-            }
+            let remoteID = participant.identity?.stringValue ?? ""
+            let targetVolume = effectiveVolume(for: remoteID)
+            enqueueRemoteVolumeUpdates([(audioTrack, targetVolume)])
         }
         rebuildParticipants()
     }
 
+    fileprivate func handleRoomDidReceiveData(
+        _ data: Data,
+        topic: String,
+        sourceRoom: Room?,
+        senderIdentity: String?,
+        senderName: String?
+    ) {
+        guard topic == Self.chatTopic, let room, let sourceRoom, sourceRoom === room else { return }
+        guard let message = MumboChatMessage.decodeRemote(
+            data: data,
+            senderIdentity: senderIdentity,
+            senderName: senderName,
+            activeChannelID: activeChannelID,
+            localIdentity: room.localParticipant.identity?.stringValue,
+            decoder: decoder
+        ) else {
+            return
+        }
+        onChatMessageReceived?(message)
+    }
+
     fileprivate func handleRoomDidDisconnect(error: LiveKitError?) {
         guard room != nil else { return }
+        stopMeteringLoop()
+        stopObservingAudioDevices()
+        resetRemoteVolumeQueue()
         room = nil
         delegateProxy = nil
         participants = []
+        localAudioLevel = 0.0
         activeChannelID = ""
         activeRoomName = ""
+        participantVolumes.removeAll()
+        locallyMutedParticipantIDs.removeAll()
 
         if let error {
             connectionState = .failed(error.localizedDescription)
@@ -150,6 +365,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             let localName = (room.localParticipant.name?.isEmpty == false)
                 ? room.localParticipant.name!
                 : localID
+            let rawLocal = (isMuted || isDeafened) ? Float(0.0) : max(0.0, min(1.0, room.localParticipant.audioLevel))
             mapped.append(
                 MumboParticipant(
                     id: localID,
@@ -157,7 +373,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     channelID: activeChannelID,
                     isMuted: isMuted || !room.localParticipant.isMicrophoneEnabled(),
                     isDeafened: isDeafened,
-                    talkingState: room.localParticipant.isSpeaking ? .talking : .passive
+                    talkingState: (isMuted || isDeafened) ? .passive : (room.localParticipant.isSpeaking || rawLocal > 0.05 ? .talking : .passive),
+                    isSelf: true,
+                    isLocalMuted: false,
+                    localVolume: 1.0,
+                    audioLevel: rawLocal
                 )
             )
         }
@@ -165,6 +385,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         for remote in room.remoteParticipants.values {
             guard let remoteID = remote.identity?.stringValue, !remoteID.isEmpty else { continue }
             let remoteName = (remote.name?.isEmpty == false) ? remote.name! : remoteID
+            let rawRemote = max(0.0, min(1.0, remote.audioLevel))
             mapped.append(
                 MumboParticipant(
                     id: remoteID,
@@ -172,7 +393,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     channelID: activeChannelID,
                     isMuted: !remote.isMicrophoneEnabled(),
                     isDeafened: false,
-                    talkingState: remote.isSpeaking ? .talking : .passive
+                    talkingState: (remote.isSpeaking || rawRemote > 0.05) ? .talking : .passive,
+                    isSelf: false,
+                    isLocalMuted: locallyMutedParticipantIDs.contains(remoteID),
+                    localVolume: participantVolumes[remoteID] ?? 1.0,
+                    audioLevel: rawRemote
                 )
             )
         }
@@ -187,20 +412,74 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         onStateChange?()
     }
 
-    private func applyRemoteAudioPlayoutMute(_ muted: Bool, in room: Room) {
-        let targetVolume: Double = muted ? 0.0 : 1.0
-        let tracks: [RemoteAudioTrack] = room.remoteParticipants.values.flatMap { participant in
-            participant.trackPublications.values.compactMap { publication in
-                guard publication.kind == .audio else { return nil }
-                return publication.track as? RemoteAudioTrack
+    private func effectiveVolume(for participantID: String) -> Double {
+        if isDeafened || locallyMutedParticipantIDs.contains(participantID) {
+            return 0.0
+        }
+        return min(2.0, max(0.0, participantVolumes[participantID] ?? 1.0))
+    }
+
+    private func applyAllRemoteAudioPlayoutVolumes(in room: Room) {
+        let updates: [(RemoteAudioTrack, Double)] = room.remoteParticipants.values.flatMap { participant in
+            let volume = effectiveVolume(for: participant.identity?.stringValue ?? "")
+            return participant.trackPublications.values.compactMap { publication -> (RemoteAudioTrack, Double)? in
+                guard publication.kind == .audio,
+                      let track = publication.track as? RemoteAudioTrack else { return nil }
+                return (track, volume)
             }
         }
-        guard !tracks.isEmpty else { return }
-        Task.detached(priority: .userInitiated) {
-            for track in tracks {
-                track.volume = targetVolume
-            }
+        enqueueRemoteVolumeUpdates(updates)
+    }
+
+    private func applyRemoteAudioVolume(for participantID: String, in room: Room) {
+        guard let participant = room.remoteParticipants.values.first(where: {
+            $0.identity?.stringValue == participantID
+        }) else { return }
+        let volume = effectiveVolume(for: participantID)
+        let updates = participant.trackPublications.values.compactMap { publication -> (RemoteAudioTrack, Double)? in
+            guard publication.kind == .audio,
+                  let track = publication.track as? RemoteAudioTrack else { return nil }
+            return (track, volume)
         }
+        enqueueRemoteVolumeUpdates(updates)
+    }
+
+    private func enqueueRemoteVolumeUpdates(_ updates: [(RemoteAudioTrack, Double)]) {
+        guard !updates.isEmpty else { return }
+        var stamped: [(trackID: ObjectIdentifier, generation: UInt64, track: RemoteAudioTrack, volume: Double)] = []
+        stamped.reserveCapacity(updates.count)
+        for (track, volume) in updates {
+            let trackID = ObjectIdentifier(track)
+            volumeGeneration &+= 1
+            let generation = volumeGeneration
+            latestVolumeGenerationByTrack[trackID] = generation
+            stamped.append((trackID, generation, track, volume))
+        }
+
+        let previousTask = volumeUpdateTask
+        volumeUpdateTask = Task { @MainActor [weak self] in
+            await previousTask?.value
+            guard !Task.isCancelled, let self else { return }
+            let tracksAndVolumes = stamped.compactMap { item -> (RemoteAudioTrack, Double)? in
+                guard self.latestVolumeGenerationByTrack[item.trackID] == item.generation else {
+                    return nil
+                }
+                return (item.track, item.volume)
+            }
+            guard !tracksAndVolumes.isEmpty else { return }
+            await Task.detached(priority: .userInitiated) {
+                for (track, volume) in tracksAndVolumes {
+                    track.volume = volume
+                }
+            }.value
+        }
+    }
+
+    private func resetRemoteVolumeQueue() {
+        volumeUpdateTask?.cancel()
+        volumeUpdateTask = nil
+        volumeGeneration &+= 1
+        latestVolumeGenerationByTrack.removeAll()
     }
 }
 
@@ -243,9 +522,13 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
         notifyParticipantsChanged()
     }
 
-    func room(_ room: Room, participant: RemoteParticipant, didSubscribeTrack publication: RemoteTrackPublication) {
+    func room(
+        _ room: Room,
+        participant: RemoteParticipant,
+        didSubscribeTrack publication: RemoteTrackPublication
+    ) {
         Task { @MainActor [weak self] in
-            self?.owner?.handleRoomDidSubscribeRemoteTrack(publication)
+            self?.owner?.handleRoomDidSubscribeRemoteTrack(participant: participant, publication: publication)
         }
     }
 
@@ -253,8 +536,33 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
         notifyParticipantsChanged()
     }
 
-    func room(_ room: Room, participant: Participant, trackPublication: TrackPublication, didUpdateIsMuted isMuted: Bool) {
+    func room(
+        _ room: Room,
+        participant: Participant,
+        trackPublication: TrackPublication,
+        didUpdateIsMuted isMuted: Bool
+    ) {
         notifyParticipantsChanged()
+    }
+
+    func room(
+        _ room: Room,
+        participant: RemoteParticipant?,
+        didReceiveData data: Data,
+        forTopic topic: String,
+        encryptionType: EncryptionType
+    ) {
+        let senderIdentity = participant?.identity?.stringValue
+        let senderName = participant?.name
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleRoomDidReceiveData(
+                data,
+                topic: topic,
+                sourceRoom: sourceRoom,
+                senderIdentity: senderIdentity,
+                senderName: senderName
+            )
+        }
     }
 
     func room(_ room: Room, didDisconnectWithError error: LiveKitError?) {

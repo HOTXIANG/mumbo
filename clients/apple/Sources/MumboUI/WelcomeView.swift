@@ -1,7 +1,7 @@
 import MumboCore
 import SwiftUI
 
-/// Mumbo Welcome & Server Selection screen migrated from NeoMumble's `WelcomeView.swift`.
+/// NeoMumble-styled Welcome & Server Selection screen.
 /// Strictly obeys the Audio Lifecycle Rule: never activates microphone capture or joins a room here.
 public struct WelcomeView: View {
     @ObservedObject var store: MumboSessionStore
@@ -13,10 +13,13 @@ public struct WelcomeView: View {
     @State private var quickLatencyMs: Int?
     @State private var pingFailed: Bool = false
 
-    @State private var showingAddBookmark = false
-    @State private var editingBookmark: MumboServerBookmark?
+    @State private var showingFavouriteServers = false
 
-    @Environment(\.colorScheme) private var colorScheme
+    #if os(macOS)
+    private let logoSize: CGFloat = 130
+    #else
+    private let logoSize: CGFloat = 190
+    #endif
 
     public init(store: MumboSessionStore) {
         self.store = store
@@ -24,49 +27,156 @@ public struct WelcomeView: View {
 
     public var body: some View {
         ScrollView {
-            VStack(spacing: 24) {
+            VStack(spacing: 20) {
                 headerSection
+                favouriteServersCardButton
+                recentConnectionsSection
                 quickConnectCard
-                bookmarksSection
             }
-            .padding(24)
-            .frame(maxWidth: 720)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 20)
+            .frame(maxWidth: 680)
             .frame(maxWidth: .infinity)
         }
         .background(Color.secondarySystemBackground)
-        .sheet(isPresented: $showingAddBookmark) {
-            ServerBookmarkEditorView { bookmark in
-                store.addBookmark(bookmark)
-            }
-        }
-        .sheet(item: $editingBookmark) { bookmark in
-            ServerBookmarkEditorView(bookmark: bookmark) { updated in
-                store.updateBookmark(updated)
-            }
+        .sheet(isPresented: $showingFavouriteServers) {
+            FavouriteServerListView(store: store)
         }
     }
 
     private var headerSection: some View {
-        VStack(spacing: 10) {
-            ZStack {
-                Circle()
-                    .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.24 : 0.14))
-                    .frame(width: 88, height: 88)
-                    .shadow(color: Color.accentColor.opacity(0.28), radius: 14, x: 0, y: 4)
+        VStack(spacing: 8) {
+            MumboLogoView(size: logoSize)
+                .padding(.top, 4)
 
-                Image(systemName: "waveform.circle.fill")
-                    .font(.system(size: 54))
-                    .foregroundStyle(Color.accentColor)
-            }
+            Text("Join a Server")
+                .font(.system(.title2, design: .rounded, weight: .semibold))
+                .foregroundStyle(.primary)
 
-            Text("Mumbo")
-                .font(.system(.largeTitle, design: .rounded, weight: .bold))
-
-            Text("Native voice chat powered by LiveKit")
+            Text("Choose a favourite server or connect quickly to a Mumbo control plane")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
         }
-        .padding(.top, 8)
+    }
+
+    private var favouriteServersCardButton: some View {
+        Button {
+            InteractionFeedback.action()
+            showingFavouriteServers = true
+        } label: {
+            HStack(spacing: 16) {
+                Image(systemName: "star.fill")
+                    .font(.system(size: 22))
+                    .foregroundStyle(.yellow)
+                    .frame(width: 30)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Favourite Servers")
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                    Text("\(store.bookmarks.count) saved server\(store.bookmarks.count == 1 ? "" : "s")")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.indigo)
+            }
+            .padding(.horizontal, 20)
+            #if os(macOS)
+            .padding(.vertical, 11)
+            #else
+            .padding(.vertical, 16)
+            #endif
+            .contentShape(Rectangle())
+            #if os(macOS)
+            .background(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(Color.primary.opacity(0.06))
+            )
+            #else
+            .modifier(GlassEffectModifier(cornerRadius: 27))
+            #endif
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var recentConnectionsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Recent Connections", systemImage: "clock.fill")
+                .font(.headline)
+                .foregroundStyle(.primary)
+
+            if store.recentServers.isEmpty {
+                Text("No recent connections yet.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 12)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(store.recentServers) { recent in
+                        recentRow(recent)
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .modifier(GlassEffectModifier(cornerRadius: 18))
+    }
+
+    private func recentRow(_ recent: MumboRecentServer) -> some View {
+        Button {
+            InteractionFeedback.action()
+            Task { await store.connect(to: recent.asBookmark()) }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 16))
+                    .foregroundStyle(.blue)
+                    .frame(width: 24)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(recent.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text("\(recent.displayName) (@\(recent.identity)) · \(recent.baseURLString)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
+            .background(Color.systemGray5, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(store.isLoading)
+        .contextMenu {
+            Button {
+                Task { await store.connect(to: recent.asBookmark()) }
+            } label: {
+                Label("Connect", systemImage: "arrow.right.circle")
+            }
+            Divider()
+            Button(role: .destructive) {
+                InteractionFeedback.cancel()
+                store.deleteRecentServer(id: recent.id)
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+        }
     }
 
     private var quickConnectCard: some View {
@@ -81,10 +191,8 @@ public struct WelcomeView: View {
             VStack(spacing: 10) {
                 HStack(spacing: 8) {
                     TextField("http://127.0.0.1:8080", text: $quickURLString)
-                        #if os(macOS)
                         .textFieldStyle(.roundedBorder)
-                        #else
-                        .textFieldStyle(.roundedBorder)
+                        #if os(iOS)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         #endif
@@ -120,7 +228,7 @@ public struct WelcomeView: View {
                 Button {
                     saveQuickConnectAsBookmark()
                 } label: {
-                    Label("Save Bookmark", systemImage: "star")
+                    Label("Save to Favourites", systemImage: "star")
                 }
                 .disabled(quickURLString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
@@ -141,12 +249,8 @@ public struct WelcomeView: View {
                 .disabled(store.isLoading || quickIdentity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
-        .padding(18)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-        )
+        .padding(16)
+        .modifier(GlassEffectModifier(cornerRadius: 18))
     }
 
     @ViewBuilder
@@ -159,122 +263,6 @@ public struct WelcomeView: View {
             Label("Unreachable", systemImage: "xmark.circle.fill")
                 .font(.caption)
                 .foregroundStyle(.red)
-        }
-    }
-
-    private var bookmarksSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Saved Servers", systemImage: "star.fill")
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                Spacer()
-                Button {
-                    showingAddBookmark = true
-                } label: {
-                    Label("Add Server", systemImage: "plus")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-
-            if store.bookmarks.isEmpty {
-                Text("No saved servers yet. Add a bookmark or use Quick Connect above.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 20)
-            } else {
-                VStack(spacing: 8) {
-                    ForEach(store.bookmarks) { bookmark in
-                        bookmarkRow(bookmark)
-                    }
-                }
-            }
-        }
-        .padding(18)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-        )
-    }
-
-    private func bookmarkRow(_ bookmark: MumboServerBookmark) -> some View {
-        HStack(spacing: 12) {
-            Button {
-                InteractionFeedback.action()
-                Task { await store.connect(to: bookmark) }
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "server.rack")
-                        .font(.title3)
-                        .foregroundStyle(Color.accentColor)
-                        .frame(width: 28)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(bookmark.name)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                        Text(bookmark.baseURLString)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Label("\(bookmark.displayName) (@\(bookmark.identity))", systemImage: "person.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Spacer()
-
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(store.isLoading)
-
-            Button {
-                editingBookmark = bookmark
-            } label: {
-                Image(systemName: "pencil")
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.borderless)
-            .help("Edit bookmark")
-
-            Button(role: .destructive) {
-                InteractionFeedback.cancel()
-                store.deleteBookmark(id: bookmark.id)
-            } label: {
-                Image(systemName: "trash")
-                    .foregroundStyle(.red.opacity(0.85))
-            }
-            .buttonStyle(.borderless)
-            .help("Delete bookmark")
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(Color.systemGray5, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .contextMenu {
-            Button {
-                Task { await store.connect(to: bookmark) }
-            } label: {
-                Label("Connect", systemImage: "arrow.right.circle")
-            }
-            Button {
-                editingBookmark = bookmark
-            } label: {
-                Label("Edit", systemImage: "pencil")
-            }
-            Divider()
-            Button(role: .destructive) {
-                store.deleteBookmark(id: bookmark.id)
-            } label: {
-                Label("Delete", systemImage: "trash")
-            }
         }
     }
 
@@ -304,7 +292,7 @@ public struct WelcomeView: View {
     private func saveQuickConnectAsBookmark() {
         let bookmark = makeQuickBookmark()
         store.addBookmark(bookmark)
-        store.showToast("Saved bookmark \"\(bookmark.name)\"", type: .success)
+        store.showToast("Saved \"\(bookmark.name)\" to Favourites", type: .success)
     }
 
     private func makeQuickBookmark() -> MumboServerBookmark {

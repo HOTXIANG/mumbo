@@ -1,7 +1,7 @@
 import MumboCore
 import SwiftUI
 
-/// Adaptive stateless split-view mirroring NeoMumble's macOS + iOS layout architecture.
+/// Adaptive stateless split-view preserved for compatibility & previews.
 public struct MumboRootView: View {
     public let serverInfo: MumboServerInfo?
     public let channels: [MumboChannel]
@@ -118,13 +118,14 @@ public struct MumboRootView: View {
     }
 }
 
-/// Stateful workspace switching between `WelcomeView` and the connected `NavigationSplitView`.
+/// NeoMumble-styled workspace switching between `WelcomeView` and the connected `NavigationSplitView`.
 public struct MumboWorkspaceView: View {
     @ObservedObject var store: MumboSessionStore
 
     @State private var selectedChannelID: String?
     @State private var parentForNewChannel: MumboChannel?
     @State private var channelPendingDelete: MumboChannel?
+    @State private var showingAudioSettings = false
 
     public init(store: MumboSessionStore) {
         self.store = store
@@ -135,8 +136,13 @@ public struct MumboWorkspaceView: View {
     }
 
     private var selectedChannel: MumboChannel? {
-        guard let id = selectedChannelID ?? store.activeChannelID else { return nil }
-        return store.channels.first(where: { $0.id == id })
+        if let id = selectedChannelID, let match = store.channels.first(where: { $0.id == id }) {
+            return match
+        }
+        if let activeID = store.activeChannelID, let match = store.channels.first(where: { $0.id == activeID }) {
+            return match
+        }
+        return store.channels.first(where: { $0.id == rootChannelID }) ?? store.channels.first
     }
 
     private var isPTTActive: Bool {
@@ -175,6 +181,9 @@ public struct MumboWorkspaceView: View {
             }
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.85), value: store.toast?.id)
+        .sheet(isPresented: $showingAudioSettings) {
+            AudioSettingsView(store: store)
+        }
         .sheet(item: $parentForNewChannel) { parent in
             ChannelEditSheet(parentChannel: parent) { parentID, name, description, position, maxUsers in
                 await store.createChannel(
@@ -232,6 +241,12 @@ public struct MumboWorkspaceView: View {
                     },
                     canDeleteChannel: { channel in
                         canDelete(channel)
+                    },
+                    onSetParticipantVolume: { id, volume in
+                        Task { await store.setParticipantVolume(id: id, volume: volume) }
+                    },
+                    onSetParticipantLocalMuted: { id, muted in
+                        Task { await store.setParticipantLocalMuted(id: id, muted: muted) }
                     }
                 )
                 Divider()
@@ -240,26 +255,36 @@ public struct MumboWorkspaceView: View {
             .navigationTitle(store.serverInfo?.name ?? "Mumbo")
             .toolbar {
                 ToolbarItemGroup(placement: .automatic) {
+                    macAudioToolbarButton(control: .deafen)
+                    macAudioToolbarButton(control: .mute)
+
+                    Button {
+                        showingAudioSettings = true
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
+                    .help("Audio Settings")
+
                     Button {
                         if let root = store.channels.first(where: { $0.id == rootChannelID }) ?? store.channels.first {
                             parentForNewChannel = root
                         }
                     } label: {
-                        Label("New Channel", systemImage: "plus")
+                        Image(systemName: "plus")
                     }
                     .help("Create a channel")
 
                     Button {
                         Task { await store.refreshChannelsAndPresence() }
                     } label: {
-                        Label("Refresh", systemImage: "arrow.clockwise")
+                        Image(systemName: "arrow.clockwise")
                     }
                     .help("Refresh channels and presence")
 
                     Button {
                         Task { await store.disconnectFromServer() }
                     } label: {
-                        Label("Disconnect", systemImage: "rectangle.portrait.and.arrow.right")
+                        Image(systemName: "rectangle.portrait.and.arrow.right")
                     }
                     .help("Disconnect from server")
                 }
@@ -267,6 +292,53 @@ public struct MumboWorkspaceView: View {
         } detail: {
             detailView
         }
+    }
+
+    private enum ToolbarAudioControl {
+        case deafen
+        case mute
+    }
+
+    private func macAudioToolbarButton(control: ToolbarAudioControl) -> some View {
+        let title: String = {
+            switch control {
+            case .deafen: return store.isDeafened ? "Undeafen" : "Deafen"
+            case .mute: return store.isMuted ? "Unmute" : "Mute"
+            }
+        }()
+
+        return Button {
+            InteractionFeedback.action()
+            Task {
+                switch control {
+                case .deafen: await store.toggleDeafen()
+                case .mute: await store.toggleMute()
+                }
+            }
+        } label: {
+            Group {
+                switch control {
+                case .deafen:
+                    Image(systemName: store.isDeafened ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(store.isDeafened ? Color.red : Color.primary)
+                case .mute:
+                    Image(systemName: store.isMuted ? "mic.slash.fill" : "mic.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(
+                            store.isDeafened
+                                ? Color.red
+                                : (store.isMuted ? Color.orange : Color.primary)
+                        )
+                }
+            }
+            .contentTransition(.symbolEffect(.replace))
+            .frame(width: 30, height: 24)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(title)
+        .help(title)
     }
 
     private var searchBar: some View {
@@ -292,108 +364,74 @@ public struct MumboWorkspaceView: View {
     }
 
     private var sidebarFooter: some View {
-        HStack(spacing: 8) {
-            Button {
-                InteractionFeedback.action()
-                Task { await store.toggleMute() }
-            } label: {
-                Image(systemName: store.isMuted ? "mic.slash.fill" : "mic.fill")
-                    .foregroundStyle(store.isMuted ? .red : .primary)
-            }
-            .buttonStyle(.bordered)
-            .help(store.isMuted ? "Unmute" : "Mute")
+        VStack(spacing: 6) {
+            if let activeChannel = store.activeChannel() {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 7, height: 7)
+                            Text("#\(activeChannel.name)")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        AudioBarView(level: store.localAudioLevel, lower: 0.08, upper: 0.25, height: 10)
+                    }
 
-            Button {
-                InteractionFeedback.action()
-                Task { await store.toggleDeafen() }
-            } label: {
-                Image(systemName: store.isDeafened ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                    .foregroundStyle(store.isDeafened ? .red : .primary)
-            }
-            .buttonStyle(.bordered)
-            .help(store.isDeafened ? "Undeafen" : "Deafen")
+                    if let ms = store.serverLatencyMs {
+                        Text("\(ms) ms")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
 
-            Spacer()
-
-            if let ms = store.serverLatencyMs {
-                Text("\(ms) ms")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-
-            if store.activeChannelID != nil {
-                Button {
-                    Task { await store.leaveChannel() }
-                } label: {
-                    Image(systemName: "phone.down.fill")
-                        .foregroundStyle(.white)
+                    Button {
+                        Task { await store.leaveChannel() }
+                    } label: {
+                        Image(systemName: "phone.down.fill")
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.plain)
+                    .modifier(RedGlassCapsuleModifier())
+                    .help("Leave voice channel")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .help("Leave voice channel")
+            } else {
+                HStack {
+                    Text("Not in a voice channel")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if let ms = store.serverLatencyMs {
+                        Text("\(ms) ms")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
         }
-        .padding(8)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
     }
 
     @ViewBuilder
     private var detailView: some View {
         if let channel = selectedChannel {
-            let participants = store.participantsByChannel[channel.id] ?? []
-            let isJoined = store.activeChannelID == channel.id
-
-            ScrollView {
-                VStack(spacing: 20) {
-                    VStack(spacing: 8) {
-                        Image(systemName: isJoined ? "waveform.circle.fill" : "waveform")
-                            .font(.system(size: 46))
-                            .foregroundStyle(isJoined ? .green : Color.accentColor)
-                        Text(channel.name)
-                            .font(.title2.weight(.semibold))
-                        if !channel.description.isEmpty {
-                            Text(channel.description)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                        }
-                        Text("Room: \(channel.roomName)")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                        MumboConnectionBadge(connectionState: isJoined ? store.connectionState : .disconnected)
+            let isJoined = (store.activeChannelID == channel.id)
+            VStack(spacing: 0) {
+                activeChannelVoiceBar(channel: channel, isJoined: isJoined)
+                Divider()
+                MessagesView(
+                    channel: channel,
+                    messages: store.chatMessages(for: channel.id),
+                    isJoined: isJoined,
+                    localIdentity: store.activeBookmark?.identity,
+                    onSendMessage: { text in
+                        await store.sendChatMessage(text)
                     }
-
-                    HStack(spacing: 12) {
-                        if isJoined {
-                            Button(role: .destructive) {
-                                Task { await store.leaveChannel() }
-                            } label: {
-                                Label("Leave Voice", systemImage: "phone.down.fill")
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.red)
-                        } else {
-                            Button {
-                                Task { await store.joinChannel(channel) }
-                            } label: {
-                                Label("Join Voice", systemImage: "phone.connection")
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(store.isLoading)
-                        }
-
-                        Button {
-                            parentForNewChannel = channel
-                        } label: {
-                            Label("New Sub-channel", systemImage: "plus.circle")
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    audioControlsCard
-                    participantsCard(participants)
-                }
-                .padding(24)
-                .frame(maxWidth: 640)
-                .frame(maxWidth: .infinity)
+                )
             }
             .background(Color.secondarySystemBackground)
         } else {
@@ -405,71 +443,85 @@ public struct MumboWorkspaceView: View {
         }
     }
 
-    private var audioControlsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("Transmit Mode", systemImage: "mic.badge.waveform")
-                .font(.headline)
-
-            Picker("Mode", selection: $store.transmitMode) {
-                Text("Voice Activity").tag(MumboTransmitMode.vad)
-                Text("Push to Talk").tag(MumboTransmitMode.ptt)
-            }
-            .pickerStyle(.segmented)
-
-            if store.transmitMode == .ptt {
-                Toggle("Show Floating PTT Button", isOn: $store.showPTTButton)
-                #if os(macOS)
-                Text("Hold Spacebar to transmit when connected to a voice channel.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                #endif
-            }
-        }
-        .padding(16)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-
-    private func participantsCard(_ participants: [MumboParticipant]) -> some View {
+    private func activeChannelVoiceBar(channel: MumboChannel, isJoined: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Participants", systemImage: "person.2.fill")
-                    .font(.headline)
-                Spacer()
-                Text("\(participants.count)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
+            HStack(spacing: 12) {
+                Image(systemName: "number")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(isJoined ? .green : Color.accentColor)
 
-            if participants.isEmpty {
-                Text("No one is currently in this channel.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(participants) { participant in
-                    HStack(spacing: 10) {
-                        Circle()
-                            .fill(participant.talkingState == .talking ? Color.green : Color.systemGray3)
-                            .frame(width: 10, height: 10)
-                        Text(participant.displayName)
-                            .font(.subheadline)
-                        Text("@\(participant.id)")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        if participant.isDeafened {
-                            Image(systemName: "speaker.slash.fill")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(channel.name)
+                        .font(.headline)
+                    HStack(spacing: 8) {
+                        MumboConnectionBadge(connectionState: isJoined ? store.connectionState : .disconnected)
+                        if !channel.description.isEmpty {
+                            Text("· \(channel.description)")
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
-                        } else if participant.isMuted {
-                            Image(systemName: "mic.slash.fill")
-                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
                     }
-                    .padding(.vertical, 4)
+                }
+
+                Spacer()
+
+                Button {
+                    showingAudioSettings = true
+                } label: {
+                    Label(selectedInputDeviceLabel, systemImage: "mic")
+                        .font(.caption)
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Open Audio Settings")
+
+                if isJoined {
+                    Button(role: .destructive) {
+                        Task { await store.leaveChannel() }
+                    } label: {
+                        Label("Leave", systemImage: "phone.down.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.small)
+                } else {
+                    Button {
+                        Task { await store.joinChannel(channel) }
+                    } label: {
+                        Label("Join Voice", systemImage: "phone.connection")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(store.isLoading)
+                }
+            }
+
+            if isJoined {
+                HStack(spacing: 10) {
+                    Image(systemName: store.isMuted ? "mic.slash.fill" : "mic.fill")
+                        .font(.caption)
+                        .foregroundStyle(store.isMuted ? .orange : .green)
+                    AudioBarView(level: store.localAudioLevel, lower: 0.08, upper: 0.25, height: 14)
+                    Text("\(Int((Double(store.localAudioLevel) * 100).rounded()))%")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, alignment: .trailing)
                 }
             }
         }
-        .padding(16)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(.regularMaterial)
+    }
+
+    private var selectedInputDeviceLabel: String {
+        if let id = store.selectedInputDeviceID,
+           let device = store.inputDevices.first(where: { $0.id == id }) {
+            return device.name
+        }
+        return "Audio"
     }
 
     private func canDelete(_ channel: MumboChannel) -> Bool {

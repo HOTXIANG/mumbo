@@ -39,7 +39,8 @@ let package = Package(
         ),
         .target(
             name: "MumboUI",
-            dependencies: ["MumboCore"]
+            dependencies: ["MumboCore"],
+            resources: [.process("Resources")]
         ),
         .target(
             name: "MumboLiveKit",
