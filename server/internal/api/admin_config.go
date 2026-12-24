@@ -1,0 +1,196 @@
+package api
+
+import (
+	"net/http"
+	"net/url"
+	"strings"
+)
+
+type adminStringField struct {
+	Value  string `json:"value"`
+	Source string `json:"source"`
+}
+
+type adminIntField struct {
+	Value  int64  `json:"value"`
+	Source string `json:"source"`
+}
+
+type adminBoolField struct {
+	Value  bool   `json:"value"`
+	Source string `json:"source"`
+}
+
+type adminStringsField struct {
+	Value  []string `json:"value"`
+	Source string   `json:"source"`
+}
+
+type adminSecretField struct {
+	Configured bool   `json:"configured"`
+	Redacted   bool   `json:"redacted"`
+	Source     string `json:"source"`
+	Masked     string `json:"masked,omitempty"`
+}
+
+type adminConfigResponse struct {
+	ServerName               adminStringField  `json:"server_name"`
+	ServerVersion            adminStringField  `json:"server_version"`
+	ProtocolVersion          adminStringField  `json:"protocol_version"`
+	ListenAddr               adminStringField  `json:"listen_addr"`
+	DataPath                 adminStringField  `json:"data_path"`
+	TokenTTLSeconds          adminIntField     `json:"token_ttl_seconds"`
+	ShutdownTimeoutSeconds   adminIntField     `json:"shutdown_timeout_seconds"`
+	LiveKitURL               adminStringField  `json:"livekit_url"`
+	LiveKitAPIKey            adminSecretField  `json:"livekit_api_key"`
+	LiveKitAPISecret         adminSecretField  `json:"livekit_api_secret"`
+	LiveKitRPCTimeoutSeconds adminIntField     `json:"livekit_rpc_timeout_seconds"`
+	LiveKitRPCMaxAttempts    adminIntField     `json:"livekit_rpc_max_attempts"`
+	LiveKitRPCRetryBaseMS    adminIntField     `json:"livekit_rpc_retry_base_ms"`
+	LiveKitRPCRetryMaxMS     adminIntField     `json:"livekit_rpc_retry_max_ms"`
+	MCPEnabled               adminBoolField    `json:"mcp_enabled"`
+	MCPPath                  adminStringField  `json:"mcp_path"`
+	MCPAllowDebugTools       adminBoolField    `json:"mcp_allow_debug_tools"`
+	MCPAuthToken             adminSecretField  `json:"mcp_auth_token"`
+	AdminEnabled             adminBoolField    `json:"admin_enabled"`
+	AdminListenAddr          adminStringField  `json:"admin_listen_addr"`
+	AdminCookieSecure        adminBoolField    `json:"admin_cookie_secure"`
+	AdminBootstrapToken      adminSecretField  `json:"admin_bootstrap_token"`
+	TrustedProxies           adminStringsField `json:"trusted_proxies"`
+}
+
+func (s *Server) handleAdminConfig(w http.ResponseWriter, _ *http.Request) {
+	cfg := s.cfg
+
+	proxies := make([]string, 0, len(cfg.TrustedProxies))
+	for _, p := range cfg.TrustedProxies {
+		proxies = append(proxies, p.Masked().String())
+	}
+
+	bootstrapSource := cfg.FieldSource("MUMBO_ADMIN_BOOTSTRAP_TOKEN")
+	if strings.TrimSpace(cfg.AdminBootstrapTokenFile) != "" {
+		bootstrapSource = cfg.FieldSource("MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE")
+	}
+
+	writeJSON(w, http.StatusOK, adminConfigResponse{
+		ServerName: adminStringField{
+			Value:  cfg.ServerName,
+			Source: cfg.FieldSource("MUMBO_SERVER_NAME"),
+		},
+		ServerVersion: adminStringField{
+			Value:  cfg.ServerVersion,
+			Source: cfg.FieldSource("MUMBO_SERVER_VERSION"),
+		},
+		ProtocolVersion: adminStringField{
+			Value:  cfg.ProtocolVersion,
+			Source: "default",
+		},
+		ListenAddr: adminStringField{
+			Value:  cfg.ListenAddr,
+			Source: cfg.FieldSource("MUMBO_LISTEN_ADDR"),
+		},
+		DataPath: adminStringField{
+			Value:  cfg.DataPath,
+			Source: cfg.FieldSource("MUMBO_DATA_PATH"),
+		},
+		TokenTTLSeconds: adminIntField{
+			Value:  int64(cfg.TokenTTL.Seconds()),
+			Source: cfg.FieldSource("MUMBO_TOKEN_TTL"),
+		},
+		ShutdownTimeoutSeconds: adminIntField{
+			Value:  int64(cfg.ShutdownTimeout.Seconds()),
+			Source: cfg.FieldSource("MUMBO_SHUTDOWN_TIMEOUT"),
+		},
+		LiveKitURL: adminStringField{
+			Value:  redactURLCredentials(cfg.LiveKitURL),
+			Source: cfg.FieldSource("LIVEKIT_URL"),
+		},
+		LiveKitAPIKey: adminSecretField{
+			Configured: strings.TrimSpace(cfg.LiveKitAPIKey) != "",
+			Redacted:   true,
+			Source:     cfg.FieldSource("LIVEKIT_API_KEY"),
+			Masked:     maskIdentifier(cfg.LiveKitAPIKey),
+		},
+		LiveKitAPISecret: adminSecretField{
+			Configured: strings.TrimSpace(cfg.LiveKitAPISecret) != "",
+			Redacted:   true,
+			Source:     cfg.FieldSource("LIVEKIT_API_SECRET"),
+		},
+		LiveKitRPCTimeoutSeconds: adminIntField{
+			Value:  int64(cfg.LiveKitRPCTimeout.Seconds()),
+			Source: cfg.FieldSource("LIVEKIT_RPC_TIMEOUT"),
+		},
+		LiveKitRPCMaxAttempts: adminIntField{
+			Value:  int64(cfg.LiveKitRPCMaxAttempts),
+			Source: cfg.FieldSource("LIVEKIT_RPC_MAX_ATTEMPTS"),
+		},
+		LiveKitRPCRetryBaseMS: adminIntField{
+			Value:  cfg.LiveKitRPCRetryBaseDelay.Milliseconds(),
+			Source: cfg.FieldSource("LIVEKIT_RPC_RETRY_BASE_DELAY"),
+		},
+		LiveKitRPCRetryMaxMS: adminIntField{
+			Value:  cfg.LiveKitRPCRetryMaxDelay.Milliseconds(),
+			Source: cfg.FieldSource("LIVEKIT_RPC_RETRY_MAX_DELAY"),
+		},
+		MCPEnabled: adminBoolField{
+			Value:  cfg.MCPEnabled,
+			Source: cfg.FieldSource("MUMBO_MCP_ENABLED"),
+		},
+		MCPPath: adminStringField{
+			Value:  cfg.MCPPath,
+			Source: cfg.FieldSource("MUMBO_MCP_PATH"),
+		},
+		MCPAllowDebugTools: adminBoolField{
+			Value:  cfg.MCPAllowDebugTools,
+			Source: cfg.FieldSource("MUMBO_MCP_DEBUG_TOOLS"),
+		},
+		MCPAuthToken: adminSecretField{
+			Configured: strings.TrimSpace(cfg.MCPAuthToken) != "",
+			Redacted:   true,
+			Source:     cfg.FieldSource("MUMBO_MCP_AUTH_TOKEN"),
+		},
+		AdminEnabled: adminBoolField{
+			Value:  cfg.AdminEnabled,
+			Source: cfg.FieldSource("MUMBO_ADMIN_ENABLED"),
+		},
+		AdminListenAddr: adminStringField{
+			Value:  cfg.AdminListenAddr,
+			Source: cfg.FieldSource("MUMBO_ADMIN_LISTEN_ADDR"),
+		},
+		AdminCookieSecure: adminBoolField{
+			Value:  cfg.AdminCookieSecure,
+			Source: cfg.FieldSource("MUMBO_ADMIN_COOKIE_SECURE"),
+		},
+		AdminBootstrapToken: adminSecretField{
+			Configured: strings.TrimSpace(cfg.AdminBootstrapToken) != "",
+			Redacted:   true,
+			Source:     bootstrapSource,
+		},
+		TrustedProxies: adminStringsField{
+			Value:  proxies,
+			Source: cfg.FieldSource("MUMBO_TRUSTED_PROXIES"),
+		},
+	})
+}
+
+func maskIdentifier(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if len(raw) <= 3 {
+		return "***"
+	}
+	return raw[:3] + "***"
+}
+
+func redactURLCredentials(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	if u.User != nil {
+		u.User = nil
+	}
+	return u.String()
+}

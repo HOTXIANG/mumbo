@@ -29,6 +29,8 @@ tags:
     description: Inbound LiveKit webhook events
   - name: mcp
     description: AI-native Model Context Protocol (MCP) Streamable HTTP endpoint
+  - name: admin
+    description: Fail-closed operator authentication and redacted runtime configuration API
 
 paths:
   /healthz:
@@ -382,7 +384,184 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/admin/auth/login:
+    post:
+      tags: [admin]
+      operationId: adminLogin
+      summary: Authenticate an operator session
+      description: |
+        Validates the configured bootstrap token in constant time (subject to per-IP
+        rate limiting and Origin checks) and issues an opaque `HttpOnly`,
+        `SameSite=Strict` session cookie (`mumbo_admin_session`) plus a CSRF token.
+        Disabled (`404`) unless `MUMBO_ADMIN_ENABLED=true` and a non-empty bootstrap
+        token is configured.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminLoginRequest"
+      responses:
+        "200":
+          description: Session created
+          headers:
+            Set-Cookie:
+              description: Opaque `mumbo_admin_session` cookie (`Path=/` on dedicated listener, `Path=/api/v1/admin` on shared mount)
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminSessionResponse"
+        "400":
+          description: Invalid JSON request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Invalid admin credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Disallowed Origin header
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Admin endpoints disabled (fail-closed)
+        "429":
+          description: Per-IP login rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying login
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/auth/logout:
+    post:
+      tags: [admin]
+      operationId: adminLogout
+      summary: Terminate the current operator session
+      description: |
+        Deletes the server-side session and expires the `mumbo_admin_session` cookie.
+        Cookie-authenticated requests require a matching `X-CSRF-Token` header and
+        allowed `Origin`. Bearer-authenticated requests bypass CSRF validation.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: X-CSRF-Token
+          in: header
+          required: false
+          description: Required for cookie-authenticated logout requests
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Session terminated
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Disallowed Origin, missing/invalid X-CSRF-Token, or insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Admin endpoints disabled (fail-closed)
+
+  /api/v1/admin/auth/me:
+    get:
+      tags: [admin]
+      operationId: getAdminSession
+      summary: Inspect current authenticated operator principal
+      description: Requires `viewer` role or higher.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      responses:
+        "200":
+          description: Authenticated operator session metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminSessionResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Admin endpoints disabled (fail-closed)
+
+  /api/v1/admin/config:
+    get:
+      tags: [admin]
+      operationId: getAdminConfig
+      summary: Get redacted effective runtime configuration
+      description: |
+        Requires `viewer` role or higher. Returns an allowlisted snapshot of effective
+        configuration values with source metadata (`default`, `env`, or `file`). All
+        secret values are strictly redacted and never returned.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      responses:
+        "200":
+          description: Redacted effective runtime configuration
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminConfigResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Admin endpoints disabled (fail-closed)
+
 components:
+  securitySchemes:
+    adminSessionCookie:
+      type: apiKey
+      in: cookie
+      name: mumbo_admin_session
+    adminBearerAuth:
+      type: http
+      scheme: bearer
+
   schemas:
     HealthResponse:
       type: object
@@ -660,3 +839,170 @@ components:
         result: {}
         error:
           $ref: "#/components/schemas/JsonRpcError"
+
+    AdminLoginRequest:
+      type: object
+      additionalProperties: false
+      required: [token]
+      properties:
+        token:
+          type: string
+          minLength: 1
+          description: Configured bootstrap token (MUMBO_ADMIN_BOOTSTRAP_TOKEN or file contents)
+
+    AdminSessionResponse:
+      type: object
+      additionalProperties: false
+      required: [subject, role, auth_method]
+      properties:
+        subject:
+          type: string
+        role:
+          type: string
+          enum: [viewer, moderator, admin]
+        auth_method:
+          type: string
+          enum: [session, bearer]
+        csrf_token:
+          type: string
+          description: Required in X-CSRF-Token on mutating cookie-authenticated requests
+        expires_at:
+          type: string
+          format: date-time
+
+    AdminConfigSource:
+      type: string
+      enum: [default, env, file]
+
+    AdminStringField:
+      type: object
+      additionalProperties: false
+      required: [value, source]
+      properties:
+        value:
+          type: string
+        source:
+          $ref: "#/components/schemas/AdminConfigSource"
+
+    AdminIntField:
+      type: object
+      additionalProperties: false
+      required: [value, source]
+      properties:
+        value:
+          type: integer
+        source:
+          $ref: "#/components/schemas/AdminConfigSource"
+
+    AdminBoolField:
+      type: object
+      additionalProperties: false
+      required: [value, source]
+      properties:
+        value:
+          type: boolean
+        source:
+          $ref: "#/components/schemas/AdminConfigSource"
+
+    AdminStringsField:
+      type: object
+      additionalProperties: false
+      required: [value, source]
+      properties:
+        value:
+          type: array
+          items:
+            type: string
+        source:
+          $ref: "#/components/schemas/AdminConfigSource"
+
+    AdminSecretField:
+      type: object
+      additionalProperties: false
+      required: [configured, redacted, source]
+      properties:
+        configured:
+          type: boolean
+        redacted:
+          type: boolean
+          const: true
+        source:
+          $ref: "#/components/schemas/AdminConfigSource"
+        masked:
+          type: string
+          description: Masked non-secret identifier prefix (for example `dev***`), never populated for secrets or tokens
+
+    AdminConfigResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - server_name
+        - server_version
+        - protocol_version
+        - listen_addr
+        - data_path
+        - token_ttl_seconds
+        - shutdown_timeout_seconds
+        - livekit_url
+        - livekit_api_key
+        - livekit_api_secret
+        - livekit_rpc_timeout_seconds
+        - livekit_rpc_max_attempts
+        - livekit_rpc_retry_base_ms
+        - livekit_rpc_retry_max_ms
+        - mcp_enabled
+        - mcp_path
+        - mcp_allow_debug_tools
+        - mcp_auth_token
+        - admin_enabled
+        - admin_listen_addr
+        - admin_cookie_secure
+        - admin_bootstrap_token
+        - trusted_proxies
+      properties:
+        server_name:
+          $ref: "#/components/schemas/AdminStringField"
+        server_version:
+          $ref: "#/components/schemas/AdminStringField"
+        protocol_version:
+          $ref: "#/components/schemas/AdminStringField"
+        listen_addr:
+          $ref: "#/components/schemas/AdminStringField"
+        data_path:
+          $ref: "#/components/schemas/AdminStringField"
+        token_ttl_seconds:
+          $ref: "#/components/schemas/AdminIntField"
+        shutdown_timeout_seconds:
+          $ref: "#/components/schemas/AdminIntField"
+        livekit_url:
+          $ref: "#/components/schemas/AdminStringField"
+        livekit_api_key:
+          $ref: "#/components/schemas/AdminSecretField"
+        livekit_api_secret:
+          $ref: "#/components/schemas/AdminSecretField"
+        livekit_rpc_timeout_seconds:
+          $ref: "#/components/schemas/AdminIntField"
+        livekit_rpc_max_attempts:
+          $ref: "#/components/schemas/AdminIntField"
+        livekit_rpc_retry_base_ms:
+          $ref: "#/components/schemas/AdminIntField"
+        livekit_rpc_retry_max_ms:
+          $ref: "#/components/schemas/AdminIntField"
+        mcp_enabled:
+          $ref: "#/components/schemas/AdminBoolField"
+        mcp_path:
+          $ref: "#/components/schemas/AdminStringField"
+        mcp_allow_debug_tools:
+          $ref: "#/components/schemas/AdminBoolField"
+        mcp_auth_token:
+          $ref: "#/components/schemas/AdminSecretField"
+        admin_enabled:
+          $ref: "#/components/schemas/AdminBoolField"
+        admin_listen_addr:
+          $ref: "#/components/schemas/AdminStringField"
+        admin_cookie_secure:
+          $ref: "#/components/schemas/AdminBoolField"
+        admin_bootstrap_token:
+          $ref: "#/components/schemas/AdminSecretField"
+        trusted_proxies:
+          $ref: "#/components/schemas/AdminStringsField"

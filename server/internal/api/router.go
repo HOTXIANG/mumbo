@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
 	"github.com/HOTXIANG/mumbo/server/internal/events"
@@ -29,20 +30,39 @@ const (
 
 // Server wires HTTP routes for the Mumbo control plane API.
 type Server struct {
-	cfg         config.Config
-	channels    *channel.Store
-	minter      livekit.TokenMinter
-	webhooks    livekit.WebhookVerifier
-	rooms       livekit.RoomManager
-	presence    *presence.Tracker
-	eventLog    *events.Log
-	mcpPresence *events.PresenceStore
-	mcpServer   *mcp.Server
-	logger      *slog.Logger
+	cfg               config.Config
+	channels          *channel.Store
+	minter            livekit.TokenMinter
+	webhooks          livekit.WebhookVerifier
+	rooms             livekit.RoomManager
+	presence          *presence.Tracker
+	eventLog          *events.Log
+	mcpPresence       *events.PresenceStore
+	mcpServer         *mcp.Server
+	admin             *adminauth.Service
+	sharedAdminRoutes bool
+	logger            *slog.Logger
 }
 
 // Option configures optional dependencies on Server.
 type Option func(*Server)
+
+// WithAdminService wires a custom adminauth.Service (for example, backed by a
+// non-memory SessionStore or custom rate limiter).
+func WithAdminService(svc *adminauth.Service) Option {
+	return func(s *Server) {
+		s.admin = svc
+	}
+}
+
+// WithSharedAdminRoutes controls whether /api/v1/admin/* routes are mounted on
+// the main HTTP handler when admin is configured. Disable this when serving
+// admin endpoints on a dedicated MUMBO_ADMIN_LISTEN_ADDR listener.
+func WithSharedAdminRoutes(enabled bool) Option {
+	return func(s *Server) {
+		s.sharedAdminRoutes = enabled
+	}
+}
 
 // WithRoomManager wires a LiveKit RoomManager for best-effort room lifecycle calls.
 func WithRoomManager(rm livekit.RoomManager) Option {
@@ -122,11 +142,12 @@ func NewHandlerWithOptions(
 	}
 
 	s := &Server{
-		cfg:      cfg,
-		channels: channels,
-		minter:   minter,
-		webhooks: webhooks,
-		logger:   logger,
+		cfg:               cfg,
+		channels:          channels,
+		minter:            minter,
+		webhooks:          webhooks,
+		sharedAdminRoutes: true,
+		logger:            logger,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -161,6 +182,56 @@ func NewHandlerWithOptions(
 		mux.Handle("DELETE "+mcpPath, mcpHTTP)
 	}
 
+	if s.sharedAdminRoutes && cfg.AdminReady() {
+		if s.admin == nil {
+			svc, err := adminauth.NewService(adminauth.Options{
+				BootstrapToken: cfg.AdminBootstrapToken,
+				TrustedProxies: cfg.TrustedProxies,
+				CookiePath:     adminauth.SharedCookiePath,
+				CookieSecure:   cfg.AdminCookieSecure,
+			})
+			if err == nil {
+				s.admin = svc
+			} else {
+				s.logger.Warn("admin routes disabled due to invalid admin auth configuration")
+			}
+		}
+		s.registerAdminRoutes(mux)
+	}
+
+	return s.loggingMiddleware(mux)
+}
+
+// NewAdminHandler constructs a dedicated HTTP handler serving only /api/v1/admin/*
+// routes (intended for MUMBO_ADMIN_LISTEN_ADDR). It returns nil when admin is not
+// explicitly enabled with a non-empty bootstrap token.
+func NewAdminHandler(cfg config.Config, svc *adminauth.Service, logger *slog.Logger) http.Handler {
+	if !cfg.AdminReady() {
+		return nil
+	}
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if svc == nil {
+		var err error
+		svc, err = adminauth.NewService(adminauth.Options{
+			BootstrapToken: cfg.AdminBootstrapToken,
+			TrustedProxies: cfg.TrustedProxies,
+			CookiePath:     adminauth.DefaultCookiePath,
+			CookieSecure:   cfg.AdminCookieSecure,
+		})
+		if err != nil {
+			logger.Warn("admin listener disabled due to invalid admin auth configuration")
+			return nil
+		}
+	}
+	s := &Server{
+		cfg:    cfg,
+		admin:  svc,
+		logger: logger,
+	}
+	mux := http.NewServeMux()
+	s.registerAdminRoutes(mux)
 	return s.loggingMiddleware(mux)
 }
 
@@ -459,7 +530,11 @@ func (s *Server) resolveChannelID(roomName string) string {
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	return decodeJSONLimit(w, r, dst, maxJSONBodyBytes)
+}
+
+func decodeJSONLimit(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {

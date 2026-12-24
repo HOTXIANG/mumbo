@@ -9,12 +9,14 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/livekit/protocol/auth"
 
+	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
@@ -558,5 +560,293 @@ func TestMCPEndpointAndWebhookPresenceIntegration(t *testing.T) {
 	}
 	if !bytes.Contains(rec.Body.Bytes(), []byte("alice")) || !bytes.Contains(rec.Body.Bytes(), []byte("mumbo-root")) {
 		t.Fatalf("expected alice in mumbo-root via MCP list_presence, got %s", rec.Body.String())
+	}
+}
+
+func TestAdminRoutesDisabledByDefaultFailClosed(t *testing.T) {
+	h := newTestHandler(t)
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/v1/admin/auth/login"},
+		{http.MethodPost, "/api/v1/admin/auth/logout"},
+		{http.MethodGet, "/api/v1/admin/auth/me"},
+		{http.MethodGet, "/api/v1/admin/config"},
+	} {
+		rec := doJSON(t, h, tc.method, tc.path, nil)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%s %s with default config: got %d, want 404", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// AdminEnabled=true without bootstrap token must remain fail-closed (404).
+	cfg := config.Config{
+		ListenAddr:       ":0",
+		LiveKitURL:       "ws://localhost:7880",
+		LiveKitAPIKey:    testAPIKey,
+		LiveKitAPISecret: testAPISecret,
+		ServerName:       "Mumbo Test",
+		ServerVersion:    "0.1.0",
+		ProtocolVersion:  "1",
+		TokenTTL:         time.Hour,
+		ShutdownTimeout:  5 * time.Second,
+		AdminEnabled:     true,
+		AdminListenAddr:  config.DefaultAdminListenAddr,
+	}
+	store := channel.NewStore()
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatalf("NewMinter: %v", err)
+	}
+	hNoToken := NewHandler(cfg, store, minter, minter, nil)
+	if rec := doJSON(t, hNoToken, http.MethodGet, "/api/v1/admin/config", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("admin enabled without token: got %d, want 404", rec.Code)
+	}
+	if adminHandler := NewAdminHandler(cfg, nil, nil); adminHandler != nil {
+		t.Fatal("expected NewAdminHandler to return nil without bootstrap token")
+	}
+}
+
+func TestAdminAuthLifecycleConfigRedactionAndDedicatedHandler(t *testing.T) {
+	const (
+		bootstrapSecret = "admin-bootstrap-super-secret-value"
+		mcpSecret       = "mcp-auth-super-secret-value"
+	)
+	cfg := config.Config{
+		ListenAddr:          ":0",
+		LiveKitURL:          "ws://user:pass@localhost:7880",
+		LiveKitAPIKey:       testAPIKey,
+		LiveKitAPISecret:    testAPISecret,
+		ServerName:          "Mumbo Admin Test",
+		ServerVersion:       "0.1.0",
+		ProtocolVersion:     "1",
+		TokenTTL:            time.Hour,
+		ShutdownTimeout:     5 * time.Second,
+		MCPEnabled:          true,
+		MCPPath:             "/mcp",
+		MCPAuthToken:        mcpSecret,
+		AdminEnabled:        true,
+		AdminListenAddr:     config.DefaultAdminListenAddr,
+		AdminBootstrapToken: bootstrapSecret,
+		AdminCookieSecure:   true,
+		TrustedProxies:      []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
+	}
+	store := channel.NewStore()
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatalf("NewMinter: %v", err)
+	}
+	sharedHandler := NewHandler(cfg, store, minter, minter, nil)
+
+	// Unauthenticated /me and /config -> 401.
+	for _, path := range []string{"/api/v1/admin/auth/me", "/api/v1/admin/config"} {
+		rec := doJSON(t, sharedHandler, http.MethodGet, path, nil)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated GET %s: got %d, want 401", path, rec.Code)
+		}
+	}
+
+	// Disallowed Origin on login -> 403.
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/auth/login", strings.NewReader(`{"token":"`+bootstrapSecret+`"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://evil.example.com")
+	rec := httptest.NewRecorder()
+	sharedHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("disallowed Origin login: got %d, want 403", rec.Code)
+	}
+
+	// Wrong token on login -> 401.
+	rec = doJSON(t, sharedHandler, http.MethodPost, "/api/v1/admin/auth/login", map[string]string{"token": "wrong"})
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong token login: got %d, want 401", rec.Code)
+	}
+
+	// Valid login issues HttpOnly, SameSite=Strict, Secure, Path=/api/v1/admin cookie.
+	rec = doJSON(t, sharedHandler, http.MethodPost, "/api/v1/admin/auth/login", map[string]string{"token": bootstrapSecret})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid login: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store, got %q", rec.Header().Get("Cache-Control"))
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("expected 1 cookie, got %d", len(cookies))
+	}
+	c := cookies[0]
+	if c.Name != adminauth.SessionCookieName || !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteStrictMode || c.Path != adminauth.SharedCookiePath {
+		t.Fatalf("unexpected cookie attributes: %+v", c)
+	}
+	var loginResp adminSessionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &loginResp); err != nil {
+		t.Fatalf("decode login response: %v", err)
+	}
+	if loginResp.Role != "admin" || loginResp.AuthMethod != "session" || loginResp.CSRFToken == "" {
+		t.Fatalf("unexpected login response: %+v", loginResp)
+	}
+	if strings.Contains(rec.Body.String(), bootstrapSecret) || strings.Contains(rec.Body.String(), c.Value) {
+		t.Fatal("login response leaked bootstrap token or raw session id")
+	}
+
+	// GET /me with session cookie succeeds.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/admin/auth/me", nil)
+	req.AddCookie(c)
+	rec = httptest.NewRecorder()
+	sharedHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /me with cookie: got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// GET /config with session cookie redacts all secrets and strips URL credentials.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/admin/config", nil)
+	req.AddCookie(c)
+	rec = httptest.NewRecorder()
+	sharedHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /config with cookie: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	bodyStr := rec.Body.String()
+	for _, secret := range []string{testAPISecret, mcpSecret, bootstrapSecret, c.Value, "user:pass@"} {
+		if strings.Contains(bodyStr, secret) {
+			t.Fatalf("GET /config leaked secret %q in response: %s", secret, bodyStr)
+		}
+	}
+	var cfgResp adminConfigResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &cfgResp); err != nil {
+		t.Fatalf("decode config response: %v", err)
+	}
+	if !cfgResp.LiveKitAPIKey.Configured || !cfgResp.LiveKitAPIKey.Redacted || cfgResp.LiveKitAPIKey.Masked != "dev***" {
+		t.Fatalf("unexpected masked livekit_api_key: %+v", cfgResp.LiveKitAPIKey)
+	}
+	if !cfgResp.LiveKitAPISecret.Configured || !cfgResp.LiveKitAPISecret.Redacted {
+		t.Fatalf("unexpected livekit_api_secret: %+v", cfgResp.LiveKitAPISecret)
+	}
+	if !cfgResp.MCPAuthToken.Configured || !cfgResp.MCPAuthToken.Redacted {
+		t.Fatalf("unexpected mcp_auth_token: %+v", cfgResp.MCPAuthToken)
+	}
+	if !cfgResp.AdminBootstrapToken.Configured || !cfgResp.AdminBootstrapToken.Redacted {
+		t.Fatalf("unexpected admin_bootstrap_token: %+v", cfgResp.AdminBootstrapToken)
+	}
+	if cfgResp.LiveKitURL.Value != "ws://localhost:7880" {
+		t.Fatalf("expected sanitized livekit_url, got %q", cfgResp.LiveKitURL.Value)
+	}
+	if len(cfgResp.TrustedProxies.Value) != 1 || cfgResp.TrustedProxies.Value[0] != "10.0.0.0/8" {
+		t.Fatalf("unexpected trusted_proxies: %+v", cfgResp.TrustedProxies)
+	}
+
+	// Logout without CSRF token rejected with 403.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/admin/auth/logout", nil)
+	req.AddCookie(c)
+	rec = httptest.NewRecorder()
+	sharedHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("logout without CSRF: got %d, want 403", rec.Code)
+	}
+
+	// Logout with CSRF token succeeds (204) and invalidates session.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/admin/auth/logout", nil)
+	req.AddCookie(c)
+	req.Header.Set(adminauth.CSRFHeaderName, loginResp.CSRFToken)
+	rec = httptest.NewRecorder()
+	sharedHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("logout with CSRF: got %d, want 204", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/admin/auth/me", nil)
+	req.AddCookie(c)
+	rec = httptest.NewRecorder()
+	sharedHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /me after logout: got %d, want 401", rec.Code)
+	}
+
+	// Bearer token works on /me and /config and bypasses CSRF on /logout.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/admin/auth/me", nil)
+	req.Header.Set("Authorization", "Bearer "+bootstrapSecret)
+	rec = httptest.NewRecorder()
+	sharedHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /me with bearer: got %d, want 200", rec.Code)
+	}
+	var bearerMe adminSessionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &bearerMe); err != nil {
+		t.Fatalf("decode bearer me: %v", err)
+	}
+	if bearerMe.AuthMethod != "bearer" || bearerMe.CSRFToken != "" {
+		t.Fatalf("unexpected bearer /me response: %+v", bearerMe)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/admin/auth/logout", nil)
+	req.Header.Set("Authorization", "Bearer "+bootstrapSecret)
+	rec = httptest.NewRecorder()
+	sharedHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("POST /logout with bearer: got %d, want 204", rec.Code)
+	}
+
+	// Dedicated admin listener handler sets cookie Path=/ and isolates public handler when disabled.
+	dedicatedHandler := NewAdminHandler(cfg, nil, nil)
+	if dedicatedHandler == nil {
+		t.Fatal("expected non-nil dedicated admin handler")
+	}
+	rec = doJSON(t, dedicatedHandler, http.MethodPost, "/api/v1/admin/auth/login", map[string]string{"token": bootstrapSecret})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dedicated login: got %d", rec.Code)
+	}
+	if gotPath := rec.Result().Cookies()[0].Path; gotPath != adminauth.DefaultCookiePath {
+		t.Fatalf("dedicated cookie path: got %q, want %q", gotPath, adminauth.DefaultCookiePath)
+	}
+
+	// Main handler with WithSharedAdminRoutes(false) keeps /api/v1/admin/* unmounted.
+	publicOnly := NewHandlerWithOptions(cfg, store, minter, minter, nil, WithSharedAdminRoutes(false))
+	if rec := doJSON(t, publicOnly, http.MethodGet, "/api/v1/admin/config", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("public-only handler should return 404 for admin config, got %d", rec.Code)
+	}
+}
+
+func TestAdminLoginRateLimitReturns429(t *testing.T) {
+	cfg := config.Config{
+		ListenAddr:          ":0",
+		LiveKitURL:          "ws://localhost:7880",
+		LiveKitAPIKey:       testAPIKey,
+		LiveKitAPISecret:    testAPISecret,
+		ServerName:          "Mumbo Test",
+		ServerVersion:       "0.1.0",
+		ProtocolVersion:     "1",
+		TokenTTL:            time.Hour,
+		ShutdownTimeout:     5 * time.Second,
+		AdminEnabled:        true,
+		AdminBootstrapToken: "bootstrap-secret",
+	}
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	svc, err := adminauth.NewService(adminauth.Options{
+		BootstrapToken: cfg.AdminBootstrapToken,
+		Limiter:        adminauth.NewLoginRateLimiter(2, time.Minute, func() time.Time { return now }),
+		CookiePath:     adminauth.SharedCookiePath,
+		Clock:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	store := channel.NewStore()
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatalf("NewMinter: %v", err)
+	}
+	h := NewHandlerWithOptions(cfg, store, minter, minter, nil, WithAdminService(svc))
+
+	for i := 0; i < 2; i++ {
+		rec := doJSON(t, h, http.MethodPost, "/api/v1/admin/auth/login", map[string]string{"token": "bad"})
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: got %d, want 401", i+1, rec.Code)
+		}
+	}
+	rec := doJSON(t, h, http.MethodPost, "/api/v1/admin/auth/login", map[string]string{"token": "bad"})
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("attempt 3: got %d, want 429", rec.Code)
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatal("expected Retry-After header on 429 response")
 	}
 }
