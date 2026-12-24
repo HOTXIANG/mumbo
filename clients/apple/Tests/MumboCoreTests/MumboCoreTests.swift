@@ -856,7 +856,7 @@ final class MumboCoreTests: XCTestCase {
         prefs1.pttHotkeyCode = MumboPTTHotkeyOption.leftShift.rawValue
         prefs1.vadLowerThreshold = 0.2
         prefs1.vadUpperThreshold = 0.1 // clamped up to >= lower
-        prefs1.pluginHostBufferFrames = 50 // clamped up to >= 128
+        prefs1.pluginHostBufferFrames = 50 // snapped up to lowest unified tier 64
         prefs1.voiceProcessingEnabled = false
         prefs1.showPTTButton = true
         prefs1.transmitMode = .ptt
@@ -866,7 +866,7 @@ final class MumboCoreTests: XCTestCase {
         XCTAssertEqual(prefs2.pttHotkeyCode, MumboPTTHotkeyOption.leftShift.rawValue)
         XCTAssertEqual(prefs2.vadLowerThreshold, 0.2, accuracy: 0.001)
         XCTAssertGreaterThanOrEqual(prefs2.vadUpperThreshold, prefs2.vadLowerThreshold)
-        XCTAssertEqual(prefs2.pluginHostBufferFrames, 128)
+        XCTAssertEqual(prefs2.pluginHostBufferFrames, 64)
         XCTAssertFalse(prefs2.voiceProcessingEnabled)
         XCTAssertTrue(prefs2.showPTTButton)
         XCTAssertEqual(prefs2.transmitMode, .ptt)

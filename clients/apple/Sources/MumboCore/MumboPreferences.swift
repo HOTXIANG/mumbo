@@ -52,6 +52,13 @@ public enum MumboColorSchemeOption: String, CaseIterable, Identifiable, Codable,
 @MainActor
 public final class MumboPreferencesStore: ObservableObject {
     nonisolated public static let defaultParticipantAudioStorageKey = "mumbo.prefs.participantAudio.v1"
+    /// Locked audio pipeline sample rate (`#28-D2=A`).
+    nonisolated public static let lockedSampleRateHz: Int = 48_000
+    /// Unified 48 kHz buffer size tiers (`#28-D2=A`).
+    nonisolated public static let supportedBufferFrameTiers: [Int] = [64, 128, 256, 480, 512, 1024, 2048]
+    nonisolated public static let globalOutputVolumeRange: ClosedRange<Double> = 0.0...2.0
+    nonisolated public static let globalOutputVolumeDefault: Double = 1.0
+    nonisolated public static let globalOutputVolumeDetentTolerance: Double = ParticipantAudioPreference.unitySnapTolerance
     nonisolated public static let defaultChannelDisplayStorageKey = "mumbo.prefs.channelDisplay.v1"
 
     private enum Keys {
@@ -70,6 +77,8 @@ public final class MumboPreferencesStore: ObservableObject {
         static let transmitMode = "mumbo.prefs.transmitMode"
         static let prioritySpeakerDuckingEnabled = "mumbo.prefs.prioritySpeakerDuckingEnabled"
         static let prioritySpeakerDuckFactor = "mumbo.prefs.prioritySpeakerDuckFactor"
+        static let globalOutputVolume = "mumbo.prefs.globalOutputVolume"
+        static let speakerOutputPreferred = "mumbo.prefs.speakerOutputPreferred"
         static let showHiddenChannels = "mumbo.prefs.showHiddenChannels"
     }
 
@@ -159,10 +168,22 @@ public final class MumboPreferencesStore: ObservableObject {
 
     @Published public var pluginHostBufferFrames: Int {
         didSet {
-            let clamped = min(max(128, pluginHostBufferFrames), 2048)
-            if clamped != pluginHostBufferFrames { pluginHostBufferFrames = clamped; return }
-            userDefaults.set(clamped, forKey: Keys.pluginHostBufferFrames)
+            let snapped = Self.nearestBufferFrameTier(to: pluginHostBufferFrames)
+            if snapped != pluginHostBufferFrames { pluginHostBufferFrames = snapped; return }
+            userDefaults.set(snapped, forKey: Keys.pluginHostBufferFrames)
         }
+    }
+
+    @Published public var globalOutputVolume: Double {
+        didSet {
+            let snapped = Self.snapGlobalOutputVolume(globalOutputVolume)
+            if snapped != globalOutputVolume { globalOutputVolume = snapped; return }
+            userDefaults.set(snapped, forKey: Keys.globalOutputVolume)
+        }
+    }
+
+    @Published public var speakerOutputPreferred: Bool {
+        didSet { userDefaults.set(speakerOutputPreferred, forKey: Keys.speakerOutputPreferred) }
     }
 
     @Published public var showPTTButton: Bool {
@@ -246,7 +267,18 @@ public final class MumboPreferencesStore: ObservableObject {
         self.voiceProcessingEnabled = userDefaults.object(forKey: Keys.voiceProcessingEnabled) as? Bool ?? true
 
         let savedFrames = userDefaults.object(forKey: Keys.pluginHostBufferFrames) as? Int ?? 480
-        self.pluginHostBufferFrames = min(max(128, savedFrames), 2048)
+        self.pluginHostBufferFrames = Self.nearestBufferFrameTier(to: savedFrames)
+
+        let savedGlobalVolume: Double = {
+            if let num = userDefaults.object(forKey: Keys.globalOutputVolume) as? NSNumber,
+               CFGetTypeID(num) != CFBooleanGetTypeID() {
+                return num.doubleValue
+            }
+            return Self.globalOutputVolumeDefault
+        }()
+        self.globalOutputVolume = Self.snapGlobalOutputVolume(savedGlobalVolume)
+
+        self.speakerOutputPreferred = userDefaults.object(forKey: Keys.speakerOutputPreferred) as? Bool ?? true
 
         self.showPTTButton = userDefaults.object(forKey: Keys.showPTTButton) as? Bool ?? false
         self.transmitMode = userDefaults.string(forKey: Keys.transmitMode)
@@ -476,6 +508,73 @@ public final class MumboPreferencesStore: ObservableObject {
     private static func clampDuckFactor(_ raw: Double) -> Double {
         if raw.isNaN { return 0.25 }
         return min(1.0, max(0.0, raw))
+    }
+
+    // MARK: - Unified 48 kHz Buffer Tiers & Global Output Volume Helpers
+
+    nonisolated public static func nearestBufferFrameTier(to rawFrames: Int) -> Int {
+        if rawFrames <= supportedBufferFrameTiers[0] {
+            return supportedBufferFrameTiers[0]
+        }
+        if let last = supportedBufferFrameTiers.last, rawFrames >= last {
+            return last
+        }
+        var best = supportedBufferFrameTiers[0]
+        var bestDistance = abs(best - rawFrames)
+        for tier in supportedBufferFrameTiers.dropFirst() {
+            let distance = abs(tier - rawFrames)
+            if distance < bestDistance {
+                best = tier
+                bestDistance = distance
+            }
+        }
+        return best
+    }
+
+    nonisolated public static func bufferTierLabel(
+        for frames: Int,
+        sampleRateHz: Int = lockedSampleRateHz
+    ) -> String {
+        let rate = max(1, sampleRateHz)
+        let ms = (Double(frames) * 1_000.0) / Double(rate)
+        if abs(ms - ms.rounded()) < 0.05 {
+            return "\(frames) frames (\(Int(ms.rounded())) ms)"
+        }
+        return String(format: "%d frames (%.1f ms)", frames, ms)
+    }
+
+    nonisolated public static func clampGlobalOutputVolume(_ raw: Double) -> Double {
+        if raw.isNaN {
+            return globalOutputVolumeDefault
+        }
+        if raw <= globalOutputVolumeRange.lowerBound {
+            return globalOutputVolumeRange.lowerBound
+        }
+        if raw >= globalOutputVolumeRange.upperBound {
+            return globalOutputVolumeRange.upperBound
+        }
+        return raw
+    }
+
+    nonisolated public static func snapGlobalOutputVolume(
+        _ raw: Double,
+        tolerance: Double = globalOutputVolumeDetentTolerance
+    ) -> Double {
+        let clamped = clampGlobalOutputVolume(raw)
+        let effectiveTolerance = (tolerance.isNaN || tolerance < 0) ? 0.0 : tolerance
+        if abs(clamped - globalOutputVolumeDefault) <= effectiveTolerance + 1e-12 {
+            return globalOutputVolumeDefault
+        }
+        return clamped
+    }
+
+    nonisolated public static func isGlobalOutputVolumeAtUnityDetent(
+        _ raw: Double,
+        tolerance: Double = globalOutputVolumeDetentTolerance
+    ) -> Bool {
+        let clamped = clampGlobalOutputVolume(raw)
+        let effectiveTolerance = (tolerance.isNaN || tolerance < 0) ? 0.0 : tolerance
+        return abs(clamped - globalOutputVolumeDefault) <= effectiveTolerance + 1e-12
     }
 
     private static func clampSidetoneVolumePercent(_ raw: Double) -> Double {

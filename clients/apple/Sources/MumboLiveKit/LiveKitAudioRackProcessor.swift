@@ -363,14 +363,30 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
     }
 
     public func audioProcessingProcess(audioBuffer: LKAudioBuffer) {
+        // Lock-free, zero-allocation, zero-ObjC 1/8 callback latency sampling.
+        let sampleStartNs: UInt64
+        if let healthTracker {
+            let shouldSample = isInputTrack
+                ? healthTracker.shouldSampleInputLatency()
+                : healthTracker.shouldSampleOutputLatency()
+            sampleStartNs = shouldSample ? mumboMonotonicNowNs() : 0
+        } else {
+            sampleStartNs = 0
+        }
         defer {
-            // Lock-free, zero-allocation, zero-ObjC timestamp stamp.
             // Silent frames also update health timestamps so silence is never mistaken for a stall.
             if let healthTracker {
+                let endNs = mumboMonotonicNowNs()
                 if isInputTrack {
-                    healthTracker.recordInputCallback()
+                    healthTracker.recordInputCallback(uptimeNs: endNs)
+                    if sampleStartNs != 0 {
+                        healthTracker.recordInputCallbackDuration(endNs >= sampleStartNs ? endNs - sampleStartNs : 0)
+                    }
                 } else {
-                    healthTracker.recordOutputCallback()
+                    healthTracker.recordOutputCallback(uptimeNs: endNs)
+                    if sampleStartNs != 0 {
+                        healthTracker.recordOutputCallbackDuration(endNs >= sampleStartNs ? endNs - sampleStartNs : 0)
+                    }
                 }
             }
         }
