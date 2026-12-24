@@ -1,0 +1,193 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Mumbo.Windows.Views.UserAudioSettingsFlyout"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Width="288">
+
+    <UserControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Default">
+                    <SolidColorBrush x:Key="FlyoutSurfaceBgBrush" Color="#E61E1E22" />
+                    <SolidColorBrush x:Key="FlyoutBorderBrush" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="FlyoutDividerBrush" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="FlyoutPrimaryTextBrush" Color="#FFF5F5F7" />
+                    <SolidColorBrush x:Key="FlyoutMutedTextBrush" Color="#FF8E8E93" />
+                    <SolidColorBrush x:Key="FlyoutPillBgBrush" Color="#1AFFFFFF" />
+                    <SolidColorBrush x:Key="FlyoutAccentBrush" Color="#FF0A84FF" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="FlyoutSurfaceBgBrush" Color="#E61E1E22" />
+                    <SolidColorBrush x:Key="FlyoutBorderBrush" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="FlyoutDividerBrush" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="FlyoutPrimaryTextBrush" Color="#FFF5F5F7" />
+                    <SolidColorBrush x:Key="FlyoutMutedTextBrush" Color="#FF8E8E93" />
+                    <SolidColorBrush x:Key="FlyoutPillBgBrush" Color="#1AFFFFFF" />
+                    <SolidColorBrush x:Key="FlyoutAccentBrush" Color="#FF0A84FF" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="FlyoutSurfaceBgBrush" Color="#F2FFFFFF" />
+                    <SolidColorBrush x:Key="FlyoutBorderBrush" Color="#1A000000" />
+                    <SolidColorBrush x:Key="FlyoutDividerBrush" Color="#1A000000" />
+                    <SolidColorBrush x:Key="FlyoutPrimaryTextBrush" Color="#FF1C1C1E" />
+                    <SolidColorBrush x:Key="FlyoutMutedTextBrush" Color="#FF6E6E73" />
+                    <SolidColorBrush x:Key="FlyoutPillBgBrush" Color="#12000000" />
+                    <SolidColorBrush x:Key="FlyoutAccentBrush" Color="#FF007AFF" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+    </UserControl.Resources>
+
+    <Border Background="{ThemeResource FlyoutSurfaceBgBrush}"
+            BorderBrush="{ThemeResource FlyoutBorderBrush}"
+            BorderThickness="1"
+            CornerRadius="12"
+            Padding="16">
+        <StackPanel Spacing="12">
+            <!-- Display Name Header -->
+            <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+
+                <Border Grid.Column="0"
+                        Width="28"
+                        Height="28"
+                        CornerRadius="14"
+                        Background="{ThemeResource FlyoutPillBgBrush}"
+                        VerticalAlignment="Center">
+                    <FontIcon Glyph="&#xE77B;"
+                              FontSize="13"
+                              Foreground="{ThemeResource FlyoutAccentBrush}"
+                              HorizontalAlignment="Center"
+                              VerticalAlignment="Center" />
+                </Border>
+
+                <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center">
+                    <TextBlock x:Name="DisplayNameText"
+                               Text="Participant"
+                               FontSize="14"
+                               FontWeight="SemiBold"
+                               Foreground="{ThemeResource FlyoutPrimaryTextBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               MaxLines="1" />
+                    <TextBlock Text="Per-User Audio Settings"
+                               FontSize="11"
+                               Foreground="{ThemeResource FlyoutMutedTextBrush}" />
+                </StackPanel>
+            </Grid>
+
+            <Border Height="1" Background="{ThemeResource FlyoutDividerBrush}" />
+
+            <!-- Per-User Volume Slider (0–200%) -->
+            <StackPanel Spacing="6">
+                <Grid ColumnSpacing="6">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <TextBlock Grid.Column="0"
+                               Text="Volume"
+                               FontSize="13"
+                               FontWeight="Medium"
+                               Foreground="{ThemeResource FlyoutPrimaryTextBrush}"
+                               VerticalAlignment="Center" />
+
+                    <TextBlock x:Name="UnitySnapLabel"
+                               Grid.Column="1"
+                               Text="100% snap"
+                               FontSize="10"
+                               Foreground="{ThemeResource FlyoutMutedTextBrush}"
+                               VerticalAlignment="Center" />
+
+                    <TextBlock x:Name="VolumePercentText"
+                               Grid.Column="2"
+                               Text="100%"
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               FontFamily="Cascadia Mono, Consolas"
+                               Foreground="{ThemeResource FlyoutMutedTextBrush}"
+                               VerticalAlignment="Center" />
+                </Grid>
+
+                <Slider x:Name="VolumeSlider"
+                        Minimum="0"
+                        Maximum="200"
+                        Value="100"
+                        StepFrequency="1"
+                        TickFrequency="100"
+                        IsThumbToolTipEnabled="False"
+                        ValueChanged="VolumeSlider_ValueChanged" />
+            </StackPanel>
+
+            <!-- Local Mute Toggle -->
+            <Border x:Name="LocalMuteContainer"
+                    Background="{ThemeResource FlyoutPillBgBrush}"
+                    CornerRadius="10"
+                    Padding="10,8">
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <FontIcon x:Name="LocalMuteIcon"
+                              Grid.Column="0"
+                              Glyph="&#xE767;"
+                              FontSize="14"
+                              Foreground="{ThemeResource FlyoutMutedTextBrush}"
+                              VerticalAlignment="Center" />
+
+                    <TextBlock Grid.Column="1"
+                               Text="Local Mute"
+                               FontSize="13"
+                               FontWeight="Medium"
+                               Foreground="{ThemeResource FlyoutPrimaryTextBrush}"
+                               VerticalAlignment="Center" />
+
+                    <ToggleSwitch x:Name="LocalMuteToggle"
+                                  Grid.Column="2"
+                                  MinWidth="0"
+                                  OnContent=""
+                                  OffContent=""
+                                  VerticalAlignment="Center"
+                                  Toggled="LocalMuteToggle_Toggled" />
+                </Grid>
+            </Border>
+
+            <Border Height="1" Background="{ThemeResource FlyoutDividerBrush}" />
+
+            <!-- Actions: Open in Mixer + Reset to 100% -->
+            <StackPanel Spacing="8">
+                <Button x:Name="OpenInMixerButton"
+                        HorizontalAlignment="Stretch"
+                        CornerRadius="8"
+                        Padding="10,7"
+                        Click="OpenInMixerButton_Click">
+                    <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
+                        <FontIcon Glyph="&#xE9E9;" FontSize="13" VerticalAlignment="Center" />
+                        <TextBlock Text="Open in Mixer"
+                                   FontSize="12"
+                                   FontWeight="Medium"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+
+                <Button x:Name="ResetButton"
+                        HorizontalAlignment="Stretch"
+                        CornerRadius="8"
+                        Padding="10,6"
+                        Click="ResetButton_Click">
+                    <TextBlock Text="Reset to 100%"
+                               FontSize="12"
+                               HorizontalAlignment="Center" />
+                </Button>
+            </StackPanel>
+        </StackPanel>
+    </Border>
+</UserControl>

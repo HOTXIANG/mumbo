@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/HOTXIANG/mumbo/server/internal/acl"
 	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/message"
@@ -27,6 +28,7 @@ type Dependencies struct {
 	Ingress          livekit.IngressManager
 	Agents           livekit.AgentDispatcher
 	Policy           policy.Store
+	ACL              acl.Store
 	Audit            audit.Store
 	Health           observability.HealthChecker
 	PresenceTracker  *presence.Tracker

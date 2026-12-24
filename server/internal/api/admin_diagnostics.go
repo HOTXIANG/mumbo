@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/HOTXIANG/mumbo/server/internal/acl"
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
 	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
@@ -121,6 +122,9 @@ func NewAdminHandlerWithOptions(
 	if s.policy == nil {
 		s.policy = policy.NewMemoryStore()
 	}
+	if s.acl == nil {
+		s.acl = acl.NewMemoryStore()
+	}
 	if s.startedAt.IsZero() {
 		s.startedAt = time.Now().UTC()
 	}
@@ -130,6 +134,7 @@ func NewAdminHandlerWithOptions(
 	mux := http.NewServeMux()
 	s.registerAdminRoutes(mux)
 	s.registerAdminPolicyRoutes(mux)
+	s.registerAdminACLRoutes(mux)
 	if ui := s.resolvedAdminUIHandler(); ui != nil {
 		mux.Handle("/", ui)
 	}

@@ -127,6 +127,49 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
     }
 }
 
+/// Evaluated per-channel ACL permissions summary returned in `my_permissions`.
+public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
+    public let traverse: Bool
+    public let enter: Bool
+    public let speak: Bool
+    public let textMessage: Bool
+    public let screenShare: Bool
+    public let screenShareAudio: Bool
+    public let camera: Bool
+    public let writeACL: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case traverse
+        case enter
+        case speak
+        case textMessage = "text_message"
+        case screenShare = "screen_share"
+        case screenShareAudio = "screen_share_audio"
+        case camera
+        case writeACL = "write_acl"
+    }
+
+    public init(
+        traverse: Bool = true,
+        enter: Bool = true,
+        speak: Bool = true,
+        textMessage: Bool = true,
+        screenShare: Bool = false,
+        screenShareAudio: Bool = false,
+        camera: Bool = false,
+        writeACL: Bool = false
+    ) {
+        self.traverse = traverse
+        self.enter = enter
+        self.speak = speak
+        self.textMessage = textMessage
+        self.screenShare = screenShare
+        self.screenShareAudio = screenShareAudio
+        self.camera = camera
+        self.writeACL = writeACL
+    }
+}
+
 public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable {
     public let id: String
     public let parentID: String?
@@ -143,6 +186,7 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
     public let e2eeEnabled: Bool?
     public let e2eeMode: E2EEMode?
     public let createdAt: String
+    public let myPermissions: EffectivePermissions?
 
     public var isTemporary: Bool {
         temporary ?? false
@@ -195,6 +239,7 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         case e2eeEnabled = "e2ee_enabled"
         case e2eeMode = "e2ee_mode"
         case createdAt = "created_at"
+        case myPermissions = "my_permissions"
     }
 
     public init(
@@ -212,7 +257,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         allowVideo: Bool? = nil,
         e2eeEnabled: Bool? = nil,
         e2eeMode: E2EEMode? = nil,
-        createdAt: String
+        createdAt: String,
+        myPermissions: EffectivePermissions? = nil
     ) {
         self.id = id
         self.parentID = parentID
@@ -229,6 +275,7 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         self.e2eeEnabled = e2eeEnabled
         self.e2eeMode = e2eeMode
         self.createdAt = createdAt
+        self.myPermissions = myPermissions
     }
 }
 

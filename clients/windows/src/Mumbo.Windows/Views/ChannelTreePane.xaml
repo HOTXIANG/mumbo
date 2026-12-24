@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Mumbo.Windows.Views.ChannelTreePane"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <UserControl.Resources>
+        <!-- NeoMumble Apple HIG Dark Palette Tokens (ARGB hex, self-contained fallbacks) -->
+        <SolidColorBrush x:Key="TreePaneBgBrush" Color="#B31E1E22" />
+        <SolidColorBrush x:Key="TreePaneBorderBrush" Color="#1FFFFFFF" />
+        <SolidColorBrush x:Key="TreeSearchBgBrush" Color="#26FFFFFF" />
+        <SolidColorBrush x:Key="TreeSearchBorderBrush" Color="#1FFFFFFF" />
+        <SolidColorBrush x:Key="TreeMutedTextBrush" Color="#FF8E8E93" />
+        <SolidColorBrush x:Key="TreePrimaryTextBrush" Color="#FFF5F5F7" />
+        <SolidColorBrush x:Key="TreePillBgBrush" Color="#1FFFFFFF" />
+    </UserControl.Resources>
+
+    <Border x:Name="PaneRootBorder"
+            CornerRadius="12"
+            Padding="12,10,12,10"
+            Background="{StaticResource TreePaneBgBrush}"
+            BorderBrush="{StaticResource TreePaneBorderBrush}"
+            BorderThickness="1">
+        <Grid RowSpacing="8">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <!-- Row 0: Live Search / Filter Box -->
+            <Grid Grid.Row="0">
+                <TextBox x:Name="SearchBox"
+                         PlaceholderText="Filter channels &amp; participants..."
+                         FontSize="13"
+                         Padding="30,5,10,5"
+                         CornerRadius="12"
+                         Background="{StaticResource TreeSearchBgBrush}"
+                         BorderBrush="{StaticResource TreeSearchBorderBrush}"
+                         BorderThickness="1"
+                         TextChanged="SearchBox_TextChanged" />
+                <FontIcon Glyph="&#xE721;"
+                          FontSize="12"
+                          Foreground="{StaticResource TreeMutedTextBrush}"
+                          HorizontalAlignment="Left"
+                          VerticalAlignment="Center"
+                          Margin="10,0,0,0"
+                          IsHitTestVisible="False" />
+            </Grid>
+
+            <!-- Row 1: Compact Section Header & Channel Count -->
+            <Grid Grid.Row="1" Margin="4,0,4,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0"
+                           Text="CHANNELS"
+                           FontSize="10"
+                           FontWeight="SemiBold"
+                           CharacterSpacing="40"
+                           Foreground="{StaticResource TreeMutedTextBrush}"
+                           VerticalAlignment="Center" />
+                <Border Grid.Column="1"
+                        Padding="6,1"
+                        CornerRadius="10"
+                        Background="{StaticResource TreePillBgBrush}"
+                        VerticalAlignment="Center">
+                    <TextBlock x:Name="ChannelCountText"
+                               Text="0"
+                               FontSize="10"
+                               FontWeight="SemiBold"
+                               Foreground="{StaticResource TreeMutedTextBrush}" />
+                </Border>
+            </Grid>
+
+            <!-- Row 2: Scrollable Channel & Participant Tree -->
+            <Grid Grid.Row="2">
+                <ScrollViewer x:Name="TreeScrollViewer"
+                              VerticalScrollBarVisibility="Auto"
+                              HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel x:Name="TreeItemsPanel"
+                                Spacing="6"
+                                Padding="0,0,2,8" />
+                </ScrollViewer>
+
+                <TextBlock x:Name="EmptyStateText"
+                           Text="No channels available."
+                           FontSize="12"
+                           Foreground="{StaticResource TreeMutedTextBrush}"
+                           HorizontalAlignment="Center"
+                           VerticalAlignment="Center"
+                           TextAlignment="Center"
+                           TextWrapping="Wrap"
+                           Margin="16"
+                           Visibility="Collapsed" />
+            </Grid>
+        </Grid>
+    </Border>
+</UserControl>

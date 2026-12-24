@@ -1,0 +1,312 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ContentDialog
+    x:Class="Mumbo.Windows.Views.VadOnboardingDialog"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    PrimaryButtonText="Save"
+    CloseButtonText="Skip"
+    DefaultButton="Primary"
+    CornerRadius="16"
+    PrimaryButtonClick="VadOnboardingDialog_PrimaryButtonClick"
+    Closed="VadOnboardingDialog_Closed">
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto"
+                  HorizontalScrollBarVisibility="Disabled"
+                  MaxHeight="580">
+        <StackPanel Width="440"
+                    Spacing="14"
+                    Padding="2,4,2,4">
+
+            <!-- Hero Header (NeoMumble VADOnboardingSplashView) -->
+            <StackPanel Spacing="8"
+                        HorizontalAlignment="Center">
+                <Border Width="52"
+                        Height="52"
+                        CornerRadius="15"
+                        HorizontalAlignment="Center"
+                        Background="#245E5CE6"
+                        BorderBrush="#4D5E5CE6"
+                        BorderThickness="1">
+                    <FontIcon Glyph="&#xE720;"
+                              FontSize="24"
+                              Foreground="#FF5E5CE6"
+                              HorizontalAlignment="Center"
+                              VerticalAlignment="Center" />
+                </Border>
+
+                <TextBlock Text="Microphone Calibration"
+                           FontSize="20"
+                           FontWeight="SemiBold"
+                           HorizontalAlignment="Center" />
+
+                <TextBlock Text="Let's quickly tune your voice activity threshold for better automatic mic detection."
+                           FontSize="12.5"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                           TextWrapping="Wrap"
+                           TextAlignment="Center"
+                           MaxWidth="380" />
+            </StackPanel>
+
+            <!-- Detection Mode Segmented Control -->
+            <StackPanel Spacing="6">
+                <TextBlock Text="Detection Mode"
+                           FontSize="12"
+                           FontWeight="SemiBold"
+                           HorizontalAlignment="Center"
+                           Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+
+                <Border CornerRadius="10"
+                        Padding="3"
+                        Background="{ThemeResource ControlFillColorSecondaryBrush}"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        BorderThickness="1">
+                    <Grid ColumnSpacing="4">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <Button x:Name="AmplitudeModeButton"
+                                Grid.Column="0"
+                                Content="Amplitude"
+                                HorizontalAlignment="Stretch"
+                                CornerRadius="8"
+                                Padding="10,6"
+                                FontSize="12.5"
+                                FontWeight="SemiBold"
+                                BorderThickness="0"
+                                Click="AmplitudeModeButton_Click" />
+
+                        <Button x:Name="SnrModeButton"
+                                Grid.Column="1"
+                                Content="Signal to Noise"
+                                HorizontalAlignment="Stretch"
+                                CornerRadius="8"
+                                Padding="10,6"
+                                FontSize="12.5"
+                                FontWeight="SemiBold"
+                                BorderThickness="0"
+                                Click="SnrModeButton_Click" />
+                    </Grid>
+                </Border>
+
+                <TextBlock x:Name="DetectionModeDescriptionText"
+                           Text="Amplitude: detects speech by raw input loudness. Simpler and usually more responsive in quiet environments."
+                           FontSize="11.5"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                           TextWrapping="Wrap" />
+            </StackPanel>
+
+            <!-- Live Input Level & Self-Contained 3-Zone VAD Bar -->
+            <StackPanel Spacing="8">
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <TextBlock Grid.Column="0"
+                               Text="Live Input Level"
+                               FontSize="13"
+                               FontWeight="SemiBold"
+                               VerticalAlignment="Center" />
+
+                    <!-- Speaking State Pill -->
+                    <Border x:Name="SpeakingStatePill"
+                            Grid.Column="1"
+                            CornerRadius="10"
+                            Padding="8,2"
+                            VerticalAlignment="Center"
+                            Background="#26FF453A"
+                            BorderBrush="#55FF453A"
+                            BorderThickness="1">
+                        <StackPanel Orientation="Horizontal"
+                                    Spacing="5"
+                                    VerticalAlignment="Center">
+                            <Ellipse x:Name="SpeakingStateDot"
+                                     Width="6"
+                                     Height="6"
+                                     Fill="#FFFF453A"
+                                     VerticalAlignment="Center" />
+                            <TextBlock x:Name="SpeakingStateText"
+                                       Text="Silent"
+                                       FontSize="11"
+                                       FontWeight="SemiBold"
+                                       Foreground="#FFFF453A"
+                                       VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Border>
+
+                    <TextBlock x:Name="LiveLevelPercentText"
+                               Grid.Column="2"
+                               Text="0%"
+                               FontFamily="Cascadia Mono, Consolas"
+                               FontSize="13"
+                               FontWeight="SemiBold"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                               MinWidth="38"
+                               TextAlignment="Right"
+                               VerticalAlignment="Center" />
+                </Grid>
+
+                <!-- 24px 3-Zone Bar: Red [0, lower] / Yellow [lower, upper] / Green [upper, 1] + 2px markers -->
+                <Border x:Name="MeterContainer"
+                        Height="24"
+                        CornerRadius="4"
+                        BorderThickness="1"
+                        BorderBrush="#338E8E93"
+                        Background="#1A8E8E93"
+                        SizeChanged="MeterContainer_SizeChanged">
+                    <Canvas x:Name="MeterCanvas"
+                            Height="22"
+                            HorizontalAlignment="Stretch"
+                            VerticalAlignment="Center">
+                        <Rectangle x:Name="RedBgRect"
+                                   Height="22"
+                                   Fill="#33FF3B30" />
+                        <Rectangle x:Name="YellowBgRect"
+                                   Height="22"
+                                   Fill="#33FFCC00" />
+                        <Rectangle x:Name="GreenBgRect"
+                                   Height="22"
+                                   Fill="#3334C759" />
+
+                        <Rectangle x:Name="RedFillRect"
+                                   Height="22"
+                                   Fill="#FFFF3B30" />
+                        <Rectangle x:Name="YellowFillRect"
+                                   Height="22"
+                                   Fill="#FFFFCC00" />
+                        <Rectangle x:Name="GreenFillRect"
+                                   Height="22"
+                                   Fill="#FF34C759" />
+
+                        <Rectangle x:Name="LowerMarkerRect"
+                                   Width="2"
+                                   Height="22"
+                                   Fill="#88FFFFFF" />
+                        <Rectangle x:Name="UpperMarkerRect"
+                                   Width="2"
+                                   Height="22"
+                                   Fill="#88FFFFFF" />
+                    </Canvas>
+                </Border>
+            </StackPanel>
+
+            <!-- Threshold Sliders -->
+            <StackPanel Spacing="10">
+                <!-- Lower Threshold: Silence Below -->
+                <StackPanel Spacing="2">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0"
+                                   Text="Silence Below"
+                                   FontSize="13"
+                                   FontWeight="Medium"
+                                   VerticalAlignment="Center" />
+                        <TextBlock x:Name="LowerThresholdText"
+                                   Grid.Column="1"
+                                   Text="8%"
+                                   FontFamily="Cascadia Mono, Consolas"
+                                   FontSize="12.5"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                    </Grid>
+                    <Slider x:Name="LowerThresholdSlider"
+                            Minimum="0"
+                            Maximum="95"
+                            StepFrequency="1"
+                            IsThumbToolTipEnabled="False"
+                            ValueChanged="LowerThresholdSlider_ValueChanged" />
+                </StackPanel>
+
+                <!-- Upper Threshold: Speech Above -->
+                <StackPanel Spacing="2">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0"
+                                   Text="Speech Above"
+                                   FontSize="13"
+                                   FontWeight="Medium"
+                                   VerticalAlignment="Center" />
+                        <TextBlock x:Name="UpperThresholdText"
+                                   Grid.Column="1"
+                                   Text="25%"
+                                   FontFamily="Cascadia Mono, Consolas"
+                                   FontSize="12.5"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                    </Grid>
+                    <Slider x:Name="UpperThresholdSlider"
+                            Minimum="5"
+                            Maximum="100"
+                            StepFrequency="1"
+                            IsThumbToolTipEnabled="False"
+                            ValueChanged="UpperThresholdSlider_ValueChanged" />
+                </StackPanel>
+
+                <!-- Silence Hold (0-300 ms) -->
+                <StackPanel Spacing="2">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0"
+                                   Text="Silence Hold"
+                                   FontSize="13"
+                                   FontWeight="Medium"
+                                   VerticalAlignment="Center" />
+                        <TextBlock x:Name="SilenceHoldText"
+                                   Grid.Column="1"
+                                   Text="100 ms"
+                                   FontFamily="Cascadia Mono, Consolas"
+                                   FontSize="12.5"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                    </Grid>
+                    <Slider x:Name="SilenceHoldSlider"
+                            Minimum="0"
+                            Maximum="300"
+                            StepFrequency="10"
+                            IsThumbToolTipEnabled="False"
+                            ValueChanged="SilenceHoldSlider_ValueChanged" />
+                </StackPanel>
+            </StackPanel>
+
+            <!-- Friendly Step-by-Step Calibration Guide -->
+            <Border CornerRadius="12"
+                    Padding="12,10"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1">
+                <StackPanel Spacing="4">
+                    <TextBlock Text="Quick Calibration Steps"
+                               FontSize="11.5"
+                               FontWeight="SemiBold"
+                               Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                    <TextBlock Text="1. Stay quiet and set Silence Below just above your ambient background noise."
+                               FontSize="11.5"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                               TextWrapping="Wrap" />
+                    <TextBlock Text="2. Speak normally and set Speech Above so your voice fills into the green zone."
+                               FontSize="11.5"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                               TextWrapping="Wrap" />
+                    <TextBlock Text="3. Adjust Silence Hold so the mic stays open briefly between words."
+                               FontSize="11.5"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                               TextWrapping="Wrap" />
+                </StackPanel>
+            </Border>
+
+        </StackPanel>
+    </ScrollViewer>
+</ContentDialog>

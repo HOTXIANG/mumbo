@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/HOTXIANG/mumbo/server/internal/acl"
 	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
@@ -352,13 +353,39 @@ func registerMumboTools(
 		if minter == nil {
 			return ToolErrorResult("token minter is not configured"), nil
 		}
+		canPublishSources := livekit.PublishSourcesForChannel(ch.AllowScreenShare, ch.AllowVideo)
+		var (
+			canPublish     *bool
+			canPublishData *bool
+		)
+		if deps.ACL != nil {
+			path, pathErr := store.Ancestors(ch.ID)
+			if pathErr != nil {
+				path = []channel.Channel{ch}
+			}
+			allACLs, aclErr := deps.ACL.List(ctx)
+			if aclErr != nil {
+				return ToolErrorResult("channel acl evaluation failed"), nil
+			}
+			perms := acl.Evaluate(path, allACLs, acl.Subject{Identity: identity})
+			if !perms.Enter {
+				return ToolErrorResult("permission_denied: channel enter permission denied by ACL"), nil
+			}
+			canPublishSources = perms.PublishSources()
+			pub := perms.CanPublish()
+			pubData := perms.CanPublishData()
+			canPublish = &pub
+			canPublishData = &pubData
+		}
 		res, err := minter.MintJoinToken(livekit.TokenRequest{
 			Identity:          identity,
 			DisplayName:       displayName,
 			RoomName:          ch.RoomName(),
 			Metadata:          in.Metadata,
 			Attributes:        attrs,
-			CanPublishSources: livekit.PublishSourcesForChannel(ch.AllowScreenShare, ch.AllowVideo),
+			CanPublish:        canPublish,
+			CanPublishData:    canPublishData,
+			CanPublishSources: canPublishSources,
 		})
 		if err != nil {
 			return ToolErrorResult(err.Error()), nil

@@ -328,3 +328,41 @@ func TestStoreE2EEPolicyNormalization(t *testing.T) {
 		}
 	}
 }
+
+func TestAncestorsAndDescendantIDs(t *testing.T) {
+	store := NewStore()
+	parent, err := store.Create(CreateRequest{ParentID: RootChannelID, Name: "Parent"})
+	if err != nil {
+		t.Fatalf("create parent: %v", err)
+	}
+	child, err := store.Create(CreateRequest{ParentID: parent.ID, Name: "Child"})
+	if err != nil {
+		t.Fatalf("create child: %v", err)
+	}
+	grandchild, err := store.Create(CreateRequest{ParentID: child.ID, Name: "Grandchild"})
+	if err != nil {
+		t.Fatalf("create grandchild: %v", err)
+	}
+
+	path, err := store.Ancestors(grandchild.ID)
+	if err != nil {
+		t.Fatalf("Ancestors: %v", err)
+	}
+	if len(path) != 4 || path[0].ID != RootChannelID || path[1].ID != parent.ID || path[2].ID != child.ID || path[3].ID != grandchild.ID {
+		t.Fatalf("unexpected ancestor path: %+v", path)
+	}
+	if _, err := store.Ancestors("missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing ancestors, got %v", err)
+	}
+
+	desc, err := store.DescendantIDs(parent.ID)
+	if err != nil {
+		t.Fatalf("DescendantIDs: %v", err)
+	}
+	if len(desc) != 3 || desc[0] != parent.ID || desc[1] != child.ID || desc[2] != grandchild.ID {
+		t.Fatalf("unexpected descendant IDs: %v", desc)
+	}
+	if _, err := store.DescendantIDs("missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing descendants, got %v", err)
+	}
+}

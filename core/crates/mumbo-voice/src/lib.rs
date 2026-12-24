@@ -1743,6 +1743,11 @@ pub struct AudioDeviceList {
     pub selected_input_id: Option<String>,
     #[serde(default)]
     pub selected_output_id: Option<String>,
+    /// Optional diagnostic message when audio backend initialization or device
+    /// enumeration failed. Omitted from JSON when `None` to preserve backward
+    /// schema compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Normalizes an optional device ID: trims whitespace and treats `None` or empty
@@ -1752,6 +1757,118 @@ pub(crate) fn normalize_audio_device_id(device_id: Option<&str>) -> Option<Strin
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+/// Extracts a Windows WASAPI MMDevice endpoint ID (`{0.0.x.00000000}.{guid}`)
+/// from either a raw WebRTC WASAPI ID or a WinRT `DeviceInformation.Id`
+/// (`\\?\SWD#MMDEVAPI#{0.0.x.00000000}.{guid}#{interface-guid}`).
+pub(crate) fn extract_wasapi_endpoint_id(device_id: &str) -> Option<&str> {
+    let trimmed = device_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("{0.0.") && !trimmed.contains('#') {
+        return Some(trimmed);
+    }
+
+    let mut segments = trimmed.split('#');
+    while let Some(segment) = segments.next() {
+        if segment.eq_ignore_ascii_case("MMDEVAPI") {
+            let endpoint = segments.next()?.trim();
+            if !endpoint.is_empty() {
+                return Some(endpoint);
+            }
+            return None;
+        }
+    }
+
+    None
+}
+
+/// Matches a requested device ID against enumerated devices using deterministic
+/// priority:
+/// 1. Exact ID match (after trimming whitespace)
+/// 2. ASCII case-insensitive ID match (e.g. Windows GUID casing differences)
+/// 3. Normalized WASAPI endpoint ID match (`SWD#MMDEVAPI#...` <-> `{0.0.x...}.{guid}`)
+/// 4. ASCII case-insensitive display name fallback
+pub(crate) fn match_audio_device_index<T, FId, FName>(
+    devices: &[T],
+    requested_id: &str,
+    id_fn: FId,
+    name_fn: FName,
+) -> Option<usize>
+where
+    FId: Fn(&T) -> &str,
+    FName: Fn(&T) -> &str,
+{
+    let req = requested_id.trim();
+    if req.is_empty() {
+        return None;
+    }
+
+    if let Some(idx) = devices.iter().position(|d| id_fn(d).trim() == req) {
+        return Some(idx);
+    }
+
+    if let Some(idx) = devices
+        .iter()
+        .position(|d| id_fn(d).trim().eq_ignore_ascii_case(req))
+    {
+        return Some(idx);
+    }
+
+    if let Some(req_endpoint) = extract_wasapi_endpoint_id(req) {
+        if let Some(idx) = devices.iter().position(|d| {
+            let candidate_id = id_fn(d).trim();
+            extract_wasapi_endpoint_id(candidate_id)
+                .unwrap_or(candidate_id)
+                .eq_ignore_ascii_case(req_endpoint)
+        }) {
+            return Some(idx);
+        }
+    }
+
+    devices
+        .iter()
+        .position(|d| name_fn(d).trim().eq_ignore_ascii_case(req))
+}
+
+/// Formats a descriptive [`VoiceError::Transport`] message for audio backend
+/// initialization or device switching failures.
+pub(crate) fn format_audio_device_error(
+    kind: AudioDeviceKind,
+    operation: &str,
+    requested_id: Option<&str>,
+    detail: impl std::fmt::Display,
+) -> VoiceError {
+    let direction = match kind {
+        AudioDeviceKind::Input => "input",
+        AudioDeviceKind::Output => "output",
+    };
+    match requested_id {
+        Some(id) => VoiceError::Transport(format!(
+            "audio {direction} device {operation} failed for '{id}': {detail}"
+        )),
+        None => VoiceError::Transport(format!(
+            "audio {direction} device {operation} failed (system default): {detail}"
+        )),
+    }
+}
+
+/// Formats a descriptive [`VoiceError::Transport`] message when a requested
+/// audio device cannot be located among enumerated devices.
+pub(crate) fn format_audio_device_not_found_error(
+    kind: AudioDeviceKind,
+    requested_id: &str,
+    available_count: usize,
+) -> VoiceError {
+    let detail = if available_count == 0 {
+        "device not found (0 devices enumerated by audio backend)".to_string()
+    } else {
+        format!("device not found among {available_count} enumerated device(s)")
+    };
+    format_audio_device_error(kind, "lookup", Some(requested_id), detail)
 }
 
 /// Capped exponential backoff policy with symmetric jitter for reconnection.
@@ -2127,32 +2244,57 @@ impl VoiceTransport for MockVoiceTransport {
             outputs: self.available_outputs.clone(),
             selected_input_id: self.selected_input_id.clone(),
             selected_output_id: self.selected_output_id.clone(),
+            error: None,
         }
     }
 
     fn set_input_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
         let normalized = normalize_audio_device_id(device_id);
-        if let Some(ref id) = normalized {
-            if !self.available_inputs.iter().any(|d| d.id == *id) {
-                return Err(VoiceError::Transport(format!(
-                    "input device not found: {id}"
-                )));
+        let canonical = match normalized.as_deref() {
+            Some(id) => {
+                let idx = match_audio_device_index(
+                    &self.available_inputs,
+                    id,
+                    |d| d.id.as_str(),
+                    |d| d.name.as_str(),
+                )
+                .ok_or_else(|| {
+                    format_audio_device_not_found_error(
+                        AudioDeviceKind::Input,
+                        id,
+                        self.available_inputs.len(),
+                    )
+                })?;
+                Some(self.available_inputs[idx].id.clone())
             }
-        }
-        self.selected_input_id = normalized;
+            None => None,
+        };
+        self.selected_input_id = canonical;
         Ok(())
     }
 
     fn set_output_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
         let normalized = normalize_audio_device_id(device_id);
-        if let Some(ref id) = normalized {
-            if !self.available_outputs.iter().any(|d| d.id == *id) {
-                return Err(VoiceError::Transport(format!(
-                    "output device not found: {id}"
-                )));
+        let canonical = match normalized.as_deref() {
+            Some(id) => {
+                let idx = match_audio_device_index(
+                    &self.available_outputs,
+                    id,
+                    |d| d.id.as_str(),
+                    |d| d.name.as_str(),
+                )
+                .ok_or_else(|| {
+                    format_audio_device_not_found_error(
+                        AudioDeviceKind::Output,
+                        id,
+                        self.available_outputs.len(),
+                    )
+                })?;
+                Some(self.available_outputs[idx].id.clone())
             }
-        }
-        self.selected_output_id = normalized;
+            None => None,
+        };
+        self.selected_output_id = canonical;
         Ok(())
     }
 }
@@ -2303,6 +2445,214 @@ mod tests {
         assert_eq!(json["outputs"][0]["kind"], "output");
         assert_eq!(json["selected_input_id"], "mic-1");
         assert!(json["selected_output_id"].is_null());
+        assert!(json.get("error").is_none());
+    }
+
+    #[test]
+    fn audio_device_id_normalization_and_wasapi_endpoint_extraction() {
+        assert_eq!(normalize_audio_device_id(None), None);
+        assert_eq!(normalize_audio_device_id(Some("")), None);
+        assert_eq!(normalize_audio_device_id(Some("   \t\n ")), None);
+        assert_eq!(
+            normalize_audio_device_id(Some("  {0.0.1.00000000}.{abc}  ")).as_deref(),
+            Some("{0.0.1.00000000}.{abc}")
+        );
+
+        assert_eq!(
+            extract_wasapi_endpoint_id("{0.0.1.00000000}.{11111111-2222-3333-4444-555555555555}"),
+            Some("{0.0.1.00000000}.{11111111-2222-3333-4444-555555555555}")
+        );
+        assert_eq!(
+            extract_wasapi_endpoint_id(
+                r"\\?\SWD#MMDEVAPI#{0.0.1.00000000}.{11111111-2222-3333-4444-555555555555}#{e6327cad-dcec-4949-ae8a-991e976a79d2}"
+            ),
+            Some("{0.0.1.00000000}.{11111111-2222-3333-4444-555555555555}")
+        );
+        assert_eq!(
+            extract_wasapi_endpoint_id(r"  \\?\swd#mmdevapi#{0.0.0.00000000}.{ABCDEF}#{iface}  "),
+            Some("{0.0.0.00000000}.{ABCDEF}")
+        );
+        assert_eq!(extract_wasapi_endpoint_id("alsa_input.usb-mic"), None);
+        assert_eq!(extract_wasapi_endpoint_id("   "), None);
+    }
+
+    #[test]
+    fn audio_device_matching_priority_exact_case_insensitive_wasapi_and_name() {
+        let devices = vec![
+            AudioDeviceInfo {
+                id: "{0.0.1.00000000}.{aaaabbbb-1111-2222-3333-444455556666}".to_string(),
+                name: "USB Headset Mic".to_string(),
+                kind: AudioDeviceKind::Input,
+                index: 0,
+                is_default: true,
+            },
+            AudioDeviceInfo {
+                id: "Mic-Case".to_string(),
+                name: "Studio Mic".to_string(),
+                kind: AudioDeviceKind::Input,
+                index: 1,
+                is_default: false,
+            },
+            AudioDeviceInfo {
+                id: "mic-case".to_string(),
+                name: "Secondary Mic".to_string(),
+                kind: AudioDeviceKind::Input,
+                index: 2,
+                is_default: false,
+            },
+        ];
+
+        // Exact match takes precedence over case-insensitive match.
+        assert_eq!(
+            match_audio_device_index(&devices, "mic-case", |d| d.id.as_str(), |d| d.name.as_str()),
+            Some(2)
+        );
+        assert_eq!(
+            match_audio_device_index(
+                &devices,
+                "  Mic-Case  ",
+                |d| d.id.as_str(),
+                |d| d.name.as_str()
+            ),
+            Some(1)
+        );
+
+        // Case-insensitive GUID match works.
+        assert_eq!(
+            match_audio_device_index(
+                &devices,
+                "{0.0.1.00000000}.{AAAABBBB-1111-2222-3333-444455556666}",
+                |d| d.id.as_str(),
+                |d| d.name.as_str()
+            ),
+            Some(0)
+        );
+
+        // WinRT SWD#MMDEVAPI ID matches WebRTC WASAPI endpoint GUID.
+        assert_eq!(
+            match_audio_device_index(
+                &devices,
+                r"\\?\SWD#MMDEVAPI#{0.0.1.00000000}.{AAAABBBB-1111-2222-3333-444455556666}#{e6327cad-dcec-4949-ae8a-991e976a79d2}",
+                |d| d.id.as_str(),
+                |d| d.name.as_str()
+            ),
+            Some(0)
+        );
+
+        // Case-insensitive display name fallback works.
+        assert_eq!(
+            match_audio_device_index(
+                &devices,
+                "usb headset mic",
+                |d| d.id.as_str(),
+                |d| d.name.as_str()
+            ),
+            Some(0)
+        );
+
+        // Unknown / empty IDs return None.
+        assert_eq!(
+            match_audio_device_index(&devices, "missing", |d| d.id.as_str(), |d| d.name.as_str()),
+            None
+        );
+        assert_eq!(
+            match_audio_device_index(&devices, "   ", |d| d.id.as_str(), |d| d.name.as_str()),
+            None
+        );
+    }
+
+    #[test]
+    fn audio_device_error_formatting_and_json_schema_compat() {
+        let init_err = format_audio_device_error(
+            AudioDeviceKind::Input,
+            "backend initialization",
+            Some("{0.0.1.00000000}.{guid}"),
+            "COM MTA error",
+        );
+        assert_eq!(
+            init_err.to_string(),
+            "voice transport error: audio input device backend initialization failed for '{0.0.1.00000000}.{guid}': COM MTA error"
+        );
+
+        let reset_err = format_audio_device_error(
+            AudioDeviceKind::Output,
+            "reset to default",
+            None,
+            "playout switch failed",
+        );
+        assert_eq!(
+            reset_err.to_string(),
+            "voice transport error: audio output device reset to default failed (system default): playout switch failed"
+        );
+
+        let empty_not_found =
+            format_audio_device_not_found_error(AudioDeviceKind::Input, "mic-x", 0);
+        assert!(empty_not_found
+            .to_string()
+            .contains("0 devices enumerated by audio backend"));
+
+        let non_empty_not_found =
+            format_audio_device_not_found_error(AudioDeviceKind::Output, "spk-x", 3);
+        assert!(non_empty_not_found
+            .to_string()
+            .contains("among 3 enumerated device(s)"));
+
+        // Legacy JSON without `error` deserializes cleanly.
+        let legacy_json =
+            r#"{"inputs":[],"outputs":[],"selected_input_id":null,"selected_output_id":null}"#;
+        let parsed: AudioDeviceList =
+            serde_json::from_str(legacy_json).expect("deserialize legacy AudioDeviceList");
+        assert_eq!(parsed.error, None);
+
+        // When `error` is Some, it is serialized for diagnostic visibility.
+        let with_err = AudioDeviceList {
+            error: Some("PlatformAudio::new failed".to_string()),
+            ..AudioDeviceList::default()
+        };
+        let serialized = serde_json::to_value(&with_err).expect("serialize");
+        assert_eq!(serialized["error"], "PlatformAudio::new failed");
+    }
+
+    #[test]
+    fn mock_transport_canonicalizes_case_insensitive_and_winrt_wasapi_ids() {
+        let mut transport = MockVoiceTransport::new();
+        transport.set_available_audio_devices(
+            vec![AudioDeviceInfo {
+                id: "{0.0.1.00000000}.{12345678-aaaa-bbbb-cccc-0123456789ab}".to_string(),
+                name: "USB Mic".to_string(),
+                kind: AudioDeviceKind::Input,
+                index: 0,
+                is_default: true,
+            }],
+            vec![AudioDeviceInfo {
+                id: "{0.0.0.00000000}.{87654321-dddd-eeee-ffff-ba9876543210}".to_string(),
+                name: "Headphones".to_string(),
+                kind: AudioDeviceKind::Output,
+                index: 0,
+                is_default: true,
+            }],
+        );
+
+        transport
+            .set_input_device(Some(
+                r"  \\?\SWD#MMDEVAPI#{0.0.1.00000000}.{12345678-AAAA-BBBB-CCCC-0123456789AB}#{e6327cad-dcec-4949-ae8a-991e976a79d2}  ",
+            ))
+            .expect("winrt input id should match wasapi endpoint");
+        transport
+            .set_output_device(Some(
+                " {0.0.0.00000000}.{87654321-DDDD-EEEE-FFFF-BA9876543210} ",
+            ))
+            .expect("uppercase output guid should match");
+
+        let list = transport.list_audio_devices();
+        assert_eq!(
+            list.selected_input_id.as_deref(),
+            Some("{0.0.1.00000000}.{12345678-aaaa-bbbb-cccc-0123456789ab}")
+        );
+        assert_eq!(
+            list.selected_output_id.as_deref(),
+            Some("{0.0.0.00000000}.{87654321-dddd-eeee-ffff-ba9876543210}")
+        );
     }
 
     #[test]
@@ -2861,7 +3211,7 @@ mod tests {
         assert!(s1.level > 0.2);
 
         // Fresh PCM overrides stale ActiveSpeakersChanged=false.
-        assert_eq!(meter.fused_state(120, false, 0.0, false).1, true);
+        assert!(meter.fused_state(120, false, 0.0, false).1);
 
         // Silence decays gradually while staying speaking during hold window.
         let silence = vec![0i16; 480];
@@ -2873,7 +3223,7 @@ mod tests {
         // server ActiveSpeakersChanged is still stuck true.
         let s3 = meter.observe_pcm_i16(&silence, 320);
         assert!(!s3.is_speaking);
-        assert_eq!(meter.fused_state(320, true, 0.5, false).1, false);
+        assert!(!meter.fused_state(320, true, 0.5, false).1);
 
         // Once PCM goes stale (> AUDIO_PCM_STALE_MS), fall back to server signaling.
         assert_eq!(
