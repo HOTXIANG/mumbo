@@ -1,0 +1,402 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import {
+  DEFAULT_RECONNECT_POLICY,
+  MumboWebSessionController,
+  buildMumboInviteUrl,
+  computeReconnectDelayMs,
+  parseMumboInviteUrl,
+} from "../src/session.ts";
+import type {
+  WebVoiceJoinParams,
+  WebVoiceSessionSnapshot,
+  WebVoiceTransport,
+} from "../src/session.ts";
+
+class FakeWebVoiceTransport implements WebVoiceTransport {
+  connectCalls: WebVoiceJoinParams[] = [];
+  disconnectCalls = 0;
+  muteCalls: boolean[] = [];
+  deafenCalls: boolean[] = [];
+  failNextConnectWith: Error | null = null;
+
+  private readonly listeners = new Set<(snapshot: WebVoiceSessionSnapshot) => void>();
+  private snapshot: WebVoiceSessionSnapshot = {
+    connection_state: { status: "disconnected" },
+    channel_id: null,
+    room_name: null,
+    identity: null,
+    display_name: null,
+    is_muted: false,
+    is_deafened: false,
+    transmit_mode: "vad",
+    is_ptt_pressed: false,
+  };
+
+  async connect(params: WebVoiceJoinParams): Promise<void> {
+    this.connectCalls.push(params);
+    this.snapshot = {
+      ...this.snapshot,
+      connection_state: { status: "connecting", room_name: params.room_name },
+      channel_id: params.channel_id,
+      room_name: params.room_name,
+      identity: params.identity,
+      display_name: params.display_name,
+    };
+    this.emit();
+
+    if (this.failNextConnectWith) {
+      const err = this.failNextConnectWith;
+      this.failNextConnectWith = null;
+      this.snapshot = {
+        ...this.snapshot,
+        connection_state: { status: "failed", message: err.message },
+      };
+      this.emit();
+      throw err;
+    }
+
+    this.snapshot = {
+      ...this.snapshot,
+      connection_state: { status: "connected", room_name: params.room_name },
+    };
+    this.emit();
+  }
+
+  async disconnect(): Promise<void> {
+    this.disconnectCalls += 1;
+    this.snapshot = {
+      ...this.snapshot,
+      connection_state: { status: "disconnected" },
+      channel_id: null,
+      room_name: null,
+    };
+    this.emit();
+  }
+
+  async setMuted(muted: boolean): Promise<void> {
+    this.muteCalls.push(muted);
+    this.snapshot = { ...this.snapshot, is_muted: muted };
+    this.emit();
+  }
+
+  async setDeafened(deafened: boolean): Promise<void> {
+    this.deafenCalls.push(deafened);
+    this.snapshot = {
+      ...this.snapshot,
+      is_deafened: deafened,
+      is_muted: deafened ? true : this.snapshot.is_muted,
+    };
+    this.emit();
+  }
+
+  getSnapshot(): WebVoiceSessionSnapshot {
+    return {
+      ...this.snapshot,
+      connection_state: { ...this.snapshot.connection_state },
+    };
+  }
+
+  subscribe(listener: (snapshot: WebVoiceSessionSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  emitExternalDisconnect(): void {
+    this.snapshot = {
+      ...this.snapshot,
+      connection_state: { status: "disconnected" },
+      channel_id: null,
+      room_name: null,
+    };
+    this.emit();
+  }
+
+  private emit(): void {
+    const snap = this.getSnapshot();
+    for (const listener of this.listeners) {
+      listener(snap);
+    }
+  }
+}
+
+const SAMPLE_JOIN: WebVoiceJoinParams = {
+  url: "ws://127.0.0.1:7880",
+  token: "super-secret-livekit-token-12345",
+  channel_id: "gen",
+  room_name: "mumbo-gen",
+  identity: "alice",
+  display_name: "Alice",
+};
+
+test("MumboWebSessionController manages connect, failure redaction, and disconnect lifecycle", async () => {
+  const transport = new FakeWebVoiceTransport();
+  const controller = new MumboWebSessionController(transport);
+  const statuses: string[] = [];
+  const emittedSnapshots: string[] = [];
+  controller.subscribe((snap) => {
+    statuses.push(snap.connection_state.status);
+    emittedSnapshots.push(JSON.stringify(snap));
+  });
+
+  assert.equal(controller.getSnapshot().connection_state.status, "disconnected");
+
+  const connected = await controller.connect(SAMPLE_JOIN);
+  assert.deepEqual(connected.connection_state, { status: "connected", room_name: "mumbo-gen" });
+  assert.equal(connected.channel_id, "gen");
+  assert.equal(connected.identity, "alice");
+  assert.ok(!JSON.stringify(connected).includes(SAMPLE_JOIN.token));
+
+  const disconnected = await controller.disconnect();
+  assert.deepEqual(disconnected.connection_state, { status: "disconnected" });
+  assert.equal(disconnected.channel_id, null);
+  assert.equal(disconnected.room_name, null);
+  assert.equal(transport.disconnectCalls, 1);
+
+  const jwtLike = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJl";
+  transport.failNextConnectWith = new Error(
+    `handshake rejected for raw ${SAMPLE_JOIN.token} and Bearer ${jwtLike}`,
+  );
+  await assert.rejects(
+    () => controller.connect(SAMPLE_JOIN),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.ok(!err.message.includes(SAMPLE_JOIN.token));
+      assert.ok(!err.message.includes(jwtLike));
+      assert.ok(err.message.includes("[REDACTED]"));
+      return true;
+    },
+  );
+
+  for (const serialized of emittedSnapshots) {
+    assert.ok(!serialized.includes(SAMPLE_JOIN.token));
+    assert.ok(!serialized.includes(jwtLike));
+  }
+
+  const failed = controller.getSnapshot();
+  assert.equal(failed.connection_state.status, "failed");
+  if (failed.connection_state.status === "failed") {
+    assert.ok(!failed.connection_state.message.includes(SAMPLE_JOIN.token));
+    assert.ok(!failed.connection_state.message.includes(jwtLike));
+  }
+  assert.ok(statuses.includes("connecting"));
+  assert.ok(statuses.includes("connected"));
+  assert.ok(statuses.includes("failed"));
+  assert.ok(statuses.includes("disconnected"));
+
+  await controller.disconnect();
+  assert.equal(controller.getSnapshot().connection_state.status, "disconnected");
+  controller.dispose();
+});
+
+test("MumboWebSessionController enforces deafened => muted and preserves prior mute intent", async () => {
+  const transport = new FakeWebVoiceTransport();
+  const controller = new MumboWebSessionController(transport);
+
+  // Unmuted -> deafen -> un-deafen restores unmuted state.
+  let snap = await controller.setDeafened(true);
+  assert.equal(snap.is_deafened, true);
+  assert.equal(snap.is_muted, true);
+  assert.equal(transport.getSnapshot().is_muted, true);
+
+  snap = await controller.setDeafened(false);
+  assert.equal(snap.is_deafened, false);
+  assert.equal(snap.is_muted, false);
+  assert.equal(transport.getSnapshot().is_muted, false);
+
+  // Muted -> deafen -> un-deafen preserves muted state.
+  await controller.setMuted(true);
+  snap = await controller.setDeafened(true);
+  assert.equal(snap.is_deafened, true);
+  assert.equal(snap.is_muted, true);
+
+  snap = await controller.setDeafened(false);
+  assert.equal(snap.is_deafened, false);
+  assert.equal(snap.is_muted, true);
+
+  // Attempting to unmute while deafened keeps effective mute enforced.
+  await controller.setDeafened(true);
+  snap = await controller.setMuted(false);
+  assert.equal(snap.is_deafened, true);
+  assert.equal(snap.is_muted, true);
+  assert.equal(transport.getSnapshot().is_muted, true);
+
+  controller.dispose();
+});
+
+test("MumboWebSessionController gates mic state across VAD and PTT transitions", async () => {
+  const transport = new FakeWebVoiceTransport();
+  const controller = new MumboWebSessionController(transport);
+
+  // Switching to PTT mutes immediately while released.
+  let snap = await controller.setTransmitMode("ptt");
+  assert.equal(snap.transmit_mode, "ptt");
+  assert.equal(snap.is_ptt_pressed, false);
+  assert.equal(snap.is_muted, true);
+
+  // Holding PTT opens mic; releasing re-mutes.
+  snap = await controller.setPttPressed(true);
+  assert.equal(snap.is_ptt_pressed, true);
+  assert.equal(snap.is_muted, false);
+
+  snap = await controller.setPttPressed(false);
+  assert.equal(snap.is_ptt_pressed, false);
+  assert.equal(snap.is_muted, true);
+
+  // Deafening overrides pressed PTT.
+  await controller.setDeafened(true);
+  snap = await controller.setPttPressed(true);
+  assert.equal(snap.is_muted, true);
+
+  // Un-deafening while PTT is still held opens mic.
+  snap = await controller.setDeafened(false);
+  assert.equal(snap.is_muted, false);
+
+  // Pre-connect PTT gating is synced onto transport on connect.
+  await controller.setPttPressed(false);
+  await controller.connect(SAMPLE_JOIN);
+  assert.equal(transport.getSnapshot().is_muted, true);
+
+  // Switching back to VAD clears pressed flag and restores unmuted intent.
+  await controller.setPttPressed(true);
+  snap = await controller.setTransmitMode("vad");
+  assert.equal(snap.transmit_mode, "vad");
+  assert.equal(snap.is_ptt_pressed, false);
+  assert.equal(snap.is_muted, false);
+
+  // Self-muted users remain muted even when holding PTT.
+  await controller.setMuted(true);
+  await controller.setTransmitMode("ptt");
+  snap = await controller.setPttPressed(true);
+  assert.equal(snap.is_muted, true);
+
+  controller.dispose();
+});
+
+test("MumboWebSessionController syncs external disconnect from transport subscribe", async () => {
+  const transport = new FakeWebVoiceTransport();
+  const controller = new MumboWebSessionController(transport);
+  await controller.connect(SAMPLE_JOIN);
+  assert.equal(controller.getSnapshot().connection_state.status, "connected");
+
+  transport.emitExternalDisconnect();
+  const snap = controller.getSnapshot();
+  assert.deepEqual(snap.connection_state, { status: "disconnected" });
+  assert.equal(snap.channel_id, null);
+  assert.equal(snap.room_name, null);
+  controller.dispose();
+});
+
+test("computeReconnectDelayMs enforces exponential growth, cap, jitter bounds, and maxAttempts", () => {
+  assert.equal(DEFAULT_RECONNECT_POLICY.initialDelayMs, 500);
+  assert.equal(DEFAULT_RECONNECT_POLICY.maxDelayMs, 30_000);
+  assert.equal(DEFAULT_RECONNECT_POLICY.multiplier, 2);
+  assert.equal(DEFAULT_RECONNECT_POLICY.jitterRatio, 0.2);
+  assert.equal(DEFAULT_RECONNECT_POLICY.maxAttempts, 10);
+
+  // Neutral jitter (sample = 0.5) yields exact exponential delays up to maxDelayMs.
+  assert.equal(computeReconnectDelayMs(0, DEFAULT_RECONNECT_POLICY, () => 0.5), 500);
+  assert.equal(computeReconnectDelayMs(1, DEFAULT_RECONNECT_POLICY, () => 0.5), 1000);
+  assert.equal(computeReconnectDelayMs(2, DEFAULT_RECONNECT_POLICY, () => 0.5), 2000);
+  assert.equal(computeReconnectDelayMs(6, DEFAULT_RECONNECT_POLICY, () => 0.5), 30_000);
+  assert.equal(computeReconnectDelayMs(9, DEFAULT_RECONNECT_POLICY, () => 0.5), 30_000);
+
+  // Jitter bounds.
+  assert.equal(computeReconnectDelayMs(0, DEFAULT_RECONNECT_POLICY, () => 0), 400);
+  assert.equal(computeReconnectDelayMs(0, DEFAULT_RECONNECT_POLICY, () => 1), 600);
+  assert.equal(computeReconnectDelayMs(6, DEFAULT_RECONNECT_POLICY, () => 0), 24_000);
+  assert.equal(computeReconnectDelayMs(6, DEFAULT_RECONNECT_POLICY, () => 1), 30_000);
+
+  // Zero jitter ratio skips jitter completely.
+  assert.equal(
+    computeReconnectDelayMs(2, { ...DEFAULT_RECONNECT_POLICY, jitterRatio: 0 }, () => 1),
+    2000,
+  );
+
+  // Cutoff once attempt >= maxAttempts.
+  assert.equal(computeReconnectDelayMs(10, DEFAULT_RECONNECT_POLICY, () => 0.5), null);
+  assert.equal(computeReconnectDelayMs(42, DEFAULT_RECONNECT_POLICY, () => 0.5), null);
+
+  // Input validation.
+  assert.throws(() => computeReconnectDelayMs(-1), RangeError);
+  assert.throws(() => computeReconnectDelayMs(1.5), RangeError);
+  assert.throws(() => computeReconnectDelayMs(0, { maxDelayMs: 100 }), RangeError);
+  assert.throws(() => computeReconnectDelayMs(0, { jitterRatio: 1.5 }), RangeError);
+  assert.throws(() => computeReconnectDelayMs(0, { multiplier: 0.5 }), RangeError);
+  assert.throws(() => computeReconnectDelayMs(0, DEFAULT_RECONNECT_POLICY, () => Number.NaN), RangeError);
+});
+
+test("parseMumboInviteUrl and buildMumboInviteUrl roundtrip and reject unsafe links", () => {
+  const built = buildMumboInviteUrl("https://app.mumbo.example/join", {
+    server: "https://voice.mumbo.example///",
+    channel: " general ",
+    name: " General Voice ",
+  });
+  const parsed = parseMumboInviteUrl(built);
+  assert.deepEqual(parsed, {
+    server: "https://voice.mumbo.example",
+    channel: "general",
+    name: "General Voice",
+  });
+
+  // Trailing slash normalization with base path prefix and omitted optional name.
+  const withoutName = buildMumboInviteUrl("http://127.0.0.1:8080/", {
+    server: "http://127.0.0.1:9000/mumbo/",
+    channel: "lobby",
+  });
+  assert.deepEqual(parseMumboInviteUrl(withoutName), {
+    server: "http://127.0.0.1:9000/mumbo",
+    channel: "lobby",
+  });
+
+  // Reject unsafe schemes, credentials, missing fields, and token parameters.
+  const rejected = [
+    "",
+    "not-a-url",
+    "javascript:alert(1)",
+    "https://app.mumbo.example/?server=javascript:alert(1)&channel=gen",
+    "https://app.mumbo.example/?server=ws://127.0.0.1:7880&channel=gen",
+    "https://app.mumbo.example/?server=wss://voice.example.com&channel=gen",
+    "https://user:pass@app.mumbo.example/?server=https://voice.example.com&channel=gen",
+    "https://@app.mumbo.example/?server=https://voice.example.com&channel=gen",
+    "https://app.mumbo.example/?server=https://user:pass@voice.example.com&channel=gen",
+    "https://app.mumbo.example/?server=https://@voice.example.com&channel=gen",
+    "https://app.mumbo.example/?server=https://voice.example.com&channel=gen&token=jwt123",
+    "https://app.mumbo.example/?server=https://voice.example.com&channel=gen&TOKEN=jwt123",
+    "https://app.mumbo.example/?server=https://voice.example.com&channel=gen#token=jwt123",
+    "https://app.mumbo.example/?server=https://voice.example.com?token=jwt123&channel=gen",
+    "https://app.mumbo.example/?server=https://voice.example.com",
+    "https://app.mumbo.example/?channel=gen",
+    "https://app.mumbo.example/?server=https://voice.example.com&channel=%20%20",
+    "https://app.mumbo.example/?server=https://a.example&server=https://b.example&channel=gen",
+  ];
+  for (const url of rejected) {
+    assert.equal(parseMumboInviteUrl(url), null, `expected rejection for: ${url}`);
+  }
+
+  // Builder rejects unsafe inputs.
+  assert.throws(() =>
+    buildMumboInviteUrl("javascript:alert(1)", { server: "https://voice.example.com", channel: "gen" }),
+  );
+  assert.throws(() =>
+    buildMumboInviteUrl("https://app.mumbo.example/?token=abc", {
+      server: "https://voice.example.com",
+      channel: "gen",
+    }),
+  );
+  assert.throws(() =>
+    buildMumboInviteUrl("https://app.mumbo.example/", {
+      server: "https://user:pass@voice.example.com",
+      channel: "gen",
+    }),
+  );
+  assert.throws(() =>
+    buildMumboInviteUrl("https://app.mumbo.example/", {
+      server: "https://voice.example.com",
+      channel: "   ",
+    }),
+  );
+});
