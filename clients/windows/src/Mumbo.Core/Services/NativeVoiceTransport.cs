@@ -296,11 +296,15 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         lock (_sync)
         {
             ThrowIfDisposed();
-            bool effective = transmitting && !_isMuted;
+            bool effective = transmitting && !_isMuted && !_isDeafened;
             int code = MumboVoiceNative.SetTransmitting(_handle, effective);
             if (code != 0)
             {
-                throw new InvalidOperationException($"mumbo_voice_set_transmitting failed with code {code}.");
+                string? detail = ExtractNativeLastError(_handle);
+                string message = string.IsNullOrWhiteSpace(detail)
+                    ? $"mumbo_voice_set_transmitting failed with code {code}."
+                    : $"mumbo_voice_set_transmitting failed (code {code}): {detail}";
+                throw new InvalidOperationException(message);
             }
 
             _isTransmitting = effective;
@@ -382,6 +386,31 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     }
 
     private void OnFallbackStateChanged(object? sender, EventArgs e) => RaiseStateChanged();
+
+    private static string? ExtractNativeLastError(nint handle)
+    {
+        string? json = MumboVoiceNative.GetStateJson(handle);
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return null;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("last_error", out JsonElement err)
+                && err.ValueKind == JsonValueKind.String)
+            {
+                return err.GetString();
+            }
+        }
+        catch (JsonException)
+        {
+            // Ignore malformed snapshot JSON when formatting error details.
+        }
+
+        return null;
+    }
 
     private void RaiseStateChanged() => StateChanged?.Invoke(this, EventArgs.Empty);
 
