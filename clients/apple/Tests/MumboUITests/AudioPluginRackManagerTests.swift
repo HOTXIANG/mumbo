@@ -193,4 +193,90 @@ final class AudioPluginRackManagerTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertFalse(manager.startupRecoveryContext().shouldOfferSafeMode)
     }
+
+    func testCategoryOverridesPersistAndSidechainDuckingConfigAndStatuses() async throws {
+        let manager = AudioPluginRackManager(userDefaults: testDefaults, recoveryStore: recoveryStore)
+        await manager.initializeOnStartup(useSafeMode: false)
+
+        // Custom category override persists across reload.
+        manager.setCategoryOverride("Broadcast Essentials", for: "au:10:20:30")
+        XCTAssertTrue(manager.isCustomCategory(for: "au:10:20:30"))
+        XCTAssertTrue(manager.availableCategories.contains("Broadcast Essentials"))
+
+        let samplePlugin = MumboTrackPlugin(
+            id: "cat-1",
+            name: "UnknownTool",
+            subtitle: "Vendor · Effect",
+            identifier: "au:10:20:30"
+        )
+        XCTAssertEqual(manager.category(for: samplePlugin), "Broadcast Essentials")
+
+        // Ducking config syncs and persists.
+        var syncedDucking: MumboSidechainDuckingConfig?
+        manager.onSyncSidechainDucking = { cfg in syncedDucking = cfg }
+        let updatedDucking = MumboSidechainDuckingConfig(
+            enabled: true,
+            thresholdLinear: 0.08,
+            ratio: 8.0,
+            attackSeconds: 0.004,
+            releaseSeconds: 0.200,
+            sendGain: 1.2,
+            maxReductionDB: 18.0
+        )
+        manager.updateSidechainDuckingConfig(updatedDucking)
+        XCTAssertEqual(syncedDucking, updatedDucking)
+
+        // Unavailable remote sidechain route preserved and reported as placeholder.
+        _ = manager.addSendRoute(sourceKey: "remote:bob", destinationKey: "masterBus1", mode: .sidechain)
+        _ = manager.addSendRoute(sourceKey: "input", destinationKey: "masterBus1", mode: .sidechain)
+        let statuses = manager.incomingSidechainStatuses(for: "masterBus1")
+        XCTAssertEqual(statuses.count, 2)
+        let remoteStatus = statuses.first { $0.route.sourceKey == "remote:bob" }
+        let inputStatus = statuses.first { $0.route.sourceKey == "input" }
+        XCTAssertEqual(remoteStatus?.isAvailable, false)
+        XCTAssertNotNil(remoteStatus?.placeholderReason)
+        XCTAssertEqual(inputStatus?.isAvailable, true)
+
+        // Reload verifies persistence of overrides and ducking config.
+        let reloaded = AudioPluginRackManager(userDefaults: testDefaults, recoveryStore: recoveryStore)
+        XCTAssertEqual(reloaded.category(for: samplePlugin), "Broadcast Essentials")
+        XCTAssertEqual(reloaded.sidechainDuckingConfig, updatedDucking)
+
+        // Reset override falls back to auto.
+        reloaded.setCategoryOverride(nil, for: "au:10:20:30")
+        XCTAssertFalse(reloaded.isCustomCategory(for: "au:10:20:30"))
+        XCTAssertEqual(reloaded.category(for: samplePlugin), "Other")
+    }
+
+    func testPresetJSONExportImportRoundTripPreservesV2Schema() throws {
+        let manager = AudioPluginRackManager(userDefaults: testDefaults, recoveryStore: recoveryStore)
+        let plugin = MumboTrackPlugin(
+            id: "exp-1",
+            name: "AUNBandEQ",
+            subtitle: "Apple · Effect",
+            identifier: "au:1:2:3",
+            bypassed: false,
+            stageGain: 0.9,
+            mix: 0.65,
+            savedParameterValues: ["10": 3.5]
+        )
+        let preset = MumboAudioPluginChainPreset(name: "Radio Voice", slotCount: 12, plugins: [plugin])
+        let data = try manager.exportPresetJSON(preset, from: "masterBus")
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let file = try decoder.decode(MumboTrackChainPresetFile.self, from: data)
+        XCTAssertEqual(file.version, 2)
+        XCTAssertEqual(file.sourceTrackKey, "masterBus1")
+        XCTAssertEqual(file.slotCount, 12)
+        XCTAssertEqual(file.plugins.count, 1)
+        XCTAssertEqual(file.plugins[0].mix, 0.65, accuracy: 0.0001)
+
+        let imported1 = try manager.importPresetJSON(data)
+        let imported2 = try manager.importPresetJSON(data)
+        XCTAssertEqual(imported1.name, "Radio Voice")
+        XCTAssertEqual(imported2.name, "Radio Voice 2")
+        XCTAssertEqual(manager.presets.count, 2)
+        XCTAssertNotEqual(imported1.plugins[0].id, imported2.plugins[0].id)
+    }
 }

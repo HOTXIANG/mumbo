@@ -267,6 +267,18 @@ public final class MumboInStreamAudioGate: @unchecked Sendable {
         pttActive.storeRelease(active ? 1 : 0)
     }
 
+    /// Wait-free, lock-free check indicating whether the pre-fader sidechain key should be suppressed
+    /// (self-muted, deafened, or in PTT mode while PTT is released).
+    public var isSidechainKeySuppressed: Bool {
+        if selfMuted.loadAcquire() != 0 || deafened.loadAcquire() != 0 {
+            return true
+        }
+        if modeRaw.loadAcquire() == MumboInStreamTransmitMode.ptt.rawValue {
+            return pttActive.loadAcquire() == 0
+        }
+        return false
+    }
+
     public func updateVADConfiguration(_ configuration: MumboVADConfiguration) {
         let clamped = configuration.clampedForInStreamGating()
         lowerThresholdBits.storeRelaxed(clamped.lowerThreshold.bitPattern)
