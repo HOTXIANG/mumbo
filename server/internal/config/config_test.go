@@ -1,6 +1,10 @@
 package config
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestLoadFromEnvDataPath(t *testing.T) {
 	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
@@ -72,5 +76,101 @@ func TestLoadFromEnvLiveKitRPCResilience(t *testing.T) {
 	t.Setenv("LIVEKIT_RPC_RETRY_MAX_DELAY", "1s")
 	if _, err := LoadFromEnv(); err == nil {
 		t.Fatal("expected error when retry base delay exceeds max delay")
+	}
+}
+
+func TestLoadFromEnvAdminAndTrustedProxies(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+	t.Setenv("MUMBO_ADMIN_ENABLED", "")
+	t.Setenv("MUMBO_ADMIN_BOOTSTRAP_TOKEN", "")
+	t.Setenv("MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE", "")
+	t.Setenv("MUMBO_ADMIN_COOKIE_SECURE", "")
+	t.Setenv("MUMBO_TRUSTED_PROXIES", "")
+
+	// Fail-closed defaults.
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv defaults: %v", err)
+	}
+	if cfg.AdminEnabled || cfg.AdminReady() {
+		t.Fatal("expected admin disabled by default")
+	}
+	if cfg.AdminListenAddr != DefaultAdminListenAddr {
+		t.Fatalf("expected default AdminListenAddr %q, got %q", DefaultAdminListenAddr, cfg.AdminListenAddr)
+	}
+	if cfg.AdminCookieSecure {
+		t.Fatal("expected AdminCookieSecure false by default")
+	}
+	if cfg.FieldSource("MUMBO_ADMIN_ENABLED") != "default" {
+		t.Fatalf("expected default source, got %q", cfg.FieldSource("MUMBO_ADMIN_ENABLED"))
+	}
+
+	// Enabling admin without a bootstrap token fails closed.
+	t.Setenv("MUMBO_ADMIN_ENABLED", "true")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error when MUMBO_ADMIN_ENABLED=true without bootstrap token")
+	}
+
+	// Bootstrap token from env + valid IPv4/IPv6 trusted proxy CIDRs.
+	t.Setenv("MUMBO_ADMIN_BOOTSTRAP_TOKEN", "env-bootstrap-secret")
+	t.Setenv("MUMBO_ADMIN_COOKIE_SECURE", "true")
+	t.Setenv("MUMBO_TRUSTED_PROXIES", "10.0.0.1/8, 2001:db8::/32")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv with admin env token: %v", err)
+	}
+	if !cfg.AdminReady() || !cfg.AdminCookieSecure {
+		t.Fatalf("unexpected admin config: %+v", cfg)
+	}
+	if len(cfg.TrustedProxies) != 2 || cfg.TrustedProxies[0].String() != "10.0.0.0/8" || cfg.TrustedProxies[1].String() != "2001:db8::/32" {
+		t.Fatalf("unexpected trusted proxies: %+v", cfg.TrustedProxies)
+	}
+	if cfg.FieldSource("MUMBO_ADMIN_BOOTSTRAP_TOKEN") != "env" {
+		t.Fatalf("expected env source for bootstrap token, got %q", cfg.FieldSource("MUMBO_ADMIN_BOOTSTRAP_TOKEN"))
+	}
+
+	// Both token and token file rejected.
+	tokenFile := filepath.Join(t.TempDir(), "admin.token")
+	if err := os.WriteFile(tokenFile, []byte("file-bootstrap-secret\n"), 0o600); err != nil {
+		t.Fatalf("write token file: %v", err)
+	}
+	t.Setenv("MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE", tokenFile)
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error when both token and token file are set")
+	}
+
+	// Token file only loads cleanly with source=file.
+	t.Setenv("MUMBO_ADMIN_BOOTSTRAP_TOKEN", "")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv with token file: %v", err)
+	}
+	if cfg.AdminBootstrapToken != "file-bootstrap-secret" {
+		t.Fatal("expected trimmed bootstrap token from file")
+	}
+	if cfg.FieldSource("MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE") != "file" {
+		t.Fatalf("expected file source, got %q", cfg.FieldSource("MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE"))
+	}
+
+	// Empty token file rejected.
+	emptyFile := filepath.Join(t.TempDir(), "empty.token")
+	if err := os.WriteFile(emptyFile, []byte("  \n"), 0o600); err != nil {
+		t.Fatalf("write empty token file: %v", err)
+	}
+	t.Setenv("MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE", emptyFile)
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for empty bootstrap token file")
+	}
+
+	// Malformed CIDR rejected at startup.
+	t.Setenv("MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE", "")
+	t.Setenv("MUMBO_ADMIN_BOOTSTRAP_TOKEN", "env-bootstrap-secret")
+	for _, bad := range []string{"10.0.0.1", "not-a-cidr", "10.0.0.0/8, invalid", "10.0.0.0/8,"} {
+		t.Setenv("MUMBO_TRUSTED_PROXIES", bad)
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected error for malformed MUMBO_TRUSTED_PROXIES=%q", bad)
+		}
 	}
 }

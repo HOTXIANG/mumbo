@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -42,6 +43,13 @@ const (
 	DefaultMCPPath = "/mcp"
 	// DefaultMCPAllowDebugTools enables synthetic debug MCP tools by default for local dev.
 	DefaultMCPAllowDebugTools = true
+	// DefaultAdminEnabled keeps operator admin endpoints disabled by default (fail-closed).
+	DefaultAdminEnabled = false
+	// DefaultAdminListenAddr is the default loopback-only HTTP listen address for admin routes.
+	// Ports 8081-8083 are reserved for client MCP debug bridges.
+	DefaultAdminListenAddr = "127.0.0.1:8090"
+	// DefaultAdminCookieSecure controls the Secure attribute on admin cookies when not over TLS.
+	DefaultAdminCookieSecure = false
 )
 
 // Config holds runtime configuration for mumbo-server.
@@ -68,28 +76,79 @@ type Config struct {
 	MCPPath                  string
 	MCPAuthToken             string
 	MCPAllowDebugTools       bool
+	AdminEnabled             bool
+	AdminListenAddr          string
+	AdminBootstrapToken      string
+	AdminBootstrapTokenFile  string
+	AdminCookieSecure        bool
+	TrustedProxies           []netip.Prefix
+	sources                  map[string]string
+}
+
+// FieldSource returns the configuration origin ("default", "env", or "file")
+// for the given environment variable key.
+func (c Config) FieldSource(envKey string) string {
+	if c.sources != nil {
+		if src, ok := c.sources[envKey]; ok && src != "" {
+			return src
+		}
+	}
+	return "default"
+}
+
+// AdminReady reports whether operator admin routes are explicitly enabled with
+// a non-empty bootstrap credential.
+func (c Config) AdminReady() bool {
+	return c.AdminEnabled && strings.TrimSpace(c.AdminBootstrapToken) != ""
 }
 
 // LoadFromEnv returns a Config populated from environment variables with safe
 // local development defaults.
 func LoadFromEnv() (Config, error) {
+	sources := make(map[string]string)
+
+	getStr := func(key, fallback string) string {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			sources[key] = "env"
+			return v
+		}
+		sources[key] = "default"
+		return fallback
+	}
+
 	dataPath := DefaultDataPath
+	sources["MUMBO_DATA_PATH"] = "default"
 	if raw, ok := os.LookupEnv("MUMBO_DATA_PATH"); ok {
 		dataPath = strings.TrimSpace(raw)
+		sources["MUMBO_DATA_PATH"] = "env"
+	}
+
+	adminListenAddr := DefaultAdminListenAddr
+	sources["MUMBO_ADMIN_LISTEN_ADDR"] = "default"
+	if raw, ok := os.LookupEnv("MUMBO_ADMIN_LISTEN_ADDR"); ok {
+		adminListenAddr = strings.TrimSpace(raw)
+		sources["MUMBO_ADMIN_LISTEN_ADDR"] = "env"
+	}
+
+	mcpAuthToken := strings.TrimSpace(os.Getenv("MUMBO_MCP_AUTH_TOKEN"))
+	if mcpAuthToken != "" {
+		sources["MUMBO_MCP_AUTH_TOKEN"] = "env"
+	} else {
+		sources["MUMBO_MCP_AUTH_TOKEN"] = "default"
 	}
 
 	cfg := Config{
-		ListenAddr:               envOrDefault("MUMBO_LISTEN_ADDR", DefaultListenAddr),
-		LiveKitURL:               envOrDefault("LIVEKIT_URL", DefaultLiveKitURL),
-		LiveKitAPIKey:            envOrDefault("LIVEKIT_API_KEY", DefaultLiveKitAPIKey),
-		LiveKitAPISecret:         envOrDefault("LIVEKIT_API_SECRET", DefaultLiveKitAPISecret),
+		ListenAddr:               getStr("MUMBO_LISTEN_ADDR", DefaultListenAddr),
+		LiveKitURL:               getStr("LIVEKIT_URL", DefaultLiveKitURL),
+		LiveKitAPIKey:            getStr("LIVEKIT_API_KEY", DefaultLiveKitAPIKey),
+		LiveKitAPISecret:         getStr("LIVEKIT_API_SECRET", DefaultLiveKitAPISecret),
 		LiveKitRPCTimeout:        DefaultLiveKitRPCTimeout,
 		LiveKitRPCMaxAttempts:    DefaultLiveKitRPCMaxAttempts,
 		LiveKitRPCRetryBaseDelay: DefaultLiveKitRPCRetryBaseDelay,
 		LiveKitRPCRetryMaxDelay:  DefaultLiveKitRPCRetryMaxDelay,
 		DataPath:                 dataPath,
-		ServerName:               envOrDefault("MUMBO_SERVER_NAME", DefaultServerName),
-		ServerVersion:            envOrDefault("MUMBO_SERVER_VERSION", DefaultServerVersion),
+		ServerName:               getStr("MUMBO_SERVER_NAME", DefaultServerName),
+		ServerVersion:            getStr("MUMBO_SERVER_VERSION", DefaultServerVersion),
 		ProtocolVersion:          DefaultProtocolVersion,
 		ReadHeaderTimeout:        5 * time.Second,
 		ReadTimeout:              15 * time.Second,
@@ -98,9 +157,13 @@ func LoadFromEnv() (Config, error) {
 		ShutdownTimeout:          10 * time.Second,
 		TokenTTL:                 DefaultTokenTTL,
 		MCPEnabled:               DefaultMCPEnabled,
-		MCPPath:                  envOrDefault("MUMBO_MCP_PATH", DefaultMCPPath),
-		MCPAuthToken:             strings.TrimSpace(os.Getenv("MUMBO_MCP_AUTH_TOKEN")),
+		MCPPath:                  getStr("MUMBO_MCP_PATH", DefaultMCPPath),
+		MCPAuthToken:             mcpAuthToken,
 		MCPAllowDebugTools:       DefaultMCPAllowDebugTools,
+		AdminEnabled:             DefaultAdminEnabled,
+		AdminListenAddr:          adminListenAddr,
+		AdminCookieSecure:        DefaultAdminCookieSecure,
+		sources:                  sources,
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_MCP_ENABLED")); raw != "" {
@@ -109,6 +172,7 @@ func LoadFromEnv() (Config, error) {
 			return Config{}, fmt.Errorf("invalid MUMBO_MCP_ENABLED %q: %w", raw, err)
 		}
 		cfg.MCPEnabled = enabled
+		sources["MUMBO_MCP_ENABLED"] = "env"
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_MCP_DEBUG_TOOLS")); raw != "" {
@@ -117,6 +181,7 @@ func LoadFromEnv() (Config, error) {
 			return Config{}, fmt.Errorf("invalid MUMBO_MCP_DEBUG_TOOLS %q: %w", raw, err)
 		}
 		cfg.MCPAllowDebugTools = allow
+		sources["MUMBO_MCP_DEBUG_TOOLS"] = "env"
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_TOKEN_TTL")); raw != "" {
@@ -125,6 +190,7 @@ func LoadFromEnv() (Config, error) {
 			return Config{}, fmt.Errorf("invalid MUMBO_TOKEN_TTL %q: %w", raw, err)
 		}
 		cfg.TokenTTL = ttl
+		sources["MUMBO_TOKEN_TTL"] = "env"
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_SHUTDOWN_TIMEOUT")); raw != "" {
@@ -133,6 +199,7 @@ func LoadFromEnv() (Config, error) {
 			return Config{}, fmt.Errorf("invalid MUMBO_SHUTDOWN_TIMEOUT %q: %w", raw, err)
 		}
 		cfg.ShutdownTimeout = timeout
+		sources["MUMBO_SHUTDOWN_TIMEOUT"] = "env"
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("LIVEKIT_RPC_TIMEOUT")); raw != "" {
@@ -141,6 +208,7 @@ func LoadFromEnv() (Config, error) {
 			return Config{}, fmt.Errorf("invalid LIVEKIT_RPC_TIMEOUT %q: %w", raw, err)
 		}
 		cfg.LiveKitRPCTimeout = timeout
+		sources["LIVEKIT_RPC_TIMEOUT"] = "env"
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("LIVEKIT_RPC_MAX_ATTEMPTS")); raw != "" {
@@ -149,6 +217,7 @@ func LoadFromEnv() (Config, error) {
 			return Config{}, fmt.Errorf("invalid LIVEKIT_RPC_MAX_ATTEMPTS %q: %w", raw, err)
 		}
 		cfg.LiveKitRPCMaxAttempts = attempts
+		sources["LIVEKIT_RPC_MAX_ATTEMPTS"] = "env"
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("LIVEKIT_RPC_RETRY_BASE_DELAY")); raw != "" {
@@ -157,6 +226,7 @@ func LoadFromEnv() (Config, error) {
 			return Config{}, fmt.Errorf("invalid LIVEKIT_RPC_RETRY_BASE_DELAY %q: %w", raw, err)
 		}
 		cfg.LiveKitRPCRetryBaseDelay = delay
+		sources["LIVEKIT_RPC_RETRY_BASE_DELAY"] = "env"
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("LIVEKIT_RPC_RETRY_MAX_DELAY")); raw != "" {
@@ -165,6 +235,56 @@ func LoadFromEnv() (Config, error) {
 			return Config{}, fmt.Errorf("invalid LIVEKIT_RPC_RETRY_MAX_DELAY %q: %w", raw, err)
 		}
 		cfg.LiveKitRPCRetryMaxDelay = delay
+		sources["LIVEKIT_RPC_RETRY_MAX_DELAY"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_ADMIN_ENABLED")); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_ADMIN_ENABLED %q: %w", raw, err)
+		}
+		cfg.AdminEnabled = enabled
+		sources["MUMBO_ADMIN_ENABLED"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_ADMIN_COOKIE_SECURE")); raw != "" {
+		secure, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_ADMIN_COOKIE_SECURE %q: %w", raw, err)
+		}
+		cfg.AdminCookieSecure = secure
+		sources["MUMBO_ADMIN_COOKIE_SECURE"] = "env"
+	}
+
+	rawAdminToken := strings.TrimSpace(os.Getenv("MUMBO_ADMIN_BOOTSTRAP_TOKEN"))
+	rawAdminTokenFile := strings.TrimSpace(os.Getenv("MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE"))
+	if rawAdminToken != "" && rawAdminTokenFile != "" {
+		return Config{}, errors.New("set only one of MUMBO_ADMIN_BOOTSTRAP_TOKEN or MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE")
+	}
+	if rawAdminToken != "" {
+		cfg.AdminBootstrapToken = rawAdminToken
+		sources["MUMBO_ADMIN_BOOTSTRAP_TOKEN"] = "env"
+	} else if rawAdminTokenFile != "" {
+		data, err := os.ReadFile(rawAdminTokenFile)
+		if err != nil {
+			return Config{}, fmt.Errorf("failed to read MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE: %w", err)
+		}
+		token := strings.TrimSpace(string(data))
+		if token == "" {
+			return Config{}, errors.New("MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE must not be empty")
+		}
+		cfg.AdminBootstrapToken = token
+		cfg.AdminBootstrapTokenFile = rawAdminTokenFile
+		sources["MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE"] = "file"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_TRUSTED_PROXIES")); raw != "" {
+		proxies, err := parseTrustedProxies(raw)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.TrustedProxies = proxies
+		sources["MUMBO_TRUSTED_PROXIES"] = "env"
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -214,12 +334,30 @@ func (c Config) Validate() error {
 			return errors.New("MUMBO_MCP_PATH must be non-empty and start with /")
 		}
 	}
+	if c.AdminEnabled && strings.TrimSpace(c.AdminBootstrapToken) == "" {
+		return errors.New("MUMBO_ADMIN_BOOTSTRAP_TOKEN or MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE must be set when MUMBO_ADMIN_ENABLED=true")
+	}
+	for _, p := range c.TrustedProxies {
+		if !p.IsValid() {
+			return errors.New("MUMBO_TRUSTED_PROXIES contains an invalid CIDR prefix")
+		}
+	}
 	return nil
 }
 
-func envOrDefault(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
+func parseTrustedProxies(raw string) ([]netip.Prefix, error) {
+	parts := strings.Split(raw, ",")
+	proxies := make([]netip.Prefix, 0, len(parts))
+	for _, part := range parts {
+		candidate := strings.TrimSpace(part)
+		if candidate == "" {
+			return nil, fmt.Errorf("invalid MUMBO_TRUSTED_PROXIES entry %q: empty CIDR", raw)
+		}
+		prefix, err := netip.ParsePrefix(candidate)
+		if err != nil {
+			return nil, fmt.Errorf("invalid MUMBO_TRUSTED_PROXIES CIDR %q: %w", candidate, err)
+		}
+		proxies = append(proxies, prefix.Masked())
 	}
-	return fallback
+	return proxies, nil
 }

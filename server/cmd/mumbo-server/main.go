@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
 	"github.com/HOTXIANG/mumbo/server/internal/api"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
@@ -107,16 +108,41 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	reconcileInitialPresence(reconcileCtx, roomManager, store, tracker, logger)
 	cancelReconcile()
 
+	useDedicatedAdmin := cfg.AdminReady() && cfg.AdminListenAddr != "" && cfg.AdminListenAddr != cfg.ListenAddr
+	var adminSvc *adminauth.Service
+	if cfg.AdminReady() {
+		cookiePath := adminauth.SharedCookiePath
+		if useDedicatedAdmin {
+			cookiePath = adminauth.DefaultCookiePath
+		}
+		adminSvc, err = adminauth.NewService(adminauth.Options{
+			BootstrapToken: cfg.AdminBootstrapToken,
+			TrustedProxies: cfg.TrustedProxies,
+			CookiePath:     cookiePath,
+			CookieSecure:   cfg.AdminCookieSecure,
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	opts := []api.Option{
+		api.WithRoomManager(roomManager),
+		api.WithPresenceTracker(tracker),
+		api.WithEventLog(eventLog),
+		api.WithPresenceStore(mcpPresence),
+		api.WithSharedAdminRoutes(!useDedicatedAdmin),
+	}
+	if adminSvc != nil {
+		opts = append(opts, api.WithAdminService(adminSvc))
+	}
 	handler := api.NewHandlerWithOptions(
 		cfg,
 		store,
 		minter,
 		minter,
 		logger,
-		api.WithRoomManager(roomManager),
-		api.WithPresenceTracker(tracker),
-		api.WithEventLog(eventLog),
-		api.WithPresenceStore(mcpPresence),
+		opts...,
 	)
 
 	srv := &http.Server{
@@ -128,30 +154,80 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		IdleTimeout:       cfg.IdleTimeout,
 	}
 
-	errCh := make(chan error, 1)
+	var adminSrv *http.Server
+	if useDedicatedAdmin {
+		adminHandler := api.NewAdminHandler(cfg, adminSvc, logger)
+		if adminHandler != nil {
+			adminSrv = &http.Server{
+				Addr:              cfg.AdminListenAddr,
+				Handler:           adminHandler,
+				ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+				ReadTimeout:       cfg.ReadTimeout,
+				WriteTimeout:      cfg.WriteTimeout,
+				IdleTimeout:       cfg.IdleTimeout,
+			}
+		}
+	}
+
+	return serveHTTPServers(ctx, cfg, srv, adminSrv, logger)
+}
+
+func serveHTTPServers(ctx context.Context, cfg config.Config, srv, adminSrv *http.Server, logger *slog.Logger) error {
+	servers := 1
+	if adminSrv != nil {
+		servers = 2
+	}
+	errCh := make(chan error, servers)
+
 	go func() {
 		logger.Info("mumbo-server listening",
-			"addr", cfg.ListenAddr,
+			"addr", srv.Addr,
 			"livekit_url", cfg.LiveKitURL,
 			"version", cfg.ServerVersion,
 			"mcp_enabled", cfg.MCPEnabled,
 			"mcp_path", cfg.MCPPath,
+			"admin_enabled", cfg.AdminReady(),
 		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
-		close(errCh)
 	}()
 
+	if adminSrv != nil {
+		go func() {
+			logger.Info("mumbo-server admin listener listening",
+				"addr", adminSrv.Addr,
+				"cookie_secure", cfg.AdminCookieSecure,
+			)
+			if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}()
+	}
+
+	var firstErr error
 	select {
-	case err := <-errCh:
-		return err
+	case firstErr = <-errCh:
 	case <-ctx.Done():
 		logger.Info("shutdown signal received, draining connections")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
-		defer cancel()
-		return srv.Shutdown(shutdownCtx)
 	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancel()
+
+	var shutdownErrs []error
+	if firstErr != nil {
+		shutdownErrs = append(shutdownErrs, firstErr)
+	}
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		shutdownErrs = append(shutdownErrs, err)
+	}
+	if adminSrv != nil {
+		if err := adminSrv.Shutdown(shutdownCtx); err != nil {
+			shutdownErrs = append(shutdownErrs, err)
+		}
+	}
+	return errors.Join(shutdownErrs...)
 }
 
 func reconcileInitialPresence(
