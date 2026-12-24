@@ -292,6 +292,24 @@ pub trait VoiceTransport: Send {
     fn set_loopback_gain(&mut self, _gain: f32) -> f32 {
         LOOPBACK_DEFAULT_GAIN
     }
+
+    /// Enumerates available audio input and output devices without opening the
+    /// microphone on cold start.
+    fn list_audio_devices(&self) -> mumbo_voice::AudioDeviceList {
+        mumbo_voice::AudioDeviceList::default()
+    }
+
+    /// Selects the preferred audio input device (`None` resets to system default).
+    fn set_input_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        let _ = device_id;
+        Ok(())
+    }
+
+    /// Selects the preferred audio output device (`None` resets to system default).
+    fn set_output_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        let _ = device_id;
+        Ok(())
+    }
 }
 
 /// Offline in-memory [`VoiceTransport`] used for unit tests and UI previews
@@ -852,6 +870,25 @@ impl VoiceTransport for DesktopVoiceAdapter {
 
     fn set_loopback_gain(&mut self, gain: f32) -> f32 {
         self.inner.set_loopback_gain(gain)
+    }
+
+    fn list_audio_devices(&self) -> mumbo_voice::AudioDeviceList {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner.list_audio_devices()
+    }
+
+    fn set_input_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner
+            .set_input_device(device_id)
+            .map_err(|err| VoiceError::Transport(err.to_string()))
+    }
+
+    fn set_output_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner
+            .set_output_device(device_id)
+            .map_err(|err| VoiceError::Transport(err.to_string()))
     }
 }
 

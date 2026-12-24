@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
+	"github.com/HOTXIANG/mumbo/server/internal/attachments"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/message"
@@ -45,6 +46,7 @@ type createMessageRequest struct {
 	Body              string         `json:"body"`
 	Format            message.Format `json:"format,omitempty"`
 	ReplyToID         string         `json:"reply_to_id,omitempty"`
+	AttachmentIDs     []string       `json:"attachment_ids,omitempty"`
 }
 
 type messageMutationResponse struct {
@@ -287,6 +289,9 @@ func (s *Server) handleCreateChannelMessage(w http.ResponseWriter, r *http.Reque
 	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeChannel), ch.ID, authIdentity) {
 		return
 	}
+	if !s.validateMessageAttachments(w, r.Context(), req.AttachmentIDs, authIdentity, attachments.ScopeChannel, ch.ID, "") {
+		return
+	}
 
 	msg, dup, err := s.messages.Create(message.CreateInput{
 		ClientMsgID:       req.ClientMsgID,
@@ -297,6 +302,7 @@ func (s *Server) handleCreateChannelMessage(w http.ResponseWriter, r *http.Reque
 		Body:              req.Body,
 		Format:            req.Format,
 		ReplyToID:         req.ReplyToID,
+		AttachmentIDs:     req.AttachmentIDs,
 	})
 	if err != nil {
 		s.writeMessageError(w, err, "create channel message")
@@ -304,6 +310,17 @@ func (s *Server) handleCreateChannelMessage(w http.ResponseWriter, r *http.Reque
 	}
 
 	if !dup {
+		if len(msg.AttachmentIDs) > 0 {
+			if err := s.attachments.BindMessage(r.Context(), attachments.BindRequest{
+				AttachmentIDs:    msg.AttachmentIDs,
+				UploaderIdentity: authIdentity,
+				Scope:            attachments.ScopeChannel,
+				ChannelID:        ch.ID,
+				MessageID:        msg.ID,
+			}); err != nil {
+				s.logger.Warn("failed to bind channel message attachments", "message_id", msg.ID, "error", err)
+			}
+		}
 		s.publicEvents.PublishMessageCreated(msg, ch.RoomName())
 		s.eventLog.Record("message_created", ch.ID, map[string]any{
 			"message_id":      msg.ID,
@@ -347,6 +364,9 @@ func (s *Server) handleCreateTreeBroadcastMessage(w http.ResponseWriter, r *http
 	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeTree), rootID, authIdentity) {
 		return
 	}
+	if !s.validateMessageAttachments(w, r.Context(), req.AttachmentIDs, authIdentity, attachments.ScopeTree, rootID, "") {
+		return
+	}
 
 	targets, roomsByID := collectChannelSubtree(s.channels.List(), rootID)
 	if len(targets) > message.MaxTreeBroadcastChannels {
@@ -363,6 +383,7 @@ func (s *Server) handleCreateTreeBroadcastMessage(w http.ResponseWriter, r *http
 		Body:              req.Body,
 		Format:            req.Format,
 		ReplyToID:         req.ReplyToID,
+		AttachmentIDs:     req.AttachmentIDs,
 	})
 	if err != nil {
 		s.writeMessageError(w, err, "broadcast tree message")
@@ -370,6 +391,17 @@ func (s *Server) handleCreateTreeBroadcastMessage(w http.ResponseWriter, r *http
 	}
 
 	if !dup {
+		if len(req.AttachmentIDs) > 0 && len(msgs) > 0 {
+			if err := s.attachments.BindMessage(r.Context(), attachments.BindRequest{
+				AttachmentIDs:    msgs[0].AttachmentIDs,
+				UploaderIdentity: authIdentity,
+				Scope:            attachments.ScopeTree,
+				ChannelID:        rootID,
+				MessageID:        msgs[0].ID,
+			}); err != nil {
+				s.logger.Warn("failed to bind tree broadcast attachments", "root_channel_id", rootID, "error", err)
+			}
+		}
 		for _, m := range msgs {
 			s.publicEvents.PublishMessageCreated(m, roomsByID[m.ChannelID])
 		}
@@ -456,6 +488,9 @@ func (s *Server) handleCreateDirectMessage(w http.ResponseWriter, r *http.Reques
 	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeDirect), "direct", authIdentity) {
 		return
 	}
+	if !s.validateMessageAttachments(w, r.Context(), req.AttachmentIDs, authIdentity, attachments.ScopeDirect, "", peerIdentity) {
+		return
+	}
 
 	w.Header().Set("Cache-Control", "no-store")
 	msg, dup, err := s.messages.Create(message.CreateInput{
@@ -467,6 +502,7 @@ func (s *Server) handleCreateDirectMessage(w http.ResponseWriter, r *http.Reques
 		Body:              req.Body,
 		Format:            req.Format,
 		ReplyToID:         req.ReplyToID,
+		AttachmentIDs:     req.AttachmentIDs,
 	})
 	if err != nil {
 		s.writeMessageError(w, err, "create direct message")
@@ -475,6 +511,17 @@ func (s *Server) handleCreateDirectMessage(w http.ResponseWriter, r *http.Reques
 
 	// Never publish direct message content or private metadata to public SSE or logs.
 	if !dup {
+		if len(msg.AttachmentIDs) > 0 {
+			if err := s.attachments.BindMessage(r.Context(), attachments.BindRequest{
+				AttachmentIDs:     msg.AttachmentIDs,
+				UploaderIdentity:  authIdentity,
+				Scope:             attachments.ScopeDirect,
+				RecipientIdentity: peerIdentity,
+				MessageID:         msg.ID,
+			}); err != nil {
+				s.logger.Warn("failed to bind direct message attachments", "message_id", msg.ID, "error", err)
+			}
+		}
 		writeJSON(w, http.StatusCreated, messageMutationResponse{Message: msg, Deduplicated: false})
 		return
 	}

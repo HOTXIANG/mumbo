@@ -1215,7 +1215,6 @@ impl LiveKitVoiceAdapter {
                 Arc::clone(&self.loopback.active),
                 Arc::clone(&self.loopback.deafened),
                 Arc::clone(&self.loopback.gain_bits),
-                Arc::clone(&self.loopback.ring),
                 Arc::clone(&self.loopback.meter),
                 self.loopback.meter_origin,
             ));
@@ -1434,7 +1433,6 @@ impl LiveKitVoiceAdapter {
             Arc::clone(&active_flag),
             Arc::clone(&deafened_flag),
             Arc::clone(&self.loopback.gain_bits),
-            Arc::clone(&self.loopback.ring),
             Arc::clone(&meter),
             meter_origin,
         ));
@@ -2368,11 +2366,12 @@ async fn run_local_loopback_monitor_task(
     active: Arc<AtomicBool>,
     deafened: Arc<AtomicBool>,
     gain_bits: Arc<std::sync::atomic::AtomicU32>,
-    ring: Arc<LockFreeSpscRingBuffer>,
     meter: Arc<AtomicAudioMeter>,
     meter_origin: Instant,
 ) {
-    let mut scratch = Vec::<i16>::new();
+    // Dedicated per-task buffer: never share `self.loopback.ring` across concurrent
+    // Tokio tasks so strict SPSC invariants hold even during rapid track resubscribes.
+    let mut scaled_buf = Vec::<i16>::new();
     loop {
         if !active.load(Ordering::Acquire) || *cancel_rx.borrow() {
             break;
@@ -2391,21 +2390,22 @@ async fn run_local_loopback_monitor_task(
                 if !active.load(Ordering::Acquire) {
                     break;
                 }
-                let written = ring.push(&frame.data);
-                if written == 0 {
-                    continue;
-                }
-                if scratch.len() < written {
-                    scratch.resize(written, 0);
-                }
                 let is_deafened = deafened.load(Ordering::Acquire);
                 let gain = clamp_loopback_gain(f32::from_bits(gain_bits.load(Ordering::Acquire)));
-                let popped = ring.pop_scaled(&mut scratch[..written], gain, is_deafened);
                 if is_deafened || gain == 0.0 {
                     meter.reset();
-                } else if popped > 0 {
-                    meter.observe_pcm_i16(&scratch[..popped], meter_now_ms(meter_origin));
+                    continue;
                 }
+                if scaled_buf.len() < frame.data.len() {
+                    scaled_buf.resize(frame.data.len(), 0);
+                }
+                for (dst, &src) in scaled_buf[..frame.data.len()]
+                    .iter_mut()
+                    .zip(frame.data.iter())
+                {
+                    *dst = (src as f32 * gain).round().clamp(-32_768.0, 32_767.0) as i16;
+                }
+                meter.observe_pcm_i16(&scaled_buf[..frame.data.len()], meter_now_ms(meter_origin));
             }
         }
     }
@@ -2419,7 +2419,6 @@ async fn run_loopback_subscriber_event_loop(
     active: Arc<AtomicBool>,
     deafened: Arc<AtomicBool>,
     gain_bits: Arc<std::sync::atomic::AtomicU32>,
-    ring: Arc<LockFreeSpscRingBuffer>,
     meter: Arc<AtomicAudioMeter>,
     meter_origin: Instant,
 ) {
@@ -2451,6 +2450,11 @@ async fn run_loopback_subscriber_event_loop(
                             let _ = old_tx.send(true);
                             old_task.abort();
                         }
+                        if deafened.load(Ordering::Acquire) {
+                            audio_track.disable();
+                        } else {
+                            audio_track.enable();
+                        }
                         let (tx, rx) = watch::channel(false);
                         let stream = NativeAudioStream::with_options(
                             audio_track.rtc_track(),
@@ -2461,7 +2465,7 @@ async fn run_loopback_subscriber_event_loop(
                             },
                         );
                         // Scale/gate subscribed SFU loopback PCM via `gain_bits` and `deafened`
-                        // and push into the shared SPSC monitor ring buffer for playout/metering.
+                        // inside a per-task buffer (no shared SPSC ring contention).
                         // Direct OS speaker playout is driven by WebRTC AdmProxy (`PlatformAudio`).
                         let task = tokio::spawn(run_local_loopback_monitor_task(
                             stream,
@@ -2469,7 +2473,6 @@ async fn run_loopback_subscriber_event_loop(
                             Arc::clone(&active),
                             Arc::clone(&deafened),
                             Arc::clone(&gain_bits),
-                            Arc::clone(&ring),
                             Arc::clone(&meter),
                             meter_origin,
                         ));

@@ -411,6 +411,8 @@ export class MumboWebClientController {
     try {
       const next = this.state.isDeafened ? false : !this.state.isMuted;
       if (this.state.isDeafened) {
+        this.localLoopback.setMuted(false);
+        this.serverLoopback?.setMuted(false);
         await this.session.setDeafened(false);
       }
       await this.session.setMuted(next);

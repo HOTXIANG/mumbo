@@ -1681,9 +1681,9 @@ impl LockFreeSpscRingBuffer {
         let write = self.write_idx.load(Ordering::Acquire);
         if let Some(target_read) = target_read_opt {
             let available = write.wrapping_sub(read);
-            let skip = target_read.wrapping_sub(read).min(available);
-            if skip > 0 {
-                read = read.wrapping_add(skip);
+            let skip = target_read.wrapping_sub(read);
+            if skip > 0 && skip <= available {
+                read = target_read;
                 self.read_idx.store(read, Ordering::Release);
             }
             self.consumer_epoch.store(next_epoch, Ordering::Release);
@@ -3763,6 +3763,22 @@ mod tests {
         let mut reset_out = [9i16; 2];
         assert_eq!(ring.pop_scaled(&mut reset_out, 0.8, false), 0);
         assert_eq!(reset_out, [0, 0]);
+
+        // Regression: preempted request_reset() whose snapshot_write falls behind read_idx
+        // must NOT underflow into skipping newly written samples.
+        let r2 = LockFreeSpscRingBuffer::new(8);
+        assert_eq!(r2.push(&[100, 200, 300, 400]), 4);
+        let mut pre = [0i16; 4];
+        assert_eq!(r2.pop_scaled(&mut pre, 1.0, false), 4);
+        // Simulate stale reset target behind current read_idx (read_idx=4, target=2).
+        r2.reset_target_write
+            .store(2, std::sync::atomic::Ordering::Release);
+        r2.reset_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert_eq!(r2.push(&[500, 600]), 2);
+        let mut fresh = [0i16; 2];
+        assert_eq!(r2.pop_scaled(&mut fresh, 1.0, false), 2);
+        assert_eq!(fresh, [500, 600]);
     }
 
     #[test]

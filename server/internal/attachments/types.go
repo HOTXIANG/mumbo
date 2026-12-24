@@ -1,0 +1,205 @@
+package attachments
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"io"
+	"regexp"
+	"strings"
+	"time"
+)
+
+const (
+	// DefaultMaxBytes is the default maximum accepted upload size (10 MiB).
+	DefaultMaxBytes int64 = 10 << 20
+	// DefaultThumbMaxDimension is the default maximum width/height of generated thumbnails.
+	DefaultThumbMaxDimension = 320
+	// DefaultMaxImageDimension caps width and height to prevent decompression bombs.
+	DefaultMaxImageDimension = 8192
+	// DefaultMaxImagePixels caps total decoded pixel count (32 megapixels).
+	DefaultMaxImagePixels int64 = 32 * 1024 * 1024
+	// DefaultOrphanTTL is the default lifetime for unreferenced uploads before cleanup.
+	DefaultOrphanTTL = time.Hour
+	// DefaultCleanupInterval is the default interval between orphan cleanup sweeps.
+	DefaultCleanupInterval = 5 * time.Minute
+	// MaxAttachmentsPerMessage caps how many attachment IDs can be bound to one message.
+	MaxAttachmentsPerMessage = 10
+)
+
+// Variant identifies which stored representation of an attachment to serve.
+type Variant string
+
+const (
+	// VariantOriginal serves the sanitized original image.
+	VariantOriginal Variant = "original"
+	// VariantThumb serves the server-generated thumbnail image.
+	VariantThumb Variant = "thumb"
+)
+
+// ParseVariant validates and normalizes the requested variant query parameter.
+func ParseVariant(raw string) (Variant, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" || trimmed == string(VariantOriginal) {
+		return VariantOriginal, nil
+	}
+	if trimmed == string(VariantThumb) {
+		return VariantThumb, nil
+	}
+	return "", ErrInvalidVariant
+}
+
+// Scope describes the access control scope of an attachment.
+type Scope string
+
+const (
+	// ScopeUnbound indicates an uploaded attachment not yet bound to a channel or DM.
+	ScopeUnbound Scope = ""
+	// ScopeChannel indicates an attachment visible to members of ChannelID.
+	ScopeChannel Scope = "channel"
+	// ScopeTree indicates an attachment broadcast across a channel subtree rooted at ChannelID.
+	ScopeTree Scope = "tree"
+	// ScopeDirect indicates an attachment strictly visible to UploaderIdentity and RecipientIdentity.
+	ScopeDirect Scope = "direct"
+)
+
+var (
+	// ErrInvalidID indicates a malformed attachment identifier.
+	ErrInvalidID = errors.New("invalid attachment id")
+	// ErrInvalidVariant indicates an unsupported variant query parameter.
+	ErrInvalidVariant = errors.New("variant must be 'original' or 'thumb'")
+	// ErrNotFound indicates the attachment does not exist or has expired.
+	ErrNotFound = errors.New("attachment not found")
+	// ErrExpired indicates the attachment has passed its orphan or retention TTL.
+	ErrExpired = errors.New("attachment has expired")
+	// ErrUnsupportedMediaType indicates the payload is not an allowed PNG, JPEG, WebP, or GIF image.
+	ErrUnsupportedMediaType = errors.New("unsupported media type; only PNG, JPEG, WebP, and GIF images are allowed")
+	// ErrTooLarge indicates the upload exceeds the configured byte limit.
+	ErrTooLarge = errors.New("attachment exceeds maximum allowed size")
+	// ErrInvalidImage indicates a corrupt, truncated, or unsafe image payload.
+	ErrInvalidImage = errors.New("invalid or corrupt image payload")
+	// ErrImageTooLargeDimensions indicates image dimensions exceed safety bounds.
+	ErrImageTooLargeDimensions = errors.New("image dimensions exceed maximum allowed bounds")
+	// ErrForbidden indicates the caller is not permitted to access or bind the attachment.
+	ErrForbidden = errors.New("attachment access forbidden")
+	// ErrAlreadyBound indicates an attachment is already bound to a different scope/target.
+	ErrAlreadyBound = errors.New("attachment is already bound to another target")
+	// ErrPathTraversal indicates an attempted path escape in local storage.
+	ErrPathTraversal = errors.New("path traversal detected")
+)
+
+var validIDPattern = regexp.MustCompile(`^att_[0-9a-f]{32}$`)
+
+// NewID generates a cryptographically random, path-safe attachment identifier.
+func NewID() string {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		panic("attachments: crypto/rand failed: " + err.Error())
+	}
+	return "att_" + hex.EncodeToString(buf[:])
+}
+
+// IsValidID reports whether id matches the strict canonical attachment ID format.
+func IsValidID(id string) bool {
+	return validIDPattern.MatchString(id)
+}
+
+// ExtensionForMIME returns the canonical file extension (without dot) for an allowed MIME type.
+func ExtensionForMIME(mimeType string) string {
+	switch strings.ToLower(strings.TrimSpace(mimeType)) {
+	case "image/png":
+		return "png"
+	case "image/jpeg":
+		return "jpg"
+	case "image/gif":
+		return "gif"
+	case "image/webp":
+		return "webp"
+	default:
+		return "bin"
+	}
+}
+
+// Metadata describes a stored image attachment and its access control binding.
+type Metadata struct {
+	ID                string    `json:"id"`
+	MIMEType          string    `json:"mime_type"`
+	ThumbMIMEType     string    `json:"thumb_mime_type"`
+	Width             int       `json:"width"`
+	Height            int       `json:"height"`
+	ThumbWidth        int       `json:"thumb_width"`
+	ThumbHeight       int       `json:"thumb_height"`
+	SizeBytes         int64     `json:"size_bytes"`
+	ThumbSizeBytes    int64     `json:"thumb_size_bytes"`
+	ETag              string    `json:"etag"`
+	ThumbETag         string    `json:"thumb_etag"`
+	UploaderIdentity  string    `json:"uploader_identity"`
+	Scope             Scope     `json:"scope,omitempty"`
+	ChannelID         string    `json:"channel_id,omitempty"`
+	RecipientIdentity string    `json:"recipient_identity,omitempty"`
+	MessageID         string    `json:"message_id,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
+	ExpiresAt         time.Time `json:"expires_at,omitempty"`
+	Referenced        bool      `json:"referenced"`
+}
+
+// BindRequest attaches one or more uploaded attachments to a persisted message and access scope.
+type BindRequest struct {
+	AttachmentIDs     []string
+	UploaderIdentity  string
+	Scope             Scope
+	ChannelID         string
+	RecipientIdentity string
+	MessageID         string
+}
+
+// Store defines the pluggable persistence contract for image attachments.
+// Local disk, in-memory, and S3-compatible object backends implement this interface.
+type Store interface {
+	// Put stores sanitized original and thumbnail blobs alongside attachment metadata.
+	Put(ctx context.Context, meta Metadata, original, thumb []byte) (Metadata, error)
+
+	// GetMetadata returns stored metadata for id.
+	GetMetadata(ctx context.Context, id string) (Metadata, error)
+
+	// Open returns attachment metadata and a reader for the requested variant.
+	Open(ctx context.Context, id string, variant Variant) (Metadata, io.ReadCloser, error)
+
+	// ValidateForMessage verifies that every attachment ID exists, is owned by
+	// UploaderIdentity, is not expired, and is compatible with the target scope.
+	ValidateForMessage(ctx context.Context, req BindRequest) error
+
+	// BindMessage marks attachments as referenced by a message and binds their
+	// channel or direct-message access control scope.
+	BindMessage(ctx context.Context, req BindRequest) error
+
+	// Delete removes an attachment and all of its stored variants.
+	Delete(ctx context.Context, id string) error
+
+	// CleanupOrphans deletes unreferenced expired uploads (and any referenced
+	// attachments past retention expiration) and returns the number removed.
+	CleanupOrphans(ctx context.Context, now time.Time) (int, error)
+}
+
+// ObjectBackend defines a minimal S3-compatible object storage contract so
+// operators can wire an S3/MinIO/R2 client without changing attachment handlers.
+type ObjectBackend interface {
+	PutObject(ctx context.Context, key string, data []byte, contentType string) error
+	GetObject(ctx context.Context, key string) (io.ReadCloser, error)
+	DeleteObject(ctx context.Context, key string) error
+	ListKeys(ctx context.Context, prefix string) ([]string, error)
+}
+
+// S3Config holds optional S3-compatible bucket configuration.
+type S3Config struct {
+	Bucket   string
+	Endpoint string
+	Region   string
+	Prefix   string
+}
+
+// Enabled reports whether an S3 bucket is configured.
+func (c S3Config) Enabled() bool {
+	return strings.TrimSpace(c.Bucket) != ""
+}
