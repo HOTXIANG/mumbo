@@ -12,13 +12,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     zeroize_string, AudioProfile, AudioQoSStats, E2eeConfig, E2eeKeyInputMode, E2eeKeyStatus,
-    ParticipantState, VadConfig, VoiceConnectionState, VoiceJoinParams, VoiceMediaOptions,
+    LoopbackMode, LoopbackTelemetry, ParticipantState, ServerLoopbackParams, VadConfig,
+    VoiceConnectionState, VoiceJoinParams, VoiceMediaOptions,
 };
 
 #[cfg(not(feature = "livekit"))]
 use crate::{
     ChannelSwitchAck, ChannelSwitchInbox, ChannelSwitchValidator, E2eeSessionController,
-    MockVoiceTransport, VoiceTransport,
+    LoopbackController, MockVoiceTransport, VoiceTransport,
 };
 
 #[cfg(feature = "livekit")]
@@ -71,6 +72,11 @@ struct FfiStateSnapshot {
     transmitting: bool,
     ptt_active: bool,
     local_audio_level: f32,
+    loopback_mode: LoopbackMode,
+    loopback_gain: f32,
+    loopback_uplink_paused: bool,
+    loopback_audio_level: f32,
+    loopback_telemetry: Option<LoopbackTelemetry>,
     vad_config: VadConfig,
     audio_profile: AudioProfile,
     e2ee: E2eeKeyStatus,
@@ -102,6 +108,8 @@ struct VoiceSession {
     channel_switch_validator: ChannelSwitchValidator,
     #[cfg(not(feature = "livekit"))]
     channel_switch_inbox: ChannelSwitchInbox,
+    #[cfg(not(feature = "livekit"))]
+    loopback: LoopbackController,
     last_error: Option<String>,
 }
 
@@ -109,6 +117,7 @@ impl Drop for VoiceSession {
     fn drop(&mut self) {
         #[cfg(not(feature = "livekit"))]
         {
+            self.loopback.stop();
             self.e2ee.clear_and_zeroize();
             self.channel_switch_inbox.clear();
         }
@@ -131,6 +140,7 @@ impl VoiceSession {
             e2ee: E2eeSessionController::new(),
             channel_switch_validator: ChannelSwitchValidator::default(),
             channel_switch_inbox: ChannelSwitchInbox::default(),
+            loopback: LoopbackController::new(),
             last_error: None,
         }
     }
@@ -176,6 +186,10 @@ impl VoiceSession {
             options.deafened,
             matches!(state, VoiceConnectionState::Connected),
         );
+        #[cfg(feature = "livekit")]
+        let loopback = self.transport.loopback_state();
+        #[cfg(not(feature = "livekit"))]
+        let loopback = self.loopback.snapshot(options.deafened);
 
         FfiStateSnapshot {
             backend: self.backend,
@@ -186,6 +200,11 @@ impl VoiceSession {
             transmitting,
             ptt_active: self.ptt_active,
             local_audio_level,
+            loopback_mode: loopback.mode,
+            loopback_gain: loopback.gain,
+            loopback_uplink_paused: loopback.uplink_paused,
+            loopback_audio_level: loopback.audio_level,
+            loopback_telemetry: loopback.telemetry,
             vad_config: self.vad_config,
             audio_profile: options.audio_profile,
             e2ee,
@@ -329,6 +348,8 @@ pub unsafe extern "C" fn mumbo_voice_connect(
         display_name: req.display_name,
     };
 
+    #[cfg(not(feature = "livekit"))]
+    session.loopback.stop();
     let connect_res = session.transport.connect(params.clone(), options);
     zeroize_string(&mut params.token);
 
@@ -375,6 +396,8 @@ pub unsafe extern "C" fn mumbo_voice_disconnect(handle: *mut MumboVoiceHandle) -
 
     match session.transport.disconnect() {
         Ok(()) => {
+            #[cfg(not(feature = "livekit"))]
+            session.loopback.stop();
             session.transmitting = false;
             session.ptt_active = false;
             session.active_room = None;
@@ -507,7 +530,10 @@ pub unsafe extern "C" fn mumbo_voice_set_transmitting(
         }
 
         let options = session.transport.media_options();
-        session.transmitting = transmitting && !options.muted && !options.deafened;
+        session.transmitting = transmitting
+            && !options.muted
+            && !options.deafened
+            && !session.loopback.is_uplink_paused();
         session.last_error = None;
         MUMBO_VOICE_OK
     }
@@ -598,7 +624,10 @@ pub unsafe extern "C" fn mumbo_voice_set_ptt_active(
                 return MUMBO_VOICE_ERR_TRANSPORT;
             }
             let options = session.transport.media_options();
-            let effective = active && !options.muted && !options.deafened;
+            let effective = active
+                && !options.muted
+                && !options.deafened
+                && !session.loopback.is_uplink_paused();
             session.ptt_active = effective;
             session.transmitting = effective;
             session.last_error = None;
@@ -1214,6 +1243,181 @@ pub unsafe extern "C" fn mumbo_voice_poll_channel_switch_json(
     result.unwrap_or(ptr::null_mut())
 }
 
+/// Enables or disables local SPSC ring-buffer audio loopback monitoring.
+/// Works offline and online; pauses normal channel uplink while active.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_set_loopback_local(
+    handle: *mut MumboVoiceHandle,
+    enabled: bool,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        #[cfg(feature = "livekit")]
+        {
+            match session.transport.set_loopback_local(enabled) {
+                Ok(()) => {
+                    if enabled {
+                        session.transmitting = false;
+                        session.ptt_active = false;
+                    }
+                    session.last_error = None;
+                    MUMBO_VOICE_OK
+                }
+                Err(err) => {
+                    session.last_error = Some(err.to_string());
+                    MUMBO_VOICE_ERR_TRANSPORT
+                }
+            }
+        }
+        #[cfg(not(feature = "livekit"))]
+        {
+            session.loopback.set_local(enabled);
+            if enabled {
+                session.transmitting = false;
+                session.ptt_active = false;
+            }
+            session.last_error = None;
+            MUMBO_VOICE_OK
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Starts dual-identity LiveKit SFU server audio loopback from a JSON payload
+/// describing [`ServerLoopbackParams`]. Raw tokens and `room_name` are never
+/// echoed in state JSON, stderr, or error messages.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+/// `params_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_start_server_loopback(
+    handle: *mut MumboVoiceHandle,
+    params_json: *const c_char,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || params_json.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `params_json` is non-null and caller guarantees NUL-termination.
+        let raw = match unsafe { CStr::from_ptr(params_json) }.to_str() {
+            Ok(s) => s,
+            Err(_) => return MUMBO_VOICE_ERR_UTF8,
+        };
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        // Never echo serde error details that might contain raw token text.
+        let params: ServerLoopbackParams = match serde_json::from_str(raw) {
+            Ok(p) => p,
+            Err(_) => {
+                session.last_error = Some("invalid loopback session parameters JSON".to_string());
+                return MUMBO_VOICE_ERR_JSON;
+            }
+        };
+        #[cfg(feature = "livekit")]
+        let res = session.transport.start_server_loopback(params);
+        #[cfg(not(feature = "livekit"))]
+        let res = session.loopback.start_server(params);
+
+        match res {
+            Ok(()) => {
+                session.transmitting = false;
+                session.ptt_active = false;
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Stops any active local or server audio loopback monitoring session.
+/// Idempotent and safe to call with NULL.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_stop_loopback(handle: *mut MumboVoiceHandle) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        #[cfg(feature = "livekit")]
+        let res = session.transport.stop_loopback();
+        #[cfg(not(feature = "livekit"))]
+        let res: Result<(), crate::VoiceError> = {
+            session.loopback.stop();
+            Ok(())
+        };
+        match res {
+            Ok(()) => {
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Sets loopback monitoring playback gain in `[0.0, 1.0]`.
+/// Out-of-range values are clamped; `NaN` falls back to `0.8`.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_set_loopback_gain(
+    handle: *mut MumboVoiceHandle,
+    gain: f32,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        #[cfg(feature = "livekit")]
+        let _ = session.transport.set_loopback_gain(gain);
+        #[cfg(not(feature = "livekit"))]
+        let _ = session.loopback.set_gain(gain);
+        session.last_error = None;
+        MUMBO_VOICE_OK
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1257,6 +1461,22 @@ mod tests {
             );
             assert_eq!(
                 mumbo_voice_set_ptt_active(ptr::null_mut(), true),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_set_loopback_local(ptr::null_mut(), true),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_start_server_loopback(ptr::null_mut(), ptr::null()),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_stop_loopback(ptr::null_mut()),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_set_loopback_gain(ptr::null_mut(), 0.5),
                 MUMBO_VOICE_ERR_NULL
             );
             assert!(mumbo_voice_state_json(ptr::null_mut()).is_null());
@@ -1815,6 +2035,132 @@ mod tests {
             assert_eq!(
                 mumbo_voice_connect(handle, invalid_payload.as_ptr()),
                 MUMBO_VOICE_ERR_TRANSPORT
+            );
+
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[cfg(not(feature = "livekit"))]
+    #[test]
+    fn ffi_loopback_lifecycle_gain_clamp_and_token_redaction() {
+        let handle = mumbo_voice_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            // Default state exposes loopback_mode = "off" and gain = 0.8.
+            let initial = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(initial["loopback_mode"], "off");
+            assert!((initial["loopback_gain"].as_f64().unwrap() - 0.8).abs() < 1e-5);
+            assert_eq!(initial["loopback_uplink_paused"], false);
+
+            // Local loopback works offline.
+            assert_eq!(mumbo_voice_set_loopback_local(handle, true), MUMBO_VOICE_OK);
+            let local = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(local["loopback_mode"], "local");
+            assert_eq!(local["loopback_uplink_paused"], true);
+
+            // Gain clamping & NaN fallback.
+            assert_eq!(mumbo_voice_set_loopback_gain(handle, -0.5), MUMBO_VOICE_OK);
+            assert_eq!(
+                read_and_free(mumbo_voice_state_json(handle))["loopback_gain"],
+                0.0
+            );
+            assert_eq!(mumbo_voice_set_loopback_gain(handle, 1.9), MUMBO_VOICE_OK);
+            assert_eq!(
+                read_and_free(mumbo_voice_state_json(handle))["loopback_gain"],
+                1.0
+            );
+            assert_eq!(
+                mumbo_voice_set_loopback_gain(handle, f32::NAN),
+                MUMBO_VOICE_OK
+            );
+            let nan_state = read_and_free(mumbo_voice_state_json(handle));
+            assert!((nan_state["loopback_gain"].as_f64().unwrap() - 0.8).abs() < 1e-5);
+
+            // Malformed JSON containing secret-looking text must never leak into state JSON.
+            let bad_json =
+                CString::new(r#"{"publisher_token":"TOP_SECRET_MALFORMED_TOKEN""#).unwrap();
+            assert_eq!(
+                mumbo_voice_start_server_loopback(handle, bad_json.as_ptr()),
+                MUMBO_VOICE_ERR_JSON
+            );
+            let bad_state = read_and_free(mumbo_voice_state_json(handle)).to_string();
+            assert!(!bad_state.contains("TOP_SECRET_MALFORMED_TOKEN"));
+
+            // Server loopback start never leaks tokens or room_name in state JSON.
+            let pub_tok = "FAKE_PUB_JWT_TOKEN_XYZ_9876";
+            let sub_tok = "FAKE_SUB_JWT_TOKEN_ABC_1234";
+            let room_name = "mumbo-loopback-secret-nonce";
+            let params_json = CString::new(
+                serde_json::json!({
+                    "session_id": "lb-sess-1",
+                    "room_name": room_name,
+                    "url": "wss://livekit.example.com",
+                    "publisher_token": pub_tok,
+                    "subscriber_token": sub_tok,
+                    "publisher_identity": "pub-alice",
+                    "subscriber_identity": "sub-alice",
+                    "audio_profile": "music_hifi"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_start_server_loopback(handle, params_json.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            let srv = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(srv["loopback_mode"], "server");
+            assert_eq!(srv["loopback_uplink_paused"], true);
+            assert_eq!(srv["loopback_telemetry"]["audio_profile"], "music_hifi");
+            let srv_text = srv.to_string();
+            assert!(!srv_text.contains(pub_tok));
+            assert!(!srv_text.contains(sub_tok));
+            assert!(!srv_text.contains(room_name));
+
+            // Connect stops loopback and resumes normal uplink gating.
+            let join_json = CString::new(
+                serde_json::json!({
+                    "url": "ws://127.0.0.1:7880",
+                    "token": "join-tok",
+                    "channel_id": "general",
+                    "room_name": "mumbo-general",
+                    "identity": "alice",
+                    "display_name": "Alice"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_connect(handle, join_json.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            let joined = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(joined["loopback_mode"], "off");
+            assert_eq!(joined["loopback_uplink_paused"], false);
+
+            // While loopback is active during a connected room, transmitting/PTT stay paused.
+            assert_eq!(mumbo_voice_set_loopback_local(handle, true), MUMBO_VOICE_OK);
+            assert_eq!(mumbo_voice_set_transmitting(handle, true), MUMBO_VOICE_OK);
+            assert_eq!(mumbo_voice_set_ptt_active(handle, true), MUMBO_VOICE_OK);
+            let paused = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(paused["transmitting"], false);
+            assert_eq!(paused["ptt_active"], false);
+            assert_eq!(paused["loopback_uplink_paused"], true);
+
+            // Deafen zeroes loopback_audio_level cleanly.
+            assert_eq!(mumbo_voice_set_deafened(handle, true), MUMBO_VOICE_OK);
+            let deaf = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(deaf["deafened"], true);
+            assert_eq!(deaf["loopback_audio_level"], 0.0);
+
+            // Stop loopback is idempotent.
+            assert_eq!(mumbo_voice_stop_loopback(handle), MUMBO_VOICE_OK);
+            assert_eq!(mumbo_voice_stop_loopback(handle), MUMBO_VOICE_OK);
+            assert_eq!(
+                read_and_free(mumbo_voice_state_json(handle))["loopback_mode"],
+                "off"
             );
 
             mumbo_voice_destroy(handle);

@@ -2,12 +2,14 @@ import Foundation
 
 /// Severity levels for structured client diagnostics logging, ordered strictly
 /// from most verbose (`.verbose`) to highest severity (`.error`).
-public enum MumboLogLevel: Int, Comparable, Codable, CaseIterable, Sendable {
+public enum MumboLogLevel: Int, Comparable, Codable, CaseIterable, Identifiable, Sendable {
     case verbose = 0
     case debug = 1
     case info = 2
     case warning = 3
     case error = 4
+
+    public var id: Int { rawValue }
 
     public var label: String {
         switch self {
@@ -16,6 +18,16 @@ public enum MumboLogLevel: Int, Comparable, Codable, CaseIterable, Sendable {
         case .info: return "info"
         case .warning: return "warning"
         case .error: return "error"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .verbose: return "Verbose"
+        case .debug: return "Debug"
+        case .info: return "Info"
+        case .warning: return "Warning"
+        case .error: return "Error"
         }
     }
 
@@ -59,7 +71,7 @@ public enum MumboLogLevel: Int, Comparable, Codable, CaseIterable, Sendable {
 }
 
 /// Functional categories for structured client diagnostics logging.
-public enum MumboLogCategory: String, Codable, CaseIterable, Sendable {
+public enum MumboLogCategory: String, Codable, CaseIterable, Identifiable, Sendable {
     case session
     case transport
     case audio
@@ -68,6 +80,21 @@ public enum MumboLogCategory: String, Codable, CaseIterable, Sendable {
     case ui
     case mcp
     case security
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .session: return "Session"
+        case .transport: return "Transport"
+        case .audio: return "Audio"
+        case .rack: return "Audio Rack"
+        case .network: return "Network"
+        case .ui: return "UI"
+        case .mcp: return "MCP"
+        case .security: return "Security"
+        }
+    }
 
     public init?(parsing rawValue: String) {
         let normalized = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -126,6 +153,31 @@ public struct MumboLogPolicy: Equatable, Sendable {
     public func shouldLog(level: MumboLogLevel, category: MumboLogCategory) -> Bool {
         level >= effectiveLevel(for: category)
     }
+
+    public func hasEnvironmentOverride(for category: MumboLogCategory) -> Bool {
+        if let rawEnvCategory = environment[Self.environmentKey(for: category)],
+           MumboLogLevel(parsing: rawEnvCategory) != nil {
+            return true
+        }
+        if let rawEnvGlobal = environment[Self.globalEnvironmentKey],
+           MumboLogLevel(parsing: rawEnvGlobal) != nil {
+            return true
+        }
+        return false
+    }
+
+    public mutating func setLocalCategoryOverride(_ level: MumboLogLevel?, for category: MumboLogCategory) {
+        if let level {
+            localCategoryOverrides[category] = level
+        } else {
+            localCategoryOverrides.removeValue(forKey: category)
+        }
+    }
+
+    public mutating func resetLocalOverrides() {
+        localDefaultLevel = nil
+        localCategoryOverrides = [:]
+    }
 }
 
 /// Deterministic, pure `Foundation` secret redactor for log messages and metadata.
@@ -139,31 +191,45 @@ public enum MumboLogRedactor {
         "token",
         "jwt",
         "password",
+        "passphrase",
+        "channel_password",
+        "server_password",
         "secret",
+        "client_secret",
         "authorization",
+        "bearer",
         "api_key",
         "apikey",
+        "x_api_key",
         "access_token",
         "refresh_token",
+        "session_token",
+        "auth_token",
+        "id_token",
+        "cookie",
+        "set_cookie",
         "livekit_api_secret",
         "mumbo_mcp_auth_token"
     ]
 
     // Precompiled thread-safe regexes for inline secret detection.
-    private static let bearerRegex = makeRegex(
-        #"(?i)\b(Bearer)\s+([^\s,;\"'<>\])]+)"#
+    private static let authSchemeRegex = makeRegex(
+        #"(?i)\b(Bearer|Basic)\s+([^\s,;\"'<>\])]+)"#
+    )
+    private static let urlCredentialsRegex = makeRegex(
+        #"(?i)(https?|wss?)://([^/\s:@]+):([^/\s@]+)@"#
     )
     private static let jwtRegex = makeRegex(
         #"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]+={0,2}(?![A-Za-z0-9_=-])"#
     )
     // Longer keys come first so compound names match cleanly before shorter prefixes.
     private static let keyValueRegex = makeRegex(
-        #"(?i)(?<![A-Za-z0-9_])(livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|access[_-]token|refresh[_-]token|api[_-]?key|password|secret|token|jwt)(\s*=\s*)("[^"]*"|'[^']*'|[^\s&,;\"'<>\])]+)"#
+        #"(?i)(?<![A-Za-z0-9_])(livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|channel[_-]password|server[_-]password|client[_-]secret|session[_-]token|refresh[_-]token|access[_-]token|auth[_-]token|x[_-]api[_-]key|id[_-]token|passphrase|api[_-]?key|password|secret|token|jwt)(\s*=\s*)("[^"]*"|'[^']*'|[^\s&,;\"'<>\])]+)"#
     )
     // Matches JSON-like or header-like `key: value` fragments (excluding `Authorization`,
-    // which is handled by `bearerRegex` so `Authorization: Bearer <redacted>` stays readable).
+    // which is handled by `authSchemeRegex` so `Authorization: Bearer <redacted>` stays readable).
     private static let colonKeyValueRegex = makeRegex(
-        #"(?i)(?<![A-Za-z0-9_])(["']?(?:livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|access[_-]token|refresh[_-]token|api[_-]?key|password|secret|token|jwt)["']?)(\s*:\s*)("[^"]*"|'[^']*'|[^\s&,;\"'<>\])]+)"#
+        #"(?i)(?<![A-Za-z0-9_])(["']?(?:livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|channel[_-]password|server[_-]password|client[_-]secret|session[_-]token|refresh[_-]token|access[_-]token|auth[_-]token|x[_-]api[_-]key|id[_-]token|passphrase|api[_-]?key|password|secret|token|jwt)["']?)(\s*:\s*)("[^"]*"|'[^']*'|[^\s&,;\"'<>\])]+)"#
     )
 
     public static func isSensitiveKey(_ key: String) -> Bool {
@@ -177,7 +243,8 @@ public enum MumboLogRedactor {
     public static func redactMessage(_ message: String) -> String {
         guard !message.isEmpty else { return message }
         var result = message
-        result = replaceBearerValues(in: result)
+        result = replaceCaptureGroup(in: result, regex: authSchemeRegex, groupIndex: 2, replacement: redactedValue)
+        result = replaceCaptureGroup(in: result, regex: urlCredentialsRegex, groupIndex: 3, replacement: redactedValue)
         result = replaceKeyValueSecrets(in: result, regex: keyValueRegex)
         result = replaceKeyValueSecrets(in: result, regex: colonKeyValueRegex)
         result = replaceMatches(in: result, regex: jwtRegex, replacement: redactedValue)
@@ -232,17 +299,23 @@ public enum MumboLogRedactor {
         return mutable as String
     }
 
-    private static func replaceBearerValues(in text: String) -> String {
+    private static func replaceCaptureGroup(
+        in text: String,
+        regex: NSRegularExpression,
+        groupIndex: Int,
+        replacement: String
+    ) -> String {
         let nsText = text as NSString
         let fullRange = NSRange(location: 0, length: nsText.length)
-        let matches = bearerRegex.matches(in: text, options: [], range: fullRange)
+        let matches = regex.matches(in: text, options: [], range: fullRange)
         guard !matches.isEmpty else { return text }
 
         let mutable = NSMutableString(string: text)
         for match in matches.reversed() {
-            guard match.numberOfRanges >= 3 else { continue }
-            let valueRange = match.range(at: 2)
-            mutable.replaceCharacters(in: valueRange, with: redactedValue)
+            guard match.numberOfRanges > groupIndex else { continue }
+            let valueRange = match.range(at: groupIndex)
+            guard valueRange.location != NSNotFound else { continue }
+            mutable.replaceCharacters(in: valueRange, with: replacement)
         }
         return mutable as String
     }
@@ -276,13 +349,15 @@ public enum MumboLogRedactor {
 }
 
 /// A single structured, redacted diagnostics log record.
-public struct MumboLogEntry: Codable, Equatable, Sendable {
+public struct MumboLogEntry: Codable, Equatable, Identifiable, Sendable {
     public let sequenceID: UInt64
     public let timestampISO8601: String
     public let level: MumboLogLevel
     public let category: MumboLogCategory
     public let message: String
     public let metadata: [String: String]
+
+    public var id: UInt64 { sequenceID }
 
     enum CodingKeys: String, CodingKey {
         case sequenceID = "sequence_id"
@@ -316,6 +391,7 @@ public struct MumboLogEntry: Codable, Equatable, Sendable {
 /// never enter memory.
 public final class MumboDiagnosticsLogBuffer: @unchecked Sendable {
     public static let defaultCapacity = 512
+    public static let shared = MumboDiagnosticsLogBuffer()
 
     public let capacity: Int
 
@@ -368,6 +444,52 @@ public final class MumboDiagnosticsLogBuffer: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         activePolicy = initialPolicy
+    }
+
+    public func setLocalDefaultLevel(_ level: MumboLogLevel?) {
+        lock.lock()
+        defer { lock.unlock() }
+        activePolicy.localDefaultLevel = level
+    }
+
+    public func setLocalCategoryOverride(_ level: MumboLogLevel?, for category: MumboLogCategory) {
+        lock.lock()
+        defer { lock.unlock() }
+        activePolicy.setLocalCategoryOverride(level, for: category)
+    }
+
+    public func applyLocalPreferences(
+        defaultLevel: MumboLogLevel,
+        categoryOverrides: [MumboLogCategory: MumboLogLevel]
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        activePolicy.localDefaultLevel = defaultLevel
+        activePolicy.localCategoryOverrides = categoryOverrides
+    }
+
+    public func resetLocalPolicyOverrides() {
+        lock.lock()
+        defer { lock.unlock() }
+        activePolicy.resetLocalOverrides()
+    }
+
+    public func exportPlainText(
+        exporter: MumboDiagnosticsExporter = MumboDiagnosticsExporter(),
+        minLevel: MumboLogLevel? = nil,
+        category: MumboLogCategory? = nil,
+        limit: Int? = nil
+    ) -> String {
+        exporter.exportPlainText(entries: entries(minLevel: minLevel, category: category, limit: limit))
+    }
+
+    public func exportJSONL(
+        exporter: MumboDiagnosticsExporter = MumboDiagnosticsExporter(),
+        minLevel: MumboLogLevel? = nil,
+        category: MumboLogCategory? = nil,
+        limit: Int? = nil
+    ) throws -> String {
+        try exporter.exportJSONL(entries: entries(minLevel: minLevel, category: category, limit: limit))
     }
 
     /// Evaluates the active policy, redacts `message` and `metadata`, and appends

@@ -1,5 +1,12 @@
 import MumboCore
 import SwiftUI
+import UniformTypeIdentifiers
+import UserNotifications
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
 
 public extension MumboColorSchemeOption {
     var preferredColorScheme: ColorScheme? {
@@ -11,43 +18,180 @@ public extension MumboColorSchemeOption {
     }
 }
 
-/// Unified Preferences view (Audio, Audio Rack, Appearance, About).
+/// Pure-Foundation plain-text document used by SwiftUI `.fileExporter` for
+/// redacted diagnostics export without invoking external archiver subprocesses.
+public struct MumboPlainTextExportDocument: FileDocument, Sendable {
+    public static var readableContentTypes: [UTType] { [.plainText] }
+
+    public var text: String
+
+    public init(text: String) {
+        self.text = text
+    }
+
+    public init(configuration: ReadConfiguration) throws {
+        if let data = configuration.file.regularFileContents,
+           let decoded = String(data: data, encoding: .utf8) {
+            self.text = decoded
+        } else {
+            self.text = ""
+        }
+    }
+
+    public func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: Data(text.utf8))
+    }
+}
+
+/// Platform-safe summary of `UNAuthorizationStatus`.
+public enum MumboNotificationAuthorizationState: String, Equatable, Sendable {
+    case notDetermined
+    case authorized
+    case denied
+    case provisional
+    case unavailable
+
+    public var displayLabel: String {
+        switch self {
+        case .notDetermined: return "Not Requested"
+        case .authorized: return "Authorized"
+        case .denied: return "Denied"
+        case .provisional: return "Provisional"
+        case .unavailable: return "Unavailable"
+        }
+    }
+}
+
+/// Unified Preferences view (Audio, Audio Rack, Appearance, Notifications, Logging, About).
 public struct PreferencesView: View {
     @ObservedObject var store: MumboSessionStore
     @ObservedObject var preferences: MumboPreferencesStore
     @ObservedObject var rackManager: AudioPluginRackManager
+    private let logBuffer: MumboDiagnosticsLogBuffer
+
+    @Environment(\.openURL) private var openURL
 
     @State private var showingMixer = false
     @State private var showingTTSSettings = false
     @State private var pendingVADToken: MumboAudioPreserveToken?
+    @State private var notificationAuthState: MumboNotificationAuthorizationState = .notDetermined
+    @State private var viewerMinLevel: MumboLogLevel = .verbose
+    @State private var viewerCategory: MumboLogCategory? = nil
+    @State private var logEntries: [MumboLogEntry] = []
+    @State private var showingLogExporter = false
+    @State private var exportDocument = MumboPlainTextExportDocument(text: "")
+    @State private var exportStatusMessage: String?
+    @State private var showingApacheLicense = false
+    @State private var showingThirdPartyNotices = false
 
     public init(
         store: MumboSessionStore,
         preferences: MumboPreferencesStore,
-        rackManager: AudioPluginRackManager
+        rackManager: AudioPluginRackManager,
+        logBuffer: MumboDiagnosticsLogBuffer = .shared
     ) {
         self.store = store
         self.preferences = preferences
         self.rackManager = rackManager
+        self.logBuffer = logBuffer
+    }
+
+    public static var appShortVersion: String {
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false ? raw : nil) ?? "dev"
+    }
+
+    public static var appBuildNumber: String {
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false ? raw : nil) ?? "0"
+    }
+
+    public static var appVersionSummary: String {
+        "\(appShortVersion) (\(appBuildNumber))"
+    }
+
+    private static var currentPlatformLabel: String {
+        #if os(macOS)
+        return "macos"
+        #elseif os(iOS)
+        return "ios"
+        #else
+        return "apple"
+        #endif
+    }
+
+    private static var canUseUserNotifications: Bool {
+        Bundle.main.bundleIdentifier != nil
     }
 
     public var body: some View {
-        TabView {
-            audioTab
-                .tabItem { Label("Audio", systemImage: "waveform") }
+        Group {
+            #if os(macOS)
+            TabView {
+                audioTab
+                    .tabItem { Label(l10n("Audio"), systemImage: "waveform") }
 
-            rackTab
-                .tabItem { Label("Audio Rack", systemImage: "slider.horizontal.3") }
+                rackTab
+                    .tabItem { Label(l10n("Audio Rack"), systemImage: "slider.horizontal.3") }
 
-            appearanceTab
-                .tabItem { Label("Appearance", systemImage: "paintbrush") }
+                appearanceTab
+                    .tabItem { Label(l10n("Appearance"), systemImage: "paintbrush") }
 
-            aboutTab
-                .tabItem { Label("About", systemImage: "info.circle") }
+                notificationsTab
+                    .tabItem { Label(l10n("Notifications"), systemImage: "bell.badge") }
+
+                loggingTab
+                    .tabItem { Label(l10n("Logging"), systemImage: "doc.text.magnifyingglass") }
+
+                aboutTab
+                    .tabItem { Label(l10n("About"), systemImage: "info.circle") }
+            }
+            .frame(minWidth: 580, minHeight: 480)
+            #else
+            NavigationStack {
+                List {
+                    NavigationLink {
+                        audioTab.navigationTitle(l10n("Audio"))
+                    } label: {
+                        Label(l10n("Audio"), systemImage: "waveform")
+                    }
+
+                    NavigationLink {
+                        rackTab.navigationTitle(l10n("Audio Rack"))
+                    } label: {
+                        Label(l10n("Audio Rack"), systemImage: "slider.horizontal.3")
+                    }
+
+                    NavigationLink {
+                        appearanceTab.navigationTitle(l10n("Appearance"))
+                    } label: {
+                        Label(l10n("Appearance"), systemImage: "paintbrush")
+                    }
+
+                    NavigationLink {
+                        notificationsTab.navigationTitle(l10n("Notifications"))
+                    } label: {
+                        Label(l10n("Notifications"), systemImage: "bell.badge")
+                    }
+
+                    NavigationLink {
+                        loggingTab.navigationTitle(l10n("Logging"))
+                    } label: {
+                        Label(l10n("Logging"), systemImage: "doc.text.magnifyingglass")
+                    }
+
+                    NavigationLink {
+                        aboutTab.navigationTitle(l10n("About"))
+                    } label: {
+                        Label(l10n("About"), systemImage: "info.circle")
+                    }
+                }
+                .navigationTitle(l10n("Preferences"))
+            }
+            #endif
         }
-        #if os(macOS)
-        .frame(minWidth: 520, minHeight: 540)
-        #endif
         .sheet(isPresented: $showingMixer) {
             AudioPluginMixerView(rackManager: rackManager, store: store)
         }
@@ -58,6 +202,34 @@ public struct PreferencesView: View {
                 preserveToken: token
             )
         }
+        .fileExporter(
+            isPresented: $showingLogExporter,
+            document: exportDocument,
+            contentType: .plainText,
+            defaultFilename: "mumbo-diagnostics-redacted.txt"
+        ) { result in
+            switch result {
+            case .success(let url):
+                exportStatusMessage = "\(l10n("Exported to")) \(url.lastPathComponent)"
+            case .failure(let error):
+                exportStatusMessage = "\(l10n("Export failed")): \(error.localizedDescription)"
+            }
+        }
+        .onAppear {
+            syncLoggingPolicyToBuffer()
+            refreshLogEntries()
+        }
+        .task {
+            await refreshNotificationAuthorizationStatus()
+        }
+        .onChange(of: preferences.defaultLogLevel) { _, _ in
+            syncLoggingPolicyToBuffer()
+            refreshLogEntries()
+        }
+        .onChange(of: preferences.logCategoryOverrides) { _, _ in
+            syncLoggingPolicyToBuffer()
+            refreshLogEntries()
+        }
     }
 
     private var silenceHoldBinding: Binding<Double> {
@@ -67,9 +239,11 @@ public struct PreferencesView: View {
         )
     }
 
+    // MARK: - Audio
+
     private var audioTab: some View {
         Form {
-            Section("Microphone Meter") {
+            Section(l10n("Microphone Meter")) {
                 AudioBarView(
                     level: store.localAudioLevel,
                     lower: preferences.vadLowerThreshold,
@@ -101,7 +275,7 @@ public struct PreferencesView: View {
                         .foregroundStyle(.secondary)
                 }
                 HStack {
-                    Text("Silence Below")
+                    Text(l10n("Silence Below"))
                         .font(.caption)
                     Slider(value: $preferences.vadLowerThreshold, in: 0.0...0.95)
                     Text("\(Int((preferences.vadLowerThreshold * 100).rounded()))%")
@@ -109,7 +283,7 @@ public struct PreferencesView: View {
                         .frame(width: 40, alignment: .trailing)
                 }
                 HStack {
-                    Text("Speech Above")
+                    Text(l10n("Speech Above"))
                         .font(.caption)
                     Slider(value: $preferences.vadUpperThreshold, in: 0.05...1.0)
                     Text("\(Int((preferences.vadUpperThreshold * 100).rounded()))%")
@@ -136,10 +310,10 @@ public struct PreferencesView: View {
                 }
             }
 
-            Section("Transmit Mode") {
-                Picker("Mode", selection: $preferences.transmitMode) {
-                    Text("Voice Activity").tag(MumboTransmitMode.vad)
-                    Text("Push to Talk").tag(MumboTransmitMode.ptt)
+            Section(l10n("Transmit Mode")) {
+                Picker(l10n("Mode"), selection: $preferences.transmitMode) {
+                    Text(l10n("Voice Activity")).tag(MumboTransmitMode.vad)
+                    Text(l10n("Push to Talk")).tag(MumboTransmitMode.ptt)
                     Text("Continuous").tag(MumboTransmitMode.continuous)
                 }
                 .pickerStyle(.segmented)
@@ -150,19 +324,18 @@ public struct PreferencesView: View {
                 }
 
                 if preferences.transmitMode == .ptt {
-                    Picker("PTT Hotkey", selection: $preferences.pttHotkeyCode) {
+                    #if os(macOS)
+                    PTTKeyRecorderRow(binding: $preferences.pttBinding)
+                    PTTPermissionGuidanceBanner()
+                    #else
+                    Picker(l10n("PTT Hotkey"), selection: $preferences.pttHotkeyCode) {
                         ForEach(MumboPTTHotkeyOption.allCases) { option in
                             Text(option.displayName).tag(option.rawValue)
                         }
                     }
-
-                    #if os(macOS)
-                    Text("PTT hotkey is in-app focus only and works while Mumbo is the active window.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                     #endif
 
-                    Toggle("Show Floating PTT Button", isOn: $preferences.showPTTButton)
+                    Toggle(l10n("Show Floating PTT Button"), isOn: $preferences.showPTTButton)
                         .onChange(of: preferences.showPTTButton) { _, show in
                             store.showPTTButton = show
                         }
@@ -224,11 +397,11 @@ public struct PreferencesView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section("Voice Processing") {
-                Toggle("Echo Cancellation / Noise Suppression", isOn: $preferences.voiceProcessingEnabled)
+            Section(l10n("Voice Processing")) {
+                Toggle(l10n("Echo Cancellation / Noise Suppression"), isOn: $preferences.voiceProcessingEnabled)
             }
 
-            Section("Audio Loopback Test") {
+            Section(l10n("Audio Loopback Test")) {
                 AudioLoopbackSectionView(store: store, preferences: preferences)
             }
 
@@ -258,32 +431,34 @@ public struct PreferencesView: View {
         #endif
     }
 
+    // MARK: - Audio Rack
+
     private var rackTab: some View {
         Form {
-            Section("Status") {
-                LabeledContent("Safe Mode") {
-                    Text(rackManager.isSafeModeActive ? "Active (Bypassed)" : "Off")
+            Section(l10n("Status")) {
+                LabeledContent(l10n("Safe Mode")) {
+                    Text(rackManager.isSafeModeActive ? l10n("Active (Bypassed)") : l10n("Off"))
                         .foregroundStyle(rackManager.isSafeModeActive ? .orange : .green)
                 }
-                LabeledContent("Input Plugins") {
+                LabeledContent(l10n("Input Plugins")) {
                     Text("\(rackManager.plugins(for: MumboTrackKey.input.rawKey).count)")
                 }
-                LabeledContent("Master Bus Plugins") {
+                LabeledContent(l10n("Master Bus Plugins")) {
                     Text("\(rackManager.plugins(for: MumboTrackKey.masterBus.rawKey).count)")
                 }
-                LabeledContent("Saved Presets") {
+                LabeledContent(l10n("Saved Presets")) {
                     Text("\(rackManager.presets.count)")
                 }
             }
 
-            Section("Plugin Host") {
+            Section(l10n("Plugin Host")) {
                 LabeledContent("Sample Rate") {
                     Text("\(MumboPreferencesStore.lockedSampleRateHz / 1000) kHz (locked)")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
 
-                Picker("Target Buffer Size", selection: $preferences.pluginHostBufferFrames) {
+                Picker(l10n("Target Buffer Size"), selection: $preferences.pluginHostBufferFrames) {
                     ForEach(MumboPreferencesStore.supportedBufferFrameTiers, id: \.self) { tier in
                         Text(MumboPreferencesStore.bufferTierLabel(for: tier)).tag(tier)
                     }
@@ -292,11 +467,11 @@ public struct PreferencesView: View {
                 Button {
                     showingMixer = true
                 } label: {
-                    Label("Open Audio Plugin Mixer…", systemImage: "slider.horizontal.3")
+                    Label(l10n("Open Audio Plugin Mixer…"), systemImage: "slider.horizontal.3")
                 }
 
                 if rackManager.isSafeModeActive {
-                    Button("Exit Safe Mode") {
+                    Button(l10n("Exit Safe Mode")) {
                         Task { await rackManager.exitSafeMode() }
                     }
                 }
@@ -307,15 +482,36 @@ public struct PreferencesView: View {
         #endif
     }
 
+    // MARK: - Appearance & Channels & OS Language
+
     private var appearanceTab: some View {
         Form {
-            Section("Theme") {
-                Picker("Color Scheme", selection: $preferences.colorSchemeOption) {
+            Section(l10n("Theme")) {
+                Picker(l10n("Color Scheme"), selection: $preferences.colorSchemeOption) {
                     ForEach(MumboColorSchemeOption.allCases) { option in
-                        Text(option.displayName).tag(option)
+                        Text(l10n(option.displayName)).tag(option)
                     }
                 }
                 .pickerStyle(.segmented)
+            }
+
+            Section(l10n("Channels")) {
+                Toggle(l10n("Show Hidden Channels"), isOn: $preferences.showHiddenChannels)
+                Text(l10n("Reveal hidden channels in the channel tree when permitted by server policy."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section(l10n("Language")) {
+                Text(l10n("Mumbo uses your operating system's per-app language settings."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Button {
+                    openSystemLanguageSettings()
+                } label: {
+                    Label(l10n("Open System Language Settings…"), systemImage: "globe")
+                }
             }
         }
         #if os(macOS)
@@ -323,26 +519,651 @@ public struct PreferencesView: View {
         #endif
     }
 
-    private var aboutTab: some View {
-        VStack(spacing: 16) {
-            MumboLogoView(size: 84)
-            Text("Mumbo")
-                .font(.title.bold())
-            Text("Native SwiftUI voice client powered by LiveKit")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+    // MARK: - Notifications
 
-            VStack(spacing: 6) {
-                Text("Licensed under Apache-2.0")
-                    .font(.caption.weight(.medium))
-                Text("UI & DAW Rack inspired by NeoMumble · Media transport by LiveKit Swift SDK")
+    private var notificationsTab: some View {
+        Form {
+            Section(l10n("System Permission")) {
+                LabeledContent(l10n("OS Permission")) {
+                    Text(l10n(notificationAuthState.displayLabel))
+                        .foregroundStyle(notificationStatusColor)
+                }
+
+                Toggle(l10n("Enable Notifications"), isOn: $preferences.notificationsEnabled)
+                    .onChange(of: preferences.notificationsEnabled) { _, enabled in
+                        if enabled && notificationAuthState == .notDetermined {
+                            Task { await requestNotificationPermissionIfNeeded() }
+                        }
+                    }
+
+                if notificationAuthState == .notDetermined {
+                    Button {
+                        Task { await requestNotificationPermissionIfNeeded() }
+                    } label: {
+                        Label(l10n("Request Notification Permission"), systemImage: "bell.badge")
+                    }
+                } else if notificationAuthState == .denied {
+                    Button {
+                        openSystemNotificationSettings()
+                    } label: {
+                        Label(l10n("Open System Notification Settings…"), systemImage: "gear")
+                    }
+                }
+            }
+
+            Section(l10n("Event Notifications")) {
+                Toggle(l10n("User Joined Channel"), isOn: $preferences.notificationPreferences.userJoinedChannel)
+                Toggle(l10n("User Left Channel"), isOn: $preferences.notificationPreferences.userLeftChannel)
+                Toggle(l10n("User Joined Server"), isOn: $preferences.notificationPreferences.userJoinedServer)
+                Toggle(l10n("User Left Server"), isOn: $preferences.notificationPreferences.userLeftServer)
+                Toggle(l10n("Channel Messages"), isOn: $preferences.notificationPreferences.channelMessage)
+                Toggle(l10n("Direct Messages"), isOn: $preferences.notificationPreferences.directMessage)
+                Toggle(l10n("Server Disconnected"), isOn: $preferences.notificationPreferences.serverDisconnected)
+                Toggle(l10n("Muted or Deafened by Admin"), isOn: $preferences.notificationPreferences.mutedOrDeafenedByAdmin)
+            }
+            .disabled(!preferences.notificationsEnabled)
+
+            Section {
+                Button(l10n("Reset Notification Defaults")) {
+                    preferences.resetNotificationPreferences()
+                }
+            }
+        }
+        #if os(macOS)
+        .formStyle(.grouped)
+        #endif
+    }
+
+    private var notificationStatusColor: Color {
+        switch notificationAuthState {
+        case .authorized, .provisional: return .green
+        case .denied: return .red
+        case .notDetermined: return .orange
+        case .unavailable: return .secondary
+        }
+    }
+
+    // MARK: - Logging & Redacted Diagnostics Export
+
+    private var loggingTab: some View {
+        Form {
+            Section(l10n("Log Levels")) {
+                Picker(l10n("Default Level"), selection: $preferences.defaultLogLevel) {
+                    ForEach(MumboLogLevel.allCases) { level in
+                        Text(l10n(level.displayName)).tag(level)
+                    }
+                }
+
+                ForEach(MumboLogCategory.allCases) { category in
+                    Picker(
+                        l10n(category.displayName),
+                        selection: Binding<MumboLogLevel?>(
+                            get: { preferences.logCategoryOverrides[category] },
+                            set: { preferences.setLogCategoryOverride($0, for: category) }
+                        )
+                    ) {
+                        Text(l10n("Default")).tag(Optional<MumboLogLevel>.none)
+                        ForEach(MumboLogLevel.allCases) { level in
+                            Text(l10n(level.displayName)).tag(Optional<MumboLogLevel>.some(level))
+                        }
+                    }
+                }
+
+                Button(l10n("Reset to Defaults")) {
+                    preferences.resetLoggingPreferences()
+                    logBuffer.resetLocalPolicyOverrides()
+                    refreshLogEntries()
+                }
+            }
+
+            Section(l10n("Diagnostics Export")) {
+                Text(l10n("Exported plain-text diagnostics automatically redact JWTs, passwords, refresh tokens, and secrets."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+
+                HStack(spacing: 12) {
+                    Button {
+                        exportDocument = MumboPlainTextExportDocument(text: makeRedactedPlainTextExport())
+                        showingLogExporter = true
+                    } label: {
+                        Label(l10n("Save Redacted Log…"), systemImage: "square.and.arrow.down")
+                    }
+
+                    ShareLink(
+                        item: makeRedactedPlainTextExport(),
+                        subject: Text(l10n("Mumbo Diagnostics Log"))
+                    ) {
+                        Label(l10n("Share…"), systemImage: "square.and.arrow.up")
+                    }
+
+                    Button {
+                        copyRedactedLogToClipboard()
+                    } label: {
+                        Label(l10n("Copy"), systemImage: "doc.on.doc")
+                    }
+                }
+
+                if let exportStatusMessage {
+                    Text(exportStatusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
-            .padding(.top, 8)
+
+            Section(l10n("Log Viewer")) {
+                HStack {
+                    Picker(l10n("Min Level"), selection: $viewerMinLevel) {
+                        ForEach(MumboLogLevel.allCases) { level in
+                            Text(l10n(level.displayName)).tag(level)
+                        }
+                    }
+                    .onChange(of: viewerMinLevel) { _, _ in
+                        refreshLogEntries()
+                    }
+
+                    Picker(l10n("Category"), selection: $viewerCategory) {
+                        Text(l10n("All")).tag(Optional<MumboLogCategory>.none)
+                        ForEach(MumboLogCategory.allCases) { category in
+                            Text(l10n(category.displayName)).tag(Optional<MumboLogCategory>.some(category))
+                        }
+                    }
+                    .onChange(of: viewerCategory) { _, _ in
+                        refreshLogEntries()
+                    }
+                }
+
+                HStack {
+                    Button {
+                        refreshLogEntries()
+                    } label: {
+                        Label(l10n("Refresh"), systemImage: "arrow.clockwise")
+                    }
+
+                    Button(role: .destructive) {
+                        logBuffer.clear()
+                        refreshLogEntries()
+                    } label: {
+                        Label(l10n("Clear"), systemImage: "trash")
+                    }
+
+                    Spacer()
+
+                    Text("\(logEntries.count) \(l10n("entries"))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                if logEntries.isEmpty {
+                    Text(l10n("No log entries match the current filter."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 8)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 4) {
+                            ForEach(logEntries) { entry in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text("#\(entry.sequenceID)")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                        Text(entry.level.label.uppercased())
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(logLevelColor(entry.level))
+                                        Text(entry.category.rawValue)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        Text(entry.timestampISO8601)
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Text(entry.message)
+                                        .font(.caption.monospaced())
+                                        .textSelection(.enabled)
+                                }
+                                .padding(.vertical, 3)
+                                Divider()
+                            }
+                        }
+                    }
+                    .frame(minHeight: 140, maxHeight: 240)
+                }
+            }
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #if os(macOS)
+        .formStyle(.grouped)
+        #endif
+    }
+
+    private func logLevelColor(_ level: MumboLogLevel) -> Color {
+        switch level {
+        case .verbose: return .secondary
+        case .debug: return .blue
+        case .info: return .green
+        case .warning: return .orange
+        case .error: return .red
+        }
+    }
+
+    // MARK: - About & Licenses
+
+    private var aboutTab: some View {
+        Form {
+            Section {
+                VStack(spacing: 10) {
+                    MumboLogoView(size: 76)
+                    Text("Mumbo")
+                        .font(.title2.bold())
+                    Text(l10n("Native SwiftUI voice client powered by LiveKit"))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Text("\(l10n("Version")) \(Self.appVersionSummary)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+            }
+
+            Section(l10n("License & Notices")) {
+                LabeledContent(l10n("License"), value: "Apache License 2.0")
+
+                DisclosureGroup(l10n("Apache-2.0 License Text"), isExpanded: $showingApacheLicense) {
+                    ScrollView {
+                        Text(Self.apache2LicenseSummaryText)
+                            .font(.caption2.monospaced())
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    .frame(minHeight: 120, maxHeight: 200)
+                }
+
+                DisclosureGroup(l10n("Third-Party Notices"), isExpanded: $showingThirdPartyNotices) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("LiveKit Swift SDK")
+                                .font(.caption.weight(.semibold))
+                            Text("Apache License 2.0 — WebRTC media transport and LiveKit room signaling.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Divider()
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("NeoMumble UI Reference")
+                                .font(.caption.weight(.semibold))
+                            Text("Apache License 2.0 / BSD-3-Clause — Visual hierarchy and DAW audio plugin rack inspiration.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Divider()
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Swift Standard Library & Foundation")
+                                .font(.caption.weight(.semibold))
+                            Text("Apache License 2.0 with Runtime Library Exception.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+        }
+        #if os(macOS)
+        .formStyle(.grouped)
+        #endif
+    }
+
+    // MARK: - Helpers
+
+    private func l10n(_ key: String) -> String {
+        NSLocalizedString(
+            key,
+            tableName: nil,
+            bundle: MumboAssets.localizationBundle,
+            value: key,
+            comment: ""
+        )
+    }
+
+    private func syncLoggingPolicyToBuffer() {
+        logBuffer.applyLocalPreferences(
+            defaultLevel: preferences.defaultLogLevel,
+            categoryOverrides: preferences.logCategoryOverrides
+        )
+    }
+
+    private func refreshLogEntries() {
+        logEntries = logBuffer.entries(
+            minLevel: viewerMinLevel,
+            category: viewerCategory,
+            limit: 200
+        )
+    }
+
+    private func makeRedactedPlainTextExport() -> String {
+        let exporter = MumboDiagnosticsExporter(
+            platform: Self.currentPlatformLabel,
+            appVersion: Self.appVersionSummary
+        )
+        return logBuffer.exportPlainText(
+            exporter: exporter,
+            minLevel: viewerMinLevel,
+            category: viewerCategory
+        )
+    }
+
+    private func copyRedactedLogToClipboard() {
+        let text = makeRedactedPlainTextExport()
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        #elseif os(iOS)
+        UIPasteboard.general.string = text
+        #endif
+        exportStatusMessage = l10n("Copied redacted log to clipboard.")
+    }
+
+    private func openSystemLanguageSettings() {
+        #if os(iOS)
+        if let url = URL(string: UIApplication.openSettingsURLString) {
+            openURL(url)
+        }
+        #elseif os(macOS)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Localization-Settings.extension") {
+            openURL(url)
+        }
+        #endif
+    }
+
+    private func openSystemNotificationSettings() {
+        #if os(iOS)
+        if let url = URL(string: UIApplication.openSettingsURLString) {
+            openURL(url)
+        }
+        #elseif os(macOS)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+            openURL(url)
+        }
+        #endif
+    }
+
+    private func refreshNotificationAuthorizationStatus() async {
+        guard Self.canUseUserNotifications else {
+            notificationAuthState = .unavailable
+            return
+        }
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        notificationAuthState = Self.mapAuthorizationStatus(settings.authorizationStatus)
+    }
+
+    private func requestNotificationPermissionIfNeeded() async {
+        guard Self.canUseUserNotifications else {
+            notificationAuthState = .unavailable
+            return
+        }
+        do {
+            let granted = try await UNUserNotificationCenter.current()
+                .requestAuthorization(options: [.alert, .sound, .badge])
+            let settings = await UNUserNotificationCenter.current().notificationSettings()
+            let mapped = Self.mapAuthorizationStatus(settings.authorizationStatus)
+            notificationAuthState = mapped
+            if !granted && mapped == .denied {
+                preferences.notificationsEnabled = false
+            }
+        } catch {
+            notificationAuthState = .unavailable
+        }
+    }
+
+    private static func mapAuthorizationStatus(_ status: UNAuthorizationStatus) -> MumboNotificationAuthorizationState {
+        switch status {
+        case .notDetermined:
+            return .notDetermined
+        case .authorized:
+            return .authorized
+        case .denied:
+            return .denied
+        case .provisional:
+            return .provisional
+        #if os(iOS)
+        case .ephemeral:
+            return .provisional
+        #endif
+        @unknown default:
+            return .unavailable
+        }
+    }
+
+    private static let apache2LicenseSummaryText = """
+    Apache License
+    Version 2.0, January 2004
+    https://www.apache.org/licenses/LICENSE-2.0
+
+    Copyright Mumbo Contributors
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+    """
+}
+
+#if os(macOS)
+/// Interactive macOS Push-to-Talk binding recorder supporting arbitrary keys (with modifiers),
+/// standalone modifier keys, and mouse side/extra buttons with inline conflict validation.
+private struct PTTKeyRecorderRow: View {
+    @Binding var binding: MumboPTTBinding
+
+    @State private var recorder = MumboPTTKeyRecorderState()
+    @State private var localMonitor: Any?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Text("PTT Binding")
+                Spacer()
+
+                Text(recorder.phase == .recording ? recordingPrompt : binding.displayName)
+                    .font(.system(.callout, design: .rounded).weight(.medium))
+                    .foregroundStyle(recorder.phase == .recording ? Color.accentColor : Color.primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(recorder.phase == .recording ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.12))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(
+                                recorder.phase == .recording ? Color.accentColor : Color.secondary.opacity(0.28),
+                                lineWidth: recorder.phase == .recording ? 1.5 : 1
+                            )
+                    )
+                    .accessibilityLabel("Current Push to Talk binding: \(binding.displayName)")
+
+                if recorder.phase == .recording {
+                    Button("Cancel") {
+                        stopRecording()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                } else {
+                    Button("Record") {
+                        startRecording()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityHint("Press a key, modifier, or mouse side button to bind Push to Talk")
+
+                    Menu("Presets") {
+                        ForEach(MumboPTTHotkeyOption.allCases) { option in
+                            Button(option.displayName) {
+                                let next = MumboPTTBinding.fromLegacyKeyCode(option.rawValue)
+                                recorder.clearError()
+                                binding = next
+                            }
+                        }
+                        Divider()
+                        Button("Mouse 4 (Back)") {
+                            recorder.clearError()
+                            binding = MumboPTTBinding(kind: .mouseButton, code: 3)
+                        }
+                        Button("Mouse 5 (Forward)") {
+                            recorder.clearError()
+                            binding = MumboPTTBinding(kind: .mouseButton, code: 4)
+                        }
+                    }
+                    .controlSize(.small)
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
+            }
+
+            if recorder.phase == .recording {
+                Text("Press any key combination, tap a modifier key, or click a side mouse button. Press Escape to cancel.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Supports keyboard keys, modifiers (left/right), and side mouse buttons.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let error = recorder.lastError {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .onDisappear {
+            stopRecording()
+        }
+    }
+
+    private var recordingPrompt: String {
+        if !recorder.activeModifiers.isEmpty {
+            return "\(recorder.activeModifiers.symbolPrefix)…"
+        }
+        return "Press key…"
+    }
+
+    private func startRecording() {
+        recorder.startRecording()
+        guard localMonitor == nil else { return }
+        let mask: NSEvent.EventTypeMask = [.keyDown, .flagsChanged, .otherMouseDown]
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { event in
+            guard recorder.phase == .recording else { return event }
+            if let normalized = MacOSPTTEventConverter.inputEvent(from: event) {
+                if let committed = recorder.handleEvent(normalized) {
+                    binding = committed
+                    stopRecording()
+                } else if recorder.phase == .idle {
+                    // User cancelled with Escape.
+                    stopRecording()
+                }
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func stopRecording() {
+        recorder.cancelRecording()
+        if let localMonitor {
+            NSEvent.removeMonitor(localMonitor)
+            self.localMonitor = nil
+        }
     }
 }
+
+/// Surfaces macOS Input Monitoring permission state with clear fallback status and recovery actions.
+private struct PTTPermissionGuidanceBanner: View {
+    @State private var permissionStatus: MumboPTTPermissionStatus = MacOSInputMonitoringPermissions.currentStatus()
+    @State private var activeObserver: NSObjectProtocol?
+
+    var body: some View {
+        Group {
+            if permissionStatus == .granted {
+                Label("Global Push-to-Talk active — works while Mumbo is unfocused.", systemImage: "checkmark.shield.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .foregroundStyle(.orange)
+                            .font(.callout)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Global PTT requires Input Monitoring permission")
+                                .font(.caption.weight(.semibold))
+                            Text("Currently falling back to in-app window monitoring (works only while Mumbo is focused).")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Button("Request Permission") {
+                            _ = MacOSInputMonitoringPermissions.requestAccess()
+                            permissionStatus = MacOSInputMonitoringPermissions.currentStatus()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+
+                        Button("Open System Settings") {
+                            MacOSInputMonitoringPermissions.openInputMonitoringSettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("Retry") {
+                            permissionStatus = MacOSInputMonitoringPermissions.currentStatus()
+                        }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.orange.opacity(0.10))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.30), lineWidth: 1)
+                )
+            }
+        }
+        .onAppear {
+            permissionStatus = MacOSInputMonitoringPermissions.currentStatus()
+            guard activeObserver == nil else { return }
+            activeObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                Task { @MainActor in
+                    permissionStatus = MacOSInputMonitoringPermissions.currentStatus()
+                }
+            }
+        }
+        .onDisappear {
+            if let activeObserver {
+                NotificationCenter.default.removeObserver(activeObserver)
+                self.activeObserver = nil
+            }
+        }
+    }
+}
+#endif

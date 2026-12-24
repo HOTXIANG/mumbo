@@ -126,6 +126,7 @@ func NewAdminHandlerWithOptions(
 	if s.acl == nil {
 		s.acl = acl.NewMemoryStore()
 	}
+	s.initAuthService()
 	if s.profiles == nil {
 		s.profiles = profile.NewMemoryProfileStore()
 	}
@@ -142,6 +143,7 @@ func NewAdminHandlerWithOptions(
 	s.registerAdminRoutes(mux)
 	s.registerAdminPolicyRoutes(mux)
 	s.registerAdminACLRoutes(mux)
+	s.registerAdminInviteRoutes(mux)
 	if ui := s.resolvedAdminUIHandler(); ui != nil {
 		mux.Handle("/", ui)
 	}

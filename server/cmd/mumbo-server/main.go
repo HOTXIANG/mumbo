@@ -20,6 +20,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/api"
 	"github.com/HOTXIANG/mumbo/server/internal/attachments"
 	"github.com/HOTXIANG/mumbo/server/internal/audit"
+	"github.com/HOTXIANG/mumbo/server/internal/auth"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
 	"github.com/HOTXIANG/mumbo/server/internal/events"
@@ -264,6 +265,34 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		attachmentStore = attachments.NewMemoryStore(attachmentOpts)
 		logger.Info("attachment persistence disabled; using in-memory store")
 	}
+
+	var authStore auth.Store
+	authPath := strings.TrimSpace(cfg.AuthPath)
+	if authPath == "" && cfg.DataPath != "" {
+		authPath = filepath.Join(filepath.Dir(cfg.DataPath), "auth.json")
+	}
+	if authPath != "" {
+		fileAuthStore, err := auth.NewFileStore(authPath)
+		if err != nil {
+			return err
+		}
+		authStore = fileAuthStore
+		logger.Info("auth persistence enabled", "auth_path", authPath, "auth_mode", cfg.EffectiveAuthMode())
+	} else {
+		authStore = auth.NewMemoryStore()
+		logger.Info("auth persistence disabled; using in-memory store", "auth_mode", cfg.EffectiveAuthMode())
+	}
+	authSvc, err := auth.NewService(auth.Options{
+		Store:                  authStore,
+		Mode:                   cfg.EffectiveAuthMode(),
+		InstancePassphraseHash: cfg.InstancePassphraseHash,
+		AccessTokenTTL:         cfg.AuthAccessTokenTTL,
+		RefreshTokenTTL:        cfg.AuthRefreshTokenTTL,
+		AllowLocalAccounts:     cfg.AuthAllowLocalAccounts,
+	})
+	if err != nil {
+		return err
+	}
 	webhookDiag := api.NewWebhookDiagnostics()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -448,6 +477,8 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		api.WithStartedAt(startedAt),
 		api.WithPolicyStore(policyStore),
 		api.WithACLStore(aclStore),
+		api.WithAuthStore(authStore),
+		api.WithAuthService(authSvc),
 		api.WithAuditHook(newAuditHook(auditStore, logger)),
 		api.WithPolicyAuditHook(newPolicyAuditHook(auditStore, logger)),
 		api.WithDisconnectHook(newBanDisconnectHook(roomManager, tracker, logger)),
