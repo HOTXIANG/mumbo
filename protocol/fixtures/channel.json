@@ -1,0 +1,27 @@
+{
+  "id": "general",
+  "parent_id": "root",
+  "name": "General",
+  "description": "General voice channel",
+  "position": 1,
+  "max_users": 25,
+  "temporary": false,
+  "has_password": false,
+  "audio_profile": "voice",
+  "allow_screen_share": true,
+  "allow_video": false,
+  "room_name": "mumbo-general",
+  "e2ee_enabled": false,
+  "e2ee_mode": "none",
+  "created_at": "2026-12-24T12:00:00Z",
+  "my_permissions": {
+    "traverse": true,
+    "enter": true,
+    "speak": true,
+    "text_message": true,
+    "screen_share": true,
+    "screen_share_audio": true,
+    "camera": false,
+    "write_acl": false
+  }
+}

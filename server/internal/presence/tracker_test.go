@@ -366,3 +366,82 @@ func TestTrackerModerationMatrixReconnectAndChangeEvents(t *testing.T) {
 		t.Fatal("expected cleared moderation state to be deleted")
 	}
 }
+
+func TestTempChannelHookTransitions(t *testing.T) {
+	tr := NewTracker()
+	type note struct {
+		room  string
+		chID  string
+		count int
+	}
+	var notes []note
+	tr.SetTempChannelHook(func(roomName, channelID string, count int) {
+		notes = append(notes, note{room: roomName, chID: channelID, count: count})
+	})
+
+	resolveTemp := func(roomName string) string {
+		switch roomName {
+		case "mumbo-temp":
+			return "temp"
+		case "mumbo-other":
+			return "other"
+		default:
+			return ""
+		}
+	}
+
+	// Join -> count 1.
+	tr.HandleWebhookEvent(WebhookEvent{
+		Event:       "participant_joined",
+		Room:        WebhookRoom{Name: "mumbo-temp"},
+		Participant: WebhookParticipant{Identity: "alice", Name: "Alice"},
+	}, resolveTemp)
+
+	// Move alice from mumbo-temp to mumbo-other -> emits both from(0) and to(1).
+	tr.MoveParticipant("mumbo-temp", "alice", "mumbo-other", "other")
+
+	// Second user joins via track_published -> count 2.
+	tr.HandleWebhookEvent(WebhookEvent{
+		Event:       "track_published",
+		Room:        WebhookRoom{Name: "mumbo-other"},
+		Participant: WebhookParticipant{Identity: "bob", Name: "Bob"},
+		Track:       WebhookTrack{Type: "AUDIO", Muted: false},
+	}, resolveTemp)
+
+	// Remove alice -> count 1; leave bob -> count 0.
+	tr.RemoveParticipant("mumbo-other", "alice")
+	tr.HandleWebhookEvent(WebhookEvent{
+		Event:       "participant_left",
+		Room:        WebhookRoom{Name: "mumbo-other"},
+		Participant: WebhookParticipant{Identity: "bob"},
+	}, resolveTemp)
+
+	want := []note{
+		{room: "mumbo-temp", chID: "temp", count: 1},
+		{room: "mumbo-temp", chID: "", count: 0},
+		{room: "mumbo-other", chID: "other", count: 1},
+		{room: "mumbo-other", chID: "other", count: 2},
+		{room: "mumbo-other", chID: "other", count: 1},
+		{room: "mumbo-other", chID: "other", count: 0},
+	}
+	if len(notes) != len(want) {
+		t.Fatalf("expected %d notifications, got %d: %+v", len(want), len(notes), notes)
+	}
+	for i := range want {
+		if notes[i] != want[i] {
+			t.Fatalf("note[%d]: want %+v, got %+v", i, want[i], notes[i])
+		}
+	}
+
+	// Clearing hook stops further notifications.
+	notes = nil
+	tr.SetTempChannelHook(nil)
+	tr.HandleWebhookEvent(WebhookEvent{
+		Event:       "participant_joined",
+		Room:        WebhookRoom{Name: "mumbo-temp"},
+		Participant: WebhookParticipant{Identity: "carol"},
+	}, resolveSample)
+	if len(notes) != 0 {
+		t.Fatalf("expected no notifications after clearing hook, got %+v", notes)
+	}
+}

@@ -222,6 +222,13 @@ pub enum TransmitMode {
     PushToTalk,
 }
 
+impl TransmitMode {
+    /// Returns `true` when transmission is controlled by push-to-talk hold/release.
+    pub const fn is_push_to_talk(self) -> bool {
+        matches!(self, Self::PushToTalk)
+    }
+}
+
 /// Errors returned by [`VoiceTransport`] operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceError {
@@ -800,6 +807,12 @@ mod tests {
         );
         assert_eq!(transport.active_channel_id(), None);
         assert!(transport.participants().is_empty());
+    }
+
+    #[test]
+    fn transmit_mode_helper_identifies_push_to_talk() {
+        assert!(!TransmitMode::VoiceActivity.is_push_to_talk());
+        assert!(TransmitMode::PushToTalk.is_push_to_talk());
     }
 
     #[test]

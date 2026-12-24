@@ -1,0 +1,341 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func loadOpenAPIFixture(t *testing.T, name string) []byte {
+	t.Helper()
+	path := filepath.Join("..", "..", "..", "protocol", "fixtures", name)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read fixture %s: %v", path, err)
+	}
+	return data
+}
+
+func decodeStrictJSON(t *testing.T, name string, data []byte, dst any) {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		t.Fatalf("strict decode %s: %v", name, err)
+	}
+}
+
+func assertRequiredJSONKeys(t *testing.T, name string, data []byte, required []string) {
+	t.Helper()
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err != nil {
+		t.Fatalf("unmarshal object %s: %v", name, err)
+	}
+	for _, key := range required {
+		if _, ok := obj[key]; !ok {
+			t.Errorf("fixture %s missing required key %q", name, key)
+		}
+	}
+}
+
+func assertDroppingRequiredKeyFails(t *testing.T, name string, data []byte, key string, check func([]byte) error) {
+	t.Helper()
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err != nil {
+		t.Fatalf("unmarshal %s: %v", name, err)
+	}
+	if _, ok := obj[key]; !ok {
+		t.Fatalf("fixture %s does not contain key %q", name, key)
+	}
+	delete(obj, key)
+	mutated, err := json.Marshal(obj)
+	if err != nil {
+		t.Fatalf("marshal mutated %s: %v", name, err)
+	}
+	if err := check(mutated); err == nil {
+		t.Fatalf("expected missing required key %q in %s to fail validation", key, name)
+	}
+}
+
+func validateRequiredKeys(data []byte, required []string) error {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return err
+	}
+	for _, key := range required {
+		if _, ok := obj[key]; !ok {
+			return &missingFixtureKeyError{key: key}
+		}
+	}
+	return nil
+}
+
+type missingFixtureKeyError struct {
+	key string
+}
+
+func (e *missingFixtureKeyError) Error() string {
+	return "missing required key: " + e.key
+}
+
+func TestOpenAPIFixtures_ServerInfoRoundTrip(t *testing.T) {
+	raw := loadOpenAPIFixture(t, "server_info.json")
+	required := []string{"name", "version", "protocol_version", "livekit_url", "root_channel_id", "channel_count"}
+	assertRequiredJSONKeys(t, "server_info.json", raw, required)
+
+	var got serverInfoResponse
+	decodeStrictJSON(t, "server_info.json", raw, &got)
+	if got.Name != "Mumbo" || got.ChannelCount != 3 || got.MCPEndpoint != "/mcp" || !got.ServerLoopbackEnabled {
+		t.Fatalf("unexpected ServerInfo: %+v", got)
+	}
+
+	encoded, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal ServerInfo: %v", err)
+	}
+	var roundTripped serverInfoResponse
+	decodeStrictJSON(t, "server_info.json (round-trip)", encoded, &roundTripped)
+	if roundTripped != got {
+		t.Fatalf("ServerInfo round-trip mismatch: got %+v want %+v", roundTripped, got)
+	}
+
+	assertDroppingRequiredKeyFails(t, "server_info.json", raw, "livekit_url", func(b []byte) error {
+		return validateRequiredKeys(b, required)
+	})
+}
+
+func TestOpenAPIFixtures_ChannelRoundTrip(t *testing.T) {
+	raw := loadOpenAPIFixture(t, "channel.json")
+	required := []string{
+		"id", "parent_id", "name", "description", "position", "max_users",
+		"room_name", "e2ee_enabled", "e2ee_mode", "created_at",
+	}
+	assertRequiredJSONKeys(t, "channel.json", raw, required)
+
+	var got channelWithPermissions
+	decodeStrictJSON(t, "channel.json", raw, &got)
+	if got.ID != "general" || got.ParentID == nil || *got.ParentID != "root" || got.Room != "mumbo-general" {
+		t.Fatalf("unexpected Channel: %+v", got)
+	}
+	if got.MyPermissions == nil || !got.MyPermissions.Speak || !got.MyPermissions.ScreenShare || got.MyPermissions.WriteACL {
+		t.Fatalf("unexpected my_permissions: %+v", got.MyPermissions)
+	}
+
+	encoded, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal Channel: %v", err)
+	}
+	var roundTripped channelWithPermissions
+	decodeStrictJSON(t, "channel.json (round-trip)", encoded, &roundTripped)
+	if roundTripped.ID != got.ID || roundTripped.Room != got.Room || roundTripped.AudioProfile != got.AudioProfile ||
+		roundTripped.MyPermissions == nil || *roundTripped.MyPermissions != *got.MyPermissions {
+		t.Fatalf("Channel round-trip mismatch: got %+v want %+v", roundTripped, got)
+	}
+
+	assertDroppingRequiredKeyFails(t, "channel.json", raw, "room_name", func(b []byte) error {
+		return validateRequiredKeys(b, required)
+	})
+}
+
+func TestOpenAPIFixtures_JoinTokenResponseRoundTrip(t *testing.T) {
+	raw := loadOpenAPIFixture(t, "join_token_response.json")
+	required := []string{
+		"url", "token", "channel_id", "room_name", "identity", "display_name",
+		"e2ee_enabled", "e2ee_mode", "expires_at", "token_ttl_seconds", "server_time",
+	}
+	assertRequiredJSONKeys(t, "join_token_response.json", raw, required)
+
+	var got joinTokenResponse
+	decodeStrictJSON(t, "join_token_response.json", raw, &got)
+	if got.ChannelID != "general" || got.Identity != "alice" || got.TokenTTLSeconds != 3600 {
+		t.Fatalf("unexpected JoinTokenResponse: %+v", got)
+	}
+	if got.AudioPreset == nil || got.AudioPreset.MaxBitrateBps != 32000 || got.AudioPreset.SampleRateHz != 48000 {
+		t.Fatalf("unexpected AudioPreset: %+v", got.AudioPreset)
+	}
+
+	encoded, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal JoinTokenResponse: %v", err)
+	}
+	var roundTripped joinTokenResponse
+	decodeStrictJSON(t, "join_token_response.json (round-trip)", encoded, &roundTripped)
+	if roundTripped.Token != got.Token || roundTripped.TokenTTLSeconds != got.TokenTTLSeconds || !roundTripped.ExpiresAt.Equal(got.ExpiresAt) {
+		t.Fatalf("JoinTokenResponse round-trip mismatch: got %+v want %+v", roundTripped, got)
+	}
+
+	assertDroppingRequiredKeyFails(t, "join_token_response.json", raw, "token", func(b []byte) error {
+		return validateRequiredKeys(b, required)
+	})
+}
+
+func TestOpenAPIFixtures_PresenceResponseRoundTrip(t *testing.T) {
+	raw := loadOpenAPIFixture(t, "presence_response.json")
+	required := []string{"participants"}
+	assertRequiredJSONKeys(t, "presence_response.json", raw, required)
+
+	var got presenceResponse
+	decodeStrictJSON(t, "presence_response.json", raw, &got)
+	if len(got.Participants) != 2 || got.Participants[0].Identity != "alice" || !got.Participants[1].ServerMuted {
+		t.Fatalf("unexpected PresenceResponse: %+v", got)
+	}
+
+	encoded, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal PresenceResponse: %v", err)
+	}
+	var roundTripped presenceResponse
+	decodeStrictJSON(t, "presence_response.json (round-trip)", encoded, &roundTripped)
+	if len(roundTripped.Participants) != len(got.Participants) || roundTripped.Participants[1].Identity != "bob" {
+		t.Fatalf("PresenceResponse round-trip mismatch: got %+v want %+v", roundTripped, got)
+	}
+
+	assertDroppingRequiredKeyFails(t, "presence_response.json", raw, "participants", func(b []byte) error {
+		return validateRequiredKeys(b, required)
+	})
+}
+
+func TestOpenAPIFixtures_ErrorResponseRoundTrip(t *testing.T) {
+	raw := loadOpenAPIFixture(t, "error_response.json")
+	assertRequiredJSONKeys(t, "error_response.json", raw, []string{"error"})
+
+	var got errorEnvelope
+	decodeStrictJSON(t, "error_response.json", raw, &got)
+	if got.Error.Code != "channel_not_found" || got.Error.RoomName != "mumbo-general" || got.Error.Hint == "" {
+		t.Fatalf("unexpected ErrorResponse: %+v", got)
+	}
+
+	encoded, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal ErrorResponse: %v", err)
+	}
+	var roundTripped errorEnvelope
+	decodeStrictJSON(t, "error_response.json (round-trip)", encoded, &roundTripped)
+	if roundTripped != got {
+		t.Fatalf("ErrorResponse round-trip mismatch: got %+v want %+v", roundTripped, got)
+	}
+
+	assertDroppingRequiredKeyFails(t, "error_response.json", raw, "error", func(b []byte) error {
+		return validateRequiredKeys(b, []string{"error"})
+	})
+}
+
+func TestOpenAPIFixtures_MediaQoSSnapshotSchema(t *testing.T) {
+	raw := loadOpenAPIFixture(t, "media_qos_snapshot.json")
+	required := []string{"connection_quality", "transport_type", "ice_state", "updated_at"}
+	assertRequiredJSONKeys(t, "media_qos_snapshot.json", raw, required)
+
+	// MediaQoSSnapshot is a client-side MCP DTO; validate strictly against OpenAPI contract.
+	type mediaQoS struct {
+		ConnectionQuality string   `json:"connection_quality"`
+		RTTMs             *float64 `json:"rtt_ms"`
+		JitterMs          *float64 `json:"jitter_ms"`
+		PacketLossRatio   *float64 `json:"packet_loss_ratio"`
+		BitrateKbps       *float64 `json:"bitrate_kbps"`
+		AudioCodec        *string  `json:"audio_codec"`
+		TransportType     string   `json:"transport_type"`
+		ICEState          string   `json:"ice_state"`
+		UpdatedAt         string   `json:"updated_at"`
+	}
+	var got mediaQoS
+	decodeStrictJSON(t, "media_qos_snapshot.json", raw, &got)
+	if got.ConnectionQuality != "excellent" || got.TransportType != "udp" || got.ICEState != "connected" {
+		t.Fatalf("unexpected MediaQoSSnapshot: %+v", got)
+	}
+	if got.PacketLossRatio == nil || *got.PacketLossRatio < 0 || *got.PacketLossRatio > 1 {
+		t.Fatalf("packet_loss_ratio out of bounds: %+v", got.PacketLossRatio)
+	}
+	assertDroppingRequiredKeyFails(t, "media_qos_snapshot.json", raw, "connection_quality", func(b []byte) error {
+		return validateRequiredKeys(b, required)
+	})
+}
+
+func TestOpenAPIFixtures_SSEEventsRoundTrip(t *testing.T) {
+	cases := []struct {
+		file     string
+		wantType string
+		required []string
+		check    func(*testing.T, PublicEvent)
+	}{
+		{
+			file:     "sse_channel_created.json",
+			wantType: PublicEventChannelCreated,
+			required: []string{"id", "timestamp", "type", "channel_id", "room_name", "channel"},
+			check: func(t *testing.T, ev PublicEvent) {
+				if ev.Channel == nil || ev.Channel.ID != "general" || ev.Channel.Room != "mumbo-general" {
+					t.Fatalf("unexpected channel_created payload: %+v", ev)
+				}
+			},
+		},
+		{
+			file:     "sse_channel_updated.json",
+			wantType: PublicEventChannelUpdated,
+			required: []string{"id", "timestamp", "type", "channel_id", "room_name", "channel"},
+			check: func(t *testing.T, ev PublicEvent) {
+				if ev.Channel == nil || !ev.Channel.E2EEEnabled || !ev.Channel.HasPassword || ev.Channel.AudioProfile != "music_hifi" {
+					t.Fatalf("unexpected channel_updated payload: %+v", ev)
+				}
+			},
+		},
+		{
+			file:     "sse_channel_deleted.json",
+			wantType: PublicEventChannelDeleted,
+			required: []string{"id", "timestamp", "type", "channel_id"},
+			check: func(t *testing.T, ev PublicEvent) {
+				if ev.ChannelID != "temp-room" || ev.Channel != nil {
+					t.Fatalf("unexpected channel_deleted payload: %+v", ev)
+				}
+			},
+		},
+		{
+			file:     "sse_presence_updated.json",
+			wantType: PublicEventPresenceUpdated,
+			required: []string{"id", "timestamp", "type", "participants"},
+			check: func(t *testing.T, ev PublicEvent) {
+				if ev.Participants == nil || len(*ev.Participants) != 1 || (*ev.Participants)[0].Identity != "alice" {
+					t.Fatalf("unexpected presence_updated payload: %+v", ev)
+				}
+			},
+		},
+		{
+			file:     "sse_message_created.json",
+			wantType: PublicEventMessageCreated,
+			required: []string{"id", "timestamp", "type", "channel_id", "message"},
+			check: func(t *testing.T, ev PublicEvent) {
+				if ev.Message == nil || ev.Message.ID != "msg-1001" || ev.Message.Seq != 42 || ev.Message.Scope != "channel" {
+					t.Fatalf("unexpected message_created payload: %+v", ev)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.file, func(t *testing.T) {
+			raw := loadOpenAPIFixture(t, tc.file)
+			assertRequiredJSONKeys(t, tc.file, raw, tc.required)
+
+			var ev PublicEvent
+			decodeStrictJSON(t, tc.file, raw, &ev)
+			if ev.Type != tc.wantType || ev.ID == 0 || ev.Timestamp.IsZero() {
+				t.Fatalf("unexpected event envelope for %s: %+v", tc.file, ev)
+			}
+			tc.check(t, ev)
+
+			encoded, err := json.Marshal(ev)
+			if err != nil {
+				t.Fatalf("marshal %s: %v", tc.file, err)
+			}
+			var roundTripped PublicEvent
+			decodeStrictJSON(t, tc.file+" (round-trip)", encoded, &roundTripped)
+			if roundTripped.ID != ev.ID || roundTripped.Type != ev.Type || !roundTripped.Timestamp.Equal(ev.Timestamp) {
+				t.Fatalf("%s round-trip mismatch: got %+v want %+v", tc.file, roundTripped, ev)
+			}
+
+			assertDroppingRequiredKeyFails(t, tc.file, raw, "type", func(b []byte) error {
+				return validateRequiredKeys(b, tc.required)
+			})
+		})
+	}
+}
