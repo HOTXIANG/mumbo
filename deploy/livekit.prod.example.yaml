@@ -31,6 +31,16 @@ turn:
 keys:
   REPLACE_WITH_API_KEY: REPLACE_WITH_STRONG_SECRET
 
+# Optional JWT token revocation (LiveKit v1.14.1+, disabled by default).
+# Revokes a participant's existing tokens on RemoveParticipant or permission updates.
+# Tokens whose nbf is before the cutoff are rejected: revoke_token_ts when provided
+# (must be within +/-60s of LiveKit server time), otherwise now minus a 1m leeway.
+# LiveKit's built-in default ttl is 11m10s; set ttl above MUMBO_TOKEN_TTL (default 2h)
+# so removed participants cannot reuse still-unexpired tokens.
+# token_revocation:
+#   enabled: false
+#   ttl: 2h5m
+
 webhook:
   api_key: REPLACE_WITH_API_KEY
   urls:

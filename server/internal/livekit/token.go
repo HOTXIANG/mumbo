@@ -1,6 +1,7 @@
 package livekit
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -21,7 +22,62 @@ var (
 	ErrInvalidWebhookAuth = errors.New("invalid webhook authorization token")
 	// ErrBodyHashMismatch indicates the webhook payload digest does not match the JWT claim.
 	ErrBodyHashMismatch = errors.New("webhook body hash mismatch")
+	// ErrInvalidRevocationRequest indicates a missing room name or participant identity.
+	ErrInvalidRevocationRequest = errors.New("room name and identity are required")
+	// ErrInvalidRevokeTokenTs indicates revoke_token_ts falls outside LiveKit's ±60s window.
+	ErrInvalidRevokeTokenTs = errors.New("revoke_token_ts must be within 60 seconds of current time")
 )
+
+// MaxRevokeTokenSkew is the maximum offset accepted by LiveKit v1.14.1 for
+// RoomParticipantIdentity.revoke_token_ts relative to the SFU server clock.
+const MaxRevokeTokenSkew = 60 * time.Second
+
+// TokenRevocationRequest describes a participant token revocation request
+// mapped to LiveKit's RoomService.RemoveParticipant RPC (revoke_token_ts).
+type TokenRevocationRequest struct {
+	RoomName     string
+	Identity     string
+	RevokeBefore time.Time
+}
+
+// TokenRevoker revokes existing join tokens for a participant in a room.
+// Implementations must never log or return API secrets or raw JWTs.
+type TokenRevoker interface {
+	RevokeParticipantTokens(ctx context.Context, req TokenRevocationRequest) error
+}
+
+// NormalizeRevokeTokenTs converts an optional revocation cutoff timestamp into
+// LiveKit's Unix-second revoke_token_ts claim. A zero time returns 0, deferring
+// cutoff selection to LiveKit (server now with a 1-minute leeway). Non-zero
+// values must fall within ±MaxRevokeTokenSkew of now.
+func NormalizeRevokeTokenTs(revokeBefore, now time.Time) (int64, error) {
+	if revokeBefore.IsZero() {
+		return 0, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	ts := revokeBefore.UTC().Unix()
+	nowSec := now.UTC().Unix()
+	skew := int64(MaxRevokeTokenSkew / time.Second)
+	if ts < nowSec-skew || ts > nowSec+skew {
+		return 0, ErrInvalidRevokeTokenTs
+	}
+	return ts, nil
+}
+
+// IsTokenRevoked reports whether a token with the given nbf (or iat fallback)
+// timestamp is invalidated by an explicit revoke_token_ts cutoff, matching
+// LiveKit v1.14.1's zero-leeway Unix-second comparison.
+func IsTokenRevoked(tokenNotBefore, revokeBefore time.Time) bool {
+	if revokeBefore.IsZero() {
+		return false
+	}
+	if tokenNotBefore.IsZero() {
+		return true
+	}
+	return revokeBefore.UTC().Unix() > tokenNotBefore.UTC().Unix()
+}
 
 // TokenRequest describes a LiveKit room join token request.
 type TokenRequest struct {
