@@ -24,7 +24,1193 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub use mumbo_core::channel_switch::{
+    ChannelSwitchAck, ChannelSwitchError, ChannelSwitchPayload, ChannelSwitchValidator,
+    CHANNEL_SWITCH_RPC_METHOD,
+};
 pub use mumbo_core::vad::{compute_rms_level_i16, VadConfig, VadGate, VadGateState};
+
+/// Native Opus sample rate used across all Mumbo audio profiles.
+pub const DEFAULT_AUDIO_SAMPLE_RATE_HZ: u32 = 48_000;
+/// Minimum Opus target bitrate in bits per second across Mumbo presets.
+pub const MIN_OPUS_BITRATE_BPS: u64 = 12_000;
+/// RFC 6716 Opus maximum bitrate ceiling in bits per second.
+pub const MAX_OPUS_BITRATE_BPS: u64 = 510_000;
+
+/// Channel-level audio quality and resilience preset aligned with
+/// `server/internal/channel/audio_profile.go` and
+/// `clients/apple/Sources/MumboCore/AudioProfile.swift`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioProfile {
+    #[default]
+    Voice,
+    LowBandwidth,
+    #[serde(rename = "music_hifi")]
+    MusicHiFi,
+}
+
+impl AudioProfile {
+    /// Parses a wire profile string. Empty/whitespace defaults to [`Self::Voice`].
+    pub fn parse(raw: &str) -> Result<Self, VoiceError> {
+        match raw.trim() {
+            "" | "voice" => Ok(Self::Voice),
+            "low_bandwidth" => Ok(Self::LowBandwidth),
+            "music_hifi" => Ok(Self::MusicHiFi),
+            other => Err(VoiceError::Unsupported(format!(
+                "unsupported audio_profile: {other}"
+            ))),
+        }
+    }
+
+    /// Returns the wire identifier matching `protocol/openapi.yaml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Voice => "voice",
+            Self::LowBandwidth => "low_bandwidth",
+            Self::MusicHiFi => "music_hifi",
+        }
+    }
+
+    /// Returns the recommended OSS-compatible encoding and capture preset.
+    pub fn preset(self) -> AudioProfilePreset {
+        match self {
+            Self::LowBandwidth => AudioProfilePreset {
+                profile: Self::LowBandwidth,
+                max_bitrate_bps: 12_000,
+                stereo: false,
+                dtx: true,
+                red: true,
+                in_band_fec: true,
+                sample_rate_hz: DEFAULT_AUDIO_SAMPLE_RATE_HZ,
+                recommended_aec: true,
+                recommended_ns: true,
+                recommended_agc: true,
+                noise_cancellation_mode: "webrtc_ns".to_string(),
+            },
+            Self::MusicHiFi => AudioProfilePreset {
+                profile: Self::MusicHiFi,
+                max_bitrate_bps: 256_000,
+                stereo: true,
+                dtx: false,
+                red: true,
+                in_band_fec: true,
+                sample_rate_hz: DEFAULT_AUDIO_SAMPLE_RATE_HZ,
+                recommended_aec: false,
+                recommended_ns: false,
+                recommended_agc: false,
+                noise_cancellation_mode: "none".to_string(),
+            },
+            Self::Voice => AudioProfilePreset {
+                profile: Self::Voice,
+                max_bitrate_bps: 32_000,
+                stereo: false,
+                dtx: true,
+                red: true,
+                in_band_fec: true,
+                sample_rate_hz: DEFAULT_AUDIO_SAMPLE_RATE_HZ,
+                recommended_aec: true,
+                recommended_ns: true,
+                recommended_agc: true,
+                noise_cancellation_mode: "webrtc_ns".to_string(),
+            },
+        }
+    }
+}
+
+/// Wire-compatible preset description aligned with Go `AudioProfilePreset` and
+/// Apple `AudioProfilePreset`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioProfilePreset {
+    pub profile: AudioProfile,
+    pub max_bitrate_bps: u64,
+    pub stereo: bool,
+    pub dtx: bool,
+    pub red: bool,
+    #[serde(default = "default_true")]
+    pub in_band_fec: bool,
+    #[serde(default = "default_sample_rate_hz")]
+    pub sample_rate_hz: u32,
+    #[serde(default)]
+    pub recommended_aec: bool,
+    #[serde(default)]
+    pub recommended_ns: bool,
+    #[serde(default)]
+    pub recommended_agc: bool,
+    #[serde(default)]
+    pub noise_cancellation_mode: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_sample_rate_hz() -> u32 {
+    DEFAULT_AUDIO_SAMPLE_RATE_HZ
+}
+
+impl AudioProfilePreset {
+    /// Returns the bitrate clamped to `[MIN_OPUS_BITRATE_BPS, MAX_OPUS_BITRATE_BPS]`.
+    pub fn clamped_bitrate_bps(&self) -> u64 {
+        self.max_bitrate_bps
+            .clamp(MIN_OPUS_BITRATE_BPS, MAX_OPUS_BITRATE_BPS)
+    }
+
+    /// Mirrors LiveKit's `TF_NO_DTX` flag when DTX is disabled.
+    pub fn disable_dtx(&self) -> bool {
+        !self.dtx
+    }
+
+    /// Returns `2` for stereo presets and `1` for mono presets.
+    pub fn channels(&self) -> u8 {
+        if self.stereo {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+/// Pure SDK-independent audio publish options mapped from [`AudioProfile`] /
+/// [`AudioProfilePreset`] and forwarded into `livekit::options::TrackPublishOptions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioPublishParams {
+    pub max_bitrate_bps: u64,
+    pub dtx: bool,
+    pub red: bool,
+    pub channels: u8,
+    pub in_band_fec: bool,
+    pub sample_rate_hz: u32,
+}
+
+impl AudioPublishParams {
+    /// Maps an [`AudioProfile`] directly into publish parameters.
+    pub fn from_profile(profile: AudioProfile) -> Self {
+        Self::from_preset(&profile.preset())
+    }
+
+    /// Maps an [`AudioProfilePreset`] into clamped publish parameters.
+    pub fn from_preset(preset: &AudioProfilePreset) -> Self {
+        Self {
+            max_bitrate_bps: preset.clamped_bitrate_bps(),
+            dtx: preset.dtx,
+            red: preset.red,
+            channels: preset.channels(),
+            in_band_fec: preset.in_band_fec,
+            sample_rate_hz: if preset.sample_rate_hz == 0 {
+                DEFAULT_AUDIO_SAMPLE_RATE_HZ
+            } else {
+                preset.sample_rate_hz
+            },
+        }
+    }
+
+    /// Resolves publish parameters from [`VoiceMediaOptions`], preferring an
+    /// explicit `audio_preset` when present.
+    pub fn from_media_options(options: &VoiceMediaOptions) -> Self {
+        match &options.audio_preset {
+            Some(preset) => Self::from_preset(preset),
+            None => Self::from_profile(options.audio_profile),
+        }
+    }
+}
+
+/// Default SFrame ratchet salt matching LiveKit Rust/Swift/Android/Web SDKs.
+pub const E2EE_DEFAULT_RATCHET_SALT: &str = "LKFrameEncryptionKey";
+/// Default SFrame ratchet window size matching LiveKit SDKs (`sframe_ratchet`).
+pub const E2EE_DEFAULT_RATCHET_WINDOW_SIZE: i32 = 16;
+/// Default decryption failure tolerance (`-1` = no tolerance / fail closed).
+pub const E2EE_DEFAULT_FAILURE_TOLERANCE: i32 = -1;
+/// Default SFrame key ring size matching LiveKit Rust/Swift SDKs.
+pub const E2EE_DEFAULT_KEY_RING_SIZE: i32 = 16;
+/// Maximum SFrame key ring size (1-byte key index trailer: slots `0..=255`).
+pub const E2EE_MAX_KEY_RING_SIZE: i32 = 256;
+/// AES-128-GCM key length in bytes.
+pub const E2EE_KEY_SIZE_128_BYTES: usize = 16;
+/// AES-256-GCM key length in bytes.
+pub const E2EE_KEY_SIZE_256_BYTES: usize = 32;
+
+/// Overwrites sensitive byte buffers using volatile writes so the compiler
+/// cannot optimize zeroization away.
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        // SAFETY: `byte` is a valid mutable reference to an initialized `u8`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Overwrites and clears a UTF-8 `String`'s backing bytes before freeing.
+pub fn zeroize_string(s: &mut String) {
+    // SAFETY: Writing all zeros preserves valid UTF-8 (`\0` bytes), and `clear()`
+    // resets the length to 0 immediately afterward.
+    unsafe { zeroize_bytes(s.as_bytes_mut()) };
+    s.clear();
+}
+
+/// SFrame key derivation algorithm aligned with LiveKit SDKs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum E2eeKeyDerivation {
+    /// Used for UTF-8 passphrase inputs across Rust/Swift/Android/Web SDKs.
+    #[default]
+    Pbkdf2,
+    /// Used for raw binary key byte inputs across Rust/Swift/Android/Web SDKs.
+    Hkdf,
+}
+
+/// Explicit key input representation preventing silent cross-SDK PBKDF2/HKDF mismatches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum E2eeKeyInputMode {
+    /// String passphrase input (MUST pair with [`E2eeKeyDerivation::Pbkdf2`]).
+    #[default]
+    Passphrase,
+    /// Raw binary key bytes (MUST pair with [`E2eeKeyDerivation::Hkdf`]).
+    RawBytes,
+}
+
+impl E2eeKeyInputMode {
+    /// Returns the mandatory KDF required for cross-SDK interoperability.
+    pub fn key_derivation(self) -> E2eeKeyDerivation {
+        match self {
+            Self::Passphrase => E2eeKeyDerivation::Pbkdf2,
+            Self::RawBytes => E2eeKeyDerivation::Hkdf,
+        }
+    }
+
+    /// Parses a C ABI integer mode (`0` = passphrase/PBKDF2, `1` = raw bytes/HKDF).
+    pub fn from_abi_code(code: i32) -> Result<Self, VoiceError> {
+        match code {
+            0 => Ok(Self::Passphrase),
+            1 => Ok(Self::RawBytes),
+            other => Err(VoiceError::Unsupported(format!(
+                "unsupported E2EE key input mode code: {other}"
+            ))),
+        }
+    }
+}
+
+/// Non-secret runtime state for client-side SFrame E2EE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum E2eeRuntimeState {
+    #[default]
+    Disabled,
+    Active,
+    KeyMismatch,
+    Error,
+}
+
+/// Cross-SDK SFrame E2EE parameters aligned with `livekit::e2ee::key_provider`,
+/// `clients/apple` (`MumboE2EEConfiguration`), and `clients/web` (`validateE2EEConfig`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E2eeConfig {
+    pub enabled: bool,
+    pub mode: String,
+    #[serde(default)]
+    pub input_mode: E2eeKeyInputMode,
+    #[serde(default)]
+    pub key_derivation: E2eeKeyDerivation,
+    #[serde(default = "default_ratchet_salt")]
+    pub ratchet_salt: String,
+    #[serde(default)]
+    pub ratchet_window_size: i32,
+    #[serde(default = "default_key_ring_size")]
+    pub key_ring_size: i32,
+    #[serde(default = "default_key_size_bytes")]
+    pub key_size_bytes: usize,
+    #[serde(default = "default_failure_tolerance")]
+    pub failure_tolerance: i32,
+    #[serde(default = "default_true")]
+    pub shared_key_mode: bool,
+}
+
+fn default_ratchet_salt() -> String {
+    E2EE_DEFAULT_RATCHET_SALT.to_string()
+}
+
+fn default_key_ring_size() -> i32 {
+    E2EE_DEFAULT_KEY_RING_SIZE
+}
+
+fn default_key_size_bytes() -> usize {
+    E2EE_KEY_SIZE_256_BYTES
+}
+
+fn default_failure_tolerance() -> i32 {
+    E2EE_DEFAULT_FAILURE_TOLERANCE
+}
+
+impl Default for E2eeConfig {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl E2eeConfig {
+    /// Disabled E2EE configuration.
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            mode: "none".to_string(),
+            input_mode: E2eeKeyInputMode::RawBytes,
+            key_derivation: E2eeKeyDerivation::Hkdf,
+            ratchet_salt: default_ratchet_salt(),
+            ratchet_window_size: 0,
+            key_ring_size: E2EE_DEFAULT_KEY_RING_SIZE,
+            key_size_bytes: E2EE_KEY_SIZE_256_BYTES,
+            failure_tolerance: E2EE_DEFAULT_FAILURE_TOLERANCE,
+            shared_key_mode: true,
+        }
+    }
+
+    /// Builds a validated default configuration for `mode` matching Apple/Web presets:
+    /// - `sframe_shared_key` -> `Passphrase` + `Pbkdf2`, `ratchet_window_size = 0`
+    /// - `sframe_ratchet` -> `RawBytes` + `Hkdf`, `ratchet_window_size = 16`
+    pub fn for_mode(mode: &str) -> Result<Self, VoiceError> {
+        match mode.trim() {
+            "" | "none" => Ok(Self::disabled()),
+            "sframe_shared_key" => Ok(Self {
+                enabled: true,
+                mode: "sframe_shared_key".to_string(),
+                input_mode: E2eeKeyInputMode::Passphrase,
+                key_derivation: E2eeKeyDerivation::Pbkdf2,
+                ratchet_salt: default_ratchet_salt(),
+                ratchet_window_size: 0,
+                key_ring_size: E2EE_DEFAULT_KEY_RING_SIZE,
+                key_size_bytes: E2EE_KEY_SIZE_256_BYTES,
+                failure_tolerance: E2EE_DEFAULT_FAILURE_TOLERANCE,
+                shared_key_mode: true,
+            }),
+            "sframe_ratchet" => Ok(Self {
+                enabled: true,
+                mode: "sframe_ratchet".to_string(),
+                input_mode: E2eeKeyInputMode::RawBytes,
+                key_derivation: E2eeKeyDerivation::Hkdf,
+                ratchet_salt: default_ratchet_salt(),
+                ratchet_window_size: E2EE_DEFAULT_RATCHET_WINDOW_SIZE,
+                key_ring_size: E2EE_DEFAULT_KEY_RING_SIZE,
+                key_size_bytes: E2EE_KEY_SIZE_256_BYTES,
+                failure_tolerance: E2EE_DEFAULT_FAILURE_TOLERANCE,
+                shared_key_mode: true,
+            }),
+            other => Err(VoiceError::Unsupported(format!(
+                "unsupported e2ee_mode: {other}"
+            ))),
+        }
+    }
+
+    /// Resolves and validates E2EE configuration from [`VoiceMediaOptions`].
+    /// Fails closed if `e2ee_enabled` is true and the mode or parameters are invalid.
+    pub fn from_media_options(options: &VoiceMediaOptions) -> Result<Self, VoiceError> {
+        if !options.e2ee_enabled {
+            return Ok(Self::disabled());
+        }
+        let cfg = match &options.e2ee_config {
+            Some(explicit) => {
+                let mut cloned = explicit.clone();
+                cloned.enabled = true;
+                if cloned.mode.trim().is_empty() {
+                    cloned.mode = options.e2ee_mode.clone();
+                }
+                cloned
+            }
+            None => {
+                let mode = options.e2ee_mode.trim();
+                if mode.is_empty() || mode == "none" {
+                    return Err(VoiceError::Unsupported(
+                        "e2ee_enabled requires e2ee_mode to be 'sframe_shared_key' or 'sframe_ratchet'"
+                            .to_string(),
+                    ));
+                }
+                Self::for_mode(mode)?
+            }
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates all cross-SDK parameters fail-closed.
+    pub fn validate(&self) -> Result<(), VoiceError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let mode = self.mode.trim();
+        if mode != "sframe_shared_key" && mode != "sframe_ratchet" {
+            return Err(VoiceError::Unsupported(format!(
+                "unsupported e2ee_mode when enabled: {mode}"
+            )));
+        }
+        let expected_kdf = self.input_mode.key_derivation();
+        if self.key_derivation != expected_kdf {
+            return Err(VoiceError::Unsupported(format!(
+                "E2EE key derivation mismatch: input_mode={:?} requires {:?}, got {:?}",
+                self.input_mode, expected_kdf, self.key_derivation
+            )));
+        }
+        if self.ratchet_salt.trim().is_empty() {
+            return Err(VoiceError::Unsupported(
+                "E2EE ratchet_salt must not be empty".to_string(),
+            ));
+        }
+        if self.ratchet_window_size < 0 {
+            return Err(VoiceError::Unsupported(
+                "E2EE ratchet_window_size must be non-negative".to_string(),
+            ));
+        }
+        if !(1..=E2EE_MAX_KEY_RING_SIZE).contains(&self.key_ring_size) {
+            return Err(VoiceError::Unsupported(format!(
+                "E2EE key_ring_size must be in 1..={E2EE_MAX_KEY_RING_SIZE}"
+            )));
+        }
+        if self.key_size_bytes != E2EE_KEY_SIZE_128_BYTES
+            && self.key_size_bytes != E2EE_KEY_SIZE_256_BYTES
+        {
+            return Err(VoiceError::Unsupported(format!(
+                "E2EE key_size_bytes must be {E2EE_KEY_SIZE_128_BYTES} or {E2EE_KEY_SIZE_256_BYTES}"
+            )));
+        }
+        if self.failure_tolerance < -1 {
+            return Err(VoiceError::Unsupported(
+                "E2EE failure_tolerance must be >= -1".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Sensitive E2EE key material wrapper that redacts `Debug` output and
+/// volatile-zeroizes backing bytes on explicit clear or [`Drop`].
+pub struct E2eeKeyMaterial {
+    bytes: Vec<u8>,
+    key_index: i32,
+    input_mode: E2eeKeyInputMode,
+    epoch: u64,
+    zeroized: bool,
+}
+
+impl fmt::Debug for E2eeKeyMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("E2eeKeyMaterial")
+            .field("len", &self.bytes.len())
+            .field("key_index", &self.key_index)
+            .field("input_mode", &self.input_mode)
+            .field("epoch", &self.epoch)
+            .field("zeroized", &self.zeroized)
+            .field("bytes", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for E2eeKeyMaterial {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl E2eeKeyMaterial {
+    /// Creates key material from a non-empty UTF-8 passphrase (`PBKDF2`).
+    pub fn from_passphrase(
+        passphrase: &str,
+        key_index: i32,
+        epoch: u64,
+    ) -> Result<Self, VoiceError> {
+        if passphrase.is_empty() {
+            return Err(VoiceError::Unsupported(
+                "E2EE passphrase must not be empty".to_string(),
+            ));
+        }
+        if !(0..E2EE_MAX_KEY_RING_SIZE).contains(&key_index) {
+            return Err(VoiceError::Unsupported(
+                "E2EE key_index must be in 0..=255".to_string(),
+            ));
+        }
+        Ok(Self {
+            bytes: passphrase.as_bytes().to_vec(),
+            key_index,
+            input_mode: E2eeKeyInputMode::Passphrase,
+            epoch,
+            zeroized: false,
+        })
+    }
+
+    /// Creates key material from raw binary bytes (`HKDF`), enforcing minimum key length.
+    pub fn from_raw_bytes(
+        mut bytes: Vec<u8>,
+        key_index: i32,
+        required_key_size_bytes: usize,
+        epoch: u64,
+    ) -> Result<Self, VoiceError> {
+        if bytes.is_empty() || bytes.len() < required_key_size_bytes {
+            zeroize_bytes(&mut bytes);
+            return Err(VoiceError::Unsupported(format!(
+                "E2EE raw key length must be at least {required_key_size_bytes} bytes"
+            )));
+        }
+        if !(0..E2EE_MAX_KEY_RING_SIZE).contains(&key_index) {
+            zeroize_bytes(&mut bytes);
+            return Err(VoiceError::Unsupported(
+                "E2EE key_index must be in 0..=255".to_string(),
+            ));
+        }
+        Ok(Self {
+            bytes,
+            key_index,
+            input_mode: E2eeKeyInputMode::RawBytes,
+            epoch,
+            zeroized: false,
+        })
+    }
+
+    /// Builds key material for the specified `input_mode` and validates size/index.
+    pub fn from_bytes_for_mode(
+        mut bytes: Vec<u8>,
+        key_index: i32,
+        input_mode: E2eeKeyInputMode,
+        required_key_size_bytes: usize,
+        epoch: u64,
+    ) -> Result<Self, VoiceError> {
+        match input_mode {
+            E2eeKeyInputMode::Passphrase => {
+                let res = match std::str::from_utf8(&bytes) {
+                    Ok(text) => Self::from_passphrase(text, key_index, epoch),
+                    Err(_) => Err(VoiceError::Unsupported(
+                        "E2EE passphrase bytes must be valid UTF-8".to_string(),
+                    )),
+                };
+                zeroize_bytes(&mut bytes);
+                res
+            }
+            E2eeKeyInputMode::RawBytes => {
+                Self::from_raw_bytes(bytes, key_index, required_key_size_bytes, epoch)
+            }
+        }
+    }
+
+    pub fn key_index(&self) -> i32 {
+        self.key_index
+    }
+
+    pub fn input_mode(&self) -> E2eeKeyInputMode {
+        self.input_mode
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn is_zeroized(&self) -> bool {
+        self.zeroized
+    }
+
+    /// Returns the byte length of the stored key material (`0` if zeroized).
+    pub fn byte_len(&self) -> usize {
+        if self.zeroized {
+            0
+        } else {
+            self.bytes.len()
+        }
+    }
+
+    /// Returns a cloned copy of the key bytes (caller must volatile-zeroize it).
+    pub fn copy_bytes(&self) -> Option<Vec<u8>> {
+        if self.zeroized {
+            None
+        } else {
+            Some(self.bytes.clone())
+        }
+    }
+
+    /// Volatile-zeroizes and clears all key bytes.
+    pub fn zeroize(&mut self) {
+        if !self.bytes.is_empty() {
+            zeroize_bytes(&mut self.bytes);
+            self.bytes.clear();
+        }
+        self.zeroized = true;
+    }
+}
+
+/// Non-secret E2EE status snapshot safe for `mumbo_voice_state_json` and logs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E2eeKeyStatus {
+    pub state: E2eeRuntimeState,
+    pub mode: String,
+    pub input_mode: E2eeKeyInputMode,
+    pub key_derivation: E2eeKeyDerivation,
+    pub key_ring_size: i32,
+    pub ratchet_window_size: i32,
+    pub key_size_bytes: usize,
+    pub key_index: i32,
+    pub epoch: u64,
+    pub ratchet_count: u64,
+    pub has_key: bool,
+    pub shared_key_mode: bool,
+    pub ratchet_salt: String,
+}
+
+impl Default for E2eeKeyStatus {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl E2eeKeyStatus {
+    pub fn disabled() -> Self {
+        let cfg = E2eeConfig::disabled();
+        Self {
+            state: E2eeRuntimeState::Disabled,
+            mode: cfg.mode,
+            input_mode: cfg.input_mode,
+            key_derivation: cfg.key_derivation,
+            key_ring_size: cfg.key_ring_size,
+            ratchet_window_size: cfg.ratchet_window_size,
+            key_size_bytes: cfg.key_size_bytes,
+            key_index: 0,
+            epoch: 0,
+            ratchet_count: 0,
+            has_key: false,
+            shared_key_mode: cfg.shared_key_mode,
+            ratchet_salt: cfg.ratchet_salt,
+        }
+    }
+}
+
+/// Manages validated SFrame E2EE configuration, key slots, rotation epochs,
+/// and strict zeroization on disconnect or drop.
+#[derive(Debug, Default)]
+pub struct E2eeSessionController {
+    config: E2eeConfig,
+    state: E2eeRuntimeState,
+    shared_key: Option<E2eeKeyMaterial>,
+    participant_keys: std::collections::HashMap<String, E2eeKeyMaterial>,
+    current_key_index: i32,
+    epoch: u64,
+    ratchet_count: u64,
+}
+
+impl Drop for E2eeSessionController {
+    fn drop(&mut self) {
+        self.clear_and_zeroize();
+    }
+}
+
+impl E2eeSessionController {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn config(&self) -> &E2eeConfig {
+        &self.config
+    }
+
+    pub fn current_key_index(&self) -> i32 {
+        self.current_key_index
+    }
+
+    pub fn shared_key(&self) -> Option<&E2eeKeyMaterial> {
+        self.shared_key.as_ref()
+    }
+
+    pub fn participant_ids(&self) -> Vec<String> {
+        self.participant_keys.keys().cloned().collect()
+    }
+
+    pub fn participant_key(&self, participant_id: &str) -> Option<&E2eeKeyMaterial> {
+        self.participant_keys.get(participant_id)
+    }
+
+    /// Returns whether at least one active key is loaded for the configured mode.
+    pub fn has_required_key(&self) -> bool {
+        if self.config.shared_key_mode {
+            self.shared_key
+                .as_ref()
+                .map(|k| !k.is_zeroized())
+                .unwrap_or(false)
+        } else {
+            self.participant_keys.values().any(|k| !k.is_zeroized())
+        }
+    }
+
+    fn validate_material_against_config(
+        material: &E2eeKeyMaterial,
+        config: &E2eeConfig,
+        slot_label: &str,
+    ) -> Result<(), VoiceError> {
+        if material.is_zeroized() {
+            return Err(VoiceError::Unsupported(format!(
+                "E2EE key material for {slot_label} has been zeroized"
+            )));
+        }
+        let actual_kdf = material.input_mode().key_derivation();
+        if actual_kdf != config.key_derivation {
+            return Err(VoiceError::Unsupported(format!(
+                "E2EE pre-loaded key for {slot_label} uses {:?} ({:?}), but session requires {:?}",
+                material.input_mode(),
+                actual_kdf,
+                config.key_derivation
+            )));
+        }
+        let ring_size = config.key_ring_size.max(1);
+        if material.key_index() < 0 || material.key_index() >= ring_size {
+            return Err(VoiceError::Unsupported(format!(
+                "E2EE pre-loaded key index {} for {slot_label} out of range 0..{ring_size}",
+                material.key_index()
+            )));
+        }
+        if material.input_mode() == E2eeKeyInputMode::RawBytes
+            && material.byte_len() < config.key_size_bytes
+        {
+            return Err(VoiceError::Unsupported(format!(
+                "E2EE pre-loaded raw key for {slot_label} is {} bytes, requires at least {} bytes",
+                material.byte_len(),
+                config.key_size_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// Applies a validated [`E2eeConfig`]. Disabling E2EE zeroizes all keys.
+    /// When enabling E2EE, fails closed if any pre-loaded key violates the
+    /// target KDF, ring size, or minimum raw key length.
+    pub fn configure(&mut self, config: E2eeConfig) -> Result<(), VoiceError> {
+        config.validate()?;
+        if !config.enabled {
+            self.clear_and_zeroize();
+            self.config = E2eeConfig::disabled();
+            self.state = E2eeRuntimeState::Disabled;
+            return Ok(());
+        }
+        if let Some(shared) = &self.shared_key {
+            Self::validate_material_against_config(shared, &config, "shared")?;
+        }
+        for (pid, mat) in &self.participant_keys {
+            Self::validate_material_against_config(mat, &config, pid)?;
+        }
+        self.config = config;
+        self.state = if self.has_required_key() {
+            E2eeRuntimeState::Active
+        } else {
+            E2eeRuntimeState::KeyMismatch
+        };
+        Ok(())
+    }
+
+    /// Stores a key for the shared slot or a specific participant.
+    ///
+    /// When E2EE is not yet configured (`!self.config.enabled`), raw keys accept
+    /// the AES-128 floor (`16` bytes) and full ring range (`0..=255`); exact
+    /// KDF, ring size, and key length are enforced fail-closed by [`Self::configure`].
+    pub fn set_key(
+        &mut self,
+        participant_id: Option<&str>,
+        key_index: i32,
+        mut key_bytes: Vec<u8>,
+        input_mode: E2eeKeyInputMode,
+    ) -> Result<(), VoiceError> {
+        if self.config.enabled && self.config.key_derivation != input_mode.key_derivation() {
+            zeroize_bytes(&mut key_bytes);
+            return Err(VoiceError::Unsupported(format!(
+                "E2EE key input mode {:?} requires {:?}, but session uses {:?}",
+                input_mode,
+                input_mode.key_derivation(),
+                self.config.key_derivation
+            )));
+        }
+        let ring_size = if self.config.enabled {
+            self.config.key_ring_size.max(1)
+        } else {
+            E2EE_MAX_KEY_RING_SIZE
+        };
+        if key_index < 0 || key_index >= ring_size {
+            zeroize_bytes(&mut key_bytes);
+            return Err(VoiceError::Unsupported(format!(
+                "E2EE key_index {key_index} out of range 0..{ring_size}"
+            )));
+        }
+        let required_key_size = if self.config.enabled {
+            self.config.key_size_bytes
+        } else {
+            E2EE_KEY_SIZE_128_BYTES
+        };
+        let material = E2eeKeyMaterial::from_bytes_for_mode(
+            key_bytes,
+            key_index,
+            input_mode,
+            required_key_size,
+            self.epoch,
+        )?;
+        match participant_id.map(str::trim).filter(|id| !id.is_empty()) {
+            None => {
+                if let Some(mut old) = self.shared_key.take() {
+                    old.zeroize();
+                }
+                self.shared_key = Some(material);
+            }
+            Some(pid) => {
+                if let Some(mut old) = self.participant_keys.remove(pid) {
+                    old.zeroize();
+                }
+                self.participant_keys.insert(pid.to_string(), material);
+            }
+        }
+        self.current_key_index = key_index;
+        if self.config.enabled {
+            self.state = E2eeRuntimeState::Active;
+        }
+        Ok(())
+    }
+
+    /// Rotates key material, incrementing `epoch` and advancing `key_index` mod `key_ring_size`
+    /// when `key_index` is `None`.
+    pub fn rotate_key(
+        &mut self,
+        participant_id: Option<&str>,
+        key_index: Option<i32>,
+        key_bytes: Vec<u8>,
+        input_mode: E2eeKeyInputMode,
+    ) -> Result<i32, VoiceError> {
+        let ring_size = self.config.key_ring_size.max(1);
+        let target_index = match key_index {
+            Some(idx) => idx,
+            None => (self.current_key_index + 1).rem_euclid(ring_size),
+        };
+        let next_epoch = self.epoch.saturating_add(1);
+        self.set_key(participant_id, target_index, key_bytes, input_mode)?;
+        self.epoch = next_epoch;
+        if let Some(pid) = participant_id.map(str::trim).filter(|id| !id.is_empty()) {
+            if let Some(mat) = self.participant_keys.get_mut(pid) {
+                mat.epoch = next_epoch;
+            }
+        } else if let Some(mat) = self.shared_key.as_mut() {
+            mat.epoch = next_epoch;
+        }
+        Ok(target_index)
+    }
+
+    /// Validates and records a key ratchet step on the given slot.
+    pub fn record_ratchet(
+        &mut self,
+        participant_id: Option<&str>,
+        key_index: Option<i32>,
+    ) -> Result<i32, VoiceError> {
+        if !self.config.enabled {
+            return Err(VoiceError::Unsupported("E2EE is not enabled".to_string()));
+        }
+        let ring_size = self.config.key_ring_size.max(1);
+        let target_index = key_index.unwrap_or(self.current_key_index);
+        if target_index < 0 || target_index >= ring_size {
+            return Err(VoiceError::Unsupported(format!(
+                "E2EE key_index {target_index} out of range 0..{ring_size}"
+            )));
+        }
+        let has_slot_key = match participant_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(pid) => self
+                .participant_keys
+                .get(pid)
+                .map(|k| !k.is_zeroized())
+                .unwrap_or(false),
+            None => self
+                .shared_key
+                .as_ref()
+                .map(|k| !k.is_zeroized())
+                .unwrap_or(false),
+        };
+        if !has_slot_key {
+            return Err(VoiceError::Unsupported(
+                "E2EE key material is missing for ratchet".to_string(),
+            ));
+        }
+        self.current_key_index = target_index;
+        self.ratchet_count = self.ratchet_count.saturating_add(1);
+        Ok(target_index)
+    }
+
+    /// Volatile-zeroizes all loaded keys and resets runtime state to disabled/key_mismatch.
+    pub fn clear_and_zeroize(&mut self) {
+        if let Some(mut key) = self.shared_key.take() {
+            key.zeroize();
+        }
+        for (_, mut key) in self.participant_keys.drain() {
+            key.zeroize();
+        }
+        self.current_key_index = 0;
+        self.epoch = 0;
+        self.ratchet_count = 0;
+        self.state = if self.config.enabled {
+            E2eeRuntimeState::KeyMismatch
+        } else {
+            E2eeRuntimeState::Disabled
+        };
+    }
+
+    /// Returns a strictly redacted status snapshot safe for serialization and logs.
+    pub fn status(&self) -> E2eeKeyStatus {
+        E2eeKeyStatus {
+            state: self.state,
+            mode: self.config.mode.clone(),
+            input_mode: self.config.input_mode,
+            key_derivation: self.config.key_derivation,
+            key_ring_size: self.config.key_ring_size,
+            ratchet_window_size: self.config.ratchet_window_size,
+            key_size_bytes: self.config.key_size_bytes,
+            key_index: self.current_key_index,
+            epoch: self.epoch,
+            ratchet_count: self.ratchet_count,
+            has_key: self.has_required_key(),
+            shared_key_mode: self.config.shared_key_mode,
+            ratchet_salt: self.config.ratchet_salt.clone(),
+        }
+    }
+}
+
+/// Sanitized raw WebRTC audio stats record used to aggregate [`RtcStatsSample`]
+/// with `rtc.id` deduplication across `room.get_stats()` and `track.get_stats()`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AudioRtpStatRecord<'a> {
+    InboundAudio {
+        id: &'a str,
+        bytes_received: u64,
+        packets_received: u64,
+        packets_lost: i64,
+        jitter_secs: f64,
+        frames_dropped: u32,
+    },
+    OutboundAudio {
+        id: &'a str,
+        bytes_sent: u64,
+    },
+    RemoteInboundAudio {
+        id: &'a str,
+        round_trip_time_secs: f64,
+    },
+    CandidatePairRtt {
+        id: &'a str,
+        current_round_trip_time_secs: f64,
+    },
+}
+
+/// Aggregates sanitized audio RTP/RTT records into a single [`RtcStatsSample`],
+/// deduplicating any non-empty `id` so overlapping `room.get_stats()` and
+/// `track.get_stats()` entries are never double-counted.
+pub fn aggregate_audio_qos_sample<'a>(
+    records: impl IntoIterator<Item = AudioRtpStatRecord<'a>>,
+) -> RtcStatsSample {
+    let mut sample = RtcStatsSample::default();
+    let mut seen_ids = std::collections::HashSet::<&'a str>::new();
+
+    for record in records {
+        let id = match record {
+            AudioRtpStatRecord::InboundAudio { id, .. }
+            | AudioRtpStatRecord::OutboundAudio { id, .. }
+            | AudioRtpStatRecord::RemoteInboundAudio { id, .. }
+            | AudioRtpStatRecord::CandidatePairRtt { id, .. } => id,
+        };
+        if !id.is_empty() && !seen_ids.insert(id) {
+            continue;
+        }
+        match record {
+            AudioRtpStatRecord::InboundAudio {
+                bytes_received,
+                packets_received,
+                packets_lost,
+                jitter_secs,
+                frames_dropped,
+                ..
+            } => {
+                sample.bytes_received = sample.bytes_received.saturating_add(bytes_received);
+                sample.packets_received = sample.packets_received.saturating_add(packets_received);
+                sample.packets_lost = sample
+                    .packets_lost
+                    .saturating_add(packets_lost.max(0) as u64);
+                if jitter_secs.is_finite() && jitter_secs > sample.max_jitter_secs {
+                    sample.max_jitter_secs = jitter_secs;
+                }
+                sample.frames_lost = sample.frames_lost.saturating_add(u64::from(frames_dropped));
+            }
+            AudioRtpStatRecord::OutboundAudio { bytes_sent, .. } => {
+                sample.bytes_sent = sample.bytes_sent.saturating_add(bytes_sent);
+            }
+            AudioRtpStatRecord::RemoteInboundAudio {
+                round_trip_time_secs,
+                ..
+            } => {
+                if round_trip_time_secs.is_finite() && round_trip_time_secs > sample.rtt_secs {
+                    sample.rtt_secs = round_trip_time_secs;
+                }
+            }
+            AudioRtpStatRecord::CandidatePairRtt {
+                current_round_trip_time_secs,
+                ..
+            } => {
+                if current_round_trip_time_secs.is_finite()
+                    && current_round_trip_time_secs > 0.0
+                    && sample.rtt_secs == 0.0
+                {
+                    sample.rtt_secs = current_round_trip_time_secs;
+                }
+            }
+        }
+    }
+    sample
+}
+
+/// Sanitized raw WebRTC audio stats counters extracted from `room.get_stats()` /
+/// `track.get_stats()`. Never stores IP addresses, ICE candidate addresses, or tokens.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RtcStatsSample {
+    pub rtt_secs: f64,
+    pub max_jitter_secs: f64,
+    pub bytes_received: u64,
+    pub bytes_sent: u64,
+    pub packets_received: u64,
+    pub packets_lost: u64,
+    pub frames_lost: u64,
+}
+
+/// Computes sanitized [`AudioQoSStats`] from two consecutive [`RtcStatsSample`]s.
+/// Safely clamps NaN/Inf/negative deltas and avoids division by zero.
+pub fn compute_audio_qos_stats(
+    prev: Option<&RtcStatsSample>,
+    current: &RtcStatsSample,
+    elapsed_secs: f64,
+) -> AudioQoSStats {
+    let rtt_ms = if current.rtt_secs.is_finite() && current.rtt_secs > 0.0 {
+        (current.rtt_secs * 1000.0)
+            .round()
+            .clamp(0.0, u32::MAX as f64) as u32
+    } else {
+        0
+    };
+    let jitter_ms = if current.max_jitter_secs.is_finite() && current.max_jitter_secs > 0.0 {
+        (current.max_jitter_secs * 1000.0) as f32
+    } else {
+        0.0
+    };
+
+    let (packet_loss_pct, bitrate_kbps) = match prev {
+        Some(p) => {
+            let delta_rx_pkts = current.packets_received.saturating_sub(p.packets_received);
+            let delta_lost_pkts = current.packets_lost.saturating_sub(p.packets_lost);
+            let total_delta_pkts = delta_rx_pkts.saturating_add(delta_lost_pkts);
+            let loss_pct = if total_delta_pkts > 0 {
+                ((delta_lost_pkts as f64 / total_delta_pkts as f64) * 100.0).clamp(0.0, 100.0)
+                    as f32
+            } else {
+                0.0
+            };
+
+            let kbps = if elapsed_secs.is_finite() && elapsed_secs > 0.0 {
+                let delta_bytes = current
+                    .bytes_received
+                    .saturating_sub(p.bytes_received)
+                    .saturating_add(current.bytes_sent.saturating_sub(p.bytes_sent));
+                let raw_kbps = (delta_bytes as f64 * 8.0 / elapsed_secs) / 1000.0;
+                if raw_kbps.is_finite() && raw_kbps >= 0.0 {
+                    raw_kbps.round().clamp(0.0, u32::MAX as f64) as u32
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            (loss_pct, kbps)
+        }
+        None => {
+            let total_pkts = current
+                .packets_received
+                .saturating_add(current.packets_lost);
+            let loss_pct = if total_pkts > 0 {
+                ((current.packets_lost as f64 / total_pkts as f64) * 100.0).clamp(0.0, 100.0) as f32
+            } else {
+                0.0
+            };
+            (loss_pct, 0)
+        }
+    };
+
+    AudioQoSStats {
+        rtt_ms,
+        jitter_ms,
+        packet_loss_pct,
+        bitrate_kbps,
+        frames_lost: current.frames_lost,
+    }
+}
+
+/// Maps [`ChannelSwitchError`] to a custom LiveKit RPC application error code
+/// strictly outside LiveKit's reserved `1001..=1999` range so errors are never
+/// collapsed into `1500` (`ApplicationError`).
+pub fn channel_switch_rpc_error_code(err: &ChannelSwitchError) -> u32 {
+    match err {
+        ChannelSwitchError::InvalidPayload => 4001,
+        ChannelSwitchError::MissingRequiredField(_) => 4002,
+        ChannelSwitchError::UntrustedCaller => 4003,
+        ChannelSwitchError::SourceRoomMismatch => 4004,
+        ChannelSwitchError::InvalidUrl => 4005,
+        ChannelSwitchError::UntrustedOrigin => 4006,
+        ChannelSwitchError::InvalidTimestamp => 4007,
+        ChannelSwitchError::Expired => 4008,
+        ChannelSwitchError::TtlTooLong => 4009,
+        ChannelSwitchError::DuplicateRequest => 4010,
+    }
+}
+
+/// Bounded queue holding validated inbound `mumbo.channel.switch` commands until
+/// polled by the host client. Zeroizes all embedded JWTs on pop, clear, or [`Drop`].
+pub struct ChannelSwitchInbox {
+    max_items: usize,
+    queue: std::collections::VecDeque<ChannelSwitchPayload>,
+}
+
+impl Default for ChannelSwitchInbox {
+    fn default() -> Self {
+        Self::new(16)
+    }
+}
+
+impl Drop for ChannelSwitchInbox {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl ChannelSwitchInbox {
+    pub fn new(max_items: usize) -> Self {
+        Self {
+            max_items: max_items.max(1),
+            queue: std::collections::VecDeque::new(),
+        }
+    }
+
+    pub fn push(&mut self, payload: ChannelSwitchPayload) {
+        while self.queue.len() >= self.max_items {
+            if let Some(mut dropped) = self.queue.pop_front() {
+                zeroize_string(&mut dropped.token);
+            }
+        }
+        self.queue.push_back(payload);
+    }
+
+    pub fn pop(&mut self) -> Option<ChannelSwitchPayload> {
+        self.queue.pop_front()
+    }
+
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        while let Some(mut item) = self.queue.pop_front() {
+            zeroize_string(&mut item.token);
+        }
+    }
+}
 
 /// Local audio transmission mode for microphone gating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -241,6 +1427,12 @@ pub struct VoiceMediaOptions {
     pub auto_gain_control: bool,
     pub e2ee_enabled: bool,
     pub e2ee_mode: String,
+    #[serde(default)]
+    pub e2ee_config: Option<E2eeConfig>,
+    #[serde(default)]
+    pub audio_profile: AudioProfile,
+    #[serde(default)]
+    pub audio_preset: Option<AudioProfilePreset>,
     pub allow_screen_share: bool,
     pub allow_video: bool,
 }
@@ -255,6 +1447,9 @@ impl Default for VoiceMediaOptions {
             auto_gain_control: true,
             e2ee_enabled: false,
             e2ee_mode: "none".to_string(),
+            e2ee_config: None,
+            audio_profile: AudioProfile::Voice,
+            audio_preset: None,
             allow_screen_share: false,
             allow_video: false,
         }
@@ -811,5 +2006,376 @@ mod tests {
         let mut ptt_off = [1_234_i16; 160];
         assert!(!gate.process_pcm_frame_in_place(&mut ptt_off, 20.0));
         assert!(ptt_off.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn audio_profile_presets_match_server_and_apple_mapper() {
+        assert_eq!(AudioProfile::parse("").unwrap(), AudioProfile::Voice);
+        assert_eq!(
+            AudioProfile::parse("low_bandwidth").unwrap(),
+            AudioProfile::LowBandwidth
+        );
+        assert_eq!(
+            AudioProfile::parse("music_hifi").unwrap(),
+            AudioProfile::MusicHiFi
+        );
+        assert!(AudioProfile::parse("ultra_hifi").is_err());
+
+        let voice = AudioPublishParams::from_profile(AudioProfile::Voice);
+        assert_eq!(voice.max_bitrate_bps, 32_000);
+        assert_eq!(voice.channels, 1);
+        assert!(voice.dtx);
+        assert!(voice.red);
+        assert!(voice.in_band_fec);
+        assert_eq!(voice.sample_rate_hz, 48_000);
+
+        let low = AudioPublishParams::from_profile(AudioProfile::LowBandwidth);
+        assert_eq!(low.max_bitrate_bps, 12_000);
+        assert_eq!(low.channels, 1);
+        assert!(low.dtx);
+        assert!(low.red);
+
+        assert_eq!(
+            serde_json::to_string(&AudioProfile::MusicHiFi).unwrap(),
+            "\"music_hifi\""
+        );
+        assert_eq!(
+            serde_json::from_str::<AudioProfile>("\"music_hifi\"").unwrap(),
+            AudioProfile::MusicHiFi
+        );
+        let music_preset = AudioProfile::MusicHiFi.preset();
+        assert!(music_preset.disable_dtx());
+        assert!(!music_preset.recommended_aec);
+        assert!(!music_preset.recommended_ns);
+        assert!(!music_preset.recommended_agc);
+        assert_eq!(music_preset.noise_cancellation_mode, "none");
+
+        let music = AudioPublishParams::from_preset(&music_preset);
+        assert_eq!(music.max_bitrate_bps, 256_000);
+        assert_eq!(music.channels, 2);
+        assert!(!music.dtx);
+        assert!(music.red);
+
+        // Bitrate clamping to [12_000, 510_000].
+        let mut custom = AudioProfile::Voice.preset();
+        custom.max_bitrate_bps = 1_000_000;
+        assert_eq!(
+            AudioPublishParams::from_preset(&custom).max_bitrate_bps,
+            MAX_OPUS_BITRATE_BPS
+        );
+        custom.max_bitrate_bps = 1_000;
+        assert_eq!(
+            AudioPublishParams::from_preset(&custom).max_bitrate_bps,
+            MIN_OPUS_BITRATE_BPS
+        );
+    }
+
+    #[test]
+    fn e2ee_cross_sdk_kdf_vectors_validation_and_zeroization() {
+        // Cross-SDK defaults aligned with livekit-rs, Apple MumboE2EEConfiguration, and Web.
+        let shared_cfg = E2eeConfig::for_mode("sframe_shared_key").unwrap();
+        assert!(shared_cfg.enabled);
+        assert_eq!(shared_cfg.input_mode, E2eeKeyInputMode::Passphrase);
+        assert_eq!(shared_cfg.key_derivation, E2eeKeyDerivation::Pbkdf2);
+        assert_eq!(shared_cfg.ratchet_salt, "LKFrameEncryptionKey");
+        assert_eq!(shared_cfg.ratchet_window_size, 0);
+        assert_eq!(shared_cfg.key_ring_size, 16);
+        assert_eq!(shared_cfg.key_size_bytes, 32);
+        assert_eq!(shared_cfg.failure_tolerance, -1);
+        assert!(shared_cfg.validate().is_ok());
+
+        let ratchet_cfg = E2eeConfig::for_mode("sframe_ratchet").unwrap();
+        assert!(ratchet_cfg.enabled);
+        assert_eq!(ratchet_cfg.input_mode, E2eeKeyInputMode::RawBytes);
+        assert_eq!(ratchet_cfg.key_derivation, E2eeKeyDerivation::Hkdf);
+        assert_eq!(ratchet_cfg.ratchet_salt, "LKFrameEncryptionKey");
+        assert_eq!(ratchet_cfg.ratchet_window_size, 16);
+        assert_eq!(ratchet_cfg.key_ring_size, 16);
+        assert_eq!(ratchet_cfg.key_size_bytes, 32);
+        assert_eq!(ratchet_cfg.failure_tolerance, -1);
+        assert!(ratchet_cfg.validate().is_ok());
+
+        // Cross-SDK PBKDF2 vs HKDF mismatch MUST fail closed.
+        let mut mismatch = shared_cfg.clone();
+        mismatch.key_derivation = E2eeKeyDerivation::Hkdf;
+        assert!(mismatch.validate().is_err());
+
+        let mut mismatch_raw = ratchet_cfg.clone();
+        mismatch_raw.key_derivation = E2eeKeyDerivation::Pbkdf2;
+        assert!(mismatch_raw.validate().is_err());
+
+        // Invalid mode / empty salt / bad ring size / bad key size fail closed.
+        assert!(E2eeConfig::for_mode("plaintext_fallback").is_err());
+        let opts_missing_mode = VoiceMediaOptions {
+            e2ee_enabled: true,
+            e2ee_mode: "none".to_string(),
+            ..VoiceMediaOptions::default()
+        };
+        assert!(E2eeConfig::from_media_options(&opts_missing_mode).is_err());
+
+        let mut bad_ring = ratchet_cfg.clone();
+        bad_ring.key_ring_size = 257;
+        assert!(bad_ring.validate().is_err());
+        bad_ring.key_ring_size = 0;
+        assert!(bad_ring.validate().is_err());
+
+        let mut bad_size = ratchet_cfg.clone();
+        bad_size.key_size_bytes = 24;
+        assert!(bad_size.validate().is_err());
+
+        let mut bad_salt = ratchet_cfg.clone();
+        bad_salt.ratchet_salt = "   ".to_string();
+        assert!(bad_salt.validate().is_err());
+
+        // Lifecycle: set, rotate, ratchet, redaction, and zeroization.
+        let mut ctrl = E2eeSessionController::new();
+        ctrl.configure(ratchet_cfg).unwrap();
+        assert_eq!(ctrl.status().state, E2eeRuntimeState::KeyMismatch);
+        assert!(!ctrl.has_required_key());
+
+        // Wrong KDF input mode rejected fail-closed.
+        assert!(ctrl
+            .set_key(
+                None,
+                0,
+                b"super-secret-passphrase".to_vec(),
+                E2eeKeyInputMode::Passphrase
+            )
+            .is_err());
+
+        // Too-short raw key rejected fail-closed.
+        assert!(ctrl
+            .set_key(None, 0, vec![0xAB; 16], E2eeKeyInputMode::RawBytes)
+            .is_err());
+
+        let sentinel = vec![0x5A; 32];
+        ctrl.set_key(None, 2, sentinel.clone(), E2eeKeyInputMode::RawBytes)
+            .unwrap();
+        assert_eq!(ctrl.status().state, E2eeRuntimeState::Active);
+        assert!(ctrl.has_required_key());
+        assert_eq!(ctrl.current_key_index(), 2);
+
+        // Debug & JSON status must never leak key bytes.
+        let debug_str = format!("{:?}", ctrl.shared_key().unwrap());
+        assert!(debug_str.contains("<redacted>"));
+        assert!(!debug_str.contains("90, 90"));
+        let status_json = serde_json::to_string(&ctrl.status()).unwrap();
+        assert!(!status_json.contains("90"));
+        assert!(!status_json.contains("5a5a"));
+
+        // Rotate advances index & epoch.
+        let next_idx = ctrl
+            .rotate_key(None, None, vec![0xC3; 32], E2eeKeyInputMode::RawBytes)
+            .unwrap();
+        assert_eq!(next_idx, 3);
+        assert_eq!(ctrl.status().epoch, 1);
+
+        // Ratchet increments counter.
+        assert_eq!(ctrl.record_ratchet(None, None).unwrap(), 3);
+        assert_eq!(ctrl.status().ratchet_count, 1);
+
+        // Clear zeroizes key material.
+        ctrl.clear_and_zeroize();
+        assert!(!ctrl.has_required_key());
+        assert_eq!(ctrl.status().state, E2eeRuntimeState::KeyMismatch);
+        assert_eq!(ctrl.status().epoch, 0);
+        assert_eq!(ctrl.status().ratchet_count, 0);
+    }
+
+    #[test]
+    fn e2ee_preloaded_keys_are_validated_fail_closed_on_configure() {
+        // Pre-loaded Passphrase (PBKDF2) must be rejected when configuring sframe_ratchet (HKDF).
+        let mut ctrl = E2eeSessionController::new();
+        ctrl.set_key(
+            None,
+            0,
+            b"valid-passphrase-value".to_vec(),
+            E2eeKeyInputMode::Passphrase,
+        )
+        .unwrap();
+        let ratchet_cfg = E2eeConfig::for_mode("sframe_ratchet").unwrap();
+        assert!(ctrl.configure(ratchet_cfg).is_err());
+        assert!(!ctrl.config().enabled);
+        assert_eq!(ctrl.status().state, E2eeRuntimeState::Disabled);
+
+        // Pre-loaded RawBytes (HKDF) must be rejected when configuring sframe_shared_key (PBKDF2).
+        let mut ctrl2 = E2eeSessionController::new();
+        ctrl2
+            .set_key(None, 0, vec![0x11; 32], E2eeKeyInputMode::RawBytes)
+            .unwrap();
+        let shared_cfg = E2eeConfig::for_mode("sframe_shared_key").unwrap();
+        assert!(ctrl2.configure(shared_cfg).is_err());
+        assert!(!ctrl2.config().enabled);
+
+        // Pre-loaded 16B RawBytes passes AES-128 config but fails closed on AES-256 config.
+        let mut ctrl3 = E2eeSessionController::new();
+        ctrl3
+            .set_key(None, 0, vec![0x22; 16], E2eeKeyInputMode::RawBytes)
+            .unwrap();
+        let aes256_cfg = E2eeConfig::for_mode("sframe_ratchet").unwrap();
+        assert!(ctrl3.configure(aes256_cfg.clone()).is_err());
+        assert!(!ctrl3.config().enabled);
+
+        let mut aes128_cfg = aes256_cfg;
+        aes128_cfg.key_size_bytes = E2EE_KEY_SIZE_128_BYTES;
+        assert!(ctrl3.configure(aes128_cfg).is_ok());
+        assert_eq!(ctrl3.status().state, E2eeRuntimeState::Active);
+
+        // Pre-loaded key index outside configured ring size fails closed.
+        let mut ctrl4 = E2eeSessionController::new();
+        ctrl4
+            .set_key(None, 20, vec![0x33; 32], E2eeKeyInputMode::RawBytes)
+            .unwrap();
+        assert!(ctrl4
+            .configure(E2eeConfig::for_mode("sframe_ratchet").unwrap())
+            .is_err());
+        assert!(!ctrl4.config().enabled);
+    }
+
+    #[test]
+    fn aggregate_audio_qos_sample_deduplicates_overlapping_track_and_room_stats() {
+        let records = [
+            AudioRtpStatRecord::OutboundAudio {
+                id: "OT1",
+                bytes_sent: 10_000,
+            },
+            // Duplicate OutboundAudio from local_audio_track.get_stats() must NOT double count.
+            AudioRtpStatRecord::OutboundAudio {
+                id: "OT1",
+                bytes_sent: 10_000,
+            },
+            AudioRtpStatRecord::InboundAudio {
+                id: "IT1",
+                bytes_received: 5_000,
+                packets_received: 100,
+                packets_lost: 2,
+                jitter_secs: 0.005,
+                frames_dropped: 1,
+            },
+            // Duplicate InboundAudio ignored.
+            AudioRtpStatRecord::InboundAudio {
+                id: "IT1",
+                bytes_received: 5_000,
+                packets_received: 100,
+                packets_lost: 2,
+                jitter_secs: 0.005,
+                frames_dropped: 1,
+            },
+            // Distinct outbound track ID still sums.
+            AudioRtpStatRecord::OutboundAudio {
+                id: "OT2",
+                bytes_sent: 2_000,
+            },
+            AudioRtpStatRecord::CandidatePairRtt {
+                id: "CP1",
+                current_round_trip_time_secs: 0.025,
+            },
+        ];
+        let sample = aggregate_audio_qos_sample(records);
+        assert_eq!(sample.bytes_sent, 12_000);
+        assert_eq!(sample.bytes_received, 5_000);
+        assert_eq!(sample.packets_received, 100);
+        assert_eq!(sample.packets_lost, 2);
+        assert_eq!(sample.frames_lost, 1);
+        assert!((sample.rtt_secs - 0.025).abs() < 1e-6);
+
+        let prev = RtcStatsSample::default();
+        let qos = compute_audio_qos_stats(Some(&prev), &sample, 2.0);
+        // (12_000 + 5_000) * 8 / 2 / 1000 = 68 kbps (not doubled to 128 kbps).
+        assert_eq!(qos.bitrate_kbps, 68);
+    }
+
+    #[test]
+    fn rtc_stats_qos_computation_deltas_and_clamping() {
+        let s1 = RtcStatsSample {
+            rtt_secs: 0.042,
+            max_jitter_secs: 0.008,
+            bytes_received: 10_000,
+            bytes_sent: 5_000,
+            packets_received: 100,
+            packets_lost: 5,
+            frames_lost: 2,
+        };
+        let first = compute_audio_qos_stats(None, &s1, 0.0);
+        assert_eq!(first.rtt_ms, 42);
+        assert!((first.jitter_ms - 8.0).abs() < 1e-4);
+        assert!((first.packet_loss_pct - (5.0 / 105.0 * 100.0)).abs() < 1e-3);
+        assert_eq!(first.bitrate_kbps, 0);
+        assert_eq!(first.frames_lost, 2);
+
+        let s2 = RtcStatsSample {
+            rtt_secs: 0.030,
+            max_jitter_secs: 0.004,
+            bytes_received: 20_000,
+            bytes_sent: 10_000,
+            packets_received: 190,
+            packets_lost: 15,
+            frames_lost: 4,
+        };
+        // Delta bytes = 15_000 bytes over 2s = 60 kbps. Delta loss = 10 / 100 = 10%.
+        let second = compute_audio_qos_stats(Some(&s1), &s2, 2.0);
+        assert_eq!(second.rtt_ms, 30);
+        assert!((second.jitter_ms - 4.0).abs() < 1e-4);
+        assert!((second.packet_loss_pct - 10.0).abs() < 1e-3);
+        assert_eq!(second.bitrate_kbps, 60);
+        assert_eq!(second.frames_lost, 4);
+
+        // Non-finite values and zero elapsed time clamp safely.
+        let bad = RtcStatsSample {
+            rtt_secs: f64::NAN,
+            max_jitter_secs: f64::INFINITY,
+            bytes_received: 500,
+            bytes_sent: 0,
+            packets_received: 0,
+            packets_lost: 0,
+            frames_lost: 4,
+        };
+        let clamped = compute_audio_qos_stats(Some(&s2), &bad, 0.0);
+        assert_eq!(clamped.rtt_ms, 0);
+        assert_eq!(clamped.jitter_ms, 0.0);
+        assert_eq!(clamped.packet_loss_pct, 0.0);
+        assert_eq!(clamped.bitrate_kbps, 0);
+    }
+
+    #[test]
+    fn channel_switch_error_codes_avoid_reserved_range_and_inbox_bounds() {
+        let errs = [
+            ChannelSwitchError::InvalidPayload,
+            ChannelSwitchError::MissingRequiredField("url"),
+            ChannelSwitchError::UntrustedCaller,
+            ChannelSwitchError::SourceRoomMismatch,
+            ChannelSwitchError::InvalidUrl,
+            ChannelSwitchError::UntrustedOrigin,
+            ChannelSwitchError::InvalidTimestamp,
+            ChannelSwitchError::Expired,
+            ChannelSwitchError::TtlTooLong,
+            ChannelSwitchError::DuplicateRequest,
+        ];
+        for err in &errs {
+            let code = channel_switch_rpc_error_code(err);
+            assert!(
+                !(1001..=1999).contains(&code),
+                "custom RPC error code {code} must not collide with reserved 1001..=1999"
+            );
+        }
+
+        let mut inbox = ChannelSwitchInbox::new(2);
+        for i in 0..3 {
+            inbox.push(ChannelSwitchPayload {
+                request_id: format!("req-{i}"),
+                source_room: "room-a".to_string(),
+                target_channel_id: "ch-b".to_string(),
+                target_room_name: "room-b".to_string(),
+                url: "wss://livekit.example.com".to_string(),
+                token: format!("secret-jwt-{i}"),
+                reason: None,
+                issued_at: "2026-12-24T19:00:00Z".to_string(),
+                expires_at: "2026-12-24T19:00:45Z".to_string(),
+            });
+        }
+        assert_eq!(inbox.len(), 2);
+        assert_eq!(inbox.pop().unwrap().request_id, "req-1");
+        inbox.clear();
+        assert!(inbox.is_empty());
     }
 }

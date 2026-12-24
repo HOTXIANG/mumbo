@@ -38,14 +38,20 @@ use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use livekit::e2ee::key_provider::{KeyDerivationAlgorithm, KeyProvider, KeyProviderOptions};
+use livekit::e2ee::{E2eeOptions, EncryptionType};
+use livekit::id::ParticipantIdentity;
+use livekit::options::AudioEncoding;
 use livekit::prelude::{
     AudioProcessingOptions, LocalAudioTrack, LocalTrack, LocalTrackPublication, Participant,
     PerformRpcData, PlatformAudio, RemoteAudioTrack, RemoteTrack, Room, RoomEvent, RoomOptions,
-    TrackKind, TrackPublishOptions, TrackSource,
+    RpcError, RpcInvocationData, TrackKind, TrackPublishOptions, TrackSource,
 };
+use livekit::rtc_engine::SessionStats;
 use livekit::webrtc::audio_stream::native::{NativeAudioStream, NativeAudioStreamOptions};
+use livekit::webrtc::stats::{IceCandidatePairState, RtcStats};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{mpsc, watch};
@@ -53,9 +59,16 @@ use tokio::task::JoinHandle;
 use tokio_stream::Stream;
 
 use crate::{
-    AudioQoSStats, AudioTransmitGate, ParticipantState, ReconnectPolicy, VadConfig,
-    VoiceConnectionState, VoiceError, VoiceJoinParams, VoiceMediaOptions, VoiceTransport,
+    aggregate_audio_qos_sample, channel_switch_rpc_error_code, compute_audio_qos_stats,
+    zeroize_bytes, zeroize_string, AudioPublishParams, AudioQoSStats, AudioRtpStatRecord,
+    AudioTransmitGate, ChannelSwitchAck, ChannelSwitchInbox, ChannelSwitchValidator, E2eeConfig,
+    E2eeKeyDerivation, E2eeKeyInputMode, E2eeKeyStatus, E2eeSessionController, ParticipantState,
+    ReconnectPolicy, RtcStatsSample, VadConfig, VoiceConnectionState, VoiceError, VoiceJoinParams,
+    VoiceMediaOptions, VoiceTransport, CHANNEL_SWITCH_RPC_METHOD, E2EE_MAX_KEY_RING_SIZE,
+    MAX_OPUS_BITRATE_BPS, MIN_OPUS_BITRATE_BPS,
 };
+
+const QOS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Configuration for [`LiveKitVoiceAdapter`] and `livekit::Room` connections.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,7 +88,7 @@ impl Default for LiveKitAdapterConfig {
         Self {
             auto_subscribe: true,
             dynacast: false,
-            fast_switch_rpc_method: "mumbo.channel.switch".to_string(),
+            fast_switch_rpc_method: CHANNEL_SWITCH_RPC_METHOD.to_string(),
             connect_timeout_ms: 10_000,
         }
     }
@@ -120,7 +133,301 @@ pub fn validate_join_params(params: &VoiceJoinParams) -> Result<(), VoiceError> 
     Ok(())
 }
 
-#[derive(Debug)]
+/// Maps Mumbo [`AudioPublishParams`] into LiveKit [`TrackPublishOptions`].
+///
+/// Note: `livekit` Rust SDK v0.15 `TrackPublishOptions` has no explicit `stereo`
+/// field (matching LiveKit Swift SDK v2); stereo transmission relies on dual-
+/// channel capture and Opus SDP (`stereo=1` / `sprop-stereo=1`) negotiation.
+pub fn audio_publish_options_from_profile(params: &AudioPublishParams) -> TrackPublishOptions {
+    TrackPublishOptions {
+        audio_encoding: Some(AudioEncoding {
+            max_bitrate: params
+                .max_bitrate_bps
+                .clamp(MIN_OPUS_BITRATE_BPS, MAX_OPUS_BITRATE_BPS),
+        }),
+        dtx: params.dtx,
+        red: params.red,
+        source: TrackSource::Microphone,
+        ..TrackPublishOptions::default()
+    }
+}
+
+/// Maps Mumbo [`E2eeKeyDerivation`] onto LiveKit's [`KeyDerivationAlgorithm`].
+pub fn map_key_derivation_algorithm(kdf: E2eeKeyDerivation) -> KeyDerivationAlgorithm {
+    match kdf {
+        E2eeKeyDerivation::Pbkdf2 => KeyDerivationAlgorithm::PBKDF2,
+        E2eeKeyDerivation::Hkdf => KeyDerivationAlgorithm::HKDF,
+    }
+}
+
+/// Builds a LiveKit [`KeyProvider`] from a validated [`E2eeConfig`] and loaded
+/// key material. Fails closed if `config` is invalid or required key material is missing.
+pub fn build_livekit_key_provider(
+    config: &E2eeConfig,
+    e2ee: &E2eeSessionController,
+) -> Result<KeyProvider, VoiceError> {
+    config.validate()?;
+    let options = KeyProviderOptions {
+        ratchet_window_size: config.ratchet_window_size,
+        ratchet_salt: config.ratchet_salt.as_bytes().to_vec(),
+        failure_tolerance: config.failure_tolerance,
+        key_ring_size: config.key_ring_size,
+        key_derivation_algorithm: map_key_derivation_algorithm(config.key_derivation),
+    };
+
+    if config.shared_key_mode {
+        let material = e2ee.shared_key().ok_or_else(|| {
+            VoiceError::Unsupported(
+                "E2EE is enabled in shared-key mode but no key material is loaded".to_string(),
+            )
+        })?;
+        if material.input_mode().key_derivation() != config.key_derivation {
+            return Err(VoiceError::Unsupported(format!(
+                "E2EE shared key KDF mismatch: {:?} vs required {:?}",
+                material.input_mode().key_derivation(),
+                config.key_derivation
+            )));
+        }
+        if material.input_mode() == E2eeKeyInputMode::RawBytes
+            && material.byte_len() < config.key_size_bytes
+        {
+            return Err(VoiceError::Unsupported(format!(
+                "E2EE shared raw key length {} is shorter than required {} bytes",
+                material.byte_len(),
+                config.key_size_bytes
+            )));
+        }
+        let mut initial_bytes = material.copy_bytes().ok_or_else(|| {
+            VoiceError::Unsupported("E2EE shared key material has been zeroized".to_string())
+        })?;
+        let provider = KeyProvider::with_shared_key(options, initial_bytes.clone());
+        let idx = material.key_index();
+        if idx != 0 {
+            let ok = provider.set_shared_key(initial_bytes.clone(), idx);
+            zeroize_bytes(&mut initial_bytes);
+            if !ok {
+                return Err(VoiceError::Unsupported(format!(
+                    "failed to install shared E2EE key at index {idx}"
+                )));
+            }
+        } else {
+            zeroize_bytes(&mut initial_bytes);
+        }
+        Ok(provider)
+    } else {
+        let participant_ids = e2ee.participant_ids();
+        if participant_ids.is_empty() {
+            return Err(VoiceError::Unsupported(
+                "E2EE is enabled in per-participant mode but no participant keys are loaded"
+                    .to_string(),
+            ));
+        }
+        let provider = KeyProvider::new(options);
+        let mut installed = 0usize;
+        for pid in participant_ids {
+            if let Some(material) = e2ee.participant_key(&pid) {
+                if material.input_mode().key_derivation() != config.key_derivation {
+                    return Err(VoiceError::Unsupported(format!(
+                        "E2EE participant key KDF mismatch for {pid}: {:?} vs required {:?}",
+                        material.input_mode().key_derivation(),
+                        config.key_derivation
+                    )));
+                }
+                if material.input_mode() == E2eeKeyInputMode::RawBytes
+                    && material.byte_len() < config.key_size_bytes
+                {
+                    return Err(VoiceError::Unsupported(format!(
+                        "E2EE participant raw key for {pid} length {} is shorter than required {} bytes",
+                        material.byte_len(),
+                        config.key_size_bytes
+                    )));
+                }
+                if let Some(mut key_bytes) = material.copy_bytes() {
+                    let identity = ParticipantIdentity::from(pid);
+                    let ok = provider.set_key(&identity, material.key_index(), key_bytes.clone());
+                    zeroize_bytes(&mut key_bytes);
+                    if !ok {
+                        return Err(VoiceError::Unsupported(format!(
+                            "failed to install E2EE key at index {}",
+                            material.key_index()
+                        )));
+                    }
+                    installed += 1;
+                }
+            }
+        }
+        if installed == 0 {
+            return Err(VoiceError::Unsupported(
+                "E2EE participant key material is empty or zeroized".to_string(),
+            ));
+        }
+        Ok(provider)
+    }
+}
+
+/// Overwrites all configured key slots inside a LiveKit [`KeyProvider`] with zeroes.
+fn zeroize_livekit_key_provider(
+    provider: &KeyProvider,
+    config: &E2eeConfig,
+    participant_ids: &[String],
+) {
+    let ring_size = config.key_ring_size.clamp(1, E2EE_MAX_KEY_RING_SIZE);
+    let key_len = config.key_size_bytes.max(1);
+    let mut zeros = vec![0u8; key_len];
+    if config.shared_key_mode {
+        for index in 0..ring_size {
+            let _ = provider.set_shared_key(zeros.clone(), index);
+        }
+    } else {
+        for pid in participant_ids {
+            let identity = ParticipantIdentity::from(pid.clone());
+            for index in 0..ring_size {
+                let _ = provider.set_key(&identity, index, zeros.clone());
+            }
+        }
+    }
+    zeroize_bytes(&mut zeros);
+}
+
+/// Extracts sanitized audio RTP/RTT counters from LiveKit `SessionStats` and
+/// optional track-level `RTCStats`. Deduplicates non-empty `rtc.id` entries via
+/// [`aggregate_audio_qos_sample`] and never reads IP or candidate addresses.
+pub fn extract_audio_qos_sample(
+    session_stats: &SessionStats,
+    track_stats: &[RtcStats],
+) -> RtcStatsSample {
+    let records = session_stats
+        .subscriber_stats
+        .iter()
+        .chain(session_stats.publisher_stats.iter())
+        .chain(track_stats.iter())
+        .filter_map(|stat| match stat {
+            RtcStats::InboundRtp(inbound) if inbound.stream.kind == "audio" => {
+                Some(AudioRtpStatRecord::InboundAudio {
+                    id: inbound.rtc.id.as_str(),
+                    bytes_received: inbound.inbound.bytes_received,
+                    packets_received: inbound.received.packets_received,
+                    packets_lost: inbound.received.packets_lost,
+                    jitter_secs: inbound.received.jitter,
+                    frames_dropped: inbound.inbound.frames_dropped,
+                })
+            }
+            RtcStats::OutboundRtp(outbound) if outbound.stream.kind == "audio" => {
+                Some(AudioRtpStatRecord::OutboundAudio {
+                    id: outbound.rtc.id.as_str(),
+                    bytes_sent: outbound.sent.bytes_sent,
+                })
+            }
+            RtcStats::RemoteInboundRtp(remote_in) if remote_in.stream.kind == "audio" => {
+                Some(AudioRtpStatRecord::RemoteInboundAudio {
+                    id: remote_in.rtc.id.as_str(),
+                    round_trip_time_secs: remote_in.remote_inbound.round_trip_time,
+                })
+            }
+            RtcStats::CandidatePair(pair)
+                if pair.candidate_pair.nominated
+                    || pair.candidate_pair.state == Some(IceCandidatePairState::Succeeded) =>
+            {
+                Some(AudioRtpStatRecord::CandidatePairRtt {
+                    id: pair.rtc.id.as_str(),
+                    current_round_trip_time_secs: pair.candidate_pair.current_round_trip_time,
+                })
+            }
+            // Deliberately ignore LocalCandidate / RemoteCandidate / IP addresses.
+            _ => None,
+        });
+    aggregate_audio_qos_sample(records)
+}
+
+fn current_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Validates and handles an inbound `mumbo.channel.switch` LiveKit RPC call.
+/// Returns a custom [`RpcError`] (codes `4001..=4010`, outside reserved `1001..=1999`)
+/// on rejection so errors are never collapsed to `1500`.
+fn handle_inbound_channel_switch_rpc(
+    shared: &Arc<Mutex<SharedRoomState>>,
+    caller_identity: &str,
+    rpc_request_id: &str,
+    payload: &str,
+    now_unix_ms: i64,
+) -> Result<String, RpcError> {
+    let mut state = shared
+        .lock()
+        .map_err(|_| RpcError::new(4099, "Internal voice state error".to_string(), None))?;
+
+    let (active_room, active_url, local_identity) = match &state.active_join {
+        Some(join) => (
+            join.room_name.clone(),
+            Some(join.url.clone()),
+            if join.identity.is_empty() {
+                None
+            } else {
+                Some(join.identity.clone())
+            },
+        ),
+        None => {
+            let ack = ChannelSwitchAck {
+                accepted: false,
+                request_id: rpc_request_id.to_string(),
+                target_channel_id: None,
+                target_room_name: None,
+                error_code: Some("not_connected".to_string()),
+                message: Some("Channel switch RPC received while disconnected".to_string()),
+            };
+            return Err(RpcError::new(
+                4011,
+                "Channel switch RPC received while disconnected".to_string(),
+                serde_json::to_string(&ack).ok(),
+            ));
+        }
+    };
+
+    let remote_identities: HashSet<String> = state
+        .participants
+        .iter()
+        .map(|p| p.identity.clone())
+        .filter(|id| local_identity.as_deref() != Some(id.as_str()))
+        .collect();
+
+    match state.channel_switch_validator.validate_rpc(
+        payload,
+        caller_identity,
+        rpc_request_id,
+        &active_room,
+        active_url.as_deref(),
+        local_identity.as_deref(),
+        &remote_identities,
+        now_unix_ms,
+    ) {
+        Ok(cmd) => {
+            let ack = ChannelSwitchAck::accepted(&cmd);
+            state.channel_switch_inbox.push(cmd);
+            serde_json::to_string(&ack).map_err(|_| {
+                RpcError::new(
+                    4098,
+                    "Failed to serialize channel switch acknowledgement".to_string(),
+                    None,
+                )
+            })
+        }
+        Err(err) => {
+            let code = channel_switch_rpc_error_code(&err);
+            let message = err.to_string();
+            let ack = ChannelSwitchAck::rejected(rpc_request_id, &err);
+            Err(RpcError::new(
+                code,
+                message,
+                serde_json::to_string(&ack).ok(),
+            ))
+        }
+    }
+}
+
 struct SharedRoomState {
     reconnect_policy: ReconnectPolicy,
     reconnect_attempt: u32,
@@ -131,6 +438,9 @@ struct SharedRoomState {
     qos: Option<AudioQoSStats>,
     transmitting: bool,
     input_gate: AudioTransmitGate,
+    e2ee: E2eeSessionController,
+    channel_switch_validator: ChannelSwitchValidator,
+    channel_switch_inbox: ChannelSwitchInbox,
 }
 
 impl SharedRoomState {
@@ -145,6 +455,9 @@ impl SharedRoomState {
             qos: None,
             transmitting: false,
             input_gate: AudioTransmitGate::new(VadConfig::default()),
+            e2ee: E2eeSessionController::new(),
+            channel_switch_validator: ChannelSwitchValidator::default(),
+            channel_switch_inbox: ChannelSwitchInbox::default(),
         }
     }
 
@@ -206,11 +519,16 @@ impl SharedRoomState {
     fn clear_session(&mut self) {
         self.reconnect_attempt = 0;
         self.state = VoiceConnectionState::Disconnected;
-        self.active_join = None;
+        if let Some(mut join) = self.active_join.take() {
+            zeroize_string(&mut join.token);
+        }
         self.participants.clear();
         self.qos = None;
         self.transmitting = false;
         self.input_gate.reset_session();
+        self.e2ee.clear_and_zeroize();
+        self.channel_switch_validator.reset();
+        self.channel_switch_inbox.clear();
     }
 }
 
@@ -483,8 +801,12 @@ pub struct LiveKitVoiceAdapter {
     owned_runtime: Option<Runtime>,
     room: Option<Arc<Room>>,
     event_task: Option<JoinHandle<()>>,
+    qos_cancel_tx: Option<watch::Sender<bool>>,
+    qos_task: Option<JoinHandle<()>>,
     platform_audio: Arc<Mutex<Option<PlatformAudio>>>,
     local_audio_pub: Option<LocalTrackPublication>,
+    local_audio_track: Arc<Mutex<Option<LocalAudioTrack>>>,
+    e2ee_key_provider: Option<KeyProvider>,
 }
 
 impl Default for LiveKitVoiceAdapter {
@@ -508,8 +830,12 @@ impl LiveKitVoiceAdapter {
             owned_runtime: None,
             room: None,
             event_task: None,
+            qos_cancel_tx: None,
+            qos_task: None,
             platform_audio: Arc::new(Mutex::new(None)),
             local_audio_pub: None,
+            local_audio_track: Arc::new(Mutex::new(None)),
+            e2ee_key_provider: None,
         }
     }
 
@@ -544,6 +870,190 @@ impl LiveKitVoiceAdapter {
     /// Returns whether the local client is currently transmitting audio.
     pub fn is_transmitting(&self) -> bool {
         self.shared.lock().map(|s| s.transmitting).unwrap_or(false)
+    }
+
+    /// Returns a strictly redacted E2EE runtime status snapshot.
+    pub fn e2ee_status(&self) -> E2eeKeyStatus {
+        self.shared
+            .lock()
+            .map(|s| s.e2ee.status())
+            .unwrap_or_default()
+    }
+
+    /// Configures and installs E2EE key material for the shared slot or a
+    /// specific participant. Zeroizes temporary key buffers on every exit path.
+    pub fn set_e2ee_key(
+        &mut self,
+        participant_id: Option<&str>,
+        key_index: i32,
+        key_bytes: Vec<u8>,
+        input_mode: E2eeKeyInputMode,
+    ) -> Result<(), VoiceError> {
+        let mut provider_copy = key_bytes.clone();
+        let res = {
+            let mut shared = self
+                .shared
+                .lock()
+                .map_err(|_| VoiceError::Transport("state lock poisoned".to_string()))?;
+            shared
+                .e2ee
+                .set_key(participant_id, key_index, key_bytes, input_mode)
+        };
+        if res.is_err() {
+            zeroize_bytes(&mut provider_copy);
+            return res;
+        }
+
+        if let Some(provider) = &self.e2ee_key_provider {
+            let applied = match participant_id.map(str::trim).filter(|id| !id.is_empty()) {
+                None => provider.set_shared_key(provider_copy.clone(), key_index),
+                Some(pid) => provider.set_key(
+                    &ParticipantIdentity::from(pid.to_string()),
+                    key_index,
+                    provider_copy.clone(),
+                ),
+            };
+            zeroize_bytes(&mut provider_copy);
+            if !applied {
+                return Err(VoiceError::Unsupported(format!(
+                    "KeyProvider rejected E2EE key at index {key_index}"
+                )));
+            }
+            if let Some(room) = &self.room {
+                room.e2ee_manager().set_enabled(true);
+            }
+        } else {
+            zeroize_bytes(&mut provider_copy);
+        }
+        Ok(())
+    }
+
+    /// Rotates E2EE key material and updates the live LiveKit `KeyProvider` if connected.
+    pub fn rotate_e2ee_key(
+        &mut self,
+        participant_id: Option<&str>,
+        key_index: Option<i32>,
+        key_bytes: Vec<u8>,
+        input_mode: E2eeKeyInputMode,
+    ) -> Result<i32, VoiceError> {
+        let mut provider_copy = key_bytes.clone();
+        let next_idx = {
+            let mut shared = self
+                .shared
+                .lock()
+                .map_err(|_| VoiceError::Transport("state lock poisoned".to_string()))?;
+            shared
+                .e2ee
+                .rotate_key(participant_id, key_index, key_bytes, input_mode)
+        };
+        let target_idx = match next_idx {
+            Ok(idx) => idx,
+            Err(err) => {
+                zeroize_bytes(&mut provider_copy);
+                return Err(err);
+            }
+        };
+
+        if let Some(provider) = &self.e2ee_key_provider {
+            let applied = match participant_id.map(str::trim).filter(|id| !id.is_empty()) {
+                None => provider.set_shared_key(provider_copy.clone(), target_idx),
+                Some(pid) => provider.set_key(
+                    &ParticipantIdentity::from(pid.to_string()),
+                    target_idx,
+                    provider_copy.clone(),
+                ),
+            };
+            zeroize_bytes(&mut provider_copy);
+            if !applied {
+                return Err(VoiceError::Unsupported(format!(
+                    "KeyProvider rejected rotated E2EE key at index {target_idx}"
+                )));
+            }
+        } else {
+            zeroize_bytes(&mut provider_copy);
+        }
+        Ok(target_idx)
+    }
+
+    /// Ratchets the specified (or current) E2EE key slot in the LiveKit `KeyProvider`.
+    /// Derived ratchet key bytes are immediately zeroized and never logged or returned.
+    pub fn ratchet_e2ee_key(
+        &mut self,
+        participant_id: Option<&str>,
+        key_index: Option<i32>,
+    ) -> Result<i32, VoiceError> {
+        let target_idx = {
+            let mut shared = self
+                .shared
+                .lock()
+                .map_err(|_| VoiceError::Transport("state lock poisoned".to_string()))?;
+            shared.e2ee.record_ratchet(participant_id, key_index)?
+        };
+        if let Some(provider) = &self.e2ee_key_provider {
+            let derived = match participant_id.map(str::trim).filter(|id| !id.is_empty()) {
+                None => provider.ratchet_shared_key(target_idx),
+                Some(pid) => {
+                    provider.ratchet_key(&ParticipantIdentity::from(pid.to_string()), target_idx)
+                }
+            };
+            match derived {
+                Some(mut bytes) => {
+                    zeroize_bytes(&mut bytes);
+                }
+                None => {
+                    return Err(VoiceError::Unsupported(format!(
+                        "KeyProvider ratchet_key failed at index {target_idx}"
+                    )));
+                }
+            }
+        }
+        Ok(target_idx)
+    }
+
+    /// Disables E2EE encryption and volatile-zeroizes all held key material.
+    pub fn clear_e2ee_keys(&mut self) {
+        let (cfg, pids) = self
+            .shared
+            .lock()
+            .map(|mut s| {
+                let cfg = s.e2ee.config().clone();
+                let pids = s.e2ee.participant_ids();
+                s.e2ee.clear_and_zeroize();
+                (cfg, pids)
+            })
+            .unwrap_or_else(|_| (E2eeConfig::disabled(), Vec::new()));
+        if let Some(room) = &self.room {
+            room.e2ee_manager().set_enabled(false);
+        }
+        if let Some(provider) = self.e2ee_key_provider.take() {
+            zeroize_livekit_key_provider(&provider, &cfg, &pids);
+        }
+    }
+
+    /// Pops the next validated inbound `mumbo.channel.switch` command (if any).
+    pub fn poll_channel_switch(&mut self) -> Option<crate::ChannelSwitchPayload> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|mut s| s.channel_switch_inbox.pop())
+    }
+
+    /// Validates an inbound `mumbo.channel.switch` RPC payload directly (used by
+    /// C ABI and deterministic unit tests without needing a live SFU).
+    pub fn handle_channel_switch_rpc(
+        &mut self,
+        caller_identity: &str,
+        rpc_request_id: &str,
+        payload: &str,
+        now_unix_ms: i64,
+    ) -> Result<String, RpcError> {
+        handle_inbound_channel_switch_rpc(
+            &self.shared,
+            caller_identity,
+            rpc_request_id,
+            payload,
+            now_unix_ms,
+        )
     }
 
     /// Updates the dual-threshold VAD hysteresis configuration for capture gating.
@@ -666,6 +1176,22 @@ impl LiveKitVoiceAdapter {
         self.config.validate()?;
         validate_join_params(&params)?;
 
+        // Validate and wire SFrame E2EE fail-closed before opening the LiveKit room.
+        let e2ee_cfg = E2eeConfig::from_media_options(&options)?;
+        let e2ee_provider = if e2ee_cfg.enabled {
+            let mut shared = self
+                .shared
+                .lock()
+                .map_err(|_| VoiceError::Transport("state lock poisoned".to_string()))?;
+            shared.e2ee.configure(e2ee_cfg.clone())?;
+            Some(build_livekit_key_provider(&e2ee_cfg, &shared.e2ee)?)
+        } else {
+            if let Ok(mut shared) = self.shared.lock() {
+                let _ = shared.e2ee.configure(E2eeConfig::disabled());
+            }
+            None
+        };
+
         if let Ok(mut shared) = self.shared.lock() {
             shared.state = VoiceConnectionState::Connecting;
             shared.options = options.clone();
@@ -675,11 +1201,26 @@ impl LiveKitVoiceAdapter {
         room_options.auto_subscribe = self.config.auto_subscribe;
         room_options.dynacast = self.config.dynacast;
         room_options.connect_timeout = Duration::from_millis(self.config.connect_timeout_ms);
+        if let Some(provider) = &e2ee_provider {
+            room_options.encryption = Some(E2eeOptions {
+                encryption_type: EncryptionType::Gcm,
+                key_provider: provider.clone(),
+            });
+        }
 
         let (room, events) = match Room::connect(&params.url, &params.token, room_options).await {
             Ok(pair) => pair,
             Err(err) => {
+                if let Some(provider) = &e2ee_provider {
+                    let pids = self
+                        .shared
+                        .lock()
+                        .map(|s| s.e2ee.participant_ids())
+                        .unwrap_or_default();
+                    zeroize_livekit_key_provider(provider, &e2ee_cfg, &pids);
+                }
                 if let Ok(mut shared) = self.shared.lock() {
+                    shared.e2ee.clear_and_zeroize();
                     shared.state = VoiceConnectionState::Failed {
                         reason: err.to_string(),
                     };
@@ -687,6 +1228,11 @@ impl LiveKitVoiceAdapter {
                 return Err(VoiceError::Transport(err.to_string()));
             }
         };
+
+        if e2ee_cfg.enabled {
+            room.e2ee_manager().set_enabled(true);
+        }
+        self.e2ee_key_provider = e2ee_provider;
 
         let room = Arc::new(room);
 
@@ -742,11 +1288,31 @@ impl LiveKitVoiceAdapter {
             shared.options = options.clone();
             shared.input_gate.sync_options(&options);
             shared.active_join = Some(params);
-            shared.qos = Some(AudioQoSStats::default());
+            shared.qos = None;
             shared.reconnect_attempt = 0;
             shared.transmitting = false;
+            shared.channel_switch_validator.reset();
+            shared.channel_switch_inbox.clear();
             shared.state = VoiceConnectionState::Connected;
         }
+
+        // Register inbound `mumbo.channel.switch` PerformRpc handler backed by #219 validator.
+        let rpc_shared = Arc::clone(&self.shared);
+        room.local_participant().register_rpc_method(
+            self.config.fast_switch_rpc_method.clone(),
+            move |data: RpcInvocationData| {
+                let shared = Arc::clone(&rpc_shared);
+                Box::pin(async move {
+                    handle_inbound_channel_switch_rpc(
+                        &shared,
+                        data.caller_identity.as_str(),
+                        &data.request_id,
+                        &data.payload,
+                        current_unix_ms(),
+                    )
+                })
+            },
+        );
 
         self.session_active.store(true, Ordering::Release);
         self.remote_audio.reset_for_session(options.deafened);
@@ -763,6 +1329,15 @@ impl LiveKitVoiceAdapter {
             );
         }
 
+        let (qos_cancel_tx, qos_cancel_rx) = watch::channel(false);
+        let qos_task = tokio::spawn(run_qos_stats_poll_loop(
+            Arc::clone(&room),
+            Arc::clone(&self.local_audio_track),
+            Arc::clone(&self.shared),
+            Arc::clone(&self.session_active),
+            qos_cancel_rx,
+        ));
+
         let shared_for_task = Arc::clone(&self.shared);
         let session_active_for_task = Arc::clone(&self.session_active);
         let platform_audio_for_task = Arc::clone(&self.platform_audio);
@@ -777,6 +1352,8 @@ impl LiveKitVoiceAdapter {
 
         self.room = Some(room);
         self.event_task = Some(event_task);
+        self.qos_cancel_tx = Some(qos_cancel_tx);
+        self.qos_task = Some(qos_task);
         Ok(())
     }
 
@@ -793,10 +1370,25 @@ impl LiveKitVoiceAdapter {
         }
 
         self.session_active.store(false, Ordering::Release);
+        if let Some(tx) = self.qos_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(task) = self.qos_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
         let _ = self.remote_audio.clear_all(true);
 
         // Stop recording and drop local audio resources before closing the room.
+        if let Ok(mut track_slot) = self.local_audio_track.lock() {
+            *track_slot = None;
+        }
         take_and_stop_platform_audio(&self.platform_audio);
+
+        if let Some(room) = &self.room {
+            room.local_participant()
+                .unregister_rpc_method(self.config.fast_switch_rpc_method.clone());
+        }
 
         if let Some(pub_track) = self.local_audio_pub.take() {
             if let Some(room) = &self.room {
@@ -811,6 +1403,8 @@ impl LiveKitVoiceAdapter {
             task.abort();
             let _ = task.await;
         }
+
+        self.clear_e2ee_keys();
 
         if let Some(room) = self.room.take() {
             let _ = room.close().await;
@@ -891,15 +1485,17 @@ impl LiveKitVoiceAdapter {
         });
 
         let track = LocalAudioTrack::create_audio_track("microphone", audio.rtc_source());
-        let publish_options = TrackPublishOptions {
-            source: TrackSource::Microphone,
-            ..TrackPublishOptions::default()
-        };
+        let track_for_stats = track.clone();
+        let publish_params = AudioPublishParams::from_media_options(options);
+        let publish_options = audio_publish_options_from_profile(&publish_params);
         let pub_track = room
             .local_participant()
             .publish_track(LocalTrack::Audio(track), publish_options)
             .await
             .map_err(|e| VoiceError::Transport(format!("publish_track failed: {e}")))?;
+        if let Ok(mut slot) = self.local_audio_track.lock() {
+            *slot = Some(track_for_stats);
+        }
         self.local_audio_pub = Some(pub_track);
         Ok(())
     }
@@ -957,10 +1553,23 @@ impl LiveKitVoiceAdapter {
 impl Drop for LiveKitVoiceAdapter {
     fn drop(&mut self) {
         self.session_active.store(false, Ordering::Release);
+        if let Some(tx) = self.qos_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(task) = self.qos_task.take() {
+            task.abort();
+        }
         let _ = self.remote_audio.clear_all(true);
+        if let Ok(mut slot) = self.local_audio_track.lock() {
+            *slot = None;
+        }
         take_and_stop_platform_audio(&self.platform_audio);
         if let Some(task) = self.event_task.take() {
             task.abort();
+        }
+        self.clear_e2ee_keys();
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.clear_session();
         }
         if let Some(room) = self.room.take() {
             if let Some(handle) = self
@@ -971,6 +1580,61 @@ impl Drop for LiveKitVoiceAdapter {
                 drop(handle.spawn(async move {
                     let _ = room.close().await;
                 }));
+            }
+        }
+    }
+}
+
+async fn run_qos_stats_poll_loop(
+    room: Arc<Room>,
+    local_audio_track: Arc<Mutex<Option<LocalAudioTrack>>>,
+    shared: Arc<Mutex<SharedRoomState>>,
+    session_active: Arc<AtomicBool>,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    let mut prev: Option<(RtcStatsSample, Instant)> = None;
+    let mut ticker = tokio::time::interval(QOS_POLL_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        if !session_active.load(Ordering::Acquire) || *cancel_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
+                    break;
+                }
+            }
+            _ = ticker.tick() => {
+                if !session_active.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(session_stats) = room.get_stats().await else {
+                    continue;
+                };
+                let local_track = local_audio_track.lock().ok().and_then(|g| g.clone());
+                let track_stats = match local_track {
+                    Some(track) => track.get_stats().await.unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let sample = extract_audio_qos_sample(&session_stats, &track_stats);
+                let now = Instant::now();
+                let qos = match &prev {
+                    Some((prev_sample, prev_at)) => compute_audio_qos_stats(
+                        Some(prev_sample),
+                        &sample,
+                        now.duration_since(*prev_at).as_secs_f64(),
+                    ),
+                    None => compute_audio_qos_stats(None, &sample, 0.0),
+                };
+                prev = Some((sample, now));
+                if session_active.load(Ordering::Acquire) {
+                    if let Ok(mut state) = shared.lock() {
+                        state.qos = Some(qos);
+                    }
+                }
             }
         }
     }

@@ -11,12 +11,18 @@ namespace Mumbo.Core.Interop;
 /// <list type="bullet">
 ///   <item><see cref="mumbo_voice_version"/> returns a static UTF-8 pointer and must never be freed.</item>
 ///   <item>Opaque handles returned by <see cref="mumbo_voice_create"/> must be released with <see cref="mumbo_voice_destroy"/>.</item>
-///   <item>Heap-allocated pointers returned by <see cref="mumbo_voice_state_json"/> must be released with <see cref="mumbo_voice_free_string"/>.</item>
+///   <item>Heap-allocated pointers returned by <see cref="mumbo_voice_state_json"/>, <see cref="mumbo_voice_qos_json"/>, <see cref="mumbo_voice_poll_channel_switch_json"/>, and <see cref="mumbo_voice_handle_channel_switch_rpc"/> must be released with <see cref="mumbo_voice_free_string"/>.</item>
 /// </list>
 /// </remarks>
 public static partial class MumboVoiceNative
 {
     private const string LibraryName = "mumbo_voice";
+
+    /// <summary>SFrame E2EE input mode for UTF-8 passphrases (PBKDF2).</summary>
+    public const int E2eeInputPassphrase = 0;
+
+    /// <summary>SFrame E2EE input mode for raw binary key bytes (HKDF).</summary>
+    public const int E2eeInputRawBytes = 1;
 
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_version")]
     private static partial nint mumbo_voice_version();
@@ -44,6 +50,48 @@ public static partial class MumboVoiceNative
 
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_state_json")]
     private static partial nint mumbo_voice_state_json(nint handle);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_set_e2ee_key")]
+    private static partial int mumbo_voice_set_e2ee_key(
+        nint handle,
+        nint participantIdUtf8,
+        int keyIndex,
+        nint keyPtr,
+        nuint keyLen,
+        int inputMode);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_rotate_e2ee_key")]
+    private static partial int mumbo_voice_rotate_e2ee_key(
+        nint handle,
+        nint participantIdUtf8,
+        int keyIndex,
+        nint keyPtr,
+        nuint keyLen,
+        int inputMode);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_ratchet_e2ee_key")]
+    private static partial int mumbo_voice_ratchet_e2ee_key(
+        nint handle,
+        nint participantIdUtf8,
+        int keyIndex);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_clear_e2ee_keys")]
+    private static partial int mumbo_voice_clear_e2ee_keys(nint handle);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_qos_json")]
+    private static partial nint mumbo_voice_qos_json(nint handle);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_handle_channel_switch_rpc")]
+    private static partial int mumbo_voice_handle_channel_switch_rpc(
+        nint handle,
+        nint callerIdentityUtf8,
+        nint rpcRequestIdUtf8,
+        nint payloadJsonUtf8,
+        long nowUnixMs,
+        out nint outAckJson);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_poll_channel_switch_json")]
+    private static partial nint mumbo_voice_poll_channel_switch_json(nint handle);
 
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_free_string")]
     private static partial void mumbo_voice_free_string(nint ptr);
@@ -152,5 +200,203 @@ public static partial class MumboVoiceNative
         {
             mumbo_voice_free_string(resultPtr);
         }
+    }
+
+    /// <summary>
+    /// Installs SFrame E2EE key material on the shared slot (<paramref name="participantId"/> is null/empty)
+    /// or a specific participant. Temporary unmanaged key buffers are zeroized before freeing.
+    /// </summary>
+    public static int SetE2eeKey(
+        nint handle,
+        string? participantId,
+        int keyIndex,
+        ReadOnlySpan<byte> keyBytes,
+        int inputMode)
+    {
+        if (handle == nint.Zero || keyBytes.IsEmpty)
+        {
+            return -1;
+        }
+
+        nint pidPtr = AllocUtf8OrZero(participantId);
+        nint keyPtr = Marshal.AllocHGlobal(keyBytes.Length);
+        try
+        {
+            byte[] copy = keyBytes.ToArray();
+            try
+            {
+                Marshal.Copy(copy, 0, keyPtr, copy.Length);
+                return mumbo_voice_set_e2ee_key(handle, pidPtr, keyIndex, keyPtr, (nuint)copy.Length, inputMode);
+            }
+            finally
+            {
+                Array.Clear(copy, 0, copy.Length);
+            }
+        }
+        finally
+        {
+            ZeroAndFreeHGlobal(keyPtr, keyBytes.Length);
+            if (pidPtr != nint.Zero)
+            {
+                Marshal.FreeHGlobal(pidPtr);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Rotates SFrame E2EE key material. Pass <paramref name="keyIndex"/> &lt; 0 to auto-advance
+    /// within the configured key ring. Temporary unmanaged key buffers are zeroized before freeing.
+    /// </summary>
+    public static int RotateE2eeKey(
+        nint handle,
+        string? participantId,
+        int keyIndex,
+        ReadOnlySpan<byte> keyBytes,
+        int inputMode)
+    {
+        if (handle == nint.Zero || keyBytes.IsEmpty)
+        {
+            return -1;
+        }
+
+        nint pidPtr = AllocUtf8OrZero(participantId);
+        nint keyPtr = Marshal.AllocHGlobal(keyBytes.Length);
+        try
+        {
+            byte[] copy = keyBytes.ToArray();
+            try
+            {
+                Marshal.Copy(copy, 0, keyPtr, copy.Length);
+                return mumbo_voice_rotate_e2ee_key(handle, pidPtr, keyIndex, keyPtr, (nuint)copy.Length, inputMode);
+            }
+            finally
+            {
+                Array.Clear(copy, 0, copy.Length);
+            }
+        }
+        finally
+        {
+            ZeroAndFreeHGlobal(keyPtr, keyBytes.Length);
+            if (pidPtr != nint.Zero)
+            {
+                Marshal.FreeHGlobal(pidPtr);
+            }
+        }
+    }
+
+    /// <summary>Advances the SFrame key ratchet on the given slot (<paramref name="keyIndex"/> &lt; 0 for current).</summary>
+    public static int RatchetE2eeKey(nint handle, string? participantId = null, int keyIndex = -1)
+    {
+        if (handle == nint.Zero)
+        {
+            return -1;
+        }
+
+        nint pidPtr = AllocUtf8OrZero(participantId);
+        try
+        {
+            return mumbo_voice_ratchet_e2ee_key(handle, pidPtr, keyIndex);
+        }
+        finally
+        {
+            if (pidPtr != nint.Zero)
+            {
+                Marshal.FreeHGlobal(pidPtr);
+            }
+        }
+    }
+
+    /// <summary>Clears and zeroizes all held SFrame E2EE key material on <paramref name="handle"/>.</summary>
+    public static int ClearE2eeKeys(nint handle) =>
+        handle == nint.Zero ? -1 : mumbo_voice_clear_e2ee_keys(handle);
+
+    /// <summary>Returns the latest sanitized <c>AudioQoSStats</c> JSON snapshot, or null if unavailable.</summary>
+    public static string? GetQosJson(nint handle) => ReadAndFreeNativeString(handle == nint.Zero ? nint.Zero : mumbo_voice_qos_json(handle));
+
+    /// <summary>Validates an inbound <c>mumbo.channel.switch</c> RPC payload and returns the redacted acknowledgement JSON.</summary>
+    public static (int StatusCode, string? AckJson) HandleChannelSwitchRpc(
+        nint handle,
+        string callerIdentity,
+        string rpcRequestId,
+        string payloadJson,
+        long nowUnixMs)
+    {
+        ArgumentNullException.ThrowIfNull(callerIdentity);
+        ArgumentNullException.ThrowIfNull(rpcRequestId);
+        ArgumentNullException.ThrowIfNull(payloadJson);
+        if (handle == nint.Zero)
+        {
+            return (-1, null);
+        }
+
+        nint callerPtr = AllocUtf8OrZero(callerIdentity);
+        nint reqIdPtr = AllocUtf8OrZero(rpcRequestId);
+        nint payloadPtr = AllocUtf8OrZero(payloadJson);
+        try
+        {
+            int status = mumbo_voice_handle_channel_switch_rpc(
+                handle,
+                callerPtr,
+                reqIdPtr,
+                payloadPtr,
+                nowUnixMs,
+                out nint ackPtr);
+            return (status, ReadAndFreeNativeString(ackPtr));
+        }
+        finally
+        {
+            if (callerPtr != nint.Zero) Marshal.FreeHGlobal(callerPtr);
+            if (reqIdPtr != nint.Zero) Marshal.FreeHGlobal(reqIdPtr);
+            if (payloadPtr != nint.Zero) Marshal.FreeHGlobal(payloadPtr);
+        }
+    }
+
+    /// <summary>Pops and returns the next validated inbound <c>mumbo.channel.switch</c> command JSON, or null if empty.</summary>
+    public static string? PollChannelSwitchJson(nint handle) =>
+        ReadAndFreeNativeString(handle == nint.Zero ? nint.Zero : mumbo_voice_poll_channel_switch_json(handle));
+
+    private static string? ReadAndFreeNativeString(nint ptr)
+    {
+        if (ptr == nint.Zero)
+        {
+            return null;
+        }
+
+        try
+        {
+            return Marshal.PtrToStringUTF8(ptr);
+        }
+        finally
+        {
+            mumbo_voice_free_string(ptr);
+        }
+    }
+
+    private static nint AllocUtf8OrZero(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return nint.Zero;
+        }
+
+        byte[] utf8 = Encoding.UTF8.GetBytes(value);
+        nint ptr = Marshal.AllocHGlobal(utf8.Length + 1);
+        Marshal.Copy(utf8, 0, ptr, utf8.Length);
+        Marshal.WriteByte(ptr, utf8.Length, 0);
+        return ptr;
+    }
+
+    private static void ZeroAndFreeHGlobal(nint ptr, int length)
+    {
+        if (ptr == nint.Zero)
+        {
+            return;
+        }
+
+        for (int i = 0; i < length; i++)
+        {
+            Marshal.WriteByte(ptr, i, 0);
+        }
+        Marshal.FreeHGlobal(ptr);
     }
 }

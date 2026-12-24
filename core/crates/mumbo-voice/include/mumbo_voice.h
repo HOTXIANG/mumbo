@@ -2,6 +2,7 @@
 #define MUMBO_VOICE_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -17,6 +18,12 @@ typedef struct MumboVoiceHandle MumboVoiceHandle;
 #define MUMBO_VOICE_ERR_JSON (-3)
 #define MUMBO_VOICE_ERR_TRANSPORT (-4)
 #define MUMBO_VOICE_ERR_INTERNAL (-5)
+#define MUMBO_VOICE_ERR_INVALID_ARG (-6)
+#define MUMBO_VOICE_ERR_RPC_REJECTED (-7)
+
+/** SFrame E2EE key input modes aligned across SDKs. */
+#define MUMBO_VOICE_E2EE_INPUT_PASSPHRASE 0 /* PBKDF2 */
+#define MUMBO_VOICE_E2EE_INPUT_RAW_BYTES  1 /* HKDF */
 
 /**
  * Returns a static NUL-terminated version string.
@@ -98,7 +105,88 @@ int32_t mumbo_voice_set_ptt_active(MumboVoiceHandle *handle, bool active);
 char *mumbo_voice_state_json(MumboVoiceHandle *handle);
 
 /**
- * Frees a string returned by mumbo_voice_state_json.
+ * Installs SFrame E2EE key material for the shared key slot (participant_id == NULL
+ * or empty) or a specific participant.
+ * input_mode: MUMBO_VOICE_E2EE_INPUT_PASSPHRASE (0, PBKDF2) or
+ *             MUMBO_VOICE_E2EE_INPUT_RAW_BYTES  (1, HKDF).
+ * Returns 0 on success, non-zero on error. Key bytes are never logged or echoed.
+ */
+int32_t mumbo_voice_set_e2ee_key(
+    MumboVoiceHandle *handle,
+    const char *participant_id,
+    int32_t key_index,
+    const uint8_t *key_ptr,
+    size_t key_len,
+    int32_t input_mode
+);
+
+/**
+ * Rotates SFrame E2EE key material. Pass key_index < 0 to auto-advance
+ * (current_index + 1) % key_ring_size.
+ * Returns 0 on success, non-zero on error.
+ */
+int32_t mumbo_voice_rotate_e2ee_key(
+    MumboVoiceHandle *handle,
+    const char *participant_id,
+    int32_t key_index,
+    const uint8_t *key_ptr,
+    size_t key_len,
+    int32_t input_mode
+);
+
+/**
+ * Advances the SFrame ratchet for the shared slot (participant_id == NULL or empty)
+ * or a specific participant. Pass key_index < 0 to ratchet the current key index.
+ * Returns 0 on success, non-zero on error.
+ */
+int32_t mumbo_voice_ratchet_e2ee_key(
+    MumboVoiceHandle *handle,
+    const char *participant_id,
+    int32_t key_index
+);
+
+/**
+ * Clears and volatile-zeroizes all held SFrame E2EE key material on handle.
+ * Returns 0 on success, non-zero on error.
+ */
+int32_t mumbo_voice_clear_e2ee_keys(MumboVoiceHandle *handle);
+
+/**
+ * Returns a heap-allocated NUL-terminated JSON snapshot of AudioQoSStats
+ * (rtt_ms, jitter_ms, packet_loss_pct, bitrate_kbps, frames_lost).
+ * Caller must release the returned pointer with mumbo_voice_free_string.
+ * Returns NULL if handle is NULL or no QoS sample is available.
+ */
+char *mumbo_voice_qos_json(MumboVoiceHandle *handle);
+
+/**
+ * Validates an inbound mumbo.channel.switch RPC payload and enqueues accepted
+ * commands for mumbo_voice_poll_channel_switch_json.
+ * If out_ack_json is non-NULL, receives a heap-allocated redacted ChannelSwitchAck
+ * JSON string (caller must free with mumbo_voice_free_string).
+ * Returns MUMBO_VOICE_OK (0) when accepted, MUMBO_VOICE_ERR_RPC_REJECTED (-7)
+ * when rejected by validation, or another negative error code on failure.
+ */
+int32_t mumbo_voice_handle_channel_switch_rpc(
+    MumboVoiceHandle *handle,
+    const char *caller_identity,
+    const char *rpc_request_id,
+    const char *payload_json,
+    int64_t now_unix_ms,
+    char **out_ack_json
+);
+
+/**
+ * Pops and returns the next validated inbound mumbo.channel.switch command as a
+ * heap-allocated NUL-terminated JSON string, zeroizing the internal copy.
+ * Caller must release the returned pointer with mumbo_voice_free_string.
+ * Returns NULL if handle is NULL or no command is pending.
+ */
+char *mumbo_voice_poll_channel_switch_json(MumboVoiceHandle *handle);
+
+/**
+ * Frees a string returned by mumbo_voice_state_json, mumbo_voice_qos_json,
+ * mumbo_voice_poll_channel_switch_json, or mumbo_voice_handle_channel_switch_rpc.
  * Safe to call with NULL.
  */
 void mumbo_voice_free_string(char *ptr);
