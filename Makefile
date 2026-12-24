@@ -1,7 +1,9 @@
-.PHONY: dev-livekit dev-server dev-admin dev-admin-mock dev-mcp-stdio dev-desktop-mcp dev-apple-mcp test-server test-admin test-apple test-core test-governance test-all build-admin-embedded lint
+.PHONY: dev-livekit dev-server dev-admin dev-admin-mock dev-mcp-stdio dev-desktop-mcp dev-apple-mcp dev-dashboard test-server test-admin test-apple test-core test-governance test-all build-admin-embedded lint
 
 LIVEKIT_SRC_DIR ?= /Users/hotxiang/Coding/livekit
 MUMBO_LISTEN_ADDR ?= :8080
+MUMBO_DASHBOARD_HOST ?= 127.0.0.1
+MUMBO_DASHBOARD_PORT ?= 8788
 LIVEKIT_URL ?= ws://127.0.0.1:7880
 LIVEKIT_API_KEY ?= devkey
 LIVEKIT_API_SECRET ?= secret
@@ -36,6 +38,9 @@ dev-desktop-mcp:
 
 dev-apple-mcp:
 	swift run --package-path clients/apple MumboAppleMCP --stdio
+
+dev-dashboard:
+	./tools/dev-dashboard/start.sh --host "$(MUMBO_DASHBOARD_HOST)" --port "$(MUMBO_DASHBOARD_PORT)"
 
 test-server:
 	cd server && go vet ./... && go test -race ./... && go build -o mumbo-server ./cmd/mumbo-server && go build -o mumbo-mcp ./cmd/mumbo-mcp && rm -f mumbo-server mumbo-mcp

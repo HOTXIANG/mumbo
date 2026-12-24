@@ -102,6 +102,10 @@ yarn-error.log*
 pnpm-debug.log*
 *.tsbuildinfo
 
+# Python
+__pycache__/
+*.py[cod]
+
 # Docker / Logs / Temp
 *.log
 *.pid
