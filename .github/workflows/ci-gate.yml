@@ -26,6 +26,7 @@ jobs:
       android: ${{ steps.filter.outputs.android }}
       web: ${{ steps.filter.outputs.web }}
       admin: ${{ steps.filter.outputs.admin }}
+      mcp_e2e: ${{ steps.filter.outputs.mcp_e2e }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -54,6 +55,7 @@ jobs:
               "android": re.compile(r"^(clients/android/|\.github/workflows/ci-android\.yml$)"),
               "web": re.compile(r"^(clients/web/|\.github/workflows/ci-web\.yml$)"),
               "admin": re.compile(r"^(admin/|server/internal/adminui/|protocol/|\.github/workflows/ci-admin\.yml$)"),
+              "mcp_e2e": re.compile(r"^(server/|protocol/|core/|clients/web/|scripts/mcp_agent_e2e\.py$|\.github/workflows/ci-gate\.yml$)"),
           }
 
           def git_diff(a: str, b: str, triple: bool) -> list[str]:
@@ -225,10 +227,42 @@ jobs:
     if: needs.detect-changes.outputs.admin == 'true'
     uses: ./.github/workflows/ci-admin.yml
 
+  mcp-agent-e2e:
+    name: MCP Agent E2E
+    needs: detect-changes
+    if: needs.detect-changes.outputs.mcp_e2e == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Ensure Ruby YAML parser
+        run: |
+          if ! command -v ruby >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y ruby-full
+          fi
+
+      - name: Run full-feature AI-agent MCP E2E suite (server + desktop + web)
+        run: python3 -B scripts/mcp_agent_e2e.py --skip-apple
+
   ci-gate:
     name: CI Gate
     if: always()
-    needs: [detect-changes, pr-governance, server, apple, desktop, android, web, admin]
+    needs: [detect-changes, pr-governance, server, apple, desktop, android, web, admin, mcp-agent-e2e]
     runs-on: ubuntu-latest
     steps:
       - name: Evaluate aggregated CI results
@@ -242,6 +276,7 @@ jobs:
           ANDROID_RESULT: ${{ needs.android.result }}
           WEB_RESULT: ${{ needs.web.result }}
           ADMIN_RESULT: ${{ needs.admin.result }}
+          MCP_E2E_RESULT: ${{ needs.mcp-agent-e2e.result }}
         run: |
           python3 - <<'PY'
           import os, sys
@@ -256,6 +291,7 @@ jobs:
               "android": os.environ["ANDROID_RESULT"],
               "web": os.environ["WEB_RESULT"],
               "admin": os.environ["ADMIN_RESULT"],
+              "mcp-agent-e2e": os.environ["MCP_E2E_RESULT"],
           }
 
           print(f"detect-changes: {detect}")
