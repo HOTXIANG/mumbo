@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -9,18 +10,73 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 )
 
 const (
-	maxHTTPBodyBytes = 1 << 20 // 1 MiB
-	sessionHeader    = "Mcp-Session-Id"
+	maxHTTPBodyBytes  = 1 << 20 // 1 MiB
+	maxClosedSessions = 4096
+	sessionHeader     = "Mcp-Session-Id"
 )
+
+type closedSessionTracker struct {
+	mu      sync.Mutex
+	maxSize int
+	ring    [][sha256.Size]byte
+	next    int
+	set     map[[sha256.Size]byte]struct{}
+}
+
+func newClosedSessionTracker(maxSize int) *closedSessionTracker {
+	if maxSize <= 0 {
+		maxSize = maxClosedSessions
+	}
+	return &closedSessionTracker{
+		maxSize: maxSize,
+		set:     make(map[[sha256.Size]byte]struct{}),
+	}
+}
+
+func (t *closedSessionTracker) close(id string) {
+	if id == "" {
+		return
+	}
+	key := sha256.Sum256([]byte(id))
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, exists := t.set[key]; exists {
+		return
+	}
+	if len(t.ring) < t.maxSize {
+		t.ring = append(t.ring, key)
+		t.set[key] = struct{}{}
+		return
+	}
+	delete(t.set, t.ring[t.next])
+	t.ring[t.next] = key
+	t.next = (t.next + 1) % t.maxSize
+	t.set[key] = struct{}{}
+}
+
+func (t *closedSessionTracker) isClosed(id string) bool {
+	if id == "" {
+		return false
+	}
+	key := sha256.Sum256([]byte(id))
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, closed := t.set[key]
+	return closed
+}
 
 // HTTPHandler returns an HTTP handler implementing the MCP Streamable HTTP
 // transport (POST for JSON-RPC messages, DELETE for session close).
 // If authToken is non-empty, callers must present `Authorization: Bearer <authToken>`.
 func (s *Server) HTTPHandler(authToken string) http.Handler {
 	expectedToken := strings.TrimSpace(authToken)
+	closedSessions := newClosedSessionTracker(maxClosedSessions)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !isAllowedOrigin(r.Header.Get("Origin")) {
@@ -35,10 +91,19 @@ func (s *Server) HTTPHandler(authToken string) http.Handler {
 
 		switch r.Method {
 		case http.MethodDelete:
+			if sessionID := strings.TrimSpace(r.Header.Get(sessionHeader)); sessionID != "" {
+				closedSessions.close(sessionID)
+			}
 			w.WriteHeader(http.StatusNoContent)
 			return
 
 		case http.MethodPost:
+			sessionID := strings.TrimSpace(r.Header.Get(sessionHeader))
+			if sessionID != "" && closedSessions.isClosed(sessionID) {
+				writeHTTPError(w, http.StatusNotFound, "session_closed", "MCP session has been closed")
+				return
+			}
+
 			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxHTTPBodyBytes))
 			if err != nil {
 				writeHTTPError(w, http.StatusBadRequest, "invalid_body", "failed to read MCP request body")
@@ -51,7 +116,6 @@ func (s *Server) HTTPHandler(authToken string) http.Handler {
 				return
 			}
 
-			sessionID := strings.TrimSpace(r.Header.Get(sessionHeader))
 			if sessionID == "" {
 				sessionID = newSessionID()
 			}
