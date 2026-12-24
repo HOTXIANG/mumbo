@@ -1,0 +1,295 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ContentDialog
+    x:Class="Mumbo.Windows.Views.ConnectionStatsDialog"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    CloseButtonText="Close"
+    DefaultButton="Close"
+    CornerRadius="16"
+    Closed="ConnectionStatsDialog_Closed">
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto"
+                  HorizontalScrollBarVisibility="Disabled"
+                  MaxHeight="560">
+        <StackPanel Width="440"
+                    Spacing="14"
+                    Padding="2,4,2,4">
+
+            <!-- Header with QoS Health Pill -->
+            <Grid ColumnSpacing="10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <Border Grid.Column="0"
+                        Width="40"
+                        Height="40"
+                        CornerRadius="12"
+                        Background="#240A84FF"
+                        BorderBrush="#4D0A84FF"
+                        BorderThickness="1">
+                    <FontIcon Glyph="&#xE9D9;"
+                              FontSize="18"
+                              Foreground="#FF0A84FF"
+                              HorizontalAlignment="Center"
+                              VerticalAlignment="Center" />
+                </Border>
+
+                <StackPanel Grid.Column="1"
+                            Spacing="2"
+                            VerticalAlignment="Center">
+                    <TextBlock Text="Connection Statistics"
+                               FontSize="17"
+                               FontWeight="SemiBold" />
+                    <TextBlock x:Name="SubtitleText"
+                               Text="Not connected"
+                               FontSize="12"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                               TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+
+                <!-- Overall QoS Health Badge -->
+                <Border x:Name="QosBadgeBorder"
+                        Grid.Column="2"
+                        CornerRadius="10"
+                        Padding="10,4"
+                        VerticalAlignment="Center"
+                        Background="#268E8E93"
+                        BorderBrush="#4D8E8E93"
+                        BorderThickness="1">
+                    <StackPanel Orientation="Horizontal"
+                                Spacing="6"
+                                VerticalAlignment="Center">
+                        <Ellipse x:Name="QosBadgeDot"
+                                 Width="7"
+                                 Height="7"
+                                 Fill="#FF8E8E93"
+                                 VerticalAlignment="Center" />
+                        <TextBlock x:Name="QosBadgeText"
+                                   Text="Offline"
+                                   FontSize="11.5"
+                                   FontWeight="SemiBold"
+                                   Foreground="#FF8E8E93"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <!-- WebRTC Audio QoS Card -->
+            <Border CornerRadius="12"
+                    Padding="14,12"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1">
+                <StackPanel Spacing="10">
+                    <TextBlock Text="WebRTC Audio QoS"
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+
+                    <Grid RowSpacing="8" ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="140" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+
+                        <!-- RTT -->
+                        <TextBlock Grid.Row="0" Grid.Column="0"
+                                   Text="Round-Trip Time"
+                                   FontSize="13"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                        <StackPanel Grid.Row="0" Grid.Column="1"
+                                    Orientation="Horizontal"
+                                    Spacing="6"
+                                    HorizontalAlignment="Right"
+                                    VerticalAlignment="Center">
+                            <Ellipse x:Name="RttDot"
+                                     Width="7"
+                                     Height="7"
+                                     Fill="#FF8E8E93"
+                                     VerticalAlignment="Center" />
+                            <TextBlock x:Name="RttValueText"
+                                       Text="—"
+                                       FontFamily="Cascadia Mono, Consolas"
+                                       FontSize="13"
+                                       FontWeight="SemiBold"
+                                       Foreground="#FF8E8E93"
+                                       VerticalAlignment="Center" />
+                        </StackPanel>
+
+                        <!-- Jitter -->
+                        <TextBlock Grid.Row="1" Grid.Column="0"
+                                   Text="Jitter"
+                                   FontSize="13"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                        <TextBlock x:Name="JitterValueText"
+                                   Grid.Row="1" Grid.Column="1"
+                                   Text="—"
+                                   FontFamily="Cascadia Mono, Consolas"
+                                   FontSize="13"
+                                   HorizontalAlignment="Right"
+                                   VerticalAlignment="Center" />
+
+                        <!-- Packet Loss -->
+                        <TextBlock Grid.Row="2" Grid.Column="0"
+                                   Text="Packet Loss"
+                                   FontSize="13"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                        <TextBlock x:Name="PacketLossValueText"
+                                   Grid.Row="2" Grid.Column="1"
+                                   Text="—"
+                                   FontFamily="Cascadia Mono, Consolas"
+                                   FontSize="13"
+                                   FontWeight="SemiBold"
+                                   HorizontalAlignment="Right"
+                                   VerticalAlignment="Center" />
+
+                        <!-- Bitrate -->
+                        <TextBlock Grid.Row="3" Grid.Column="0"
+                                   Text="Audio Bitrate"
+                                   FontSize="13"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                        <TextBlock x:Name="BitrateValueText"
+                                   Grid.Row="3" Grid.Column="1"
+                                   Text="—"
+                                   FontFamily="Cascadia Mono, Consolas"
+                                   FontSize="13"
+                                   HorizontalAlignment="Right"
+                                   VerticalAlignment="Center" />
+
+                        <!-- Audio Codec -->
+                        <TextBlock Grid.Row="4" Grid.Column="0"
+                                   Text="Audio Codec"
+                                   FontSize="13"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                        <TextBlock x:Name="AudioCodecValueText"
+                                   Grid.Row="4" Grid.Column="1"
+                                   Text="Opus 48 kHz"
+                                   FontFamily="Cascadia Mono, Consolas"
+                                   FontSize="13"
+                                   HorizontalAlignment="Right"
+                                   VerticalAlignment="Center" />
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <!-- Session & Security Card -->
+            <Border CornerRadius="12"
+                    Padding="14,12"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1">
+                <StackPanel Spacing="10">
+                    <TextBlock Text="Session &amp; Security"
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+
+                    <Grid RowSpacing="8" ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="140" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+
+                        <!-- Server URL -->
+                        <TextBlock Grid.Row="0" Grid.Column="0"
+                                   Text="Server URL"
+                                   FontSize="13"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                        <TextBlock x:Name="ServerUrlValueText"
+                                   Grid.Row="0" Grid.Column="1"
+                                   Text="—"
+                                   FontFamily="Cascadia Mono, Consolas"
+                                   FontSize="12"
+                                   TextTrimming="CharacterEllipsis"
+                                   HorizontalAlignment="Right"
+                                   VerticalAlignment="Center" />
+
+                        <!-- Active Channel -->
+                        <TextBlock Grid.Row="1" Grid.Column="0"
+                                   Text="Active Channel"
+                                   FontSize="13"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                        <TextBlock x:Name="ActiveChannelValueText"
+                                   Grid.Row="1" Grid.Column="1"
+                                   Text="Not in a voice channel"
+                                   FontSize="13"
+                                   FontWeight="Medium"
+                                   TextTrimming="CharacterEllipsis"
+                                   HorizontalAlignment="Right"
+                                   VerticalAlignment="Center" />
+
+                        <!-- Participants -->
+                        <TextBlock Grid.Row="2" Grid.Column="0"
+                                   Text="Participants"
+                                   FontSize="13"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                        <TextBlock x:Name="ParticipantCountValueText"
+                                   Grid.Row="2" Grid.Column="1"
+                                   Text="0"
+                                   FontFamily="Cascadia Mono, Consolas"
+                                   FontSize="13"
+                                   HorizontalAlignment="Right"
+                                   VerticalAlignment="Center" />
+
+                        <!-- E2EE Status Badge -->
+                        <TextBlock Grid.Row="3" Grid.Column="0"
+                                   Text="Encryption"
+                                   FontSize="13"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                        <Border x:Name="E2eeBadgeBorder"
+                                Grid.Row="3" Grid.Column="1"
+                                HorizontalAlignment="Right"
+                                VerticalAlignment="Center"
+                                CornerRadius="10"
+                                Padding="9,3"
+                                Background="#268E8E93"
+                                BorderBrush="#4D8E8E93"
+                                BorderThickness="1">
+                            <StackPanel Orientation="Horizontal"
+                                        Spacing="5"
+                                        VerticalAlignment="Center">
+                                <FontIcon x:Name="E2eeBadgeIcon"
+                                          Glyph="&#xE785;"
+                                          FontSize="11"
+                                          Foreground="#FF8E8E93"
+                                          VerticalAlignment="Center" />
+                                <TextBlock x:Name="E2eeBadgeText"
+                                           Text="E2EE Off"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="#FF8E8E93"
+                                           VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+        </StackPanel>
+    </ScrollViewer>
+</ContentDialog>
