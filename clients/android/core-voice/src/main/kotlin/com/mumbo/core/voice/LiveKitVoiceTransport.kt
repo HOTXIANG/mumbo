@@ -627,7 +627,7 @@ class LiveKitVoiceTransport(
             }
 
             is RoomEvent.RecordingStatusChanged -> {
-                _state.update { it.copy(isRecording = event.isRecording) }
+                _state.update { it.copy(isRecording = event.room.isRecording) }
             }
 
             is RoomEvent.ConnectionQualityChanged -> {
