@@ -1,0 +1,21 @@
+{
+  "id": 13,
+  "timestamp": "2026-12-24T12:05:00Z",
+  "type": "presence_updated",
+  "action": "participant_joined",
+  "channel_id": "general",
+  "room_name": "mumbo-general",
+  "identity": "alice",
+  "participants": [
+    {
+      "identity": "alice",
+      "display_name": "Alice",
+      "channel_id": "general",
+      "room_name": "mumbo-general",
+      "is_muted": false,
+      "server_muted": false,
+      "server_deafened": false,
+      "joined_at": "2026-12-24T12:05:00Z"
+    }
+  ]
+}
