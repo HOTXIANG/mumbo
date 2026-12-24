@@ -8,13 +8,19 @@ import com.mumbo.core.network.CreateChannelRequest
 import com.mumbo.core.network.CreateTokenRequest
 import com.mumbo.core.network.MumboApiClient
 import com.mumbo.core.network.MumboControlPlaneClient
+import com.mumbo.core.network.PublicEvent
 import com.mumbo.core.network.ServerBookmark
+import com.mumbo.core.voice.E2EEConfig
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceTransport
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -30,6 +36,9 @@ class ChannelSessionViewModel(
     val uiState: StateFlow<ChannelSessionUiState> = _uiState.asStateFlow()
 
     private var apiClient: MumboControlPlaneClient? = null
+    private var sseJob: Job? = null
+    private var pollingJob: Job? = null
+    private var lastEventId: String? = null
     private var muteBeforePtt: Boolean = false
 
     init {
@@ -51,6 +60,11 @@ class ChannelSessionViewModel(
                         connectionState = snapshot.connectionState,
                         isMuted = snapshot.isMuted,
                         isDeafened = snapshot.isDeafened,
+                        isScreenSharing = snapshot.isScreenSharing,
+                        isRecording = snapshot.isRecording,
+                        e2eeEnabled = snapshot.e2eeEnabled,
+                        availableAudioDevices = snapshot.availableAudioDevices,
+                        selectedAudioDeviceId = snapshot.selectedAudioDeviceId,
                         voiceParticipants = snapshot.participants,
                         activeChannelId = nextActiveChannelId,
                     )
@@ -118,6 +132,7 @@ class ChannelSessionViewModel(
                         isLoading = false,
                     )
                 }
+                startEventSync(apiClient ?: return@onSuccess)
             }.onFailure { err ->
                 apiClient = null
                 _uiState.update {
@@ -138,6 +153,7 @@ class ChannelSessionViewModel(
     }
 
     fun disconnectFromServer() {
+        stopEventSync()
         viewModelScope.launch {
             voiceTransport.disconnect()
             apiClient = null
@@ -151,6 +167,11 @@ class ChannelSessionViewModel(
                     activeChannelId = null,
                     searchQuery = "",
                     isPttPressed = false,
+                    isScreenSharing = false,
+                    isRecording = false,
+                    e2eeEnabled = false,
+                    availableAudioDevices = emptyList(),
+                    selectedAudioDeviceId = null,
                 )
             }
         }
@@ -340,11 +361,127 @@ class ChannelSessionViewModel(
         _uiState.update { it.copy(feedback = null) }
     }
 
+    fun selectAudioDevice(deviceId: String) {
+        voiceTransport.selectAudioDevice(deviceId)
+    }
+
+    fun setForceHandleAudioRouting(enabled: Boolean) {
+        voiceTransport.setForceHandleAudioRouting(enabled)
+    }
+
+    fun stopScreenShare() {
+        viewModelScope.launch {
+            runCatching { voiceTransport.stopScreenShare() }
+                .onFailure { err ->
+                    showFeedback(FeedbackType.Error, err.message ?: "Failed to stop screen share")
+                }
+        }
+    }
+
+    fun onScreenShareError(message: String) {
+        showFeedback(FeedbackType.Error, message)
+    }
+
+    fun configureE2EE(config: E2EEConfig?) {
+        runCatching { voiceTransport.configureE2EE(config) }
+            .onFailure { err ->
+                showFeedback(FeedbackType.Error, err.message ?: "Invalid E2EE configuration")
+            }
+    }
+
+    fun rotateE2EEKey(): Int? = voiceTransport.rotateE2EEKey()
+
+    override fun onCleared() {
+        stopEventSync()
+        super.onCleared()
+    }
+
+    private fun startEventSync(client: MumboControlPlaneClient) {
+        stopEventSync()
+        sseJob = viewModelScope.launch {
+            try {
+                client.streamEvents(lastEventId = lastEventId).collect { event ->
+                    lastEventId = event.id.toString()
+                    applyPublicEvent(event)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                startPollingFallback(client)
+            }
+        }
+    }
+
+    private fun startPollingFallback(client: MumboControlPlaneClient) {
+        if (pollingJob?.isActive == true) return
+        pollingJob = viewModelScope.launch {
+            while (isActive && apiClient === client) {
+                delay(PRESENCE_POLL_INTERVAL_MS)
+                val presence = runCatching { client.listPresence() }.getOrNull()
+                if (presence != null) {
+                    _uiState.update { it.copy(presenceParticipants = presence) }
+                }
+            }
+        }
+    }
+
+    private fun stopEventSync() {
+        sseJob?.cancel()
+        sseJob = null
+        pollingJob?.cancel()
+        pollingJob = null
+        lastEventId = null
+    }
+
+    private fun applyPublicEvent(event: PublicEvent) {
+        when (event.type) {
+            PublicEvent.TYPE_CHANNEL_CREATED,
+            PublicEvent.TYPE_CHANNEL_UPDATED,
+            -> {
+                val updated = event.channel ?: return
+                _uiState.update { current ->
+                    val existingIndex = current.channels.indexOfFirst { it.id == updated.id }
+                    val nextChannels = if (existingIndex >= 0) {
+                        current.channels.toMutableList().apply { set(existingIndex, updated) }
+                    } else {
+                        current.channels + updated
+                    }
+                    current.copy(channels = nextChannels)
+                }
+            }
+
+            PublicEvent.TYPE_CHANNEL_DELETED -> {
+                val deletedId = event.channelId ?: event.channel?.id ?: return
+                _uiState.update { current ->
+                    current.copy(
+                        channels = current.channels.filterNot { it.id == deletedId },
+                        presenceParticipants = current.presenceParticipants.filterNot { it.channelId == deletedId },
+                    )
+                }
+            }
+
+            PublicEvent.TYPE_PRESENCE_UPDATED -> {
+                val nextParticipants = event.participants ?: return
+                val targetChannelId = event.channelId
+                _uiState.update { current ->
+                    val merged = if (targetChannelId.isNullOrBlank()) {
+                        nextParticipants
+                    } else {
+                        current.presenceParticipants.filterNot { it.channelId == targetChannelId } + nextParticipants
+                    }
+                    current.copy(presenceParticipants = merged)
+                }
+            }
+        }
+    }
+
     private fun showFeedback(type: FeedbackType, message: String) {
         _uiState.update { it.copy(feedback = FeedbackMessage(type, message)) }
     }
 
     companion object {
+        private const val PRESENCE_POLL_INTERVAL_MS = 10_000L
+
         fun factory(
             voiceTransport: VoiceTransport,
             apiClientFactory: (ServerBookmark) -> MumboControlPlaneClient = { bookmark ->
