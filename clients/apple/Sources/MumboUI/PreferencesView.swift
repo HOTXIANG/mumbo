@@ -95,6 +95,12 @@ public struct PreferencesView: View {
                         }
                     }
 
+                    #if os(macOS)
+                    Text("PTT hotkey is in-app focus only and works while Mumbo is the active window.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    #endif
+
                     Toggle("Show Floating PTT Button", isOn: $preferences.showPTTButton)
                         .onChange(of: preferences.showPTTButton) { _, show in
                             store.showPTTButton = show

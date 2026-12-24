@@ -78,7 +78,10 @@ public struct PTTButton: View {
 }
 
 #if os(macOS)
-/// Global local-event monitor for macOS Push-to-Talk hotkey (defaults to Space, keyCode 49).
+/// In-app local-event monitor for macOS Push-to-Talk hotkey (defaults to Space, keyCode 49).
+///
+/// Uses `NSEvent.addLocalMonitorForEvents`, so it only fires while `MumboApp` has window focus
+/// and does not capture keys globally when the app is backgrounded.
 public struct PTTKeyboardMonitor: View {
     public let isEnabled: Bool
     public let hotkeyCode: UInt16

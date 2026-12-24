@@ -507,21 +507,31 @@ public final class MumboSessionStore: ObservableObject {
     // MARK: - Audio Controls & Devices
 
     public func toggleMute() async {
+        let previousMuted = isMuted
+        let previousDeafened = isDeafened
         let nextMuted = !isMuted
         isMuted = nextMuted
         if !nextMuted && isDeafened {
             isDeafened = false
         }
-        await applyAudioStateToTransport()
+        await applyAudioStateToTransport(
+            previousMuted: previousMuted,
+            previousDeafened: previousDeafened
+        )
     }
 
     public func toggleDeafen() async {
+        let previousMuted = isMuted
+        let previousDeafened = isDeafened
         let nextDeafened = !isDeafened
         isDeafened = nextDeafened
         if nextDeafened {
             isMuted = true
         }
-        await applyAudioStateToTransport()
+        await applyAudioStateToTransport(
+            previousMuted: previousMuted,
+            previousDeafened: previousDeafened
+        )
     }
 
     public func setPushToTalkTransmitting(_ transmitting: Bool) async {
@@ -529,8 +539,13 @@ public final class MumboSessionStore: ObservableObject {
         if transmitting && isDeafened { return }
         let nextMuted = !transmitting
         guard nextMuted != isMuted else { return }
+        let previousMuted = isMuted
+        let previousDeafened = isDeafened
         isMuted = nextMuted
-        await applyAudioStateToTransport()
+        await applyAudioStateToTransport(
+            previousMuted: previousMuted,
+            previousDeafened: previousDeafened
+        )
     }
 
     public func selectInputDevice(id: String) async {
@@ -589,15 +604,28 @@ public final class MumboSessionStore: ObservableObject {
         chatMessagesByChannel[targetChannelID, default: []].append(message)
     }
 
-    private func applyAudioStateToTransport() async {
+    private func applyAudioStateToTransport(
+        previousMuted: Bool,
+        previousDeafened: Bool
+    ) async {
         guard case .connected = voiceTransport.connectionState else { return }
+        let targetDeafened = isDeafened
+        let targetMuted = isMuted
+        var deafenApplied = false
         do {
-            try await voiceTransport.setDeafened(isDeafened)
-            if !isDeafened {
-                try await voiceTransport.setMuted(isMuted)
+            try await voiceTransport.setDeafened(targetDeafened)
+            deafenApplied = true
+            if !targetDeafened {
+                try await voiceTransport.setMuted(targetMuted)
             }
             syncFromTransport()
         } catch {
+            if deafenApplied && targetDeafened != previousDeafened {
+                try? await voiceTransport.setDeafened(previousDeafened)
+            }
+            isMuted = previousMuted
+            isDeafened = previousDeafened
+            syncFromTransport()
             showToast("Audio update failed: \(error.localizedDescription)", type: .error)
         }
     }

@@ -1236,4 +1236,122 @@ final class MumboCoreTests: XCTestCase {
         await store.disconnectFromServer()
         c2?.finish()
     }
+
+    @MainActor
+    func testSessionStoreRollsBackMuteDeafenAndPTTWhenTransportThrows() async {
+        let session = makeStubSession()
+        let rootChannel = MumboChannel(
+            id: "root",
+            parentID: nil,
+            name: "Root",
+            position: 0,
+            roomName: "mumbo-root",
+            createdAt: "2026-12-24T12:00:00Z"
+        )
+        let serverInfo = MumboServerInfo(
+            name: "Test",
+            version: "0.1.0",
+            protocolVersion: "1",
+            livekitURL: "ws://127.0.0.1:7880",
+            rootChannelID: "root",
+            channelCount: 1
+        )
+
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            let encoder = JSONEncoder()
+            switch (request.httpMethod, path) {
+            case ("GET", "/api/v1/server"):
+                return (self.httpResponse(for: request, status: 200), try encoder.encode(serverInfo))
+            case ("GET", "/api/v1/channels"):
+                return (self.httpResponse(for: request, status: 200), try encoder.encode(ChannelsResponse(channels: [rootChannel])))
+            case ("GET", "/api/v1/presence"):
+                return (self.httpResponse(for: request, status: 200), try encoder.encode(PresenceResponse(participants: [])))
+            case ("POST", "/api/v1/channels/root/token"):
+                let body = """
+                {"url":"ws://127.0.0.1:7880","token":"tok-root","channel_id":"root","room_name":"mumbo-root","identity":"alice","display_name":"Alice","expires_at":"2026-12-25T00:00:00Z"}
+                """.data(using: .utf8)!
+                return (self.httpResponse(for: request, status: 200), body)
+            default:
+                return (self.httpResponse(for: request, status: 404), #"{"error":{"code":"not_found","message":"missing"}}"#.data(using: .utf8)!)
+            }
+        }
+
+        let transport = MockVoiceTransport()
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: testDefaults,
+            bookmarksStorageKey: "bookmarks.rollback",
+            presencePollInterval: .seconds(60),
+            apiClientFactory: { MumboAPIClient(baseURL: $0, session: session) }
+        )
+
+        let bookmark = MumboServerBookmark(name: "Local", baseURLString: "http://127.0.0.1:8080", identity: "alice", displayName: "Alice")
+        await store.connect(to: bookmark, autoJoinRoot: true)
+        XCTAssertEqual(store.activeChannelID, "root")
+        XCTAssertFalse(store.isMuted)
+        XCTAssertFalse(store.isDeafened)
+
+        // 1. toggleMute rolls back when setMuted throws.
+        transport.mockSetMutedError = MicrophonePermissionError.denied
+        await store.toggleMute()
+        XCTAssertFalse(store.isMuted)
+        XCTAssertFalse(store.isDeafened)
+        XCTAssertFalse(transport.isMuted)
+        XCTAssertEqual(store.toast?.type, .error)
+        XCTAssertTrue(store.toast?.message.contains("Microphone access is denied") ?? false)
+
+        // 2. toggleDeafen rolls back both isDeafened and isMuted when setDeafened throws.
+        transport.mockSetMutedError = nil
+        transport.mockSetDeafenedError = MicrophonePermissionError.restricted
+        await store.toggleDeafen()
+        XCTAssertFalse(store.isDeafened)
+        XCTAssertFalse(store.isMuted)
+        XCTAssertFalse(transport.isDeafened)
+        XCTAssertEqual(store.toast?.type, .error)
+        XCTAssertTrue(store.toast?.message.contains("Microphone access is restricted") ?? false)
+
+        // 3. toggleMute while deafened rolls back both store and transport deafen if setMuted throws.
+        transport.mockSetDeafenedError = nil
+        await store.toggleDeafen()
+        XCTAssertTrue(store.isDeafened)
+        XCTAssertTrue(store.isMuted)
+        XCTAssertTrue(transport.isDeafened)
+
+        transport.mockSetMutedError = MicrophonePermissionError.denied
+        await store.toggleMute()
+        XCTAssertTrue(store.isDeafened)
+        XCTAssertTrue(store.isMuted)
+        XCTAssertTrue(transport.isDeafened)
+        XCTAssertTrue(transport.isMuted)
+        XCTAssertEqual(store.toast?.type, .error)
+
+        // 4. setPushToTalkTransmitting rolls back when setMuted throws.
+        transport.mockSetMutedError = nil
+        await store.toggleDeafen()
+        XCTAssertFalse(store.isDeafened)
+        XCTAssertTrue(store.isMuted)
+
+        store.transmitMode = .ptt
+        transport.mockSetMutedError = MicrophonePermissionError.denied
+        await store.setPushToTalkTransmitting(true)
+        XCTAssertTrue(store.isMuted)
+        XCTAssertFalse(store.isDeafened)
+        XCTAssertTrue(transport.isMuted)
+        XCTAssertEqual(store.toast?.type, .error)
+
+        await store.disconnectFromServer()
+    }
+
+    func testMicrophonePermissionErrorMappingAndGuidance() {
+        XCTAssertNil(MicrophonePermissionError.error(for: .authorized))
+        XCTAssertNil(MicrophonePermissionError.error(for: .notDetermined))
+        XCTAssertEqual(MicrophonePermissionError.error(for: .denied), .denied)
+        XCTAssertEqual(MicrophonePermissionError.error(for: .restricted), .restricted)
+
+        let deniedMessage = MicrophonePermissionError.denied.errorDescription ?? ""
+        let restrictedMessage = MicrophonePermissionError.restricted.errorDescription ?? ""
+        XCTAssertTrue(deniedMessage.contains("Privacy & Security > Microphone"))
+        XCTAssertTrue(restrictedMessage.contains("Privacy & Security > Microphone"))
+    }
 }
