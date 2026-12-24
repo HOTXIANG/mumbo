@@ -7,12 +7,20 @@ import com.mumbo.core.network.HealthResponse
 import com.mumbo.core.network.JoinTokenResponse
 import com.mumbo.core.network.MumboControlPlaneClient
 import com.mumbo.core.network.PresenceParticipant
+import com.mumbo.core.network.PublicEvent
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.ServerInfo
+import com.mumbo.core.voice.AudioDeviceKind
+import com.mumbo.core.voice.E2EEConfig
+import com.mumbo.core.voice.E2EEKeySize
 import com.mumbo.core.voice.FakeVoiceTransport
+import com.mumbo.core.voice.VoiceAudioDevice
 import com.mumbo.core.voice.VoiceConnectionState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
@@ -119,7 +127,92 @@ class ChannelSessionViewModelTest {
         assertFalse(viewModel.uiState.value.channels.any { it.id == createdId })
     }
 
+    @Test
+    fun `SSE events incrementally update channels and presence`() = runTest {
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+
+        fakeApi.sseEvents.emit(
+            PublicEvent(
+                id = 1L,
+                timestamp = "2026-12-24T12:10:00Z",
+                type = PublicEvent.TYPE_CHANNEL_CREATED,
+                channelId = "music",
+                channel = Channel(
+                    id = "music",
+                    parentId = "root",
+                    name = "Music",
+                    position = 2,
+                    roomName = "mumbo-music",
+                    createdAt = "2026-12-24T12:10:00Z",
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.channels.any { it.id == "music" })
+
+        fakeApi.sseEvents.emit(
+            PublicEvent(
+                id = 2L,
+                timestamp = "2026-12-24T12:10:05Z",
+                type = PublicEvent.TYPE_PRESENCE_UPDATED,
+                channelId = "music",
+                participants = listOf(
+                    PresenceParticipant(
+                        identity = "bob",
+                        displayName = "Bob",
+                        channelId = "music",
+                        roomName = "mumbo-music",
+                        isMuted = true,
+                        joinedAt = "2026-12-24T12:10:05Z",
+                    ),
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.presenceParticipants.any { it.identity == "bob" })
+
+        fakeApi.sseEvents.emit(
+            PublicEvent(
+                id = 3L,
+                timestamp = "2026-12-24T12:10:10Z",
+                type = PublicEvent.TYPE_CHANNEL_DELETED,
+                channelId = "music",
+            ),
+        )
+        advanceUntilIdle()
+        assertFalse(viewModel.uiState.value.channels.any { it.id == "music" })
+        assertFalse(viewModel.uiState.value.presenceParticipants.any { it.channelId == "music" })
+    }
+
+    @Test
+    fun `propagates recording state audio device selection and E2EE rotation`() = runTest {
+        fakeVoice.setAudioDevices(
+            listOf(
+                VoiceAudioDevice("earpiece", "Earpiece", AudioDeviceKind.EARPIECE, isSelected = true),
+                VoiceAudioDevice("speaker", "Speaker", AudioDeviceKind.SPEAKERPHONE, isSelected = false),
+            ),
+            selectedId = "earpiece",
+        )
+        fakeVoice.setRecording(true)
+        advanceUntilIdle()
+
+        assertTrue(viewModel.uiState.value.isRecording)
+        assertEquals("earpiece", viewModel.uiState.value.selectedAudioDeviceId)
+
+        viewModel.selectAudioDevice("speaker")
+        advanceUntilIdle()
+        assertEquals("speaker", viewModel.uiState.value.selectedAudioDeviceId)
+
+        viewModel.configureE2EE(E2EEConfig(passphrase = "room-secret", keySize = E2EEKeySize.BITS_256))
+        advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.e2eeEnabled)
+        assertEquals(1, viewModel.rotateE2EEKey())
+    }
+
     private class FakeMumboApiClient : MumboControlPlaneClient {
+        val sseEvents = MutableSharedFlow<PublicEvent>(extraBufferCapacity = 16)
+        var failSseWith: Throwable? = null
         private val channels = mutableListOf(
             Channel(
                 id = "root",
@@ -197,5 +290,15 @@ class ChannelSessionViewModelTest {
                 joinedAt = "2026-12-24T12:02:00Z",
             ),
         )
+
+        override fun streamEvents(
+            lastEventId: String?,
+            types: List<String>,
+        ): Flow<PublicEvent> {
+            failSseWith?.let { err ->
+                return flow { throw err }
+            }
+            return sseEvents
+        }
     }
 }

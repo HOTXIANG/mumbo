@@ -24,8 +24,10 @@ android {
 
 dependencies {
     api(project(":core-network"))
+    api(project(":core-mcp"))
     api(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.kotlinx.serialization.json)
     implementation(libs.androidx.core.ktx)
     implementation(libs.livekit.android)
 

@@ -1,5 +1,6 @@
 package com.mumbo.core.voice
 
+import com.mumbo.core.mcp.MediaQoSSnapshot
 import com.mumbo.core.network.JoinTokenResponse
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -18,6 +19,13 @@ interface VoiceTransport {
     suspend fun disconnect()
     suspend fun setMuted(muted: Boolean)
     suspend fun setDeafened(deafened: Boolean)
+    fun setForceHandleAudioRouting(enabled: Boolean) {}
+    fun selectAudioDevice(deviceId: String) {}
+    suspend fun stopScreenShare() {}
+    fun configureE2EE(config: E2EEConfig?) {}
+    fun rotateE2EEKey(): Int? = null
+    fun setMediaQoSSink(sink: ((MediaQoSSnapshot?) -> Unit)?) {}
+    fun setChannelSwitchHandler(handler: ((ChannelSwitchCommand) -> ChannelSwitchAck)?) {}
     fun release() {}
 }
 
@@ -40,6 +48,14 @@ class FakeVoiceTransport(
     var disconnectCallCount: Int = 0
         private set
     var failNextConnectWith: Throwable? = null
+    var forceHandleAudioRouting: Boolean = false
+        private set
+    var currentE2EEConfig: E2EEConfig? = null
+        private set
+    var currentE2EEKeyIndex: Int = 0
+        private set
+    private var mediaQoSSink: ((MediaQoSSnapshot?) -> Unit)? = null
+    private var channelSwitchHandler: ((ChannelSwitchCommand) -> ChannelSwitchAck)? = null
 
     override suspend fun connect(joinToken: JoinTokenResponse) {
         connectCallCount += 1
@@ -65,6 +81,7 @@ class FakeVoiceTransport(
             val others = current.participants.filterNot { it.id == localParticipant.id }
             current.copy(
                 connectionState = VoiceConnectionState.Connected(joinToken.roomName),
+                e2eeEnabled = currentE2EEConfig != null,
                 participants = (listOf(localParticipant) + others).sortedBy { it.displayName.lowercase() },
             )
         }
@@ -73,9 +90,17 @@ class FakeVoiceTransport(
     override suspend fun disconnect() {
         disconnectCallCount += 1
         lastJoinToken = null
+        currentE2EEConfig?.zeroize()
+        currentE2EEConfig = null
+        currentE2EEKeyIndex = 0
+        mediaQoSSink?.invoke(null)
         _state.update {
             it.copy(
                 connectionState = VoiceConnectionState.Disconnected,
+                isScreenSharing = false,
+                isRecording = false,
+                e2eeEnabled = false,
+                mediaQoS = null,
                 participants = emptyList(),
             )
         }
@@ -111,7 +136,69 @@ class FakeVoiceTransport(
         }
     }
 
+    override fun setForceHandleAudioRouting(enabled: Boolean) {
+        forceHandleAudioRouting = enabled
+    }
+
+    override fun selectAudioDevice(deviceId: String) {
+        _state.update { current ->
+            current.copy(
+                selectedAudioDeviceId = deviceId,
+                availableAudioDevices = current.availableAudioDevices.map { device ->
+                    device.copy(isSelected = device.id == deviceId)
+                },
+            )
+        }
+    }
+
+    override suspend fun stopScreenShare() {
+        _state.update { it.copy(isScreenSharing = false) }
+    }
+
+    override fun configureE2EE(config: E2EEConfig?) {
+        currentE2EEConfig?.zeroize()
+        config?.validate()
+        currentE2EEConfig = config
+        currentE2EEKeyIndex = 0
+        _state.update { it.copy(e2eeEnabled = config != null) }
+    }
+
+    override fun rotateE2EEKey(): Int? {
+        val cfg = currentE2EEConfig ?: return null
+        currentE2EEKeyIndex = AudioPcmGuard.nextKeyRingIndex(currentE2EEKeyIndex, cfg.keyRingSize)
+        return currentE2EEKeyIndex
+    }
+
+    override fun setMediaQoSSink(sink: ((MediaQoSSnapshot?) -> Unit)?) {
+        mediaQoSSink = sink
+    }
+
+    override fun setChannelSwitchHandler(handler: ((ChannelSwitchCommand) -> ChannelSwitchAck)?) {
+        channelSwitchHandler = handler
+    }
+
     fun setParticipants(participants: List<VoiceParticipant>) {
         _state.update { it.copy(participants = participants) }
     }
+
+    fun setRecording(recording: Boolean) {
+        _state.update { it.copy(isRecording = recording) }
+    }
+
+    fun setAudioDevices(devices: List<VoiceAudioDevice>, selectedId: String? = devices.firstOrNull { it.isSelected }?.id) {
+        _state.update {
+            it.copy(
+                availableAudioDevices = devices,
+                selectedAudioDeviceId = selectedId,
+            )
+        }
+    }
+
+    fun emitMediaQoS(snapshot: MediaQoSSnapshot?) {
+        _state.update { it.copy(mediaQoS = snapshot) }
+        mediaQoSSink?.invoke(snapshot)
+    }
+
+    fun simulateChannelSwitch(command: ChannelSwitchCommand): ChannelSwitchAck? =
+        channelSwitchHandler?.invoke(command)
 }

@@ -107,6 +107,41 @@ data class PresenceResponse(
     val participants: List<PresenceParticipant>,
 )
 
+/**
+ * Public real-time event frame emitted over `GET /api/v1/events` (SSE).
+ * Matches `server/internal/api/events_stream.go`. Contains only public channel
+ * metadata and participant presence snapshots — never secrets, JWTs, or admin telemetry.
+ */
+@Serializable
+data class PublicEvent(
+    val id: Long,
+    val timestamp: String,
+    val type: String,
+    @SerialName("channel_id")
+    val channelId: String? = null,
+    @SerialName("room_name")
+    val roomName: String? = null,
+    val identity: String? = null,
+    val action: String? = null,
+    val channel: Channel? = null,
+    val participants: List<PresenceParticipant>? = null,
+) {
+    companion object {
+        const val TYPE_CHANNEL_CREATED = "channel_created"
+        const val TYPE_CHANNEL_UPDATED = "channel_updated"
+        const val TYPE_CHANNEL_DELETED = "channel_deleted"
+        const val TYPE_PRESENCE_UPDATED = "presence_updated"
+    }
+}
+
+/** Parsed Server-Sent Event frame prior to JSON decoding. */
+data class SseEventFrame(
+    val id: String? = null,
+    val event: String? = null,
+    val data: String,
+    val retryMillis: Long? = null,
+)
+
 @Serializable
 data class ErrorDetail(
     val code: String,
