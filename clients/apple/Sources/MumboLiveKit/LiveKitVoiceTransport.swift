@@ -2,6 +2,9 @@ import Foundation
 #if os(macOS) || os(iOS)
 import AVFoundation
 #endif
+#if os(macOS)
+import CoreAudio
+#endif
 import LiveKit
 import MumboCore
 #if os(iOS)
@@ -37,6 +40,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public private(set) var outputDevices: [MumboAudioDevice] = []
     public private(set) var selectedInputDeviceID: String?
     public private(set) var selectedOutputDeviceID: String?
+    public private(set) var inputChannelMapping: MumboInputChannelMapping = .default
+    public var isCustomRendererEnabled: Bool {
+        LiveKitAudioRackBridge.shared.isCustomRendererEnabled
+    }
     public var connectionOptions: VoiceConnectionOptions = .default
     public var videoPublishDefaults: VideoPublishDefaults = .default
     public private(set) var configuredChannelMediaACL: ChannelMediaACL = .audioOnly
@@ -1533,8 +1540,31 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
         manager.inputDevice = device
         refreshAudioDevices()
+        syncInputChannelMappingToBridge()
         routeChangeDebouncer.setBaseline(currentRouteFingerprint())
         onStateChange?()
+    }
+
+    public func setInputChannelMapping(_ mapping: MumboInputChannelMapping) {
+        let channelCount = selectedInputDeviceChannelCount()
+        inputChannelMapping = mapping.clamped(forDeviceChannelCount: channelCount)
+        syncInputChannelMappingToBridge()
+        onStateChange?()
+    }
+
+    private func selectedInputDeviceChannelCount() -> Int {
+        if let selectedID = selectedInputDeviceID,
+           let device = inputDevices.first(where: { $0.id == selectedID }) {
+            return device.channelCount
+        }
+        return inputDevices.first(where: \.isDefault)?.channelCount ?? 2
+    }
+
+    private func syncInputChannelMappingToBridge() {
+        let channelCount = selectedInputDeviceChannelCount()
+        let clamped = inputChannelMapping.clamped(forDeviceChannelCount: channelCount)
+        inputChannelMapping = clamped
+        LiveKitAudioRackBridge.shared.syncInputChannelMapping(clamped, deviceChannelCount: channelCount)
     }
 
     public func selectOutputDevice(id: String) async throws {
@@ -2867,7 +2897,13 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private func refreshAudioDeviceListsOnly() {
         let manager = AudioManager.shared
         inputDevices = manager.inputDevices.map {
-            MumboAudioDevice(id: $0.deviceId, name: $0.name, isDefault: $0.isDefault)
+            let channels = Self.queryInputDeviceChannelCount(deviceUID: $0.deviceId) ?? 2
+            return MumboAudioDevice(
+                id: $0.deviceId,
+                name: $0.name,
+                isDefault: $0.isDefault,
+                channelCount: channels
+            )
         }
         outputDevices = manager.outputDevices.map {
             MumboAudioDevice(id: $0.deviceId, name: $0.name, isDefault: $0.isDefault)
@@ -2881,6 +2917,80 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         selectedOutputDeviceID = manager.outputDevice.deviceId
         lastKnownSelectedInputName = inputDevices.first(where: { $0.id == selectedInputDeviceID })?.name
         lastKnownSelectedOutputName = outputDevices.first(where: { $0.id == selectedOutputDeviceID })?.name
+        syncInputChannelMappingToBridge()
+    }
+
+    private static func queryInputDeviceChannelCount(deviceUID: String) -> Int? {
+        #if os(macOS)
+        var propertyAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject),
+            &propertyAddress,
+            0,
+            nil,
+            &dataSize
+        ) == noErr, dataSize > 0 else {
+            return nil
+        }
+
+        let deviceCount = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var deviceIDs = [AudioDeviceID](repeating: 0, count: deviceCount)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &propertyAddress,
+            0,
+            nil,
+            &dataSize,
+            &deviceIDs
+        ) == noErr else {
+            return nil
+        }
+
+        for deviceID in deviceIDs {
+            var uidAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceUID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var uidRef: Unmanaged<CFString>?
+            var uidSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            guard AudioObjectGetPropertyData(deviceID, &uidAddress, 0, nil, &uidSize, &uidRef) == noErr,
+                  let uid = uidRef?.takeRetainedValue() as String?,
+                  uid == deviceUID else {
+                continue
+            }
+
+            var streamAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreamConfiguration,
+                mScope: kAudioObjectPropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var streamSize: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(deviceID, &streamAddress, 0, nil, &streamSize) == noErr,
+                  streamSize > 0 else {
+                return nil
+            }
+            let rawBuffer = UnsafeMutableRawPointer.allocate(
+                byteCount: Int(streamSize),
+                alignment: MemoryLayout<AudioBufferList>.alignment
+            )
+            defer { rawBuffer.deallocate() }
+            guard AudioObjectGetPropertyData(deviceID, &streamAddress, 0, nil, &streamSize, rawBuffer) == noErr else {
+                return nil
+            }
+            let abl = UnsafeMutableAudioBufferListPointer(rawBuffer.assumingMemoryBound(to: AudioBufferList.self))
+            let totalChannels = abl.reduce(0) { $0 + Int($1.mNumberChannels) }
+            return totalChannels > 0 ? totalChannels : nil
+        }
+        return nil
+        #else
+        return nil
+        #endif
     }
 
     // MARK: - Audio Metering

@@ -3140,6 +3140,682 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/admin/channels/{id}/role-overrides:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Channel identifier
+        schema:
+          type: string
+          minLength: 1
+    get:
+      tags: [admin]
+      operationId: adminGetChannelRoleOverrides
+      summary: Get per-channel RBAC role permission overrides
+      description: |
+        Requires `viewer` role or higher. Returns explicit role overrides configured on this
+        channel along with inherited ancestor overrides (stopping at `inherit_parent=false`).
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      responses:
+        "200":
+          description: Per-channel role override state
+          headers:
+            ETag:
+              description: Current override version (quoted integer, present when version > 0)
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChannelRoleOverridesResponse"
+        "401":
+          description: Missing or invalid admin authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient admin role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    put:
+      tags: [admin]
+      operationId: adminPutChannelRoleOverrides
+      summary: Atomically replace per-channel RBAC role overrides
+      description: |
+        Requires `admin` role. Enforces optimistic concurrency (`If-Match` / `version`),
+        rate limiting, live LiveKit `RoomService` grant/mute/kick sync across affected
+        channels, and redacted audit logging.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          description: Quoted version for optimistic concurrency control
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PutChannelRoleOverridesRequest"
+      responses:
+        "200":
+          description: Updated per-channel role overrides and LiveKit sync summary
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PutChannelRoleOverridesResponse"
+        "400":
+          description: Invalid role override payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid admin authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient admin role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Version conflict (`version_conflict`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/roles:
+    get:
+      tags: [admin]
+      operationId: adminListRoles
+      summary: List hierarchical RBAC server roles
+      description: Requires `viewer` role or higher. Returns built-in (`owner`, `admin`, `moderator`, `member`, `guest`) and custom server roles sorted by rank descending.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      responses:
+        "200":
+          description: Role list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RBACRoleListResponse"
+        "401":
+          description: Missing or invalid admin authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient admin role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      tags: [admin]
+      operationId: adminCreateRole
+      summary: Create a custom RBAC server role
+      description: Requires `admin` role. Enforces rate limiting and writes a redacted audit entry.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRBACRoleRequest"
+      responses:
+        "201":
+          description: Role created
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RBACRole"
+        "400":
+          description: Invalid role payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid admin authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient admin role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Role already exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/roles/{roleId}:
+    parameters:
+      - name: roleId
+        in: path
+        required: true
+        description: Role identifier slug
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 64
+    get:
+      tags: [admin]
+      operationId: adminGetRole
+      summary: Get an RBAC role by ID
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      responses:
+        "200":
+          description: Role record
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RBACRole"
+        "401":
+          description: Missing or invalid admin authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient admin role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Role not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      tags: [admin]
+      operationId: adminUpdateRole
+      summary: Update an RBAC role and sync active LiveKit participants
+      description: Requires `admin` role. Enforces `ETag`/`If-Match` (`409 version_conflict`), rate limiting, live `RoomService` sync, and redacted audit logging.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          description: Quoted role version for optimistic concurrency control
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateRBACRoleRequest"
+      responses:
+        "200":
+          description: Updated role and LiveKit sync summary
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RBACRoleMutationResponse"
+        "400":
+          description: Invalid role update
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid admin authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient admin role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Role not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Version conflict (`version_conflict`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      tags: [admin]
+      operationId: adminDeleteRole
+      summary: Delete a custom RBAC role
+      description: Requires `admin` role. Built-in system roles (`owner`, `admin`, `moderator`, `member`, `guest`) cannot be deleted (`400 system_role_protected`). Enforces `If-Match` (`409 version_conflict`), rate limiting, live `RoomService` sync, and redacted audit logging.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: version
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+      responses:
+        "200":
+          description: Deleted role summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteRBACRoleResponse"
+        "400":
+          description: System role protected or invalid request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid admin authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient admin role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Role not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Version conflict (`version_conflict`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/users:
+    get:
+      tags: [admin]
+      operationId: adminListUsers
+      summary: List and search registered users
+      description: Requires `viewer` role or higher. Supports search (`q`), role filter (`role`), status filter (`status`), and pagination (`limit`, `offset`).
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: q
+          in: query
+          required: false
+          description: Case-insensitive substring match against user ID, identity, or display name
+          schema:
+            type: string
+        - name: role
+          in: query
+          required: false
+          description: Filter by assigned role ID
+          schema:
+            type: string
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/RegisteredUserStatus"
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+      responses:
+        "200":
+          description: Paginated list of registered users
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RegisteredUserListResponse"
+        "401":
+          description: Missing or invalid admin authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient admin role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      tags: [admin]
+      operationId: adminCreateUser
+      summary: Create a registered user
+      description: Requires `admin` role. Enforces rate limiting and writes a redacted audit entry.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRegisteredUserRequest"
+      responses:
+        "201":
+          description: Registered user created
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RegisteredUser"
+        "400":
+          description: Invalid user payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid admin authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient admin role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: User or identity already exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/users/{userId}:
+    parameters:
+      - name: userId
+        in: path
+        required: true
+        description: Registered user identifier
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 64
+    get:
+      tags: [admin]
+      operationId: adminGetUser
+      summary: Get a registered user by ID
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      responses:
+        "200":
+          description: Registered user record
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RegisteredUser"
+        "401":
+          description: Missing or invalid admin authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient admin role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: User not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      tags: [admin]
+      operationId: adminUpdateUser
+      summary: Rename, reassign roles, or deactivate/reactivate a registered user
+      description: |
+        Requires `admin` role. Enforces `ETag`/`If-Match` (`409 version_conflict`) and rate limiting.
+        Deactivating a user revokes active refresh tokens, disconnects active LiveKit sessions
+        (`RemoveParticipant`), and writes a redacted audit entry. Reassigning roles syncs active
+        LiveKit participant grants immediately.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateRegisteredUserRequest"
+      responses:
+        "200":
+          description: Updated user and session/grant sync summary
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RegisteredUserMutationResponse"
+        "400":
+          description: Invalid update payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid admin authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient admin role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: User not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Version conflict (`version_conflict`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      tags: [admin]
+      operationId: adminDeleteUser
+      summary: Delete a registered user and revoke all active sessions
+      description: |
+        Requires `admin` role. Atomically deletes the registered user server-side, revokes active
+        refresh tokens, removes live LiveKit sessions (`RemoveParticipant`), and writes a redacted
+        audit entry. Enforces `ETag`/`If-Match` (`409 version_conflict`) and rate limiting.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: version
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+      responses:
+        "200":
+          description: Deleted user summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteRegisteredUserResponse"
+        "401":
+          description: Missing or invalid admin authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient admin role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: User not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Version conflict (`version_conflict`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/admin/channels/{id}/acl:
     parameters:
       - name: id
@@ -7366,6 +8042,324 @@ components:
         message:
           $ref: "#/components/schemas/Message"
 
+    RBACRole:
+      type: object
+      required: [id, name, rank, is_system, version, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          maxLength: 64
+        name:
+          type: string
+          maxLength: 64
+        description:
+          type: string
+          maxLength: 256
+        rank:
+          type: integer
+          minimum: 1
+          maximum: 100
+        is_system:
+          type: boolean
+        allow:
+          type: array
+          items:
+            $ref: "#/components/schemas/ACLPermission"
+        deny:
+          type: array
+          items:
+            $ref: "#/components/schemas/ACLPermission"
+        version:
+          type: integer
+          format: int64
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    RBACRoleListResponse:
+      type: object
+      required: [roles]
+      properties:
+        roles:
+          type: array
+          items:
+            $ref: "#/components/schemas/RBACRole"
+
+    CreateRBACRoleRequest:
+      type: object
+      required: [id, name, rank]
+      properties:
+        id:
+          type: string
+          maxLength: 64
+        name:
+          type: string
+          maxLength: 64
+        description:
+          type: string
+          maxLength: 256
+        rank:
+          type: integer
+          minimum: 1
+          maximum: 99
+        allow:
+          type: array
+          items:
+            $ref: "#/components/schemas/ACLPermission"
+        deny:
+          type: array
+          items:
+            $ref: "#/components/schemas/ACLPermission"
+
+    UpdateRBACRoleRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          maxLength: 64
+        description:
+          type: string
+          maxLength: 256
+        rank:
+          type: integer
+          minimum: 1
+          maximum: 99
+        allow:
+          type: array
+          items:
+            $ref: "#/components/schemas/ACLPermission"
+        deny:
+          type: array
+          items:
+            $ref: "#/components/schemas/ACLPermission"
+        version:
+          type: integer
+          format: int64
+
+    RBACRoleMutationResponse:
+      allOf:
+        - $ref: "#/components/schemas/RBACRole"
+        - type: object
+          required: [synced_participants, sync_errors]
+          properties:
+            synced_participants:
+              type: integer
+            sync_errors:
+              type: array
+              items:
+                $ref: "#/components/schemas/ACLSyncError"
+
+    DeleteRBACRoleResponse:
+      type: object
+      required: [deleted, role_id, synced_participants, sync_errors]
+      properties:
+        deleted:
+          type: boolean
+        role_id:
+          type: string
+        synced_participants:
+          type: integer
+        sync_errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/ACLSyncError"
+
+    ChannelRoleOverride:
+      type: object
+      required: [role_id, inherit_to_children]
+      properties:
+        role_id:
+          type: string
+        inherit_to_children:
+          type: boolean
+        allow:
+          type: array
+          items:
+            $ref: "#/components/schemas/ACLPermission"
+        deny:
+          type: array
+          items:
+            $ref: "#/components/schemas/ACLPermission"
+
+    InheritedChannelRoleOverride:
+      type: object
+      required: [source_channel_id, override]
+      properties:
+        source_channel_id:
+          type: string
+        override:
+          $ref: "#/components/schemas/ChannelRoleOverride"
+
+    ChannelRoleOverridesResponse:
+      type: object
+      required: [channel_id, inherit_parent, overrides, inherited_overrides, version, updated_at]
+      properties:
+        channel_id:
+          type: string
+        inherit_parent:
+          type: boolean
+        overrides:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChannelRoleOverride"
+        inherited_overrides:
+          type: array
+          items:
+            $ref: "#/components/schemas/InheritedChannelRoleOverride"
+        version:
+          type: integer
+          format: int64
+        updated_at:
+          type: string
+          format: date-time
+
+    PutChannelRoleOverridesRequest:
+      type: object
+      required: [overrides]
+      properties:
+        inherit_parent:
+          type: boolean
+        overrides:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChannelRoleOverride"
+        version:
+          type: integer
+          format: int64
+
+    PutChannelRoleOverridesResponse:
+      allOf:
+        - $ref: "#/components/schemas/ChannelRoleOverridesResponse"
+        - type: object
+          required: [affected_channel_ids, synced_participants, sync_errors]
+          properties:
+            affected_channel_ids:
+              type: array
+              items:
+                type: string
+            synced_participants:
+              type: integer
+            sync_errors:
+              type: array
+              items:
+                $ref: "#/components/schemas/ACLSyncError"
+
+    RegisteredUserStatus:
+      type: string
+      enum: [active, deactivated]
+
+    RegisteredUser:
+      type: object
+      required: [id, identity, display_name, roles, status, version, created_at, updated_at]
+      properties:
+        id:
+          type: string
+        identity:
+          type: string
+        display_name:
+          type: string
+        roles:
+          type: array
+          items:
+            type: string
+        status:
+          $ref: "#/components/schemas/RegisteredUserStatus"
+        version:
+          type: integer
+          format: int64
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    RegisteredUserListResponse:
+      type: object
+      required: [users, total]
+      properties:
+        users:
+          type: array
+          items:
+            $ref: "#/components/schemas/RegisteredUser"
+        total:
+          type: integer
+
+    CreateRegisteredUserRequest:
+      type: object
+      required: [identity]
+      properties:
+        id:
+          type: string
+        identity:
+          type: string
+        display_name:
+          type: string
+        roles:
+          type: array
+          items:
+            type: string
+
+    UpdateRegisteredUserRequest:
+      type: object
+      properties:
+        display_name:
+          type: string
+        roles:
+          type: array
+          items:
+            type: string
+        status:
+          $ref: "#/components/schemas/RegisteredUserStatus"
+        reason:
+          type: string
+          maxLength: 256
+        version:
+          type: integer
+          format: int64
+
+    RegisteredUserMutationResponse:
+      allOf:
+        - $ref: "#/components/schemas/RegisteredUser"
+        - type: object
+          required: [revoked_sessions, disconnected_rooms, synced_rooms, sync_errors]
+          properties:
+            revoked_sessions:
+              type: integer
+            disconnected_rooms:
+              type: array
+              items:
+                type: string
+            synced_rooms:
+              type: integer
+            sync_errors:
+              type: array
+              items:
+                $ref: "#/components/schemas/ACLSyncError"
+
+    DeleteRegisteredUserResponse:
+      type: object
+      required: [deleted, user_id, identity, revoked_sessions, disconnected_rooms, sync_errors]
+      properties:
+        deleted:
+          type: boolean
+        user_id:
+          type: string
+        identity:
+          type: string
+        revoked_sessions:
+          type: integer
+        disconnected_rooms:
+          type: array
+          items:
+            type: string
+        sync_errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/ACLSyncError"
     UserProfile:
       type: object
       required: [user_id, bio, has_avatar]

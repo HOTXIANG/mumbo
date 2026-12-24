@@ -29,6 +29,10 @@ public struct ChannelTreeView: View {
     public let onSetParticipantFriend: ((String, Bool) -> Void)?
     public let onSetParticipantIgnored: ((String, Bool) -> Void)?
     public let onSetParticipantNote: ((String, String?) -> Void)?
+    public let unreadCountsByChannel: [String: Int]
+    public let onSendDirectMessage: ((MumboParticipant) -> Void)?
+    public let onToggleIgnoreParticipant: ((MumboParticipant) -> Void)?
+    public let isParticipantIgnored: ((String) -> Bool)?
     public let isPriorityDuckingEnabled: Bool
     public let serverLatencyMs: Int?
     public let serverLatencyTier: MumboLatencyTier
@@ -63,6 +67,10 @@ public struct ChannelTreeView: View {
         onSetParticipantFriend: ((String, Bool) -> Void)? = nil,
         onSetParticipantIgnored: ((String, Bool) -> Void)? = nil,
         onSetParticipantNote: ((String, String?) -> Void)? = nil,
+        unreadCountsByChannel: [String: Int] = [:],
+        onSendDirectMessage: ((MumboParticipant) -> Void)? = nil,
+        onToggleIgnoreParticipant: ((MumboParticipant) -> Void)? = nil,
+        isParticipantIgnored: ((String) -> Bool)? = nil,
         isPriorityDuckingEnabled: Bool = true,
         serverLatencyMs: Int? = nil,
         serverLatencyTier: MumboLatencyTier = .unreachable
@@ -93,6 +101,10 @@ public struct ChannelTreeView: View {
         self.onSetParticipantFriend = onSetParticipantFriend
         self.onSetParticipantIgnored = onSetParticipantIgnored
         self.onSetParticipantNote = onSetParticipantNote
+        self.unreadCountsByChannel = unreadCountsByChannel
+        self.onSendDirectMessage = onSendDirectMessage
+        self.onToggleIgnoreParticipant = onToggleIgnoreParticipant
+        self.isParticipantIgnored = isParticipantIgnored
         self.isPriorityDuckingEnabled = isPriorityDuckingEnabled
         self.serverLatencyMs = serverLatencyMs
         self.serverLatencyTier = serverLatencyTier
@@ -145,7 +157,7 @@ public struct ChannelTreeView: View {
                             isRoot: channel.id == rootChannelID,
                             participants: participants,
                             deletable: deletable,
-                            popoverParticipantID: $popoverParticipantID,
+                            activeUserPopover: $activeUserPopover,
                             onToggleCollapse: {},
                             onSelect: { onSelectChannel(channel) },
                             onJoin: { (onJoinChannel ?? onSelectChannel)(channel) },
@@ -160,6 +172,14 @@ public struct ChannelTreeView: View {
                             onSetParticipantLocalMuted: onSetParticipantLocalMuted,
                             onResetParticipantAudio: onResetParticipantAudio,
                             onOpenAudioMixer: onOpenAudioMixer,
+                            socialPreferences: socialPreferences,
+                            onSetParticipantFriend: onSetParticipantFriend,
+                            onSetParticipantIgnored: onSetParticipantIgnored,
+                            onSetParticipantNote: onSetParticipantNote,
+                            unreadCount: unreadCountsByChannel[channel.id] ?? 0,
+                            onSendDirectMessage: onSendDirectMessage,
+                            onToggleIgnoreParticipant: onToggleIgnoreParticipant,
+                            isParticipantIgnored: isParticipantIgnored,
                             isPriorityDuckingEnabled: isPriorityDuckingEnabled
                         )
                     }
@@ -231,6 +251,10 @@ public struct ChannelTreeView: View {
                         onSetParticipantFriend: onSetParticipantFriend,
                         onSetParticipantIgnored: onSetParticipantIgnored,
                         onSetParticipantNote: onSetParticipantNote,
+                        unreadCount: unreadCountsByChannel[entry.node.id] ?? 0,
+                        onSendDirectMessage: onSendDirectMessage,
+                        onToggleIgnoreParticipant: onToggleIgnoreParticipant,
+                        isParticipantIgnored: isParticipantIgnored,
                         isPriorityDuckingEnabled: isPriorityDuckingEnabled
                     )
                 }
@@ -317,6 +341,10 @@ private struct ChannelRowView: View {
     let onSetParticipantFriend: ((String, Bool) -> Void)?
     let onSetParticipantIgnored: ((String, Bool) -> Void)?
     let onSetParticipantNote: ((String, String?) -> Void)?
+    let unreadCount: Int
+    let onSendDirectMessage: ((MumboParticipant) -> Void)?
+    let onToggleIgnoreParticipant: ((MumboParticipant) -> Void)?
+    let isParticipantIgnored: ((String) -> Bool)?
     let isPriorityDuckingEnabled: Bool
 
     var body: some View {
@@ -413,6 +441,16 @@ private struct ChannelRowView: View {
                         .foregroundStyle(.secondary)
                         .accessibilityLabel("Video allowed")
                         .help("Camera video enabled")
+                }
+
+                if unreadCount > 0 {
+                    Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
+                        .font(.system(size: 10, weight: .bold).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .frame(minWidth: 18, minHeight: 18)
+                        .background(Color.accentColor, in: Capsule())
+                        .accessibilityLabel("\(unreadCount) unread messages")
                 }
 
                 if node.channel.maxUsers > 0 {
@@ -532,6 +570,13 @@ private struct ChannelRowView: View {
                     onSetNote: onSetParticipantNote.map { handler in
                         { note in handler(participant.id, note) }
                     },
+                    isIgnored: isParticipantIgnored?(participant.id) ?? false,
+                    onSendDirectMessage: onSendDirectMessage.map { handler in
+                        { handler(participant) }
+                    },
+                    onToggleIgnore: onToggleIgnoreParticipant.map { handler in
+                        { handler(participant) }
+                    },
                     isPriorityDuckingEnabled: isPriorityDuckingEnabled
                 )
             }
@@ -551,6 +596,9 @@ private struct UserRowView: View {
     let onSetFriend: ((Bool) -> Void)?
     let onSetIgnored: ((Bool) -> Void)?
     let onSetNote: ((String?) -> Void)?
+    let isIgnored: Bool
+    let onSendDirectMessage: (() -> Void)?
+    let onToggleIgnore: (() -> Void)?
     let isPriorityDuckingEnabled: Bool
 
     private var indentWidth: CGFloat {
@@ -642,6 +690,14 @@ private struct UserRowView: View {
                     .help("Note: \(note)")
             }
 
+            if isIgnored {
+                Image(systemName: "eye.slash.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Ignored user")
+                    .help("Messages from this user are hidden")
+            }
+
             if participant.isPrioritySpeaker {
                 Image(systemName: "star.fill")
                     .font(.system(size: 10))
@@ -725,6 +781,13 @@ private struct UserRowView: View {
             }
         }
         .contextMenu {
+            if !participant.isSelf, let onSendDirectMessage {
+                Button {
+                    onSendDirectMessage()
+                } label: {
+                    Label("Direct Message", systemImage: "envelope")
+                }
+            }
             if hasSocialControls {
                 if let onSetFriend {
                     Button {
@@ -763,6 +826,25 @@ private struct UserRowView: View {
                             systemImage: socialPreference.isIgnored ? "eye" : "eye.slash"
                         )
                     }
+                } else if let onToggleIgnore {
+                    Divider()
+                    Button(role: isIgnored ? nil : .destructive) {
+                        onToggleIgnore()
+                    } label: {
+                        Label(
+                            isIgnored ? "Unignore User" : "Ignore User",
+                            systemImage: isIgnored ? "eye" : "eye.slash"
+                        )
+                    }
+                }
+            } else if !participant.isSelf, let onToggleIgnore {
+                Button(role: isIgnored ? nil : .destructive) {
+                    onToggleIgnore()
+                } label: {
+                    Label(
+                        isIgnored ? "Unignore Messages" : "Ignore Messages",
+                        systemImage: isIgnored ? "eye" : "eye.slash"
+                    )
                 }
             }
             if hasAudioControls {

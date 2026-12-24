@@ -47,6 +47,16 @@ const (
 	// and MUMBO_DATA_PATH are empty. When MUMBO_DATA_PATH is set and MUMBO_ACL_PATH
 	// is empty, ACLs persist alongside channels as acls.json.
 	DefaultACLPath = ""
+	// DefaultRBACPath keeps RBAC role/override storage in memory when both MUMBO_RBAC_PATH
+	// and MUMBO_DATA_PATH are empty. When MUMBO_DATA_PATH is set and MUMBO_RBAC_PATH is empty,
+	// RBAC state persists alongside channels as rbac.json.
+	DefaultRBACPath = ""
+	// DefaultUsersPath keeps registered user storage in memory when both MUMBO_USERS_PATH
+	// and MUMBO_DATA_PATH are empty. When MUMBO_DATA_PATH is set and MUMBO_USERS_PATH is empty,
+	// users persist alongside channels as users.json.
+	DefaultUsersPath = ""
+	// DefaultAdminMutationRateLimitPerMin is the default per-IP rate limit for admin RBAC/user mutations.
+	DefaultAdminMutationRateLimitPerMin = 60
 	// DefaultAuditPath keeps audit logs in memory by default (empty path).
 	DefaultAuditPath = ""
 	// DefaultMessagePath keeps message storage derived from DataPath (or memory when DataPath is empty).
@@ -176,6 +186,8 @@ type Config struct {
 	DBDSN                           string
 	PolicyPath                      string
 	ACLPath                         string
+	RBACPath                        string
+	UsersPath                       string
 	AuditPath                       string
 	MessagePath                     string
 	AuthPath                        string
@@ -231,6 +243,7 @@ type Config struct {
 	StatusExposeCounts              bool
 	ServerLoopbackEnabled           bool
 	StatusRateLimitPerMin           int
+	AdminMutationRateLimitPerMin    int
 	PresenceReconcileInterval       time.Duration
 	TempChannelGracePeriod          time.Duration
 	IdentityConflictPolicy          string
@@ -352,6 +365,20 @@ func LoadFromEnv() (Config, error) {
 		sources["MUMBO_ACL_PATH"] = "env"
 	}
 
+	rbacPath := DefaultRBACPath
+	sources["MUMBO_RBAC_PATH"] = "default"
+	if raw, ok := os.LookupEnv("MUMBO_RBAC_PATH"); ok {
+		rbacPath = strings.TrimSpace(raw)
+		sources["MUMBO_RBAC_PATH"] = "env"
+	}
+
+	usersPath := DefaultUsersPath
+	sources["MUMBO_USERS_PATH"] = "default"
+	if raw, ok := os.LookupEnv("MUMBO_USERS_PATH"); ok {
+		usersPath = strings.TrimSpace(raw)
+		sources["MUMBO_USERS_PATH"] = "env"
+	}
+
 	auditPath := DefaultAuditPath
 	sources["MUMBO_AUDIT_PATH"] = "default"
 	if raw, ok := os.LookupEnv("MUMBO_AUDIT_PATH"); ok {
@@ -431,6 +458,8 @@ func LoadFromEnv() (Config, error) {
 		DBDSN:                           dbDSN,
 		PolicyPath:                      policyPath,
 		ACLPath:                         aclPath,
+		RBACPath:                        rbacPath,
+		UsersPath:                       usersPath,
 		AuditPath:                       auditPath,
 		MessagePath:                     messagePath,
 		AuthPath:                        authPath,
@@ -483,6 +512,7 @@ func LoadFromEnv() (Config, error) {
 		StatusExposeCounts:              DefaultStatusExposeCounts,
 		ServerLoopbackEnabled:           DefaultServerLoopbackEnabled,
 		StatusRateLimitPerMin:           DefaultStatusRateLimitPerMin,
+		AdminMutationRateLimitPerMin:    DefaultAdminMutationRateLimitPerMin,
 		PresenceReconcileInterval:       DefaultPresenceReconcileInterval,
 		TempChannelGracePeriod:          DefaultTempChannelGracePeriod,
 		IdentityConflictPolicy:          DefaultIdentityConflictPolicy,
@@ -784,6 +814,15 @@ func LoadFromEnv() (Config, error) {
 		}
 		cfg.StatusRateLimitPerMin = limit
 		sources["MUMBO_STATUS_RATE_LIMIT_PER_MIN"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_ADMIN_MUTATION_RATE_LIMIT_PER_MIN")); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_ADMIN_MUTATION_RATE_LIMIT_PER_MIN %q: %w", raw, err)
+		}
+		cfg.AdminMutationRateLimitPerMin = limit
+		sources["MUMBO_ADMIN_MUTATION_RATE_LIMIT_PER_MIN"] = "env"
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_PRESENCE_RECONCILE_INTERVAL")); raw != "" {
