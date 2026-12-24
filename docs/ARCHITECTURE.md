@@ -153,9 +153,29 @@ Mumbo supports optional **end-to-end encrypted voice channels** (`e2ee_enabled: 
 
 - Channels expose two read-only policy fields in `protocol/openapi.yaml` and the control plane API (`GET /api/v1/channels`, `GET /api/v1/channels/{id}`, `POST /api/v1/channels/{id}/token`):
   - `e2ee_enabled` (`boolean`, default `false`)
-  - `e2ee_mode` (`none` | `sframe_shared_key` | `sframe_ratchet` reserved)
-- **The Mumbo control plane never accepts, stores, inspects, or logs plaintext E2EE room keys, passphrases, or safety numbers.** Strict JSON decoding (`DisallowUnknownFields`) rejects unexpected key fields on channel creation and token minting endpoints.
-- Client-to-client key exchange uses opaque `E2EEKeyEnvelope` structures (base64 ciphertext + `key_index` + `mode` + sender/recipient identities) exchanged out-of-band or over encrypted Data Channels.
+  - `e2ee_mode` (`none` | `sframe_shared_key` | `sframe_ratchet`)
+- **The Mumbo control plane never accepts, stores, inspects, or logs plaintext E2EE room keys, epoch keys, ephemeral private keys, passphrases, or safety numbers.** Strict JSON decoding (`DisallowUnknownFields`) rejects unexpected key fields on channel creation and token minting endpoints.
+- Client-to-client key exchange uses opaque `E2EEKeyEnvelope` structures (base64 AEAD ciphertext + `key_index` + `epoch` + `epoch_id` + `mode` + sender/recipient identities + ephemeral X25519 public key) exchanged over LiveKit Participant RPC (`mumbo.rpc.e2ee_key_exchange` / `mumbo.rpc.e2ee_public_key`) or Byte Streams (`mumbo.bytes.e2ee_envelope`). Neither the control plane nor the LiveKit SFU ever has access to plaintext epoch keys or ephemeral private keys.
+
+### Forward-Secrecy Epoch Protocol (`sframe_ratchet`)
+
+When a channel uses `e2ee_mode: "sframe_ratchet"`, clients run an automated **Forward-Secrecy epoch protocol**:
+
+1. **Per-Session Ephemeral X25519 Key Agreement**:
+   - On entering an `sframe_ratchet` room, each client generates a fresh ephemeral Curve25519 (`X25519`) keypair strictly in RAM (never persisted to disk; wiped on disconnect or channel switch).
+   - Clients exchange only their ephemeral public keys via LiveKit Participant RPC (`mumbo.rpc.e2ee_public_key`) bound to SFU-verified participant identities.
+   - Pairwise wrapping keys are derived via `HKDF-SHA256(X25519(eph_priv, peer_pub), salt="mumbo-e2ee-envelope-v1", info="mumbo-e2ee|<mode>|<keyIndex>|<sender>|<recipient>")` and used to seal the active epoch symmetric key with `AES-256-GCM` into an opaque `E2EEKeyEnvelope`.
+2. **Per-Epoch HKDF-SHA256 Ratcheting**:
+   - SFrame epoch keys are 256-bit (32-byte) symmetric keys derived via `HKDF-SHA256(IKM=current_epoch_key, salt="LKFrameEncryptionKey", info="mumbo-e2ee-epoch-<epoch>-index-<keyIndex>")`.
+   - Previous epoch key bytes are deterministically zeroized (`memset_s` / volatile write) immediately after ratcheting forward, ensuring that compromising a current epoch key or passphrase cannot decrypt past audio or data frames.
+3. **Automatic Rotation Triggers (Seamless Audio Continuity)**:
+   - **Participant Join (`participant_joined`)**: Ratchets the epoch key forward and distributes wrapped `E2EEKeyEnvelope` payloads to peers so late joiners cannot decrypt prior epochs.
+   - **Participant Leave (`participant_left`)**: Mixes fresh CSPRNG entropy into the HKDF ratchet, removes the departed peer's ephemeral public key, and redistributes to remaining peers so departed members cannot decrypt subsequent epochs.
+   - **Periodic Epoch TTL (`ttl_expired`)**: Automatically rotates on a configurable epoch TTL (default `300s`), advancing `keyIndex = (keyIndex + 1) % keyRingSize` so in-flight frames encrypted under the previous ring slot continue decrypting cleanly without audio dropouts.
+   - **Key Mismatch Recovery (`recovery`)**: If SFrame reports `missing_key` or `decryption_failed` (`keyMismatch`), the client surfaces a non-persistent recovery flow to re-seal/rotate a fresh epoch key and clear the mismatch.
+4. **Verification Fingerprint & Zero Disk Persistence**:
+   - Clients compute a deterministic, order-independent SHA-256 Forward-Secrecy verification fingerprint over `(roomName, epoch, keyIndex, sorted(identity, ephemeralPublicKey))` and an opaque `epoch_id` (`ep-<epoch>-k<keyIndex>-<prefix>`).
+   - Raw symmetric keys, passphrases, and ephemeral private keys are never written to `UserDefaults`, Keychain, SQLite, or diagnostic logs.
 
 ### Transport Layer (DTLS 1.3 PQ) vs. Application Layer (SFrame)
 
@@ -164,14 +184,14 @@ Mumbo supports optional **end-to-end encrypted voice channels** (`e2ee_enabled: 
 
 ### Cross-Platform SFrame Compatibility
 
-All official LiveKit SDKs share compatible SFrame frame formats and `keyIndex` semantics so encrypted channels can interoperate across native and web clients:
+All official LiveKit SDKs share compatible SFrame frame formats, `keyIndex` semantics, and HKDF/PBKDF2 derivation constants (`ratchetSalt = "LKFrameEncryptionKey"`, `ratchetWindowSize = 16`, `keyRingSize = 16`, `keySize = 32` bytes / 256-bit AES-GCM, `failureTolerance = -1`) verified by cross-platform golden test vectors across Apple (`MumboCoreTests`) and Rust (`mumbo-voice`):
 
 | Platform | LiveKit SDK | SFrame Scope | Interop Contract |
 | --- | --- | --- | --- |
-| iOS / macOS (`clients/apple/`) | LiveKit Swift SDK | Media tracks, Data Channels, Data Tracks (`EncryptionOptions`) | Implemented: `keyIndex` & epoch ratcheting, forward-secrecy HKDF/X25519 envelope helpers, decryption-failure reporting, disconnect zeroization |
-| Android (`clients/android/`) | LiveKit Android SDK | Media tracks, Data Channels, Data Tracks | Same SFrame framing & `keyIndex` semantics |
-| Linux / Windows (`core/`, `clients/linux/`, `clients/windows/`) | LiveKit Rust SDK | Media tracks, Data Channels, Data Tracks | Same SFrame framing & `keyIndex` semantics |
-| Web (`clients/web/`) | LiveKit JS SDK | WebRTC Insertable Streams (Worker-backed SFrame) | Same SFrame framing & `keyIndex` semantics |
+| iOS / macOS (`clients/apple/`) | LiveKit Swift SDK | Media tracks, Data Channels, Data Tracks (`EncryptionOptions`) | Implemented: ephemeral X25519 + HKDF-SHA256 epoch controller, join/leave/TTL rotation, `E2EEKeyEnvelope` RPC/stream sealing, verification fingerprint, `keyMismatch` recovery, disconnect zeroization |
+| Android (`clients/android/`) | LiveKit Android SDK | Media tracks, Data Channels, Data Tracks | Same SFrame framing, `ratchetSalt`, & `keyIndex` semantics |
+| Linux / Windows (`core/`, `clients/linux/`, `clients/windows/`) | LiveKit Rust SDK | Media tracks, Data Channels, Data Tracks | Aligned constants (`ratchetSalt`, `ratchetWindowSize`, `keyRingSize`, `keySize`) & cross-platform HKDF-SHA256 golden test vectors in `mumbo-voice` |
+| Web (`clients/web/`) | LiveKit JS SDK | WebRTC Insertable Streams (Worker-backed SFrame) | Same SFrame framing, `ratchetSalt`, & `keyIndex` semantics |
 
 ### Fail-Closed Mutual Exclusion (Egress / Recording / AI Agents)
 
