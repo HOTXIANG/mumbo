@@ -1,0 +1,459 @@
+openapi: 3.1.0
+info:
+  title: Mumbo Control Plane API
+  version: 0.1.0
+  summary: HTTP control plane API for Mumbo backed by LiveKit SFU.
+  description: |
+    Defines server discovery, hierarchical channel management, LiveKit join token
+    issuance, and LiveKit webhook ingestion for the Mumbo voice platform.
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0.html
+
+servers:
+  - url: http://localhost:8080
+    description: Local development server
+
+tags:
+  - name: health
+    description: Liveness and readiness probes
+  - name: server
+    description: Server metadata and LiveKit endpoint discovery
+  - name: channels
+    description: Hierarchical channel tree management
+  - name: tokens
+    description: LiveKit room join token minting
+  - name: webhooks
+    description: Inbound LiveKit webhook events
+
+paths:
+  /healthz:
+    get:
+      tags: [health]
+      operationId: getHealth
+      summary: Health check
+      description: Returns 200 OK when the control plane process is ready to serve requests.
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+              example:
+                status: ok
+
+  /api/v1/server:
+    get:
+      tags: [server]
+      operationId: getServerInfo
+      summary: Get server metadata
+      description: Returns server identity, protocol version, configured LiveKit endpoint, and channel summary.
+      responses:
+        "200":
+          description: Server metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServerInfo"
+              example:
+                name: Mumbo
+                version: 0.1.0
+                protocol_version: "1"
+                livekit_url: ws://localhost:7880
+                root_channel_id: root
+                channel_count: 1
+
+  /api/v1/channels:
+    get:
+      tags: [channels]
+      operationId: listChannels
+      summary: List channels
+      description: Returns all channels in deterministic tree order (by position, then name and id).
+      responses:
+        "200":
+          description: Channel list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChannelListResponse"
+              example:
+                channels:
+                  - id: root
+                    parent_id: null
+                    name: Root
+                    description: Default root channel
+                    position: 0
+                    max_users: 0
+                    room_name: mumbo-root
+                    created_at: "2026-12-24T12:00:00Z"
+
+    post:
+      tags: [channels]
+      operationId: createChannel
+      summary: Create a channel
+      description: Creates a new channel under the specified parent channel (defaults to `root`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateChannelRequest"
+            example:
+              parent_id: root
+              name: General
+              description: General voice channel
+              position: 1
+              max_users: 0
+      responses:
+        "201":
+          description: Channel created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Channel"
+        "400":
+          description: Invalid request payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Parent channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: A sibling channel with the same name already exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/channels/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Channel identifier
+        schema:
+          type: string
+          minLength: 1
+    delete:
+      tags: [channels]
+      operationId: deleteChannel
+      summary: Delete a channel
+      description: Deletes a leaf channel. The root channel and channels with children cannot be deleted.
+      responses:
+        "204":
+          description: Channel deleted
+        "400":
+          description: Attempted to delete the protected root channel or invalid id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Channel still has child channels
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/channels/{id}/token:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Channel identifier
+        schema:
+          type: string
+          minLength: 1
+    post:
+      tags: [tokens]
+      operationId: createChannelToken
+      summary: Issue a LiveKit join token for a channel
+      description: Mints a signed LiveKit JWT scoped to the channel's mapped LiveKit room.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTokenRequest"
+            example:
+              identity: alice
+              display_name: Alice
+              metadata: ""
+      responses:
+        "200":
+          description: Signed LiveKit join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JoinTokenResponse"
+        "400":
+          description: Invalid request payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Token minting failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/webhooks/livekit:
+    post:
+      tags: [webhooks]
+      operationId: handleLiveKitWebhook
+      summary: Receive a LiveKit webhook event
+      description: |
+        Verifies the LiveKit webhook Authorization header JWT against the server's
+        configured API key and secret (plus the SHA-256 request body digest when present).
+      parameters:
+        - name: Authorization
+          in: header
+          required: true
+          description: Signed LiveKit webhook JWT (raw token or Bearer-prefixed)
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/webhook+json:
+            schema:
+              $ref: "#/components/schemas/LiveKitWebhookEvent"
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LiveKitWebhookEvent"
+      responses:
+        "200":
+          description: Webhook accepted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookAckResponse"
+        "400":
+          description: Invalid webhook body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid webhook signature
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+components:
+  schemas:
+    HealthResponse:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+
+    ServerInfo:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+        - version
+        - protocol_version
+        - livekit_url
+        - root_channel_id
+        - channel_count
+      properties:
+        name:
+          type: string
+        version:
+          type: string
+        protocol_version:
+          type: string
+        livekit_url:
+          type: string
+          format: uri
+        root_channel_id:
+          type: string
+        channel_count:
+          type: integer
+          minimum: 1
+
+    Channel:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - parent_id
+        - name
+        - description
+        - position
+        - max_users
+        - room_name
+        - created_at
+      properties:
+        id:
+          type: string
+        parent_id:
+          type: ["string", "null"]
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        description:
+          type: string
+          maxLength: 512
+        position:
+          type: integer
+          minimum: 0
+        max_users:
+          type: integer
+          minimum: 0
+          description: Maximum participants allowed (0 means unlimited)
+        room_name:
+          type: string
+          description: Deterministic LiveKit room name mapped from this channel
+        created_at:
+          type: string
+          format: date-time
+
+    ChannelListResponse:
+      type: object
+      additionalProperties: false
+      required: [channels]
+      properties:
+        channels:
+          type: array
+          items:
+            $ref: "#/components/schemas/Channel"
+
+    CreateChannelRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        parent_id:
+          type: string
+          description: Parent channel ID; defaults to `root` when omitted or empty
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        description:
+          type: string
+          maxLength: 512
+        position:
+          type: integer
+          minimum: 0
+        max_users:
+          type: integer
+          minimum: 0
+
+    CreateTokenRequest:
+      type: object
+      additionalProperties: false
+      required: [identity]
+      properties:
+        identity:
+          type: string
+          minLength: 1
+          maxLength: 128
+        display_name:
+          type: string
+          maxLength: 128
+          description: Optional participant display name; defaults to `identity`
+        metadata:
+          type: string
+          maxLength: 2048
+          description: Optional opaque participant metadata forwarded to LiveKit
+
+    JoinTokenResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - url
+        - token
+        - channel_id
+        - room_name
+        - identity
+        - display_name
+        - expires_at
+      properties:
+        url:
+          type: string
+          format: uri
+        token:
+          type: string
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        identity:
+          type: string
+        display_name:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+
+    LiveKitWebhookEvent:
+      type: object
+      properties:
+        event:
+          type: string
+        id:
+          type: string
+        createdAt:
+          type: string
+        room:
+          type: object
+          additionalProperties: true
+        participant:
+          type: object
+          additionalProperties: true
+      additionalProperties: true
+
+    WebhookAckResponse:
+      type: object
+      additionalProperties: false
+      required: [received]
+      properties:
+        received:
+          type: boolean
+
+    ErrorDetail:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+
+    ErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          $ref: "#/components/schemas/ErrorDetail"

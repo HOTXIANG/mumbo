@@ -1,0 +1,32 @@
+name: CI Apple
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "clients/apple/**"
+      - ".github/workflows/ci-apple.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "clients/apple/**"
+      - ".github/workflows/ci-apple.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  swift-test:
+    name: Swift Package Tests (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Swift version
+        run: swift --version
+
+      - name: Run swift test
+        working-directory: clients/apple
+        run: swift test

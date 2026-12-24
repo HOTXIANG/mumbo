@@ -1,0 +1,46 @@
+name: Feature Request
+description: Propose a new capability or enhancement for Mumbo.
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Primary Platform / Component
+      options:
+        - Apple iOS/macOS
+        - Android
+        - Windows
+        - Linux
+        - Web
+        - Go Server
+        - LiveKit Fork
+        - Protocol/Infra
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Motivation
+      description: What user or developer problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired behavior, UX, or API changes.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any other approaches considered and why you prefer this one.
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      placeholder: |
+        - [ ] API updated in protocol/openapi.yaml (if applicable)
+        - [ ] Unit/integration tests added
+        - [ ] Docs updated

@@ -1,0 +1,42 @@
+name: Platform Task
+description: Scoped engineering or migration task for a specific Mumbo platform or module.
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform / Component
+      options:
+        - Apple iOS/macOS
+        - Android
+        - Windows
+        - Linux
+        - Web
+        - Go Server
+        - LiveKit Fork
+        - Protocol/Infra
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope & Boundaries
+      description: Specify directories/modules in scope and any explicit non-goals.
+    validations:
+      required: true
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Dependencies / Related Issues
+      placeholder: |
+        - Depends on #...
+        - Related ADR: docs/adr/...
+  - type: textarea
+    id: done
+    attributes:
+      label: Definition of Done
+      placeholder: |
+        - [ ] Implementation complete on native SDK stack
+        - [ ] Tests and linters pass locally and in CI
+        - [ ] Docs/OpenAPI synced if contract changed
+    validations:
+      required: true

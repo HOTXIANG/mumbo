@@ -1,0 +1,56 @@
+name: Bug Report
+description: Report a bug in Mumbo server, clients, protocol, or infrastructure.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please remove any real API keys, tokens, or personal data before submitting.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform / Component
+      description: Select the primary area affected by this bug.
+      options:
+        - Apple iOS/macOS
+        - Android
+        - Windows
+        - Linux
+        - Web
+        - Go Server
+        - LiveKit Fork
+        - Protocol/Infra
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: A clear summary of what happened versus what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start LiveKit and mumbo-server
+        2. ...
+        3. Observe error
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: |
+        - OS / version:
+        - Commit SHA / release tag:
+        - Go / Rust / Swift / Node / LiveKit version:
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or screenshots
+      render: shell

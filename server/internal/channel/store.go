@@ -1,0 +1,289 @@
+package channel
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	// RootChannelID is the permanent identifier for the root channel.
+	RootChannelID = "root"
+	// DefaultRoomPrefix prefixes LiveKit room names derived from channel IDs.
+	DefaultRoomPrefix = "mumbo-"
+	// MaxNameLength is the maximum rune length of a channel name.
+	MaxNameLength = 64
+	// MaxDescriptionLength is the maximum rune length of a channel description.
+	MaxDescriptionLength = 512
+)
+
+var (
+	// ErrNotFound indicates the requested channel does not exist.
+	ErrNotFound = errors.New("channel not found")
+	// ErrParentNotFound indicates the requested parent channel does not exist.
+	ErrParentNotFound = errors.New("parent channel not found")
+	// ErrRootProtected indicates an attempt to delete the root channel.
+	ErrRootProtected = errors.New("root channel cannot be deleted")
+	// ErrHasChildren indicates a channel cannot be deleted while it still has child channels.
+	ErrHasChildren = errors.New("channel has child channels")
+	// ErrDuplicateName indicates a sibling channel with the same name already exists.
+	ErrDuplicateName = errors.New("sibling channel with the same name already exists")
+	// ErrInvalidInput indicates invalid channel fields.
+	ErrInvalidInput = errors.New("invalid channel input")
+)
+
+// Channel represents a node in Mumbo's hierarchical channel tree.
+type Channel struct {
+	ID          string    `json:"id"`
+	ParentID    *string   `json:"parent_id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	Position    int       `json:"position"`
+	MaxUsers    int       `json:"max_users"`
+	Room        string    `json:"room_name"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// RoomName returns the deterministic LiveKit room name mapped to this channel.
+func (c Channel) RoomName() string {
+	return c.Room
+}
+
+// CreateRequest describes parameters for creating a new channel.
+type CreateRequest struct {
+	ParentID    string `json:"parent_id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Position    int    `json:"position"`
+	MaxUsers    int    `json:"max_users"`
+}
+
+// Store is a thread-safe in-memory hierarchical channel tree.
+type Store struct {
+	mu       sync.RWMutex
+	channels map[string]Channel
+	now      func() time.Time
+}
+
+// NewStore creates a new Store initialized with the protected root channel.
+func NewStore() *Store {
+	nowFn := func() time.Time { return time.Now().UTC() }
+	root := Channel{
+		ID:          RootChannelID,
+		ParentID:    nil,
+		Name:        "Root",
+		Description: "Default root channel",
+		Position:    0,
+		MaxUsers:    0,
+		Room:        DefaultRoomPrefix + RootChannelID,
+		CreatedAt:   nowFn(),
+	}
+	return &Store{
+		channels: map[string]Channel{
+			RootChannelID: root,
+		},
+		now: nowFn,
+	}
+}
+
+// Count returns the total number of channels in the store.
+func (s *Store) Count() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.channels)
+}
+
+// Get returns a copy of the channel with the given ID.
+func (s *Store) Get(id string) (Channel, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return Channel{}, ErrNotFound
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ch, ok := s.channels[id]
+	if !ok {
+		return Channel{}, ErrNotFound
+	}
+	return cloneChannel(ch), nil
+}
+
+// List returns all channels in deterministic DFS pre-order (siblings ordered by
+// position, then case-insensitive name, then ID).
+func (s *Store) List() []Channel {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	childrenByParent := make(map[string][]Channel, len(s.channels))
+	for _, ch := range s.channels {
+		if ch.ParentID != nil {
+			childrenByParent[*ch.ParentID] = append(childrenByParent[*ch.ParentID], cloneChannel(ch))
+		}
+	}
+	for parentID := range childrenByParent {
+		sortChannels(childrenByParent[parentID])
+	}
+
+	result := make([]Channel, 0, len(s.channels))
+	var walk func(ch Channel)
+	walk = func(ch Channel) {
+		result = append(result, ch)
+		for _, child := range childrenByParent[ch.ID] {
+			walk(child)
+		}
+	}
+
+	if root, ok := s.channels[RootChannelID]; ok {
+		walk(cloneChannel(root))
+	}
+	return result
+}
+
+// Create validates and inserts a new channel into the tree.
+func (s *Store) Create(req CreateRequest) (Channel, error) {
+	name := strings.TrimSpace(req.Name)
+	description := strings.TrimSpace(req.Description)
+	parentID := strings.TrimSpace(req.ParentID)
+	if parentID == "" {
+		parentID = RootChannelID
+	}
+
+	if name == "" {
+		return Channel{}, fmt.Errorf("%w: name is required", ErrInvalidInput)
+	}
+	if utf8.RuneCountInString(name) > MaxNameLength {
+		return Channel{}, fmt.Errorf("%w: name exceeds %d characters", ErrInvalidInput, MaxNameLength)
+	}
+	if utf8.RuneCountInString(description) > MaxDescriptionLength {
+		return Channel{}, fmt.Errorf("%w: description exceeds %d characters", ErrInvalidInput, MaxDescriptionLength)
+	}
+	if req.Position < 0 {
+		return Channel{}, fmt.Errorf("%w: position must be non-negative", ErrInvalidInput)
+	}
+	if req.MaxUsers < 0 {
+		return Channel{}, fmt.Errorf("%w: max_users must be non-negative", ErrInvalidInput)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := s.channels[parentID]; !ok {
+		return Channel{}, ErrParentNotFound
+	}
+	for _, existing := range s.channels {
+		if existing.ParentID != nil && *existing.ParentID == parentID && strings.EqualFold(existing.Name, name) {
+			return Channel{}, ErrDuplicateName
+		}
+	}
+
+	id, err := newChannelID(name, s.channels)
+	if err != nil {
+		return Channel{}, err
+	}
+
+	parentCopy := parentID
+	ch := Channel{
+		ID:          id,
+		ParentID:    &parentCopy,
+		Name:        name,
+		Description: description,
+		Position:    req.Position,
+		MaxUsers:    req.MaxUsers,
+		Room:        DefaultRoomPrefix + id,
+		CreatedAt:   s.now(),
+	}
+	s.channels[id] = ch
+	return cloneChannel(ch), nil
+}
+
+// Delete removes a leaf channel by ID. The root channel and channels with
+// existing children cannot be deleted.
+func (s *Store) Delete(id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ErrNotFound
+	}
+	if id == RootChannelID {
+		return ErrRootProtected
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := s.channels[id]; !ok {
+		return ErrNotFound
+	}
+	for _, ch := range s.channels {
+		if ch.ParentID != nil && *ch.ParentID == id {
+			return ErrHasChildren
+		}
+	}
+	delete(s.channels, id)
+	return nil
+}
+
+func cloneChannel(ch Channel) Channel {
+	if ch.ParentID != nil {
+		p := *ch.ParentID
+		ch.ParentID = &p
+	}
+	return ch
+}
+
+func sortChannels(channels []Channel) {
+	sort.Slice(channels, func(i, j int) bool {
+		if channels[i].Position != channels[j].Position {
+			return channels[i].Position < channels[j].Position
+		}
+		li := strings.ToLower(channels[i].Name)
+		lj := strings.ToLower(channels[j].Name)
+		if li != lj {
+			return li < lj
+		}
+		return channels[i].ID < channels[j].ID
+	})
+}
+
+func newChannelID(name string, existing map[string]Channel) (string, error) {
+	slug := slugify(name)
+	for range 16 {
+		buf := make([]byte, 4)
+		if _, err := rand.Read(buf); err != nil {
+			return "", fmt.Errorf("generate channel id: %w", err)
+		}
+		suffix := hex.EncodeToString(buf)
+		id := suffix
+		if slug != "" {
+			id = slug + "-" + suffix
+		}
+		if _, taken := existing[id]; !taken {
+			return id, nil
+		}
+	}
+	return "", errors.New("failed to allocate unique channel id")
+}
+
+func slugify(input string) string {
+	var b strings.Builder
+	lastDash := false
+	for _, r := range strings.ToLower(input) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			lastDash = false
+		case !lastDash && b.Len() > 0:
+			b.WriteByte('-')
+			lastDash = true
+		}
+		if b.Len() >= 24 {
+			break
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}

@@ -1,0 +1,54 @@
+name: CI Desktop Core
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "core/**"
+      - "clients/linux/**"
+      - "clients/windows/**"
+      - ".github/workflows/ci-desktop.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "core/**"
+      - "clients/linux/**"
+      - "clients/windows/**"
+      - ".github/workflows/ci-desktop.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-core:
+    name: Rust Core (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Configure LF line endings on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        working-directory: core
+        run: cargo fmt --check
+
+      - name: Run clippy
+        working-directory: core
+        run: cargo clippy -- -D warnings
+
+      - name: Run tests
+        working-directory: core
+        run: cargo test

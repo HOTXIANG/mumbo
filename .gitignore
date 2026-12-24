@@ -1,0 +1,103 @@
+# OS / macOS / Windows / Linux
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+*~
+
+# Editors / IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.mobileprovision
+*.jks
+*.keystore
+secrets/
+deploy/*.secret.yaml
+
+# Go
+server/mumbo-server
+server/bin/
+server/dist/
+dist/
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Swift / Xcode / Apple
+clients/apple/.build/
+clients/apple/.swiftpm/
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+*.moved-aside
+*.pbxuser
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Rust / Cargo
+core/target/
+clients/linux/target/
+target/
+**/*.rs.bk
+
+# Android / Gradle
+clients/android/.gradle/
+clients/android/build/
+clients/android/app/build/
+clients/android/local.properties
+clients/android/.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Windows / .NET / WinUI
+clients/windows/**/bin/
+clients/windows/**/obj/
+*.nupkg
+*.snupkg
+AppPackages/
+BundleArtifacts/
+
+# Node / pnpm / Web
+clients/web/node_modules/
+clients/web/dist/
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+*.tsbuildinfo
+
+# Docker / Logs / Temp
+*.log
+*.pid
+tmp/
+.cache/

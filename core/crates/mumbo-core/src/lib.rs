@@ -1,0 +1,344 @@
+//! Shared protocol types, hierarchical channel tree logic, and C ABI boundary
+//! for Mumbo native desktop clients (Linux GTK4/libadwaita and Windows WinUI 3).
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
+
+use serde::{Deserialize, Serialize};
+
+/// Response payload from `GET /healthz`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+}
+
+/// Response payload from `GET /api/v1/server`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerInfo {
+    pub name: String,
+    pub version: String,
+    pub protocol_version: String,
+    pub livekit_url: String,
+    pub root_channel_id: String,
+    pub channel_count: usize,
+}
+
+/// Channel model matching `protocol/openapi.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Channel {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub position: i32,
+    #[serde(default)]
+    pub max_users: i32,
+    pub room_name: String,
+    pub created_at: String,
+}
+
+/// Response payload from `GET /api/v1/channels`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelsResponse {
+    pub channels: Vec<Channel>,
+}
+
+/// Request payload for `POST /api/v1/channels`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateChannelRequest {
+    pub parent_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub position: i32,
+    #[serde(default)]
+    pub max_users: i32,
+}
+
+/// Request payload for `POST /api/v1/channels/{id}/token`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinTokenRequest {
+    pub identity: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub metadata: String,
+}
+
+/// Response payload from `POST /api/v1/channels/{id}/token`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinTokenResponse {
+    pub url: String,
+    pub token: String,
+    pub channel_id: String,
+    pub room_name: String,
+    pub identity: String,
+    pub display_name: String,
+    pub expires_at: String,
+}
+
+/// Error detail inside [`ApiErrorEnvelope`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiErrorDetail {
+    pub code: String,
+    pub message: String,
+}
+
+/// Standard control-plane error envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiErrorEnvelope {
+    pub error: ApiErrorDetail,
+}
+
+/// Recursive channel tree node derived from a flat channel list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelNode {
+    pub channel: Channel,
+    pub children: Vec<ChannelNode>,
+}
+
+/// Flattened channel entry paired with its tree depth (0 for root-level nodes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlatChannelEntry {
+    pub channel: Channel,
+    pub depth: usize,
+}
+
+/// Builds a deterministic hierarchical channel tree sorted by `(position, name)`.
+/// Channels whose `parent_id` is `None` or missing from `channels` become top-level roots.
+pub fn build_channel_tree(channels: &[Channel]) -> Vec<ChannelNode> {
+    let known_ids: HashSet<&str> = channels.iter().map(|c| c.id.as_str()).collect();
+    let mut grouped: HashMap<Option<&str>, Vec<&Channel>> = HashMap::new();
+
+    for channel in channels {
+        let parent_key = channel
+            .parent_id
+            .as_deref()
+            .filter(|pid| known_ids.contains(pid));
+        grouped.entry(parent_key).or_default().push(channel);
+    }
+
+    fn build_children(
+        parent_id: Option<&str>,
+        grouped: &HashMap<Option<&str>, Vec<&Channel>>,
+    ) -> Vec<ChannelNode> {
+        let Some(items) = grouped.get(&parent_id) else {
+            return Vec::new();
+        };
+
+        let mut sorted = items.clone();
+        sorted.sort_by(|a, b| {
+            a.position
+                .cmp(&b.position)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        sorted
+            .into_iter()
+            .map(|ch| ChannelNode {
+                channel: ch.clone(),
+                children: build_children(Some(ch.id.as_str()), grouped),
+            })
+            .collect()
+    }
+
+    build_children(None, &grouped)
+}
+
+/// Flattens a channel tree in pre-order traversal with depth information.
+pub fn flatten_channel_tree(nodes: &[ChannelNode]) -> Vec<FlatChannelEntry> {
+    fn walk(nodes: &[ChannelNode], depth: usize, out: &mut Vec<FlatChannelEntry>) {
+        for node in nodes {
+            out.push(FlatChannelEntry {
+                channel: node.channel.clone(),
+                depth,
+            });
+            walk(&node.children, depth + 1, out);
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(nodes, 0, &mut out);
+    out
+}
+
+/// C ABI boundary for Windows WinUI 3 P/Invoke and other foreign callers.
+pub mod ffi {
+    use super::*;
+
+    fn into_raw_json<T: Serialize>(value: &T) -> *mut c_char {
+        match serde_json::to_string(value)
+            .ok()
+            .and_then(|s| CString::new(s).ok())
+        {
+            Some(cstr) => cstr.into_raw(),
+            None => std::ptr::null_mut(),
+        }
+    }
+
+    /// Returns the static crate version string as a NUL-terminated UTF-8 pointer.
+    /// The caller must NOT free the returned pointer.
+    #[no_mangle]
+    pub extern "C" fn mumbo_core_version() -> *const c_char {
+        c"0.1.0".as_ptr()
+    }
+
+    /// Parses a JSON [`ChannelsResponse`] string, builds the hierarchical tree,
+    /// and returns a heap-allocated JSON array of [`ChannelNode`] objects.
+    ///
+    /// Returns null on invalid UTF-8 or malformed JSON. Free non-null results
+    /// with [`mumbo_core_free_string`].
+    ///
+    /// # Safety
+    ///
+    /// `channels_response_json` must be either null or a valid pointer to a
+    /// NUL-terminated UTF-8 C string for the duration of the call.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_build_channel_tree_json(
+        channels_response_json: *const c_char,
+    ) -> *mut c_char {
+        if channels_response_json.is_null() {
+            return std::ptr::null_mut();
+        }
+        let Ok(raw) = CStr::from_ptr(channels_response_json).to_str() else {
+            return std::ptr::null_mut();
+        };
+        let Ok(payload) = serde_json::from_str::<ChannelsResponse>(raw) else {
+            return std::ptr::null_mut();
+        };
+        let tree = build_channel_tree(&payload.channels);
+        into_raw_json(&tree)
+    }
+
+    /// Frees a string previously returned by a `mumbo_core_*` function.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be either null or a pointer returned by a `mumbo_core_*`
+    /// allocating function, and must not be freed more than once.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_free_string(ptr: *mut c_char) {
+        if !ptr.is_null() {
+            drop(CString::from_raw(ptr));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_channel(id: &str, parent_id: Option<&str>, name: &str, position: i32) -> Channel {
+        Channel {
+            id: id.to_string(),
+            parent_id: parent_id.map(str::to_string),
+            name: name.to_string(),
+            description: String::new(),
+            position,
+            max_users: 0,
+            room_name: format!("mumbo-{id}"),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn deserializes_control_plane_dtos() {
+        let server_json = r#"{
+            "name": "Mumbo",
+            "version": "0.1.0",
+            "protocol_version": "1",
+            "livekit_url": "ws://localhost:7880",
+            "root_channel_id": "root",
+            "channel_count": 2
+        }"#;
+        let info: ServerInfo = serde_json::from_str(server_json).expect("valid ServerInfo");
+        assert_eq!(info.root_channel_id, "root");
+        assert_eq!(info.channel_count, 2);
+
+        let token_json = r#"{
+            "url": "ws://localhost:7880",
+            "token": "jwt-token",
+            "channel_id": "root",
+            "room_name": "mumbo-root",
+            "identity": "alice",
+            "display_name": "Alice",
+            "expires_at": "2026-12-25T00:00:00Z"
+        }"#;
+        let token: JoinTokenResponse =
+            serde_json::from_str(token_json).expect("valid JoinTokenResponse");
+        assert_eq!(token.room_name, "mumbo-root");
+        assert_eq!(token.identity, "alice");
+    }
+
+    #[test]
+    fn builds_and_flattens_sorted_channel_tree() {
+        let channels = vec![
+            sample_channel("music", Some("root"), "Music", 2),
+            sample_channel("general", Some("root"), "General", 1),
+            sample_channel("lofi", Some("music"), "Lo-Fi", 0),
+            sample_channel("root", None, "Root", 0),
+            sample_channel("orphan", Some("missing"), "Orphan", 1),
+        ];
+
+        let tree = build_channel_tree(&channels);
+        let top_ids: Vec<&str> = tree.iter().map(|n| n.channel.id.as_str()).collect();
+        assert_eq!(top_ids, vec!["root", "orphan"]);
+
+        let root_children: Vec<&str> = tree[0]
+            .children
+            .iter()
+            .map(|n| n.channel.id.as_str())
+            .collect();
+        assert_eq!(root_children, vec!["general", "music"]);
+        assert_eq!(tree[0].children[1].children[0].channel.id, "lofi");
+
+        let flat = flatten_channel_tree(&tree);
+        let flat_pairs: Vec<(&str, usize)> = flat
+            .iter()
+            .map(|e| (e.channel.id.as_str(), e.depth))
+            .collect();
+        assert_eq!(
+            flat_pairs,
+            vec![
+                ("root", 0),
+                ("general", 1),
+                ("music", 1),
+                ("lofi", 2),
+                ("orphan", 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn ffi_channel_tree_roundtrip_and_null_safety() {
+        let payload = ChannelsResponse {
+            channels: vec![
+                sample_channel("root", None, "Root", 0),
+                sample_channel("general", Some("root"), "General", 1),
+            ],
+        };
+        let input = CString::new(serde_json::to_string(&payload).unwrap()).unwrap();
+
+        unsafe {
+            assert!(ffi::mumbo_core_build_channel_tree_json(std::ptr::null()).is_null());
+
+            let out_ptr = ffi::mumbo_core_build_channel_tree_json(input.as_ptr());
+            assert!(!out_ptr.is_null());
+            let out_str = CStr::from_ptr(out_ptr).to_str().unwrap().to_owned();
+            ffi::mumbo_core_free_string(out_ptr);
+
+            let parsed: Vec<ChannelNode> = serde_json::from_str(&out_str).unwrap();
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].channel.id, "root");
+            assert_eq!(parsed[0].children[0].channel.id, "general");
+
+            let version = CStr::from_ptr(ffi::mumbo_core_version()).to_str().unwrap();
+            assert_eq!(version, "0.1.0");
+        }
+    }
+}

@@ -1,0 +1,284 @@
+import Foundation
+
+// MARK: - Control Plane DTOs (aligned with protocol/openapi.yaml)
+
+public struct HealthResponse: Codable, Equatable, Sendable {
+    public let status: String
+
+    public init(status: String) {
+        self.status = status
+    }
+}
+
+public struct MumboServerInfo: Codable, Equatable, Sendable {
+    public let name: String
+    public let version: String
+    public let protocolVersion: String
+    public let livekitURL: String
+    public let rootChannelID: String
+    public let channelCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case version
+        case protocolVersion = "protocol_version"
+        case livekitURL = "livekit_url"
+        case rootChannelID = "root_channel_id"
+        case channelCount = "channel_count"
+    }
+
+    public init(
+        name: String,
+        version: String,
+        protocolVersion: String,
+        livekitURL: String,
+        rootChannelID: String,
+        channelCount: Int
+    ) {
+        self.name = name
+        self.version = version
+        self.protocolVersion = protocolVersion
+        self.livekitURL = livekitURL
+        self.rootChannelID = rootChannelID
+        self.channelCount = channelCount
+    }
+}
+
+public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let parentID: String?
+    public let name: String
+    public let description: String
+    public let position: Int
+    public let maxUsers: Int
+    public let roomName: String
+    public let createdAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case parentID = "parent_id"
+        case name
+        case description
+        case position
+        case maxUsers = "max_users"
+        case roomName = "room_name"
+        case createdAt = "created_at"
+    }
+
+    public init(
+        id: String,
+        parentID: String?,
+        name: String,
+        description: String = "",
+        position: Int = 0,
+        maxUsers: Int = 0,
+        roomName: String,
+        createdAt: String
+    ) {
+        self.id = id
+        self.parentID = parentID
+        self.name = name
+        self.description = description
+        self.position = position
+        self.maxUsers = maxUsers
+        self.roomName = roomName
+        self.createdAt = createdAt
+    }
+}
+
+public struct ChannelsResponse: Codable, Equatable, Sendable {
+    public let channels: [MumboChannel]
+
+    public init(channels: [MumboChannel]) {
+        self.channels = channels
+    }
+}
+
+public struct CreateChannelRequest: Codable, Equatable, Sendable {
+    public let parentID: String
+    public let name: String
+    public let description: String
+    public let position: Int
+    public let maxUsers: Int
+
+    enum CodingKeys: String, CodingKey {
+        case parentID = "parent_id"
+        case name
+        case description
+        case position
+        case maxUsers = "max_users"
+    }
+
+    public init(
+        parentID: String = "root",
+        name: String,
+        description: String = "",
+        position: Int = 0,
+        maxUsers: Int = 0
+    ) {
+        self.parentID = parentID
+        self.name = name
+        self.description = description
+        self.position = position
+        self.maxUsers = maxUsers
+    }
+}
+
+public struct JoinTokenRequest: Codable, Equatable, Sendable {
+    public let identity: String
+    public let displayName: String
+    public let metadata: String
+
+    enum CodingKeys: String, CodingKey {
+        case identity
+        case displayName = "display_name"
+        case metadata
+    }
+
+    public init(
+        identity: String,
+        displayName: String = "",
+        metadata: String = ""
+    ) {
+        self.identity = identity
+        self.displayName = displayName
+        self.metadata = metadata
+    }
+}
+
+public struct JoinTokenResponse: Codable, Equatable, Sendable {
+    public let url: String
+    public let token: String
+    public let channelID: String
+    public let roomName: String
+    public let identity: String
+    public let displayName: String
+    public let expiresAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case url
+        case token
+        case channelID = "channel_id"
+        case roomName = "room_name"
+        case identity
+        case displayName = "display_name"
+        case expiresAt = "expires_at"
+    }
+
+    public init(
+        url: String,
+        token: String,
+        channelID: String,
+        roomName: String,
+        identity: String,
+        displayName: String,
+        expiresAt: String
+    ) {
+        self.url = url
+        self.token = token
+        self.channelID = channelID
+        self.roomName = roomName
+        self.identity = identity
+        self.displayName = displayName
+        self.expiresAt = expiresAt
+    }
+}
+
+public struct MumboAPIErrorEnvelope: Codable, Equatable, Sendable {
+    public struct Detail: Codable, Equatable, Sendable {
+        public let code: String
+        public let message: String
+
+        public init(code: String, message: String) {
+            self.code = code
+            self.message = message
+        }
+    }
+
+    public let error: Detail
+
+    public init(error: Detail) {
+        self.error = error
+    }
+}
+
+// MARK: - Channel Tree & Participant Models
+
+public struct MumboChannelNode: Identifiable, Equatable, Sendable {
+    public var id: String { channel.id }
+    public let channel: MumboChannel
+    public let children: [MumboChannelNode]
+
+    public init(channel: MumboChannel, children: [MumboChannelNode] = []) {
+        self.channel = channel
+        self.children = children
+    }
+
+    /// Builds a deterministic hierarchical tree sorted by `(position, name)`.
+    /// Channels whose `parentID` is nil or missing from `channels` become top-level roots.
+    public static func buildTree(from channels: [MumboChannel]) -> [MumboChannelNode] {
+        let knownIDs = Set(channels.map(\.id))
+        var grouped: [String?: [MumboChannel]] = [:]
+
+        for channel in channels {
+            let parentKey: String? = {
+                guard let parentID = channel.parentID, knownIDs.contains(parentID) else {
+                    return nil
+                }
+                return parentID
+            }()
+            grouped[parentKey, default: []].append(channel)
+        }
+
+        func makeChildren(of parentID: String?) -> [MumboChannelNode] {
+            let items = (grouped[parentID] ?? []).sorted { lhs, rhs in
+                if lhs.position != rhs.position {
+                    return lhs.position < rhs.position
+                }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+            return items.map { channel in
+                MumboChannelNode(channel: channel, children: makeChildren(of: channel.id))
+            }
+        }
+
+        return makeChildren(of: nil)
+    }
+
+    /// Flattens the tree into `(channel, depth)` pairs for list/outline rendering.
+    public static func flatten(_ nodes: [MumboChannelNode], depth: Int = 0) -> [(channel: MumboChannel, depth: Int)] {
+        nodes.flatMap { node in
+            [(node.channel, depth)] + flatten(node.children, depth: depth + 1)
+        }
+    }
+}
+
+public enum MumboTalkingState: Equatable, Sendable {
+    case passive
+    case talking
+}
+
+public struct MumboParticipant: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let displayName: String
+    public let channelID: String
+    public var isMuted: Bool
+    public var isDeafened: Bool
+    public var talkingState: MumboTalkingState
+
+    public init(
+        id: String,
+        displayName: String,
+        channelID: String,
+        isMuted: Bool = false,
+        isDeafened: Bool = false,
+        talkingState: MumboTalkingState = .passive
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.channelID = channelID
+        self.isMuted = isMuted
+        self.isDeafened = isDeafened
+        self.talkingState = talkingState
+    }
+}

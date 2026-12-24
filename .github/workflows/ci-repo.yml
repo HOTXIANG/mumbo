@@ -1,0 +1,96 @@
+name: CI Repo
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: Repo Hygiene & YAML Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check required documentation and files
+        run: |
+          required=(
+            LICENSE
+            README.md
+            CONTRIBUTING.md
+            AGENTS.md
+            CODE_OF_CONDUCT.md
+            SECURITY.md
+            .editorconfig
+            .gitignore
+            Makefile
+            docs/ARCHITECTURE.md
+            docs/ROADMAP.md
+            docs/LOCAL_DEV.md
+            docs/adr/0001-livekit-backend.md
+            docs/adr/0002-native-client-sdks.md
+            docs/architecture/neomumble-ui-migration.md
+            protocol/openapi.yaml
+            deploy/livekit.dev.yaml
+            deploy/docker-compose.dev.yml
+            scripts/dev-livekit.sh
+          )
+          missing=0
+          for f in "${required[@]}"; do
+            if [[ ! -f "$f" ]]; then
+              echo "::error::Missing required file: $f"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Validate YAML files
+        run: |
+          python3 - <<'PY'
+          import glob, sys
+          try:
+              import yaml
+          except ModuleNotFoundError:
+              import subprocess
+              cmd = [
+                  "ruby", "-ryaml", "-e",
+                  'files = Dir[".github/**/*.yml",".github/**/*.yaml","deploy/*.yml","deploy/*.yaml","protocol/*.yml","protocol/*.yaml"].sort; '
+                  'abort("No YAML files found") if files.empty?; '
+                  'files.each { |f| YAML.load_file(f); puts "OK: #{f}" }'
+              ]
+              sys.exit(subprocess.call(cmd))
+          files = sorted(set(
+              glob.glob(".github/**/*.yml", recursive=True)
+              + glob.glob(".github/**/*.yaml", recursive=True)
+              + glob.glob("deploy/*.yml")
+              + glob.glob("deploy/*.yaml")
+              + glob.glob("protocol/*.yml")
+              + glob.glob("protocol/*.yaml")
+          ))
+          if not files:
+              sys.exit("No YAML files found")
+          for path in files:
+              with open(path, "r", encoding="utf-8") as fh:
+                  yaml.safe_load(fh)
+              print(f"OK: {path}")
+          PY
+
+      - name: Validate shell scripts
+        run: |
+          test -x scripts/dev-livekit.sh
+          bash -n scripts/dev-livekit.sh
+
+      - name: Check for forbidden tracked files
+        run: |
+          bad=$(git ls-files | grep -E '(^|/)\.DS_Store$|(^|/)\.env(\.[^e]|$)' || true)
+          if [[ -n "$bad" ]]; then
+            echo "::error::Forbidden files tracked in git:"
+            echo "$bad"
+            exit 1
+          fi

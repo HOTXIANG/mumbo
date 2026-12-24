@@ -1,0 +1,61 @@
+name: CI Android
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "clients/android/**"
+      - ".github/workflows/ci-android.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "clients/android/**"
+      - ".github/workflows/ci-android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    name: Android Build / Scaffold Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check for Gradle wrapper
+        id: gradle
+        run: |
+          if [[ -f clients/android/gradlew ]]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup JDK 17
+        if: steps.gradle.outputs.exists == 'true'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Run Gradle check
+        if: steps.gradle.outputs.exists == 'true'
+        working-directory: clients/android
+        run: |
+          chmod +x gradlew
+          ./gradlew check --no-daemon
+
+      - name: Validate Android scaffold structure
+        if: steps.gradle.outputs.exists != 'true'
+        working-directory: clients/android
+        run: |
+          echo "clients/android/gradlew not yet initialized; validating scaffold layout."
+          test -f README.md
+          test -f ARCHITECTURE.md
+          test -d app
+          test -d core-network
+          test -d core-voice
+          test -d feature-channels
+          echo "Android scaffold structure OK."

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability Report
+    url: https://github.com/HOTXIANG/mumbo/security/advisories/new
+    about: Please report security vulnerabilities privately rather than in public issues.
+  - name: Architecture & Local Dev Docs
+    url: https://github.com/HOTXIANG/mumbo/blob/main/docs/LOCAL_DEV.md
+    about: Check setup steps and architecture docs before opening a question issue.

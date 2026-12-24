@@ -1,0 +1,92 @@
+# Mumbo Architecture
+
+Mumbo separates **voice platform semantics** (Go Control Plane in `server/`) from **real-time WebRTC media routing** (LiveKit SFU, forked at `HOTXIANG/livekit`), consumed by **native-first clients** across desktop, mobile, and optional web.
+
+---
+
+## 1. Control Plane vs. Media Plane Responsibilities
+
+| Responsibility | Mumbo Control Plane (`server/`) | LiveKit SFU (`HOTXIANG/livekit`) |
+| --- | --- | --- |
+| Hierarchical channel tree | Source of truth (parent/child relationships, ordering, metadata) | Flat rooms only |
+| User identity & authentication | Account/session auth, server password/ACL evaluation | Verifies signed JWT Access Tokens |
+| Permissions / ACLs | Inherited channel ACLs, mute/deafen/move/manage rights | Enforces `VideoGrant` claims minted in JWT |
+| Token minting | Issues short-lived LiveKit JWTs scoped per channel room | Validates JWT signature using shared API key/secret |
+| Presence & room lifecycle | Receives signed webhooks; reconciles member counts & active rooms | Emits `participant_joined`, `participant_left`, `room_started`, `room_finished` webhooks |
+| Media transport | None | Opus audio, WebRTC ICE/STUN/TURN, adaptive bitrate, DTX, congestion control |
+| Persistence (planned M1+) | Channels, ACLs, server config, audit logs | Ephemeral room state (optional Redis 7 for multi-node HA) |
+
+This split keeps `HOTXIANG/livekit` close to upstream `livekit/livekit` while allowing Mumbo to evolve rich voice-community features independently.
+
+---
+
+## 2. Hierarchical Channel Tree → LiveKit Rooms
+
+LiveKit rooms are flat identifiers. Mumbo maintains an explicit tree of channels in `server/internal/channel` (and mirrors it in `clients/apple/Sources/MumboCore` and `core/crates/mumbo-core`):
+
+- Every server starts with a root channel (`id: "root"`).
+- Each channel carries `id`, `parent_id`, `name`, `description`, `position`, `max_users`, `room_name`, and `created_at` (matching `protocol/openapi.yaml`).
+- Deleting a channel rejects deleting `"root"` (`400 Bad Request`), returns `404 Not Found` if missing, and rejects deleting channels that still have children (`409 Conflict`).
+- Sub-channel browsing shows the full tree without joining every WebRTC room; audio media connects only to the single active channel room at a time (future whisper/channel-link features will use targeted subscriptions or LiveKit server APIs).
+
+---
+
+## 3. ACL & Permissions Model
+
+Planned M1+ ACLs follow an ordered, inheritable rule model inspired by traditional hierarchical voice servers:
+
+- Rules evaluate from `root` down to the target channel, with explicit deny/allow overrides per user or group.
+- Core permissions: `traverse`, `enter`, `speak`, `whisper`, `mute_deafen`, `move`, `make_channel`, `write_acl`.
+- Enforcement is dual-layered:
+  1. **Control Plane**: checks ACLs before mutating channels (`POST`/`DELETE /api/v1/channels`) or issuing join tokens (`POST /api/v1/channels/{id}/token`).
+  2. **Media Plane (JWT Grants)**: translates effective permissions into LiveKit `VideoGrant` fields (`RoomJoin`, `Room`, `CanPublish`, `CanSubscribe`, `CanPublishData`, `RoomAdmin`).
+
+---
+
+## 4. JWT Token Issuance & Connection Flow
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as Native Client
+  participant S as Mumbo Server (Go)
+  participant L as LiveKit SFU
+
+  C->>S: GET /api/v1/server
+  S-->>C: Server metadata & LiveKit URL
+  C->>S: GET /api/v1/channels
+  S-->>C: Hierarchical channel list (id, parent_id, room_name)
+  C->>S: POST /api/v1/channels/{id}/token (identity, display_name)
+  S->>S: Validate channel & ACL permissions
+  S->>S: Mint LiveKit JWT (NewAccessToken + VideoGrant)
+  S-->>C: { url, token, channel_id, room_name, identity, display_name, expires_at }
+  C->>L: Connect WebRTC with JWT
+  L-->>S: POST /api/v1/webhooks/livekit (signed)
+  S->>S: Verify signature & update presence state
+```
+
+All API contracts are specified in [`../protocol/openapi.yaml`](../protocol/openapi.yaml).
+
+---
+
+## 5. DAW-Style Audio Rack Preservation Plan
+
+NeoMumble's signature DAW-style audio plugin mixer (AUv3 / Audio Unit insert chains, live meters, EQ/compressor/gate presets) is a core differentiator we preserve during the migration to LiveKit:
+
+- **Apple (`clients/apple`)**: Keep the SwiftUI rack UI and preset management decoupled from MumbleKit MRC. Attach the DSP insert chain to the audio capture/render tap feeding the LiveKit Swift SDK custom audio track (or `AudioEngineObserver` / AVAudioEngine hook).
+- **Desktop (`core/` + `clients/windows` + `clients/linux`)**: Model rack chain state (slot ordering, bypass flags, parameter snapshots) in shared Rust types inside `core/mumbo-core`, while platform audio hosts integrate native plugin formats (VST3/CLAP on Windows/Linux, AU on macOS/iOS).
+- **Fallback Safety**: Always expose a clean bypass mode so voice communication remains reliable even if a third-party plugin fails to load or exceeds real-time CPU budgets.
+
+See [`architecture/neomumble-ui-migration.md`](architecture/neomumble-ui-migration.md) for the module-by-module SwiftUI migration map.
+
+---
+
+## 6. Native Client Matrix
+
+| Platform | Directory | UI Stack | Media SDK | Shared Logic |
+| --- | --- | --- | --- | --- |
+| iOS 17+ / macOS 14+ | `clients/apple/` | SwiftUI | LiveKit Swift SDK (`VoiceTransport` boundary) | `MumboCore` Swift package |
+| Android | `clients/android/` | Kotlin + Jetpack Compose | LiveKit Android SDK | Android module / shared OpenAPI models |
+| Windows | `clients/windows/` | C# WinUI 3 | Rust FFI (`core/mumbo-core`) + LiveKit | `core/mumbo-core` |
+| Linux | `clients/linux/` | Rust + GTK4 / libadwaita | LiveKit Rust SDK | `core/mumbo-core` |
+| Web (optional) | `clients/web/` | TypeScript | LiveKit JS SDK | Generated/typed OpenAPI client |

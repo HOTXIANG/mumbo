@@ -1,0 +1,148 @@
+package channel
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func TestStoreInitializesRoot(t *testing.T) {
+	store := NewStore()
+	if store.Count() != 1 {
+		t.Fatalf("expected 1 channel, got %d", store.Count())
+	}
+	root, err := store.Get(RootChannelID)
+	if err != nil {
+		t.Fatalf("Get(root): %v", err)
+	}
+	if root.ParentID != nil {
+		t.Fatalf("expected root ParentID to be nil, got %v", *root.ParentID)
+	}
+	if root.RoomName() != "mumbo-root" {
+		t.Fatalf("expected RoomName mumbo-root, got %q", root.RoomName())
+	}
+}
+
+func TestStoreCreateListOrderAndDelete(t *testing.T) {
+	store := NewStore()
+
+	lobby, err := store.Create(CreateRequest{
+		Name:        "Lobby",
+		Description: "Welcome room",
+		Position:    2,
+	})
+	if err != nil {
+		t.Fatalf("Create lobby: %v", err)
+	}
+	if lobby.ParentID == nil || *lobby.ParentID != RootChannelID {
+		t.Fatalf("expected default parent root, got %+v", lobby.ParentID)
+	}
+	if !strings.HasPrefix(lobby.RoomName(), DefaultRoomPrefix) {
+		t.Fatalf("expected room prefix %q, got %q", DefaultRoomPrefix, lobby.RoomName())
+	}
+
+	general, err := store.Create(CreateRequest{
+		ParentID: RootChannelID,
+		Name:     "General",
+		Position: 1,
+		MaxUsers: 32,
+	})
+	if err != nil {
+		t.Fatalf("Create general: %v", err)
+	}
+
+	sub, err := store.Create(CreateRequest{
+		ParentID: general.ID,
+		Name:     "Squad 1",
+		Position: 0,
+	})
+	if err != nil {
+		t.Fatalf("Create sub: %v", err)
+	}
+
+	list := store.List()
+	if len(list) != 4 {
+		t.Fatalf("expected 4 channels, got %d", len(list))
+	}
+	gotOrder := []string{list[0].ID, list[1].ID, list[2].ID, list[3].ID}
+	wantOrder := []string{RootChannelID, general.ID, sub.ID, lobby.ID}
+	for i := range wantOrder {
+		if gotOrder[i] != wantOrder[i] {
+			t.Fatalf("order[%d]: want %q, got %q (full: %v)", i, wantOrder[i], gotOrder[i], gotOrder)
+		}
+	}
+
+	if err := store.Delete(RootChannelID); !errors.Is(err, ErrRootProtected) {
+		t.Fatalf("expected ErrRootProtected, got %v", err)
+	}
+	if err := store.Delete(general.ID); !errors.Is(err, ErrHasChildren) {
+		t.Fatalf("expected ErrHasChildren, got %v", err)
+	}
+	if err := store.Delete("missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	if err := store.Delete(sub.ID); err != nil {
+		t.Fatalf("Delete sub: %v", err)
+	}
+	if err := store.Delete(general.ID); err != nil {
+		t.Fatalf("Delete general: %v", err)
+	}
+	if store.Count() != 2 {
+		t.Fatalf("expected 2 channels left, got %d", store.Count())
+	}
+}
+
+func TestStoreValidationAndDuplicates(t *testing.T) {
+	store := NewStore()
+
+	if _, err := store.Create(CreateRequest{Name: "   "}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for blank name, got %v", err)
+	}
+	if _, err := store.Create(CreateRequest{Name: "Test", ParentID: "nope"}); !errors.Is(err, ErrParentNotFound) {
+		t.Fatalf("expected ErrParentNotFound, got %v", err)
+	}
+	if _, err := store.Create(CreateRequest{Name: "Test", Position: -1}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for negative position, got %v", err)
+	}
+	if _, err := store.Create(CreateRequest{Name: "Test", MaxUsers: -1}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for negative max_users, got %v", err)
+	}
+	if _, err := store.Create(CreateRequest{Name: "Alpha"}); err != nil {
+		t.Fatalf("Create Alpha: %v", err)
+	}
+	if _, err := store.Create(CreateRequest{Name: "alpha"}); !errors.Is(err, ErrDuplicateName) {
+		t.Fatalf("expected ErrDuplicateName, got %v", err)
+	}
+}
+
+func TestStoreConcurrentAccess(t *testing.T) {
+	store := NewStore()
+	const workers = 16
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := range workers {
+		go func(idx int) {
+			defer wg.Done()
+			ch, err := store.Create(CreateRequest{
+				Name:     fmt.Sprintf("Room %d", idx),
+				Position: idx,
+			})
+			if err != nil {
+				t.Errorf("Create(%d): %v", idx, err)
+				return
+			}
+			_ = store.List()
+			if _, err := store.Get(ch.ID); err != nil {
+				t.Errorf("Get(%s): %v", ch.ID, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if got := store.Count(); got != workers+1 {
+		t.Fatalf("expected %d channels, got %d", workers+1, got)
+	}
+}

@@ -1,0 +1,46 @@
+name: mumbo-dev
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: mumbo-redis
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  livekit:
+    image: livekit/livekit-server:latest
+    container_name: mumbo-livekit
+    command: ["--config", "/etc/livekit.yaml", "--bind", "0.0.0.0"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - "7880:7880"
+      - "7881:7881"
+      - "50000-50100:50000-50100/udp"
+    volumes:
+      - ./livekit.dev.yaml:/etc/livekit.yaml:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  mumbo-server:
+    profiles: ["server"]
+    build:
+      context: ../server
+      dockerfile: Dockerfile
+    container_name: mumbo-server
+    depends_on:
+      - livekit
+    environment:
+      MUMBO_LISTEN_ADDR: ":8080"
+      LIVEKIT_URL: "ws://livekit:7880"
+      LIVEKIT_API_KEY: "devkey"
+      LIVEKIT_API_SECRET: "secret"
+    ports:
+      - "127.0.0.1:8080:8080"

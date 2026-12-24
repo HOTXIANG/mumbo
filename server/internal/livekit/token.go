@@ -1,0 +1,161 @@
+package livekit
+
+import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/livekit/protocol/auth"
+)
+
+var (
+	// ErrInvalidCredentials indicates empty API key or secret.
+	ErrInvalidCredentials = errors.New("livekit API key and secret are required")
+	// ErrInvalidTokenRequest indicates missing identity or room name.
+	ErrInvalidTokenRequest = errors.New("identity and room name are required")
+	// ErrInvalidWebhookAuth indicates a missing or invalid webhook Authorization JWT.
+	ErrInvalidWebhookAuth = errors.New("invalid webhook authorization token")
+	// ErrBodyHashMismatch indicates the webhook payload digest does not match the JWT claim.
+	ErrBodyHashMismatch = errors.New("webhook body hash mismatch")
+)
+
+// TokenRequest describes a LiveKit room join token request.
+type TokenRequest struct {
+	Identity    string
+	DisplayName string
+	RoomName    string
+	Metadata    string
+}
+
+// TokenResult holds the minted LiveKit JWT and associated metadata.
+type TokenResult struct {
+	Token       string
+	Identity    string
+	DisplayName string
+	RoomName    string
+	ExpiresAt   time.Time
+}
+
+// TokenMinter mints LiveKit room join tokens.
+type TokenMinter interface {
+	MintJoinToken(req TokenRequest) (TokenResult, error)
+}
+
+// WebhookVerifier validates inbound LiveKit webhook signatures.
+type WebhookVerifier interface {
+	Verify(authHeader string, body []byte) error
+}
+
+// Minter mints and verifies LiveKit JWTs using a static API key/secret pair.
+type Minter struct {
+	apiKey    string
+	apiSecret string
+	ttl       time.Duration
+	now       func() time.Time
+}
+
+// NewMinter constructs a Minter with the provided LiveKit credentials and token TTL.
+func NewMinter(apiKey, apiSecret string, ttl time.Duration) (*Minter, error) {
+	apiKey = strings.TrimSpace(apiKey)
+	apiSecret = strings.TrimSpace(apiSecret)
+	if apiKey == "" || apiSecret == "" {
+		return nil, ErrInvalidCredentials
+	}
+	if ttl <= 0 {
+		ttl = 2 * time.Hour
+	}
+	return &Minter{
+		apiKey:    apiKey,
+		apiSecret: apiSecret,
+		ttl:       ttl,
+		now:       time.Now,
+	}, nil
+}
+
+// MintJoinToken creates a signed LiveKit AccessToken JWT granting join/publish/subscribe
+// access to the requested room.
+func (m *Minter) MintJoinToken(req TokenRequest) (TokenResult, error) {
+	identity := strings.TrimSpace(req.Identity)
+	roomName := strings.TrimSpace(req.RoomName)
+	if identity == "" || roomName == "" {
+		return TokenResult{}, ErrInvalidTokenRequest
+	}
+
+	displayName := strings.TrimSpace(req.DisplayName)
+	if displayName == "" {
+		displayName = identity
+	}
+
+	canPublish := true
+	canSubscribe := true
+	canPublishData := true
+
+	grant := &auth.VideoGrant{
+		RoomJoin:       true,
+		Room:           roomName,
+		CanPublish:     &canPublish,
+		CanSubscribe:   &canSubscribe,
+		CanPublishData: &canPublishData,
+	}
+
+	at := auth.NewAccessToken(m.apiKey, m.apiSecret).
+		SetIdentity(identity).
+		SetName(displayName).
+		SetMetadata(req.Metadata).
+		SetValidFor(m.ttl).
+		SetVideoGrant(grant)
+
+	token, err := at.ToJWT()
+	if err != nil {
+		return TokenResult{}, fmt.Errorf("sign livekit join token: %w", err)
+	}
+
+	return TokenResult{
+		Token:       token,
+		Identity:    identity,
+		DisplayName: displayName,
+		RoomName:    roomName,
+		ExpiresAt:   m.now().UTC().Add(m.ttl),
+	}, nil
+}
+
+// Verify checks a LiveKit webhook Authorization header JWT against the configured
+// API key and secret, and validates the optional SHA-256 request body hash claim.
+func (m *Minter) Verify(authHeader string, body []byte) error {
+	raw := strings.TrimSpace(authHeader)
+	if raw == "" {
+		return ErrInvalidWebhookAuth
+	}
+	if strings.HasPrefix(strings.ToLower(raw), "bearer ") {
+		raw = strings.TrimSpace(raw[len("bearer "):])
+	}
+	if raw == "" {
+		return ErrInvalidWebhookAuth
+	}
+
+	verifier, err := auth.ParseAPIToken(raw)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidWebhookAuth, err)
+	}
+	if verifier.APIKey() != m.apiKey {
+		return fmt.Errorf("%w: unexpected api key", ErrInvalidWebhookAuth)
+	}
+
+	_, claims, err := verifier.Verify(m.apiSecret)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidWebhookAuth, err)
+	}
+
+	if claims != nil && claims.Sha256 != "" {
+		sum := sha256.Sum256(body)
+		encoded := base64.StdEncoding.EncodeToString(sum[:])
+		if subtle.ConstantTimeCompare([]byte(encoded), []byte(claims.Sha256)) != 1 {
+			return ErrBodyHashMismatch
+		}
+	}
+	return nil
+}
