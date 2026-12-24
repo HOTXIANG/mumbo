@@ -21,3 +21,27 @@ jobs:
       - name: Run swift test
         working-directory: clients/apple
         run: swift test
+
+  ios-simulator-build:
+    name: iOS 17+ Simulator Build
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Xcode and iOS Simulator SDK info
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Build MumboCore (iOS Simulator)
+        working-directory: clients/apple
+        run: xcodebuild build -scheme MumboCore -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+
+      - name: Build MumboUI (iOS Simulator)
+        working-directory: clients/apple
+        run: xcodebuild build -scheme MumboUI -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+
+      - name: Build MumboLiveKit (iOS Simulator)
+        working-directory: clients/apple
+        run: xcodebuild build -scheme MumboLiveKit -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
