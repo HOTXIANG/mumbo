@@ -120,7 +120,7 @@ public struct AudioSettingsView: View {
                     if store.transmitMode == .ptt {
                         Toggle("Show Floating PTT Button", isOn: $store.showPTTButton)
                         #if os(macOS)
-                        Text("Hold Spacebar to transmit when connected to a voice channel.")
+                        Text("Hold the configured PTT hotkey while Mumbo is focused (in-app only) to transmit when connected to a voice channel.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         #endif
