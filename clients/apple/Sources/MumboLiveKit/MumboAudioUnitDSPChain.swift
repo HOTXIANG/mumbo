@@ -576,12 +576,14 @@ public final class MumboAudioUnitDSPChain: @unchecked Sendable {
     }
 
     /// Processes a read-only copy of `input` into internal monitor scratch buffers (used by `sidetone`
-    /// so local monitor plugins update metering without ever mutating the uplink capture buffer).
+    /// so local monitor plugins update metering and optionally feed `monitorRingBuffer` without ever
+    /// mutating the uplink capture buffer).
     public func processToMonitorScratch(
         channels channelPointers: UnsafePointer<UnsafeMutablePointer<Float>>,
         channelCount incomingChannels: Int,
         frameCount: Int,
-        sendGain: Float = 1.0
+        sendGain: Float = 1.0,
+        monitorRingBuffer: MumboLockFreePCMRingBuffer? = nil
     ) {
         guard incomingChannels > 0, frameCount > 0 else { return }
         guard MumboLockFreeAtomics.compareAndSwapInt32(old: 0, new: 1, at: scratch.inUseFlag) else {
@@ -596,42 +598,60 @@ public final class MumboAudioUnitDSPChain: @unchecked Sendable {
         snapshotSlot.withCurrentSnapshot { snapshot in
             guard let snapshot else { return }
             let processChannels = max(1, min(MumboAudioDSPHelpers.maxSupportedChannels, snapshot.configuredChannels))
-            let chunkFrames = min(scratch.capacityFrames, frameCount)
+            var offset = 0
+            var overallPeak: Float = 0.0
+            var weightedSumSquares: Double = 0.0
+            var lastActiveCount = 0
 
-            MumboAudioDSPHelpers.normalizeNonInterleaved(
-                source: channelPointers,
-                sourceChannels: safeIncomingChannels,
-                destination: scratch.dryChannelPtrs,
-                destinationChannels: processChannels,
-                frameOffset: 0,
-                frameCount: chunkFrames
-            )
+            while offset < frameCount {
+                let chunkFrames = min(scratch.capacityFrames, frameCount - offset)
+                MumboAudioDSPHelpers.normalizeNonInterleaved(
+                    source: channelPointers,
+                    sourceChannels: safeIncomingChannels,
+                    destination: scratch.dryChannelPtrs,
+                    destinationChannels: processChannels,
+                    frameOffset: offset,
+                    frameCount: chunkFrames
+                )
 
-            if abs(safeGain - 1.0) > 0.0001 {
-                for ch in 0..<processChannels {
-                    let buf = scratch.dryChannelPtrs[ch]
-                    for i in 0..<chunkFrames {
-                        buf[i] = MumboAudioDSPHelpers.sanitizeUnitSample(buf[i] * safeGain)
+                if abs(safeGain - 1.0) > 0.0001 {
+                    for ch in 0..<processChannels {
+                        let buf = scratch.dryChannelPtrs[ch]
+                        for i in 0..<chunkFrames {
+                            buf[i] = MumboAudioDSPHelpers.sanitizeUnitSample(buf[i] * safeGain)
+                        }
                     }
                 }
+
+                if snapshot.hasActiveCandidate {
+                    lastActiveCount = runSlots(snapshot: snapshot, channels: processChannels, frames: chunkFrames)
+                }
+
+                monitorRingBuffer?.writeNonInterleaved(
+                    channels: scratch.dryChannelPtrs,
+                    channelCount: processChannels,
+                    frameCount: chunkFrames
+                )
+
+                let levels = MumboAudioDSPHelpers.computeLevelsNonInterleaved(
+                    from: scratch.dryChannelPtrs,
+                    channelCount: processChannels,
+                    frameOffset: 0,
+                    frameCount: chunkFrames,
+                    scale: 1.0
+                )
+                if levels.peak > overallPeak { overallPeak = levels.peak }
+                let chunkSamples = Double(max(1, processChannels * chunkFrames))
+                weightedSumSquares += Double(levels.rms * levels.rms) * chunkSamples
+                offset += chunkFrames
             }
 
-            let activeCount = snapshot.hasActiveCandidate
-                ? runSlots(snapshot: snapshot, channels: processChannels, frames: chunkFrames)
-                : 0
-
-            let levels = MumboAudioDSPHelpers.computeLevelsNonInterleaved(
-                from: scratch.dryChannelPtrs,
-                channelCount: processChannels,
-                frameOffset: 0,
-                frameCount: chunkFrames,
-                scale: 1.0
-            )
+            let totalSamples = Double(max(1, processChannels * frameCount))
             meterStorage.updateFromAudioThread(
-                rms: levels.rms,
-                peak: levels.peak,
+                rms: Float((weightedSumSquares / totalSamples).squareRoot()),
+                peak: overallPeak,
                 frameCount: frameCount,
-                activePlugins: activeCount
+                activePlugins: lastActiveCount
             )
         }
     }

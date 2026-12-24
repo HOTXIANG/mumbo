@@ -123,6 +123,8 @@ const (
 	DefaultChannelCreateRateLimitPerMin = 30
 	// DefaultPublicStatsEnabled controls whether GET /api/v1/status exposes active_users.
 	DefaultPublicStatsEnabled = true
+	// DefaultStatusExposeCounts controls whether GET /api/v1/status exposes active_users and max_users.
+	DefaultStatusExposeCounts = true
 	// DefaultServerLoopbackEnabled controls whether private server loopback audio
 	// monitoring sessions (POST /api/v1/loopback/session) are enabled.
 	DefaultServerLoopbackEnabled = true
@@ -226,6 +228,7 @@ type Config struct {
 	MessageRateLimitPerMin          int
 	TreeBroadcastRateLimitPerMin    int
 	PublicStatsEnabled              bool
+	StatusExposeCounts              bool
 	ServerLoopbackEnabled           bool
 	StatusRateLimitPerMin           int
 	PresenceReconcileInterval       time.Duration
@@ -477,6 +480,7 @@ func LoadFromEnv() (Config, error) {
 		MessageRateLimitPerMin:          DefaultMessageRateLimitPerMin,
 		TreeBroadcastRateLimitPerMin:    DefaultTreeBroadcastRateLimitPerMin,
 		PublicStatsEnabled:              DefaultPublicStatsEnabled,
+		StatusExposeCounts:              DefaultStatusExposeCounts,
 		ServerLoopbackEnabled:           DefaultServerLoopbackEnabled,
 		StatusRateLimitPerMin:           DefaultStatusRateLimitPerMin,
 		PresenceReconcileInterval:       DefaultPresenceReconcileInterval,
@@ -751,6 +755,16 @@ func LoadFromEnv() (Config, error) {
 		}
 		cfg.PublicStatsEnabled = enabled
 		sources["MUMBO_PUBLIC_STATS_ENABLED"] = "env"
+	}
+
+	sources["MUMBO_STATUS_EXPOSE_COUNTS"] = "default"
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_STATUS_EXPOSE_COUNTS")); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_STATUS_EXPOSE_COUNTS %q: %w", raw, err)
+		}
+		cfg.StatusExposeCounts = enabled
+		sources["MUMBO_STATUS_EXPOSE_COUNTS"] = "env"
 	}
 
 	sources["MUMBO_SERVER_LOOPBACK_ENABLED"] = "default"

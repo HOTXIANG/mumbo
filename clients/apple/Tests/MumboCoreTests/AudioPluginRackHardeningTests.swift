@@ -490,4 +490,357 @@ final class AudioPluginRackHardeningTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - Issue #302: Pre-Fader Sidechain Ducking, Sidetone Ring Buffer, Categories & Undo
+
+    func testSidechainEnvelopeBusAndDuckerAttenuateOver10dBAndRecoverSmoothly() {
+        let bus = MumboSidechainEnvelopeBus()
+        bus.publishPreFaderRMS(.nan, for: .input)
+        XCTAssertEqual(bus.loadPreFaderRMS(for: .input), 0.0)
+        bus.publishPreFaderRMS(2.5, for: .input)
+        XCTAssertEqual(bus.loadPreFaderRMS(for: .input), 1.0)
+        bus.publishPreFaderRMS(0.5, for: .input)
+        XCTAssertEqual(bus.loadPreFaderRMS(for: .input), 0.5, accuracy: 0.0001)
+
+        let config = MumboSidechainDuckingConfig.default
+        let duckerM1 = MumboSidechainDucker(config: config)
+        let duckerM2 = MumboSidechainDucker(config: config)
+
+        let frames = 480
+        let sampleRate = 48_000
+        var left = [Float](repeating: 16_384.0, count: frames) // Int16-scaled Float32
+        var right = [Float](repeating: -16_384.0, count: frames)
+
+        func runBlock(
+            ducker: MumboSidechainDucker,
+            keyRMS: Float,
+            l: inout [Float],
+            r: inout [Float]
+        ) -> Float {
+            l.withUnsafeMutableBufferPointer { lBuf in
+                r.withUnsafeMutableBufferPointer { rBuf in
+                    var ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                    return ptrs.withUnsafeMutableBufferPointer { p in
+                        ducker.processNonInterleavedInPlace(
+                            channels: p.baseAddress!,
+                            channelCount: 2,
+                            frameCount: frames,
+                            sampleRateHz: sampleRate,
+                            keyRMS: keyRMS
+                        )
+                    }
+                }
+            }
+        }
+
+        // 1. Quiet key -> unity gain (no ducking).
+        let quietGain = runBlock(ducker: duckerM1, keyRMS: 0.0, l: &left, r: &right)
+        XCTAssertEqual(quietGain, 1.0, accuracy: 0.001)
+        XCTAssertEqual(left[0], 16_384.0, accuracy: 0.5)
+
+        // 2. Active mic input (0.5 RMS) -> both masterBus1 and masterBus2 duck > 10 dB.
+        var gain1: Float = 1.0
+        var gain2: Float = 1.0
+        for _ in 0..<5 { // 50 ms
+            left = [Float](repeating: 16_384.0, count: frames)
+            right = [Float](repeating: -16_384.0, count: frames)
+            gain1 = runBlock(ducker: duckerM1, keyRMS: bus.loadPreFaderRMS(for: .input), l: &left, r: &right)
+            bus.publishDuckGain(gain1, for: .masterBus1)
+
+            var left2 = [Float](repeating: 16_384.0, count: frames)
+            var right2 = [Float](repeating: -16_384.0, count: frames)
+            gain2 = runBlock(ducker: duckerM2, keyRMS: bus.loadPreFaderRMS(for: .input), l: &left2, r: &right2)
+            bus.publishDuckGain(gain2, for: .masterBus2)
+        }
+        let attenuationDB1 = MumboSidechainDuckingConfig.gainToDB(gain1)
+        let attenuationDB2 = MumboSidechainDuckingConfig.gainToDB(gain2)
+        XCTAssertLessThan(attenuationDB1, -10.0, "Expected >10 dB ducking on masterBus1, got \(attenuationDB1) dB")
+        XCTAssertLessThan(attenuationDB2, -10.0, "Expected >10 dB ducking on masterBus2, got \(attenuationDB2) dB")
+        XCTAssertEqual(bus.loadDuckGain(for: .masterBus1), gain1, accuracy: 0.0001)
+        XCTAssertEqual(bus.loadDuckGain(for: .masterBus2), gain2, accuracy: 0.0001)
+        // Output amplitude matches duck gain (Int16 scale preserved).
+        XCTAssertEqual(left[frames - 1], 16_384.0 * gain1, accuracy: 2.0)
+
+        // 3. Silence -> recovers smoothly back toward unity with bounded per-block step.
+        var previousGain = gain1
+        var recoveredGain = gain1
+        for _ in 0..<50 { // 500 ms
+            left = [Float](repeating: 16_384.0, count: frames)
+            right = [Float](repeating: -16_384.0, count: frames)
+            recoveredGain = runBlock(ducker: duckerM1, keyRMS: 0.0, l: &left, r: &right)
+            XCTAssertGreaterThanOrEqual(recoveredGain + 0.0001, previousGain)
+            previousGain = recoveredGain
+        }
+        XCTAssertGreaterThan(recoveredGain, 0.99)
+
+        // 4. Disable while ducked -> smoothly releases back to 1.0 instead of hard-jumping.
+        for _ in 0..<5 {
+            left = [Float](repeating: 16_384.0, count: frames)
+            right = [Float](repeating: -16_384.0, count: frames)
+            _ = runBlock(ducker: duckerM1, keyRMS: 0.5, l: &left, r: &right)
+        }
+        duckerM1.setEnabled(false)
+        left = [Float](repeating: 16_384.0, count: frames)
+        right = [Float](repeating: -16_384.0, count: frames)
+        let firstReleaseGain = runBlock(ducker: duckerM1, keyRMS: 0.5, l: &left, r: &right)
+        XCTAssertLessThan(firstReleaseGain, 0.5, "Disabling while ducked must ramp smoothly")
+        for _ in 0..<50 {
+            left = [Float](repeating: 16_384.0, count: frames)
+            right = [Float](repeating: -16_384.0, count: frames)
+            _ = runBlock(ducker: duckerM1, keyRMS: 0.5, l: &left, r: &right)
+        }
+        XCTAssertEqual(duckerM1.currentGain, 1.0, accuracy: 0.001)
+
+        // 5. Non-finite sample sanitization & requestReset().
+        duckerM1.setEnabled(true, sendGain: 1.0)
+        left = [.nan, .infinity, -.infinity, 1_000.0]
+        right = [1_000.0, .nan, 1_000.0, .infinity]
+        left.withUnsafeMutableBufferPointer { lBuf in
+            right.withUnsafeMutableBufferPointer { rBuf in
+                var ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                _ = ptrs.withUnsafeMutableBufferPointer { p in
+                    duckerM1.processNonInterleavedInPlace(
+                        channels: p.baseAddress!,
+                        channelCount: 2,
+                        frameCount: 4,
+                        sampleRateHz: sampleRate,
+                        keyRMS: 0.5
+                    )
+                }
+            }
+        }
+        XCTAssertTrue(left.allSatisfy(\.isFinite))
+        XCTAssertTrue(right.allSatisfy(\.isFinite))
+        duckerM1.requestReset()
+        XCTAssertEqual(duckerM1.currentGain, 1.0)
+    }
+
+    func testInStreamAudioGateSidechainKeySuppression() {
+        let gate = MumboInStreamAudioGate(mode: .vad)
+        XCTAssertFalse(gate.isSidechainKeySuppressed)
+
+        gate.setSelfMuted(true)
+        XCTAssertTrue(gate.isSidechainKeySuppressed)
+        gate.setSelfMuted(false)
+        XCTAssertFalse(gate.isSidechainKeySuppressed)
+
+        gate.setMode(.ptt)
+        XCTAssertTrue(gate.isSidechainKeySuppressed)
+        gate.setPTTActive(true)
+        XCTAssertFalse(gate.isSidechainKeySuppressed)
+        gate.setPTTActive(false)
+        XCTAssertTrue(gate.isSidechainKeySuppressed)
+
+        gate.setMode(.continuous)
+        XCTAssertFalse(gate.isSidechainKeySuppressed)
+        gate.setDeafened(true)
+        XCTAssertTrue(gate.isSidechainKeySuppressed)
+    }
+
+    func testLockFreePCMRingBufferPreservesUplinkAndHandlesWraparound() {
+        let ring = MumboLockFreePCMRingBuffer(maxChannels: 2, capacityFrames: 256)
+        XCTAssertEqual(ring.capacityFrames, 256)
+
+        // 1. Source buffer must never be mutated, non-finite sanitized.
+        let origL: [Float] = [0.25, -0.5, .nan, 2.0]
+        let origR: [Float] = [-0.25, 0.5, .infinity, -2.0]
+        var srcL = origL
+        var srcR = origR
+        srcL.withUnsafeMutableBufferPointer { lBuf in
+            srcR.withUnsafeMutableBufferPointer { rBuf in
+                var ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                ptrs.withUnsafeMutableBufferPointer { p in
+                    let written = ring.writeNonInterleaved(channels: p.baseAddress!, channelCount: 2, frameCount: 4)
+                    XCTAssertEqual(written, 4)
+                }
+            }
+        }
+        // Check source bit-for-bit unchanged (using bitPattern for NaN).
+        XCTAssertEqual(srcL.map(\.bitPattern), origL.map(\.bitPattern))
+        XCTAssertEqual(srcR.map(\.bitPattern), origR.map(\.bitPattern))
+
+        // 2. Read back with underrun tail zero-fill.
+        var outL = [Float](repeating: 9.0, count: 6)
+        var outR = [Float](repeating: 9.0, count: 6)
+        outL.withUnsafeMutableBufferPointer { lBuf in
+            outR.withUnsafeMutableBufferPointer { rBuf in
+                var ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                ptrs.withUnsafeMutableBufferPointer { p in
+                    let read = ring.readNonInterleaved(channels: p.baseAddress!, channelCount: 2, frameCount: 6)
+                    XCTAssertEqual(read, 4)
+                }
+            }
+        }
+        XCTAssertEqual(outL[0], 0.25, accuracy: 0.0001)
+        XCTAssertEqual(outL[1], -0.5, accuracy: 0.0001)
+        XCTAssertEqual(outL[2], 0.0, accuracy: 0.0001)
+        XCTAssertEqual(outL[3], 1.0, accuracy: 0.0001)
+        XCTAssertEqual(outL[4], 0.0, accuracy: 0.0001)
+        XCTAssertEqual(outL[5], 0.0, accuracy: 0.0001)
+        XCTAssertEqual(outR[3], -1.0, accuracy: 0.0001)
+        XCTAssertEqual(outR[5], 0.0, accuracy: 0.0001)
+
+        // 3. Wraparound + overflow drops excess safely.
+        var chunkL = (0..<200).map { Float($0) / 200.0 }
+        var chunkR = (0..<200).map { -Float($0) / 200.0 }
+        chunkL.withUnsafeMutableBufferPointer { lBuf in
+            chunkR.withUnsafeMutableBufferPointer { rBuf in
+                var ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                ptrs.withUnsafeMutableBufferPointer { p in
+                    XCTAssertEqual(ring.writeNonInterleaved(channels: p.baseAddress!, channelCount: 2, frameCount: 200), 200)
+                    XCTAssertEqual(ring.writeNonInterleaved(channels: p.baseAddress!, channelCount: 2, frameCount: 200), 56)
+                }
+            }
+        }
+        var drainL = [Float](repeating: 0, count: 256)
+        var drainR = [Float](repeating: 0, count: 256)
+        drainL.withUnsafeMutableBufferPointer { lBuf in
+            drainR.withUnsafeMutableBufferPointer { rBuf in
+                var ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                ptrs.withUnsafeMutableBufferPointer { p in
+                    XCTAssertEqual(ring.readNonInterleaved(channels: p.baseAddress!, channelCount: 2, frameCount: 256), 256)
+                }
+            }
+        }
+        XCTAssertEqual(drainL[0], 0.0, accuracy: 0.0001)
+        XCTAssertEqual(drainL[199], 199.0 / 200.0, accuracy: 0.0001)
+        XCTAssertEqual(drainL[200], 0.0, accuracy: 0.0001)
+        XCTAssertEqual(drainL[255], 55.0 / 200.0, accuracy: 0.0001)
+        XCTAssertEqual(ring.availableFrames, 0)
+
+        // 4. Consumer-only drain() discards queued frames safely without corrupting producer writes.
+        chunkL.withUnsafeMutableBufferPointer { lBuf in
+            chunkR.withUnsafeMutableBufferPointer { rBuf in
+                var ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                ptrs.withUnsafeMutableBufferPointer { p in
+                    XCTAssertEqual(ring.writeNonInterleaved(channels: p.baseAddress!, channelCount: 2, frameCount: 120), 120)
+                }
+            }
+        }
+        XCTAssertEqual(ring.availableFrames, 120)
+        ring.drain()
+        XCTAssertEqual(ring.availableFrames, 0)
+
+        // Subsequent write/read remains aligned and bit-accurate after drain().
+        var postL: [Float] = [0.1, 0.2, 0.3, 0.4]
+        var postR: [Float] = [-0.1, -0.2, -0.3, -0.4]
+        postL.withUnsafeMutableBufferPointer { lBuf in
+            postR.withUnsafeMutableBufferPointer { rBuf in
+                var ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                ptrs.withUnsafeMutableBufferPointer { p in
+                    XCTAssertEqual(ring.writeNonInterleaved(channels: p.baseAddress!, channelCount: 2, frameCount: 4), 4)
+                }
+            }
+        }
+        var postOutL = [Float](repeating: 0, count: 4)
+        var postOutR = [Float](repeating: 0, count: 4)
+        postOutL.withUnsafeMutableBufferPointer { lBuf in
+            postOutR.withUnsafeMutableBufferPointer { rBuf in
+                var ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                ptrs.withUnsafeMutableBufferPointer { p in
+                    XCTAssertEqual(ring.readNonInterleaved(channels: p.baseAddress!, channelCount: 2, frameCount: 4), 4)
+                }
+            }
+        }
+        XCTAssertEqual(postOutL[0], 0.1, accuracy: 0.0001)
+        XCTAssertEqual(postOutL[3], 0.4, accuracy: 0.0001)
+        XCTAssertEqual(postOutR[0], -0.1, accuracy: 0.0001)
+        XCTAssertEqual(postOutR[3], -0.4, accuracy: 0.0001)
+
+        // Concurrent producer write + consumer drain() stress test (zero crashes, finite output).
+        let producerDone = expectation(description: "producer finished")
+        let stopProducer = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+        stopProducer.initialize(to: 0)
+        defer {
+            stopProducer.deinitialize(count: 1)
+            stopProducer.deallocate()
+        }
+        DispatchQueue.global(qos: .userInteractive).async {
+            var bufL = [Float](repeating: 0.3, count: 64)
+            var bufR = [Float](repeating: -0.3, count: 64)
+            bufL.withUnsafeMutableBufferPointer { lBuf in
+                bufR.withUnsafeMutableBufferPointer { rBuf in
+                    var ptrs = [lBuf.baseAddress!, rBuf.baseAddress!]
+                    ptrs.withUnsafeMutableBufferPointer { p in
+                        while MumboLockFreeAtomics.loadInt32(stopProducer) == 0 {
+                            ring.writeNonInterleaved(channels: p.baseAddress!, channelCount: 2, frameCount: 64)
+                        }
+                    }
+                }
+            }
+            producerDone.fulfill()
+        }
+        for _ in 0..<200 {
+            ring.drain()
+        }
+        MumboLockFreeAtomics.storeInt32(1, to: stopProducer)
+        wait(for: [producerDone], timeout: 5.0)
+        ring.drain()
+        XCTAssertEqual(ring.availableFrames, 0)
+    }
+
+    func testPluginCategoryAutoAndCustomOverridesAndUnavailableSidechain() throws {
+        XCTAssertEqual(MumboPluginCategoryStore.autoCategory(name: "AUNBandEQ"), .eq)
+        XCTAssertEqual(MumboPluginCategoryStore.autoCategory(name: "AUDynamicsProcessor"), .dynamics)
+        XCTAssertEqual(MumboPluginCategoryStore.autoCategory(name: "AUMatrixReverb"), .reverb)
+        XCTAssertEqual(MumboPluginCategoryStore.autoCategory(name: "AUDelay"), .delay)
+        XCTAssertEqual(MumboPluginCategoryStore.autoCategory(name: "AUPitch"), .modulation)
+        XCTAssertEqual(MumboPluginCategoryStore.autoCategory(name: "AUDistortion"), .distortion)
+        XCTAssertEqual(MumboPluginCategoryStore.autoCategory(name: "Stereo Gain Utility"), .utility)
+        XCTAssertEqual(MumboPluginCategoryStore.autoCategory(name: "MysteryFX"), .other)
+        XCTAssertEqual(MumboPluginCategoryStore.autoCategory(name: "Sample Tool"), .other)
+
+        var store = MumboPluginCategoryStore()
+        store.setOverride("Podcast Voice", for: "au:1:2:3:extra")
+        XCTAssertTrue(store.isCustomOverride(for: "au:1:2:3"))
+        XCTAssertEqual(store.resolvedCategory(identifier: "au:1:2:3", name: "AUNBandEQ"), "Podcast Voice")
+        XCTAssertTrue(store.allAvailableCategories().contains("Podcast Voice"))
+
+        let encoded = try JSONEncoder().encode(store)
+        let decoded = try JSONDecoder().decode(MumboPluginCategoryStore.self, from: encoded)
+        XCTAssertEqual(decoded, store)
+
+        store.setOverride("   ", for: "au:1:2:3")
+        XCTAssertFalse(store.isCustomOverride(for: "au:1:2:3"))
+        XCTAssertEqual(store.resolvedCategory(identifier: "au:1:2:3", name: "AUNBandEQ"), "EQ & Filter")
+
+        // Unavailable sidechain source placeholder checks.
+        let inputSC = TrackSendRoute(sourceKey: "input", destinationKey: "masterBus1", mode: .sidechain)
+        XCTAssertTrue(MumboTrackSendRouter.sidechainSourceStatus(for: inputSC).isAvailable)
+
+        let remoteSC = TrackSendRoute(sourceKey: "remote:alice", destinationKey: "masterBus1", mode: .sidechain)
+        let postMixStatus = MumboTrackSendRouter.sidechainSourceStatus(
+            for: remoteSC,
+            availableRemoteIdentities: ["alice"],
+            supportsRemotePreMix: false
+        )
+        XCTAssertFalse(postMixStatus.isAvailable)
+        XCTAssertNotNil(postMixStatus.placeholderReason)
+
+        let offlineStatus = MumboTrackSendRouter.sidechainSourceStatus(
+            for: remoteSC,
+            availableRemoteIdentities: [],
+            supportsRemotePreMix: true
+        )
+        XCTAssertFalse(offlineStatus.isAvailable)
+        XCTAssertNotNil(offlineStatus.placeholderReason)
+
+        let liveRemoteStatus = MumboTrackSendRouter.sidechainSourceStatus(
+            for: remoteSC,
+            availableRemoteIdentities: ["alice"],
+            supportsRemotePreMix: true
+        )
+        XCTAssertTrue(liveRemoteStatus.isAvailable)
+
+        // Undo history migrates legacy masterBus key.
+        var history = MumboTrackChainUndoHistory()
+        let p = MumboTrackPlugin(id: "u1", name: "EQ", subtitle: "Apple", identifier: "au:1:2:3")
+        history.capture(trackKey: "masterBus", slotCount: 12, plugins: [p])
+        XCTAssertTrue(history.canRestore(for: "masterBus1"))
+        let popped = history.pop(for: "masterBus1")
+        XCTAssertEqual(popped?.trackKey, "masterBus1")
+        XCTAssertEqual(popped?.slotCount, 12)
+        XCTAssertEqual(popped?.plugins.map(\.id), ["u1"])
+        XCTAssertFalse(history.canRestore(for: "masterBus1"))
+    }
 }

@@ -172,6 +172,40 @@ public struct PreferencesView: View {
                 }
             }
 
+            Section("Output") {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Output Volume")
+                        Spacer()
+                        Text("\(Int((preferences.globalOutputVolume * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(
+                                MumboPreferencesStore.isGlobalOutputVolumeAtUnityDetent(preferences.globalOutputVolume)
+                                    ? Color.accentColor
+                                    : .secondary
+                            )
+                        if !MumboPreferencesStore.isGlobalOutputVolumeAtUnityDetent(preferences.globalOutputVolume) {
+                            Button("Reset") {
+                                preferences.globalOutputVolume = MumboPreferencesStore.globalOutputVolumeDefault
+                            }
+                            .font(.caption)
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                    Slider(
+                        value: $preferences.globalOutputVolume,
+                        in: MumboPreferencesStore.globalOutputVolumeRange
+                    )
+                    Text("Snaps automatically to 100% (±2.5% detent).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                #if os(iOS)
+                Toggle("Speakerphone", isOn: $preferences.speakerOutputPreferred)
+                #endif
+            }
+
             Section("Sidetone") {
                 Toggle("Enable Sidetone", isOn: $preferences.sidetoneEnabled)
                 if preferences.sidetoneEnabled {
@@ -221,11 +255,16 @@ public struct PreferencesView: View {
             }
 
             Section("Plugin Host") {
+                LabeledContent("Sample Rate") {
+                    Text("\(MumboPreferencesStore.lockedSampleRateHz / 1000) kHz (locked)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
                 Picker("Target Buffer Size", selection: $preferences.pluginHostBufferFrames) {
-                    Text("240 frames (5 ms)").tag(240)
-                    Text("480 frames (10 ms)").tag(480)
-                    Text("960 frames (20 ms)").tag(960)
-                    Text("1024 frames").tag(1024)
+                    ForEach(MumboPreferencesStore.supportedBufferFrameTiers, id: \.self) { tier in
+                        Text(MumboPreferencesStore.bufferTierLabel(for: tier)).tag(tier)
+                    }
                 }
 
                 Button {
