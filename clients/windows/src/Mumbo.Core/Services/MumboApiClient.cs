@@ -81,7 +81,7 @@ public sealed class MumboApiClient
             BuildUri("api/v1/presence"), cancellationToken).ConfigureAwait(false);
         PresenceResponse payload = await ReadJsonOrThrowAsync<PresenceResponse>(response, cancellationToken)
             .ConfigureAwait(false);
-        return payload.Participants;
+        return payload.Participants ?? [];
     }
 
     /// <summary>

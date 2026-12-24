@@ -49,7 +49,7 @@ public final class MumboSessionStore: ObservableObject {
     private let presencePollInterval: Duration
     private let eventReconnectPolicy: MumboReconnectPolicy
     private let eventStreamFactory: @Sendable (MumboAPIClient, String?) -> AsyncThrowingStream<MumboServerEvent, Error>
-    private var apiClient: MumboAPIClient?
+    @Published public private(set) var apiClient: MumboAPIClient?
     private var eventStreamTask: Task<Void, Never>?
     private var lastEventID: String?
     private var presencePollTask: Task<Void, Never>?
@@ -341,6 +341,20 @@ public final class MumboSessionStore: ObservableObject {
         }
     }
 
+    public func applyRefreshedServerState(
+        expectedBaseURL: URL,
+        serverInfo: MumboServerInfo,
+        channels: [MumboChannel]
+    ) {
+        guard apiClient?.baseURL == expectedBaseURL else { return }
+        self.serverInfo = serverInfo
+        self.channels = channels
+    }
+
+    public func applyJoinedChannel(channelID: String) {
+        activeChannelID = channelID
+    }
+
     public func disconnectFromServer() async {
         stopEventStream()
         stopPresencePolling()
@@ -387,6 +401,9 @@ public final class MumboSessionStore: ObservableObject {
                 )
             )
 
+            let targetDeafened = isDeafened
+            let targetMuted = transmitMode == .ptt ? true : (targetDeafened ? true : isMuted)
+
             if activeChannelID != nil || connectionState != .disconnected {
                 await voiceTransport.disconnect()
             }
@@ -409,9 +426,9 @@ public final class MumboSessionStore: ObservableObject {
             }
 
             try await voiceTransport.connect(using: tokenResponse)
-            try await voiceTransport.setDeafened(isDeafened)
-            if !isDeafened {
-                try await voiceTransport.setMuted(isMuted)
+            try await voiceTransport.setDeafened(targetDeafened)
+            if !targetDeafened {
+                try await voiceTransport.setMuted(targetMuted)
             }
             syncFromTransport()
             await refreshChannelsAndPresence()
@@ -610,7 +627,7 @@ public final class MumboSessionStore: ObservableObject {
     ) async {
         guard case .connected = voiceTransport.connectionState else { return }
         let targetDeafened = isDeafened
-        let targetMuted = isMuted
+        let targetMuted = targetDeafened ? true : isMuted
         var deafenApplied = false
         do {
             try await voiceTransport.setDeafened(targetDeafened)
@@ -623,9 +640,12 @@ public final class MumboSessionStore: ObservableObject {
             if deafenApplied && targetDeafened != previousDeafened {
                 try? await voiceTransport.setDeafened(previousDeafened)
             }
-            isMuted = previousMuted
             isDeafened = previousDeafened
+            isMuted = previousDeafened ? true : previousMuted
             syncFromTransport()
+            if isDeafened && !isMuted {
+                isMuted = true
+            }
             showToast("Audio update failed: \(error.localizedDescription)", type: .error)
         }
     }
@@ -634,6 +654,8 @@ public final class MumboSessionStore: ObservableObject {
         connectionState = voiceTransport.connectionState
         liveParticipants = voiceTransport.participants
         localAudioLevel = voiceTransport.localAudioLevel
+        isMuted = voiceTransport.isMuted
+        isDeafened = voiceTransport.isDeafened
         inputDevices = voiceTransport.inputDevices
         outputDevices = voiceTransport.outputDevices
         selectedInputDeviceID = voiceTransport.selectedInputDeviceID

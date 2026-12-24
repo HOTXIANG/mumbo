@@ -34,14 +34,19 @@ public sealed record Channel(
 public sealed record ChannelsResponse(
     [property: JsonPropertyName("channels")] IReadOnlyList<Channel> Channels);
 
-/// <summary>Live participant presence entry matching protocol/openapi.yaml.</summary>
+/// <summary>Active participant presence entry from GET /api/v1/presence matching protocol/openapi.yaml.</summary>
 public sealed record PresenceParticipant(
     [property: JsonPropertyName("identity")] string Identity,
     [property: JsonPropertyName("display_name")] string DisplayName,
     [property: JsonPropertyName("channel_id")] string ChannelId,
     [property: JsonPropertyName("room_name")] string RoomName,
     [property: JsonPropertyName("is_muted")] bool IsMuted,
-    [property: JsonPropertyName("joined_at")] string JoinedAt);
+    [property: JsonPropertyName("joined_at")] string JoinedAt,
+    [property: JsonPropertyName("metadata")] string? Metadata = null,
+    [property: JsonPropertyName("attributes")] IReadOnlyDictionary<string, string>? Attributes = null,
+    [property: JsonPropertyName("hidden")] bool? Hidden = null,
+    [property: JsonPropertyName("agent")] bool? Agent = null,
+    [property: JsonPropertyName("recorder")] bool? Recorder = null);
 
 /// <summary>Response payload from GET /api/v1/presence.</summary>
 public sealed record PresenceResponse(
@@ -60,7 +65,6 @@ public sealed record ServerEvent(
     [property: JsonPropertyName("participants")] IReadOnlyList<PresenceParticipant>? Participants = null,
     [property: JsonPropertyName("reason")] string? Reason = null,
     [property: JsonPropertyName("dropped")] ulong? Dropped = null);
-
 /// <summary>Request payload for POST /api/v1/channels.</summary>
 public sealed record CreateChannelRequest(
     [property: JsonPropertyName("parent_id")] string ParentId,

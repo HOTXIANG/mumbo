@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 public struct MumboClientDebugEvent: Codable, Identifiable, Equatable, Sendable {
@@ -65,6 +66,8 @@ public final class MumboSessionController {
 
     private var nextEventID: UInt64 = 1
     private let isoFormatter: ISO8601DateFormatter
+    private weak var boundStore: MumboSessionStore?
+    private var storeBinding: AnyCancellable?
 
     public init(
         platform: String = "apple",
@@ -109,6 +112,70 @@ public final class MumboSessionController {
         await transport.fetchMediaQoS()
     }
 
+    /// Keeps this controller synchronized with a live `MumboSessionStore` for
+    /// `apiClient`, `serverInfo`, `channels`, `selectedChannelID`, and `identity`.
+    public func bind(to store: MumboSessionStore) {
+        unbindStore()
+        boundStore = store
+        storeBinding = Publishers.CombineLatest(
+            Publishers.CombineLatest4(
+                store.$apiClient,
+                store.$serverInfo,
+                store.$channels,
+                store.$activeChannelID
+            ),
+            store.$activeBookmark
+        )
+        .sink { [weak self] quad, bookmark in
+            guard let self else { return }
+            let (apiClient, serverInfo, channels, activeChannelID) = quad
+            self.syncFromStore(
+                apiClient: apiClient,
+                serverInfo: serverInfo,
+                channels: channels,
+                selectedChannelID: activeChannelID,
+                identity: bookmark?.identity
+            )
+        }
+    }
+
+    public func unbindStore() {
+        storeBinding?.cancel()
+        storeBinding = nil
+        boundStore = nil
+    }
+
+    public func syncFromStore(
+        apiClient: MumboAPIClient?,
+        serverInfo: MumboServerInfo?,
+        channels: [MumboChannel],
+        selectedChannelID: String?,
+        identity: String?
+    ) {
+        let changed = self.apiClient?.baseURL != apiClient?.baseURL
+            || self.serverInfo != serverInfo
+            || self.channels != channels
+            || self.selectedChannelID != selectedChannelID
+            || self.identity != identity
+        self.apiClient = apiClient
+        self.serverInfo = serverInfo
+        self.channels = channels
+        self.selectedChannelID = selectedChannelID
+        self.identity = identity
+        if changed {
+            recordEvent(
+                type: "store_synced",
+                summary: serverInfo?.name ?? "disconnected",
+                data: [
+                    "connected": .bool(apiClient != nil),
+                    "channel_count": .int(channels.count),
+                    "selected_channel_id": selectedChannelID.map(JSONValue.string) ?? .null,
+                    "identity": identity.map(JSONValue.string) ?? .null
+                ]
+            )
+        }
+    }
+
     public func refreshFromServer() async throws {
         guard let apiClient else {
             throw MumboAPIError.invalidURL("No MumboAPIClient configured")
@@ -118,6 +185,11 @@ public final class MumboSessionController {
         let (info, fetchedChannels) = try await (infoTask, channelsTask)
         self.serverInfo = info
         self.channels = fetchedChannels
+        boundStore?.applyRefreshedServerState(
+            expectedBaseURL: apiClient.baseURL,
+            serverInfo: info,
+            channels: fetchedChannels
+        )
         recordEvent(
             type: "server_refreshed",
             summary: "Loaded \(fetchedChannels.count) channels from server",
@@ -159,6 +231,9 @@ public final class MumboSessionController {
                 metadata: metadata
             )
         )
+        if boundStore != nil, transport.connectionState != .disconnected {
+            await transport.disconnect()
+        }
         try await connect(using: join)
         return join
     }
@@ -167,6 +242,9 @@ public final class MumboSessionController {
         selectedChannelID = joinToken.channelID
         identity = joinToken.identity
         try await transport.connect(using: joinToken)
+        boundStore?.applyJoinedChannel(channelID: joinToken.channelID)
+        selectedChannelID = joinToken.channelID
+        identity = joinToken.identity
         // Never record the raw JWT token in debug events.
         recordEvent(
             type: "connected",

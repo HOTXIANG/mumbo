@@ -113,9 +113,11 @@ struct MumboApp: App {
         let port = env["MUMBO_APPLE_MCP_PORT"].flatMap(UInt16.init) ?? 8081
         let controller = MumboSessionController(
             platform: "apple",
+            apiClient: store.apiClient,
             transport: store.voiceTransport,
             channels: store.channels
         )
+        controller.bind(to: store)
         controller.audioRackAdapter = LiveAudioRackMCPAdapter(rackManager: rackManager)
         let mcpServer = MumboClientMCPServer(session: controller)
         let bridge = MumboClientMCPHTTPBridge(server: mcpServer, port: port)
