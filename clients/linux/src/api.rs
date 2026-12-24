@@ -520,7 +520,7 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, ApiError> {
     let proto = parts
         .next()
         .ok_or_else(|| ApiError::Transport(format!("invalid HTTP status line: {status_line}")))?;
-    if !proto.starts_with("HTTP/1.") {
+    if proto != "HTTP/1.0" && proto != "HTTP/1.1" {
         return Err(ApiError::Transport(format!(
             "unsupported HTTP protocol version in status line: {status_line}"
         )));
@@ -542,6 +542,11 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, ApiError> {
             {
                 is_chunked = true;
             } else if key.eq_ignore_ascii_case("content-length") {
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(ApiError::Transport(format!(
+                        "invalid Content-Length header: '{val}'"
+                    )));
+                }
                 let parsed = val.parse::<usize>().map_err(|_| {
                     ApiError::Transport(format!("invalid Content-Length header: '{val}'"))
                 })?;
@@ -595,6 +600,9 @@ fn decode_chunked_body(input: &[u8]) -> Result<Vec<u8>, ApiError> {
         let size_line = std::str::from_utf8(&input[pos..pos + rel_end])
             .map_err(|_| ApiError::Transport("invalid UTF-8 chunk size".to_string()))?;
         let hex = size_line.split(';').next().unwrap_or(size_line).trim();
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ApiError::Transport(format!("invalid chunk size '{hex}'")));
+        }
         let size = usize::from_str_radix(hex, 16)
             .map_err(|_| ApiError::Transport(format!("invalid chunk size '{hex}'")))?;
         pos += rel_end + 2;
@@ -610,16 +618,19 @@ fn decode_chunked_body(input: &[u8]) -> Result<Vec<u8>, ApiError> {
         let chunk_end = pos
             .checked_add(size)
             .ok_or_else(|| ApiError::Transport("chunk size overflow".to_string()))?;
-        if chunk_end + 2 > input.len() {
+        let next_pos = chunk_end
+            .checked_add(2)
+            .ok_or_else(|| ApiError::Transport("chunk size overflow".to_string()))?;
+        if next_pos > input.len() {
             return Err(ApiError::Transport("truncated chunk payload".to_string()));
         }
         out.extend_from_slice(&input[pos..chunk_end]);
-        if input.get(chunk_end..chunk_end + 2) != Some(b"\r\n") {
+        if input.get(chunk_end..next_pos) != Some(b"\r\n") {
             return Err(ApiError::Transport(
                 "missing trailing CRLF after chunk payload".to_string(),
             ));
         }
-        pos = chunk_end + 2;
+        pos = next_pos;
     }
 }
 
@@ -831,24 +842,38 @@ mod tests {
     fn validates_http_status_content_length_and_chunked_framing() {
         // Invalid status line / protocol / code.
         assert!(parse_http_response(b"FOO 200 OK\r\n\r\n").is_err());
+        assert!(parse_http_response(b"HTTP/1.foo 200 OK\r\n\r\n").is_err());
         assert!(parse_http_response(b"HTTP/1.1 999 BAD\r\n\r\n").is_err());
 
-        // Exact Content-Length succeeds; truncated body and conflicting headers fail.
+        // Exact Content-Length (including 0) succeeds; truncated, signed, and conflicting fail.
+        let empty = parse_http_response(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+            .expect("zero content length");
+        assert!(empty.body.is_empty());
         let ok = parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}extra")
             .expect("exact content length");
         assert_eq!(ok.body, b"{}");
+        assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\n{}").is_err());
         assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n{}").is_err());
         assert!(parse_http_response(
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}"
         )
         .is_err());
 
-        // Strict chunked framing checks.
+        // Strict chunked framing checks (including chunk extensions and signed sizes).
         let chunked_ok = parse_http_response(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
         )
         .expect("valid chunked");
         assert_eq!(chunked_ok.body, b"{}");
+        let chunked_ext = parse_http_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;ext=1\r\n{}\r\n0\r\n\r\n",
+        )
+        .expect("valid chunked with extension");
+        assert_eq!(chunked_ext.body, b"{}");
+        assert!(parse_http_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+2\r\n{}\r\n0\r\n\r\n"
+        )
+        .is_err());
         assert!(parse_http_response(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n"
         )
@@ -861,5 +886,15 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n"
         )
         .is_err());
+
+        // Integer overflow on chunk_end + 2 must return Err rather than panic.
+        let size_line_max = format!("{:x}\r\n", usize::MAX);
+        let pos_after_max = size_line_max.len();
+        for delta in [0usize, 1usize] {
+            let evil_size = usize::MAX - pos_after_max - delta;
+            let evil = format!("{evil_size:x}\r\n");
+            let err = decode_chunked_body(evil.as_bytes()).expect_err("must reject overflow");
+            assert!(matches!(err, ApiError::Transport(_)));
+        }
     }
 }
