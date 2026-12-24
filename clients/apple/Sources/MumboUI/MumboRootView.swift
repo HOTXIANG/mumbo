@@ -161,15 +161,18 @@ public struct MumboWorkspaceView: View {
     @State private var showingPreferences = false
     @State private var showingE2EESettings = false
     @State private var showingStreamsPanel = false
+    private let onWindowReopened: (() -> Void)?
 
     public init(
         store: MumboSessionStore,
         preferences: MumboPreferencesStore? = nil,
-        rackManager: AudioPluginRackManager? = nil
+        rackManager: AudioPluginRackManager? = nil,
+        onWindowReopened: (() -> Void)? = nil
     ) {
         self.store = store
         self.preferences = preferences ?? MumboPreferencesStore()
         self.rackManager = rackManager ?? .shared
+        self.onWindowReopened = onWindowReopened
     }
 
     private var rootChannelID: String {
@@ -227,6 +230,18 @@ public struct MumboWorkspaceView: View {
         .animation(.spring(response: 0.28, dampingFraction: 0.85), value: store.toast?.id)
         .onAppear {
             store.bindPreferences(preferences)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .mumboFocusMainWindow)) { _ in
+            if selectedChannelID == nil, let activeID = store.activeChannelID {
+                selectedChannelID = activeID
+            }
+            onWindowReopened?()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .mumboOpenPreferences)) { _ in
+            showingPreferences = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .mumboOpenAudioSettings)) { _ in
+            showingAudioSettings = true
         }
         .sheet(isPresented: $showingAudioSettings) {
             AudioSettingsView(store: store, preferences: preferences)
