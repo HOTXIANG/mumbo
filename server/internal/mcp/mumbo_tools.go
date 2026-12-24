@@ -204,6 +204,8 @@ func registerMumboTools(
 				"description":        map[string]any{"type": "string", "maxLength": channel.MaxDescriptionLength},
 				"position":           map[string]any{"type": "integer", "minimum": 0},
 				"max_users":          map[string]any{"type": "integer", "minimum": 0},
+				"temporary":          map[string]any{"type": "boolean"},
+				"password":           map[string]any{"type": "string", "maxLength": channel.MaxPasswordLength},
 				"audio_profile":      map[string]any{"type": "string", "enum": []string{"voice", "low_bandwidth", "music_hifi"}},
 				"allow_screen_share": map[string]any{"type": "boolean"},
 				"allow_video":        map[string]any{"type": "boolean"},
@@ -230,12 +232,15 @@ func registerMumboTools(
 			"channel_id":   ch.ID,
 			"name":         ch.Name,
 			"room_name":    ch.RoomName(),
+			"temporary":    ch.Temporary,
+			"has_password": ch.HasPassword,
 			"e2ee_enabled": ch.E2EEEnabled,
 			"e2ee_mode":    string(ch.E2EEMode),
 			"source":       "mcp",
 		})
 		recordMCPAudit(ctx, deps.Audit, "channel_created", ch.ID, "", "success", map[string]any{
 			"room_name":    ch.RoomName(),
+			"has_password": ch.HasPassword,
 			"e2ee_enabled": ch.E2EEEnabled,
 		})
 		return ToolJSONResult(ch)
@@ -282,6 +287,7 @@ func registerMumboTools(
 				"identity":     map[string]any{"type": "string", "minLength": 1, "maxLength": maxIdentityLength},
 				"display_name": map[string]any{"type": "string", "maxLength": maxDisplayNameLen},
 				"metadata":     map[string]any{"type": "string", "maxLength": maxMetadataLength},
+				"password":     map[string]any{"type": "string", "maxLength": channel.MaxPasswordLength},
 				"attributes": map[string]any{
 					"type":                 "object",
 					"additionalProperties": map[string]any{"type": "string"},
@@ -294,6 +300,7 @@ func registerMumboTools(
 			Identity    string            `json:"identity"`
 			DisplayName string            `json:"display_name"`
 			Metadata    string            `json:"metadata"`
+			Password    string            `json:"password"`
 			Attributes  map[string]string `json:"attributes"`
 		}
 		if err := decodeToolArgs(args, &in); err != nil {
@@ -327,6 +334,12 @@ func registerMumboTools(
 			if !decision.Allowed {
 				return ToolErrorResult(fmt.Sprintf("%s: %s", decision.Code, decision.Reason)), nil
 			}
+		}
+		if err := ch.VerifyPassword(in.Password); err != nil {
+			if errors.Is(err, channel.ErrPasswordRequired) {
+				return ToolErrorResult("channel_password_required: channel password is required"), nil
+			}
+			return ToolErrorResult("invalid_channel_password: invalid channel password"), nil
 		}
 		if ch.MaxUsers > 0 && deps.PresenceTracker != nil {
 			if !deps.PresenceTracker.HasParticipant(ch.RoomName(), identity) &&
@@ -735,6 +748,7 @@ func registerMumboResources(
 				{"method": "GET", "path": "/api/v1/channels", "summary": "List channels"},
 				{"method": "POST", "path": "/api/v1/channels", "summary": "Create channel"},
 				{"method": "GET", "path": "/api/v1/channels/{id}", "summary": "Get channel details and E2EE policy"},
+				{"method": "PATCH", "path": "/api/v1/channels/{id}", "summary": "Atomically update channel attributes and password"},
 				{"method": "DELETE", "path": "/api/v1/channels/{id}", "summary": "Delete leaf channel"},
 				{"method": "POST", "path": "/api/v1/channels/{id}/token", "summary": "Issue LiveKit join token"},
 				{"method": "GET", "path": "/api/v1/presence", "summary": "List active participants"},
