@@ -5,14 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
 	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+	"github.com/HOTXIANG/mumbo/server/internal/policy"
 )
 
 const (
@@ -72,12 +75,17 @@ func NewMumboServer(
 				"enabled":          cfg.MCPEnabled,
 				"endpoint":         cfg.MCPPath,
 				"debug_tools":      cfg.MCPAllowDebugTools,
+				"admin_tools":      cfg.MCPAllowAdminTools,
 				"auth_required":    strings.TrimSpace(cfg.MCPAuthToken) != "",
 			},
 		}
 	}
 
 	registerMumboTools(srv, cfg, store, minter, eventLog, presence, serverInfoSnapshot)
+	if cfg.MCPAllowAdminTools {
+		registerMumboAdminTools(srv, cfg, store, minter, eventLog, presence, serverInfoSnapshot)
+		registerMumboAdminResources(srv, cfg, store, eventLog, serverInfoSnapshot)
+	}
 	registerMumboResources(srv, cfg, store, eventLog, presence, serverInfoSnapshot)
 	registerMumboPrompts(srv)
 
@@ -191,14 +199,19 @@ func registerMumboTools(
 			"additionalProperties": false,
 			"required":             []string{"name"},
 			"properties": map[string]any{
-				"parent_id":   map[string]any{"type": "string"},
-				"name":        map[string]any{"type": "string", "minLength": 1, "maxLength": channel.MaxNameLength},
-				"description": map[string]any{"type": "string", "maxLength": channel.MaxDescriptionLength},
-				"position":    map[string]any{"type": "integer", "minimum": 0},
-				"max_users":   map[string]any{"type": "integer", "minimum": 0},
+				"parent_id":          map[string]any{"type": "string"},
+				"name":               map[string]any{"type": "string", "minLength": 1, "maxLength": channel.MaxNameLength},
+				"description":        map[string]any{"type": "string", "maxLength": channel.MaxDescriptionLength},
+				"position":           map[string]any{"type": "integer", "minimum": 0},
+				"max_users":          map[string]any{"type": "integer", "minimum": 0},
+				"audio_profile":      map[string]any{"type": "string", "enum": []string{"voice", "low_bandwidth", "music_hifi"}},
+				"allow_screen_share": map[string]any{"type": "boolean"},
+				"allow_video":        map[string]any{"type": "boolean"},
+				"e2ee_enabled":       map[string]any{"type": "boolean"},
+				"e2ee_mode":          map[string]any{"type": "string", "enum": []string{"none", "sframe_shared_key", "sframe_ratchet"}},
 			},
 		},
-	}, func(_ context.Context, args json.RawMessage) (CallToolResult, error) {
+	}, func(ctx context.Context, args json.RawMessage) (CallToolResult, error) {
 		var req channel.CreateRequest
 		if err := decodeToolArgs(args, &req); err != nil {
 			return ToolErrorResult(err.Error()), nil
@@ -207,11 +220,23 @@ func registerMumboTools(
 		if err != nil {
 			return ToolErrorResult(err.Error()), nil
 		}
+		deps := srv.dependencies()
+		if deps.Rooms != nil {
+			callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_ = deps.Rooms.EnsureRoom(callCtx, ch.RoomName(), ch.MaxUsers)
+			cancel()
+		}
 		eventLog.Record("channel_created", ch.ID, map[string]any{
-			"channel_id": ch.ID,
-			"name":       ch.Name,
-			"room_name":  ch.RoomName(),
-			"source":     "mcp",
+			"channel_id":   ch.ID,
+			"name":         ch.Name,
+			"room_name":    ch.RoomName(),
+			"e2ee_enabled": ch.E2EEEnabled,
+			"e2ee_mode":    string(ch.E2EEMode),
+			"source":       "mcp",
+		})
+		recordMCPAudit(ctx, deps.Audit, "channel_created", ch.ID, "", "success", map[string]any{
+			"room_name":    ch.RoomName(),
+			"e2ee_enabled": ch.E2EEEnabled,
 		})
 		return ToolJSONResult(ch)
 	})
@@ -257,14 +282,19 @@ func registerMumboTools(
 				"identity":     map[string]any{"type": "string", "minLength": 1, "maxLength": maxIdentityLength},
 				"display_name": map[string]any{"type": "string", "maxLength": maxDisplayNameLen},
 				"metadata":     map[string]any{"type": "string", "maxLength": maxMetadataLength},
+				"attributes": map[string]any{
+					"type":                 "object",
+					"additionalProperties": map[string]any{"type": "string"},
+				},
 			},
 		},
-	}, func(_ context.Context, args json.RawMessage) (CallToolResult, error) {
+	}, func(ctx context.Context, args json.RawMessage) (CallToolResult, error) {
 		var in struct {
-			ChannelID   string `json:"channel_id"`
-			Identity    string `json:"identity"`
-			DisplayName string `json:"display_name"`
-			Metadata    string `json:"metadata"`
+			ChannelID   string            `json:"channel_id"`
+			Identity    string            `json:"identity"`
+			DisplayName string            `json:"display_name"`
+			Metadata    string            `json:"metadata"`
+			Attributes  map[string]string `json:"attributes"`
 		}
 		if err := decodeToolArgs(args, &in); err != nil {
 			return ToolErrorResult(err.Error()), nil
@@ -281,17 +311,39 @@ func registerMumboTools(
 		if utf8.RuneCountInString(displayName) > maxDisplayNameLen {
 			return ToolErrorResult("display_name exceeds maximum length"), nil
 		}
-		if utf8.RuneCountInString(in.Metadata) > maxMetadataLength {
-			return ToolErrorResult("metadata exceeds maximum length"), nil
+		if err := livekit.ValidateMetadata(in.Metadata); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		attrs, err := livekit.ValidateAttributes(in.Attributes)
+		if err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		deps := srv.dependencies()
+		if deps.Policy != nil {
+			decision, err := deps.Policy.CheckAccess(ctx, identity, netip.Addr{})
+			if err != nil {
+				return ToolErrorResult("policy check failed"), nil
+			}
+			if !decision.Allowed {
+				return ToolErrorResult(fmt.Sprintf("%s: %s", decision.Code, decision.Reason)), nil
+			}
+		}
+		if ch.MaxUsers > 0 && deps.PresenceTracker != nil {
+			if !deps.PresenceTracker.HasParticipant(ch.RoomName(), identity) &&
+				deps.PresenceTracker.RoomParticipantCount(ch.RoomName()) >= ch.MaxUsers {
+				return ToolErrorResult("channel_full: channel has reached max_users capacity"), nil
+			}
 		}
 		if minter == nil {
 			return ToolErrorResult("token minter is not configured"), nil
 		}
 		res, err := minter.MintJoinToken(livekit.TokenRequest{
-			Identity:    identity,
-			DisplayName: displayName,
-			RoomName:    ch.RoomName(),
-			Metadata:    in.Metadata,
+			Identity:          identity,
+			DisplayName:       displayName,
+			RoomName:          ch.RoomName(),
+			Metadata:          in.Metadata,
+			Attributes:        attrs,
+			CanPublishSources: livekit.PublishSourcesForChannel(ch.AllowScreenShare, ch.AllowVideo),
 		})
 		if err != nil {
 			return ToolErrorResult(err.Error()), nil
@@ -303,14 +355,20 @@ func registerMumboTools(
 			"identity":   res.Identity,
 			"source":     "mcp",
 		})
+		audioProfile := channel.EffectiveAudioProfile(ch.AudioProfile)
+		audioPreset := audioProfile.Preset()
 		return ToolJSONResult(map[string]any{
-			"url":          cfg.LiveKitURL,
-			"token":        res.Token,
-			"channel_id":   ch.ID,
-			"room_name":    res.RoomName,
-			"identity":     res.Identity,
-			"display_name": res.DisplayName,
-			"expires_at":   res.ExpiresAt,
+			"url":           cfg.LiveKitURL,
+			"token":         res.Token,
+			"channel_id":    ch.ID,
+			"room_name":     res.RoomName,
+			"identity":      res.Identity,
+			"display_name":  res.DisplayName,
+			"audio_profile": audioProfile,
+			"audio_preset":  audioPreset,
+			"e2ee_enabled":  ch.E2EEEnabled,
+			"e2ee_mode":     ch.E2EEMode,
+			"expires_at":    res.ExpiresAt,
 		})
 	})
 
@@ -670,14 +728,54 @@ func registerMumboResources(
 			"mcp":     "protocol/mcp.yaml",
 			"endpoints": []map[string]string{
 				{"method": "GET", "path": "/healthz", "summary": "Liveness probe"},
+				{"method": "GET", "path": "/readyz", "summary": "Dependency readiness probe"},
 				{"method": "GET", "path": "/api/v1/server", "summary": "Server metadata & MCP endpoint discovery"},
 				{"method": "GET", "path": "/api/v1/channels", "summary": "List channels"},
 				{"method": "POST", "path": "/api/v1/channels", "summary": "Create channel"},
+				{"method": "GET", "path": "/api/v1/channels/{id}", "summary": "Get channel details and E2EE policy"},
 				{"method": "DELETE", "path": "/api/v1/channels/{id}", "summary": "Delete leaf channel"},
 				{"method": "POST", "path": "/api/v1/channels/{id}/token", "summary": "Issue LiveKit join token"},
+				{"method": "GET", "path": "/api/v1/presence", "summary": "List active participants"},
 				{"method": "POST", "path": "/api/v1/webhooks/livekit", "summary": "Verify and ingest LiveKit webhooks"},
 				{"method": "POST", "path": cfg.MCPPath, "summary": "MCP Streamable HTTP JSON-RPC endpoint"},
 				{"method": "DELETE", "path": cfg.MCPPath, "summary": "Close MCP Streamable HTTP session"},
+				{"method": "POST", "path": "/api/v1/admin/auth/login", "summary": "Admin login"},
+				{"method": "POST", "path": "/api/v1/admin/auth/logout", "summary": "Admin logout"},
+				{"method": "GET", "path": "/api/v1/admin/auth/me", "summary": "Current admin principal"},
+				{"method": "GET", "path": "/api/v1/admin/config", "summary": "Redacted runtime configuration"},
+				{"method": "GET", "path": "/api/v1/admin/overview", "summary": "Runtime overview and health"},
+				{"method": "GET", "path": "/api/v1/admin/audit", "summary": "Paginated redacted audit log"},
+				{"method": "GET", "path": "/api/v1/admin/events/stream", "summary": "Live SSE event stream"},
+				{"method": "GET", "path": "/api/v1/admin/webhooks/diagnostics", "summary": "Webhook verification diagnostics"},
+				{"method": "GET", "path": "/api/v1/admin/mcp/diagnostics", "summary": "MCP tool call diagnostics"},
+				{"method": "PATCH", "path": "/api/v1/admin/channels/{id}", "summary": "Update channel attributes"},
+				{"method": "POST", "path": "/api/v1/admin/channels/{id}/token", "summary": "Mint privileged LiveKit token"},
+				{"method": "GET", "path": "/api/v1/admin/channels/{id}/agents", "summary": "List channel agent dispatches"},
+				{"method": "POST", "path": "/api/v1/admin/channels/{id}/agents", "summary": "Create channel agent dispatch"},
+				{"method": "DELETE", "path": "/api/v1/admin/channels/{id}/agents/{dispatchId}", "summary": "Delete channel agent dispatch"},
+				{"method": "GET", "path": "/api/v1/admin/rooms", "summary": "List live and configured rooms"},
+				{"method": "GET", "path": "/api/v1/admin/rooms/{roomName}/participants", "summary": "List participants in room"},
+				{"method": "POST", "path": "/api/v1/admin/rooms/{roomName}/participants/{identity}/kick", "summary": "Kick participant"},
+				{"method": "POST", "path": "/api/v1/admin/rooms/{roomName}/participants/{identity}/mute", "summary": "Mute/unmute participant"},
+				{"method": "POST", "path": "/api/v1/admin/rooms/{roomName}/participants/{identity}/deafen", "summary": "Deafen/undeafen participant"},
+				{"method": "POST", "path": "/api/v1/admin/rooms/{roomName}/participants/{identity}/move", "summary": "Move participant (SFU or RPC fallback)"},
+				{"method": "PUT", "path": "/api/v1/admin/rooms/{roomName}/metadata", "summary": "Update room metadata"},
+				{"method": "POST", "path": "/api/v1/admin/rooms/{roomName}/participants/{identity}/subscriptions", "summary": "Update participant track subscriptions"},
+				{"method": "GET", "path": "/api/v1/admin/bans", "summary": "List ban rules"},
+				{"method": "POST", "path": "/api/v1/admin/bans", "summary": "Create ban rule"},
+				{"method": "GET", "path": "/api/v1/admin/bans/{id}", "summary": "Get ban rule"},
+				{"method": "PATCH", "path": "/api/v1/admin/bans/{id}", "summary": "Update ban rule"},
+				{"method": "DELETE", "path": "/api/v1/admin/bans/{id}", "summary": "Delete ban rule"},
+				{"method": "GET", "path": "/api/v1/admin/allowlist", "summary": "Get allowlist mode and entries"},
+				{"method": "PUT", "path": "/api/v1/admin/allowlist", "summary": "Set allowlist mode"},
+				{"method": "POST", "path": "/api/v1/admin/allowlist/{identity}", "summary": "Upsert allowlist entry"},
+				{"method": "DELETE", "path": "/api/v1/admin/allowlist/{identity}", "summary": "Delete allowlist entry"},
+				{"method": "GET", "path": "/api/v1/admin/egress", "summary": "List Egress recordings"},
+				{"method": "POST", "path": "/api/v1/admin/rooms/{roomName}/egress/start", "summary": "Start Egress recording (non-E2EE only)"},
+				{"method": "POST", "path": "/api/v1/admin/egress/{egressID}/stop", "summary": "Stop Egress recording"},
+				{"method": "GET", "path": "/api/v1/admin/ingress", "summary": "List Ingress endpoints"},
+				{"method": "POST", "path": "/api/v1/admin/ingress", "summary": "Create Ingress endpoint"},
+				{"method": "DELETE", "path": "/api/v1/admin/ingress/{ingressID}", "summary": "Delete Ingress endpoint"},
 			},
 		}
 	})
@@ -756,7 +854,61 @@ func registerMumboPrompts(srv *Server) {
 			},
 		}, nil
 	})
+
+	srv.RegisterPrompt(Prompt{
+		Name:        "audit_access_policy",
+		Description: "Audit active bans, allowlist enforcement mode, E2EE channel policies, and recent audit log entries.",
+	}, func(_ context.Context, _ map[string]string) (GetPromptResult, error) {
+		return GetPromptResult{
+			Description: "Audit Mumbo access policy and security posture.",
+			Messages: []PromptMessage{
+				{
+					Role: "user",
+					Content: ContentBlock{
+						Type: "text",
+						Text: "Call list_bans, get_allowlist, list_channels(format=\"tree\"), get_redacted_config, and list_audit_log(limit=50). Summarize active bans, allowlist enforcement mode, E2EE-enabled channels, whether debug/admin MCP tools are enabled, and confirm no secrets appear in outputs.",
+					},
+				},
+			},
+		}, nil
+	})
+
+	srv.RegisterPrompt(Prompt{
+		Name:        "e2e_full_feature_verification",
+		Description: "Run a complete AI-agent verification pass across channels, policy, tokens, rooms, E2EE fail-closed rules, diagnostics, and redaction.",
+	}, func(_ context.Context, _ map[string]string) (GetPromptResult, error) {
+		return GetPromptResult{
+			Description: "Execute full control-plane MCP feature verification.",
+			Messages: []PromptMessage{
+				{
+					Role: "user",
+					Content: ContentBlock{
+						Type: "text",
+						Text: "Verify all control-plane features via MCP: (1) server_info, get_readiness, get_overview, get_redacted_config, get_webhook_diagnostics, get_mcp_diagnostics; (2) create/update/list/get/delete channel with audio_profile, media ACLs, and E2EE; (3) test ban and allowlist CRUD plus mint_join_token enforcement; (4) verify start_egress, create_agent_dispatch, and mint_privileged_token(agent=true) fail closed on E2EE channels; (5) simulate webhooks and inspect list_presence, list_rooms, list_events, and list_audit_log; (6) confirm zero raw secrets or JWTs appear in logs/resources.",
+					},
+				},
+			},
+		}, nil
+	})
 }
+
+func recordMCPAudit(ctx context.Context, store audit.Store, action, target, reason, outcome string, meta map[string]any) {
+	if store == nil {
+		return
+	}
+	_, _ = store.Append(ctx, audit.Entry{
+		Actor:    "mcp",
+		Role:     "admin",
+		Action:   action,
+		Target:   target,
+		Reason:   reason,
+		Outcome:  outcome,
+		Metadata: meta,
+	})
+}
+
+// Keep unused imports check clean when policy types are referenced.
+var _ = policy.AllowlistModeOff
 
 func buildChannelTree(channels []channel.Channel) []channelTreeNode {
 	known := make(map[string]struct{}, len(channels))

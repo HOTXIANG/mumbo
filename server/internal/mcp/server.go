@@ -11,8 +11,27 @@ import (
 	"sync"
 	"time"
 
+	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+	"github.com/HOTXIANG/mumbo/server/internal/observability"
+	"github.com/HOTXIANG/mumbo/server/internal/policy"
+	"github.com/HOTXIANG/mumbo/server/internal/presence"
 )
+
+// Dependencies wires optional live control-plane backends into mcp.Server
+// without introducing import cycles with server/internal/api.
+type Dependencies struct {
+	Rooms           livekit.RoomManager
+	Egress          livekit.EgressManager
+	Ingress         livekit.IngressManager
+	Agents          livekit.AgentDispatcher
+	Policy          policy.Store
+	Audit           audit.Store
+	Health          observability.HealthChecker
+	PresenceTracker *presence.Tracker
+	WebhookDiag     func() any
+	StartedAt       time.Time
+}
 
 // ToolHandler executes a registered MCP tool.
 type ToolHandler func(ctx context.Context, args json.RawMessage) (CallToolResult, error)
@@ -49,6 +68,7 @@ type Server struct {
 	prompts      []registeredPrompt
 	promptIdx    map[string]int
 	onToolCall   func(name string, isError bool)
+	deps         Dependencies
 	agents       livekit.AgentDispatcher
 	diagMu       sync.RWMutex
 	toolStats    map[string]*toolCounter
@@ -81,11 +101,41 @@ func (s *Server) SetAgentDispatcher(ad livekit.AgentDispatcher) {
 	s.diagMu.Lock()
 	defer s.diagMu.Unlock()
 	s.agents = ad
+	s.deps.Agents = ad
+}
+
+// SetDependencies updates optional backend dependencies used by control-plane MCP tools.
+func (s *Server) SetDependencies(deps Dependencies) {
+	s.diagMu.Lock()
+	defer s.diagMu.Unlock()
+	if deps.Agents == nil && s.agents != nil {
+		deps.Agents = s.agents
+	}
+	if deps.Agents != nil {
+		s.agents = deps.Agents
+	}
+	if deps.StartedAt.IsZero() && !s.deps.StartedAt.IsZero() {
+		deps.StartedAt = s.deps.StartedAt
+	}
+	s.deps = deps
+}
+
+func (s *Server) dependencies() Dependencies {
+	s.diagMu.RLock()
+	defer s.diagMu.RUnlock()
+	d := s.deps
+	if d.Agents == nil {
+		d.Agents = s.agents
+	}
+	return d
 }
 
 func (s *Server) agentDispatcher() livekit.AgentDispatcher {
 	s.diagMu.RLock()
 	defer s.diagMu.RUnlock()
+	if s.deps.Agents != nil {
+		return s.deps.Agents
+	}
 	return s.agents
 }
 
