@@ -1,0 +1,798 @@
+package sqlstore
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/HOTXIANG/mumbo/server/internal/message"
+)
+
+// MessageStore implements message.MessageStore backed by SQLite or PostgreSQL.
+type MessageStore struct {
+	db      *sql.DB
+	dialect Dialect
+	now     func() time.Time
+}
+
+// NewMessageStore constructs a SQL-backed message.MessageStore.
+func NewMessageStore(db *sql.DB, dialect Dialect, now func() time.Time) *MessageStore {
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
+	return &MessageStore{
+		db:      db,
+		dialect: dialect,
+		now:     func() time.Time { return now().UTC() },
+	}
+}
+
+// Compile-time interface check.
+var _ message.MessageStore = (*MessageStore)(nil)
+
+func validateMsgIdentity(name, raw string, required bool) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		if required {
+			return "", fmt.Errorf("%w: %s is required", message.ErrInvalidInput, name)
+		}
+		return "", nil
+	}
+	if !utf8.ValidString(trimmed) || msgContainsControl(trimmed) {
+		return "", fmt.Errorf("%w: %s contains invalid control characters", message.ErrInvalidInput, name)
+	}
+	if utf8.RuneCountInString(trimmed) > message.MaxIdentityLength {
+		return "", fmt.Errorf("%w: %s exceeds maximum length of %d", message.ErrInvalidInput, name, message.MaxIdentityLength)
+	}
+	return trimmed, nil
+}
+
+func sanitizeMsgDisplayName(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if !utf8.ValidString(raw) {
+		return "", fmt.Errorf("%w: sender_display_name must be valid UTF-8", message.ErrInvalidInput)
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if utf8.RuneCountInString(cleaned) > message.MaxDisplayNameLength {
+		return "", fmt.Errorf("%w: sender_display_name exceeds maximum length of %d", message.ErrInvalidInput, message.MaxDisplayNameLength)
+	}
+	return cleaned, nil
+}
+
+func validateMsgOptionalID(name, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if !utf8.ValidString(trimmed) || msgContainsControl(trimmed) {
+		return "", fmt.Errorf("%w: %s contains invalid characters", message.ErrInvalidInput, name)
+	}
+	if utf8.RuneCountInString(trimmed) > message.MaxReplyToIDLength {
+		return "", fmt.Errorf("%w: %s exceeds maximum length of %d", message.ErrInvalidInput, name, message.MaxReplyToIDLength)
+	}
+	return trimmed, nil
+}
+
+func msgContainsControl(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func makeMsgID(seq uint64) string {
+	var buf [4]byte
+	_, _ = rand.Read(buf[:])
+	return fmt.Sprintf("msg-%012d-%s", seq, hex.EncodeToString(buf[:]))
+}
+
+func normalizeMsgListLimit(limit int) (int, error) {
+	if limit == 0 {
+		return message.DefaultListLimit, nil
+	}
+	if limit < 0 || limit > message.MaxListLimit {
+		return 0, fmt.Errorf("%w: limit must be between 1 and %d", message.ErrInvalidInput, message.MaxListLimit)
+	}
+	return limit, nil
+}
+
+func validateMsgAttachmentIDs(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > message.MaxAttachmentsPerMessage {
+		return nil, fmt.Errorf("%w: attachment_ids exceeds maximum of %d", message.ErrInvalidInput, message.MaxAttachmentsPerMessage)
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		id, err := validateMsgOptionalID("attachment_id", item)
+		if err != nil {
+			return nil, err
+		}
+		if id == "" {
+			return nil, fmt.Errorf("%w: attachment_ids must not contain empty values", message.ErrInvalidInput)
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+func encodeAttachmentIDs(ids []string) (string, error) {
+	if len(ids) == 0 {
+		return "", nil
+	}
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func scanMessage(scanner interface {
+	Scan(dest ...any) error
+}) (message.Message, error) {
+	var (
+		m              message.Message
+		scopeStr       string
+		formatStr      string
+		attachmentsRaw string
+		createdRaw     string
+	)
+	if err := scanner.Scan(
+		&m.Seq,
+		&m.ID,
+		&m.ClientMsgID,
+		&scopeStr,
+		&m.ChannelID,
+		&m.SenderIdentity,
+		&m.SenderDisplayName,
+		&m.RecipientIdentity,
+		&m.Body,
+		&formatStr,
+		&m.ReplyToID,
+		&m.TreeRootID,
+		&attachmentsRaw,
+		&createdRaw,
+	); err != nil {
+		return message.Message{}, err
+	}
+	m.Scope = message.Scope(scopeStr)
+	m.Format = message.Format(formatStr)
+	if strings.TrimSpace(attachmentsRaw) != "" {
+		if err := json.Unmarshal([]byte(attachmentsRaw), &m.AttachmentIDs); err != nil {
+			return message.Message{}, fmt.Errorf("parse message %q attachment_ids: %w", m.ID, err)
+		}
+	}
+	ts, err := parseTime(createdRaw)
+	if err != nil {
+		return message.Message{}, fmt.Errorf("parse message %q created_at: %w", m.ID, err)
+	}
+	m.CreatedAt = ts
+	return m, nil
+}
+
+// Create persists a single channel or direct message idempotently by client_msg_id.
+func (s *MessageStore) Create(in message.CreateInput) (message.Message, bool, error) {
+	clientMsgID, err := message.ValidateClientMsgID(in.ClientMsgID)
+	if err != nil {
+		return message.Message{}, false, err
+	}
+	if in.Scope != message.ScopeChannel && in.Scope != message.ScopeDirect {
+		return message.Message{}, false, fmt.Errorf("%w: scope must be %q or %q", message.ErrInvalidInput, message.ScopeChannel, message.ScopeDirect)
+	}
+	senderID, err := validateMsgIdentity("sender_identity", in.SenderIdentity, true)
+	if err != nil {
+		return message.Message{}, false, err
+	}
+	displayName, err := sanitizeMsgDisplayName(in.SenderDisplayName)
+	if err != nil {
+		return message.Message{}, false, err
+	}
+	format, err := message.NormalizeFormat(in.Format)
+	if err != nil {
+		return message.Message{}, false, err
+	}
+	attachmentIDs, err := validateMsgAttachmentIDs(in.AttachmentIDs)
+	if err != nil {
+		return message.Message{}, false, err
+	}
+	var body string
+	if strings.TrimSpace(in.Body) != "" || len(attachmentIDs) == 0 {
+		body, err = message.SanitizeAndValidateBody(in.Body)
+		if err != nil {
+			return message.Message{}, false, err
+		}
+	}
+	replyToID, err := validateMsgOptionalID("reply_to_id", in.ReplyToID)
+	if err != nil {
+		return message.Message{}, false, err
+	}
+
+	var channelID, recipientID string
+	if in.Scope == message.ScopeChannel {
+		channelID, err = validateMsgIdentity("channel_id", in.ChannelID, true)
+		if err != nil {
+			return message.Message{}, false, err
+		}
+		if strings.TrimSpace(in.RecipientIdentity) != "" {
+			return message.Message{}, false, fmt.Errorf("%w: recipient_identity must be empty for channel messages", message.ErrInvalidInput)
+		}
+	} else {
+		recipientID, err = validateMsgIdentity("recipient_identity", in.RecipientIdentity, true)
+		if err != nil {
+			return message.Message{}, false, err
+		}
+		if strings.TrimSpace(in.ChannelID) != "" {
+			return message.Message{}, false, fmt.Errorf("%w: channel_id must be empty for direct messages", message.ErrInvalidInput)
+		}
+	}
+
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return message.Message{}, false, fmt.Errorf("begin create message tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Check idempotency by client_msg_id.
+	existing, err := scanMessage(tx.QueryRowContext(ctx, s.dialect.Rebind(`
+		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
+		FROM messages
+		WHERE client_msg_id = ?
+		ORDER BY seq ASC
+		LIMIT 1
+	`), clientMsgID))
+	if err == nil {
+		if existing.Scope != in.Scope ||
+			existing.SenderIdentity != senderID ||
+			existing.ChannelID != channelID ||
+			existing.RecipientIdentity != recipientID {
+			return message.Message{}, false, message.ErrIdempotencyConflict
+		}
+		return existing, true, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return message.Message{}, false, fmt.Errorf("check message idempotency: %w", err)
+	}
+
+	var maxSeq uint64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM messages`).Scan(&maxSeq); err != nil {
+		return message.Message{}, false, fmt.Errorf("query max message seq: %w", err)
+	}
+	attachmentsJSON, err := encodeAttachmentIDs(attachmentIDs)
+	if err != nil {
+		return message.Message{}, false, fmt.Errorf("encode attachment_ids: %w", err)
+	}
+	seq := maxSeq + 1
+	msg := message.Message{
+		ID:                makeMsgID(seq),
+		Seq:               seq,
+		ClientMsgID:       clientMsgID,
+		Scope:             in.Scope,
+		ChannelID:         channelID,
+		SenderIdentity:    senderID,
+		SenderDisplayName: displayName,
+		RecipientIdentity: recipientID,
+		Body:              body,
+		Format:            format,
+		ReplyToID:         replyToID,
+		AttachmentIDs:     attachmentIDs,
+		CreatedAt:         s.now(),
+	}
+
+	if _, err := tx.ExecContext(ctx, s.dialect.Rebind(`
+		INSERT INTO messages (
+			seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
+			recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`),
+		msg.Seq,
+		msg.ID,
+		msg.ClientMsgID,
+		string(msg.Scope),
+		msg.ChannelID,
+		msg.SenderIdentity,
+		msg.SenderDisplayName,
+		msg.RecipientIdentity,
+		msg.Body,
+		string(msg.Format),
+		msg.ReplyToID,
+		msg.TreeRootID,
+		attachmentsJSON,
+		formatTime(msg.CreatedAt),
+	); err != nil {
+		return message.Message{}, false, fmt.Errorf("insert message: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return message.Message{}, false, fmt.Errorf("commit create message tx: %w", err)
+	}
+	return msg, false, nil
+}
+
+// CreateTreeBroadcast atomically persists a tree broadcast across TargetChannelIDs.
+func (s *MessageStore) CreateTreeBroadcast(in message.TreeBroadcastInput) ([]message.Message, bool, error) {
+	clientMsgID, err := message.ValidateClientMsgID(in.ClientMsgID)
+	if err != nil {
+		return nil, false, err
+	}
+	rootID, err := validateMsgIdentity("root_channel_id", in.RootChannelID, true)
+	if err != nil {
+		return nil, false, err
+	}
+	senderID, err := validateMsgIdentity("sender_identity", in.SenderIdentity, true)
+	if err != nil {
+		return nil, false, err
+	}
+	displayName, err := sanitizeMsgDisplayName(in.SenderDisplayName)
+	if err != nil {
+		return nil, false, err
+	}
+	format, err := message.NormalizeFormat(in.Format)
+	if err != nil {
+		return nil, false, err
+	}
+	attachmentIDs, err := validateMsgAttachmentIDs(in.AttachmentIDs)
+	if err != nil {
+		return nil, false, err
+	}
+	var body string
+	if strings.TrimSpace(in.Body) != "" || len(attachmentIDs) == 0 {
+		body, err = message.SanitizeAndValidateBody(in.Body)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	replyToID, err := validateMsgOptionalID("reply_to_id", in.ReplyToID)
+	if err != nil {
+		return nil, false, err
+	}
+
+	if len(in.TargetChannelIDs) == 0 {
+		return nil, false, fmt.Errorf("%w: at least one target channel is required", message.ErrInvalidInput)
+	}
+	seenTargets := make(map[string]struct{}, len(in.TargetChannelIDs))
+	targets := make([]string, 0, len(in.TargetChannelIDs))
+	for _, raw := range in.TargetChannelIDs {
+		tid, err := validateMsgIdentity("target_channel_id", raw, true)
+		if err != nil {
+			return nil, false, err
+		}
+		if _, dup := seenTargets[tid]; dup {
+			continue
+		}
+		seenTargets[tid] = struct{}{}
+		targets = append(targets, tid)
+	}
+	if len(targets) > message.MaxTreeBroadcastChannels {
+		return nil, false, fmt.Errorf("%w: tree broadcast target count %d exceeds limit %d", message.ErrBodyTooLarge, len(targets), message.MaxTreeBroadcastChannels)
+	}
+
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, fmt.Errorf("begin tree broadcast tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Check existing tree broadcast with same (sender_identity, root_channel_id, client_msg_id).
+	rows, err := tx.QueryContext(ctx, s.dialect.Rebind(`
+		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
+		FROM messages
+		WHERE client_msg_id = ?
+		ORDER BY seq ASC
+	`), clientMsgID)
+	if err != nil {
+		return nil, false, fmt.Errorf("check tree broadcast idempotency: %w", err)
+	}
+	var existing []message.Message
+	for rows.Next() {
+		m, err := scanMessage(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, false, err
+		}
+		existing = append(existing, m)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, false, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+
+	if len(existing) > 0 {
+		var matched []message.Message
+		for _, m := range existing {
+			if m.Scope != message.ScopeTree {
+				return nil, false, message.ErrIdempotencyConflict
+			}
+			if m.SenderIdentity == senderID && m.TreeRootID == rootID {
+				matched = append(matched, m)
+			}
+		}
+		if len(matched) > 0 {
+			return matched, true, nil
+		}
+	}
+
+	var maxSeq uint64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM messages`).Scan(&maxSeq); err != nil {
+		return nil, false, fmt.Errorf("query max message seq: %w", err)
+	}
+
+	attachmentsJSON, err := encodeAttachmentIDs(attachmentIDs)
+	if err != nil {
+		return nil, false, fmt.Errorf("encode attachment_ids: %w", err)
+	}
+	now := s.now()
+	created := make([]message.Message, 0, len(targets))
+	insertSQL := s.dialect.Rebind(`
+		INSERT INTO messages (
+			seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
+			recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`)
+	for _, tid := range targets {
+		maxSeq++
+		msg := message.Message{
+			ID:                makeMsgID(maxSeq),
+			Seq:               maxSeq,
+			ClientMsgID:       clientMsgID,
+			Scope:             message.ScopeTree,
+			ChannelID:         tid,
+			SenderIdentity:    senderID,
+			SenderDisplayName: displayName,
+			Body:              body,
+			Format:            format,
+			ReplyToID:         replyToID,
+			TreeRootID:        rootID,
+			AttachmentIDs:     attachmentIDs,
+			CreatedAt:         now,
+		}
+		if _, err := tx.ExecContext(ctx, insertSQL,
+			msg.Seq,
+			msg.ID,
+			msg.ClientMsgID,
+			string(msg.Scope),
+			msg.ChannelID,
+			msg.SenderIdentity,
+			msg.SenderDisplayName,
+			msg.RecipientIdentity,
+			msg.Body,
+			string(msg.Format),
+			msg.ReplyToID,
+			msg.TreeRootID,
+			attachmentsJSON,
+			formatTime(msg.CreatedAt),
+		); err != nil {
+			return nil, false, fmt.Errorf("insert tree broadcast message: %w", err)
+		}
+		created = append(created, msg)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, false, fmt.Errorf("commit tree broadcast tx: %w", err)
+	}
+	return created, false, nil
+}
+
+func (s *MessageStore) resolveBeforeSeq(ctx context.Context, raw string, matches func(message.Message) bool) (uint64, bool, error) {
+	cursor := strings.TrimSpace(raw)
+	if cursor == "" {
+		return 0, false, nil
+	}
+	m, err := scanMessage(s.db.QueryRowContext(ctx, s.dialect.Rebind(`
+		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
+		FROM messages
+		WHERE id = ?
+	`), cursor))
+	if err == nil {
+		if matches != nil && !matches(m) {
+			return 0, false, fmt.Errorf("%w: unknown cursor %q", message.ErrInvalidCursor, cursor)
+		}
+		return m.Seq, true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, false, fmt.Errorf("resolve message cursor: %w", err)
+	}
+	if seq, err := strconv.ParseUint(cursor, 10, 64); err == nil && seq > 0 {
+		return seq, true, nil
+	}
+	return 0, false, fmt.Errorf("%w: unknown cursor %q", message.ErrInvalidCursor, cursor)
+}
+
+func buildMsgListResult(matched []message.Message, limit int) message.ListResult {
+	hasMore := len(matched) > limit
+	if hasMore {
+		matched = matched[:limit]
+	}
+	if matched == nil {
+		matched = []message.Message{}
+	}
+	nextCursor := ""
+	if hasMore && len(matched) > 0 {
+		nextCursor = matched[len(matched)-1].ID
+	}
+	return message.ListResult{
+		Messages:   matched,
+		NextCursor: nextCursor,
+		HasMore:    hasMore,
+	}
+}
+
+// ListChannelMessages returns newest-first paginated history for channelID.
+func (s *MessageStore) ListChannelMessages(channelID string, opts message.ListOptions) (message.ListResult, error) {
+	cid, err := validateMsgIdentity("channel_id", channelID, true)
+	if err != nil {
+		return message.ListResult{}, err
+	}
+	limit, err := normalizeMsgListLimit(opts.Limit)
+	if err != nil {
+		return message.ListResult{}, err
+	}
+
+	ctx := context.Background()
+	beforeSeq, hasBefore, err := s.resolveBeforeSeq(ctx, opts.Before, func(m message.Message) bool {
+		return (m.Scope == message.ScopeChannel || m.Scope == message.ScopeTree) && m.ChannelID == cid
+	})
+	if err != nil {
+		return message.ListResult{}, err
+	}
+
+	query := `
+		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
+		FROM messages
+		WHERE scope IN ('channel', 'tree') AND channel_id = ?
+	`
+	args := []any{cid}
+	if hasBefore {
+		query += ` AND seq < ?`
+		args = append(args, beforeSeq)
+	}
+	query += ` ORDER BY seq DESC LIMIT ?`
+	args = append(args, limit+1)
+
+	rows, err := s.db.QueryContext(ctx, s.dialect.Rebind(query), args...)
+	if err != nil {
+		return message.ListResult{}, fmt.Errorf("list channel messages: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	matched := make([]message.Message, 0, limit+1)
+	for rows.Next() {
+		m, err := scanMessage(rows)
+		if err != nil {
+			return message.ListResult{}, err
+		}
+		matched = append(matched, m)
+	}
+	if err := rows.Err(); err != nil {
+		return message.ListResult{}, fmt.Errorf("iterate channel messages: %w", err)
+	}
+	return buildMsgListResult(matched, limit), nil
+}
+
+// ListDirectMessages returns newest-first paginated history for the symmetric
+// conversation between identityA and identityB.
+func (s *MessageStore) ListDirectMessages(identityA, identityB string, opts message.ListOptions) (message.ListResult, error) {
+	a, err := validateMsgIdentity("identity", identityA, true)
+	if err != nil {
+		return message.ListResult{}, err
+	}
+	b, err := validateMsgIdentity("peer_identity", identityB, true)
+	if err != nil {
+		return message.ListResult{}, err
+	}
+	limit, err := normalizeMsgListLimit(opts.Limit)
+	if err != nil {
+		return message.ListResult{}, err
+	}
+
+	ctx := context.Background()
+	beforeSeq, hasBefore, err := s.resolveBeforeSeq(ctx, opts.Before, func(m message.Message) bool {
+		return m.Scope == message.ScopeDirect &&
+			((m.SenderIdentity == a && m.RecipientIdentity == b) ||
+				(m.SenderIdentity == b && m.RecipientIdentity == a))
+	})
+	if err != nil {
+		return message.ListResult{}, err
+	}
+
+	query := `
+		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
+		FROM messages
+		WHERE scope = 'direct'
+		  AND ((sender_identity = ? AND recipient_identity = ?) OR (sender_identity = ? AND recipient_identity = ?))
+	`
+	args := []any{a, b, b, a}
+	if hasBefore {
+		query += ` AND seq < ?`
+		args = append(args, beforeSeq)
+	}
+	query += ` ORDER BY seq DESC LIMIT ?`
+	args = append(args, limit+1)
+
+	rows, err := s.db.QueryContext(ctx, s.dialect.Rebind(query), args...)
+	if err != nil {
+		return message.ListResult{}, fmt.Errorf("list direct messages: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	matched := make([]message.Message, 0, limit+1)
+	for rows.Next() {
+		m, err := scanMessage(rows)
+		if err != nil {
+			return message.ListResult{}, err
+		}
+		matched = append(matched, m)
+	}
+	if err := rows.Err(); err != nil {
+		return message.ListResult{}, fmt.Errorf("iterate direct messages: %w", err)
+	}
+	return buildMsgListResult(matched, limit), nil
+}
+
+// SetReadCursor persists (identity, channelID) -> lastReadMessageID and returns
+// the cursor with recomputed UnreadCount.
+func (s *MessageStore) SetReadCursor(identity, channelID, lastReadMessageID string) (message.ReadCursor, error) {
+	id, err := validateMsgIdentity("identity", identity, true)
+	if err != nil {
+		return message.ReadCursor{}, err
+	}
+	cid, err := validateMsgIdentity("channel_id", channelID, true)
+	if err != nil {
+		return message.ReadCursor{}, err
+	}
+	msgID, err := validateMsgOptionalID("last_read_message_id", lastReadMessageID)
+	if err != nil {
+		return message.ReadCursor{}, err
+	}
+	if msgID == "" {
+		return message.ReadCursor{}, fmt.Errorf("%w: last_read_message_id is required", message.ErrInvalidInput)
+	}
+
+	ctx := context.Background()
+	var msgSeq uint64
+	err = s.db.QueryRowContext(ctx, s.dialect.Rebind(`
+		SELECT seq
+		FROM messages
+		WHERE id = ? AND scope IN ('channel', 'tree') AND channel_id = ?
+	`), msgID, cid).Scan(&msgSeq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return message.ReadCursor{}, fmt.Errorf("%w: message %q not found in channel %q", message.ErrNotFound, msgID, cid)
+	}
+	if err != nil {
+		return message.ReadCursor{}, fmt.Errorf("lookup read cursor message: %w", err)
+	}
+
+	now := s.now()
+	if _, err := s.db.ExecContext(ctx, s.dialect.Rebind(`
+		INSERT INTO message_read_cursors (identity, channel_id, last_read_message_id, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(identity, channel_id) DO UPDATE SET
+			last_read_message_id = excluded.last_read_message_id,
+			updated_at = excluded.updated_at
+	`), id, cid, msgID, formatTime(now)); err != nil {
+		return message.ReadCursor{}, fmt.Errorf("upsert read cursor: %w", err)
+	}
+
+	unread, err := s.countUnread(ctx, cid, msgSeq)
+	if err != nil {
+		return message.ReadCursor{}, err
+	}
+	return message.ReadCursor{
+		Identity:          id,
+		ChannelID:         cid,
+		LastReadMessageID: msgID,
+		UnreadCount:       unread,
+		UpdatedAt:         now,
+	}, nil
+}
+
+// GetReadCursor returns the read cursor and current unread count for (identity, channelID).
+func (s *MessageStore) GetReadCursor(identity, channelID string) (message.ReadCursor, error) {
+	id, err := validateMsgIdentity("identity", identity, true)
+	if err != nil {
+		return message.ReadCursor{}, err
+	}
+	cid, err := validateMsgIdentity("channel_id", channelID, true)
+	if err != nil {
+		return message.ReadCursor{}, err
+	}
+
+	ctx := context.Background()
+	var (
+		lastReadMsgID string
+		updatedRaw    string
+	)
+	err = s.db.QueryRowContext(ctx, s.dialect.Rebind(`
+		SELECT last_read_message_id, updated_at
+		FROM message_read_cursors
+		WHERE identity = ? AND channel_id = ?
+	`), id, cid).Scan(&lastReadMsgID, &updatedRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		unread, err := s.countUnread(ctx, cid, 0)
+		if err != nil {
+			return message.ReadCursor{}, err
+		}
+		return message.ReadCursor{
+			Identity:    id,
+			ChannelID:   cid,
+			UnreadCount: unread,
+		}, nil
+	}
+	if err != nil {
+		return message.ReadCursor{}, fmt.Errorf("query read cursor: %w", err)
+	}
+
+	updatedAt, err := parseTime(updatedRaw)
+	if err != nil {
+		return message.ReadCursor{}, err
+	}
+
+	var afterSeq uint64
+	err = s.db.QueryRowContext(ctx, s.dialect.Rebind(`
+		SELECT seq
+		FROM messages
+		WHERE id = ? AND scope IN ('channel', 'tree') AND channel_id = ?
+	`), lastReadMsgID, cid).Scan(&afterSeq)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return message.ReadCursor{}, fmt.Errorf("resolve read cursor seq: %w", err)
+	}
+
+	unread, err := s.countUnread(ctx, cid, afterSeq)
+	if err != nil {
+		return message.ReadCursor{}, err
+	}
+	return message.ReadCursor{
+		Identity:          id,
+		ChannelID:         cid,
+		LastReadMessageID: lastReadMsgID,
+		UnreadCount:       unread,
+		UpdatedAt:         updatedAt,
+	}, nil
+}
+
+func (s *MessageStore) countUnread(ctx context.Context, channelID string, afterSeq uint64) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, s.dialect.Rebind(`
+		SELECT COUNT(*)
+		FROM messages
+		WHERE scope IN ('channel', 'tree') AND channel_id = ? AND seq > ?
+	`), channelID, afterSeq).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("count unread messages: %w", err)
+	}
+	return count, nil
+}

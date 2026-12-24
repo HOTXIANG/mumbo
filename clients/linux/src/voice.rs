@@ -268,6 +268,24 @@ pub trait VoiceTransport: Send {
     /// Pulls any asynchronous state updates (participants, reconnect state,
     /// speaking levels) from the underlying voice backend.
     fn sync_from_backend(&mut self) {}
+
+    /// Enumerates available audio input and output devices without opening the
+    /// microphone on cold start.
+    fn list_audio_devices(&self) -> mumbo_voice::AudioDeviceList {
+        mumbo_voice::AudioDeviceList::default()
+    }
+
+    /// Selects the preferred audio input device (`None` resets to system default).
+    fn set_input_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        let _ = device_id;
+        Ok(())
+    }
+
+    /// Selects the preferred audio output device (`None` resets to system default).
+    fn set_output_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        let _ = device_id;
+        Ok(())
+    }
 }
 
 /// Offline in-memory [`VoiceTransport`] used for unit tests and UI previews
@@ -755,6 +773,25 @@ impl VoiceTransport for DesktopVoiceAdapter {
 
     fn sync_from_backend(&mut self) {
         self.sync_from_inner();
+    }
+
+    fn list_audio_devices(&self) -> mumbo_voice::AudioDeviceList {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner.list_audio_devices()
+    }
+
+    fn set_input_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner
+            .set_input_device(device_id)
+            .map_err(|err| VoiceError::Transport(err.to_string()))
+    }
+
+    fn set_output_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner
+            .set_output_device(device_id)
+            .map_err(|err| VoiceError::Transport(err.to_string()))
     }
 }
 

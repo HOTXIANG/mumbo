@@ -4,6 +4,9 @@ import SwiftUI
 /// Hierarchical channel tree ported from NeoMumble's `ChannelRowView` / `UserRowView` / `TalkingAvatarView`.
 public struct ChannelTreeView: View {
     public let nodes: [MumboChannelNode]
+    public let pinnedChannels: [MumboChannel]
+    public let pinnedChannelIDs: Set<String>
+    public let hiddenChannelIDs: Set<String>
     public let activeChannelID: String?
     public let selectedChannelID: String?
     public let rootChannelID: String
@@ -11,6 +14,10 @@ public struct ChannelTreeView: View {
     public let onSelectChannel: (MumboChannel) -> Void
     public let onJoinChannel: ((MumboChannel) -> Void)?
     public let onCreateSubchannel: ((MumboChannel) -> Void)?
+    public let onEditChannel: ((MumboChannel) -> Void)?
+    public let onShowChannelInfo: ((MumboChannel) -> Void)?
+    public let onTogglePinChannel: ((MumboChannel) -> Void)?
+    public let onToggleHideChannel: ((MumboChannel) -> Void)?
     public let onDeleteChannel: ((MumboChannel) -> Void)?
     public let canDeleteChannel: ((MumboChannel) -> Bool)?
     public let onSetParticipantVolume: ((String, Double) -> Void)?
@@ -26,6 +33,9 @@ public struct ChannelTreeView: View {
 
     public init(
         nodes: [MumboChannelNode],
+        pinnedChannels: [MumboChannel] = [],
+        pinnedChannelIDs: Set<String> = [],
+        hiddenChannelIDs: Set<String> = [],
         activeChannelID: String? = nil,
         selectedChannelID: String? = nil,
         rootChannelID: String = "root",
@@ -33,6 +43,10 @@ public struct ChannelTreeView: View {
         onSelectChannel: @escaping (MumboChannel) -> Void,
         onJoinChannel: ((MumboChannel) -> Void)? = nil,
         onCreateSubchannel: ((MumboChannel) -> Void)? = nil,
+        onEditChannel: ((MumboChannel) -> Void)? = nil,
+        onShowChannelInfo: ((MumboChannel) -> Void)? = nil,
+        onTogglePinChannel: ((MumboChannel) -> Void)? = nil,
+        onToggleHideChannel: ((MumboChannel) -> Void)? = nil,
         onDeleteChannel: ((MumboChannel) -> Void)? = nil,
         canDeleteChannel: ((MumboChannel) -> Bool)? = nil,
         onSetParticipantVolume: ((String, Double) -> Void)? = nil,
@@ -44,6 +58,9 @@ public struct ChannelTreeView: View {
         serverLatencyTier: MumboLatencyTier = .unreachable
     ) {
         self.nodes = nodes
+        self.pinnedChannels = pinnedChannels
+        self.pinnedChannelIDs = pinnedChannelIDs
+        self.hiddenChannelIDs = hiddenChannelIDs
         self.activeChannelID = activeChannelID
         self.selectedChannelID = selectedChannelID
         self.rootChannelID = rootChannelID
@@ -51,6 +68,10 @@ public struct ChannelTreeView: View {
         self.onSelectChannel = onSelectChannel
         self.onJoinChannel = onJoinChannel
         self.onCreateSubchannel = onCreateSubchannel
+        self.onEditChannel = onEditChannel
+        self.onShowChannelInfo = onShowChannelInfo
+        self.onTogglePinChannel = onTogglePinChannel
+        self.onToggleHideChannel = onToggleHideChannel
         self.onDeleteChannel = onDeleteChannel
         self.canDeleteChannel = canDeleteChannel
         self.onSetParticipantVolume = onSetParticipantVolume
@@ -79,6 +100,60 @@ public struct ChannelTreeView: View {
                     .padding(.bottom, 2)
                 }
 
+                if !pinnedChannels.isEmpty {
+                    HStack(spacing: 4) {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Text("PINNED")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
+                    .padding(.top, 2)
+
+                    ForEach(pinnedChannels) { channel in
+                        let node = MumboChannelNode(channel: channel)
+                        let participants = participantsByChannel[channel.id] ?? []
+                        let deletable = canDeleteChannel?(channel) ?? (
+                            channel.id != rootChannelID && participants.isEmpty
+                        )
+                        ChannelRowView(
+                            node: node,
+                            depth: 0,
+                            isActive: channel.id == activeChannelID,
+                            isSelected: channel.id == selectedChannelID,
+                            isCollapsed: false,
+                            isPinned: true,
+                            isHidden: hiddenChannelIDs.contains(channel.id),
+                            isRoot: channel.id == rootChannelID,
+                            participants: participants,
+                            deletable: deletable,
+                            popoverParticipantID: $popoverParticipantID,
+                            onToggleCollapse: {},
+                            onSelect: { onSelectChannel(channel) },
+                            onJoin: { (onJoinChannel ?? onSelectChannel)(channel) },
+                            onCreateSubchannel: onCreateSubchannel.map { handler in { handler(channel) } },
+                            onEdit: onEditChannel.map { handler in { handler(channel) } },
+                            onShowInfo: onShowChannelInfo.map { handler in { handler(channel) } },
+                            onTogglePin: onTogglePinChannel.map { handler in { handler(channel) } },
+                            onToggleHide: onToggleHideChannel.map { handler in { handler(channel) } },
+                            onDelete: onDeleteChannel.map { handler in { handler(channel) } },
+                            onSetParticipantVolume: onSetParticipantVolume,
+                            onSetParticipantLocalMuted: onSetParticipantLocalMuted,
+                            onResetParticipantAudio: onResetParticipantAudio,
+                            onOpenAudioMixer: onOpenAudioMixer,
+                            isPriorityDuckingEnabled: isPriorityDuckingEnabled
+                        )
+                    }
+
+                    if !nodes.isEmpty {
+                        Divider()
+                            .padding(.vertical, 4)
+                    }
+                }
+
                 ForEach(visibleNodes(from: nodes, depth: 0), id: \.node.id) { entry in
                     let channel = entry.node.channel
                     let participants = participantsByChannel[entry.node.id] ?? []
@@ -94,6 +169,9 @@ public struct ChannelTreeView: View {
                         isActive: entry.node.id == activeChannelID,
                         isSelected: entry.node.id == selectedChannelID,
                         isCollapsed: collapsedChannelIDs.contains(entry.node.id),
+                        isPinned: pinnedChannelIDs.contains(entry.node.id),
+                        isHidden: hiddenChannelIDs.contains(entry.node.id),
+                        isRoot: entry.node.id == rootChannelID,
                         participants: participants,
                         deletable: deletable,
                         popoverParticipantID: $popoverParticipantID,
@@ -111,6 +189,18 @@ public struct ChannelTreeView: View {
                         onCreateSubchannel: onCreateSubchannel.map { handler in
                             { handler(channel) }
                         },
+                        onEdit: onEditChannel.map { handler in
+                            { handler(channel) }
+                        },
+                        onShowInfo: onShowChannelInfo.map { handler in
+                            { handler(channel) }
+                        },
+                        onTogglePin: onTogglePinChannel.map { handler in
+                            { handler(channel) }
+                        },
+                        onToggleHide: onToggleHideChannel.map { handler in
+                            { handler(channel) }
+                        },
                         onDelete: onDeleteChannel.map { handler in
                             { handler(channel) }
                         },
@@ -125,7 +215,7 @@ public struct ChannelTreeView: View {
             .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
             .padding(.vertical, MumboChannelMetrics.rowPaddingVertical)
         }
-        .modifier(ChannelTopScrollEdgeModifier(hasContent: !nodes.isEmpty))
+        .modifier(ChannelTopScrollEdgeModifier(hasContent: !nodes.isEmpty || !pinnedChannels.isEmpty))
     }
 
     public static func latencyTierColor(_ tier: MumboLatencyTier) -> Color {
@@ -166,6 +256,9 @@ private struct ChannelRowView: View {
     let isActive: Bool
     let isSelected: Bool
     let isCollapsed: Bool
+    let isPinned: Bool
+    let isHidden: Bool
+    let isRoot: Bool
     let participants: [MumboParticipant]
     let deletable: Bool
     @Binding var popoverParticipantID: String?
@@ -173,6 +266,10 @@ private struct ChannelRowView: View {
     let onSelect: () -> Void
     let onJoin: () -> Void
     let onCreateSubchannel: (() -> Void)?
+    let onEdit: (() -> Void)?
+    let onShowInfo: (() -> Void)?
+    let onTogglePin: (() -> Void)?
+    let onToggleHide: (() -> Void)?
     let onDelete: (() -> Void)?
     let onSetParticipantVolume: ((String, Double) -> Void)?
     let onSetParticipantLocalMuted: ((String, Bool) -> Void)?
@@ -217,8 +314,45 @@ private struct ChannelRowView: View {
 
                 Spacer()
 
-                if node.channel.isE2EEEnabled {
+                if isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .accessibilityLabel("Pinned channel")
+                        .help("Pinned locally")
+                }
+                if isHidden {
+                    Image(systemName: "eye.slash")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Hidden channel")
+                        .help("Hidden locally")
+                }
+                if node.channel.isTemporary {
+                    Image(systemName: "clock")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Temporary channel")
+                        .help("Temporary channel")
+                }
+                switch node.channel.lockState {
+                case .open:
+                    EmptyView()
+                case .passwordProtected:
                     Image(systemName: "lock.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.orange)
+                        .accessibilityLabel("Password required")
+                        .help("Password required to join")
+                case .restricted:
+                    Image(systemName: "lock.slash.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.red)
+                        .accessibilityLabel("Restricted channel")
+                        .help("Restricted: enter permission denied")
+                }
+                if node.channel.isE2EEEnabled {
+                    Image(systemName: "lock.shield.fill")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.green)
                         .accessibilityLabel("E2EE Enabled")
@@ -265,11 +399,36 @@ private struct ChannelRowView: View {
                 )
             )
             .contentShape(Rectangle())
+            .opacity(isHidden ? 0.55 : 1.0)
             .onTapGesture(count: 2, perform: onJoin)
             .onTapGesture(count: 1, perform: onSelect)
             .contextMenu {
                 Button(action: onJoin) {
                     Label(isActive ? "Rejoin Channel" : "Join Channel", systemImage: "phone.connection")
+                }
+                if let onShowInfo {
+                    Button(action: onShowInfo) {
+                        Label("Channel Info…", systemImage: "info.circle")
+                    }
+                }
+                if let onTogglePin {
+                    Button(action: onTogglePin) {
+                        Label(isPinned ? "Unpin Channel" : "Pin Channel", systemImage: isPinned ? "pin.slash" : "pin")
+                    }
+                }
+                if let onToggleHide {
+                    Button(action: onToggleHide) {
+                        Label(isHidden ? "Unhide Channel" : "Hide Channel", systemImage: isHidden ? "eye" : "eye.slash")
+                    }
+                    .disabled(isRoot && !isHidden)
+                }
+                if onEdit != nil || onCreateSubchannel != nil {
+                    Divider()
+                }
+                if let onEdit {
+                    Button(action: onEdit) {
+                        Label("Edit Channel…", systemImage: "pencil")
+                    }
                 }
                 if let onCreateSubchannel {
                     Button(action: onCreateSubchannel) {

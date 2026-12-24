@@ -907,6 +907,8 @@ func registerMumboResources(
 				{"method": "PUT", "path": "/api/v1/channels/{id}/read-cursor", "summary": "Persist caller channel read cursor"},
 				{"method": "GET", "path": "/api/v1/direct-messages/{identity}", "summary": "List direct messages with peer (strict bidirectional auth)"},
 				{"method": "POST", "path": "/api/v1/direct-messages/{identity}", "summary": "Send cross-channel direct message (strict bidirectional auth)"},
+				{"method": "POST", "path": "/api/v1/attachments", "summary": "Upload sanitized image attachment and generate thumbnail"},
+				{"method": "GET", "path": "/api/v1/attachments/{id}", "summary": "Download authenticated image attachment or thumbnail"},
 				{"method": "POST", "path": "/api/v1/loopback/session", "summary": "Create private server loopback audio monitoring session"},
 				{"method": "DELETE", "path": "/api/v1/loopback/session/{session_id}", "summary": "Idempotently delete private server loopback session"},
 				{"method": "GET", "path": "/api/v1/presence", "summary": "List active participants"},

@@ -1,17 +1,34 @@
-//! Native GTK4 / libadwaita desktop UI for Mumbo.
+//! Native GTK4 / libadwaita desktop UI for Mumbo replicating the Apple-reference
+//! NeoMumble visual design tokens (`docs/ui-reference/neomumble/`).
 //!
-//! Uses an adaptive `AdwNavigationSplitView` layout:
-//! - Sidebar: channel search, hierarchical indented channel tree (`mumbo-core`),
-//!   server connect/disconnect & refresh controls, and mute/deafen toggles.
-//! - Content: welcome/connect view when disconnected, or selected channel
-//!   details, join/leave voice controls, create/delete channel actions, and
-//!   participant list when connected.
+//! Layout overview (`AdwNavigationSplitView`, default `1100x820`, min `480x400`):
+//! - **Left sidebar**:
+//!   - Welcome & Favourite Servers cards when disconnected (RTT color pills,
+//!     add/remove bookmark, recent connections, cold-start zero-mic).
+//!   - Ancestor-preserving channel search, compact `24px` indented channel tree
+//!     (`12px` per depth), active green glow, occupancy pills, E2EE/media-ACL
+//!     badges, nested participant rows with speaking ring + local volume pill +
+//!     per-user audio popover (`0%-300%` magnetic snap, local mute, reset),
+//!     create-child-channel row, and PTT hold button when connected.
+//! - **Right content pane**:
+//!   - HeaderBar with glass capsule audio pill (`Deafen` red, `Mute` orange/red,
+//!     `Disconnect` / `Leave` red capsule).
+//!   - Empty `"No Server Connected"` card when disconnected.
+//!   - Selected channel header strip, grouped message bubbles with centered
+//!     system notices, glass composer capsule, and slim voice-status banner.
+//! - **Preferences window** (`adw::PreferencesWindow`): General (Appearance,
+//!   Close-to-Tray) and Audio & VAD (lazy device pickers, gain, transmit mode,
+//!   PTT shortcut, detection mode, Cairo 3-zone VAD meter, thresholds & hold).
+//! - **System tray**: Native Freedesktop/KDE `StatusNotifierItem` over `gio`
+//!   D-Bus with 5-state live status updates and close-to-tray lifecycle.
+//!   Gracefully degrades when no D-Bus session bus or watcher is present.
 //!
 //! All network calls run off the GTK main thread via `std::thread` and send
 //! immutable [`SessionSnapshot`] updates back over `std::sync::mpsc`, polled on
 //! the main context with `glib::timeout_add_local`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -19,17 +36,327 @@ use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk4 as gtk;
-use gtk4::glib;
+use gtk4::{cairo, gdk, gio, glib};
 use libadwaita as adw;
 use mumbo_core::mcp::VoiceConnectionState;
 use mumbo_core::{CreateChannelRequest, JoinTokenRequest};
+use mumbo_voice::AudioDeviceKind;
 
 use crate::api::{should_clear_last_event_id, DecodedSseEvent, MumboApiClient, StdSseTransport};
 use crate::hotkey::{PttReleaseReason, PttSource};
 use crate::state::{
-    MumboSessionState, ServerBookmark, SessionError, SessionSnapshot, ToastMessage, ToastSeverity,
+    derive_tray_menu_state, format_user_count, format_volume_percent, ping_quality_class,
+    should_show_message_header, AppearanceMode, ChannelMessage, MumboSessionState, ServerBookmark,
+    SessionError, SessionSnapshot, ToastMessage, ToastSeverity, TrayVoiceStatus, VadDetectionMode,
+    MAX_VAD_HOLD_MS, USER_VOLUME_MAX,
 };
-use crate::voice::{default_voice_transport, ReconnectPolicy};
+use crate::voice::{default_voice_transport, ReconnectPolicy, TransmitMode};
+
+/// NeoMumble translucent glass CSS tokens derived from
+/// `docs/ui-reference/neomumble/design-tokens.md` (Light & Dark variants).
+const NEOMUMBLE_CSS: &str = r#"
+.mumbo-window.mumbo-dark {
+    background-color: #161618;
+    color: #f5f5f7;
+}
+.mumbo-window.mumbo-light {
+    background-color: #f5f5f7;
+    color: #1c1c1e;
+}
+
+.mumbo-glass-card {
+    border-radius: 27px;
+    padding: 16px;
+}
+.mumbo-dark .mumbo-glass-card {
+    background-color: rgba(44, 44, 46, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.mumbo-light .mumbo-glass-card {
+    background-color: rgba(255, 255, 255, 0.80);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: 0 3px 8px rgba(0, 0, 0, 0.10);
+}
+
+.mumbo-logo-glow {
+    border-radius: 24px;
+    padding: 18px;
+}
+.mumbo-dark .mumbo-logo-glow {
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 0 18px rgba(255, 255, 255, 0.14), 0 6px 14px rgba(0, 0, 0, 0.22);
+}
+.mumbo-light .mumbo-logo-glow {
+    background-color: rgba(140, 128, 255, 0.12);
+    border: 1px solid rgba(140, 128, 255, 0.24);
+    box-shadow: 0 0 16px rgba(140, 128, 255, 0.18), 0 6px 14px rgba(0, 0, 0, 0.12);
+}
+
+.mumbo-fav-row {
+    border-radius: 18px;
+    padding: 10px 14px;
+    margin: 3px 0;
+}
+.mumbo-dark .mumbo-fav-row {
+    background-color: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+}
+.mumbo-light .mumbo-fav-row {
+    background-color: rgba(255, 255, 255, 0.78);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: 0 2px 7px rgba(0, 0, 0, 0.08);
+}
+.mumbo-fav-title {
+    font-size: 14px;
+    font-weight: 600;
+}
+.mumbo-fav-sub {
+    font-size: 11px;
+    opacity: 0.72;
+}
+
+.mumbo-channel-row {
+    border-radius: 12px;
+    min-height: 24px;
+    padding: 4px 8px;
+    margin: 2px 6px;
+}
+.mumbo-dark .mumbo-channel-row {
+    background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+}
+.mumbo-light .mumbo-channel-row {
+    background-color: rgba(255, 255, 255, 0.72);
+    border: 1px solid rgba(0, 0, 0, 0.06);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+}
+.mumbo-channel-active {
+    color: #34c759;
+    font-weight: 600;
+    text-shadow: 0 0 8px rgba(52, 199, 89, 0.35);
+}
+.mumbo-dark .mumbo-channel-row-active {
+    background-color: rgba(52, 199, 89, 0.15);
+    border: 1px solid rgba(52, 199, 89, 0.42);
+}
+.mumbo-light .mumbo-channel-row-active {
+    background-color: rgba(52, 199, 89, 0.16);
+    border: 1px solid rgba(52, 199, 89, 0.32);
+}
+
+.mumbo-user-row {
+    border-radius: 10px;
+    min-height: 22px;
+    padding: 2px 8px;
+    margin: 1px 8px;
+}
+.mumbo-speaking-ring {
+    border-radius: 999px;
+    padding: 2px;
+    border: 2px solid #34c759;
+    box-shadow: 0 0 6px rgba(52, 199, 89, 0.45);
+}
+.mumbo-idle-ring {
+    border-radius: 999px;
+    padding: 2px;
+    border: 2px solid transparent;
+}
+
+.mumbo-pill {
+    border-radius: 999px;
+    padding: 1px 7px;
+    font-size: 11px;
+    font-weight: 600;
+}
+.mumbo-dark .mumbo-count-pill {
+    background-color: rgba(255, 255, 255, 0.12);
+}
+.mumbo-light .mumbo-count-pill {
+    background-color: rgba(0, 0, 0, 0.08);
+}
+.mumbo-count-full {
+    background-color: rgba(255, 59, 48, 0.22);
+    color: #ff3b30;
+}
+.mumbo-badge-e2ee {
+    background-color: rgba(10, 132, 255, 0.18);
+    color: #0a84ff;
+}
+.mumbo-badge-warn {
+    background-color: rgba(255, 149, 0, 0.18);
+    color: #ff9500;
+}
+.mumbo-volume-pill {
+    background-color: rgba(255, 149, 0, 0.18);
+    color: #ff9500;
+}
+
+.ping-good {
+    color: #34c759;
+    font-weight: 600;
+    font-size: 12px;
+}
+.ping-medium {
+    color: #ffcc00;
+    font-weight: 600;
+    font-size: 12px;
+}
+.ping-bad {
+    color: #ff3b30;
+    font-weight: 600;
+    font-size: 12px;
+}
+
+.mumbo-audio-pill {
+    border-radius: 999px;
+    padding: 2px 6px;
+}
+.mumbo-dark .mumbo-audio-pill {
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+}
+.mumbo-light .mumbo-audio-pill {
+    background-color: rgba(255, 255, 255, 0.85);
+    border: 1px solid rgba(0, 0, 0, 0.10);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+}
+.mumbo-audio-btn {
+    min-width: 40px;
+    min-height: 28px;
+    border-radius: 999px;
+    padding: 0 8px;
+}
+.mumbo-btn-muted {
+    background-color: rgba(255, 149, 0, 0.24);
+    color: #ff9500;
+}
+.mumbo-btn-deafened {
+    background-color: rgba(255, 59, 48, 0.24);
+    color: #ff3b30;
+}
+.mumbo-red-capsule {
+    background-color: rgba(255, 59, 48, 0.62);
+    color: #ffffff;
+    border-radius: 999px;
+    min-height: 28px;
+    padding: 0 10px;
+}
+.mumbo-red-capsule:hover {
+    background-color: rgba(255, 59, 48, 0.78);
+}
+
+.mumbo-ptt-btn {
+    border-radius: 999px;
+    min-height: 36px;
+    font-weight: 600;
+    background-color: rgba(10, 132, 255, 0.20);
+    color: #0a84ff;
+    border: 1px solid rgba(10, 132, 255, 0.35);
+}
+.mumbo-ptt-active {
+    background-color: rgba(255, 59, 48, 0.78);
+    color: #ffffff;
+    border: 1px solid rgba(255, 59, 48, 0.90);
+}
+
+.mumbo-system-pill {
+    border-radius: 999px;
+    padding: 3px 12px;
+    font-size: 11px;
+    opacity: 0.80;
+}
+.mumbo-dark .mumbo-system-pill {
+    background-color: rgba(255, 255, 255, 0.08);
+}
+.mumbo-light .mumbo-system-pill {
+    background-color: rgba(0, 0, 0, 0.06);
+}
+.mumbo-msg-outgoing {
+    border-radius: 16px;
+    padding: 8px 12px;
+    background-color: #0a84ff;
+    color: #ffffff;
+}
+.mumbo-msg-incoming {
+    border-radius: 16px;
+    padding: 8px 12px;
+}
+.mumbo-dark .mumbo-msg-incoming {
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+}
+.mumbo-light .mumbo-msg-incoming {
+    background-color: rgba(255, 255, 255, 0.88);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+}
+.mumbo-composer-capsule {
+    border-radius: 999px;
+    padding: 4px 10px;
+}
+.mumbo-dark .mumbo-composer-capsule {
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.mumbo-light .mumbo-composer-capsule {
+    background-color: rgba(255, 255, 255, 0.88);
+    border: 1px solid rgba(0, 0, 0, 0.10);
+}
+.mumbo-voice-banner {
+    padding: 6px 14px;
+    font-size: 12px;
+}
+.mumbo-dark .mumbo-voice-banner {
+    background-color: rgba(255, 149, 0, 0.14);
+    border-top: 1px solid rgba(255, 149, 0, 0.25);
+    color: #ffd59a;
+}
+.mumbo-light .mumbo-voice-banner {
+    background-color: rgba(255, 149, 0, 0.16);
+    border-top: 1px solid rgba(255, 149, 0, 0.25);
+    color: #7c4400;
+}
+.mumbo-vad-frame {
+    border-radius: 4px;
+    border: 1px solid rgba(142, 142, 147, 0.30);
+}
+"#;
+
+const SNI_INTERFACE_XML: &str = r#"
+<node>
+  <interface name="org.kde.StatusNotifierItem">
+    <property name="Category" type="s" access="read"/>
+    <property name="Id" type="s" access="read"/>
+    <property name="Title" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="IconName" type="s" access="read"/>
+    <property name="IconThemePath" type="s" access="read"/>
+    <property name="ItemIsMenu" type="b" access="read"/>
+    <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+    <method name="Activate">
+      <arg name="x" type="i" direction="in"/>
+      <arg name="y" type="i" direction="in"/>
+    </method>
+    <method name="SecondaryActivate">
+      <arg name="x" type="i" direction="in"/>
+      <arg name="y" type="i" direction="in"/>
+    </method>
+    <method name="ContextMenu">
+      <arg name="x" type="i" direction="in"/>
+      <arg name="y" type="i" direction="in"/>
+    </method>
+    <method name="Scroll">
+      <arg name="delta" type="i" direction="in"/>
+      <arg name="orientation" type="s" direction="in"/>
+    </method>
+    <signal name="NewIcon"/>
+    <signal name="NewToolTip"/>
+    <signal name="NewStatus">
+      <arg name="status" type="s"/>
+    </signal>
+  </interface>
+</node>
+"#;
 
 #[derive(Debug)]
 struct UiUpdate {
@@ -37,28 +364,231 @@ struct UiUpdate {
     toast: Option<ToastMessage>,
 }
 
+struct TraySharedState {
+    status: TrayVoiceStatus,
+    tooltip: String,
+}
+
+/// Optional native `org.kde.StatusNotifierItem` D-Bus host implemented with
+/// zero extra Cargo dependencies using `gtk4::gio`.
+struct StatusNotifierHost {
+    connection: gio::DBusConnection,
+    registration_id: Option<gio::RegistrationId>,
+    shared: Arc<Mutex<TraySharedState>>,
+    watcher_registered: bool,
+}
+
+impl StatusNotifierHost {
+    fn try_register<F>(on_action: F) -> Option<Self>
+    where
+        F: Fn(TrayAction) + 'static,
+    {
+        let connection =
+            gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>).ok()?;
+        let node_info = gio::DBusNodeInfo::for_xml(SNI_INTERFACE_XML).ok()?;
+        let iface_info = node_info.lookup_interface("org.kde.StatusNotifierItem")?;
+        let bus_name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
+
+        let shared = Arc::new(Mutex::new(TraySharedState {
+            status: TrayVoiceStatus::Disconnected,
+            tooltip: "Mumbo — Disconnected".to_string(),
+        }));
+        let on_action = Rc::new(on_action);
+        let shared_prop = Arc::clone(&shared);
+        let on_action_cb = Rc::clone(&on_action);
+
+        let registration_id = connection
+            .register_object("/StatusNotifierItem", &iface_info)
+            .method_call(
+                move |_conn, _sender, _obj_path, _iface, method_name, _params, invocation| {
+                    match method_name {
+                        "Activate" => {
+                            on_action_cb(TrayAction::ToggleWindow);
+                            invocation.return_value(None);
+                        }
+                        "SecondaryActivate" => {
+                            on_action_cb(TrayAction::ToggleMute);
+                            invocation.return_value(None);
+                        }
+                        "ContextMenu" => {
+                            on_action_cb(TrayAction::RaiseWindow);
+                            invocation.return_value(None);
+                        }
+                        "Scroll" => {
+                            invocation.return_value(None);
+                        }
+                        _ => {
+                            invocation.return_error(
+                                gio::DBusError::UnknownMethod,
+                                "unknown StatusNotifierItem method",
+                            );
+                        }
+                    }
+                },
+            )
+            .property(move |_conn, _sender, _obj_path, _iface, prop_name| {
+                let guard = shared_prop.lock().ok();
+                let (status, tooltip) = guard
+                    .map(|g| (g.status, g.tooltip.clone()))
+                    .unwrap_or((TrayVoiceStatus::Disconnected, "Mumbo".to_string()));
+                match prop_name {
+                    "Category" => "Communications".to_variant(),
+                    "Id" => "org.mumbo.LinuxClient".to_variant(),
+                    "Title" => "Mumbo".to_variant(),
+                    "Status" => {
+                        let s = match status {
+                            TrayVoiceStatus::Disconnected => "Passive",
+                            _ => "Active",
+                        };
+                        s.to_variant()
+                    }
+                    "IconName" => status.icon_name().to_variant(),
+                    "IconThemePath" => "".to_variant(),
+                    "ItemIsMenu" => false.to_variant(),
+                    "ToolTip" => {
+                        let pixmap: Vec<(i32, i32, Vec<u8>)> = Vec::new();
+                        (status.icon_name(), pixmap, "Mumbo", tooltip.as_str()).to_variant()
+                    }
+                    _ => "".to_variant(),
+                }
+            })
+            .build()
+            .ok()?;
+
+        let _ = connection.call_sync(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "RequestName",
+            Some(&(bus_name.as_str(), 0u32).to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            1000,
+            None::<&gio::Cancellable>,
+        );
+
+        let watcher_registered = connection
+            .call_sync(
+                Some("org.kde.StatusNotifierWatcher"),
+                "/StatusNotifierWatcher",
+                "org.kde.StatusNotifierWatcher",
+                "RegisterStatusNotifierItem",
+                Some(&(bus_name.as_str(),).to_variant()),
+                None,
+                gio::DBusCallFlags::NONE,
+                1000,
+                None::<&gio::Cancellable>,
+            )
+            .is_ok();
+
+        Some(Self {
+            connection,
+            registration_id: Some(registration_id),
+            shared,
+            watcher_registered,
+        })
+    }
+
+    fn is_registered(&self) -> bool {
+        self.watcher_registered
+    }
+
+    fn update(&self, snapshot: &SessionSnapshot, window_visible: bool) {
+        let menu_state = derive_tray_menu_state(snapshot, window_visible);
+        let changed = if let Ok(mut guard) = self.shared.lock() {
+            let icon_changed = guard.status != menu_state.status;
+            let tip_changed = guard.tooltip != menu_state.tooltip;
+            guard.status = menu_state.status;
+            guard.tooltip = menu_state.tooltip.clone();
+            (icon_changed, tip_changed)
+        } else {
+            return;
+        };
+        if changed.0 {
+            let status_str = match menu_state.status {
+                TrayVoiceStatus::Disconnected => "Passive",
+                _ => "Active",
+            };
+            let _ = self.connection.emit_signal(
+                None,
+                "/StatusNotifierItem",
+                "org.kde.StatusNotifierItem",
+                "NewIcon",
+                None,
+            );
+            let _ = self.connection.emit_signal(
+                None,
+                "/StatusNotifierItem",
+                "org.kde.StatusNotifierItem",
+                "NewStatus",
+                Some(&(status_str,).to_variant()),
+            );
+        }
+        if changed.1 {
+            let _ = self.connection.emit_signal(
+                None,
+                "/StatusNotifierItem",
+                "org.kde.StatusNotifierItem",
+                "NewToolTip",
+                None,
+            );
+        }
+    }
+
+    fn unregister(&mut self) {
+        if let Some(id) = self.registration_id.take() {
+            let _ = self.connection.unregister_object(id);
+        }
+    }
+}
+
+impl Drop for StatusNotifierHost {
+    fn drop(&mut self) {
+        self.unregister();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TrayAction {
+    ToggleWindow,
+    RaiseWindow,
+    ToggleMute,
+}
+
 #[derive(Clone)]
 struct Widgets {
+    window: adw::ApplicationWindow,
     toast_overlay: adw::ToastOverlay,
     sidebar_title: adw::WindowTitle,
+    sidebar_stack: gtk::Stack,
     content_title: adw::WindowTitle,
-    channel_list: gtk::ListBox,
     content_stack: gtk::Stack,
+    favourites_box: gtk::Box,
+    recent_box: gtk::Box,
+    recent_heading: gtk::Label,
+    channel_tree_box: gtk::Box,
     server_url_entry: gtk::Entry,
     identity_entry: gtk::Entry,
+    bookmark_name_entry: gtk::Entry,
     channel_name_label: gtk::Label,
     channel_meta_label: gtk::Label,
     channel_badges_box: gtk::Box,
-    participants_list: gtk::ListBox,
+    messages_box: gtk::Box,
+    messages_scroll: gtk::ScrolledWindow,
+    message_entry: gtk::Entry,
+    message_send_button: gtk::Button,
     new_channel_entry: gtk::Entry,
     join_button: gtk::Button,
     leave_button: gtk::Button,
     delete_button: gtk::Button,
     mute_button: gtk::ToggleButton,
     deafen_button: gtk::ToggleButton,
-    audio_bar: gtk::Box,
     disconnect_button: gtk::Button,
     refresh_button: gtk::Button,
+    audio_pill: gtk::Box,
+    ptt_button: gtk::Button,
+    voice_banner: gtk::Box,
+    voice_banner_label: gtk::Label,
 }
 
 type SseStopSlot = Arc<Mutex<Option<(u64, Arc<AtomicBool>)>>>;
@@ -69,13 +599,20 @@ struct UiContext {
     widgets: Widgets,
     latest_snapshot: RefCell<SessionSnapshot>,
     syncing_audio: RefCell<bool>,
+    quitting: Cell<bool>,
     sse_stop: SseStopSlot,
+    tray: RefCell<Option<StatusNotifierHost>>,
+    last_message_count: Cell<usize>,
+    last_rendered_channel_id: RefCell<Option<String>>,
     #[cfg(debug_assertions)]
     _mcp_bridge: RefCell<Option<mumbo_core::mcp_http::McpHttpBridgeHandle>>,
 }
 
-/// Builds and presents the primary Mumbo GTK4 / libadwaita window.
+/// Builds and presents the primary Mumbo GTK4 / libadwaita window with
+/// NeoMumble Apple-reference styling and optional StatusNotifierItem tray.
 pub fn build_main_window(app: &adw::Application) {
+    install_css_provider();
+
     let initial_session = MumboSessionState::new(default_voice_transport());
     let initial_snapshot = initial_session.snapshot();
     let default_bookmark = initial_session
@@ -89,106 +626,202 @@ pub fn build_main_window(app: &adw::Application) {
     #[cfg(debug_assertions)]
     let mcp_bridge = spawn_debug_mcp_bridge();
 
-    // Sidebar widgets.
+    // Sidebar header.
     let sidebar_title = adw::WindowTitle::new("Mumbo", "Disconnected");
     let sidebar_header = adw::HeaderBar::new();
     sidebar_header.set_title_widget(Some(&sidebar_title));
+
+    let settings_button = gtk::Button::from_icon_name("emblem-system-symbolic");
+    settings_button.set_tooltip_text(Some("Preferences (Ctrl+,)"));
+    sidebar_header.pack_start(&settings_button);
+
+    let disconnect_button = gtk::Button::from_icon_name("network-offline-symbolic");
+    disconnect_button.set_tooltip_text(Some("Disconnect from server"));
+    disconnect_button.set_sensitive(false);
+    sidebar_header.pack_end(&disconnect_button);
 
     let refresh_button = gtk::Button::from_icon_name("view-refresh-symbolic");
     refresh_button.set_tooltip_text(Some("Refresh channels"));
     refresh_button.set_sensitive(false);
     sidebar_header.pack_end(&refresh_button);
 
-    let disconnect_button = gtk::Button::from_icon_name("network-offline-symbolic");
-    disconnect_button.set_tooltip_text(Some("Disconnect from server"));
-    disconnect_button.set_sensitive(false);
-    sidebar_header.pack_start(&disconnect_button);
+    // Disconnected sidebar: Welcome + Favourite Servers + Connect form + Recent.
+    let logo_icon = gtk::Image::from_icon_name("audio-headphones-symbolic");
+    logo_icon.set_pixel_size(56);
+    let logo_wrap = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    logo_wrap.set_halign(gtk::Align::Center);
+    logo_wrap.add_css_class("mumbo-logo-glow");
+    logo_wrap.append(&logo_icon);
 
+    let welcome_heading = gtk::Label::new(Some("Join a Server"));
+    welcome_heading.add_css_class("title-3");
+    let welcome_sub = gtk::Label::new(Some("Choose a favourite server or connect directly"));
+    welcome_sub.add_css_class("dim-label");
+    welcome_sub.add_css_class("caption");
+    welcome_sub.set_wrap(true);
+    welcome_sub.set_justify(gtk::Justification::Center);
+
+    let fav_heading = gtk::Label::new(Some("Favourite Servers"));
+    fav_heading.add_css_class("heading");
+    fav_heading.set_xalign(0.0);
+
+    let favourites_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+
+    let bookmark_name_entry = gtk::Entry::new();
+    bookmark_name_entry.set_placeholder_text(Some("Server label (optional)"));
+    let server_url_entry = gtk::Entry::new();
+    server_url_entry.set_placeholder_text(Some("http://127.0.0.1:8080"));
+    server_url_entry.set_text(&default_bookmark.base_url);
+    let identity_entry = gtk::Entry::new();
+    identity_entry.set_placeholder_text(Some("Identity (e.g. alice)"));
+    identity_entry.set_text(&default_bookmark.identity);
+
+    let save_bookmark_button = gtk::Button::with_label("Save");
+    let connect_button = gtk::Button::with_label("Connect");
+    connect_button.add_css_class("suggested-action");
+    connect_button.set_hexpand(true);
+
+    let connect_btn_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    connect_btn_row.append(&save_bookmark_button);
+    connect_btn_row.append(&connect_button);
+
+    let connect_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    connect_card.add_css_class("mumbo-glass-card");
+    connect_card.append(&bookmark_name_entry);
+    connect_card.append(&server_url_entry);
+    connect_card.append(&identity_entry);
+    connect_card.append(&connect_btn_row);
+
+    let recent_heading = gtk::Label::new(Some("Recent Connections"));
+    recent_heading.add_css_class("heading");
+    recent_heading.set_xalign(0.0);
+    recent_heading.set_visible(false);
+    let recent_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+
+    let welcome_sidebar = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    welcome_sidebar.set_margin_start(14);
+    welcome_sidebar.set_margin_end(14);
+    welcome_sidebar.set_margin_top(14);
+    welcome_sidebar.set_margin_bottom(14);
+    welcome_sidebar.append(&logo_wrap);
+    welcome_sidebar.append(&welcome_heading);
+    welcome_sidebar.append(&welcome_sub);
+    welcome_sidebar.append(&fav_heading);
+    welcome_sidebar.append(&favourites_box);
+    welcome_sidebar.append(&connect_card);
+    welcome_sidebar.append(&recent_heading);
+    welcome_sidebar.append(&recent_box);
+
+    let welcome_scroll = gtk::ScrolledWindow::new();
+    welcome_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    welcome_scroll.set_vexpand(true);
+    welcome_scroll.set_child(Some(&welcome_sidebar));
+
+    // Connected sidebar: search + indented channel tree with nested participants + create + PTT.
     let search_entry = gtk::SearchEntry::new();
     search_entry.set_placeholder_text(Some("Filter channels…"));
-    search_entry.set_margin_start(12);
-    search_entry.set_margin_end(12);
-    search_entry.set_margin_top(6);
+    search_entry.set_margin_start(10);
+    search_entry.set_margin_end(10);
+    search_entry.set_margin_top(8);
     search_entry.set_margin_bottom(6);
 
-    let channel_list = gtk::ListBox::new();
-    channel_list.set_selection_mode(gtk::SelectionMode::Single);
-    channel_list.add_css_class("navigation-sidebar");
+    let channel_tree_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    channel_tree_box.set_margin_start(6);
+    channel_tree_box.set_margin_end(6);
+    channel_tree_box.set_margin_bottom(8);
 
     let channel_scroll = gtk::ScrolledWindow::new();
     channel_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     channel_scroll.set_vexpand(true);
-    channel_scroll.set_child(Some(&channel_list));
+    channel_scroll.set_child(Some(&channel_tree_box));
 
-    let sidebar_body = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    sidebar_body.append(&search_entry);
-    sidebar_body.append(&channel_scroll);
+    let new_channel_entry = gtk::Entry::new();
+    new_channel_entry.set_placeholder_text(Some("New child channel…"));
+    new_channel_entry.set_hexpand(true);
+    let create_button = gtk::Button::from_icon_name("list-add-symbolic");
+    create_button.set_tooltip_text(Some("Create child channel"));
 
-    // Bottom audio controls.
-    let mute_button = gtk::ToggleButton::with_label("Mute");
-    mute_button.set_hexpand(true);
-    let deafen_button = gtk::ToggleButton::with_label("Deafen");
-    deafen_button.set_hexpand(true);
+    let create_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    create_row.set_margin_start(10);
+    create_row.set_margin_end(10);
+    create_row.set_margin_top(6);
+    create_row.set_margin_bottom(4);
+    create_row.append(&new_channel_entry);
+    create_row.append(&create_button);
 
-    let audio_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    audio_bar.set_margin_start(12);
-    audio_bar.set_margin_end(12);
-    audio_bar.set_margin_top(8);
-    audio_bar.set_margin_bottom(8);
-    audio_bar.append(&mute_button);
-    audio_bar.append(&deafen_button);
+    let ptt_button = gtk::Button::with_label("Hold to Talk (Ctrl+Space)");
+    ptt_button.add_css_class("mumbo-ptt-btn");
+    ptt_button.set_margin_start(10);
+    ptt_button.set_margin_end(10);
+    ptt_button.set_margin_top(2);
+    ptt_button.set_margin_bottom(8);
+    ptt_button.set_visible(false);
+
+    let connected_sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    connected_sidebar.append(&search_entry);
+    connected_sidebar.append(&channel_scroll);
+    connected_sidebar.append(&create_row);
+    connected_sidebar.append(&ptt_button);
+
+    let sidebar_stack = gtk::Stack::new();
+    sidebar_stack.add_named(&welcome_scroll, Some("welcome"));
+    sidebar_stack.add_named(&connected_sidebar, Some("channels"));
+    sidebar_stack.set_visible_child_name("welcome");
 
     let sidebar_toolbar = adw::ToolbarView::new();
     sidebar_toolbar.add_top_bar(&sidebar_header);
-    sidebar_toolbar.set_content(Some(&sidebar_body));
-    sidebar_toolbar.add_bottom_bar(&audio_bar);
+    sidebar_toolbar.set_content(Some(&sidebar_stack));
 
     let sidebar_page = adw::NavigationPage::builder()
         .title("Channels")
         .child(&sidebar_toolbar)
         .build();
 
-    // Content header.
+    // Content header with glass capsule audio pill (Deafen / Mute / Disconnect).
     let content_title = adw::WindowTitle::new("Mumbo", "Welcome");
     let content_header = adw::HeaderBar::new();
     content_header.set_title_widget(Some(&content_title));
 
-    // Welcome / connect view (shown when disconnected).
-    let server_url_entry = gtk::Entry::new();
-    server_url_entry.set_placeholder_text(Some("http://127.0.0.1:8080"));
-    server_url_entry.set_text(&default_bookmark.base_url);
+    let deafen_button = gtk::ToggleButton::new();
+    deafen_button.set_icon_name("audio-speakers-symbolic");
+    deafen_button.set_tooltip_text(Some("Deafen (Ctrl+Shift+D)"));
+    deafen_button.add_css_class("flat");
+    deafen_button.add_css_class("mumbo-audio-btn");
 
-    let identity_entry = gtk::Entry::new();
-    identity_entry.set_placeholder_text(Some("Identity (e.g. alice)"));
-    identity_entry.set_text(&default_bookmark.identity);
+    let mute_button = gtk::ToggleButton::new();
+    mute_button.set_icon_name("audio-input-microphone-symbolic");
+    mute_button.set_tooltip_text(Some("Mute (Ctrl+Shift+M)"));
+    mute_button.add_css_class("flat");
+    mute_button.add_css_class("mumbo-audio-btn");
 
-    let connect_button = gtk::Button::with_label("Connect");
-    connect_button.add_css_class("suggested-action");
-    connect_button.set_halign(gtk::Align::Center);
+    let leave_button = gtk::Button::from_icon_name("call-stop-symbolic");
+    leave_button.set_tooltip_text(Some("Leave Voice"));
+    leave_button.add_css_class("mumbo-red-capsule");
+    leave_button.set_sensitive(false);
 
-    let connect_form = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    connect_form.set_halign(gtk::Align::Center);
-    connect_form.set_width_request(340);
-    connect_form.append(&server_url_entry);
-    connect_form.append(&identity_entry);
-    connect_form.append(&connect_button);
+    let audio_pill = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    audio_pill.add_css_class("mumbo-audio-pill");
+    audio_pill.append(&deafen_button);
+    audio_pill.append(&mute_button);
+    audio_pill.append(&leave_button);
+    audio_pill.set_visible(false);
+    content_header.pack_end(&audio_pill);
 
-    let welcome_page = adw::StatusPage::builder()
-        .icon_name("audio-headphones-symbolic")
-        .title("Mumbo Voice")
-        .description(
-            "Connect to a mumbo-server control plane to browse channels and join voice rooms.",
-        )
-        .child(&connect_form)
+    // Content: Empty welcome card matching macos-welcome-dark/light.png.
+    let empty_page = adw::StatusPage::builder()
+        .icon_name("network-server-symbolic")
+        .title("No Server Connected")
+        .description("Select a server from the sidebar to start chatting.")
         .build();
 
-    // Connected channel detail view.
+    // Content: Channel detail + grouped messages + glass composer.
     let channel_name_label = gtk::Label::new(Some("Select a channel"));
-    channel_name_label.add_css_class("title-2");
+    channel_name_label.add_css_class("title-4");
     channel_name_label.set_xalign(0.0);
 
     let channel_meta_label = gtk::Label::new(Some(""));
     channel_meta_label.add_css_class("dim-label");
+    channel_meta_label.add_css_class("caption");
     channel_meta_label.set_xalign(0.0);
     channel_meta_label.set_wrap(true);
 
@@ -198,54 +831,76 @@ pub fn build_main_window(app: &adw::Application) {
 
     let join_button = gtk::Button::with_label("Join Voice");
     join_button.add_css_class("suggested-action");
-    let leave_button = gtk::Button::with_label("Leave Voice");
-    leave_button.set_sensitive(false);
-    let delete_button = gtk::Button::with_label("Delete Channel");
+    let delete_button = gtk::Button::from_icon_name("user-trash-symbolic");
+    delete_button.set_tooltip_text(Some("Delete channel"));
     delete_button.add_css_class("destructive-action");
 
-    let channel_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    channel_actions.append(&join_button);
-    channel_actions.append(&leave_button);
-    channel_actions.append(&delete_button);
+    let channel_info_col = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    channel_info_col.set_hexpand(true);
+    channel_info_col.append(&channel_name_label);
+    channel_info_col.append(&channel_meta_label);
+    channel_info_col.append(&channel_badges_box);
 
-    let new_channel_entry = gtk::Entry::new();
-    new_channel_entry.set_placeholder_text(Some("New child channel name"));
-    new_channel_entry.set_hexpand(true);
-    let create_button = gtk::Button::with_label("Create");
+    let channel_strip = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    channel_strip.set_margin_start(16);
+    channel_strip.set_margin_end(16);
+    channel_strip.set_margin_top(10);
+    channel_strip.set_margin_bottom(8);
+    channel_strip.append(&channel_info_col);
+    channel_strip.append(&join_button);
+    channel_strip.append(&delete_button);
 
-    let create_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    create_row.append(&new_channel_entry);
-    create_row.append(&create_button);
+    let messages_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    messages_box.set_margin_start(16);
+    messages_box.set_margin_end(16);
+    messages_box.set_margin_top(10);
+    messages_box.set_margin_bottom(12);
 
-    let participants_heading = gtk::Label::new(Some("Participants"));
-    participants_heading.add_css_class("heading");
-    participants_heading.set_xalign(0.0);
+    let messages_scroll = gtk::ScrolledWindow::new();
+    messages_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    messages_scroll.set_vexpand(true);
+    messages_scroll.set_child(Some(&messages_box));
 
-    let participants_list = gtk::ListBox::new();
-    participants_list.set_selection_mode(gtk::SelectionMode::None);
-    participants_list.add_css_class("boxed-list");
+    let message_entry = gtk::Entry::new();
+    message_entry.set_placeholder_text(Some("Type a message…"));
+    message_entry.set_hexpand(true);
+    message_entry.add_css_class("flat");
 
-    let detail_box = gtk::Box::new(gtk::Orientation::Vertical, 16);
-    detail_box.set_margin_start(24);
-    detail_box.set_margin_end(24);
-    detail_box.set_margin_top(24);
-    detail_box.set_margin_bottom(24);
-    detail_box.append(&channel_name_label);
-    detail_box.append(&channel_meta_label);
-    detail_box.append(&channel_badges_box);
-    detail_box.append(&channel_actions);
-    detail_box.append(&create_row);
-    detail_box.append(&participants_heading);
-    detail_box.append(&participants_list);
+    let message_send_button = gtk::Button::from_icon_name("go-up-symbolic");
+    message_send_button.set_tooltip_text(Some("Send message"));
+    message_send_button.add_css_class("circular");
+    message_send_button.add_css_class("suggested-action");
 
-    let detail_scroll = gtk::ScrolledWindow::new();
-    detail_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-    detail_scroll.set_vexpand(true);
-    detail_scroll.set_child(Some(&detail_box));
+    let composer_capsule = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    composer_capsule.add_css_class("mumbo-composer-capsule");
+    composer_capsule.set_margin_start(16);
+    composer_capsule.set_margin_end(16);
+    composer_capsule.set_margin_top(6);
+    composer_capsule.set_margin_bottom(8);
+    composer_capsule.append(&message_entry);
+    composer_capsule.append(&message_send_button);
+
+    let voice_banner_icon = gtk::Image::from_icon_name("audio-input-microphone-symbolic");
+    let voice_banner_label = gtk::Label::new(Some(
+        "Microphone is idle on cold start. Click Join Voice to start talking.",
+    ));
+    voice_banner_label.set_xalign(0.0);
+    voice_banner_label.set_wrap(true);
+    let voice_banner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    voice_banner.add_css_class("mumbo-voice-banner");
+    voice_banner.append(&voice_banner_icon);
+    voice_banner.append(&voice_banner_label);
+
+    let detail_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    detail_pane.append(&channel_strip);
+    detail_pane.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    detail_pane.append(&messages_scroll);
+    detail_pane.append(&composer_capsule);
+    detail_pane.append(&voice_banner);
 
     let content_stack = gtk::Stack::new();
-    content_stack.add_named(&welcome_page, Some("welcome"));
-    content_stack.add_named(&detail_scroll, Some("detail"));
+    content_stack.add_named(&empty_page, Some("welcome"));
+    content_stack.add_named(&detail_pane, Some("detail"));
     content_stack.set_visible_child_name("welcome");
 
     let content_toolbar = adw::ToolbarView::new();
@@ -260,48 +915,158 @@ pub fn build_main_window(app: &adw::Application) {
     let split_view = adw::NavigationSplitView::builder()
         .sidebar(&sidebar_page)
         .content(&content_page)
-        .min_sidebar_width(240.0)
-        .max_sidebar_width(360.0)
+        .min_sidebar_width(260.0)
+        .max_sidebar_width(380.0)
         .build();
 
     let toast_overlay = adw::ToastOverlay::new();
     toast_overlay.set_child(Some(&split_view));
 
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("Mumbo")
+        .default_width(1100)
+        .default_height(820)
+        .content(&toast_overlay)
+        .build();
+    window.set_size_request(480, 400);
+    window.add_css_class("mumbo-window");
+
+    sync_appearance_class(&window, AppearanceMode::System);
+
     let widgets = Widgets {
-        toast_overlay: toast_overlay.clone(),
+        window: window.clone(),
+        toast_overlay,
         sidebar_title,
+        sidebar_stack,
         content_title,
-        channel_list,
         content_stack,
+        favourites_box,
+        recent_box,
+        recent_heading,
+        channel_tree_box,
         server_url_entry,
         identity_entry,
+        bookmark_name_entry,
         channel_name_label,
         channel_meta_label,
         channel_badges_box,
-        participants_list,
+        messages_box,
+        messages_scroll,
+        message_entry,
+        message_send_button,
         new_channel_entry,
         join_button,
         leave_button,
         delete_button,
         mute_button,
         deafen_button,
-        audio_bar,
         disconnect_button,
         refresh_button,
+        audio_pill,
+        ptt_button,
+        voice_banner,
+        voice_banner_label,
     };
 
     let ctx = Rc::new(UiContext {
         session,
         tx,
         widgets,
-        latest_snapshot: RefCell::new(initial_snapshot),
+        latest_snapshot: RefCell::new(initial_snapshot.clone()),
         syncing_audio: RefCell::new(false),
+        quitting: Cell::new(false),
         sse_stop: Arc::new(Mutex::new(None)),
+        tray: RefCell::new(None),
+        last_message_count: Cell::new(0),
+        last_rendered_channel_id: RefCell::new(None),
         #[cfg(debug_assertions)]
         _mcp_bridge: RefCell::new(mcp_bridge),
     });
 
-    wire_signals(&ctx, &connect_button, &create_button, &search_entry);
+    // Follow OS light/dark theme dynamically when AppearanceMode::System is active.
+    let style_mgr = adw::StyleManager::default();
+    let ctx_theme = Rc::clone(&ctx);
+    style_mgr.connect_dark_notify(move |_| {
+        let mode = ctx_theme.latest_snapshot.borrow().audio_settings.appearance;
+        sync_appearance_class(&ctx_theme.widgets.window, mode);
+    });
+
+    // Register native StatusNotifierItem tray (gracefully skipped when headless).
+    let ctx_tray = Rc::clone(&ctx);
+    let tray_host = StatusNotifierHost::try_register(move |action| match action {
+        TrayAction::ToggleWindow => {
+            let visible = !ctx_tray.widgets.window.is_visible();
+            ctx_tray.widgets.window.set_visible(visible);
+            if visible {
+                ctx_tray.widgets.window.present();
+            }
+            if let Some(tray) = ctx_tray.tray.borrow().as_ref() {
+                tray.update(&ctx_tray.latest_snapshot.borrow(), visible);
+            }
+        }
+        TrayAction::RaiseWindow => {
+            ctx_tray.widgets.window.set_visible(true);
+            ctx_tray.widgets.window.present();
+            if let Some(tray) = ctx_tray.tray.borrow().as_ref() {
+                tray.update(&ctx_tray.latest_snapshot.borrow(), true);
+            }
+        }
+        TrayAction::ToggleMute => {
+            spawn_session_task(&ctx_tray, |state| {
+                let _ = state.toggle_mute()?;
+                Ok(())
+            });
+        }
+    });
+    *ctx.tray.borrow_mut() = tray_host;
+
+    // Close-to-tray lifecycle: hide window if enabled and SNI watcher is live.
+    let ctx_close = Rc::clone(&ctx);
+    window.connect_close_request(move |win| {
+        let close_to_tray = ctx_close
+            .latest_snapshot
+            .borrow()
+            .audio_settings
+            .close_to_tray;
+        let tray_ready = ctx_close
+            .tray
+            .borrow()
+            .as_ref()
+            .is_some_and(StatusNotifierHost::is_registered);
+        if close_to_tray && tray_ready && !ctx_close.quitting.get() {
+            if let Ok(mut guard) = ctx_close.session.lock() {
+                let _ = guard.handle_window_focus_lost();
+            }
+            win.set_visible(false);
+            if let Some(tray) = ctx_close.tray.borrow().as_ref() {
+                tray.update(&ctx_close.latest_snapshot.borrow(), false);
+            }
+            return glib::Propagation::Stop;
+        }
+        stop_active_sse(&ctx_close.sse_stop);
+        if let Ok(mut guard) = ctx_close.session.lock() {
+            let _ = guard.force_release_ptt(PttReleaseReason::Teardown);
+            let _ = guard.disconnect();
+        }
+        if let Some(mut tray) = ctx_close.tray.borrow_mut().take() {
+            tray.unregister();
+        }
+        glib::Propagation::Proceed
+    });
+
+    wire_app_actions(app, &ctx);
+    wire_signals(
+        &ctx,
+        &connect_button,
+        &save_bookmark_button,
+        &create_button,
+        &search_entry,
+        &settings_button,
+    );
+
+    // Initial render.
+    apply_snapshot(&ctx, initial_snapshot);
 
     // Probe Wayland GlobalShortcuts portal / X11 fallback off the UI thread so startup never blocks.
     spawn_background_task(&ctx, move |session, tx| {
@@ -352,14 +1117,6 @@ pub fn build_main_window(app: &adw::Application) {
         }
         glib::ControlFlow::Continue
     });
-
-    let window = adw::ApplicationWindow::builder()
-        .application(app)
-        .title("Mumbo")
-        .default_width(1024)
-        .default_height(680)
-        .content(&toast_overlay)
-        .build();
 
     wire_ptt_window_events(&window, &ctx);
     window.present();
@@ -434,73 +1191,167 @@ fn wire_ptt_window_events(window: &adw::ApplicationWindow, ctx: &Rc<UiContext>) 
             apply_snapshot(&ctx_focus, snap);
         }
     });
+}
 
-    // Always release PTT cleanly during window teardown.
-    let ctx_close = Rc::clone(ctx);
-    window.connect_close_request(move |_| {
-        if let Ok(mut state) = ctx_close.session.lock() {
-            let _ = state.force_release_ptt(PttReleaseReason::Teardown);
-        }
-        glib::Propagation::Proceed
+fn install_css_provider() {
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(NEOMUMBLE_CSS);
+    if let Some(display) = gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+}
+
+fn sync_appearance_class(window: &adw::ApplicationWindow, mode: AppearanceMode) {
+    let style_mgr = adw::StyleManager::default();
+    let desired = match mode {
+        AppearanceMode::System => adw::ColorScheme::Default,
+        AppearanceMode::Light => adw::ColorScheme::ForceLight,
+        AppearanceMode::Dark => adw::ColorScheme::ForceDark,
+    };
+    if style_mgr.color_scheme() != desired {
+        style_mgr.set_color_scheme(desired);
+    }
+    let is_dark = match mode {
+        AppearanceMode::System => style_mgr.is_dark(),
+        AppearanceMode::Light => false,
+        AppearanceMode::Dark => true,
+    };
+    if is_dark {
+        window.remove_css_class("mumbo-light");
+        window.add_css_class("mumbo-dark");
+    } else {
+        window.remove_css_class("mumbo-dark");
+        window.add_css_class("mumbo-light");
+    }
+}
+
+fn wire_app_actions(app: &adw::Application, ctx: &Rc<UiContext>) {
+    let mute_action = gio::SimpleAction::new("toggle-mute", None);
+    let ctx_m = Rc::clone(ctx);
+    mute_action.connect_activate(move |_, _| {
+        spawn_session_task(&ctx_m, |state| {
+            let _ = state.toggle_mute()?;
+            Ok(())
+        });
     });
+    app.add_action(&mute_action);
+    app.set_accels_for_action("app.toggle-mute", &["<Ctrl><Shift>m"]);
+
+    let deafen_action = gio::SimpleAction::new("toggle-deafen", None);
+    let ctx_d = Rc::clone(ctx);
+    deafen_action.connect_activate(move |_, _| {
+        spawn_session_task(&ctx_d, |state| {
+            let _ = state.toggle_deafen()?;
+            Ok(())
+        });
+    });
+    app.add_action(&deafen_action);
+    app.set_accels_for_action("app.toggle-deafen", &["<Ctrl><Shift>d"]);
+
+    let prefs_action = gio::SimpleAction::new("preferences", None);
+    let ctx_p = Rc::clone(ctx);
+    prefs_action.connect_activate(move |_, _| {
+        present_preferences_window(&ctx_p);
+    });
+    app.add_action(&prefs_action);
+    app.set_accels_for_action("app.preferences", &["<Ctrl>comma"]);
+
+    let quit_action = gio::SimpleAction::new("quit", None);
+    let ctx_q = Rc::clone(ctx);
+    let app_q = app.clone();
+    quit_action.connect_activate(move |_, _| {
+        ctx_q.quitting.set(true);
+        stop_active_sse(&ctx_q.sse_stop);
+        if let Ok(mut guard) = ctx_q.session.lock() {
+            let _ = guard.force_release_ptt(PttReleaseReason::Teardown);
+            let _ = guard.disconnect();
+        }
+        if let Some(mut tray) = ctx_q.tray.borrow_mut().take() {
+            tray.unregister();
+        }
+        app_q.quit();
+    });
+    app.add_action(&quit_action);
+    app.set_accels_for_action("app.quit", &["<Ctrl>q"]);
 }
 
 fn wire_signals(
     ctx: &Rc<UiContext>,
     connect_button: &gtk::Button,
+    save_bookmark_button: &gtk::Button,
     create_button: &gtk::Button,
     search_entry: &gtk::SearchEntry,
+    settings_button: &gtk::Button,
 ) {
-    // Connect button: run HTTP requests completely outside the session mutex.
+    // Preferences button.
+    let ctx_p = Rc::clone(ctx);
+    settings_button.connect_clicked(move |_| {
+        present_preferences_window(&ctx_p);
+    });
+
+    // Save bookmark button.
+    let ctx_b = Rc::clone(ctx);
+    save_bookmark_button.connect_clicked(move |_| {
+        let base_url = ctx_b.widgets.server_url_entry.text().trim().to_string();
+        if base_url.is_empty() {
+            return;
+        }
+        let identity = ctx_b.widgets.identity_entry.text().trim().to_string();
+        let display_name = if identity.is_empty() {
+            "linux-user".to_string()
+        } else {
+            identity.clone()
+        };
+        let label = ctx_b.widgets.bookmark_name_entry.text().trim().to_string();
+        let name = if label.is_empty() {
+            base_url.clone()
+        } else {
+            label
+        };
+        let id = format!("{base_url}#{display_name}");
+        let bookmark = ServerBookmark {
+            id,
+            name,
+            base_url,
+            identity: display_name.clone(),
+            display_name,
+        };
+        if let Ok(mut state) = ctx_b.session.lock() {
+            state.add_or_update_bookmark(bookmark);
+            let snapshot = state.snapshot();
+            drop(state);
+            apply_snapshot(&ctx_b, snapshot);
+        }
+    });
+
+    // Connect button.
     let ctx_c = Rc::clone(ctx);
     connect_button.connect_clicked(move |_| {
-        let base_url = ctx_c.widgets.server_url_entry.text().to_string();
+        let base_url = ctx_c.widgets.server_url_entry.text().trim().to_string();
         let identity = ctx_c.widgets.identity_entry.text().trim().to_string();
         let display_name = if identity.is_empty() {
             "linux-user".to_string()
         } else {
             identity.clone()
         };
+        let label = ctx_c.widgets.bookmark_name_entry.text().trim().to_string();
+        let name = if label.is_empty() {
+            base_url.clone()
+        } else {
+            label
+        };
         let bookmark = ServerBookmark {
-            id: "active".to_string(),
-            name: base_url.clone(),
+            id: format!("{base_url}#{display_name}"),
+            name,
             base_url,
             identity: display_name.clone(),
             display_name,
         };
-        let sse_slot = Arc::clone(&ctx_c.sse_stop);
-        spawn_background_task(&ctx_c, move |session, tx| {
-            let mut connected_sse: Option<(MumboApiClient, u64)> = None;
-            let result = (|| -> Result<(), SessionError> {
-                let client = MumboApiClient::new(&bookmark.base_url)?;
-                let start = Instant::now();
-                let _ = client.health()?;
-                let elapsed_ms = start.elapsed().as_millis() as u64;
-                let info = client.server_info()?;
-                let (channels, capabilities) = client.list_channels_with_capabilities()?;
-                let presence = client.list_presence().unwrap_or_default();
-
-                let mut guard = match session.lock() {
-                    Ok(g) => g,
-                    Err(_) => return Ok(()),
-                };
-                guard.apply_connected(
-                    client.clone(),
-                    bookmark,
-                    info,
-                    channels,
-                    presence,
-                    elapsed_ms,
-                )?;
-                guard.set_channel_capabilities(capabilities);
-                connected_sse = Some((client, guard.connection_epoch()));
-                Ok(())
-            })();
-            send_result(&session, &tx, result);
-            if let Some((client, epoch)) = connected_sse {
-                start_sse_loop(session, tx, sse_slot, client, epoch);
-            }
-        });
+        initiate_connect(&ctx_c, bookmark);
     });
 
     // Disconnect button.
@@ -510,7 +1361,7 @@ fn wire_signals(
         spawn_session_task(&ctx_c, |state| state.disconnect());
     });
 
-    // Refresh button: fetch channels & presence outside the session mutex.
+    // Refresh button.
     let ctx_c = Rc::clone(ctx);
     ctx.widgets.refresh_button.connect_clicked(move |_| {
         spawn_background_task(&ctx_c, move |session, tx| {
@@ -546,7 +1397,7 @@ fn wire_signals(
         });
     });
 
-    // Search filter.
+    // Search filter (ancestor-preserving filter in state.rs).
     let ctx_c = Rc::clone(ctx);
     search_entry.connect_search_changed(move |entry| {
         let query = entry.text().to_string();
@@ -558,24 +1409,7 @@ fn wire_signals(
         }
     });
 
-    // Channel selection.
-    let ctx_c = Rc::clone(ctx);
-    ctx.widgets
-        .channel_list
-        .connect_row_activated(move |_, row| {
-            let channel_id = row.widget_name().to_string();
-            if channel_id.is_empty() {
-                return;
-            }
-            if let Ok(mut state) = ctx_c.session.lock() {
-                state.set_selected_channel_id(Some(channel_id));
-                let snapshot = state.snapshot();
-                drop(state);
-                apply_snapshot(&ctx_c, snapshot);
-            }
-        });
-
-    // Join voice button: mint LiveKit token outside the session mutex.
+    // Join voice button.
     let ctx_c = Rc::clone(ctx);
     ctx.widgets.join_button.connect_clicked(move |_| {
         let selected = ctx_c.latest_snapshot.borrow().selected_channel_id.clone();
@@ -627,7 +1461,7 @@ fn wire_signals(
         spawn_session_task(&ctx_c, |state| state.leave_channel());
     });
 
-    // Create child channel button: run HTTP calls outside the session mutex.
+    // Create child channel button.
     let ctx_c = Rc::clone(ctx);
     create_button.connect_clicked(move |_| {
         let name = ctx_c.widgets.new_channel_entry.text().trim().to_string();
@@ -684,7 +1518,7 @@ fn wire_signals(
         });
     });
 
-    // Delete channel button: run HTTP calls outside the session mutex.
+    // Delete channel button.
     let ctx_c = Rc::clone(ctx);
     ctx.widgets.delete_button.connect_clicked(move |_| {
         let selected = ctx_c.latest_snapshot.borrow().selected_channel_id.clone();
@@ -742,6 +1576,574 @@ fn wire_signals(
             Ok(())
         });
     });
+
+    // PTT press-and-hold gesture.
+    let ptt_gesture = gtk::GestureClick::new();
+    let ctx_press = Rc::clone(ctx);
+    ptt_gesture.connect_pressed(move |_, _, _, _| {
+        spawn_session_task(&ctx_press, |state| state.set_push_to_talk_active(true));
+    });
+    let ctx_rel = Rc::clone(ctx);
+    ptt_gesture.connect_released(move |_, _, _, _| {
+        spawn_session_task(&ctx_rel, |state| state.set_push_to_talk_active(false));
+    });
+    ctx.widgets.ptt_button.add_controller(ptt_gesture);
+
+    // Send local chat message (button + Enter).
+    let ctx_send = Rc::clone(ctx);
+    let send_fn = move || {
+        let text = ctx_send.widgets.message_entry.text().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        let channel_id = ctx_send
+            .latest_snapshot
+            .borrow()
+            .selected_channel_id
+            .clone();
+        if let Some(ch_id) = channel_id {
+            ctx_send.widgets.message_entry.set_text("");
+            if let Ok(mut state) = ctx_send.session.lock() {
+                state.send_local_message(&ch_id, text);
+                let snapshot = state.snapshot();
+                drop(state);
+                apply_snapshot(&ctx_send, snapshot);
+            }
+        }
+    };
+    let send_btn_cb = send_fn.clone();
+    ctx.widgets.message_send_button.connect_clicked(move |_| {
+        send_btn_cb();
+    });
+    ctx.widgets.message_entry.connect_activate(move |_| {
+        send_fn();
+    });
+}
+
+fn initiate_connect(ctx: &Rc<UiContext>, bookmark: ServerBookmark) {
+    let sse_slot = Arc::clone(&ctx.sse_stop);
+    spawn_background_task(ctx, move |session, tx| {
+        let mut connected_sse: Option<(MumboApiClient, u64)> = None;
+        let result = (|| -> Result<(), SessionError> {
+            let client = MumboApiClient::new(&bookmark.base_url)?;
+            let start = Instant::now();
+            let _ = client.health()?;
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            let info = client.server_info()?;
+            let (channels, capabilities) = client.list_channels_with_capabilities()?;
+            let presence = client.list_presence().unwrap_or_default();
+
+            let mut guard = match session.lock() {
+                Ok(g) => g,
+                Err(_) => return Ok(()),
+            };
+            guard.apply_connected(
+                client.clone(),
+                bookmark,
+                info,
+                channels,
+                presence,
+                elapsed_ms,
+            )?;
+            guard.set_channel_capabilities(capabilities);
+            connected_sse = Some((client, guard.connection_epoch()));
+            Ok(())
+        })();
+        send_result(&session, &tx, result);
+        if let Some((client, epoch)) = connected_sse {
+            start_sse_loop(session, tx, sse_slot, client, epoch);
+        }
+    });
+}
+
+fn present_preferences_window(ctx: &Rc<UiContext>) {
+    let snapshot = ctx.latest_snapshot.borrow().clone();
+    let settings = snapshot.audio_settings.clone();
+
+    let prefs = adw::PreferencesWindow::builder()
+        .title("Preferences")
+        .transient_for(&ctx.widgets.window)
+        .modal(true)
+        .default_width(680)
+        .default_height(600)
+        .build();
+    prefs.set_destroy_with_parent(true);
+
+    // General page (Appearance + Close to Tray).
+    let general_page = adw::PreferencesPage::builder()
+        .title("General")
+        .icon_name("preferences-system-symbolic")
+        .build();
+    let general_group = adw::PreferencesGroup::builder().title("Appearance").build();
+
+    let appearance_row = adw::ComboRow::builder()
+        .title("Appearance")
+        .subtitle("Follow system theme or pin Light / Dark mode")
+        .build();
+    let appearance_model = gtk::StringList::new(&[
+        AppearanceMode::System.as_label(),
+        AppearanceMode::Light.as_label(),
+        AppearanceMode::Dark.as_label(),
+    ]);
+    appearance_row.set_model(Some(&appearance_model));
+    appearance_row.set_selected(settings.appearance.to_index());
+    let ctx_app = Rc::clone(ctx);
+    appearance_row.connect_selected_notify(move |row| {
+        let mode = AppearanceMode::from_index(row.selected());
+        sync_appearance_class(&ctx_app.widgets.window, mode);
+        if let Ok(mut guard) = ctx_app.session.lock() {
+            guard.audio_settings_mut().appearance = mode;
+            let snap = guard.snapshot();
+            drop(guard);
+            *ctx_app.latest_snapshot.borrow_mut() = snap;
+        }
+    });
+    general_group.add(&appearance_row);
+
+    let tray_row = adw::SwitchRow::builder()
+        .title("Close to System Tray")
+        .subtitle("Keep active calls running when closing the window")
+        .active(settings.close_to_tray)
+        .build();
+    let ctx_tray = Rc::clone(ctx);
+    tray_row.connect_active_notify(move |row| {
+        let enabled = row.is_active();
+        if let Ok(mut guard) = ctx_tray.session.lock() {
+            guard.audio_settings_mut().close_to_tray = enabled;
+            let snap = guard.snapshot();
+            drop(guard);
+            *ctx_tray.latest_snapshot.borrow_mut() = snap;
+        }
+    });
+    general_group.add(&tray_row);
+    general_page.add(&general_group);
+    prefs.add(&general_page);
+
+    // Audio & VAD page (matching macos-preferences-input-dark.png).
+    let audio_page = adw::PreferencesPage::builder()
+        .title("Audio & VAD")
+        .icon_name("audio-input-microphone-symbolic")
+        .build();
+
+    let devices_group = adw::PreferencesGroup::builder()
+        .title("Devices")
+        .description("Cold start keeps the microphone closed until you join and transmit.")
+        .build();
+
+    let devices = ctx
+        .session
+        .lock()
+        .map(|g| g.list_audio_devices())
+        .unwrap_or_default();
+
+    let input_ids = Rc::new(RefCell::new(Vec::<Option<String>>::new()));
+    let output_ids = Rc::new(RefCell::new(Vec::<Option<String>>::new()));
+
+    let syncing_devices = Rc::new(Cell::new(false));
+    let input_row = adw::ComboRow::builder().title("Microphone").build();
+    populate_device_combo(
+        &input_row,
+        &devices.inputs,
+        AudioDeviceKind::Input,
+        settings.selected_input_id.as_deref(),
+        &input_ids,
+        &syncing_devices,
+    );
+    let ctx_in = Rc::clone(ctx);
+    let input_ids_cb = Rc::clone(&input_ids);
+    let sync_in = Rc::clone(&syncing_devices);
+    input_row.connect_selected_notify(move |row| {
+        if sync_in.get() {
+            return;
+        }
+        let id = input_ids_cb
+            .borrow()
+            .get(row.selected() as usize)
+            .cloned()
+            .flatten();
+        if let Ok(mut guard) = ctx_in.session.lock() {
+            let _ = guard.set_input_device(id);
+            let snap = guard.snapshot();
+            drop(guard);
+            *ctx_in.latest_snapshot.borrow_mut() = snap;
+        }
+    });
+    devices_group.add(&input_row);
+
+    let output_row = adw::ComboRow::builder().title("Output Device").build();
+    populate_device_combo(
+        &output_row,
+        &devices.outputs,
+        AudioDeviceKind::Output,
+        settings.selected_output_id.as_deref(),
+        &output_ids,
+        &syncing_devices,
+    );
+    let ctx_out = Rc::clone(ctx);
+    let output_ids_cb = Rc::clone(&output_ids);
+    let sync_out = Rc::clone(&syncing_devices);
+    output_row.connect_selected_notify(move |row| {
+        if sync_out.get() {
+            return;
+        }
+        let id = output_ids_cb
+            .borrow()
+            .get(row.selected() as usize)
+            .cloned()
+            .flatten();
+        if let Ok(mut guard) = ctx_out.session.lock() {
+            let _ = guard.set_output_device(id);
+            let snap = guard.snapshot();
+            drop(guard);
+            *ctx_out.latest_snapshot.borrow_mut() = snap;
+        }
+    });
+    devices_group.add(&output_row);
+
+    let refresh_devices_btn = gtk::Button::with_label("Refresh Devices");
+    refresh_devices_btn.set_valign(gtk::Align::Center);
+    let refresh_row = adw::ActionRow::builder().title("Device List").build();
+    refresh_row.add_suffix(&refresh_devices_btn);
+    let ctx_ref = Rc::clone(ctx);
+    let in_row_ref = input_row.clone();
+    let out_row_ref = output_row.clone();
+    let in_ids_ref = Rc::clone(&input_ids);
+    let out_ids_ref = Rc::clone(&output_ids);
+    let sync_ref = Rc::clone(&syncing_devices);
+    refresh_devices_btn.connect_clicked(move |_| {
+        if let Ok(guard) = ctx_ref.session.lock() {
+            let list = guard.list_audio_devices();
+            let sel_in = guard.audio_settings().selected_input_id.clone();
+            let sel_out = guard.audio_settings().selected_output_id.clone();
+            drop(guard);
+            populate_device_combo(
+                &in_row_ref,
+                &list.inputs,
+                AudioDeviceKind::Input,
+                sel_in.as_deref(),
+                &in_ids_ref,
+                &sync_ref,
+            );
+            populate_device_combo(
+                &out_row_ref,
+                &list.outputs,
+                AudioDeviceKind::Output,
+                sel_out.as_deref(),
+                &out_ids_ref,
+                &sync_ref,
+            );
+        }
+    });
+    devices_group.add(&refresh_row);
+    audio_page.add(&devices_group);
+
+    let transmit_group = adw::PreferencesGroup::builder()
+        .title("Transmission & VAD")
+        .build();
+
+    let gain_label = gtk::Label::new(Some(&format!(
+        "{}%",
+        (settings.input_gain * 100.0).round() as u32
+    )));
+    gain_label.set_width_chars(5);
+    let gain_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 2.0, 0.05);
+    gain_scale.set_draw_value(false);
+    gain_scale.set_width_request(180);
+    gain_scale.set_value(settings.input_gain);
+    let gain_row = adw::ActionRow::builder().title("Mic Volume").build();
+    gain_row.add_suffix(&gain_scale);
+    gain_row.add_suffix(&gain_label);
+    let ctx_gain = Rc::clone(ctx);
+    let gain_lbl = gain_label.clone();
+    gain_scale.connect_value_changed(move |scale| {
+        let v = scale.value();
+        gain_lbl.set_text(&format!("{}%", (v * 100.0).round() as u32));
+        if let Ok(mut guard) = ctx_gain.session.lock() {
+            guard.audio_settings_mut().set_input_gain(v);
+            let snap = guard.snapshot();
+            drop(guard);
+            *ctx_gain.latest_snapshot.borrow_mut() = snap;
+        }
+    });
+    transmit_group.add(&gain_row);
+
+    let mode_row = adw::ComboRow::builder()
+        .title("Transmission Method")
+        .subtitle(format!("PTT shortcut: {}", settings.ptt_shortcut))
+        .build();
+    mode_row.set_model(Some(&gtk::StringList::new(&[
+        "Voice Activated",
+        "Push to Talk",
+    ])));
+    mode_row.set_selected(match snapshot.transmit_mode {
+        TransmitMode::VoiceActivity => 0,
+        TransmitMode::PushToTalk => 1,
+    });
+    let ctx_mode = Rc::clone(ctx);
+    mode_row.connect_selected_notify(move |row| {
+        let next = if row.selected() == 1 {
+            TransmitMode::PushToTalk
+        } else {
+            TransmitMode::VoiceActivity
+        };
+        if let Ok(mut guard) = ctx_mode.session.lock() {
+            guard.set_transmit_mode(next);
+            let snap = guard.snapshot();
+            drop(guard);
+            apply_snapshot(&ctx_mode, snap);
+        }
+    });
+    transmit_group.add(&mode_row);
+
+    let det_row = adw::ComboRow::builder().title("Detection Type").build();
+    det_row.set_model(Some(&gtk::StringList::new(&[
+        VadDetectionMode::Amplitude.as_label(),
+        VadDetectionMode::SignalToNoise.as_label(),
+    ])));
+    det_row.set_selected(settings.vad_detection_mode.to_index());
+    let ctx_det = Rc::clone(ctx);
+    det_row.connect_selected_notify(move |row| {
+        let mode = VadDetectionMode::from_index(row.selected());
+        if let Ok(mut guard) = ctx_det.session.lock() {
+            guard.audio_settings_mut().vad_detection_mode = mode;
+            let snap = guard.snapshot();
+            drop(guard);
+            *ctx_det.latest_snapshot.borrow_mut() = snap;
+        }
+    });
+    transmit_group.add(&det_row);
+
+    // 3-zone Cairo VAD audio meter (24px height, 4px radius, red/yellow/green).
+    let vad_lower_state = Rc::new(Cell::new(settings.vad_config.lower_threshold as f64));
+    let vad_upper_state = Rc::new(Cell::new(settings.vad_config.upper_threshold as f64));
+    let vad_meter = gtk::DrawingArea::new();
+    vad_meter.set_content_height(24);
+    vad_meter.set_content_width(240);
+    vad_meter.set_hexpand(true);
+    vad_meter.set_valign(gtk::Align::Center);
+    vad_meter.add_css_class("mumbo-vad-frame");
+    let lower_draw = Rc::clone(&vad_lower_state);
+    let upper_draw = Rc::clone(&vad_upper_state);
+    vad_meter.set_draw_func(move |_area, cr, width, height| {
+        draw_vad_meter(cr, width, height, lower_draw.get(), upper_draw.get(), 0.0);
+    });
+    let meter_row = adw::ActionRow::builder()
+        .title("Level")
+        .subtitle("Idle on cold start (0% mic capture)")
+        .build();
+    meter_row.add_suffix(&vad_meter);
+    transmit_group.add(&meter_row);
+
+    let silence_label = gtk::Label::new(Some(&format!(
+        "{}%",
+        (settings.vad_config.lower_threshold * 100.0).round() as u32
+    )));
+    silence_label.set_width_chars(5);
+    let silence_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
+    silence_scale.set_draw_value(false);
+    silence_scale.set_width_request(180);
+    silence_scale.set_value(settings.vad_config.lower_threshold as f64);
+    let silence_row = adw::ActionRow::builder().title("Silence").build();
+    silence_row.add_suffix(&silence_scale);
+    silence_row.add_suffix(&silence_label);
+
+    let speech_label = gtk::Label::new(Some(&format!(
+        "{}%",
+        (settings.vad_config.upper_threshold * 100.0).round() as u32
+    )));
+    speech_label.set_width_chars(5);
+    let speech_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.01);
+    speech_scale.set_draw_value(false);
+    speech_scale.set_width_request(180);
+    speech_scale.set_value(settings.vad_config.upper_threshold as f64);
+    let speech_row = adw::ActionRow::builder().title("Speech").build();
+    speech_row.add_suffix(&speech_scale);
+    speech_row.add_suffix(&speech_label);
+
+    let syncing_vad = Rc::new(Cell::new(false));
+    let ctx_sil = Rc::clone(ctx);
+    let sil_lbl = silence_label.clone();
+    let lower_cb = Rc::clone(&vad_lower_state);
+    let meter_cb = vad_meter.clone();
+    let sync_cb = Rc::clone(&syncing_vad);
+    silence_scale.connect_value_changed(move |scale| {
+        if sync_cb.get() {
+            return;
+        }
+        let next = if let Ok(mut guard) = ctx_sil.session.lock() {
+            guard
+                .audio_settings_mut()
+                .set_vad_lower_threshold(scale.value() as f32);
+            let clamped = guard.audio_settings().vad_config.lower_threshold as f64;
+            let snap = guard.snapshot();
+            drop(guard);
+            *ctx_sil.latest_snapshot.borrow_mut() = snap;
+            clamped
+        } else {
+            return;
+        };
+        sync_cb.set(true);
+        scale.set_value(next);
+        sync_cb.set(false);
+        lower_cb.set(next);
+        sil_lbl.set_text(&format!("{}%", (next * 100.0).round() as u32));
+        meter_cb.queue_draw();
+    });
+
+    let ctx_sp = Rc::clone(ctx);
+    let sp_lbl = speech_label.clone();
+    let upper_cb = Rc::clone(&vad_upper_state);
+    let meter_sp = vad_meter.clone();
+    let sync_sp = Rc::clone(&syncing_vad);
+    speech_scale.connect_value_changed(move |scale| {
+        if sync_sp.get() {
+            return;
+        }
+        let next = if let Ok(mut guard) = ctx_sp.session.lock() {
+            guard
+                .audio_settings_mut()
+                .set_vad_upper_threshold(scale.value() as f32);
+            let clamped = guard.audio_settings().vad_config.upper_threshold as f64;
+            let snap = guard.snapshot();
+            drop(guard);
+            *ctx_sp.latest_snapshot.borrow_mut() = snap;
+            clamped
+        } else {
+            return;
+        };
+        sync_sp.set(true);
+        scale.set_value(next);
+        sync_sp.set(false);
+        upper_cb.set(next);
+        sp_lbl.set_text(&format!("{}%", (next * 100.0).round() as u32));
+        meter_sp.queue_draw();
+    });
+
+    transmit_group.add(&silence_row);
+    transmit_group.add(&speech_row);
+
+    let hold_label = gtk::Label::new(Some(&format!(
+        "{}ms",
+        settings.vad_config.hold_duration_ms.round() as u32
+    )));
+    hold_label.set_width_chars(6);
+    let hold_scale =
+        gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, MAX_VAD_HOLD_MS, 10.0);
+    hold_scale.set_draw_value(false);
+    hold_scale.set_width_request(180);
+    hold_scale.set_value(settings.vad_config.hold_duration_ms);
+    let hold_row = adw::ActionRow::builder().title("Hold").build();
+    hold_row.add_suffix(&hold_scale);
+    hold_row.add_suffix(&hold_label);
+    let ctx_hold = Rc::clone(ctx);
+    let hold_lbl = hold_label.clone();
+    hold_scale.connect_value_changed(move |scale| {
+        let v = scale.value();
+        hold_lbl.set_text(&format!("{}ms", v.round() as u32));
+        if let Ok(mut guard) = ctx_hold.session.lock() {
+            guard.audio_settings_mut().set_vad_hold_ms(v);
+            let snap = guard.snapshot();
+            drop(guard);
+            *ctx_hold.latest_snapshot.borrow_mut() = snap;
+        }
+    });
+    transmit_group.add(&hold_row);
+
+    audio_page.add(&transmit_group);
+    prefs.add(&audio_page);
+    prefs.present();
+}
+
+fn populate_device_combo(
+    row: &adw::ComboRow,
+    devices: &[mumbo_voice::AudioDeviceInfo],
+    _kind: AudioDeviceKind,
+    selected_id: Option<&str>,
+    ids_slot: &Rc<RefCell<Vec<Option<String>>>>,
+    syncing: &Rc<Cell<bool>>,
+) {
+    let mut labels = vec!["Follow System Default".to_string()];
+    let mut ids: Vec<Option<String>> = vec![None];
+    let mut selected_idx = 0u32;
+
+    for device in devices {
+        if selected_id == Some(device.id.as_str()) {
+            selected_idx = ids.len() as u32;
+        }
+        let label = if device.is_default {
+            format!("{} (Default)", device.name)
+        } else {
+            device.name.clone()
+        };
+        labels.push(label);
+        ids.push(Some(device.id.clone()));
+    }
+
+    let str_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    *ids_slot.borrow_mut() = ids;
+    let prev = syncing.replace(true);
+    row.set_model(Some(&gtk::StringList::new(&str_refs)));
+    row.set_selected(selected_idx);
+    syncing.set(prev);
+}
+
+/// Renders the NeoMumble 3-zone VAD audio bar (`24px` height, `4px` radius):
+/// red `[0, lower]`, yellow `[lower, upper]`, green `[upper, 1.0]`, plus two
+/// `2px` vertical threshold markers.
+fn draw_vad_meter(
+    cr: &cairo::Context,
+    width: i32,
+    height: i32,
+    lower: f64,
+    upper: f64,
+    level: f64,
+) {
+    let w = width as f64;
+    let h = height as f64;
+    let low = lower.clamp(0.0, 1.0);
+    let high = upper.clamp(low, 1.0);
+    let lvl = level.clamp(0.0, 1.0);
+
+    // Background 20% tinted zones.
+    cr.set_source_rgba(1.0, 0.23, 0.19, 0.22);
+    cr.rectangle(0.0, 0.0, w * low, h);
+    let _ = cr.fill();
+
+    cr.set_source_rgba(1.0, 0.80, 0.0, 0.22);
+    cr.rectangle(w * low, 0.0, w * (high - low), h);
+    let _ = cr.fill();
+
+    cr.set_source_rgba(0.20, 0.78, 0.35, 0.22);
+    cr.rectangle(w * high, 0.0, w * (1.0 - high), h);
+    let _ = cr.fill();
+
+    // Active foreground fill clipped to level.
+    if lvl > 0.0 {
+        let r_end = lvl.min(low);
+        if r_end > 0.0 {
+            cr.set_source_rgba(1.0, 0.23, 0.19, 0.92);
+            cr.rectangle(0.0, 0.0, w * r_end, h);
+            let _ = cr.fill();
+        }
+        if lvl > low {
+            let y_end = lvl.min(high);
+            cr.set_source_rgba(1.0, 0.80, 0.0, 0.92);
+            cr.rectangle(w * low, 0.0, w * (y_end - low), h);
+            let _ = cr.fill();
+        }
+        if lvl > high {
+            cr.set_source_rgba(0.20, 0.78, 0.35, 0.92);
+            cr.rectangle(w * high, 0.0, w * (lvl - high), h);
+            let _ = cr.fill();
+        }
+    }
+
+    // Two 2px threshold marker lines.
+    cr.set_source_rgba(0.95, 0.95, 0.97, 0.55);
+    cr.rectangle((w * low - 1.0).max(0.0), 0.0, 2.0, h);
+    let _ = cr.fill();
+    cr.rectangle((w * high - 1.0).max(0.0), 0.0, 2.0, h);
+    let _ = cr.fill();
 }
 
 fn spawn_background_task<F>(ctx: &Rc<UiContext>, op: F)
@@ -789,7 +2191,7 @@ fn send_result(
     let _ = tx.send(UiUpdate { snapshot, toast });
 }
 
-fn apply_update(ctx: &UiContext, update: UiUpdate) {
+fn apply_update(ctx: &Rc<UiContext>, update: UiUpdate) {
     apply_snapshot(ctx, update.snapshot);
     if let Some(toast) = update.toast {
         let text = if toast.message.is_empty() {
@@ -802,8 +2204,13 @@ fn apply_update(ctx: &UiContext, update: UiUpdate) {
     }
 }
 
-fn apply_snapshot(ctx: &UiContext, snapshot: SessionSnapshot) {
+fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     *ctx.latest_snapshot.borrow_mut() = snapshot.clone();
+    sync_appearance_class(&ctx.widgets.window, snapshot.audio_settings.appearance);
+
+    if let Some(tray) = ctx.tray.borrow().as_ref() {
+        tray.update(&snapshot, ctx.widgets.window.is_visible());
+    }
 
     ctx.widgets
         .disconnect_button
@@ -811,8 +2218,8 @@ fn apply_snapshot(ctx: &UiContext, snapshot: SessionSnapshot) {
     ctx.widgets
         .refresh_button
         .set_sensitive(snapshot.is_connected);
+    ctx.widgets.audio_pill.set_visible(snapshot.is_connected);
 
-    // Update header subtitle.
     let subtitle = if let Some(info) = &snapshot.server_info {
         match snapshot.latency_ms {
             Some(ms) => format!("{} ({ms} ms)", info.name),
@@ -823,58 +2230,79 @@ fn apply_snapshot(ctx: &UiContext, snapshot: SessionSnapshot) {
     };
     ctx.widgets.sidebar_title.set_subtitle(&subtitle);
 
-    // Rebuild channel tree rows.
-    ctx.widgets.channel_list.remove_all();
-    for entry in &snapshot.flat_channels {
-        let is_active = snapshot.active_channel_id.as_deref() == Some(entry.channel.id.as_str());
-        let row = adw::ActionRow::builder()
-            .title(&entry.channel.name)
-            .subtitle(&entry.channel.room_name)
-            .use_markup(false)
-            .activatable(true)
-            .build();
-        row.set_widget_name(&entry.channel.id);
-        let indent = (entry.depth.min(8) as i32) * 16;
-        row.set_margin_start(indent);
-
-        let icon = gtk::Image::from_icon_name(if is_active {
-            "audio-speakers-symbolic"
-        } else {
-            "folder-symbolic"
-        });
-        row.add_prefix(&icon);
-        for badge in snapshot.channel_badges(&entry.channel.id) {
-            let badge_label = gtk::Label::new(Some(&badge.label));
-            badge_label.add_css_class("caption");
-            badge_label.add_css_class(badge.css_class);
-            badge_label.set_valign(gtk::Align::Center);
-            row.add_suffix(&badge_label);
-        }
-        ctx.widgets.channel_list.append(&row);
-        if snapshot.selected_channel_id.as_deref() == Some(entry.channel.id.as_str()) {
-            ctx.widgets.channel_list.select_row(Some(&row));
-        }
-    }
-
-    // Update audio toggle buttons without re-entering handlers.
+    // Sync audio pill icons and semantic colors (Deafen red > Mute orange).
     *ctx.syncing_audio.borrow_mut() = true;
     ctx.widgets.mute_button.set_active(snapshot.is_muted);
     ctx.widgets.deafen_button.set_active(snapshot.is_deafened);
-    ctx.widgets.audio_bar.set_tooltip_text(Some(&format!(
+    ctx.widgets.audio_pill.set_tooltip_text(Some(&format!(
         "PTT: {} ({})",
         snapshot.ptt_hotkey.display_label(),
         snapshot.ptt_backend.label()
     )));
     *ctx.syncing_audio.borrow_mut() = false;
 
+    ctx.widgets
+        .deafen_button
+        .remove_css_class("mumbo-btn-deafened");
+    ctx.widgets.mute_button.remove_css_class("mumbo-btn-muted");
+    ctx.widgets
+        .mute_button
+        .remove_css_class("mumbo-btn-deafened");
+    if snapshot.is_deafened {
+        ctx.widgets
+            .deafen_button
+            .set_icon_name("audio-volume-muted-symbolic");
+        ctx.widgets
+            .deafen_button
+            .add_css_class("mumbo-btn-deafened");
+        ctx.widgets
+            .mute_button
+            .set_icon_name("microphone-disabled-symbolic");
+        ctx.widgets.mute_button.add_css_class("mumbo-btn-deafened");
+    } else if snapshot.is_muted {
+        ctx.widgets
+            .deafen_button
+            .set_icon_name("audio-speakers-symbolic");
+        ctx.widgets
+            .mute_button
+            .set_icon_name("microphone-disabled-symbolic");
+        ctx.widgets.mute_button.add_css_class("mumbo-btn-muted");
+    } else {
+        ctx.widgets
+            .deafen_button
+            .set_icon_name("audio-speakers-symbolic");
+        ctx.widgets
+            .mute_button
+            .set_icon_name("audio-input-microphone-symbolic");
+    }
+
+    // Update PTT hold button visibility & active state.
+    let show_ptt = snapshot.is_connected && snapshot.transmit_mode == TransmitMode::PushToTalk;
+    ctx.widgets.ptt_button.set_visible(show_ptt);
+    if snapshot.is_transmitting {
+        ctx.widgets.ptt_button.add_css_class("mumbo-ptt-active");
+        ctx.widgets.ptt_button.set_label("Transmitting…");
+    } else {
+        ctx.widgets.ptt_button.remove_css_class("mumbo-ptt-active");
+        ctx.widgets.ptt_button.set_label(&format!(
+            "Hold to Talk ({})",
+            snapshot.audio_settings.ptt_shortcut
+        ));
+    }
+
     if !snapshot.is_connected {
+        ctx.widgets.sidebar_stack.set_visible_child_name("welcome");
+        ctx.widgets.content_stack.set_visible_child_name("welcome");
         ctx.widgets.content_title.set_title("Mumbo");
         ctx.widgets.content_title.set_subtitle("Welcome");
-        ctx.widgets.content_stack.set_visible_child_name("welcome");
+        rebuild_favourites(ctx, &snapshot);
         return;
     }
 
+    ctx.widgets.sidebar_stack.set_visible_child_name("channels");
     ctx.widgets.content_stack.set_visible_child_name("detail");
+
+    rebuild_channel_tree(ctx, &snapshot);
 
     let selected = snapshot.selected_channel_id.as_deref().and_then(|id| {
         snapshot
@@ -893,23 +2321,28 @@ fn apply_snapshot(ctx: &UiContext, snapshot: SessionSnapshot) {
         ctx.widgets.content_title.set_subtitle(&channel.room_name);
         ctx.widgets.channel_name_label.set_text(&channel.name);
         let meta = if channel.description.is_empty() {
-            format!("ID: {} · Room: {}", channel.id, channel.room_name)
+            format!("Room: {}", channel.room_name)
         } else {
-            format!(
-                "{} · ID: {} · Room: {}",
-                channel.description, channel.id, channel.room_name
-            )
+            format!("{} · Room: {}", channel.description, channel.room_name)
         };
         ctx.widgets.channel_meta_label.set_text(&meta);
+        ctx.widgets
+            .message_entry
+            .set_placeholder_text(Some(&format!("Message #{}…", channel.name)));
+
         while let Some(child) = ctx.widgets.channel_badges_box.first_child() {
             ctx.widgets.channel_badges_box.remove(&child);
         }
         let badges = snapshot.channel_badges(&channel.id);
         for badge in &badges {
-            let badge_label = gtk::Label::new(Some(&badge.label));
-            badge_label.add_css_class("caption");
-            badge_label.add_css_class(badge.css_class);
-            ctx.widgets.channel_badges_box.append(&badge_label);
+            let lbl = gtk::Label::new(Some(&badge.label));
+            lbl.add_css_class("mumbo-pill");
+            lbl.add_css_class(if badge.css_class == "accent" {
+                "mumbo-badge-e2ee"
+            } else {
+                "mumbo-badge-warn"
+            });
+            ctx.widgets.channel_badges_box.append(&lbl);
         }
         ctx.widgets
             .channel_badges_box
@@ -931,56 +2364,477 @@ fn apply_snapshot(ctx: &UiContext, snapshot: SessionSnapshot) {
 
     let in_voice = matches!(snapshot.voice_state, VoiceConnectionState::Connected { .. });
     ctx.widgets.leave_button.set_sensitive(in_voice);
-
-    // Rebuild participants list combining server presence and local voice transport participants.
-    ctx.widgets.participants_list.remove_all();
-    let selected_id = snapshot.selected_channel_id.as_deref();
-    let mut shown = 0usize;
-
-    for p in &snapshot.presence {
-        if selected_id.is_some() && Some(p.channel_id.as_str()) != selected_id {
-            continue;
-        }
-        let status = if p.is_muted { "Muted" } else { "Active" };
-        let row = adw::ActionRow::builder()
-            .title(&p.display_name)
-            .subtitle(status)
-            .use_markup(false)
-            .build();
-        ctx.widgets.participants_list.append(&row);
-        shown += 1;
+    ctx.widgets.voice_banner.set_visible(!in_voice);
+    if !in_voice {
+        ctx.widgets
+            .voice_banner_label
+            .set_text("Microphone is idle on cold start. Click Join Voice to connect audio.");
     }
 
-    if selected_id == snapshot.active_channel_id.as_deref() && selected_id.is_some() {
-        for p in &snapshot.local_participants {
-            if snapshot.presence.iter().any(|r| r.identity == p.identity) {
+    rebuild_messages(ctx, &snapshot);
+}
+
+fn rebuild_favourites(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
+    while let Some(child) = ctx.widgets.favourites_box.first_child() {
+        ctx.widgets.favourites_box.remove(&child);
+    }
+    for bookmark in &snapshot.bookmarks {
+        let row = build_bookmark_row(
+            ctx,
+            bookmark,
+            snapshot.last_ping_ms.get(&bookmark.base_url).copied(),
+            true,
+        );
+        ctx.widgets.favourites_box.append(&row);
+    }
+
+    while let Some(child) = ctx.widgets.recent_box.first_child() {
+        ctx.widgets.recent_box.remove(&child);
+    }
+    ctx.widgets
+        .recent_heading
+        .set_visible(!snapshot.recent_bookmarks.is_empty());
+    for bookmark in &snapshot.recent_bookmarks {
+        let row = build_bookmark_row(
+            ctx,
+            bookmark,
+            snapshot.last_ping_ms.get(&bookmark.base_url).copied(),
+            false,
+        );
+        ctx.widgets.recent_box.append(&row);
+    }
+}
+
+fn build_bookmark_row(
+    ctx: &Rc<UiContext>,
+    bookmark: &ServerBookmark,
+    ping_ms: Option<u64>,
+    removable: bool,
+) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.add_css_class("mumbo-fav-row");
+
+    let text_col = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    text_col.set_hexpand(true);
+    let title = gtk::Label::new(Some(&bookmark.name));
+    title.add_css_class("mumbo-fav-title");
+    title.set_xalign(0.0);
+    let sub = gtk::Label::new(Some(&format!(
+        "{} · {}",
+        bookmark.base_url, bookmark.identity
+    )));
+    sub.add_css_class("mumbo-fav-sub");
+    sub.set_xalign(0.0);
+    sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    text_col.append(&title);
+    text_col.append(&sub);
+    row.append(&text_col);
+
+    if let Some(ms) = ping_ms {
+        let ping_lbl = gtk::Label::new(Some(&format!("{ms} ms")));
+        ping_lbl.add_css_class(ping_quality_class(ms));
+        ping_lbl.set_valign(gtk::Align::Center);
+        row.append(&ping_lbl);
+    }
+
+    let join_btn = gtk::Button::from_icon_name("go-next-symbolic");
+    join_btn.add_css_class("flat");
+    join_btn.set_tooltip_text(Some("Connect"));
+    let ctx_j = Rc::clone(ctx);
+    let bm_j = bookmark.clone();
+    join_btn.connect_clicked(move |_| {
+        initiate_connect(&ctx_j, bm_j.clone());
+    });
+    row.append(&join_btn);
+
+    if removable {
+        let del_btn = gtk::Button::from_icon_name("edit-delete-symbolic");
+        del_btn.add_css_class("flat");
+        del_btn.set_tooltip_text(Some("Remove favourite"));
+        let ctx_d = Rc::clone(ctx);
+        let id_d = bookmark.id.clone();
+        del_btn.connect_clicked(move |_| {
+            if let Ok(mut state) = ctx_d.session.lock() {
+                state.remove_bookmark(&id_d);
+                let snap = state.snapshot();
+                drop(state);
+                apply_snapshot(&ctx_d, snap);
+            }
+        });
+        row.append(&del_btn);
+    }
+
+    row
+}
+
+fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
+    while let Some(child) = ctx.widgets.channel_tree_box.first_child() {
+        ctx.widgets.channel_tree_box.remove(&child);
+    }
+
+    // Index local voice participants by identity for speaking/deafen overlays.
+    let local_by_id: HashMap<&str, &crate::voice::ParticipantState> = snapshot
+        .local_participants
+        .iter()
+        .map(|p| (p.identity.as_str(), p))
+        .collect();
+
+    for entry in &snapshot.flat_channels {
+        let ch = &entry.channel;
+        let is_active = snapshot.active_channel_id.as_deref() == Some(ch.id.as_str());
+        let is_selected = snapshot.selected_channel_id.as_deref() == Some(ch.id.as_str());
+        let indent = (entry.depth.min(8) as i32) * 12;
+
+        let row_btn = gtk::Button::new();
+        row_btn.add_css_class("flat");
+        row_btn.add_css_class("mumbo-channel-row");
+        if is_active || is_selected {
+            row_btn.add_css_class("mumbo-channel-row-active");
+        }
+        row_btn.set_margin_start(6 + indent);
+
+        let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let icon = gtk::Image::from_icon_name(if is_active {
+            "audio-speakers-symbolic"
+        } else {
+            "view-list-bullet-symbolic"
+        });
+        if is_active {
+            icon.add_css_class("mumbo-channel-active");
+        }
+        row_box.append(&icon);
+
+        let name_lbl = gtk::Label::new(Some(&ch.name));
+        name_lbl.set_xalign(0.0);
+        name_lbl.set_hexpand(true);
+        name_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        if is_active {
+            name_lbl.add_css_class("mumbo-channel-active");
+        }
+        row_box.append(&name_lbl);
+
+        for badge in snapshot.channel_badges(&ch.id) {
+            let short = if badge.label.starts_with("E2EE") {
+                "E2EE"
+            } else if badge.label == "No Screen Share" {
+                "No SS"
+            } else {
+                "No Vid"
+            };
+            let b_lbl = gtk::Label::new(Some(short));
+            b_lbl.set_tooltip_text(Some(&badge.label));
+            b_lbl.add_css_class("mumbo-pill");
+            b_lbl.add_css_class(if badge.css_class == "accent" {
+                "mumbo-badge-e2ee"
+            } else {
+                "mumbo-badge-warn"
+            });
+            row_box.append(&b_lbl);
+        }
+
+        let count = snapshot.channel_participant_count(&ch.id);
+        let (count_text, is_full) = format_user_count(count, ch.max_users);
+        let count_lbl = gtk::Label::new(Some(&count_text));
+        count_lbl.add_css_class("mumbo-pill");
+        count_lbl.add_css_class(if is_full {
+            "mumbo-count-full"
+        } else {
+            "mumbo-count-pill"
+        });
+        row_box.append(&count_lbl);
+
+        row_btn.set_child(Some(&row_box));
+        let ctx_sel = Rc::clone(ctx);
+        let ch_id = ch.id.clone();
+        row_btn.connect_clicked(move |_| {
+            if let Ok(mut state) = ctx_sel.session.lock() {
+                state.set_selected_channel_id(Some(ch_id.clone()));
+                let snap = state.snapshot();
+                drop(state);
+                apply_snapshot(&ctx_sel, snap);
+            }
+        });
+        ctx.widgets.channel_tree_box.append(&row_btn);
+
+        // Nested participant sub-rows with speaking ring + per-user audio popover.
+        let mut rendered_ids = std::collections::HashSet::<String>::new();
+        for p in snapshot.presence.iter().filter(|p| p.channel_id == ch.id) {
+            rendered_ids.insert(p.identity.clone());
+            let local_p = if is_active {
+                local_by_id.get(p.identity.as_str()).copied()
+            } else {
+                None
+            };
+            let is_speaking = local_p.is_some_and(|lp| lp.is_speaking);
+            let is_muted = p.is_muted || p.server_muted || local_p.is_some_and(|lp| lp.is_muted);
+            let is_deafened = p.server_deafened || local_p.is_some_and(|lp| lp.is_deafened);
+            let row = build_participant_row(
+                ctx,
+                snapshot,
+                &p.identity,
+                &p.display_name,
+                is_speaking,
+                is_muted,
+                is_deafened,
+                indent + 16,
+            );
+            ctx.widgets.channel_tree_box.append(&row);
+        }
+
+        if is_active {
+            for lp in &snapshot.local_participants {
+                if rendered_ids.contains(&lp.identity) {
+                    continue;
+                }
+                let row = build_participant_row(
+                    ctx,
+                    snapshot,
+                    &lp.identity,
+                    &lp.display_name,
+                    lp.is_speaking,
+                    lp.is_muted,
+                    lp.is_deafened,
+                    indent + 16,
+                );
+                ctx.widgets.channel_tree_box.append(&row);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_participant_row(
+    ctx: &Rc<UiContext>,
+    snapshot: &SessionSnapshot,
+    identity: &str,
+    display_name: &str,
+    is_speaking: bool,
+    is_muted: bool,
+    is_deafened: bool,
+    indent: i32,
+) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    row.add_css_class("mumbo-user-row");
+    row.set_margin_start(6 + indent);
+
+    let avatar_wrap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    avatar_wrap.add_css_class(if is_speaking {
+        "mumbo-speaking-ring"
+    } else {
+        "mumbo-idle-ring"
+    });
+    let avatar = gtk::Image::from_icon_name("avatar-default-symbolic");
+    avatar.set_pixel_size(14);
+    avatar_wrap.append(&avatar);
+    row.append(&avatar_wrap);
+
+    let name_lbl = gtk::Label::new(Some(display_name));
+    name_lbl.set_xalign(0.0);
+    name_lbl.set_hexpand(true);
+    name_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    row.append(&name_lbl);
+
+    let user_audio = snapshot.user_audio_setting(identity);
+    if (user_audio.volume - 1.0).abs() > 0.005 {
+        let vol_pill = gtk::Label::new(Some(&format_volume_percent(user_audio.volume)));
+        vol_pill.add_css_class("mumbo-pill");
+        vol_pill.add_css_class("mumbo-volume-pill");
+        row.append(&vol_pill);
+    }
+
+    if user_audio.muted || is_deafened || is_muted {
+        let icon_name = if is_deafened {
+            "audio-volume-muted-symbolic"
+        } else {
+            "microphone-disabled-symbolic"
+        };
+        let state_icon = gtk::Image::from_icon_name(icon_name);
+        state_icon.set_pixel_size(13);
+        row.append(&state_icon);
+    }
+
+    // Per-user audio settings popover button (0%-300% magnetic snap, local mute, reset).
+    let popover_btn = gtk::MenuButton::new();
+    popover_btn.set_icon_name("audio-volume-high-symbolic");
+    popover_btn.add_css_class("flat");
+    popover_btn.set_tooltip_text(Some("User audio settings"));
+    let popover = build_user_audio_popover(ctx, identity, display_name, user_audio);
+    popover_btn.set_popover(Some(&popover));
+    row.append(&popover_btn);
+
+    row
+}
+
+fn build_user_audio_popover(
+    ctx: &Rc<UiContext>,
+    identity: &str,
+    display_name: &str,
+    setting: crate::state::UserAudioSetting,
+) -> gtk::Popover {
+    let pop = gtk::Popover::new();
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    body.set_margin_start(12);
+    body.set_margin_end(12);
+    body.set_margin_top(10);
+    body.set_margin_bottom(10);
+    body.set_width_request(240);
+
+    let title = gtk::Label::new(Some(display_name));
+    title.add_css_class("heading");
+    title.set_xalign(0.0);
+    body.append(&title);
+
+    let vol_header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let vol_lbl = gtk::Label::new(Some("Volume"));
+    vol_lbl.set_xalign(0.0);
+    vol_lbl.set_hexpand(true);
+    let vol_val = gtk::Label::new(Some(&format_volume_percent(setting.volume)));
+    vol_header.append(&vol_lbl);
+    vol_header.append(&vol_val);
+    body.append(&vol_header);
+
+    let vol_scale =
+        gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, USER_VOLUME_MAX, 0.01);
+    vol_scale.set_draw_value(false);
+    vol_scale.set_value(setting.volume);
+    body.append(&vol_scale);
+
+    let mute_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let mute_lbl = gtk::Label::new(Some("Local Mute"));
+    mute_lbl.set_xalign(0.0);
+    mute_lbl.set_hexpand(true);
+    let mute_switch = gtk::Switch::new();
+    mute_switch.set_active(setting.muted);
+    mute_row.append(&mute_lbl);
+    mute_row.append(&mute_switch);
+    body.append(&mute_row);
+
+    let reset_btn = gtk::Button::with_label("Reset to 100%");
+    body.append(&reset_btn);
+
+    let syncing = Rc::new(Cell::new(false));
+    let ctx_v = Rc::clone(ctx);
+    let id_v = identity.to_string();
+    let val_lbl = vol_val.clone();
+    let sync_v = Rc::clone(&syncing);
+    vol_scale.connect_value_changed(move |scale| {
+        if sync_v.get() {
+            return;
+        }
+        let snapped = if let Ok(mut guard) = ctx_v.session.lock() {
+            let s = guard.set_user_volume(&id_v, scale.value());
+            let snap = guard.snapshot();
+            drop(guard);
+            *ctx_v.latest_snapshot.borrow_mut() = snap;
+            s
+        } else {
+            return;
+        };
+        if (snapped - scale.value()).abs() > 1e-4 {
+            sync_v.set(true);
+            scale.set_value(snapped);
+            sync_v.set(false);
+        }
+        val_lbl.set_text(&format_volume_percent(snapped));
+    });
+
+    let ctx_m = Rc::clone(ctx);
+    let id_m = identity.to_string();
+    mute_switch.connect_active_notify(move |sw| {
+        if let Ok(mut guard) = ctx_m.session.lock() {
+            guard.set_user_muted(&id_m, sw.is_active());
+            let snap = guard.snapshot();
+            drop(guard);
+            apply_snapshot(&ctx_m, snap);
+        }
+    });
+
+    let ctx_r = Rc::clone(ctx);
+    let id_r = identity.to_string();
+    let pop_r = pop.clone();
+    reset_btn.connect_clicked(move |_| {
+        if let Ok(mut guard) = ctx_r.session.lock() {
+            guard.reset_user_audio_setting(&id_r);
+            let snap = guard.snapshot();
+            drop(guard);
+            apply_snapshot(&ctx_r, snap);
+        }
+        pop_r.popdown();
+    });
+
+    pop.set_child(Some(&body));
+    pop
+}
+
+fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
+    while let Some(child) = ctx.widgets.messages_box.first_child() {
+        ctx.widgets.messages_box.remove(&child);
+    }
+
+    if snapshot.messages.is_empty() {
+        let empty = gtk::Label::new(Some("No messages in this channel yet."));
+        empty.add_css_class("dim-label");
+        empty.add_css_class("caption");
+        empty.set_margin_top(24);
+        ctx.widgets.messages_box.append(&empty);
+    } else {
+        let mut prev: Option<&ChannelMessage> = None;
+        for msg in &snapshot.messages {
+            if msg.is_system {
+                let pill = gtk::Label::new(Some(&msg.body));
+                pill.add_css_class("mumbo-system-pill");
+                pill.set_halign(gtk::Align::Center);
+                pill.set_wrap(true);
+                ctx.widgets.messages_box.append(&pill);
+                prev = Some(msg);
                 continue;
             }
-            let status = if p.is_deafened {
-                "Deafened (Local)"
-            } else if p.is_muted {
-                "Muted (Local)"
-            } else if p.is_speaking {
-                "Speaking (Local)"
+
+            let show_header = should_show_message_header(prev, msg);
+            let group = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            group.set_halign(if msg.is_local {
+                gtk::Align::End
             } else {
-                "Connected (Local)"
-            };
-            let row = adw::ActionRow::builder()
-                .title(&p.display_name)
-                .subtitle(status)
-                .use_markup(false)
-                .build();
-            ctx.widgets.participants_list.append(&row);
-            shown += 1;
+                gtk::Align::Start
+            });
+
+            if show_header {
+                let header = gtk::Label::new(Some(&format!(
+                    "{} · {}",
+                    msg.sender_display_name, msg.timestamp_label
+                )));
+                header.add_css_class("caption");
+                header.add_css_class("dim-label");
+                header.set_xalign(if msg.is_local { 1.0 } else { 0.0 });
+                group.append(&header);
+            }
+
+            let bubble = gtk::Label::new(Some(&msg.body));
+            bubble.set_wrap(true);
+            bubble.set_xalign(0.0);
+            bubble.add_css_class(if msg.is_local {
+                "mumbo-msg-outgoing"
+            } else {
+                "mumbo-msg-incoming"
+            });
+            group.append(&bubble);
+            ctx.widgets.messages_box.append(&group);
+            prev = Some(msg);
         }
     }
 
-    if shown == 0 {
-        let row = adw::ActionRow::builder()
-            .title("No active participants")
-            .use_markup(false)
-            .build();
-        ctx.widgets.participants_list.append(&row);
+    let prev_ch = ctx.last_rendered_channel_id.borrow().clone();
+    let prev_count = ctx.last_message_count.get();
+    let should_scroll =
+        prev_ch != snapshot.selected_channel_id || snapshot.messages.len() > prev_count;
+    *ctx.last_rendered_channel_id.borrow_mut() = snapshot.selected_channel_id.clone();
+    ctx.last_message_count.set(snapshot.messages.len());
+
+    if should_scroll {
+        let adj = ctx.widgets.messages_scroll.vadjustment();
+        glib::idle_add_local_once(move || {
+            adj.set_value(adj.upper());
+        });
     }
 }
 
@@ -1056,7 +2910,6 @@ fn start_sse_loop(
             if stop.load(Ordering::Acquire) || !epoch_is_current(&session, epoch) {
                 break;
             }
-            // Fall back to REST polling while disconnected before reconnecting SSE.
             fallback_poll_sync(&session, &tx, &client, epoch);
 
             let delay = policy
