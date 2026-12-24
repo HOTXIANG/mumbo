@@ -449,4 +449,218 @@ final class E2EETests: XCTestCase {
         XCTAssertEqual(transport.e2eeKeyIndex, 0)
         XCTAssertEqual(transport.e2eeEpoch, 0)
     }
+
+    // MARK: - Forward-Secrecy Cross-Platform Golden Vectors & Epoch Controller (#314)
+
+    #if canImport(CryptoKit)
+    func testCrossPlatformSFrameGoldenVectorsMatchRustMumboVoice() throws {
+        let cfg = MumboE2EEConfiguration.forMode(.sframeRatchet)
+        XCTAssertEqual(cfg.ratchetSalt, "LKFrameEncryptionKey")
+        XCTAssertEqual(cfg.ratchetWindowSize, 16)
+        XCTAssertEqual(cfg.keyRingSize, 16)
+        XCTAssertEqual(cfg.keySize, .bits256)
+        XCTAssertEqual(cfg.keySize.byteCount, 32)
+        XCTAssertEqual(cfg.failureTolerance, -1)
+        XCTAssertEqual(cfg.keyDerivationAlgorithm, .hkdf)
+        XCTAssertEqual(cfg.epochTTLSeconds, 300)
+
+        func hex(_ data: Data) -> String {
+            data.map { String(format: "%02x", $0) }.joined()
+        }
+
+        let ikm = Data(0x00..<0x20)
+        let salt = Data(cfg.ratchetSalt.utf8)
+
+        var e1k0 = try MumboE2EEForwardSecrecy.deriveEpochKey(from: ikm, epoch: 1, keyIndex: 0, ratchetSalt: salt, outputByteCount: 32)
+        defer { MumboE2EEKeyMaterial.secureZero(&e1k0) }
+        XCTAssertEqual(hex(e1k0), "566234adbc42097e7466b6568c1cbfa7772ea689293227ab4cc647a501c906a8")
+
+        var e2k0 = try MumboE2EEForwardSecrecy.deriveEpochKey(from: e1k0, epoch: 2, keyIndex: 0, ratchetSalt: salt, outputByteCount: 32)
+        defer { MumboE2EEKeyMaterial.secureZero(&e2k0) }
+        XCTAssertEqual(hex(e2k0), "f056de9c846589917a241e74a06d4794e0b631fc5e024c7d004fb87c7fee4ada")
+
+        var e3k1 = try MumboE2EEForwardSecrecy.deriveEpochKey(from: e2k0, epoch: 3, keyIndex: 1, ratchetSalt: salt, outputByteCount: 32)
+        defer { MumboE2EEKeyMaterial.secureZero(&e3k1) }
+        XCTAssertEqual(hex(e3k1), "3cdc2361f9d3527c99250cff924a9e5f90cfccbf3c15d6842f0488896ef25d45")
+
+        var e1k0_128 = try MumboE2EEForwardSecrecy.deriveEpochKey(from: ikm, epoch: 1, keyIndex: 0, ratchetSalt: salt, outputByteCount: 16)
+        defer { MumboE2EEKeyMaterial.secureZero(&e1k0_128) }
+        XCTAssertEqual(hex(e1k0_128), "566234adbc42097e7466b6568c1cbfa7")
+
+        let pubAlice = Data(repeating: 0x11, count: 32)
+        let pubBob = Data(repeating: 0x22, count: 32)
+        let fpAB = MumboE2EEForwardSecrecy.computeEpochFingerprint(
+            roomName: "mumbo-vault",
+            epoch: 1,
+            keyIndex: 0,
+            participants: [("alice", pubAlice), ("bob", pubBob)]
+        )
+        let fpBA = MumboE2EEForwardSecrecy.computeEpochFingerprint(
+            roomName: "mumbo-vault",
+            epoch: 1,
+            keyIndex: 0,
+            participants: [("bob", pubBob), ("alice", pubAlice)]
+        )
+        XCTAssertEqual(fpAB, "E43C-51B6-D2FE-31D2-1EAE-19B5-F6BE-F70C")
+        XCTAssertEqual(fpAB, fpBA)
+        XCTAssertEqual(MumboE2EEForwardSecrecy.formatEpochID(epoch: 1, keyIndex: 0, fingerprint: fpAB), "ep-1-k0-E43C51B6")
+    }
+
+    func testForwardSecrecyEpochControllerJoinLeaveTTLAndRecoveryLifecycle() throws {
+        let config = MumboE2EEConfiguration.forMode(.sframeRatchet, epochTTLSeconds: 60)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let alice = MumboE2EEEpochController()
+        let bob = MumboE2EEEpochController()
+        let charlie = MumboE2EEEpochController()
+
+        let initialKey = try MumboE2EEKeyMaterial.generate(byteCount: 32, keyIndex: 0, epoch: 1, mode: .sframeRatchet)
+        alice.startSession(roomName: "mumbo-vault", localIdentity: "alice", configuration: config, initialKey: initialKey, now: t0)
+        bob.startSession(roomName: "mumbo-vault", localIdentity: "bob", configuration: config, initialKey: nil, now: t0)
+        charlie.startSession(roomName: "mumbo-vault", localIdentity: "charlie", configuration: config, initialKey: nil, now: t0)
+
+        let bobPub = try XCTUnwrap(bob.localPublicKeyData)
+        let charliePub = try XCTUnwrap(charlie.localPublicKeyData)
+        XCTAssertEqual(bobPub.count, 32)
+        XCTAssertEqual(charliePub.count, 32)
+        XCTAssertNotNil(alice.epochID)
+        XCTAssertNotNil(alice.forwardSecrecyFingerprint)
+
+        // Bob joins: Alice ratchets forward and seals an opaque envelope for Bob.
+        let joinBob = try alice.handleParticipantJoined("bob", publicKeyData: bobPub, now: t0.addingTimeInterval(5))
+        XCTAssertEqual(joinBob.event.epoch, 2)
+        XCTAssertEqual(joinBob.event.reason, .participantJoined)
+        XCTAssertEqual(joinBob.envelopes.count, 1)
+        XCTAssertTrue(initialKey.isZeroized)
+
+        let envForBob = joinBob.envelopes[0]
+        XCTAssertEqual(envForBob.recipientIdentity, "bob")
+        XCTAssertEqual(envForBob.epoch, 2)
+        XCTAssertEqual(envForBob.rotationReason, .participantJoined)
+        XCTAssertNotNil(envForBob.epochID)
+        XCTAssertNotNil(envForBob.keyFingerprint)
+
+        // Bob opens the envelope and receives identical epoch key bytes.
+        let bobApplied = try bob.applyIncomingEnvelope(envForBob, verifiedSenderIdentity: "alice", now: t0.addingTimeInterval(6))
+        XCTAssertEqual(bobApplied.event.epoch, 2)
+        var aliceKey2 = try XCTUnwrap(joinBob.keyMaterial.copyKeyData())
+        var bobKey2 = try XCTUnwrap(bobApplied.keyMaterial.copyKeyData())
+        defer {
+            MumboE2EEKeyMaterial.secureZero(&aliceKey2)
+            MumboE2EEKeyMaterial.secureZero(&bobKey2)
+        }
+        XCTAssertEqual(aliceKey2, bobKey2)
+
+        // Charlie joins; then Bob leaves -> Alice rotates with fresh entropy & excludes Bob.
+        _ = try alice.handleParticipantJoined("charlie", publicKeyData: charliePub, now: t0.addingTimeInterval(10))
+        let leaveBob = try alice.handleParticipantLeft("bob", now: t0.addingTimeInterval(15))
+        XCTAssertEqual(leaveBob.event.epoch, 4)
+        XCTAssertEqual(leaveBob.event.reason, .participantLeft)
+        XCTAssertEqual(leaveBob.event.keyIndex, 1)
+        XCTAssertEqual(leaveBob.envelopes.map(\.recipientIdentity), ["charlie"])
+
+        // Charlie applies epoch 4; replaying stale epoch 2 to Charlie fails closed.
+        _ = try charlie.applyIncomingEnvelope(leaveBob.envelopes[0], verifiedSenderIdentity: "alice", now: t0.addingTimeInterval(16))
+        XCTAssertThrowsError(
+            try bob.applyIncomingEnvelope(leaveBob.envelopes[0], verifiedSenderIdentity: "alice")
+        )
+        XCTAssertThrowsError(
+            try charlie.applyIncomingEnvelope(
+                E2EEKeyEnvelope(
+                    keyIndex: 0,
+                    epoch: 2,
+                    mode: .sframeRatchet,
+                    senderIdentity: "alice",
+                    recipientIdentity: "charlie",
+                    senderPublicKeyB64: envForBob.senderPublicKeyB64,
+                    ciphertextB64: envForBob.ciphertextB64,
+                    nonceB64: envForBob.nonceB64
+                ),
+                verifiedSenderIdentity: "alice"
+            )
+        )
+
+        // TTL rotation: nil before 60s, rotates at >= 60s and advances keyIndex.
+        XCTAssertNil(try alice.rotateIfTTLExpired(now: t0.addingTimeInterval(50)))
+        let ttlRotated = try XCTUnwrap(try alice.rotateIfTTLExpired(now: t0.addingTimeInterval(80)))
+        XCTAssertEqual(ttlRotated.event.epoch, 5)
+        XCTAssertEqual(ttlRotated.event.keyIndex, 2)
+        XCTAssertEqual(ttlRotated.event.reason, .ttlExpired)
+
+        // Recovery rotates fresh epoch key and advances keyIndex.
+        let recovered = try alice.recoverFromKeyMismatch(now: t0.addingTimeInterval(85))
+        XCTAssertEqual(recovered.event.epoch, 6)
+        XCTAssertEqual(recovered.event.keyIndex, 3)
+        XCTAssertEqual(recovered.event.reason, .recovery)
+
+        // Reset zeroizes key material and clears ephemeral keypair.
+        alice.reset()
+        XCTAssertTrue(recovered.keyMaterial.isZeroized)
+        XCTAssertNil(alice.localPublicKeyData)
+        XCTAssertNil(alice.epochID)
+        XCTAssertNil(alice.forwardSecrecyFingerprint)
+        XCTAssertEqual(alice.peerCount, 0)
+    }
+
+    func testE2EEWireCodecsRejectSpoofedSenderAndInvalidKeys() throws {
+        let validPubB64 = Data(repeating: 0x42, count: 32).base64EncodedString()
+        let announcement = MumboE2EEPublicKeyAnnouncement(participantIdentity: "alice", publicKeyB64: validPubB64, epoch: 1)
+        let payload = try announcement.encodedPayload()
+
+        if case .failure(let err) = MumboE2EEPublicKeyAnnouncement.decodeRemote(payload: payload, callerIdentity: "mallory") {
+            XCTAssertEqual(err, .invalidPayload("announcement participant_identity does not match SFU caller"))
+        } else {
+            XCTFail("Expected spoofed announcement caller to be rejected")
+        }
+
+        if case .success(let decoded) = MumboE2EEPublicKeyAnnouncement.decodeRemote(payload: payload, callerIdentity: "alice", localIdentity: "bob") {
+            XCTAssertEqual(decoded, announcement)
+        } else {
+            XCTFail("Expected valid announcement to decode")
+        }
+
+        let envelope = E2EEKeyEnvelope(
+            keyIndex: 1,
+            epoch: 2,
+            epochID: "ep-2-k1-ABCD1234",
+            mode: .sframeRatchet,
+            rotationReason: .participantJoined,
+            senderIdentity: "alice",
+            recipientIdentity: "bob",
+            senderPublicKeyB64: validPubB64,
+            ciphertextB64: Data(repeating: 0xEE, count: 48).base64EncodedString(),
+            nonceB64: Data(repeating: 0x11, count: 12).base64EncodedString()
+        )
+        let envPayload = try MumboE2EEEnvelopeWireCodec.encode(envelope)
+        if case .failure(let err) = MumboE2EEEnvelopeWireCodec.decodeRemote(payload: envPayload, callerIdentity: "mallory") {
+            XCTAssertEqual(err, .invalidPayload("envelope sender_identity does not match SFU caller"))
+        } else {
+            XCTFail("Expected spoofed envelope sender to be rejected")
+        }
+        if case .success(let decodedEnv) = MumboE2EEEnvelopeWireCodec.decodeRemote(payload: envPayload, callerIdentity: "alice", localIdentity: "bob") {
+            XCTAssertEqual(decodedEnv, envelope)
+        } else {
+            XCTFail("Expected valid envelope to decode")
+        }
+    }
+
+    func testMockTransportKeyMismatchRecoveryUpdatesEpochIDAndFingerprint() async throws {
+        let transport = MockVoiceTransport()
+        try await transport.connect(using: makeJoinToken(e2eeEnabled: true, e2eeMode: .sframeRatchet))
+        XCTAssertEqual(transport.e2eeState, .keyMismatch)
+
+        let event = try await transport.recoverE2EEKeyMismatch()
+        XCTAssertEqual(transport.e2eeState, .active)
+        XCTAssertEqual(event.reason, .recovery)
+        XCTAssertGreaterThan(transport.e2eeEpoch, 0)
+        XCTAssertNotNil(transport.e2eeEpochID)
+        XCTAssertNotNil(transport.e2eeForwardSecrecyFingerprint)
+        XCTAssertEqual(transport.e2eeLastRotationReason, .recovery)
+
+        await transport.disconnect()
+        XCTAssertNil(transport.e2eeEpochID)
+        XCTAssertNil(transport.e2eeForwardSecrecyFingerprint)
+        XCTAssertEqual(transport.e2eeState, .disabled)
+    }
+    #endif
 }

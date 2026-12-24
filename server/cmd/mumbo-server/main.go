@@ -20,6 +20,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/api"
 	"github.com/HOTXIANG/mumbo/server/internal/attachments"
 	"github.com/HOTXIANG/mumbo/server/internal/audit"
+	"github.com/HOTXIANG/mumbo/server/internal/auth"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
 	"github.com/HOTXIANG/mumbo/server/internal/events"
@@ -30,10 +31,12 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
 	"github.com/HOTXIANG/mumbo/server/internal/profile"
+	"github.com/HOTXIANG/mumbo/server/internal/rbac"
 	"github.com/HOTXIANG/mumbo/server/internal/storage/migrate"
 	"github.com/HOTXIANG/mumbo/server/internal/storage/postgres"
 	"github.com/HOTXIANG/mumbo/server/internal/storage/sqlite"
 	"github.com/HOTXIANG/mumbo/server/internal/storage/sqlstore"
+	"github.com/HOTXIANG/mumbo/server/internal/users"
 )
 
 func main() {
@@ -264,6 +267,66 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		attachmentStore = attachments.NewMemoryStore(attachmentOpts)
 		logger.Info("attachment persistence disabled; using in-memory store")
 	}
+
+	var rbacStore rbac.Store
+	rbacPath := cfg.RBACPath
+	if rbacPath == "" && cfg.DataPath != "" {
+		rbacPath = filepath.Join(filepath.Dir(cfg.DataPath), "rbac.json")
+	}
+	if rbacPath != "" {
+		rbacStore, err = rbac.NewFileStore(rbacPath)
+		if err != nil {
+			return err
+		}
+		logger.Info("RBAC persistence enabled", "rbac_path", rbacPath)
+	} else {
+		rbacStore = rbac.NewMemoryStore()
+		logger.Info("RBAC persistence disabled; using in-memory store")
+	}
+
+	var userStore users.Store
+	usersPath := cfg.UsersPath
+	if usersPath == "" && cfg.DataPath != "" {
+		usersPath = filepath.Join(filepath.Dir(cfg.DataPath), "users.json")
+	}
+	if usersPath != "" {
+		userStore, err = users.NewFileStore(usersPath)
+		if err != nil {
+			return err
+		}
+		logger.Info("registered users persistence enabled", "users_path", usersPath)
+	} else {
+		userStore = users.NewMemoryStore()
+		logger.Info("registered users persistence disabled; using in-memory store")
+	}
+
+	var authStore auth.Store
+	authPath := strings.TrimSpace(cfg.AuthPath)
+	if authPath == "" && cfg.DataPath != "" {
+		authPath = filepath.Join(filepath.Dir(cfg.DataPath), "auth.json")
+	}
+	if authPath != "" {
+		fileAuthStore, err := auth.NewFileStore(authPath)
+		if err != nil {
+			return err
+		}
+		authStore = fileAuthStore
+		logger.Info("auth persistence enabled", "auth_path", authPath, "auth_mode", cfg.EffectiveAuthMode())
+	} else {
+		authStore = auth.NewMemoryStore()
+		logger.Info("auth persistence disabled; using in-memory store", "auth_mode", cfg.EffectiveAuthMode())
+	}
+	authSvc, err := auth.NewService(auth.Options{
+		Store:                  authStore,
+		Mode:                   cfg.EffectiveAuthMode(),
+		InstancePassphraseHash: cfg.InstancePassphraseHash,
+		AccessTokenTTL:         cfg.AuthAccessTokenTTL,
+		RefreshTokenTTL:        cfg.AuthRefreshTokenTTL,
+		AllowLocalAccounts:     cfg.AuthAllowLocalAccounts,
+	})
+	if err != nil {
+		return err
+	}
 	webhookDiag := api.NewWebhookDiagnostics()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -448,6 +511,10 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		api.WithStartedAt(startedAt),
 		api.WithPolicyStore(policyStore),
 		api.WithACLStore(aclStore),
+		api.WithRBACStore(rbacStore),
+		api.WithUserStore(userStore),
+		api.WithAuthStore(authStore),
+		api.WithAuthService(authSvc),
 		api.WithAuditHook(newAuditHook(auditStore, logger)),
 		api.WithPolicyAuditHook(newPolicyAuditHook(auditStore, logger)),
 		api.WithDisconnectHook(newBanDisconnectHook(roomManager, tracker, logger)),

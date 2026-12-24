@@ -537,6 +537,7 @@ public struct JoinTokenRequest: Codable, Equatable, Sendable {
     public let displayName: String
     public let metadata: String
     public let password: String?
+    public let passphrase: String?
     public let attributes: [String: String]?
 
     enum CodingKeys: String, CodingKey {
@@ -544,6 +545,7 @@ public struct JoinTokenRequest: Codable, Equatable, Sendable {
         case displayName = "display_name"
         case metadata
         case password
+        case passphrase
         case attributes
     }
 
@@ -552,13 +554,353 @@ public struct JoinTokenRequest: Codable, Equatable, Sendable {
         displayName: String = "",
         metadata: String = "",
         password: String? = nil,
+        passphrase: String? = nil,
         attributes: [String: String]? = nil
     ) {
         self.identity = identity
         self.displayName = displayName
         self.metadata = metadata
         self.password = password
+        self.passphrase = passphrase
         self.attributes = attributes
+    }
+}
+
+// MARK: - Hybrid Auth & Invite DTOs (aligned with protocol/openapi.yaml)
+
+public enum AuthIdentityProvider: String, Codable, Equatable, Hashable, Sendable {
+    case guest
+    case passphrase
+    case invite
+    case local
+    case oidc
+    case passkey
+}
+
+public struct AuthExternalIdentity: Codable, Equatable, Hashable, Sendable {
+    public let provider: AuthIdentityProvider
+    public let issuer: String?
+    public let subject: String
+    public let verifiedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case issuer
+        case subject
+        case verifiedAt = "verified_at"
+    }
+
+    public init(
+        provider: AuthIdentityProvider,
+        issuer: String? = nil,
+        subject: String,
+        verifiedAt: String? = nil
+    ) {
+        self.provider = provider
+        self.issuer = issuer
+        self.subject = subject
+        self.verifiedAt = verifiedAt
+    }
+}
+
+public struct AuthUser: Codable, Identifiable, Equatable, Hashable, Sendable {
+    public var id: String { userID }
+    public let userID: String
+    public let displayName: String
+    public let username: String?
+    public let provider: AuthIdentityProvider
+    public let externalIdentities: [AuthExternalIdentity]?
+    public let createdAt: String
+    public let updatedAt: String
+    public let lastSeenAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case userID = "user_id"
+        case displayName = "display_name"
+        case username
+        case provider
+        case externalIdentities = "external_identities"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+        case lastSeenAt = "last_seen_at"
+    }
+
+    public init(
+        userID: String,
+        displayName: String,
+        username: String? = nil,
+        provider: AuthIdentityProvider,
+        externalIdentities: [AuthExternalIdentity]? = nil,
+        createdAt: String,
+        updatedAt: String,
+        lastSeenAt: String
+    ) {
+        self.userID = userID
+        self.displayName = displayName
+        self.username = username
+        self.provider = provider
+        self.externalIdentities = externalIdentities
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.lastSeenAt = lastSeenAt
+    }
+}
+
+public struct AuthSessionRequest: Codable, Equatable, Sendable {
+    public let mode: String?
+    public let displayName: String?
+    public let passphrase: String?
+    public let inviteCode: String?
+    public let username: String?
+    public let password: String?
+
+    enum CodingKeys: String, CodingKey {
+        case mode
+        case displayName = "display_name"
+        case passphrase
+        case inviteCode = "invite_code"
+        case username
+        case password
+    }
+
+    public init(
+        mode: String? = nil,
+        displayName: String? = nil,
+        passphrase: String? = nil,
+        inviteCode: String? = nil,
+        username: String? = nil,
+        password: String? = nil
+    ) {
+        self.mode = mode
+        self.displayName = displayName
+        self.passphrase = passphrase
+        self.inviteCode = inviteCode
+        self.username = username
+        self.password = password
+    }
+}
+
+public struct AuthSessionResponse: Codable, Equatable, Sendable {
+    public let user: AuthUser
+    public let accessToken: String
+    public let accessExpiresAt: String
+    public let refreshToken: String
+    public let refreshExpiresAt: String
+    public let familyID: String
+    public let authMethod: String
+
+    enum CodingKeys: String, CodingKey {
+        case user
+        case accessToken = "access_token"
+        case accessExpiresAt = "access_expires_at"
+        case refreshToken = "refresh_token"
+        case refreshExpiresAt = "refresh_expires_at"
+        case familyID = "family_id"
+        case authMethod = "auth_method"
+    }
+
+    public init(
+        user: AuthUser,
+        accessToken: String,
+        accessExpiresAt: String,
+        refreshToken: String,
+        refreshExpiresAt: String,
+        familyID: String,
+        authMethod: String
+    ) {
+        self.user = user
+        self.accessToken = accessToken
+        self.accessExpiresAt = accessExpiresAt
+        self.refreshToken = refreshToken
+        self.refreshExpiresAt = refreshExpiresAt
+        self.familyID = familyID
+        self.authMethod = authMethod
+    }
+}
+
+public struct AuthRefreshRequest: Codable, Equatable, Sendable {
+    public let refreshToken: String
+
+    enum CodingKeys: String, CodingKey {
+        case refreshToken = "refresh_token"
+    }
+
+    public init(refreshToken: String) {
+        self.refreshToken = refreshToken
+    }
+}
+
+public struct AuthLogoutRequest: Codable, Equatable, Sendable {
+    public let refreshToken: String?
+
+    enum CodingKeys: String, CodingKey {
+        case refreshToken = "refresh_token"
+    }
+
+    public init(refreshToken: String? = nil) {
+        self.refreshToken = refreshToken
+    }
+}
+
+public struct AuthMeResponse: Codable, Equatable, Sendable {
+    public let user: AuthUser
+    public let familyID: String
+    public let accessExpiresAt: String
+    public let authMethod: String
+
+    enum CodingKeys: String, CodingKey {
+        case user
+        case familyID = "family_id"
+        case accessExpiresAt = "access_expires_at"
+        case authMethod = "auth_method"
+    }
+
+    public init(
+        user: AuthUser,
+        familyID: String,
+        accessExpiresAt: String,
+        authMethod: String
+    ) {
+        self.user = user
+        self.familyID = familyID
+        self.accessExpiresAt = accessExpiresAt
+        self.authMethod = authMethod
+    }
+}
+
+public struct AdminInvite: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let label: String?
+    public let note: String?
+    public let maxUses: Int
+    public let uses: Int
+    public let createdBy: String?
+    public let createdAt: String
+    public let expiresAt: String?
+    public let revokedAt: String?
+    public let revokedBy: String?
+    public let updatedAt: String
+    public let version: Int64
+    public let active: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case label
+        case note
+        case maxUses = "max_uses"
+        case uses
+        case createdBy = "created_by"
+        case createdAt = "created_at"
+        case expiresAt = "expires_at"
+        case revokedAt = "revoked_at"
+        case revokedBy = "revoked_by"
+        case updatedAt = "updated_at"
+        case version
+        case active
+    }
+
+    public init(
+        id: String,
+        label: String? = nil,
+        note: String? = nil,
+        maxUses: Int = 0,
+        uses: Int = 0,
+        createdBy: String? = nil,
+        createdAt: String,
+        expiresAt: String? = nil,
+        revokedAt: String? = nil,
+        revokedBy: String? = nil,
+        updatedAt: String,
+        version: Int64 = 1,
+        active: Bool = true
+    ) {
+        self.id = id
+        self.label = label
+        self.note = note
+        self.maxUses = maxUses
+        self.uses = uses
+        self.createdBy = createdBy
+        self.createdAt = createdAt
+        self.expiresAt = expiresAt
+        self.revokedAt = revokedAt
+        self.revokedBy = revokedBy
+        self.updatedAt = updatedAt
+        self.version = version
+        self.active = active
+    }
+}
+
+public struct AdminInviteListResponse: Codable, Equatable, Sendable {
+    public let invites: [AdminInvite]
+
+    public init(invites: [AdminInvite]) {
+        self.invites = invites
+    }
+}
+
+public struct AdminCreateInviteRequest: Codable, Equatable, Sendable {
+    public let label: String?
+    public let note: String?
+    public let maxUses: Int?
+    public let expiresAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case label
+        case note
+        case maxUses = "max_uses"
+        case expiresAt = "expires_at"
+    }
+
+    public init(
+        label: String? = nil,
+        note: String? = nil,
+        maxUses: Int? = nil,
+        expiresAt: String? = nil
+    ) {
+        self.label = label
+        self.note = note
+        self.maxUses = maxUses
+        self.expiresAt = expiresAt
+    }
+}
+
+public struct AdminCreateInviteResponse: Codable, Equatable, Sendable {
+    public let invite: AdminInvite
+    public let code: String
+
+    public init(invite: AdminInvite, code: String) {
+        self.invite = invite
+        self.code = code
+    }
+}
+
+public struct AdminUpdateInviteRequest: Codable, Equatable, Sendable {
+    public let label: String?
+    public let note: String?
+    public let maxUses: Int?
+    public let expiresAt: String?
+    public let version: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case label
+        case note
+        case maxUses = "max_uses"
+        case expiresAt = "expires_at"
+        case version
+    }
+
+    public init(
+        label: String? = nil,
+        note: String? = nil,
+        maxUses: Int? = nil,
+        expiresAt: String? = nil,
+        version: Int64? = nil
+    ) {
+        self.label = label
+        self.note = note
+        self.maxUses = maxUses
+        self.expiresAt = expiresAt
+        self.version = version
     }
 }
 
@@ -885,6 +1227,7 @@ public struct MumboMessage: Codable, Identifiable, Equatable, Sendable {
     public let format: MumboMessageFormat
     public let replyToID: String?
     public let treeRootID: String?
+    public let attachmentIDs: [String]?
     public let createdAt: String
 
     enum CodingKeys: String, CodingKey {
@@ -900,6 +1243,7 @@ public struct MumboMessage: Codable, Identifiable, Equatable, Sendable {
         case format
         case replyToID = "reply_to_id"
         case treeRootID = "tree_root_id"
+        case attachmentIDs = "attachment_ids"
         case createdAt = "created_at"
     }
 
@@ -916,6 +1260,7 @@ public struct MumboMessage: Codable, Identifiable, Equatable, Sendable {
         format: MumboMessageFormat = .plain,
         replyToID: String? = nil,
         treeRootID: String? = nil,
+        attachmentIDs: [String]? = nil,
         createdAt: String
     ) {
         self.id = id
@@ -930,6 +1275,7 @@ public struct MumboMessage: Codable, Identifiable, Equatable, Sendable {
         self.format = format
         self.replyToID = replyToID
         self.treeRootID = treeRootID
+        self.attachmentIDs = attachmentIDs
         self.createdAt = createdAt
     }
 }
@@ -941,6 +1287,7 @@ public struct CreateMessageRequest: Codable, Equatable, Sendable {
     public let body: String
     public let format: MumboMessageFormat
     public let replyToID: String?
+    public let attachmentIDs: [String]?
 
     enum CodingKeys: String, CodingKey {
         case clientMsgID = "client_msg_id"
@@ -949,6 +1296,7 @@ public struct CreateMessageRequest: Codable, Equatable, Sendable {
         case body
         case format
         case replyToID = "reply_to_id"
+        case attachmentIDs = "attachment_ids"
     }
 
     public init(
@@ -957,7 +1305,8 @@ public struct CreateMessageRequest: Codable, Equatable, Sendable {
         senderDisplayName: String? = nil,
         body: String,
         format: MumboMessageFormat = .plain,
-        replyToID: String? = nil
+        replyToID: String? = nil,
+        attachmentIDs: [String]? = nil
     ) {
         self.clientMsgID = clientMsgID
         self.senderIdentity = senderIdentity
@@ -965,6 +1314,211 @@ public struct CreateMessageRequest: Codable, Equatable, Sendable {
         self.body = body
         self.format = format
         self.replyToID = replyToID
+        self.attachmentIDs = attachmentIDs
+    }
+}
+
+// MARK: - Image Attachments (#315)
+
+public enum MumboAttachmentVariant: String, Codable, Equatable, Sendable {
+    case original
+    case thumb
+}
+
+public enum MumboAttachmentUploadLimits {
+    public static let maxUploadBytes: Int = 10 * 1024 * 1024 // 10 MiB
+    public static let maxImageDimension: Int = 2048
+    public static let defaultJPEGQuality: Double = 0.82
+    public static let maxAttachmentsPerMessage: Int = 10
+    public static let allowedMIMETypes: Set<String> = [
+        "image/jpeg",
+        "image/png",
+        "image/gif",
+        "image/webp"
+    ]
+}
+
+public struct MumboAttachment: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let mimeType: String
+    public let width: Int
+    public let height: Int
+    public let sizeBytes: Int64
+    public let url: String
+    public let thumbURL: String
+    public let createdAt: String
+    public let expiresAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case mimeType = "mime_type"
+        case width
+        case height
+        case sizeBytes = "size_bytes"
+        case url
+        case thumbURL = "thumb_url"
+        case createdAt = "created_at"
+        case expiresAt = "expires_at"
+    }
+
+    public init(
+        id: String,
+        mimeType: String,
+        width: Int,
+        height: Int,
+        sizeBytes: Int64,
+        url: String,
+        thumbURL: String,
+        createdAt: String,
+        expiresAt: String? = nil
+    ) {
+        self.id = id
+        self.mimeType = mimeType
+        self.width = width
+        self.height = height
+        self.sizeBytes = sizeBytes
+        self.url = url
+        self.thumbURL = thumbURL
+        self.createdAt = createdAt
+        self.expiresAt = expiresAt
+    }
+}
+
+public enum MumboAttachmentDownloadResult: Equatable, Sendable {
+    case data(Data, mimeType: String, eTag: String?)
+    case notModified
+}
+
+/// Bounded in-memory attachment cache plus temporary gallery preview file manager.
+/// Never stores bearer tokens on disk or in cache keys.
+public final class MumboAttachmentCache: @unchecked Sendable {
+    private struct Entry {
+        let data: Data
+        let mimeType: String
+        let eTag: String?
+        var lastAccess: UInt64
+    }
+
+    private let lock = NSLock()
+    private let maxTotalBytes: Int
+    private var totalBytes: Int = 0
+    private var accessCounter: UInt64 = 0
+    private var entries: [String: Entry] = [:]
+    private var temporaryPreviewURLs: Set<URL> = []
+    private let tempDirectory: URL
+
+    public init(
+        maxTotalBytes: Int = 32 * 1024 * 1024,
+        tempDirectory: URL? = nil
+    ) {
+        self.maxTotalBytes = max(1024 * 1024, maxTotalBytes)
+        self.tempDirectory = tempDirectory ?? FileManager.default.temporaryDirectory
+            .appendingPathComponent("mumbo-attachment-previews", isDirectory: true)
+    }
+
+    public static func cacheKey(
+        id: String,
+        variant: MumboAttachmentVariant,
+        serverKey: String = "",
+        identity: String = ""
+    ) -> String {
+        "\(serverKey)|\(identity)|\(id)|\(variant.rawValue)"
+    }
+
+    public func get(
+        id: String,
+        variant: MumboAttachmentVariant,
+        serverKey: String = "",
+        identity: String = ""
+    ) -> (data: Data, mimeType: String, eTag: String?)? {
+        let key = Self.cacheKey(id: id, variant: variant, serverKey: serverKey, identity: identity)
+        lock.lock()
+        defer { lock.unlock() }
+        guard var entry = entries[key] else { return nil }
+        accessCounter &+= 1
+        entry.lastAccess = accessCounter
+        entries[key] = entry
+        return (entry.data, entry.mimeType, entry.eTag)
+    }
+
+    public func set(
+        id: String,
+        variant: MumboAttachmentVariant,
+        data: Data,
+        mimeType: String,
+        eTag: String? = nil,
+        serverKey: String = "",
+        identity: String = ""
+    ) {
+        guard data.count <= maxTotalBytes else { return }
+        let key = Self.cacheKey(id: id, variant: variant, serverKey: serverKey, identity: identity)
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = entries.removeValue(forKey: key) {
+            totalBytes -= existing.data.count
+        }
+        while totalBytes + data.count > maxTotalBytes,
+              let lruKey = entries.min(by: { $0.value.lastAccess < $1.value.lastAccess })?.key,
+              let removed = entries.removeValue(forKey: lruKey) {
+            totalBytes -= removed.data.count
+        }
+        accessCounter &+= 1
+        entries[key] = Entry(data: data, mimeType: mimeType, eTag: eTag, lastAccess: accessCounter)
+        totalBytes += data.count
+    }
+
+    public func cachedByteCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return totalBytes
+    }
+
+    public func cachedTemporaryPreviewCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return temporaryPreviewURLs.count
+    }
+
+    /// Writes a temporary preview file for full-screen gallery / QuickLook viewing
+    /// and registers it so `cleanupTemporaryPreviews()` removes it on close.
+    @discardableResult
+    public func createTemporaryPreviewFile(id: String, data: Data, fileExtension: String = "jpg") throws -> URL {
+        let fm = FileManager.default
+        try fm.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+        let safeID = id.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "..", with: "_")
+        let safeExt = fileExtension.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).isEmpty
+            ? "bin"
+            : fileExtension.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        let url = tempDirectory.appendingPathComponent("\(safeID)-\(UUID().uuidString.lowercased()).\(safeExt)")
+        try data.write(to: url, options: .atomic)
+        lock.lock()
+        temporaryPreviewURLs.insert(url)
+        lock.unlock()
+        return url
+    }
+
+    /// Removes all temporary gallery preview files tracked by this cache instance.
+    public func cleanupTemporaryPreviews() {
+        lock.lock()
+        let urls = temporaryPreviewURLs
+        temporaryPreviewURLs.removeAll()
+        lock.unlock()
+        let fm = FileManager.default
+        for url in urls {
+            try? fm.removeItem(at: url)
+        }
+        if let contents = try? fm.contentsOfDirectory(at: tempDirectory, includingPropertiesForKeys: nil),
+           contents.isEmpty {
+            try? fm.removeItem(at: tempDirectory)
+        }
+    }
+
+    public func clearAll() {
+        lock.lock()
+        entries.removeAll()
+        totalBytes = 0
+        lock.unlock()
+        cleanupTemporaryPreviews()
     }
 }
 
@@ -1290,11 +1844,13 @@ public struct MumboAudioDevice: Identifiable, Equatable, Hashable, Sendable {
     public let id: String
     public let name: String
     public let isDefault: Bool
+    public let channelCount: Int
 
-    public init(id: String, name: String, isDefault: Bool = false) {
+    public init(id: String, name: String, isDefault: Bool = false, channelCount: Int = 2) {
         self.id = id
         self.name = name
         self.isDefault = isDefault
+        self.channelCount = max(1, min(MumboInputChannelMapping.maxAllowedChannelIndex, channelCount))
     }
 }
 
@@ -1335,11 +1891,35 @@ public struct MumboRecentServer: Codable, Identifiable, Equatable, Sendable {
 }
 
 public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
+    public enum DeliveryState: String, Codable, Equatable, Sendable {
+        case sent
+        case sending
+        case failed
+    }
+
+    public enum Kind: String, Codable, Equatable, Sendable {
+        case channel
+        case directMessage = "direct_message"
+        case systemEvent = "system_event"
+        case treeBroadcast = "tree_broadcast"
+    }
+
     public let id: UUID
+    public let clientMsgID: String
+    public let serverMessageID: String?
+    public let seq: UInt64?
     public let senderID: String
     public let senderName: String
+    public let recipientID: String?
+    public let recipientName: String?
     public let channelID: String
     public let body: String
+    public let format: MumboMessageFormat
+    public let deliveryState: DeliveryState
+    public let failureReason: String?
+    public let kind: Kind
+    public let attachmentIDs: [String]
+    public let systemEventKey: String?
     public let sentAt: Date
 
     /// Canonical deduplication key reserved for merging live Text Streams with
@@ -1348,24 +1928,229 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
         Self.makeDeduplicationKey(channelID: channelID, messageID: id)
     }
 
+    public var clientMsgDeduplicationKey: String {
+        Self.makeClientMsgDeduplicationKey(channelID: channelID, clientMsgID: clientMsgID)
+    }
+
     public static func makeDeduplicationKey(channelID: String, messageID: UUID) -> String {
         "\(channelID)|\(messageID.uuidString.lowercased())"
     }
 
+    public static func makeClientMsgDeduplicationKey(channelID: String, clientMsgID: String) -> String {
+        "\(channelID)|client:\(clientMsgID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case clientMsgID = "client_msg_id"
+        case serverMessageID = "server_message_id"
+        case seq
+        case senderID
+        case senderName
+        case recipientID
+        case recipientName
+        case channelID
+        case body
+        case format
+        case deliveryState
+        case failureReason
+        case kind
+        case attachmentIDs = "attachment_ids"
+        case systemEventKey
+        case sentAt
+    }
+
     public init(
         id: UUID = UUID(),
+        clientMsgID: String? = nil,
+        serverMessageID: String? = nil,
+        seq: UInt64? = nil,
         senderID: String,
         senderName: String,
+        recipientID: String? = nil,
+        recipientName: String? = nil,
         channelID: String,
         body: String,
+        format: MumboMessageFormat = .plain,
+        deliveryState: DeliveryState = .sent,
+        failureReason: String? = nil,
+        kind: Kind = .channel,
+        attachmentIDs: [String] = [],
+        systemEventKey: String? = nil,
         sentAt: Date = Date()
     ) {
         self.id = id
+        let resolvedClientMsgID = (clientMsgID?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+            $0.isEmpty ? nil : $0.lowercased()
+        } ?? id.uuidString.lowercased()
+        self.clientMsgID = resolvedClientMsgID
+        self.serverMessageID = serverMessageID
+        self.seq = seq
         self.senderID = senderID
         self.senderName = senderName
+        self.recipientID = recipientID
+        self.recipientName = recipientName
         self.channelID = channelID
         self.body = body
+        self.format = format
+        self.deliveryState = deliveryState
+        self.failureReason = failureReason
+        self.kind = kind
+        self.attachmentIDs = attachmentIDs
+        self.systemEventKey = systemEventKey
         self.sentAt = sentAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decode(UUID.self, forKey: .id)
+        let clientMsgID = try container.decodeIfPresent(String.self, forKey: .clientMsgID)
+        let serverMessageID = try container.decodeIfPresent(String.self, forKey: .serverMessageID)
+        let seq = try container.decodeIfPresent(UInt64.self, forKey: .seq)
+        let senderID = try container.decode(String.self, forKey: .senderID)
+        let senderName = try container.decode(String.self, forKey: .senderName)
+        let recipientID = try container.decodeIfPresent(String.self, forKey: .recipientID)
+        let recipientName = try container.decodeIfPresent(String.self, forKey: .recipientName)
+        let channelID = try container.decode(String.self, forKey: .channelID)
+        let body = try container.decode(String.self, forKey: .body)
+        let format = try container.decodeIfPresent(MumboMessageFormat.self, forKey: .format) ?? .plain
+        let deliveryState = try container.decodeIfPresent(DeliveryState.self, forKey: .deliveryState) ?? .sent
+        let failureReason = try container.decodeIfPresent(String.self, forKey: .failureReason)
+        let kind = try container.decodeIfPresent(Kind.self, forKey: .kind) ?? .channel
+        let attachmentIDs = try container.decodeIfPresent([String].self, forKey: .attachmentIDs) ?? []
+        let systemEventKey = try container.decodeIfPresent(String.self, forKey: .systemEventKey)
+        let sentAt = try container.decode(Date.self, forKey: .sentAt)
+        self.init(
+            id: id,
+            clientMsgID: clientMsgID,
+            serverMessageID: serverMessageID,
+            seq: seq,
+            senderID: senderID,
+            senderName: senderName,
+            recipientID: recipientID,
+            recipientName: recipientName,
+            channelID: channelID,
+            body: body,
+            format: format,
+            deliveryState: deliveryState,
+            failureReason: failureReason,
+            kind: kind,
+            attachmentIDs: attachmentIDs,
+            systemEventKey: systemEventKey,
+            sentAt: sentAt
+        )
+    }
+
+    public func withDeliveryState(_ state: DeliveryState, failureReason: String? = nil) -> MumboChatMessage {
+        MumboChatMessage(
+            id: id,
+            clientMsgID: clientMsgID,
+            serverMessageID: serverMessageID,
+            seq: seq,
+            senderID: senderID,
+            senderName: senderName,
+            recipientID: recipientID,
+            recipientName: recipientName,
+            channelID: channelID,
+            body: body,
+            format: format,
+            deliveryState: state,
+            failureReason: failureReason,
+            kind: kind,
+            attachmentIDs: attachmentIDs,
+            systemEventKey: systemEventKey,
+            sentAt: sentAt
+        )
+    }
+
+    public func reconciled(with serverMessage: MumboMessage) -> MumboChatMessage {
+        let parsedDate = Self.parseISO8601Date(serverMessage.createdAt) ?? sentAt
+        let resolvedName: String = {
+            if let name = serverMessage.senderDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !name.isEmpty {
+                return name
+            }
+            return senderName
+        }()
+        return MumboChatMessage(
+            id: id,
+            clientMsgID: serverMessage.clientMsgID,
+            serverMessageID: serverMessage.id,
+            seq: serverMessage.seq,
+            senderID: serverMessage.senderIdentity,
+            senderName: resolvedName,
+            recipientID: serverMessage.recipientIdentity ?? recipientID,
+            recipientName: recipientName,
+            channelID: serverMessage.channelID ?? channelID,
+            body: serverMessage.body,
+            format: serverMessage.format,
+            deliveryState: .sent,
+            failureReason: nil,
+            kind: Self.kind(for: serverMessage.scope),
+            attachmentIDs: serverMessage.attachmentIDs ?? attachmentIDs,
+            systemEventKey: nil,
+            sentAt: parsedDate
+        )
+    }
+
+    public static func fromServerMessage(
+        _ message: MumboMessage,
+        defaultChannelID: String = "root",
+        recipientName: String? = nil
+    ) -> MumboChatMessage {
+        let normalizedClientID = message.clientMsgID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let parsedUUID = UUID(uuidString: normalizedClientID) ?? UUID()
+        let resolvedSenderName: String = {
+            if let display = message.senderDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !display.isEmpty {
+                return display
+            }
+            return message.senderIdentity
+        }()
+        let resolvedChannelID = (message.channelID?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+            $0.isEmpty ? nil : $0
+        } ?? defaultChannelID
+        let parsedDate = parseISO8601Date(message.createdAt) ?? Date()
+        return MumboChatMessage(
+            id: parsedUUID,
+            clientMsgID: normalizedClientID.isEmpty ? parsedUUID.uuidString.lowercased() : normalizedClientID,
+            serverMessageID: message.id,
+            seq: message.seq,
+            senderID: message.senderIdentity,
+            senderName: resolvedSenderName,
+            recipientID: message.recipientIdentity,
+            recipientName: recipientName ?? message.recipientIdentity,
+            channelID: resolvedChannelID,
+            body: message.body,
+            format: message.format,
+            deliveryState: .sent,
+            failureReason: nil,
+            kind: kind(for: message.scope),
+            attachmentIDs: message.attachmentIDs ?? [],
+            systemEventKey: nil,
+            sentAt: parsedDate
+        )
+    }
+
+    private static func kind(for scope: MumboMessageScope) -> Kind {
+        switch scope {
+        case .channel: return .channel
+        case .direct: return .directMessage
+        case .tree: return .treeBroadcast
+        }
+    }
+
+    public static func parseISO8601Date(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: trimmed) {
+            return date
+        }
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        return standard.date(from: trimmed)
     }
 
     /// Decodes a remote chat Data Channel payload and rebuilds it using SFU-verified
@@ -1396,12 +2181,274 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
         let verifiedSenderName = trimmedName.isEmpty ? verifiedSenderID : trimmedName
         return MumboChatMessage(
             id: decoded.id,
+            clientMsgID: decoded.clientMsgID,
             senderID: verifiedSenderID,
             senderName: verifiedSenderName,
             channelID: verifiedChannelID,
             body: decoded.body,
+            format: decoded.format,
+            deliveryState: .sent,
+            kind: .channel,
+            attachmentIDs: decoded.attachmentIDs,
             sentAt: decoded.sentAt
         )
+    }
+}
+
+// MARK: - Message Grouping, System Event Synthesis & Local Unread Tracking (#24-D4=A)
+
+public enum MumboMessageTimelineItem: Identifiable, Equatable, Sendable {
+    case group(MumboMessageGroup)
+    case systemEvent(MumboChatMessage)
+
+    public var id: String {
+        switch self {
+        case let .group(group): return group.id
+        case let .systemEvent(event): return "sys-\(event.id.uuidString.lowercased())"
+        }
+    }
+}
+
+public struct MumboMessageGroup: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let senderID: String
+    public let senderName: String
+    public let kind: MumboChatMessage.Kind
+    public let recipientID: String?
+    public let recipientName: String?
+    public let startedAt: Date
+    public var messages: [MumboChatMessage]
+
+    public var lastSentAt: Date {
+        messages.last?.sentAt ?? startedAt
+    }
+
+    public init(
+        id: String,
+        senderID: String,
+        senderName: String,
+        kind: MumboChatMessage.Kind,
+        recipientID: String?,
+        recipientName: String?,
+        startedAt: Date,
+        messages: [MumboChatMessage]
+    ) {
+        self.id = id
+        self.senderID = senderID
+        self.senderName = senderName
+        self.kind = kind
+        self.recipientID = recipientID
+        self.recipientName = recipientName
+        self.startedAt = startedAt
+        self.messages = messages
+    }
+}
+
+public enum MumboMessageGrouper {
+    public static let defaultWindowSeconds: TimeInterval = 300 // 5 minutes
+
+    /// Groups consecutive messages from the same sender/kind/recipient within `windowSeconds`
+    /// for sticky sender headers while keeping synthesized system events as standalone pills.
+    public static func group(
+        _ messages: [MumboChatMessage],
+        windowSeconds: TimeInterval = defaultWindowSeconds
+    ) -> [MumboMessageTimelineItem] {
+        var items: [MumboMessageTimelineItem] = []
+        for message in messages {
+            if message.kind == .systemEvent {
+                items.append(.systemEvent(message))
+                continue
+            }
+            if case var .group(lastGroup) = items.last,
+               lastGroup.senderID == message.senderID,
+               lastGroup.kind == message.kind,
+               lastGroup.recipientID == message.recipientID,
+               abs(message.sentAt.timeIntervalSince(lastGroup.lastSentAt)) <= windowSeconds {
+                lastGroup.messages.append(message)
+                items[items.count - 1] = .group(lastGroup)
+            } else {
+                let groupID = "grp-\(message.clientMsgID)-\(message.senderID)"
+                items.append(
+                    .group(
+                        MumboMessageGroup(
+                            id: groupID,
+                            senderID: message.senderID,
+                            senderName: message.senderName,
+                            kind: message.kind,
+                            recipientID: message.recipientID,
+                            recipientName: message.recipientName,
+                            startedAt: message.sentAt,
+                            messages: [message]
+                        )
+                    )
+                )
+            }
+        }
+        return items
+    }
+}
+
+public enum MumboSystemEventSynthesizer {
+    /// Diffs two presence snapshots and synthesizes local system-event pills for joins, leaves,
+    /// and channel moves. Never includes sensitive metadata or tokens.
+    public static func diff(
+        previous: [PresenceParticipant],
+        next: [PresenceParticipant],
+        channelsByID: [String: MumboChannel],
+        localIdentity: String? = nil,
+        at timestamp: Date = Date()
+    ) -> [MumboChatMessage] {
+        let prevByID = Dictionary(previous.map { ($0.identity, $0) }, uniquingKeysWith: { _, latest in latest })
+        let nextByID = Dictionary(next.map { ($0.identity, $0) }, uniquingKeysWith: { _, latest in latest })
+        var events: [MumboChatMessage] = []
+
+        func displayName(for p: PresenceParticipant) -> String {
+            let trimmed = p.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? p.identity : trimmed
+        }
+
+        func channelLabel(_ channelID: String) -> String {
+            channelsByID[channelID]?.name ?? channelID
+        }
+
+        for (id, curr) in nextByID.sorted(by: { $0.key < $1.key }) {
+            if let localIdentity, id == localIdentity { continue }
+            guard let prev = prevByID[id] else {
+                let name = displayName(for: curr)
+                events.append(
+                    MumboChatMessage(
+                        senderID: "system",
+                        senderName: "System",
+                        channelID: curr.channelID,
+                        body: "\(name) joined #\(channelLabel(curr.channelID))",
+                        kind: .systemEvent,
+                        systemEventKey: "join:\(id):\(curr.channelID)",
+                        sentAt: timestamp
+                    )
+                )
+                continue
+            }
+            if prev.channelID != curr.channelID {
+                let name = displayName(for: curr)
+                events.append(
+                    MumboChatMessage(
+                        senderID: "system",
+                        senderName: "System",
+                        channelID: prev.channelID,
+                        body: "\(name) moved to #\(channelLabel(curr.channelID))",
+                        kind: .systemEvent,
+                        systemEventKey: "move_out:\(id):\(prev.channelID)->\(curr.channelID)",
+                        sentAt: timestamp
+                    )
+                )
+                events.append(
+                    MumboChatMessage(
+                        senderID: "system",
+                        senderName: "System",
+                        channelID: curr.channelID,
+                        body: "\(name) entered from #\(channelLabel(prev.channelID))",
+                        kind: .systemEvent,
+                        systemEventKey: "move_in:\(id):\(prev.channelID)->\(curr.channelID)",
+                        sentAt: timestamp
+                    )
+                )
+            }
+        }
+
+        for (id, prev) in prevByID.sorted(by: { $0.key < $1.key }) {
+            if let localIdentity, id == localIdentity { continue }
+            if nextByID[id] == nil {
+                let name = displayName(for: prev)
+                events.append(
+                    MumboChatMessage(
+                        senderID: "system",
+                        senderName: "System",
+                        channelID: prev.channelID,
+                        body: "\(name) left #\(channelLabel(prev.channelID))",
+                        kind: .systemEvent,
+                        systemEventKey: "leave:\(id):\(prev.channelID)",
+                        sentAt: timestamp
+                    )
+                )
+            }
+        }
+
+        return events
+    }
+
+    /// Returns `true` when `event` is identical to the immediately preceding system-event pill
+    /// (prevents rapid reconnect flaps from spamming adjacent duplicate pills).
+    public static func isAdjacentDuplicate(_ event: MumboChatMessage, in existing: [MumboChatMessage]) -> Bool {
+        guard event.kind == .systemEvent,
+              let key = event.systemEventKey,
+              !key.isEmpty,
+              let last = existing.last,
+              last.kind == .systemEvent else {
+            return false
+        }
+        return last.systemEventKey == key
+    }
+}
+
+public struct MumboUnreadTracker: Equatable, Sendable {
+    public private(set) var channelCounts: [String: Int] = [:]
+    public private(set) var directPeerCounts: [String: Int] = [:]
+
+    public init() {}
+
+    public var totalCount: Int {
+        channelCounts.values.reduce(0, +) + directPeerCounts.values.reduce(0, +)
+    }
+
+    public func count(forChannel channelID: String) -> Int {
+        channelCounts[channelID] ?? 0
+    }
+
+    public func count(forDirectPeer peerID: String) -> Int {
+        directPeerCounts[peerID] ?? 0
+    }
+
+    @discardableResult
+    public mutating func recordChannelMessage(
+        channelID: String,
+        isFocused: Bool,
+        isFromSelf: Bool,
+        isIgnored: Bool
+    ) -> Int {
+        guard !isFocused, !isFromSelf, !isIgnored else {
+            return channelCounts[channelID] ?? 0
+        }
+        let next = (channelCounts[channelID] ?? 0) + 1
+        channelCounts[channelID] = next
+        return next
+    }
+
+    @discardableResult
+    public mutating func recordDirectMessage(
+        peerID: String,
+        isFocused: Bool,
+        isFromSelf: Bool,
+        isIgnored: Bool
+    ) -> Int {
+        guard !isFocused, !isFromSelf, !isIgnored else {
+            return directPeerCounts[peerID] ?? 0
+        }
+        let next = (directPeerCounts[peerID] ?? 0) + 1
+        directPeerCounts[peerID] = next
+        return next
+    }
+
+    public mutating func clearChannel(_ channelID: String) {
+        channelCounts.removeValue(forKey: channelID)
+    }
+
+    public mutating func clearDirectPeer(_ peerID: String) {
+        directPeerCounts.removeValue(forKey: peerID)
+    }
+
+    public mutating func reset() {
+        channelCounts.removeAll()
+        directPeerCounts.removeAll()
     }
 }
 
@@ -1801,7 +2848,7 @@ public enum MumboRestrictedMarkdown {
     /// Parses restricted Markdown into safe blocks. Raw HTML tags are preserved strictly as plain
     /// escaped text (never interpreted), and links with non-allowlisted schemes (`javascript:`,
     /// `data:`, `file:`, etc.) degrade to plain label text.
-    public static func parse(_ raw: String) -> [Block] {
+    public static func parse(_ raw: String, detectAutoLinks: Bool = false) -> [Block] {
         let normalized = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -1809,11 +2856,16 @@ public enum MumboRestrictedMarkdown {
         var blocks: [Block] = []
         var paragraphLines: [String] = []
 
+        func parseLineRuns(_ text: String) -> [InlineRun] {
+            let base = parseInline(text)
+            return detectAutoLinks ? expandAutoLinks(in: base) : base
+        }
+
         func flushParagraph() {
             guard !paragraphLines.isEmpty else { return }
             let joined = paragraphLines.joined(separator: "\n")
             paragraphLines.removeAll(keepingCapacity: true)
-            let runs = parseInline(joined)
+            let runs = parseLineRuns(joined)
             if !runs.isEmpty {
                 blocks.append(.paragraph(runs: runs))
             }
@@ -1826,23 +2878,111 @@ public enum MumboRestrictedMarkdown {
                 continue
             }
 
-            if let heading = parseHeading(trimmed) {
+            if let heading = parseHeading(trimmed, detectAutoLinks: detectAutoLinks) {
                 flushParagraph()
                 blocks.append(heading)
             } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
                 flushParagraph()
                 let content = String(trimmed.dropFirst(2))
-                blocks.append(.bullet(runs: parseInline(content)))
+                blocks.append(.bullet(runs: parseLineRuns(content)))
             } else if trimmed.hasPrefix("> ") {
                 flushParagraph()
                 let content = String(trimmed.dropFirst(2))
-                blocks.append(.quote(runs: parseInline(content)))
+                blocks.append(.quote(runs: parseLineRuns(content)))
             } else {
                 paragraphLines.append(trimmed)
             }
         }
         flushParagraph()
         return blocks
+    }
+
+    /// Parses inline restricted Markdown and optionally promotes bare allowlisted URLs
+    /// (`http://`, `https://`, `mailto:`, `mumbo://`) inside plain text runs to safe links.
+    public static func parseInlineWithAutoLinks(_ input: String) -> [InlineRun] {
+        expandAutoLinks(in: parseInline(input))
+    }
+
+    /// Expands bare allowlisted URLs within `.text` runs while leaving code spans,
+    /// formatted spans, raw HTML tags, and dangerous schemes untouched.
+    public static func expandAutoLinks(in runs: [InlineRun]) -> [InlineRun] {
+        var expanded: [InlineRun] = []
+        for run in runs {
+            guard case let .text(text) = run else {
+                expanded.append(run)
+                continue
+            }
+            expanded.append(contentsOf: splitAutoLinks(in: text))
+        }
+        return expanded
+    }
+
+    private static let autoLinkRegex: NSRegularExpression? = {
+        try? NSRegularExpression(
+            pattern: #"(?i)(?<![A-Za-z0-9+.\-:])((?:https?|mumbo)://[^\s<>"]+|mailto:[^\s<>"]+)"#,
+            options: []
+        )
+    }()
+
+    private static func splitAutoLinks(in text: String) -> [InlineRun] {
+        guard let regex = autoLinkRegex else {
+            return text.isEmpty ? [] : [.text(text)]
+        }
+        let nsText = text as NSString
+        let matches = regex.matches(in: text, options: [], range: NSRange(location: 0, length: nsText.length))
+        guard !matches.isEmpty else {
+            return text.isEmpty ? [] : [.text(text)]
+        }
+        var result: [InlineRun] = []
+        var cursor = 0
+        for match in matches {
+            let matchRange = match.range(at: 1)
+            guard matchRange.location != NSNotFound else { continue }
+            if matchRange.location > cursor {
+                let prefix = nsText.substring(with: NSRange(location: cursor, length: matchRange.location - cursor))
+                if !prefix.isEmpty { result.append(.text(prefix)) }
+            }
+            let rawCandidate = nsText.substring(with: matchRange)
+            let (trimmedURL, trailingPunctuation) = trimTrailingLinkPunctuation(rawCandidate)
+            if let safeURL = sanitizeURL(trimmedURL) {
+                result.append(.link(label: trimmedURL, url: safeURL))
+                if !trailingPunctuation.isEmpty {
+                    result.append(.text(trailingPunctuation))
+                }
+            } else {
+                result.append(.text(rawCandidate))
+            }
+            cursor = matchRange.location + matchRange.length
+        }
+        if cursor < nsText.length {
+            let suffix = nsText.substring(from: cursor)
+            if !suffix.isEmpty { result.append(.text(suffix)) }
+        }
+        return result
+    }
+
+    private static func trimTrailingLinkPunctuation(_ raw: String) -> (String, String) {
+        var value = raw
+        var trailing = ""
+        let simplePunctuation: Set<Character> = [".", ",", ";", ":", "!", "?"]
+        while let last = value.last {
+            if simplePunctuation.contains(last) {
+                trailing.insert(last, at: trailing.startIndex)
+                value.removeLast()
+            } else if last == ")" {
+                let openCount = value.filter { $0 == "(" }.count
+                let closeCount = value.filter { $0 == ")" }.count
+                if closeCount > openCount {
+                    trailing.insert(last, at: trailing.startIndex)
+                    value.removeLast()
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        return (value, trailing)
     }
 
     /// Validates a Markdown link URL against the strict scheme allowlist.
@@ -1857,7 +2997,7 @@ public enum MumboRestrictedMarkdown {
         return url
     }
 
-    private static func parseHeading(_ line: String) -> Block? {
+    private static func parseHeading(_ line: String, detectAutoLinks: Bool = false) -> Block? {
         var hashes = 0
         var idx = line.startIndex
         while idx < line.endIndex, line[idx] == "#", hashes < 6 {
@@ -1869,7 +3009,8 @@ public enum MumboRestrictedMarkdown {
         }
         let content = String(line[line.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
         guard !content.isEmpty else { return nil }
-        return .heading(level: min(hashes, 3), runs: parseInline(content))
+        let base = parseInline(content)
+        return .heading(level: min(hashes, 3), runs: detectAutoLinks ? expandAutoLinks(in: base) : base)
     }
 
     public static func parseInline(_ input: String) -> [InlineRun] {
@@ -2199,7 +3340,7 @@ public enum MumboE2EEState: String, Codable, CaseIterable, Equatable, Sendable {
 }
 
 /// Redacted UI-safe snapshot of SFrame E2EE status for a session.
-/// Strictly excludes raw key bytes, passphrases, and safety numbers.
+/// Strictly excludes raw key bytes, passphrases, ephemeral private keys, and safety numbers.
 public struct MumboE2EEStatus: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public let enabled: Bool
     public let state: MumboE2EEState
@@ -2207,6 +3348,10 @@ public struct MumboE2EEStatus: Equatable, Sendable, CustomStringConvertible, Cus
     public let kdf: MumboE2EEKDF
     public let keyIndex: Int32
     public let epoch: UInt64
+    public let epochID: String?
+    public let forwardSecrecyFingerprint: String?
+    public let peerCount: Int
+    public let lastRotationReason: E2EEKeyEnvelope.RotationReason?
     public let errorCode: String?
     public let error: String?
 
@@ -2217,6 +3362,10 @@ public struct MumboE2EEStatus: Equatable, Sendable, CustomStringConvertible, Cus
         kdf: .hkdf,
         keyIndex: 0,
         epoch: 0,
+        epochID: nil,
+        forwardSecrecyFingerprint: nil,
+        peerCount: 0,
+        lastRotationReason: nil,
         errorCode: nil,
         error: nil
     )
@@ -2228,6 +3377,10 @@ public struct MumboE2EEStatus: Equatable, Sendable, CustomStringConvertible, Cus
         kdf: MumboE2EEKDF = .pbkdf2,
         keyIndex: Int32 = 0,
         epoch: UInt64 = 0,
+        epochID: String? = nil,
+        forwardSecrecyFingerprint: String? = nil,
+        peerCount: Int = 0,
+        lastRotationReason: E2EEKeyEnvelope.RotationReason? = nil,
         errorCode: String? = nil,
         error: String? = nil
     ) {
@@ -2237,12 +3390,16 @@ public struct MumboE2EEStatus: Equatable, Sendable, CustomStringConvertible, Cus
         self.kdf = kdf
         self.keyIndex = keyIndex
         self.epoch = epoch
+        self.epochID = epochID
+        self.forwardSecrecyFingerprint = forwardSecrecyFingerprint
+        self.peerCount = max(0, peerCount)
+        self.lastRotationReason = lastRotationReason
         self.errorCode = errorCode
         self.error = error
     }
 
     public var description: String {
-        "MumboE2EEStatus(enabled: \(enabled), state: \(state.rawValue), mode: \(mode.rawValue), kdf: \(kdf.rawValue), keyIndex: \(keyIndex), epoch: \(epoch), errorCode: \(errorCode ?? "none"))"
+        "MumboE2EEStatus(enabled: \(enabled), state: \(state.rawValue), mode: \(mode.rawValue), kdf: \(kdf.rawValue), keyIndex: \(keyIndex), epoch: \(epoch), epochID: \(epochID ?? "none"), fingerprint: \(forwardSecrecyFingerprint ?? "none"), peers: \(peerCount), reason: \(lastRotationReason?.rawValue ?? "none"), errorCode: \(errorCode ?? "none"))"
     }
 
     public var debugDescription: String { description }
@@ -2257,6 +3414,10 @@ public struct MumboE2EEStatus: Equatable, Sendable, CustomStringConvertible, Cus
                 "kdf": kdf.rawValue,
                 "keyIndex": keyIndex,
                 "epoch": epoch,
+                "epochID": epochID ?? "",
+                "forwardSecrecyFingerprint": forwardSecrecyFingerprint ?? "",
+                "peerCount": peerCount,
+                "lastRotationReason": lastRotationReason?.rawValue ?? "",
                 "errorCode": errorCode ?? "",
                 "error": error ?? ""
             ],
@@ -2374,12 +3535,16 @@ public enum MumboE2EEKeySize: Int, Codable, CaseIterable, Equatable, Sendable {
 }
 
 /// Non-secret configuration governing client-side SFrame E2EE behavior.
+/// Constants are aligned with Rust `mumbo-voice` (`E2eeConfig`) and LiveKit SDKs.
 public struct MumboE2EEConfiguration: Equatable, Sendable {
+    public static let defaultRatchetSalt: String = "LKFrameEncryptionKey"
     public static let defaultKeyRingSize: Int32 = 16
     public static let defaultRatchetWindowSize: Int32 = 16
+    public static let defaultEpochTTLSeconds: TimeInterval = 300
 
     public let enabled: Bool
     public let mode: E2EEMode
+    public let ratchetSalt: String
     public let keyRingSize: Int32
     public let ratchetWindowSize: Int32
     public let discardFrameWhenCryptorNotReady: Bool
@@ -2387,32 +3552,39 @@ public struct MumboE2EEConfiguration: Equatable, Sendable {
     public let keySize: MumboE2EEKeySize
     public let failureTolerance: Int32
     public let sharedKeyMode: Bool
+    public let epochTTLSeconds: TimeInterval
 
     public static let disabled = MumboE2EEConfiguration(
         enabled: false,
         mode: .none,
+        ratchetSalt: defaultRatchetSalt,
         keyRingSize: defaultKeyRingSize,
         ratchetWindowSize: 0,
         discardFrameWhenCryptorNotReady: true,
         keyDerivationAlgorithm: .hkdf,
         keySize: .bits256,
         failureTolerance: -1,
-        sharedKeyMode: true
+        sharedKeyMode: true,
+        epochTTLSeconds: defaultEpochTTLSeconds
     )
 
     public init(
         enabled: Bool,
         mode: E2EEMode,
+        ratchetSalt: String = defaultRatchetSalt,
         keyRingSize: Int32 = defaultKeyRingSize,
         ratchetWindowSize: Int32 = 0,
         discardFrameWhenCryptorNotReady: Bool = true,
         keyDerivationAlgorithm: MumboE2EEKDF = .hkdf,
         keySize: MumboE2EEKeySize = .bits256,
         failureTolerance: Int32 = -1,
-        sharedKeyMode: Bool = true
+        sharedKeyMode: Bool = true,
+        epochTTLSeconds: TimeInterval = defaultEpochTTLSeconds
     ) {
         self.enabled = enabled
         self.mode = mode
+        let trimmedSalt = ratchetSalt.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.ratchetSalt = trimmedSalt.isEmpty ? Self.defaultRatchetSalt : trimmedSalt
         self.keyRingSize = max(1, keyRingSize)
         self.ratchetWindowSize = max(0, ratchetWindowSize)
         self.discardFrameWhenCryptorNotReady = discardFrameWhenCryptorNotReady
@@ -2420,12 +3592,16 @@ public struct MumboE2EEConfiguration: Equatable, Sendable {
         self.keySize = keySize
         self.failureTolerance = failureTolerance
         self.sharedKeyMode = sharedKeyMode
+        self.epochTTLSeconds = (epochTTLSeconds.isFinite && epochTTLSeconds >= 10)
+            ? epochTTLSeconds
+            : Self.defaultEpochTTLSeconds
     }
 
     public static func forMode(
         _ mode: E2EEMode,
         keySize: MumboE2EEKeySize = .bits256,
-        sharedKeyMode: Bool = true
+        sharedKeyMode: Bool = true,
+        epochTTLSeconds: TimeInterval = defaultEpochTTLSeconds
     ) -> MumboE2EEConfiguration {
         switch mode {
         case .none:
@@ -2434,25 +3610,29 @@ public struct MumboE2EEConfiguration: Equatable, Sendable {
             return MumboE2EEConfiguration(
                 enabled: true,
                 mode: .sframeSharedKey,
+                ratchetSalt: defaultRatchetSalt,
                 keyRingSize: defaultKeyRingSize,
                 ratchetWindowSize: 0,
                 discardFrameWhenCryptorNotReady: true,
                 keyDerivationAlgorithm: .pbkdf2,
                 keySize: keySize,
                 failureTolerance: -1,
-                sharedKeyMode: sharedKeyMode
+                sharedKeyMode: sharedKeyMode,
+                epochTTLSeconds: epochTTLSeconds
             )
         case .sframeRatchet:
             return MumboE2EEConfiguration(
                 enabled: true,
                 mode: .sframeRatchet,
+                ratchetSalt: defaultRatchetSalt,
                 keyRingSize: defaultKeyRingSize,
                 ratchetWindowSize: defaultRatchetWindowSize,
                 discardFrameWhenCryptorNotReady: true,
                 keyDerivationAlgorithm: .hkdf,
                 keySize: keySize,
                 failureTolerance: -1,
-                sharedKeyMode: sharedKeyMode
+                sharedKeyMode: sharedKeyMode,
+                epochTTLSeconds: epochTTLSeconds
             )
         }
     }
@@ -2470,13 +3650,15 @@ public struct MumboE2EEConfiguration: Equatable, Sendable {
         return MumboE2EEConfiguration(
             enabled: true,
             mode: resolvedMode,
+            ratchetSalt: ratchetSalt,
             keyRingSize: max(1, keyRingSize),
             ratchetWindowSize: max(0, ratchetWindowSize),
             discardFrameWhenCryptorNotReady: discardFrameWhenCryptorNotReady,
             keyDerivationAlgorithm: keyDerivationAlgorithm,
             keySize: keySize,
             failureTolerance: failureTolerance,
-            sharedKeyMode: sharedKeyMode
+            sharedKeyMode: sharedKeyMode,
+            epochTTLSeconds: epochTTLSeconds
         )
     }
 }
@@ -2529,48 +3711,77 @@ public enum MumboE2EEError: Error, LocalizedError, Equatable, Sendable {
 public struct E2EEKeyEnvelope: Codable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public static let currentVersion = 1
 
+    public enum RotationReason: String, Codable, CaseIterable, Equatable, Sendable {
+        case initial
+        case participantJoined = "participant_joined"
+        case participantLeft = "participant_left"
+        case ttlExpired = "ttl_expired"
+        case manual
+        case recovery
+    }
+
     public let version: Int
     public let keyIndex: Int32
+    public let epoch: UInt64?
+    public let epochID: String?
     public let mode: E2EEMode
+    public let rotationReason: RotationReason?
     public let senderIdentity: String
     public let recipientIdentity: String?
     public let senderPublicKeyB64: String?
     public let ciphertextB64: String
     public let nonceB64: String?
+    public let keyFingerprint: String?
+    public let issuedAt: String?
 
     enum CodingKeys: String, CodingKey {
         case version
         case keyIndex = "key_index"
+        case epoch
+        case epochID = "epoch_id"
         case mode
+        case rotationReason = "rotation_reason"
         case senderIdentity = "sender_identity"
         case recipientIdentity = "recipient_identity"
         case senderPublicKeyB64 = "sender_public_key_b64"
         case ciphertextB64 = "ciphertext_b64"
         case nonceB64 = "nonce_b64"
+        case keyFingerprint = "key_fingerprint"
+        case issuedAt = "issued_at"
     }
 
     public init(
         version: Int = currentVersion,
         keyIndex: Int32,
+        epoch: UInt64? = nil,
+        epochID: String? = nil,
         mode: E2EEMode,
+        rotationReason: RotationReason? = nil,
         senderIdentity: String,
         recipientIdentity: String? = nil,
         senderPublicKeyB64: String? = nil,
         ciphertextB64: String,
-        nonceB64: String? = nil
+        nonceB64: String? = nil,
+        keyFingerprint: String? = nil,
+        issuedAt: String? = nil
     ) {
         self.version = version
         self.keyIndex = keyIndex
+        self.epoch = epoch
+        self.epochID = epochID
         self.mode = mode
+        self.rotationReason = rotationReason
         self.senderIdentity = senderIdentity
         self.recipientIdentity = recipientIdentity
         self.senderPublicKeyB64 = senderPublicKeyB64
         self.ciphertextB64 = ciphertextB64
         self.nonceB64 = nonceB64
+        self.keyFingerprint = keyFingerprint
+        self.issuedAt = issuedAt
     }
 
     public var description: String {
-        "E2EEKeyEnvelope(version: \(version), keyIndex: \(keyIndex), mode: \(mode.rawValue), senderIdentity: \(senderIdentity), recipientIdentity: \(recipientIdentity ?? "broadcast"), ciphertext: <redacted>, nonce: <redacted>, senderPublicKey: <redacted>)"
+        "E2EEKeyEnvelope(version: \(version), keyIndex: \(keyIndex), epoch: \(epoch.map(String.init) ?? "none"), epochID: \(epochID ?? "none"), mode: \(mode.rawValue), reason: \(rotationReason?.rawValue ?? "none"), senderIdentity: \(senderIdentity), recipientIdentity: \(recipientIdentity ?? "broadcast"), ciphertext: <redacted>, nonce: <redacted>, senderPublicKey: <redacted>)"
     }
 
     public var debugDescription: String {
@@ -2583,7 +3794,10 @@ public struct E2EEKeyEnvelope: Codable, Equatable, Sendable, CustomStringConvert
             children: [
                 "version": version,
                 "keyIndex": keyIndex,
+                "epoch": epoch ?? 0,
+                "epochID": epochID ?? "",
                 "mode": mode.rawValue,
+                "rotationReason": rotationReason?.rawValue ?? "",
                 "senderIdentity": senderIdentity,
                 "recipientIdentity": recipientIdentity ?? "",
                 "ciphertextB64": "<redacted>",
@@ -2600,21 +3814,30 @@ public struct E2EEKeyEnvelope: Codable, Equatable, Sendable, CustomStringConvert
 public struct MumboE2EEKeyRotationEvent: Equatable, Sendable {
     public let keyIndex: Int32
     public let epoch: UInt64
+    public let epochID: String?
     public let mode: E2EEMode
+    public let reason: E2EEKeyEnvelope.RotationReason?
     public let participantIdentity: String?
+    public let forwardSecrecyFingerprint: String?
     public let rotatedAt: Date
 
     public init(
         keyIndex: Int32,
         epoch: UInt64,
+        epochID: String? = nil,
         mode: E2EEMode,
+        reason: E2EEKeyEnvelope.RotationReason? = nil,
         participantIdentity: String? = nil,
+        forwardSecrecyFingerprint: String? = nil,
         rotatedAt: Date = Date()
     ) {
         self.keyIndex = keyIndex
         self.epoch = epoch
+        self.epochID = epochID
         self.mode = mode
+        self.reason = reason
         self.participantIdentity = participantIdentity
+        self.forwardSecrecyFingerprint = forwardSecrecyFingerprint
         self.rotatedAt = rotatedAt
     }
 }
@@ -2655,7 +3878,7 @@ public struct MumboE2EEDecryptionFailureEvent: Equatable, Sendable {
 public final class MumboE2EEKeyMaterial: @unchecked Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public static let minimumKeyByteCount = 16
     public static let defaultKeyByteCount = 32
-    public static let defaultRatchetSalt = Data("MumboSFrameRatchet".utf8)
+    public static let defaultRatchetSalt = Data(MumboE2EEConfiguration.defaultRatchetSalt.utf8)
 
     private let lock = NSLock()
     private var storage: [UInt8]
@@ -2988,7 +4211,12 @@ public enum MumboE2EEKeyExchange {
         senderIdentity: String,
         recipientIdentity: String,
         senderPrivateKey: Curve25519.KeyAgreement.PrivateKey = Curve25519.KeyAgreement.PrivateKey(),
-        recipientPublicKey: Curve25519.KeyAgreement.PublicKey
+        recipientPublicKey: Curve25519.KeyAgreement.PublicKey,
+        epoch: UInt64? = nil,
+        epochID: String? = nil,
+        rotationReason: E2EEKeyEnvelope.RotationReason? = nil,
+        keyFingerprint: String? = nil,
+        issuedAt: String? = nil
     ) throws -> E2EEKeyEnvelope {
         let senderID = senderIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
         let recipientID = recipientIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3015,12 +4243,17 @@ public enum MumboE2EEKeyExchange {
         return E2EEKeyEnvelope(
             version: E2EEKeyEnvelope.currentVersion,
             keyIndex: keyIndex,
+            epoch: epoch ?? keyMaterial.epoch,
+            epochID: epochID,
             mode: mode,
+            rotationReason: rotationReason,
             senderIdentity: senderID,
             recipientIdentity: recipientID,
             senderPublicKeyB64: senderPrivateKey.publicKey.rawRepresentation.base64EncodedString(),
             ciphertextB64: ciphertextWithTag.base64EncodedString(),
-            nonceB64: Data(sealedBox.nonce).base64EncodedString()
+            nonceB64: Data(sealedBox.nonce).base64EncodedString(),
+            keyFingerprint: keyFingerprint,
+            issuedAt: issuedAt
         )
     }
 
@@ -3090,6 +4323,549 @@ public enum MumboE2EEKeyExchange {
     }
 }
 #endif
+
+/// Cross-platform Forward-Secrecy SFrame epoch derivation & verification fingerprint helpers
+/// aligned byte-for-byte with Rust `mumbo-voice` (`derive_sframe_epoch_key`,
+/// `compute_fs_epoch_fingerprint`, `format_fs_epoch_id`).
+public enum MumboE2EEForwardSecrecy {
+    public static let epochInfoPrefix = "mumbo-e2ee-epoch-"
+    public static let fingerprintDomain = Data("mumbo-fs-epoch-fp-v1\0".utf8)
+
+    public static func deriveEpochKey(
+        from inputKey: Data,
+        epoch: UInt64,
+        keyIndex: Int32,
+        ratchetSalt: Data = MumboE2EEKeyMaterial.defaultRatchetSalt,
+        outputByteCount: Int = MumboE2EEKeySize.bits256.byteCount
+    ) throws -> Data {
+        guard inputKey.count >= MumboE2EEKeyMaterial.minimumKeyByteCount else {
+            throw MumboE2EEError.invalidKeyLength(
+                expectedMinimum: MumboE2EEKeyMaterial.minimumKeyByteCount,
+                actual: inputKey.count
+            )
+        }
+        guard outputByteCount == MumboE2EEKeySize.bits128.byteCount || outputByteCount == MumboE2EEKeySize.bits256.byteCount else {
+            throw MumboE2EEError.invalidKeyLength(expectedMinimum: MumboE2EEKeySize.bits128.byteCount, actual: outputByteCount)
+        }
+        guard keyIndex >= 0 && keyIndex < 256 else {
+            throw MumboE2EEError.configurationMismatch("E2EE keyIndex must be in 0..<256")
+        }
+        #if canImport(CryptoKit)
+        let info = Data("\(epochInfoPrefix)\(epoch)-index-\(keyIndex)".utf8)
+        let derived = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: inputKey),
+            salt: ratchetSalt,
+            info: info,
+            outputByteCount: outputByteCount
+        )
+        return derived.withUnsafeBytes { Data($0) }
+        #else
+        throw MumboE2EEError.keyRotationFailed("CryptoKit unavailable on this platform")
+        #endif
+    }
+
+    /// Computes a deterministic, order-independent SHA-256 Forward-Secrecy verification
+    /// fingerprint formatted as 8 uppercase 4-hex groups (`XXXX-XXXX-...`).
+    /// Never accepts or exposes raw symmetric key bytes.
+    public static func computeEpochFingerprint(
+        roomName: String,
+        epoch: UInt64,
+        keyIndex: Int32,
+        participants: [(identity: String, publicKey: Data)]
+    ) -> String {
+        let ordered = participants.sorted { lhs, rhs in
+            if lhs.identity != rhs.identity {
+                return lhs.identity < rhs.identity
+            }
+            return lhs.publicKey.lexicographicallyPrecedes(rhs.publicKey)
+        }
+
+        var material = fingerprintDomain
+        let roomData = Data(roomName.utf8)
+        var roomLen = UInt32(roomData.count).bigEndian
+        material.append(Data(bytes: &roomLen, count: MemoryLayout<UInt32>.size))
+        material.append(roomData)
+
+        var epochBE = epoch.bigEndian
+        material.append(Data(bytes: &epochBE, count: MemoryLayout<UInt64>.size))
+
+        var keyIndexBE = UInt32(bitPattern: keyIndex).bigEndian
+        material.append(Data(bytes: &keyIndexBE, count: MemoryLayout<UInt32>.size))
+
+        for entry in ordered {
+            let idData = Data(entry.identity.utf8)
+            var idLen = UInt32(idData.count).bigEndian
+            material.append(Data(bytes: &idLen, count: MemoryLayout<UInt32>.size))
+            material.append(idData)
+            var keyLen = UInt32(entry.publicKey.count).bigEndian
+            material.append(Data(bytes: &keyLen, count: MemoryLayout<UInt32>.size))
+            material.append(entry.publicKey)
+        }
+
+        #if canImport(CryptoKit)
+        let digest = Array(SHA256.hash(data: material))
+        var groups: [String] = []
+        groups.reserveCapacity(8)
+        for index in stride(from: 0, to: 16, by: 2) {
+            groups.append(String(format: "%02X%02X", digest[index], digest[index + 1]))
+        }
+        return groups.joined(separator: "-")
+        #else
+        return ""
+        #endif
+    }
+
+    /// Formats an opaque non-secret epoch identifier (`ep-<epoch>-k<keyIndex>-<prefix>`).
+    public static func formatEpochID(epoch: UInt64, keyIndex: Int32, fingerprint: String) -> String {
+        let prefix = String(fingerprint.filter { $0 != "-" }.prefix(8))
+        return prefix.isEmpty ? "ep-\(epoch)-k\(keyIndex)" : "ep-\(epoch)-k\(keyIndex)-\(prefix)"
+    }
+}
+
+/// Output of a Forward-Secrecy epoch transition containing the newly derived in-memory
+/// key material, pairwise sealed opaque envelopes for peers, and non-secret metadata.
+public struct MumboE2EEEpochTransition: Sendable {
+    public let keyMaterial: MumboE2EEKeyMaterial
+    public let envelopes: [E2EEKeyEnvelope]
+    public let event: MumboE2EEKeyRotationEvent
+
+    public init(
+        keyMaterial: MumboE2EEKeyMaterial,
+        envelopes: [E2EEKeyEnvelope],
+        event: MumboE2EEKeyRotationEvent
+    ) {
+        self.keyMaterial = keyMaterial
+        self.envelopes = envelopes
+        self.event = event
+    }
+}
+
+/// Ephemeral X25519 + HKDF-SHA256 Forward-Secrecy epoch state machine for `sframe_ratchet`.
+///
+/// Security invariants:
+/// - Ephemeral X25519 private keys and symmetric epoch keys live strictly in RAM (never persisted).
+/// - Previous epoch keys are zeroized immediately on ratchet/rotate/reset/deinit.
+/// - Every membership join, leave, TTL expiration, or recovery advances the epoch and seals
+///   opaque `E2EEKeyEnvelope` payloads for peer distribution over LiveKit RPC / Byte Streams.
+public final class MumboE2EEEpochController: @unchecked Sendable {
+    private let lock = NSLock()
+    private var roomName: String = ""
+    private var localIdentity: String = ""
+    private var configuration: MumboE2EEConfiguration = .disabled
+    private var activeKeyMaterial: MumboE2EEKeyMaterial?
+    private var peerPublicKeys: [String: Data] = [:]
+    private var _epoch: UInt64 = 0
+    private var _keyIndex: Int32 = 0
+    private var _epochID: String?
+    private var _fingerprint: String?
+    private var _lastRotationReason: E2EEKeyEnvelope.RotationReason?
+    private var _lastRotatedAt: Date?
+    #if canImport(CryptoKit)
+    private var ephemeralPrivateKey: Curve25519.KeyAgreement.PrivateKey?
+    #endif
+
+    public init() {}
+
+    deinit {
+        reset()
+    }
+
+    public var epoch: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _epoch
+    }
+
+    public var keyIndex: Int32 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _keyIndex
+    }
+
+    public var epochID: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _epochID
+    }
+
+    public var forwardSecrecyFingerprint: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _fingerprint
+    }
+
+    public var lastRotationReason: E2EEKeyEnvelope.RotationReason? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastRotationReason
+    }
+
+    public var peerCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return peerPublicKeys.count
+    }
+
+    public var localPublicKeyData: Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        #if canImport(CryptoKit)
+        return ephemeralPrivateKey?.publicKey.rawRepresentation
+        #else
+        return nil
+        #endif
+    }
+
+    public var localPublicKeyB64: String? {
+        localPublicKeyData?.base64EncodedString()
+    }
+
+    /// Initializes a new ephemeral X25519 session for `roomName` and `localIdentity`.
+    /// When `initialKey` is supplied, installs it as the initial epoch key; otherwise leaves
+    /// key material empty until configured, received via envelope, or generated via recovery.
+    public func startSession(
+        roomName: String,
+        localIdentity: String,
+        configuration: MumboE2EEConfiguration,
+        initialKey: MumboE2EEKeyMaterial? = nil,
+        now: Date = Date()
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        if activeKeyMaterial === initialKey {
+            activeKeyMaterial = nil
+        }
+        resetLocked()
+        let normalized = configuration.normalized()
+        self.roomName = roomName
+        self.localIdentity = localIdentity
+        self.configuration = normalized
+        guard normalized.enabled else { return }
+
+        #if canImport(CryptoKit)
+        self.ephemeralPrivateKey = MumboE2EEKeyExchange.generateEphemeralKeyPair()
+        #endif
+
+        if let initialKey, !initialKey.isZeroized {
+            self.activeKeyMaterial = initialKey
+            self._epoch = initialKey.epoch
+            self._keyIndex = MumboE2EEKeyMaterial.normalizedIndex(initialKey.keyIndex, ringSize: normalized.keyRingSize)
+            self._lastRotationReason = .initial
+            self._lastRotatedAt = now
+            recomputeIdentifiersLocked()
+        }
+    }
+
+    /// Updates the controller with an externally installed/rotated key without wiping the
+    /// session's ephemeral X25519 keypair or peer directory.
+    public func syncKeyMaterial(
+        _ material: MumboE2EEKeyMaterial,
+        reason: E2EEKeyEnvelope.RotationReason = .manual,
+        now: Date = Date()
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard configuration.enabled, !material.isZeroized else { return }
+        if activeKeyMaterial !== material {
+            activeKeyMaterial?.zeroize()
+            activeKeyMaterial = material
+        }
+        _epoch = material.epoch
+        _keyIndex = MumboE2EEKeyMaterial.normalizedIndex(material.keyIndex, ringSize: configuration.keyRingSize)
+        _lastRotationReason = reason
+        _lastRotatedAt = now
+        recomputeIdentifiersLocked()
+    }
+
+    /// Records a peer's 32-byte X25519 ephemeral public key bound to an SFU-verified identity.
+    public func registerPeerPublicKey(_ publicKeyData: Data, participantIdentity: String) throws {
+        let trimmed = participantIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, publicKeyData.count == 32 else {
+            throw MumboE2EEError.invalidEnvelope("peer identity and 32-byte X25519 public key are required")
+        }
+        #if canImport(CryptoKit)
+        _ = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: publicKeyData)
+        #endif
+        lock.lock()
+        defer { lock.unlock() }
+        guard trimmed != localIdentity else { return }
+        peerPublicKeys[trimmed] = publicKeyData
+        if activeKeyMaterial != nil {
+            recomputeIdentifiersLocked()
+        }
+    }
+
+    /// Ratchets the active epoch forward when a participant joins, sealing pairwise
+    /// `E2EEKeyEnvelope` payloads for all peers with registered ephemeral public keys.
+    public func handleParticipantJoined(
+        _ participantIdentity: String,
+        publicKeyData: Data? = nil,
+        now: Date = Date()
+    ) throws -> MumboE2EEEpochTransition {
+        if let publicKeyData {
+            try registerPeerPublicKey(publicKeyData, participantIdentity: participantIdentity)
+        }
+        return try advanceEpoch(
+            reason: .participantJoined,
+            mixFreshEntropy: false,
+            advanceKeyIndex: false,
+            now: now
+        )
+    }
+
+    /// Removes the departed participant's public key, mixes fresh CSPRNG entropy into the
+    /// HKDF ratchet (Post-Compromise / Backward Secrecy), advances `keyIndex`, and seals
+    /// new envelopes for all remaining peers.
+    public func handleParticipantLeft(
+        _ participantIdentity: String,
+        now: Date = Date()
+    ) throws -> MumboE2EEEpochTransition {
+        lock.lock()
+        peerPublicKeys.removeValue(forKey: participantIdentity)
+        lock.unlock()
+        return try advanceEpoch(
+            reason: .participantLeft,
+            mixFreshEntropy: true,
+            advanceKeyIndex: true,
+            now: now
+        )
+    }
+
+    /// Rotates the epoch key if `epochTTLSeconds` has elapsed since the last rotation.
+    /// Returns `nil` if the TTL has not yet expired.
+    public func rotateIfTTLExpired(now: Date = Date()) throws -> MumboE2EEEpochTransition? {
+        lock.lock()
+        let shouldRotate: Bool
+        if configuration.enabled,
+           configuration.mode == .sframeRatchet,
+           let material = activeKeyMaterial,
+           !material.isZeroized,
+           let last = _lastRotatedAt {
+            shouldRotate = now.timeIntervalSince(last) >= configuration.epochTTLSeconds
+        } else {
+            shouldRotate = false
+        }
+        lock.unlock()
+        guard shouldRotate else { return nil }
+        return try advanceEpoch(
+            reason: .ttlExpired,
+            mixFreshEntropy: false,
+            advanceKeyIndex: true,
+            now: now
+        )
+    }
+
+    /// Recovers from a `.keyMismatch` state by generating fresh CSPRNG entropy, advancing
+    /// the epoch and key ring slot, and sealing envelopes for all known peers.
+    public func recoverFromKeyMismatch(now: Date = Date()) throws -> MumboE2EEEpochTransition {
+        return try advanceEpoch(
+            reason: .recovery,
+            mixFreshEntropy: true,
+            advanceKeyIndex: true,
+            now: now
+        )
+    }
+
+    /// Opens an incoming opaque `E2EEKeyEnvelope` from an SFU-verified sender using this
+    /// session's ephemeral X25519 private key, rejects stale epochs unless `allowRecovery`
+    /// is true, and installs the unwrapped epoch symmetric key.
+    public func applyIncomingEnvelope(
+        _ envelope: E2EEKeyEnvelope,
+        verifiedSenderIdentity: String,
+        allowRecovery: Bool = false,
+        now: Date = Date()
+    ) throws -> MumboE2EEEpochTransition {
+        let sender = verifiedSenderIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sender.isEmpty, envelope.senderIdentity == sender else {
+            throw MumboE2EEError.invalidEnvelope("sender identity mismatch")
+        }
+        #if canImport(CryptoKit)
+        lock.lock()
+        defer { lock.unlock() }
+        guard configuration.enabled else {
+            throw MumboE2EEError.notEnabled
+        }
+        guard let privateKey = ephemeralPrivateKey else {
+            throw MumboE2EEError.missingKeyMaterial
+        }
+        let incomingEpoch = envelope.epoch ?? (_epoch &+ 1)
+        if !allowRecovery, activeKeyMaterial != nil, incomingEpoch < _epoch {
+            throw MumboE2EEError.invalidEnvelope("stale epoch \(incomingEpoch) < active epoch \(_epoch)")
+        }
+        let opened = try MumboE2EEKeyExchange.openEnvelope(
+            envelope,
+            recipientIdentity: localIdentity,
+            recipientPrivateKey: privateKey,
+            epoch: incomingEpoch,
+            keyRingSize: configuration.keyRingSize
+        )
+        if let senderPubB64 = envelope.senderPublicKeyB64,
+           let senderPubData = Data(base64Encoded: senderPubB64),
+           senderPubData.count == 32,
+           sender != localIdentity {
+            peerPublicKeys[sender] = senderPubData
+        }
+        activeKeyMaterial?.zeroize()
+        activeKeyMaterial = opened
+        _epoch = opened.epoch
+        _keyIndex = opened.keyIndex
+        _lastRotationReason = envelope.rotationReason ?? .manual
+        _lastRotatedAt = now
+        recomputeIdentifiersLocked()
+
+        let event = MumboE2EEKeyRotationEvent(
+            keyIndex: _keyIndex,
+            epoch: _epoch,
+            epochID: _epochID,
+            mode: configuration.mode,
+            reason: _lastRotationReason,
+            participantIdentity: sender,
+            forwardSecrecyFingerprint: _fingerprint,
+            rotatedAt: now
+        )
+        return MumboE2EEEpochTransition(keyMaterial: opened, envelopes: [], event: event)
+        #else
+        throw MumboE2EEError.keyRotationFailed("CryptoKit unavailable on this platform")
+        #endif
+    }
+
+    /// Deterministically wipes all in-memory symmetric keys, ephemeral private keys, and peer state.
+    public func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        resetLocked()
+    }
+
+    private func advanceEpoch(
+        reason: E2EEKeyEnvelope.RotationReason,
+        mixFreshEntropy: Bool,
+        advanceKeyIndex: Bool,
+        now: Date
+    ) throws -> MumboE2EEEpochTransition {
+        lock.lock()
+        defer { lock.unlock() }
+        guard configuration.enabled else {
+            throw MumboE2EEError.notEnabled
+        }
+        let nextEpoch = _epoch &+ 1
+        let nextKeyIndex = advanceKeyIndex
+            ? MumboE2EEKeyMaterial.normalizedIndex(_keyIndex &+ 1, ringSize: configuration.keyRingSize)
+            : MumboE2EEKeyMaterial.normalizedIndex(_keyIndex, ringSize: configuration.keyRingSize)
+        let targetByteCount = configuration.keySize.byteCount
+        let salt = Data(configuration.ratchetSalt.utf8)
+
+        var seedInput = Data()
+        defer { MumboE2EEKeyMaterial.secureZero(&seedInput) }
+
+        if let existing = activeKeyMaterial, !existing.isZeroized, var existingData = existing.copyKeyData() {
+            defer { MumboE2EEKeyMaterial.secureZero(&existingData) }
+            seedInput.append(existingData)
+        }
+        if mixFreshEntropy || seedInput.isEmpty {
+            var fresh = try MumboE2EEKeyMaterial.generateRandomKeyBytes(byteCount: targetByteCount)
+            defer { MumboE2EEKeyMaterial.secureZero(&fresh) }
+            seedInput.append(contentsOf: fresh)
+        }
+
+        var derivedKey = try MumboE2EEForwardSecrecy.deriveEpochKey(
+            from: seedInput,
+            epoch: nextEpoch,
+            keyIndex: nextKeyIndex,
+            ratchetSalt: salt,
+            outputByteCount: targetByteCount
+        )
+        defer { MumboE2EEKeyMaterial.secureZero(&derivedKey) }
+
+        let nextMaterial = try MumboE2EEKeyMaterial(
+            keyData: derivedKey,
+            keyIndex: nextKeyIndex,
+            epoch: nextEpoch,
+            mode: configuration.mode,
+            keyRingSize: configuration.keyRingSize
+        )
+        activeKeyMaterial?.zeroize()
+        activeKeyMaterial = nextMaterial
+        _epoch = nextEpoch
+        _keyIndex = nextKeyIndex
+        _lastRotationReason = reason
+        _lastRotatedAt = now
+        recomputeIdentifiersLocked()
+
+        var envelopes: [E2EEKeyEnvelope] = []
+        #if canImport(CryptoKit)
+        if let privateKey = ephemeralPrivateKey, !localIdentity.isEmpty {
+            let issuedAt = MediaQoSSnapshot.iso8601Now()
+            for (peerID, peerPubData) in peerPublicKeys.sorted(by: { $0.key < $1.key }) {
+                if let peerPubKey = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerPubData) {
+                    let env = try MumboE2EEKeyExchange.sealEnvelope(
+                        keyMaterial: nextMaterial,
+                        senderIdentity: localIdentity,
+                        recipientIdentity: peerID,
+                        senderPrivateKey: privateKey,
+                        recipientPublicKey: peerPubKey,
+                        epoch: _epoch,
+                        epochID: _epochID,
+                        rotationReason: reason,
+                        keyFingerprint: _fingerprint,
+                        issuedAt: issuedAt
+                    )
+                    envelopes.append(env)
+                }
+            }
+        }
+        #endif
+
+        let event = MumboE2EEKeyRotationEvent(
+            keyIndex: _keyIndex,
+            epoch: _epoch,
+            epochID: _epochID,
+            mode: configuration.mode,
+            reason: reason,
+            participantIdentity: localIdentity.isEmpty ? nil : localIdentity,
+            forwardSecrecyFingerprint: _fingerprint,
+            rotatedAt: now
+        )
+        return MumboE2EEEpochTransition(keyMaterial: nextMaterial, envelopes: envelopes, event: event)
+    }
+
+    private func recomputeIdentifiersLocked() {
+        var entries: [(identity: String, publicKey: Data)] = []
+        #if canImport(CryptoKit)
+        if let pub = ephemeralPrivateKey?.publicKey.rawRepresentation, !localIdentity.isEmpty {
+            entries.append((identity: localIdentity, publicKey: pub))
+        }
+        #endif
+        for (peerID, pub) in peerPublicKeys {
+            entries.append((identity: peerID, publicKey: pub))
+        }
+        let fp = MumboE2EEForwardSecrecy.computeEpochFingerprint(
+            roomName: roomName,
+            epoch: _epoch,
+            keyIndex: _keyIndex,
+            participants: entries
+        )
+        _fingerprint = fp.isEmpty ? nil : fp
+        _epochID = MumboE2EEForwardSecrecy.formatEpochID(epoch: _epoch, keyIndex: _keyIndex, fingerprint: fp)
+    }
+
+    private func resetLocked() {
+        activeKeyMaterial?.zeroize()
+        activeKeyMaterial = nil
+        #if canImport(CryptoKit)
+        ephemeralPrivateKey = nil
+        #endif
+        peerPublicKeys.removeAll()
+        roomName = ""
+        localIdentity = ""
+        configuration = .disabled
+        _epoch = 0
+        _keyIndex = 0
+        _epochID = nil
+        _fingerprint = nil
+        _lastRotationReason = nil
+        _lastRotatedAt = nil
+    }
+}
 
 // MARK: - Audio Loopback Monitoring Models (aligned with protocol/openapi.yaml #260)
 

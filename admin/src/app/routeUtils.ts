@@ -7,6 +7,8 @@ export type AppRoute =
   | "channels"
   | "rooms"
   | "media"
+  | "users"
+  | "roles"
   | "policy"
   | "events"
   | "webhooks"
@@ -27,6 +29,8 @@ export const ROUTES: ReadonlyArray<RouteMeta> = [
   { id: "channels", labelKey: "nav.channels", minRole: "viewer", implemented: true },
   { id: "rooms", labelKey: "nav.rooms", minRole: "viewer", implemented: true },
   { id: "media", labelKey: "nav.media", minRole: "viewer", implemented: true },
+  { id: "users", labelKey: "nav.users", minRole: "viewer", implemented: true },
+  { id: "roles", labelKey: "nav.roles", minRole: "viewer", implemented: true },
   { id: "policy", labelKey: "nav.policy", minRole: "viewer", implemented: true },
   { id: "events", labelKey: "nav.events", minRole: "viewer", implemented: true },
   { id: "webhooks", labelKey: "nav.webhooks", minRole: "viewer", implemented: true },

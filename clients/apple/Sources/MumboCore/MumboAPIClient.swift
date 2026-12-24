@@ -212,33 +212,92 @@ public struct MumboAPIClient: Sendable {
         _ = try await perform(method: "DELETE", path: "api/v1/channels/\(encodedID)")
     }
 
+    // MARK: - Hybrid auth & session lifecycle
+
+    public func createAuthSession(_ request: AuthSessionRequest) async throws -> AuthSessionResponse {
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/auth/session",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData
+        )
+        return try decode(AuthSessionResponse.self, from: data)
+    }
+
+    public func refreshAuthSession(_ request: AuthRefreshRequest) async throws -> AuthSessionResponse {
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/auth/refresh",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData
+        )
+        return try decode(AuthSessionResponse.self, from: data)
+    }
+
+    public func logoutAuthSession(
+        accessToken: String? = nil,
+        refreshToken: String? = nil
+    ) async throws {
+        var bodyData: Data?
+        if let refreshToken {
+            bodyData = try encoder.encode(AuthLogoutRequest(refreshToken: refreshToken))
+        }
+        _ = try await perform(
+            method: "POST",
+            path: "api/v1/auth/logout",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: accessToken
+        )
+    }
+
+    public func fetchAuthMe(accessToken: String) async throws -> AuthMeResponse {
+        let data = try await perform(
+            method: "GET",
+            path: "api/v1/auth/me",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: accessToken
+        )
+        return try decode(AuthMeResponse.self, from: data)
+    }
+
     public func requestJoinToken(
         channelID: String,
-        request: JoinTokenRequest
+        request: JoinTokenRequest,
+        bearerToken: String? = nil
     ) async throws -> JoinTokenResponse {
         let encodedID = channelID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelID
-        return try await send(
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
             method: "POST",
             path: "api/v1/channels/\(encodedID)/token",
-            body: request
+            bodyData: bodyData,
+            bearerToken: bearerToken
         )
+        return try decode(JoinTokenResponse.self, from: data)
     }
 
     /// Requests a refreshed LiveKit join token via `POST /api/v1/channels/{id}/token/refresh`,
     /// falling back cleanly to `POST /api/v1/channels/{id}/token` when the server returns HTTP 404.
     public func refreshJoinToken(
         channelID: String,
-        request: JoinTokenRequest
+        request: JoinTokenRequest,
+        bearerToken: String? = nil
     ) async throws -> JoinTokenResponse {
         let encodedID = channelID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelID
         do {
-            return try await send(
+            let bodyData = try encoder.encode(request)
+            let data = try await perform(
                 method: "POST",
                 path: "api/v1/channels/\(encodedID)/token/refresh",
-                body: request
+                bodyData: bodyData,
+                bearerToken: bearerToken
             )
+            return try decode(JoinTokenResponse.self, from: data)
         } catch let MumboAPIError.httpError(statusCode, _, _) where statusCode == 404 {
-            return try await requestJoinToken(channelID: channelID, request: request)
+            return try await requestJoinToken(channelID: channelID, request: request, bearerToken: bearerToken)
         }
     }
 
@@ -379,6 +438,153 @@ public struct MumboAPIClient: Sendable {
             bearerToken: bearerToken
         )
         return try decode(MumboReadCursor.self, from: data)
+    }
+
+    // MARK: - Authenticated image attachments (#315)
+
+    /// Uploads an image attachment via `POST /api/v1/attachments` using `multipart/form-data`.
+    /// Never logs or includes the bearer token in error messages.
+    public func uploadAttachment(
+        data: Data,
+        mimeType: String,
+        filename: String,
+        channelID: String? = nil,
+        recipientIdentity: String? = nil,
+        bearerToken: String
+    ) async throws -> MumboAttachment {
+        let trimmedToken = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedToken.isEmpty else {
+            throw MumboAPIError.httpError(
+                statusCode: 401,
+                code: "unauthorized",
+                message: "valid bearer join token is required"
+            )
+        }
+        let boundary = "mumbo-\(UUID().uuidString.lowercased())"
+        var body = Data()
+
+        func appendField(name: String, value: String) {
+            body.append(Data("--\(boundary)\r\n".utf8))
+            body.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
+            body.append(Data("\(value)\r\n".utf8))
+        }
+
+        if let channelID = channelID?.trimmingCharacters(in: .whitespacesAndNewlines), !channelID.isEmpty {
+            appendField(name: "channel_id", value: channelID)
+        }
+        if let recipientIdentity = recipientIdentity?.trimmingCharacters(in: .whitespacesAndNewlines), !recipientIdentity.isEmpty {
+            appendField(name: "recipient_identity", value: recipientIdentity)
+        }
+
+        let safeFilename = filename
+            .replacingOccurrences(of: "\"", with: "_")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+        let safeMIMEType = mimeType
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeFilename)\"\r\n".utf8))
+        body.append(Data("Content-Type: \(safeMIMEType)\r\n\r\n".utf8))
+        body.append(data)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+        var request = URLRequest(url: try makeURL(path: "api/v1/attachments"))
+        request.httpMethod = "POST"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        let authHeader = trimmedToken.lowercased().hasPrefix("bearer ") ? trimmedToken : "Bearer \(trimmedToken)"
+        request.setValue(authHeader, forHTTPHeaderField: "Authorization")
+        request.httpBody = body
+
+        let (respData, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw MumboAPIError.invalidResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw makeHTTPError(statusCode: http.statusCode, data: respData, bearerToken: trimmedToken)
+        }
+        return try decode(MumboAttachment.self, from: respData)
+    }
+
+    /// Downloads an authenticated attachment blob (`original` or `thumb`) via
+    /// `GET /api/v1/attachments/{id}` with optional `If-None-Match` ETag revalidation.
+    /// Never exposes bearer tokens in URLs or thrown errors.
+    public func downloadAttachment(
+        id: String,
+        variant: MumboAttachmentVariant = .thumb,
+        bearerToken: String,
+        ifNoneMatch: String? = nil
+    ) async throws -> MumboAttachmentDownloadResult {
+        let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else {
+            throw MumboAPIError.invalidURL("attachment id must not be empty")
+        }
+        let trimmedToken = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedToken.isEmpty else {
+            throw MumboAPIError.httpError(
+                statusCode: 401,
+                code: "unauthorized",
+                message: "valid bearer join token is required"
+            )
+        }
+        var pathSegmentAllowed = CharacterSet.urlPathAllowed
+        pathSegmentAllowed.remove(charactersIn: "/")
+        let encodedID = trimmedID.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) ?? trimmedID
+        let path = variant == .thumb
+            ? "api/v1/attachments/\(encodedID)?variant=thumb"
+            : "api/v1/attachments/\(encodedID)"
+        var request = URLRequest(url: try makeURL(path: path))
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let authHeader = trimmedToken.lowercased().hasPrefix("bearer ") ? trimmedToken : "Bearer \(trimmedToken)"
+        request.setValue(authHeader, forHTTPHeaderField: "Authorization")
+        if let ifNoneMatch = ifNoneMatch?.trimmingCharacters(in: .whitespacesAndNewlines), !ifNoneMatch.isEmpty {
+            request.setValue(ifNoneMatch, forHTTPHeaderField: "If-None-Match")
+        }
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw MumboAPIError.invalidResponse
+        }
+        if http.statusCode == 304 {
+            return .notModified
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw makeHTTPError(statusCode: http.statusCode, data: data, bearerToken: trimmedToken)
+        }
+        let mimeType = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
+        let eTag = http.value(forHTTPHeaderField: "ETag")
+        return .data(data, mimeType: mimeType, eTag: eTag)
+    }
+
+    private func makeHTTPError(statusCode: Int, data: Data, bearerToken: String?) -> MumboAPIError {
+        let rawToken = bearerToken.map {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased().hasPrefix("bearer ") {
+                return String(trimmed.dropFirst("bearer ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return trimmed
+        }
+        func redact(_ text: String) -> String {
+            guard let rawToken, !rawToken.isEmpty else { return text }
+            return text.replacingOccurrences(of: rawToken, with: "[redacted]")
+        }
+        if let envelope = try? decoder.decode(MumboAPIErrorEnvelope.self, from: data) {
+            return .httpError(
+                statusCode: statusCode,
+                code: envelope.error.code,
+                message: redact(envelope.error.message)
+            )
+        }
+        let fallback = String(data: data, encoding: .utf8) ?? "Unexpected HTTP error"
+        return .httpError(
+            statusCode: statusCode,
+            code: "http_error",
+            message: redact(fallback)
+        )
     }
 
     // MARK: - Private helpers

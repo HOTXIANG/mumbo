@@ -229,6 +229,247 @@ pub const E2EE_MAX_KEY_RING_SIZE: i32 = 256;
 pub const E2EE_KEY_SIZE_128_BYTES: usize = 16;
 /// AES-256-GCM key length in bytes.
 pub const E2EE_KEY_SIZE_256_BYTES: usize = 32;
+/// HKDF info prefix for per-epoch SFrame key ratcheting (aligned with Apple `MumboCore`).
+pub const E2EE_FS_EPOCH_INFO_PREFIX: &str = "mumbo-e2ee-epoch-";
+/// Default Forward-Secrecy epoch rotation interval in seconds (5 minutes).
+pub const E2EE_FS_DEFAULT_EPOCH_TTL_SECS: u64 = 300;
+/// Domain separation prefix for Forward-Secrecy epoch verification fingerprints.
+pub const E2EE_FS_FINGERPRINT_DOMAIN: &[u8] = b"mumbo-fs-epoch-fp-v1\0";
+
+/// Minimal pure-Rust SHA-256 (FIPS 180-4) used for cross-platform SFrame HKDF
+/// and Forward-Secrecy verification fingerprints without adding external crates.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9 + 63) & !63);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in padded.as_chunks::<64>().0 {
+        for (i, &word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    zeroize_bytes(&mut padded);
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// RFC 2104 HMAC-SHA256 with volatile zeroization of key blocks.
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha256(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut inner = Vec::with_capacity(64 + data.len());
+    for &b in &key_block {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(data);
+    let mut inner_hash = sha256(&inner);
+    zeroize_bytes(&mut inner);
+
+    let mut outer = Vec::with_capacity(64 + 32);
+    for &b in &key_block {
+        outer.push(b ^ 0x5c);
+    }
+    outer.extend_from_slice(&inner_hash);
+    zeroize_bytes(&mut inner_hash);
+    zeroize_bytes(&mut key_block);
+
+    let out = sha256(&outer);
+    zeroize_bytes(&mut outer);
+    out
+}
+
+/// RFC 5869 HKDF-SHA256 Extract + Expand, matching Apple `CryptoKit.HKDF<SHA256>`.
+pub fn hkdf_sha256(
+    ikm: &[u8],
+    salt: &[u8],
+    info: &[u8],
+    output_len: usize,
+) -> Result<Vec<u8>, VoiceError> {
+    if ikm.is_empty() {
+        return Err(VoiceError::Unsupported(
+            "HKDF input key material must not be empty".to_string(),
+        ));
+    }
+    if output_len == 0 || output_len > 255 * 32 {
+        return Err(VoiceError::Unsupported(format!(
+            "invalid HKDF output length: {output_len}"
+        )));
+    }
+    let effective_salt: &[u8] = if salt.is_empty() { &[0u8; 32] } else { salt };
+    let mut prk = hmac_sha256(effective_salt, ikm);
+    let mut okm = Vec::with_capacity(output_len);
+    let mut prev: Vec<u8> = Vec::new();
+    let mut counter: u8 = 1;
+    while okm.len() < output_len {
+        let mut msg = Vec::with_capacity(prev.len() + info.len() + 1);
+        msg.extend_from_slice(&prev);
+        msg.extend_from_slice(info);
+        msg.push(counter);
+        let mut t = hmac_sha256(&prk, &msg);
+        zeroize_bytes(&mut msg);
+        zeroize_bytes(&mut prev);
+        prev = t.to_vec();
+        let take = (output_len - okm.len()).min(t.len());
+        okm.extend_from_slice(&t[..take]);
+        zeroize_bytes(&mut t);
+        counter = counter
+            .checked_add(1)
+            .ok_or_else(|| VoiceError::Unsupported("HKDF counter overflow".to_string()))?;
+    }
+    zeroize_bytes(&mut prev);
+    zeroize_bytes(&mut prk);
+    Ok(okm)
+}
+
+/// Derives a per-epoch SFrame symmetric key via HKDF-SHA256 using the cross-platform
+/// info contract `mumbo-e2ee-epoch-<epoch>-index-<key_index>` and `ratchet_salt`
+/// (default `"LKFrameEncryptionKey"`).
+pub fn derive_sframe_epoch_key(
+    input_key: &[u8],
+    epoch: u64,
+    key_index: i32,
+    ratchet_salt: &[u8],
+    output_len: usize,
+) -> Result<Vec<u8>, VoiceError> {
+    if input_key.len() < E2EE_KEY_SIZE_128_BYTES {
+        return Err(VoiceError::Unsupported(format!(
+            "epoch input key length {} is below minimum {}",
+            input_key.len(),
+            E2EE_KEY_SIZE_128_BYTES
+        )));
+    }
+    if output_len != E2EE_KEY_SIZE_128_BYTES && output_len != E2EE_KEY_SIZE_256_BYTES {
+        return Err(VoiceError::Unsupported(format!(
+            "SFrame epoch key output_len must be {} or {}",
+            E2EE_KEY_SIZE_128_BYTES, E2EE_KEY_SIZE_256_BYTES
+        )));
+    }
+    if !(0..E2EE_MAX_KEY_RING_SIZE).contains(&key_index) {
+        return Err(VoiceError::Unsupported(
+            "E2EE key_index must be in 0..=255".to_string(),
+        ));
+    }
+    let info = format!("{E2EE_FS_EPOCH_INFO_PREFIX}{epoch}-index-{key_index}");
+    hkdf_sha256(input_key, ratchet_salt, info.as_bytes(), output_len)
+}
+
+/// Computes a deterministic, order-independent Forward-Secrecy verification fingerprint
+/// formatted as 8 uppercase 4-hex groups (`XXXX-XXXX-...`), matching Apple `MumboCore`.
+/// Never accepts or outputs raw symmetric key bytes.
+pub fn compute_fs_epoch_fingerprint(
+    room_name: &str,
+    epoch: u64,
+    key_index: i32,
+    participants: &[(&str, &[u8])],
+) -> String {
+    let mut ordered: Vec<(&str, &[u8])> = participants.to_vec();
+    ordered.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+
+    let mut material = Vec::new();
+    material.extend_from_slice(E2EE_FS_FINGERPRINT_DOMAIN);
+    let room_bytes = room_name.as_bytes();
+    material.extend_from_slice(&(room_bytes.len() as u32).to_be_bytes());
+    material.extend_from_slice(room_bytes);
+    material.extend_from_slice(&epoch.to_be_bytes());
+    material.extend_from_slice(&(key_index as u32).to_be_bytes());
+    for (identity, pubkey) in ordered {
+        let id_bytes = identity.as_bytes();
+        material.extend_from_slice(&(id_bytes.len() as u32).to_be_bytes());
+        material.extend_from_slice(id_bytes);
+        material.extend_from_slice(&(pubkey.len() as u32).to_be_bytes());
+        material.extend_from_slice(pubkey);
+    }
+
+    let digest = sha256(&material);
+    let mut groups = Vec::with_capacity(8);
+    for &[b0, b1] in digest[..16].as_chunks::<2>().0 {
+        groups.push(format!("{b0:02X}{b1:02X}"));
+    }
+    groups.join("-")
+}
+
+/// Formats an opaque non-secret epoch identifier aligned with Apple `MumboCore`.
+pub fn format_fs_epoch_id(epoch: u64, key_index: i32, fingerprint: &str) -> String {
+    let prefix: String = fingerprint.chars().filter(|c| *c != '-').take(8).collect();
+    if prefix.is_empty() {
+        format!("ep-{epoch}-k{key_index}")
+    } else {
+        format!("ep-{epoch}-k{key_index}-{prefix}")
+    }
+}
 
 /// Overwrites sensitive byte buffers using volatile writes so the compiler
 /// cannot optimize zeroization away.
@@ -1427,7 +1668,456 @@ pub struct VoiceStateSnapshot {
     pub transmitting: bool,
     #[serde(default)]
     pub local_audio_level: f32,
+    #[serde(default)]
+    pub loopback_mode: LoopbackMode,
+    #[serde(default = "default_loopback_gain")]
+    pub loopback_gain: f32,
     pub participants: Vec<ParticipantState>,
+}
+
+/// Default loopback monitoring gain (`0.8` = 80%) aligned with Apple benchmark.
+pub const LOOPBACK_DEFAULT_GAIN: f32 = 0.8;
+/// Minimum loopback monitoring gain.
+pub const LOOPBACK_MIN_GAIN: f32 = 0.0;
+/// Maximum loopback monitoring gain.
+pub const LOOPBACK_MAX_GAIN: f32 = 1.0;
+
+fn default_loopback_gain() -> f32 {
+    LOOPBACK_DEFAULT_GAIN
+}
+
+/// Clamps loopback monitoring gain into `[0.0, 1.0]`, falling back to
+/// [`LOOPBACK_DEFAULT_GAIN`] (`0.8`) for `NaN`.
+#[inline]
+pub fn clamp_loopback_gain(raw: f32) -> f32 {
+    if raw.is_nan() {
+        return LOOPBACK_DEFAULT_GAIN;
+    }
+    if !raw.is_finite() {
+        return if raw.is_sign_positive() {
+            LOOPBACK_MAX_GAIN
+        } else {
+            LOOPBACK_MIN_GAIN
+        };
+    }
+    raw.clamp(LOOPBACK_MIN_GAIN, LOOPBACK_MAX_GAIN)
+}
+
+/// Mutually exclusive audio loopback monitoring mode aligned with
+/// `MumboLoopbackMode` in `clients/apple/Sources/MumboCore/Models.swift`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopbackMode {
+    #[default]
+    Off,
+    Local,
+    Server,
+}
+
+impl LoopbackMode {
+    /// Returns `true` when either `Local` or `Server` loopback monitoring is active.
+    pub fn is_active(self) -> bool {
+        self != Self::Off
+    }
+
+    /// Only `Local` mode zeroes the shared capture path in place.
+    /// `Server` mode releases normal channel mic capture and publishes from its own
+    /// dedicated `Room`, so global capture zeroing must not silence `pub_room`.
+    pub fn pauses_global_capture_uplink(self) -> bool {
+        self == Self::Local
+    }
+
+    /// Returns the wire identifier matching Apple/OpenAPI naming.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Local => "local",
+            Self::Server => "server",
+        }
+    }
+}
+
+/// Dual-identity LiveKit SFU loopback parameters mapped from
+/// `POST /api/v1/loopback/session` (`LoopbackSessionResponse`).
+///
+/// Redaction invariant: [`fmt::Debug`] strictly omits `publisher_token`,
+/// `subscriber_token`, and `room_name`. [`Drop`] volatile-zeroizes sensitive fields.
+#[derive(Clone, Deserialize)]
+pub struct ServerLoopbackParams {
+    pub session_id: String,
+    pub room_name: String,
+    pub url: String,
+    pub publisher_token: String,
+    pub subscriber_token: String,
+    #[serde(default)]
+    pub publisher_identity: String,
+    #[serde(default)]
+    pub subscriber_identity: String,
+    #[serde(default)]
+    pub audio_profile: AudioProfile,
+}
+
+impl fmt::Debug for ServerLoopbackParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerLoopbackParams")
+            .field("session_id", &self.session_id)
+            .field("room_name", &"[REDACTED]")
+            .field("url", &self.url)
+            .field("publisher_token", &"[REDACTED]")
+            .field("subscriber_token", &"[REDACTED]")
+            .field("publisher_identity", &self.publisher_identity)
+            .field("subscriber_identity", &self.subscriber_identity)
+            .field("audio_profile", &self.audio_profile)
+            .finish()
+    }
+}
+
+impl Drop for ServerLoopbackParams {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.publisher_token);
+        zeroize_string(&mut self.subscriber_token);
+        zeroize_string(&mut self.room_name);
+    }
+}
+
+/// Validates [`ServerLoopbackParams`] without ever echoing tokens or `room_name`
+/// in returned error messages.
+pub fn validate_server_loopback_params(params: &ServerLoopbackParams) -> Result<(), VoiceError> {
+    if params.session_id.trim().is_empty() {
+        return Err(VoiceError::InvalidEndpoint(
+            "loopback session_id must be non-empty".to_string(),
+        ));
+    }
+    let url = params.url.trim();
+    if !(url.starts_with("ws://") || url.starts_with("wss://")) {
+        return Err(VoiceError::InvalidEndpoint(
+            "loopback url must start with ws:// or wss://".to_string(),
+        ));
+    }
+    if params.room_name.trim().is_empty() {
+        return Err(VoiceError::InvalidEndpoint(
+            "loopback room_name must be non-empty".to_string(),
+        ));
+    }
+    if params.publisher_token.trim().is_empty() {
+        return Err(VoiceError::InvalidEndpoint(
+            "loopback publisher_token must be non-empty".to_string(),
+        ));
+    }
+    if params.subscriber_token.trim().is_empty() {
+        return Err(VoiceError::InvalidEndpoint(
+            "loopback subscriber_token must be non-empty".to_string(),
+        ));
+    }
+    if params.publisher_token == params.subscriber_token {
+        return Err(VoiceError::InvalidEndpoint(
+            "loopback publisher_token and subscriber_token must be distinct".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Strictly redacted SFU round-trip telemetry for Server Loopback mode.
+/// Never carries candidate IPs, room names, or tokens.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct LoopbackTelemetry {
+    pub rtt_ms: Option<u32>,
+    pub jitter_ms: Option<f32>,
+    pub packet_loss_pct: Option<f32>,
+    pub bitrate_kbps: Option<u32>,
+    pub audio_codec: Option<String>,
+    pub audio_profile: Option<AudioProfile>,
+}
+
+/// Lock-free single-producer / single-consumer PCM16 ring buffer for local
+/// audio loopback monitoring.
+///
+/// Safety invariants:
+/// - Single producer calls [`Self::push`] (advances `write_idx`).
+/// - Single consumer calls [`Self::pop`] (advances `read_idx`).
+/// - Control threads call [`Self::request_reset`], which only sets an atomic
+///   generation flag; the consumer drains cleanly on its next `pop()` without
+///   cross-thread mutation of `read_idx`.
+pub struct LockFreeSpscRingBuffer {
+    buffer: Box<[std::sync::atomic::AtomicI16]>,
+    mask: usize,
+    write_idx: std::sync::atomic::AtomicUsize,
+    read_idx: std::sync::atomic::AtomicUsize,
+    reset_epoch: std::sync::atomic::AtomicU64,
+    reset_target_write: std::sync::atomic::AtomicUsize,
+    consumer_epoch: std::sync::atomic::AtomicU64,
+}
+
+impl LockFreeSpscRingBuffer {
+    /// Creates a new ring buffer rounded up to a power-of-two capacity (minimum 2).
+    pub fn new(requested_capacity: usize) -> Self {
+        let capacity = requested_capacity.max(2).next_power_of_two();
+        let mut vec = Vec::with_capacity(capacity);
+        for _ in 0..capacity {
+            vec.push(std::sync::atomic::AtomicI16::new(0));
+        }
+        Self {
+            buffer: vec.into_boxed_slice(),
+            mask: capacity - 1,
+            write_idx: std::sync::atomic::AtomicUsize::new(0),
+            read_idx: std::sync::atomic::AtomicUsize::new(0),
+            reset_epoch: std::sync::atomic::AtomicU64::new(0),
+            reset_target_write: std::sync::atomic::AtomicUsize::new(0),
+            consumer_epoch: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.buffer.len()
+    }
+
+    /// Requests a thread-safe logical reset without touching `read_idx` from the
+    /// control thread while a render callback may be active. Discards only samples
+    /// written prior to this call so fresh samples written after entering a new
+    /// session are preserved.
+    pub fn request_reset(&self) {
+        use std::sync::atomic::Ordering;
+        let snapshot_write = self.write_idx.load(Ordering::Acquire);
+        self.reset_target_write
+            .store(snapshot_write, Ordering::Release);
+        self.reset_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// Writes as many samples from `input` as fit without blocking.
+    /// Returns the number of samples written.
+    pub fn push(&self, input: &[i16]) -> usize {
+        use std::sync::atomic::Ordering;
+        let write = self.write_idx.load(Ordering::Relaxed);
+        let read = self.read_idx.load(Ordering::Acquire);
+        let used = write.wrapping_sub(read);
+        let free = self.buffer.len().saturating_sub(used);
+        let count = input.len().min(free);
+        for (i, &sample) in input.iter().take(count).enumerate() {
+            self.buffer[(write.wrapping_add(i)) & self.mask].store(sample, Ordering::Relaxed);
+        }
+        self.write_idx
+            .store(write.wrapping_add(count), Ordering::Release);
+        count
+    }
+
+    /// Reads up to `output.len()` samples into `output`, applying `gain` and
+    /// silencing immediately if `muted` is `true`. Pending reset epochs advance
+    /// `read_idx` safely from the consumer side up to the pre-reset write cursor.
+    /// Remaining slots in `output` are filled with zeroes.
+    pub fn pop_scaled(&self, output: &mut [i16], gain: f32, muted: bool) -> usize {
+        use std::sync::atomic::Ordering;
+        let mut read = self.read_idx.load(Ordering::Relaxed);
+        // Load `target_epoch` BEFORE `reset_target_write` and `write_idx` so any
+        // observed reset cursor is strictly `<= write` under concurrent push/reset.
+        let target_epoch = self.reset_epoch.load(Ordering::Acquire);
+        let current_epoch = self.consumer_epoch.load(Ordering::Relaxed);
+        let (target_read_opt, next_epoch) = if target_epoch != current_epoch {
+            (
+                Some(self.reset_target_write.load(Ordering::Acquire)),
+                target_epoch,
+            )
+        } else {
+            (None, current_epoch)
+        };
+        let write = self.write_idx.load(Ordering::Acquire);
+        if let Some(target_read) = target_read_opt {
+            let available = write.wrapping_sub(read);
+            let skip = target_read.wrapping_sub(read);
+            if skip > 0 && skip <= available {
+                read = target_read;
+                self.read_idx.store(read, Ordering::Release);
+            }
+            self.consumer_epoch.store(next_epoch, Ordering::Release);
+        }
+
+        let available = write.wrapping_sub(read);
+        let count = output.len().min(available);
+        let clamped_gain = if muted {
+            0.0
+        } else {
+            clamp_loopback_gain(gain)
+        };
+
+        if clamped_gain == 0.0 {
+            output.fill(0);
+        } else {
+            for (i, slot) in output.iter_mut().take(count).enumerate() {
+                let sample =
+                    self.buffer[(read.wrapping_add(i)) & self.mask].load(Ordering::Relaxed);
+                let scaled = (sample as f32 * clamped_gain)
+                    .round()
+                    .clamp(-32_768.0, 32_767.0);
+                *slot = scaled as i16;
+            }
+            if count < output.len() {
+                output[count..].fill(0);
+            }
+        }
+
+        self.read_idx
+            .store(read.wrapping_add(count), Ordering::Release);
+        count
+    }
+}
+
+/// Strictly redacted loopback state snapshot shared between Rust transports and C ABI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopbackState {
+    pub mode: LoopbackMode,
+    pub gain: f32,
+    pub uplink_paused: bool,
+    pub audio_level: f32,
+    pub active_session_id: Option<String>,
+    pub telemetry: Option<LoopbackTelemetry>,
+}
+
+impl Default for LoopbackState {
+    fn default() -> Self {
+        Self {
+            mode: LoopbackMode::Off,
+            gain: LOOPBACK_DEFAULT_GAIN,
+            uplink_paused: false,
+            audio_level: 0.0,
+            active_session_id: None,
+            telemetry: None,
+        }
+    }
+}
+
+/// Pure SDK-independent loopback state machine & local SPSC ring-buffer controller.
+/// Enforces mutual exclusivity, gain clamping, deafen silencing, and zero token retention.
+pub struct LoopbackController {
+    mode: LoopbackMode,
+    gain: f32,
+    uplink_paused: bool,
+    active_session_id: Option<String>,
+    telemetry: Option<LoopbackTelemetry>,
+    ring: LockFreeSpscRingBuffer,
+    meter: AtomicAudioMeter,
+}
+
+impl Default for LoopbackController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LoopbackController {
+    pub fn new() -> Self {
+        Self {
+            mode: LoopbackMode::Off,
+            gain: LOOPBACK_DEFAULT_GAIN,
+            uplink_paused: false,
+            active_session_id: None,
+            telemetry: None,
+            ring: LockFreeSpscRingBuffer::new(4096),
+            meter: AtomicAudioMeter::new(),
+        }
+    }
+
+    pub fn mode(&self) -> LoopbackMode {
+        self.mode
+    }
+
+    pub fn gain(&self) -> f32 {
+        self.gain
+    }
+
+    pub fn is_uplink_paused(&self) -> bool {
+        self.uplink_paused
+    }
+
+    pub fn set_gain(&mut self, gain: f32) -> f32 {
+        self.gain = clamp_loopback_gain(gain);
+        self.gain
+    }
+
+    pub fn set_local(&mut self, enabled: bool) {
+        if enabled {
+            // Transition cleanly from any prior mode (avoids dual-producer race).
+            self.stop();
+            self.mode = LoopbackMode::Local;
+            self.uplink_paused = true;
+            self.active_session_id = None;
+            self.telemetry = None;
+            self.ring.request_reset();
+            self.meter.reset();
+        } else if self.mode == LoopbackMode::Local {
+            self.stop();
+        }
+    }
+
+    pub fn start_server(&mut self, mut params: ServerLoopbackParams) -> Result<(), VoiceError> {
+        validate_server_loopback_params(&params)?;
+        // Transition cleanly from any prior mode before entering Server loopback.
+        self.stop();
+        let session_id = std::mem::take(&mut params.session_id);
+        let audio_profile = params.audio_profile;
+        // Explicitly zeroize sensitive fields immediately after validation.
+        zeroize_string(&mut params.publisher_token);
+        zeroize_string(&mut params.subscriber_token);
+        zeroize_string(&mut params.room_name);
+        self.mode = LoopbackMode::Server;
+        self.uplink_paused = true;
+        self.active_session_id = Some(session_id);
+        self.telemetry = Some(LoopbackTelemetry {
+            rtt_ms: None,
+            jitter_ms: None,
+            packet_loss_pct: None,
+            bitrate_kbps: None,
+            audio_codec: Some("opus".to_string()),
+            audio_profile: Some(audio_profile),
+        });
+        self.meter.reset();
+        Ok(())
+    }
+
+    pub fn stop(&mut self) {
+        self.mode = LoopbackMode::Off;
+        self.uplink_paused = false;
+        self.active_session_id = None;
+        self.telemetry = None;
+        self.ring.request_reset();
+        self.meter.reset();
+    }
+
+    pub fn push_local_pcm(&self, samples: &[i16], now_ms: u64) -> usize {
+        if self.mode != LoopbackMode::Local {
+            return 0;
+        }
+        let written = self.ring.push(samples);
+        if written > 0 {
+            self.meter.observe_pcm_i16(&samples[..written], now_ms);
+        }
+        written
+    }
+
+    pub fn pop_local_pcm(&self, output: &mut [i16], deafened: bool) -> usize {
+        if self.mode != LoopbackMode::Local {
+            output.fill(0);
+            return 0;
+        }
+        if deafened {
+            self.meter.reset();
+        }
+        self.ring.pop_scaled(output, self.gain, deafened)
+    }
+
+    pub fn snapshot(&self, deafened: bool) -> LoopbackState {
+        let level = if !self.mode.is_active() || deafened {
+            0.0
+        } else {
+            self.meter.snapshot().level
+        };
+        LoopbackState {
+            mode: self.mode,
+            gain: self.gain,
+            uplink_paused: self.uplink_paused,
+            audio_level: level,
+            active_session_id: self.active_session_id.clone(),
+            telemetry: self.telemetry.clone(),
+        }
+    }
 }
 
 /// Smoothing coefficient for fast rising audio-level attack.
@@ -3272,5 +3962,190 @@ mod tests {
             compute_local_audio_level(&participants, Some("alice"), true, false, false, false),
             0.0
         );
+    }
+
+    #[test]
+    fn loopback_gain_clamping_and_mode_invariants() {
+        assert_eq!(LOOPBACK_DEFAULT_GAIN, 0.8);
+        assert_eq!(clamp_loopback_gain(f32::NAN), 0.8);
+        assert_eq!(clamp_loopback_gain(-2.0), 0.0);
+        assert_eq!(clamp_loopback_gain(f32::NEG_INFINITY), 0.0);
+        assert_eq!(clamp_loopback_gain(1.5), 1.0);
+        assert_eq!(clamp_loopback_gain(f32::INFINITY), 1.0);
+        assert!((clamp_loopback_gain(0.42) - 0.42).abs() < 1e-6);
+
+        assert!(!LoopbackMode::Off.is_active());
+        assert!(LoopbackMode::Local.is_active());
+        assert!(LoopbackMode::Server.is_active());
+        assert!(LoopbackMode::Local.pauses_global_capture_uplink());
+        assert!(!LoopbackMode::Server.pauses_global_capture_uplink());
+    }
+
+    #[test]
+    fn lock_free_spsc_ring_buffer_scales_mutes_and_resets_safely() {
+        let ring = LockFreeSpscRingBuffer::new(8);
+        assert_eq!(ring.capacity(), 8);
+        let input = [1000i16, -1000, 2000, -2000];
+        assert_eq!(ring.push(&input), 4);
+
+        let mut out = [0i16; 4];
+        assert_eq!(ring.pop_scaled(&mut out, 0.5, false), 4);
+        assert_eq!(out, [500, -500, 1000, -1000]);
+
+        // Muted output zeroes immediately.
+        assert_eq!(ring.push(&[4000i16, -4000]), 2);
+        let mut muted_out = [1i16; 2];
+        assert_eq!(ring.pop_scaled(&mut muted_out, 1.0, true), 2);
+        assert_eq!(muted_out, [0, 0]);
+
+        // Control-thread reset drains on next consumer pop without mutating read_idx directly.
+        assert_eq!(ring.push(&[3000i16, -3000]), 2);
+        ring.request_reset();
+        let mut reset_out = [9i16; 2];
+        assert_eq!(ring.pop_scaled(&mut reset_out, 0.8, false), 0);
+        assert_eq!(reset_out, [0, 0]);
+
+        // Regression: preempted request_reset() whose snapshot_write falls behind read_idx
+        // must NOT underflow into skipping newly written samples.
+        let r2 = LockFreeSpscRingBuffer::new(8);
+        assert_eq!(r2.push(&[100, 200, 300, 400]), 4);
+        let mut pre = [0i16; 4];
+        assert_eq!(r2.pop_scaled(&mut pre, 1.0, false), 4);
+        // Simulate stale reset target behind current read_idx (read_idx=4, target=2).
+        r2.reset_target_write
+            .store(2, std::sync::atomic::Ordering::Release);
+        r2.reset_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert_eq!(r2.push(&[500, 600]), 2);
+        let mut fresh = [0i16; 2];
+        assert_eq!(r2.pop_scaled(&mut fresh, 1.0, false), 2);
+        assert_eq!(fresh, [500, 600]);
+    }
+
+    #[test]
+    fn loopback_controller_transitions_deafen_and_token_redaction() {
+        let mut ctrl = LoopbackController::new();
+        assert_eq!(ctrl.mode(), LoopbackMode::Off);
+        assert!((ctrl.gain() - 0.8).abs() < 1e-6);
+        assert!(!ctrl.is_uplink_paused());
+
+        ctrl.set_local(true);
+        assert_eq!(ctrl.mode(), LoopbackMode::Local);
+        assert!(ctrl.is_uplink_paused());
+        assert_eq!(ctrl.push_local_pcm(&[10_000i16; 16], 100), 16);
+        assert!(ctrl.snapshot(false).audio_level > 0.0);
+        assert_eq!(ctrl.snapshot(true).audio_level, 0.0);
+
+        let mut out = [1i16; 16];
+        assert_eq!(ctrl.pop_local_pcm(&mut out, true), 16);
+        assert!(out.iter().all(|&s| s == 0));
+
+        let params = ServerLoopbackParams {
+            session_id: "sess-123".to_string(),
+            room_name: "mumbo-loopback-secret-room".to_string(),
+            url: "wss://livekit.example.com".to_string(),
+            publisher_token: "pub-secret-jwt-token".to_string(),
+            subscriber_token: "sub-secret-jwt-token".to_string(),
+            publisher_identity: "pub-alice".to_string(),
+            subscriber_identity: "sub-alice".to_string(),
+            audio_profile: AudioProfile::MusicHiFi,
+        };
+        let debug_text = format!("{params:?}");
+        assert!(!debug_text.contains("pub-secret-jwt-token"));
+        assert!(!debug_text.contains("sub-secret-jwt-token"));
+        assert!(!debug_text.contains("mumbo-loopback-secret-room"));
+        assert!(debug_text.contains("[REDACTED]"));
+
+        ctrl.start_server(params).expect("start server loopback");
+        let snap = ctrl.snapshot(false);
+        assert_eq!(snap.mode, LoopbackMode::Server);
+        assert!(snap.uplink_paused);
+        assert_eq!(snap.active_session_id.as_deref(), Some("sess-123"));
+        assert_eq!(
+            snap.telemetry.as_ref().and_then(|t| t.audio_profile),
+            Some(AudioProfile::MusicHiFi)
+        );
+        let serialized = serde_json::to_string(&snap).expect("serialize loopback snapshot");
+        assert!(!serialized.contains("pub-secret-jwt-token"));
+        assert!(!serialized.contains("sub-secret-jwt-token"));
+        assert!(!serialized.contains("mumbo-loopback-secret-room"));
+
+        ctrl.stop();
+        assert_eq!(ctrl.mode(), LoopbackMode::Off);
+        assert!(!ctrl.is_uplink_paused());
+    }
+
+    #[test]
+    fn e2ee_forward_secrecy_cross_platform_golden_vectors() {
+        // Cross-platform SFrame parameter alignment with Apple `MumboE2EEConfiguration`.
+        let cfg = E2eeConfig::for_mode("sframe_ratchet").expect("sframe_ratchet config");
+        assert_eq!(cfg.ratchet_salt, "LKFrameEncryptionKey");
+        assert_eq!(cfg.ratchet_window_size, 16);
+        assert_eq!(cfg.key_ring_size, 16);
+        assert_eq!(cfg.key_size_bytes, 32);
+        assert_eq!(cfg.failure_tolerance, -1);
+        assert_eq!(cfg.key_derivation, E2eeKeyDerivation::Hkdf);
+        assert_eq!(E2EE_FS_DEFAULT_EPOCH_TTL_SECS, 300);
+
+        let to_hex = |bytes: &[u8]| -> String {
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+
+        let ikm: Vec<u8> = (0x00u8..0x20u8).collect();
+        let salt = E2EE_DEFAULT_RATCHET_SALT.as_bytes();
+
+        let mut e1_k0_32 =
+            derive_sframe_epoch_key(&ikm, 1, 0, salt, E2EE_KEY_SIZE_256_BYTES).expect("epoch 1");
+        assert_eq!(
+            to_hex(&e1_k0_32),
+            "566234adbc42097e7466b6568c1cbfa7772ea689293227ab4cc647a501c906a8"
+        );
+
+        let mut e2_k0_32 = derive_sframe_epoch_key(&e1_k0_32, 2, 0, salt, E2EE_KEY_SIZE_256_BYTES)
+            .expect("epoch 2");
+        assert_eq!(
+            to_hex(&e2_k0_32),
+            "f056de9c846589917a241e74a06d4794e0b631fc5e024c7d004fb87c7fee4ada"
+        );
+
+        let mut e3_k1_32 = derive_sframe_epoch_key(&e2_k0_32, 3, 1, salt, E2EE_KEY_SIZE_256_BYTES)
+            .expect("epoch 3");
+        assert_eq!(
+            to_hex(&e3_k1_32),
+            "3cdc2361f9d3527c99250cff924a9e5f90cfccbf3c15d6842f0488896ef25d45"
+        );
+
+        let mut e1_k0_16 = derive_sframe_epoch_key(&ikm, 1, 0, salt, E2EE_KEY_SIZE_128_BYTES)
+            .expect("epoch 1 128-bit");
+        assert_eq!(to_hex(&e1_k0_16), "566234adbc42097e7466b6568c1cbfa7");
+
+        // Order-independent Forward-Secrecy verification fingerprint vector.
+        let pub_alice = [0x11u8; 32];
+        let pub_bob = [0x22u8; 32];
+        let fp_ab = compute_fs_epoch_fingerprint(
+            "mumbo-vault",
+            1,
+            0,
+            &[("alice", &pub_alice), ("bob", &pub_bob)],
+        );
+        let fp_ba = compute_fs_epoch_fingerprint(
+            "mumbo-vault",
+            1,
+            0,
+            &[("bob", &pub_bob), ("alice", &pub_alice)],
+        );
+        assert_eq!(fp_ab, "E43C-51B6-D2FE-31D2-1EAE-19B5-F6BE-F70C");
+        assert_eq!(fp_ab, fp_ba);
+        assert_eq!(format_fs_epoch_id(1, 0, &fp_ab), "ep-1-k0-E43C51B6");
+
+        // Fail-closed validation checks.
+        assert!(derive_sframe_epoch_key(&[0u8; 15], 1, 0, salt, 32).is_err());
+        assert!(derive_sframe_epoch_key(&ikm, 1, 0, salt, 24).is_err());
+        assert!(derive_sframe_epoch_key(&ikm, 1, 256, salt, 32).is_err());
+
+        zeroize_bytes(&mut e1_k0_32);
+        zeroize_bytes(&mut e2_k0_32);
+        zeroize_bytes(&mut e3_k1_32);
+        zeroize_bytes(&mut e1_k0_16);
     }
 }

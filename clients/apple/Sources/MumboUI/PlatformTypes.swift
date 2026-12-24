@@ -167,6 +167,12 @@ public enum MumboAssets {
     public static func loadLogoImage(_ variant: MumboLogoVariant) -> PlatformImage? {
         loadLogoImage(variant, candidates: candidateResourceBundleURLs())
     }
+
+    /// Standard resource bundle for OS-managed localization (`.xcstrings`),
+    /// with zero runtime bundle swizzling.
+    public static var localizationBundle: Bundle {
+        resolveResourceBundle() ?? .module
+    }
 }
 
 public struct MumboLogoView: View {

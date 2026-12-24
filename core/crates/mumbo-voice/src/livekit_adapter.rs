@@ -59,15 +59,20 @@ use tokio::task::JoinHandle;
 use tokio_stream::Stream;
 
 use crate::{
-    aggregate_audio_qos_sample, channel_switch_rpc_error_code, compute_audio_qos_stats,
-    format_audio_device_error, format_audio_device_not_found_error, match_audio_device_index,
-    normalize_audio_device_id, sanitize_audio_level, zeroize_bytes, zeroize_string,
-    AtomicAudioMeter, AudioDeviceInfo, AudioDeviceKind, AudioDeviceList, AudioPublishParams,
-    AudioQoSStats, AudioRtpStatRecord, AudioTransmitGate, ChannelSwitchAck, ChannelSwitchInbox,
+    aggregate_audio_qos_sample, channel_switch_rpc_error_code, clamp_loopback_gain,
+    compute_audio_qos_stats, compute_fs_epoch_fingerprint, derive_sframe_epoch_key,
+    format_audio_device_error, format_audio_device_not_found_error, format_fs_epoch_id,
+    match_audio_device_index, normalize_audio_device_id, sanitize_audio_level,
+    validate_server_loopback_params, zeroize_bytes, zeroize_string, AtomicAudioMeter,
+    AudioDeviceInfo, AudioDeviceKind, AudioDeviceList, AudioPublishParams, AudioQoSStats,
+    AudioRtpStatRecord, AudioTransmitGate, ChannelSwitchAck, ChannelSwitchInbox,
     ChannelSwitchValidator, E2eeConfig, E2eeKeyDerivation, E2eeKeyInputMode, E2eeKeyStatus,
-    E2eeSessionController, ParticipantState, ReconnectPolicy, RtcStatsSample, VadConfig,
+    E2eeSessionController, LockFreeSpscRingBuffer, LoopbackMode, LoopbackState, LoopbackTelemetry,
+    ParticipantState, ReconnectPolicy, RtcStatsSample, ServerLoopbackParams, VadConfig,
     VoiceConnectionState, VoiceError, VoiceJoinParams, VoiceMediaOptions, VoiceTransport,
-    CHANNEL_SWITCH_RPC_METHOD, E2EE_MAX_KEY_RING_SIZE, MAX_OPUS_BITRATE_BPS, MIN_OPUS_BITRATE_BPS,
+    CHANNEL_SWITCH_RPC_METHOD, E2EE_DEFAULT_KEY_RING_SIZE, E2EE_DEFAULT_RATCHET_SALT,
+    E2EE_DEFAULT_RATCHET_WINDOW_SIZE, E2EE_KEY_SIZE_128_BYTES, E2EE_KEY_SIZE_256_BYTES,
+    E2EE_MAX_KEY_RING_SIZE, LOOPBACK_DEFAULT_GAIN, MAX_OPUS_BITRATE_BPS, MIN_OPUS_BITRATE_BPS,
 };
 
 fn meter_now_ms(origin: Instant) -> u64 {
@@ -166,20 +171,29 @@ pub fn map_key_derivation_algorithm(kdf: E2eeKeyDerivation) -> KeyDerivationAlgo
     }
 }
 
+/// Builds LiveKit [`KeyProviderOptions`] from a validated [`E2eeConfig`],
+/// guaranteeing cross-platform alignment of `ratchetSalt`, `ratchetWindowSize`,
+/// `keyRingSize`, `failureTolerance`, and `keyDerivationAlgorithm` with Apple.
+pub fn build_livekit_key_provider_options(
+    config: &E2eeConfig,
+) -> Result<KeyProviderOptions, VoiceError> {
+    config.validate()?;
+    Ok(KeyProviderOptions {
+        ratchet_window_size: config.ratchet_window_size,
+        ratchet_salt: config.ratchet_salt.as_bytes().to_vec(),
+        failure_tolerance: config.failure_tolerance,
+        key_ring_size: config.key_ring_size,
+        key_derivation_algorithm: map_key_derivation_algorithm(config.key_derivation),
+    })
+}
+
 /// Builds a LiveKit [`KeyProvider`] from a validated [`E2eeConfig`] and loaded
 /// key material. Fails closed if `config` is invalid or required key material is missing.
 pub fn build_livekit_key_provider(
     config: &E2eeConfig,
     e2ee: &E2eeSessionController,
 ) -> Result<KeyProvider, VoiceError> {
-    config.validate()?;
-    let options = KeyProviderOptions {
-        ratchet_window_size: config.ratchet_window_size,
-        ratchet_salt: config.ratchet_salt.as_bytes().to_vec(),
-        failure_tolerance: config.failure_tolerance,
-        key_ring_size: config.key_ring_size,
-        key_derivation_algorithm: map_key_derivation_algorithm(config.key_derivation),
-    };
+    let options = build_livekit_key_provider_options(config)?;
 
     if config.shared_key_mode {
         let material = e2ee.shared_key().ok_or_else(|| {
@@ -894,6 +908,79 @@ pub struct LiveKitVoiceAdapter {
     local_meter_cancel_tx: Option<watch::Sender<bool>>,
     local_meter_task: Option<JoinHandle<()>>,
     e2ee_key_provider: Option<KeyProvider>,
+    loopback: LoopbackRuntime,
+}
+
+/// Active local or dual-peer LiveKit SFU loopback state inside [`LiveKitVoiceAdapter`].
+/// Never retains raw `publisher_token`, `subscriber_token`, or `room_name`.
+struct LoopbackRuntime {
+    mode: LoopbackMode,
+    gain_bits: Arc<std::sync::atomic::AtomicU32>,
+    deafened: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
+    uplink_paused: bool,
+    active_session_id: Option<String>,
+    ring: Arc<LockFreeSpscRingBuffer>,
+    meter: Arc<AtomicAudioMeter>,
+    telemetry: Arc<Mutex<Option<LoopbackTelemetry>>>,
+    meter_origin: Instant,
+    pub_room: Option<Arc<Room>>,
+    sub_room: Option<Arc<Room>>,
+    pub_audio_pub: Option<LocalTrackPublication>,
+    cancel_tx: Option<watch::Sender<bool>>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl LoopbackRuntime {
+    fn new() -> Self {
+        Self {
+            mode: LoopbackMode::Off,
+            gain_bits: Arc::new(std::sync::atomic::AtomicU32::new(
+                LOOPBACK_DEFAULT_GAIN.to_bits(),
+            )),
+            deafened: Arc::new(AtomicBool::new(false)),
+            active: Arc::new(AtomicBool::new(false)),
+            uplink_paused: false,
+            active_session_id: None,
+            ring: Arc::new(LockFreeSpscRingBuffer::new(4096)),
+            meter: Arc::new(AtomicAudioMeter::new()),
+            telemetry: Arc::new(Mutex::new(None)),
+            meter_origin: Instant::now(),
+            pub_room: None,
+            sub_room: None,
+            pub_audio_pub: None,
+            cancel_tx: None,
+            tasks: Vec::new(),
+        }
+    }
+
+    fn gain(&self) -> f32 {
+        clamp_loopback_gain(f32::from_bits(self.gain_bits.load(Ordering::Acquire)))
+    }
+
+    fn set_gain(&self, raw: f32) -> f32 {
+        let clamped = clamp_loopback_gain(raw);
+        self.gain_bits.store(clamped.to_bits(), Ordering::Release);
+        clamped
+    }
+
+    fn snapshot(&self) -> LoopbackState {
+        let deafened = self.deafened.load(Ordering::Acquire);
+        let level = if !self.mode.is_active() || deafened {
+            0.0
+        } else {
+            self.meter.snapshot().level
+        };
+        let telemetry = self.telemetry.lock().ok().and_then(|g| g.clone());
+        LoopbackState {
+            mode: self.mode,
+            gain: self.gain(),
+            uplink_paused: self.uplink_paused,
+            audio_level: level,
+            active_session_id: self.active_session_id.clone(),
+            telemetry,
+        }
+    }
 }
 
 impl Default for LiveKitVoiceAdapter {
@@ -927,6 +1014,7 @@ impl LiveKitVoiceAdapter {
             local_meter_cancel_tx: None,
             local_meter_task: None,
             e2ee_key_provider: None,
+            loopback: LoopbackRuntime::new(),
         }
     }
 
@@ -1019,6 +1107,464 @@ impl LiveKitVoiceAdapter {
         if let Some(task) = self.local_meter_task.take() {
             task.abort();
         }
+    }
+
+    /// Returns a strictly redacted snapshot of the active loopback state.
+    pub fn loopback_state(&self) -> LoopbackState {
+        self.loopback.snapshot()
+    }
+
+    /// Updates loopback monitoring playback gain (`0.0..=1.0`, `NaN` -> `0.8`).
+    pub fn set_loopback_gain(&mut self, gain: f32) -> f32 {
+        self.loopback.set_gain(gain)
+    }
+
+    /// Pushes a PCM16 microphone frame into the lock-free SPSC local loopback
+    /// ring buffer and drains a scaled, deafen-gated monitoring frame so gain
+    /// and mute invariants are enforced on every sample.
+    pub fn push_local_loopback_pcm(&self, samples: &[i16]) -> usize {
+        if !self.loopback.active.load(Ordering::Acquire)
+            || self.loopback.mode != LoopbackMode::Local
+        {
+            return 0;
+        }
+        let written = self.loopback.ring.push(samples);
+        if written > 0 {
+            let now_ms = meter_now_ms(self.loopback.meter_origin);
+            let deafened = self.loopback.deafened.load(Ordering::Acquire);
+            if deafened {
+                self.loopback.meter.reset();
+            } else {
+                let gain = self.loopback.gain();
+                let mut scaled = vec![0i16; written];
+                for (dst, &src) in scaled.iter_mut().zip(samples[..written].iter()) {
+                    *dst = (src as f32 * gain).round().clamp(-32_768.0, 32_767.0) as i16;
+                }
+                self.loopback.meter.observe_pcm_i16(&scaled, now_ms);
+            }
+        }
+        written
+    }
+
+    /// Processes a single local loopback PCM16 capture frame through the
+    /// lock-free SPSC ring buffer into `output`, applying `gain` and `deafened`
+    /// gating and updating the loopback meter with the post-gain level.
+    pub fn pump_local_loopback_frame(&self, input: &[i16], output: &mut [i16]) -> usize {
+        let written = self.push_local_loopback_pcm(input);
+        let _ = self.pop_local_loopback_pcm(output);
+        written
+    }
+
+    /// Pulls scaled PCM16 samples from the lock-free SPSC local loopback ring
+    /// buffer, honoring `deafened` silencing immediately.
+    pub fn pop_local_loopback_pcm(&self, output: &mut [i16]) -> usize {
+        if !self.loopback.active.load(Ordering::Acquire)
+            || self.loopback.mode != LoopbackMode::Local
+        {
+            output.fill(0);
+            return 0;
+        }
+        let deafened = self.loopback.deafened.load(Ordering::Acquire);
+        if deafened {
+            self.loopback.meter.reset();
+        }
+        self.loopback
+            .ring
+            .pop_scaled(output, self.loopback.gain(), deafened)
+    }
+
+    /// Enables or disables local SPSC ring-buffer loopback monitoring (works both
+    /// offline and online). Entering local loopback pauses normal channel uplink
+    /// without tearing down the room connection.
+    pub async fn set_loopback_local_async(&mut self, enabled: bool) -> Result<(), VoiceError> {
+        if !enabled {
+            if self.loopback.mode == LoopbackMode::Local {
+                self.stop_loopback_async().await;
+            }
+            return Ok(());
+        }
+
+        // Stop any existing local/server loopback first to avoid dual-producer races.
+        self.stop_loopback_async().await;
+
+        // Pause normal channel uplink cleanly while keeping the room connected.
+        self.pause_normal_uplink_for_loopback();
+
+        // Sync current deafen flag before activating local playback.
+        let deafened = self
+            .shared
+            .lock()
+            .map(|s| s.options.deafened)
+            .unwrap_or(false);
+        self.loopback.deafened.store(deafened, Ordering::Release);
+        self.loopback.ring.request_reset();
+        self.loopback.meter.reset();
+        if let Ok(mut slot) = self.loopback.telemetry.lock() {
+            *slot = None;
+        }
+        self.loopback.active_session_id = None;
+        self.loopback.mode = LoopbackMode::Local;
+        self.loopback.uplink_paused = true;
+        self.loopback.active.store(true, Ordering::Release);
+
+        // If a local microphone track is already available, attach a real-time
+        // NativeAudioStream pump feeding `push_local_loopback_pcm` -> SPSC ring ->
+        // `pop_local_loopback_pcm` (scaled by `gain_bits`, gated by `deafened`).
+        if let Some(track) = self.local_audio_track.lock().ok().and_then(|g| g.clone()) {
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let stream = NativeAudioStream::with_options(
+                track.rtc_track(),
+                REMOTE_AUDIO_SAMPLE_RATE_HZ,
+                REMOTE_AUDIO_CHANNELS,
+                NativeAudioStreamOptions {
+                    queue_size_frames: Some(REMOTE_AUDIO_QUEUE_FRAMES),
+                },
+            );
+            let task = tokio::spawn(run_local_loopback_monitor_task(
+                stream,
+                cancel_rx,
+                Arc::clone(&self.loopback.active),
+                Arc::clone(&self.loopback.deafened),
+                Arc::clone(&self.loopback.gain_bits),
+                Arc::clone(&self.loopback.meter),
+                self.loopback.meter_origin,
+            ));
+            self.loopback.cancel_tx = Some(cancel_tx);
+            self.loopback.tasks = vec![task];
+        }
+        Ok(())
+    }
+
+    /// Synchronous wrapper around [`Self::set_loopback_local_async`].
+    pub fn set_loopback_local(&mut self, enabled: bool) -> Result<(), VoiceError> {
+        if !enabled {
+            if self.loopback.mode == LoopbackMode::Local {
+                return self.stop_loopback();
+            }
+            return Ok(());
+        }
+        if let Some(handle) = self
+            .runtime_handle
+            .clone()
+            .or_else(|| self.owned_runtime.as_ref().map(|rt| rt.handle().clone()))
+        {
+            handle.block_on(self.set_loopback_local_async(true))
+        } else {
+            // Local loopback works offline without spawning a Tokio runtime.
+            self.pause_normal_uplink_for_loopback();
+            let deafened = self
+                .shared
+                .lock()
+                .map(|s| s.options.deafened)
+                .unwrap_or(false);
+            self.loopback.deafened.store(deafened, Ordering::Release);
+            self.loopback.ring.request_reset();
+            self.loopback.meter.reset();
+            if let Ok(mut slot) = self.loopback.telemetry.lock() {
+                *slot = None;
+            }
+            self.loopback.active_session_id = None;
+            self.loopback.mode = LoopbackMode::Local;
+            self.loopback.uplink_paused = true;
+            self.loopback.active.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    /// Starts dual-identity LiveKit SFU server audio loopback using `publisher_token`
+    /// (publish-only) and `subscriber_token` (subscribe-only reusing `NativeAudioStream`).
+    /// Raw tokens and `room_name` are never logged or retained in error strings.
+    pub async fn start_server_loopback_async(
+        &mut self,
+        mut params: ServerLoopbackParams,
+    ) -> Result<(), VoiceError> {
+        validate_server_loopback_params(&params)?;
+        self.config.validate()?;
+
+        // Stop any active loopback session first (prevents dual-producer race).
+        self.stop_loopback_async().await;
+
+        // Release normal channel mic uplink (do NOT apply global capture-zeroing,
+        // which would silence the dedicated `pub_room` stream).
+        self.pause_normal_uplink_for_loopback();
+
+        let deafened = self
+            .shared
+            .lock()
+            .map(|s| s.options.deafened)
+            .unwrap_or(false);
+        self.loopback.deafened.store(deafened, Ordering::Release);
+        self.loopback.uplink_paused = true;
+
+        let url = params.url.clone();
+        let session_id = params.session_id.clone();
+        let audio_profile = params.audio_profile;
+        let pub_token = std::mem::take(&mut params.publisher_token);
+        let sub_token = std::mem::take(&mut params.subscriber_token);
+        zeroize_string(&mut params.room_name);
+
+        let connect_timeout = Duration::from_millis(self.config.connect_timeout_ms);
+        let mut pub_opts = RoomOptions::default();
+        pub_opts.auto_subscribe = false;
+        pub_opts.dynacast = false;
+        pub_opts.connect_timeout = connect_timeout;
+
+        let mut sub_opts = RoomOptions::default();
+        sub_opts.auto_subscribe = true;
+        sub_opts.dynacast = false;
+        sub_opts.connect_timeout = connect_timeout;
+
+        // Connect publisher room first; redact any SDK error message.
+        let mut pub_tok_guard = pub_token;
+        let pub_connect = Room::connect(&url, &pub_tok_guard, pub_opts).await;
+        zeroize_string(&mut pub_tok_guard);
+        let (pub_room, _pub_events) = match pub_connect {
+            Ok(pair) => pair,
+            Err(_) => {
+                let mut sub_tok_guard = sub_token;
+                zeroize_string(&mut sub_tok_guard);
+                self.loopback.uplink_paused = false;
+                return Err(VoiceError::Transport(
+                    "failed to connect loopback publisher room".to_string(),
+                ));
+            }
+        };
+        let pub_room = Arc::new(pub_room);
+
+        // Connect subscriber room second.
+        let mut sub_tok_guard = sub_token;
+        let sub_connect = Room::connect(&url, &sub_tok_guard, sub_opts).await;
+        zeroize_string(&mut sub_tok_guard);
+        let (sub_room, sub_events) = match sub_connect {
+            Ok(pair) => pair,
+            Err(_) => {
+                let _ = pub_room.close().await;
+                self.loopback.uplink_paused = false;
+                return Err(VoiceError::Transport(
+                    "failed to connect loopback subscriber room".to_string(),
+                ));
+            }
+        };
+        let sub_room = Arc::new(sub_room);
+
+        // Lazily acquire PlatformAudio for capture & playout (no global capture-zeroing).
+        let (media_opts, preferred_input, preferred_output) = self
+            .shared
+            .lock()
+            .map(|s| {
+                (
+                    Some(s.options.clone()),
+                    s.selected_input_device_id.clone(),
+                    s.selected_output_device_id.clone(),
+                )
+            })
+            .unwrap_or((None, None, None));
+
+        // Temporarily mark session active only if a loopback audio handle is needed;
+        // store PlatformAudio strictly in our existing slot.
+        let loopback_active_flag = Arc::clone(&self.loopback.active);
+        loopback_active_flag.store(true, Ordering::Release);
+        let audio = match get_or_init_platform_audio(
+            &self.platform_audio,
+            &loopback_active_flag,
+            media_opts.as_ref(),
+            preferred_input.as_deref(),
+            preferred_output.as_deref(),
+        ) {
+            Ok(audio) => audio,
+            Err(err) => {
+                loopback_active_flag.store(false, Ordering::Release);
+                let _ = sub_room.close().await;
+                let _ = pub_room.close().await;
+                self.loopback.uplink_paused = false;
+                return Err(err);
+            }
+        };
+
+        let loopback_track =
+            LocalAudioTrack::create_audio_track("loopback-microphone", audio.rtc_source());
+        let publish_params = AudioPublishParams::from_profile(audio_profile);
+        let publish_options = audio_publish_options_from_profile(&publish_params);
+        let pub_audio_pub = match pub_room
+            .local_participant()
+            .publish_track(LocalTrack::Audio(loopback_track), publish_options)
+            .await
+        {
+            Ok(p) => p,
+            Err(_) => {
+                loopback_active_flag.store(false, Ordering::Release);
+                let _ = sub_room.close().await;
+                let _ = pub_room.close().await;
+                self.loopback.uplink_paused = false;
+                return Err(VoiceError::Transport(
+                    "failed to publish loopback microphone track".to_string(),
+                ));
+            }
+        };
+
+        let audio_for_rec = audio.clone();
+        if let Err(err) = run_on_mta_audio_thread("loopback_start_recording", move || {
+            audio_for_rec
+                .start_recording()
+                .map_err(|e| VoiceError::Transport(format!("loopback start_recording failed: {e}")))
+        }) {
+            loopback_active_flag.store(false, Ordering::Release);
+            let _ = pub_room
+                .local_participant()
+                .unpublish_track(&pub_audio_pub.sid())
+                .await;
+            let _ = sub_room.close().await;
+            let _ = pub_room.close().await;
+            self.loopback.uplink_paused = false;
+            return Err(err);
+        }
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let meter = Arc::clone(&self.loopback.meter);
+        let deafened_flag = Arc::clone(&self.loopback.deafened);
+        let active_flag = Arc::clone(&self.loopback.active);
+        let telemetry = Arc::clone(&self.loopback.telemetry);
+        let meter_origin = self.loopback.meter_origin;
+
+        if let Ok(mut slot) = telemetry.lock() {
+            *slot = Some(LoopbackTelemetry {
+                rtt_ms: None,
+                jitter_ms: None,
+                packet_loss_pct: None,
+                bitrate_kbps: None,
+                audio_codec: Some("opus".to_string()),
+                audio_profile: Some(audio_profile),
+            });
+        }
+
+        // Reuse `NativeAudioStream` for subscribed loopback audio playback + metering.
+        let sub_task = tokio::spawn(run_loopback_subscriber_event_loop(
+            sub_events,
+            cancel_rx.clone(),
+            Arc::clone(&active_flag),
+            Arc::clone(&deafened_flag),
+            Arc::clone(&self.loopback.gain_bits),
+            Arc::clone(&meter),
+            meter_origin,
+        ));
+
+        let telemetry_task = tokio::spawn(run_loopback_telemetry_poll_loop(
+            Arc::clone(&sub_room),
+            Arc::clone(&pub_room),
+            audio_profile,
+            Arc::clone(&active_flag),
+            telemetry,
+            cancel_rx,
+        ));
+
+        self.loopback.mode = LoopbackMode::Server;
+        self.loopback.active_session_id = Some(session_id);
+        self.loopback.pub_room = Some(pub_room);
+        self.loopback.sub_room = Some(sub_room);
+        self.loopback.pub_audio_pub = Some(pub_audio_pub);
+        self.loopback.cancel_tx = Some(cancel_tx);
+        self.loopback.tasks = vec![sub_task, telemetry_task];
+        Ok(())
+    }
+
+    /// Synchronous wrapper around [`Self::start_server_loopback_async`].
+    pub fn start_server_loopback(
+        &mut self,
+        params: ServerLoopbackParams,
+    ) -> Result<(), VoiceError> {
+        let handle = self.ensure_runtime_handle()?;
+        handle.block_on(self.start_server_loopback_async(params))
+    }
+
+    /// Stops any active local or server loopback session cleanly:
+    /// disables the active flag and cancels/awaits tasks FIRST before releasing
+    /// rooms or resetting the ring buffer (prevents UAF).
+    pub async fn stop_loopback_async(&mut self) {
+        self.loopback.active.store(false, Ordering::Release);
+        if let Some(tx) = self.loopback.cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        let tasks = std::mem::take(&mut self.loopback.tasks);
+        for task in tasks {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(pub_track) = self.loopback.pub_audio_pub.take() {
+            if let Some(pub_room) = &self.loopback.pub_room {
+                let _ = pub_room
+                    .local_participant()
+                    .unpublish_track(&pub_track.sid())
+                    .await;
+            }
+        }
+        if self.loopback.mode == LoopbackMode::Server {
+            stop_platform_audio_recording(&self.platform_audio);
+            // If no normal room is connected, drop PlatformAudio cleanly.
+            if self.room.is_none() {
+                take_and_stop_platform_audio(&self.platform_audio);
+            }
+        }
+        if let Some(sub_room) = self.loopback.sub_room.take() {
+            let _ = sub_room.close().await;
+        }
+        if let Some(pub_room) = self.loopback.pub_room.take() {
+            let _ = pub_room.close().await;
+        }
+        self.loopback.ring.request_reset();
+        self.loopback.meter.reset();
+        if let Ok(mut slot) = self.loopback.telemetry.lock() {
+            *slot = None;
+        }
+        self.loopback.active_session_id = None;
+        self.loopback.uplink_paused = false;
+        self.loopback.mode = LoopbackMode::Off;
+    }
+
+    /// Synchronous wrapper around [`Self::stop_loopback_async`].
+    pub fn stop_loopback(&mut self) -> Result<(), VoiceError> {
+        if self.loopback.mode == LoopbackMode::Off
+            && self.loopback.pub_room.is_none()
+            && self.loopback.sub_room.is_none()
+        {
+            return Ok(());
+        }
+        if let Some(handle) = self
+            .runtime_handle
+            .clone()
+            .or_else(|| self.owned_runtime.as_ref().map(|rt| rt.handle().clone()))
+        {
+            handle.block_on(self.stop_loopback_async());
+        } else {
+            // Local-only offline teardown without spawning a Tokio runtime.
+            self.loopback.active.store(false, Ordering::Release);
+            if let Some(tx) = self.loopback.cancel_tx.take() {
+                let _ = tx.send(true);
+            }
+            for task in self.loopback.tasks.drain(..) {
+                task.abort();
+            }
+            self.loopback.ring.request_reset();
+            self.loopback.meter.reset();
+            if let Ok(mut slot) = self.loopback.telemetry.lock() {
+                *slot = None;
+            }
+            self.loopback.active_session_id = None;
+            self.loopback.uplink_paused = false;
+            self.loopback.mode = LoopbackMode::Off;
+        }
+        Ok(())
+    }
+
+    fn pause_normal_uplink_for_loopback(&self) {
+        if let Some(pub_track) = &self.local_audio_pub {
+            pub_track.mute();
+        }
+        stop_platform_audio_recording(&self.platform_audio);
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.transmitting = false;
+            shared.sync_local_participant();
+        }
+        self.sync_local_meter_suppression();
     }
 
     /// Returns a strictly redacted E2EE runtime status snapshot.
@@ -1308,6 +1854,9 @@ impl LiveKitVoiceAdapter {
         params: VoiceJoinParams,
         options: VoiceMediaOptions,
     ) -> Result<(), VoiceError> {
+        // Always tear down any active loopback session before joining a normal channel
+        // to avoid dual-producer mic capture races.
+        self.stop_loopback_async().await;
         {
             let shared = self
                 .shared
@@ -1513,6 +2062,7 @@ impl LiveKitVoiceAdapter {
     /// Disconnects from the active LiveKit room and releases audio playback and
     /// microphone capture resources.
     pub async fn disconnect_async(&mut self) -> Result<(), VoiceError> {
+        self.stop_loopback_async().await;
         let is_disconnected = self
             .shared
             .lock()
@@ -1590,6 +2140,15 @@ impl LiveKitVoiceAdapter {
             return Err(VoiceError::NotConnected);
         }
 
+        if self.loopback.uplink_paused {
+            // Keep normal channel uplink paused while audio loopback monitoring is active.
+            if let Ok(mut shared) = self.shared.lock() {
+                shared.transmitting = false;
+                shared.sync_local_participant();
+            }
+            self.sync_local_meter_suppression();
+            return Ok(());
+        }
         let effective = transmitting && !options.muted && !options.deafened;
         if effective {
             let room = self.room.clone().ok_or(VoiceError::NotConnected)?;
@@ -1750,6 +2309,34 @@ impl LiveKitVoiceAdapter {
 
 impl Drop for LiveKitVoiceAdapter {
     fn drop(&mut self) {
+        // Flip loopback inactive & abort worker tasks before releasing rooms/audio.
+        self.loopback.active.store(false, Ordering::Release);
+        if let Some(tx) = self.loopback.cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        for task in self.loopback.tasks.drain(..) {
+            task.abort();
+        }
+        self.loopback.ring.request_reset();
+        self.loopback.meter.reset();
+        let loopback_pub = self.loopback.pub_room.take();
+        let loopback_sub = self.loopback.sub_room.take();
+        if let Some(handle) = self
+            .runtime_handle
+            .as_ref()
+            .or_else(|| self.owned_runtime.as_ref().map(Runtime::handle))
+        {
+            if let Some(sub_room) = loopback_sub {
+                drop(handle.spawn(async move {
+                    let _ = sub_room.close().await;
+                }));
+            }
+            if let Some(pub_room) = loopback_pub {
+                drop(handle.spawn(async move {
+                    let _ = pub_room.close().await;
+                }));
+            }
+        }
         self.session_active.store(false, Ordering::Release);
         if let Some(tx) = self.qos_cancel_tx.take() {
             let _ = tx.send(true);
@@ -1779,6 +2366,221 @@ impl Drop for LiveKitVoiceAdapter {
                 drop(handle.spawn(async move {
                     let _ = room.close().await;
                 }));
+            }
+        }
+    }
+}
+
+async fn run_local_loopback_monitor_task(
+    mut stream: NativeAudioStream,
+    mut cancel_rx: watch::Receiver<bool>,
+    active: Arc<AtomicBool>,
+    deafened: Arc<AtomicBool>,
+    gain_bits: Arc<std::sync::atomic::AtomicU32>,
+    meter: Arc<AtomicAudioMeter>,
+    meter_origin: Instant,
+) {
+    // Dedicated per-task buffer: never share `self.loopback.ring` across concurrent
+    // Tokio tasks so strict SPSC invariants hold even during rapid track resubscribes.
+    let mut scaled_buf = Vec::<i16>::new();
+    loop {
+        if !active.load(Ordering::Acquire) || *cancel_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
+                    break;
+                }
+            }
+            maybe_frame = poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)) => {
+                let Some(frame) = maybe_frame else {
+                    break;
+                };
+                if !active.load(Ordering::Acquire) {
+                    break;
+                }
+                let is_deafened = deafened.load(Ordering::Acquire);
+                let gain = clamp_loopback_gain(f32::from_bits(gain_bits.load(Ordering::Acquire)));
+                if is_deafened || gain == 0.0 {
+                    meter.reset();
+                    continue;
+                }
+                if scaled_buf.len() < frame.data.len() {
+                    scaled_buf.resize(frame.data.len(), 0);
+                }
+                for (dst, &src) in scaled_buf[..frame.data.len()]
+                    .iter_mut()
+                    .zip(frame.data.iter())
+                {
+                    *dst = (src as f32 * gain).round().clamp(-32_768.0, 32_767.0) as i16;
+                }
+                meter.observe_pcm_i16(&scaled_buf[..frame.data.len()], meter_now_ms(meter_origin));
+            }
+        }
+    }
+    meter.reset();
+    stream.close();
+}
+
+async fn run_loopback_subscriber_event_loop(
+    mut events: mpsc::UnboundedReceiver<RoomEvent>,
+    mut cancel_rx: watch::Receiver<bool>,
+    active: Arc<AtomicBool>,
+    deafened: Arc<AtomicBool>,
+    gain_bits: Arc<std::sync::atomic::AtomicU32>,
+    meter: Arc<AtomicAudioMeter>,
+    meter_origin: Instant,
+) {
+    let mut stream_tasks: HashMap<String, (watch::Sender<bool>, JoinHandle<()>)> = HashMap::new();
+
+    loop {
+        if !active.load(Ordering::Acquire) || *cancel_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
+                    break;
+                }
+            }
+            maybe_event = events.recv() => {
+                let Some(event) = maybe_event else {
+                    break;
+                };
+                match event {
+                    RoomEvent::TrackSubscribed {
+                        track: RemoteTrack::Audio(audio_track),
+                        publication,
+                        ..
+                    } => {
+                        let sid = publication.sid().to_string();
+                        if let Some((old_tx, old_task)) = stream_tasks.remove(&sid) {
+                            let _ = old_tx.send(true);
+                            old_task.abort();
+                        }
+                        if deafened.load(Ordering::Acquire) {
+                            audio_track.disable();
+                        } else {
+                            audio_track.enable();
+                        }
+                        let (tx, rx) = watch::channel(false);
+                        let stream = NativeAudioStream::with_options(
+                            audio_track.rtc_track(),
+                            REMOTE_AUDIO_SAMPLE_RATE_HZ,
+                            REMOTE_AUDIO_CHANNELS,
+                            NativeAudioStreamOptions {
+                                queue_size_frames: Some(REMOTE_AUDIO_QUEUE_FRAMES),
+                            },
+                        );
+                        // Scale/gate subscribed SFU loopback PCM via `gain_bits` and `deafened`
+                        // inside a per-task buffer (no shared SPSC ring contention).
+                        // Direct OS speaker playout is driven by WebRTC AdmProxy (`PlatformAudio`).
+                        let task = tokio::spawn(run_local_loopback_monitor_task(
+                            stream,
+                            rx,
+                            Arc::clone(&active),
+                            Arc::clone(&deafened),
+                            Arc::clone(&gain_bits),
+                            Arc::clone(&meter),
+                            meter_origin,
+                        ));
+                        stream_tasks.insert(sid, (tx, task));
+                    }
+                    RoomEvent::TrackUnsubscribed {
+                        track: RemoteTrack::Audio(_),
+                        publication,
+                        ..
+                    } => {
+                        let sid = publication.sid().to_string();
+                        if let Some((old_tx, old_task)) = stream_tasks.remove(&sid) {
+                            let _ = old_tx.send(true);
+                            old_task.abort();
+                        }
+                        meter.reset();
+                    }
+                    RoomEvent::Disconnected { .. } => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    for (_, (tx, task)) in stream_tasks.drain() {
+        let _ = tx.send(true);
+        task.abort();
+    }
+    meter.reset();
+}
+
+async fn run_loopback_telemetry_poll_loop(
+    sub_room: Arc<Room>,
+    pub_room: Arc<Room>,
+    audio_profile: crate::AudioProfile,
+    active: Arc<AtomicBool>,
+    telemetry: Arc<Mutex<Option<LoopbackTelemetry>>>,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    let mut prev: Option<(RtcStatsSample, Instant)> = None;
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        if !active.load(Ordering::Acquire) || *cancel_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
+                    break;
+                }
+            }
+            _ = ticker.tick() => {
+                if !active.load(Ordering::Acquire) {
+                    break;
+                }
+                let sub_stats = sub_room.get_stats().await.ok();
+                let pub_stats = pub_room.get_stats().await.ok();
+                let mut combined = SessionStats {
+                    subscriber_stats: Vec::new(),
+                    publisher_stats: Vec::new(),
+                };
+                if let Some(s) = sub_stats {
+                    combined.subscriber_stats.extend(s.subscriber_stats);
+                    combined.publisher_stats.extend(s.publisher_stats);
+                }
+                if let Some(p) = pub_stats {
+                    combined.subscriber_stats.extend(p.subscriber_stats);
+                    combined.publisher_stats.extend(p.publisher_stats);
+                }
+                let sample = extract_audio_qos_sample(&combined, &[]);
+                let now = Instant::now();
+                let qos = match &prev {
+                    Some((prev_sample, prev_at)) => compute_audio_qos_stats(
+                        Some(prev_sample),
+                        &sample,
+                        now.duration_since(*prev_at).as_secs_f64(),
+                    ),
+                    None => compute_audio_qos_stats(None, &sample, 0.0),
+                };
+                prev = Some((sample, now));
+                if active.load(Ordering::Acquire) {
+                    if let Ok(mut slot) = telemetry.lock() {
+                        *slot = Some(LoopbackTelemetry {
+                            rtt_ms: Some(qos.rtt_ms),
+                            jitter_ms: Some(qos.jitter_ms),
+                            packet_loss_pct: Some(qos.packet_loss_pct),
+                            bitrate_kbps: Some(qos.bitrate_kbps),
+                            audio_codec: Some("opus".to_string()),
+                            audio_profile: Some(audio_profile),
+                        });
+                    }
+                }
             }
         }
     }
@@ -2444,6 +3246,10 @@ impl VoiceTransport for LiveKitVoiceAdapter {
     }
 
     fn set_deafened(&mut self, deafened: bool) -> Result<(), VoiceError> {
+        self.loopback.deafened.store(deafened, Ordering::Release);
+        if deafened {
+            self.loopback.meter.reset();
+        }
         {
             let mut shared = self
                 .shared
@@ -3298,5 +4104,44 @@ mod tests {
         adapter.disconnect_async().await.expect("disconnect");
         assert_eq!(adapter.local_audio_level(), 0.0);
         assert!(adapter.participants().is_empty());
+    }
+
+    #[test]
+    fn livekit_sframe_forward_secrecy_options_and_golden_vectors_match_apple() {
+        let cfg = E2eeConfig::for_mode("sframe_ratchet").expect("sframe_ratchet preset");
+        let opts = build_livekit_key_provider_options(&cfg).expect("key provider options");
+        assert_eq!(opts.ratchet_salt, E2EE_DEFAULT_RATCHET_SALT.as_bytes());
+        assert_eq!(opts.ratchet_window_size, E2EE_DEFAULT_RATCHET_WINDOW_SIZE);
+        assert_eq!(opts.key_ring_size, E2EE_DEFAULT_KEY_RING_SIZE);
+        assert_eq!(cfg.key_size_bytes, E2EE_KEY_SIZE_256_BYTES);
+        assert_eq!(opts.key_derivation_algorithm, KeyDerivationAlgorithm::HKDF);
+
+        let to_hex = |bytes: &[u8]| -> String {
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        let ikm: Vec<u8> = (0x00u8..0x20u8).collect();
+        let mut e1 =
+            derive_sframe_epoch_key(&ikm, 1, 0, &opts.ratchet_salt, E2EE_KEY_SIZE_256_BYTES)
+                .expect("epoch 1");
+        assert_eq!(
+            to_hex(&e1),
+            "566234adbc42097e7466b6568c1cbfa7772ea689293227ab4cc647a501c906a8"
+        );
+        let mut e1_128 =
+            derive_sframe_epoch_key(&ikm, 1, 0, &opts.ratchet_salt, E2EE_KEY_SIZE_128_BYTES)
+                .expect("epoch 1 128-bit");
+        assert_eq!(to_hex(&e1_128), "566234adbc42097e7466b6568c1cbfa7");
+
+        let fp = compute_fs_epoch_fingerprint(
+            "mumbo-vault",
+            1,
+            0,
+            &[("alice", &[0x11u8; 32]), ("bob", &[0x22u8; 32])],
+        );
+        assert_eq!(fp, "E43C-51B6-D2FE-31D2-1EAE-19B5-F6BE-F70C");
+        assert_eq!(format_fs_epoch_id(1, 0, &fp), "ep-1-k0-E43C51B6");
+
+        zeroize_bytes(&mut e1);
+        zeroize_bytes(&mut e1_128);
     }
 }
