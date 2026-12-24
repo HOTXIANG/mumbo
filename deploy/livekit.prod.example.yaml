@@ -5,10 +5,18 @@
 port: 7880
 log_level: info
 
+# Prometheus metrics endpoint (/metrics) for ServiceMonitor / Grafana scraping.
+# Keep this port internal to the cluster or monitoring network (never public).
+prometheus_port: 6789
+
 rtc:
   port_range_start: 50000
   port_range_end: 60000
+  # Alternative single-port UDP mux instead of 50000-60000/udp range:
+  # udp_port: 7882
   # TCP fallback port for restrictive NATs/firewalls that drop UDP media packets.
+  # CRITICAL: NEVER place 7881/tcp behind an L7 TLS terminator / HTTP reverse proxy.
+  # Clients connect raw ICE-TCP directly to LiveKit on 7881/tcp.
   tcp_port: 7881
   use_external_ip: true
   # Allow clients to fall back to TCP when UDP candidates fail.
@@ -16,6 +24,46 @@ rtc:
   congestion_control:
     enabled: true
     allow_pause: true
+
+# Redis HA configuration (required for multi-node SFU, Egress, and Ingress).
+# Uncomment ONE mode below (standalone, sentinel, or cluster) and inject
+# passwords via your secret manager or environment.
+# redis:
+#   # Sentinel HA:
+#   sentinel_master_name: mymaster
+#   sentinel_username: ""
+#   sentinel_password: REPLACE_WITH_REDIS_SENTINEL_PASSWORD
+#   sentinel_addresses:
+#     - redis-sentinel-0.redis.svc.cluster.local:26379
+#     - redis-sentinel-1.redis.svc.cluster.local:26379
+#     - redis-sentinel-2.redis.svc.cluster.local:26379
+#   username: ""
+#   password: REPLACE_WITH_REDIS_PASSWORD
+#   use_tls: true
+#   # Cluster HA (mutually exclusive with sentinel):
+#   # cluster_addresses:
+#   #   - redis-cluster-0.redis.svc.cluster.local:6379
+#   #   - redis-cluster-1.redis.svc.cluster.local:6379
+#   #   - redis-cluster-2.redis.svc.cluster.local:6379
+
+# Optional multi-region routing (`regionaware` node selector).
+# Pair with external GeoDNS or Anycast routing for client signaling (7880/WSS).
+# region: us-east-1
+# node_selector:
+#   kind: regionaware
+#   sort_by: sysload
+#   algorithm: lowest # or: twochoice
+#   sysload_limit: 0.7
+#   regions:
+#     - name: us-east-1
+#       lat: 38.9072
+#       lon: -77.0369
+#     - name: eu-central-1
+#       lat: 50.1109
+#       lon: 8.6821
+#     - name: ap-northeast-1
+#       lat: 35.6762
+#       lon: 139.6503
 
 # Built-in TURN server (recommended for mobile / symmetric NAT / high-loss networks).
 # Terminate TLS with a valid certificate matching `domain`.
