@@ -175,3 +175,16 @@ See [`../deploy/README.md`](../deploy/README.md) for:
 - Optional Compose profiles (`server`, `media-ext`, `agents`) and standalone dev templates (`deploy/egress.dev.yaml`, `deploy/ingress.dev.yaml`).
 - `RoomAgentDispatch` / `lk.chat` / `lk.transcription` / `lk.agent.state` / OTel integration contract.
 - `livekit-helm` HA checklist (`hostNetwork: true`, `7881/tcp` non-L7 rule, Redis Sentinel/Cluster, `regionaware` routing, `ServiceMonitor` on `:6789/metrics`, and OSS `v1.14.1` Cloud-only boundaries).
+
+---
+
+## 11. Post-`#205` LiveKit Official Technical Roadmap
+
+For the complete 10-domain mapping to official LiveKit docs (`docs.livekit.io`), SDKs, example repositories, companion services, OSS `v1.14.1` caveats, phased execution order (P0 → P1 → P2), and sub-issue index (`#226`–`#232`), see [`architecture/livekit-official-roadmap.md`](architecture/livekit-official-roadmap.md) (tracked in `#234`, part of `#18`).
+
+Key baseline invariants enforced across all roadmap workstreams:
+
+- Keep `HOTXIANG/livekit` close to upstream OSS `v1.14.1`; do not rely on Cloud-only APIs (`MoveParticipant`, `ForwardParticipant`, Krisp NC, Agent Insights).
+- Keep SFrame E2EE parameters aligned across all SDKs (PBKDF2 for string passphrases vs. HKDF for raw keys; matching `ratchetSalt` / `ratchetWindowSize` / `keyRingSize` / `keySize`).
+- Keep `7881/tcp` ICE-TCP out from behind L7 TLS terminators, and preserve fail-closed E2EE mutual exclusion with server-side recording and AI Agents.
+- Preserve zero-dependency client MCP bridges and strict secret/JWT/IP redaction in logs and diagnostic event rings.
