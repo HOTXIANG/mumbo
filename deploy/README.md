@@ -31,6 +31,15 @@ LiveKit `v1.14.1` supports optional JWT token revocation (disabled by default):
 - On `RoomService.RemoveParticipant`, passing `revoke_token_ts` (Unix seconds, within `±60s` of LiveKit server time) rejects tokens whose `nbf` (or `iat` if `nbf` is absent) is strictly earlier than `revoke_token_ts` with no leeway. Leaving `revoke_token_ts` unset (`0`) falls back to `now` minus a 1-minute leeway.
 - On `mumbo-server`, `LIVEKIT_TOKEN_REVOCATION_ENABLED` (default `false`) and `LIVEKIT_TOKEN_REVOCATION_TTL` (default `0`, meaning LiveKit's built-in default) expose the opt-in configuration, and `server/internal/livekit` provides the `TokenRevoker` interface backed by `TwirpRoomManager.RevokeParticipantTokens`.
 
+## Self-Hosted Agents (`EXT`) & LiveKit Inference Boundary
+
+LiveKit `v1.14.1` OSS supports explicit room-level worker dispatching via `AgentDispatchService` (`CreateDispatch`, `ListDispatch`, `DeleteDispatch`), exposed on Mumbo's admin API (`/api/v1/admin/channels/{id}/agents`) and controlled MCP server tools (`list_agent_dispatches`, `create_agent_dispatch`, `delete_agent_dispatch`).
+
+- **External companion service (`EXT`):** Run Python or Node LiveKit Agent workers as standalone processes alongside `livekit-server` and `mumbo-server` — never embedded inside the `mumbo-server` or `livekit-server` binaries. Point each worker at your LiveKit URL (`LIVEKIT_URL`) with matching `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` (or a dedicated server-minted `agent` token) and register an explicit `agent_name` matching the dispatch request.
+- **Cloud-only boundary:** **LiveKit Inference** (LiveKit's managed STT/LLM/TTS gateway) is **Cloud-only** and is not available in self-hosted LiveKit OSS. Self-hosted Agent workers must connect directly to your own local or third-party STT/LLM/TTS endpoints.
+- **E2EE fail-closed policy:** Channels with `e2ee_enabled: true` strictly reject both Agent dispatches and `agent` token minting with `409 Conflict` (`error.code: e2ee_agent_forbidden`).
+- **Secret hygiene:** `LIVEKIT_API_SECRET`, `MUMBO_MCP_AUTH_TOKEN`, job tokens, and raw JWTs are never returned by dispatch endpoints, MCP tools, audit entries, or diagnostic event logs.
+
 ## Weak-Network Tuning (Production)
 
 | Knob | Value | Purpose |
@@ -40,6 +49,23 @@ LiveKit `v1.14.1` supports optional JWT token revocation (disabled by default):
 | `rtc.congestion_control.enabled` | `true` | Adapt bitrate smoothly under fluctuating bandwidth |
 | `room.departure_timeout` | `20` s | Preserve participant slot during brief Wi-Fi ↔ cellular handoffs |
 | `room.enabled_codecs` | `audio/opus`, `audio/red` | Enable Opus voice resilience paired with client-side FEC/RED/DTX |
+
+## Optional Screen Sharing & Video Channels (ACL-Gated)
+
+Mumbo remains **audio-only by default**: newly created channels default to `allow_screen_share: false` and `allow_video: false`.
+
+- **SFU-enforced ACL (`VideoGrant.canPublishSources`):** When minting join tokens on `POST /api/v1/channels/{id}/token`, `mumbo-server` always narrows `canPublishSources` to `["microphone"]` by default. Enabling `allow_screen_share` adds `"screen_share"` and `"screen_share_audio"`; enabling `allow_video` adds `"camera"`.
+- **Optional video codecs & FlexFEC-03:** `livekit.prod.example.yaml` keeps the audio-only codec baseline active and includes commented entries for `video/vp8`, `video/vp9`, `video/h264`, `video/av1`, and optional `video/flexfec-03` weak-network FEC repair (LiveKit `v1.14.1+`).
+- **Bandwidth hygiene:** Video and screen-share publishers should enable Simulcast/SVC and Dynacast so streams pause automatically when no participant subscribes.
+- **Privacy invariant:** Screen sharing and camera capture must only start on explicit user action—never automatically on launch or room join.
+
+| Platform | Screen Capture Boundary | Notes |
+| --- | --- | --- |
+| macOS | ScreenCaptureKit | Native Swift SDK boundary (no Electron/WebView shell) |
+| iOS | ReplayKit | Broadcast Upload Extension boundary |
+| Android | MediaProjection | Contract-only in this milestone |
+| Linux | PipeWire | Contract-only in this milestone |
+| Web | `getDisplayMedia` | Contract-only in this milestone |
 
 ## Pre-Deployment Checklist
 

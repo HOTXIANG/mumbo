@@ -102,9 +102,8 @@ type ShortLivedTokenMinter interface {
 
 // MintJoinTokenWithTTL mints a signed LiveKit join token with an explicit TTL
 // capped at MaxChannelSwitchTokenTTL (60s) for OSS-safe channel switch RPCs.
-// Privileged flags (Hidden, Agent, Recorder) are always rejected or cleared by callers
-// of channel-switch flows; this helper enforces only the strict TTL bound and delegates
-// metadata/attribute/source validation to the same rules as MintJoinToken.
+// It rejects privileged flags (Hidden, Agent, Recorder) and delegates metadata,
+// attribute, and publish-source validation to MintJoinToken.
 func (m *Minter) MintJoinTokenWithTTL(req TokenRequest, ttl time.Duration) (TokenResult, error) {
 	if ttl <= 0 || ttl > MaxChannelSwitchTokenTTL {
 		return TokenResult{}, fmt.Errorf("%w: got %s", ErrInvalidChannelSwitchTTL, ttl)

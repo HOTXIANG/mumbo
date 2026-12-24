@@ -33,6 +33,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public var onStateChange: (() -> Void)?
     public var onChatMessageReceived: ((MumboChatMessage) -> Void)?
     public var onChannelSwitchRequested: ((ChannelSwitchCommand) -> Void)?
+    public var onTextStreamReceived: ((MumboTextMessage) -> Void)?
+    public var onByteStreamReceived: ((MumboByteStreamMessage) -> Void)?
+    public var onTelemetryFrameReceived: ((MumboTelemetryFrame) -> Void)?
+    public var chatTransportMode: MumboChatTransportMode = .textStream
 
     private var room: Room?
     private var delegateProxy: RoomDelegateProxy?
@@ -52,6 +56,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var volumeGeneration: UInt64 = 0
     private var latestVolumeGenerationByTrack: [ObjectIdentifier: UInt64] = [:]
     private var volumeUpdateTask: Task<Void, Never>?
+    private var localDataTracksByName: [String: LocalDataTrack] = [:]
+    private var remoteDataTrackTasksBySID: [String: Task<Void, Never>] = [:]
+    private var pendingRPCHandlers: [String: MumboRPCHandler] = [:]
+    private let streamConcurrencyGate = MumboStreamConcurrencyGate(maxConcurrent: MumboStreamLimits.maxConcurrentStreams)
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -96,6 +104,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         self.connectionState = .connecting(roomName: joinToken.roomName)
 
         if let previousRoom {
+            await cleanupStructuredHandlers(on: previousRoom)
             if let previousProxy {
                 previousRoom.remove(delegate: previousProxy)
             }
@@ -135,6 +144,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 return
             }
 
+            try await registerStructuredHandlers(on: newRoom)
             LiveKitAudioRackBridge.shared.attachProcessors()
             applyAllRemoteAudioPlayoutVolumes(in: newRoom)
 
@@ -142,6 +152,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             try await newRoom.localParticipant.setMicrophone(enabled: shouldEnableMic)
 
             guard expectedGeneration == connectionGeneration, self.room === newRoom else {
+                await cleanupStructuredHandlers(on: newRoom)
                 LiveKitAudioRackBridge.shared.detachProcessors()
                 newRoom.remove(delegate: proxy)
                 await newRoom.unregisterRpcMethod(Self.channelSwitchRPCMethod)
@@ -155,6 +166,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             startQoSSamplingLoop()
             rebuildParticipants()
         } catch {
+            await cleanupStructuredHandlers(on: newRoom)
             newRoom.remove(delegate: proxy)
             await newRoom.unregisterRpcMethod(Self.channelSwitchRPCMethod)
             await newRoom.disconnect()
@@ -205,6 +217,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         locallyMutedParticipantIDs.removeAll()
 
         if let existingRoom {
+            await cleanupStructuredHandlers(on: existingRoom)
             if let existingProxy {
                 existingRoom.remove(delegate: existingProxy)
             }
@@ -288,6 +301,16 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         guard let room, case .connected = connectionState else {
             throw LiveKitError(.invalidState, message: "Not connected to a voice room.")
         }
+        if chatTransportMode == .textStream {
+            try await sendTextStream(
+                text,
+                topic: MumboRealtimeTopics.textChat,
+                operation: .create,
+                generated: false,
+                destinationIdentities: []
+            )
+            return
+        }
         let senderID = room.localParticipant.identity?.stringValue ?? "local"
         let senderName = (room.localParticipant.name?.isEmpty == false)
             ? room.localParticipant.name!
@@ -304,6 +327,204 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             options: DataPublishOptions(topic: Self.chatTopic, reliable: true)
         )
         onChatMessageReceived?(message)
+    }
+
+    public func sendTextStream(
+        _ text: String,
+        topic: String = MumboRealtimeTopics.textChat,
+        operation: MumboTextMessage.Operation = .create,
+        generated: Bool = false,
+        destinationIdentities: [String] = []
+    ) async throws {
+        guard let room, case .connected = connectionState else {
+            throw MumboStreamError.notConnected
+        }
+        guard MumboRealtimeTopics.isValidTextTopic(topic) else {
+            throw MumboStreamError.invalidTopic(topic)
+        }
+        let senderID = room.localParticipant.identity?.stringValue ?? "local"
+        let senderName = (room.localParticipant.name?.isEmpty == false)
+            ? room.localParticipant.name!
+            : senderID
+        let message = MumboTextMessage(
+            topic: topic,
+            senderID: senderID,
+            senderName: senderName,
+            channelID: activeChannelID,
+            body: text,
+            operation: operation,
+            generated: generated
+        )
+        let encoded = try message.encodedPayload(maxBytes: MumboStreamLimits.maxTextBytes, encoder: encoder)
+        let sdkOp: TextStreamInfo.OperationType = {
+            switch operation {
+            case .create: return .create
+            case .update: return .update
+            case .delete: return .delete
+            case .reaction: return .reaction
+            }
+        }()
+        let destinations = destinationIdentities
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .map { Participant.Identity(from: $0) }
+        let options = StreamTextOptions(
+            topic: topic,
+            destinationIdentities: destinations,
+            operationType: sdkOp,
+            version: MumboStreamLimits.payloadVersion,
+            generated: generated
+        )
+        _ = try await room.localParticipant.sendText(encoded, options: options)
+        onTextStreamReceived?(message)
+        if topic == MumboRealtimeTopics.textChat {
+            onChatMessageReceived?(message.asChatMessage())
+        }
+    }
+
+    public func sendByteStream(
+        _ data: Data,
+        topic: String = MumboRealtimeTopics.bytesPreset,
+        name: String? = nil,
+        mimeType: String = "application/octet-stream",
+        destinationIdentities: [String] = []
+    ) async throws {
+        guard let room, case .connected = connectionState else {
+            throw MumboStreamError.notConnected
+        }
+        guard MumboRealtimeTopics.isValidByteTopic(topic) else {
+            throw MumboStreamError.invalidTopic(topic)
+        }
+        guard data.count <= MumboStreamLimits.maxByteStreamBytes else {
+            throw MumboStreamError.payloadTooLarge(limit: MumboStreamLimits.maxByteStreamBytes, actual: data.count)
+        }
+        let destinations = destinationIdentities
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .map { Participant.Identity(from: $0) }
+        let options = StreamByteOptions(
+            topic: topic,
+            destinationIdentities: destinations,
+            mimeType: mimeType,
+            name: name
+        )
+        let info = try await room.localParticipant.sendBytes(data, options: options)
+        let senderID = room.localParticipant.identity?.stringValue ?? "local"
+        let senderName = (room.localParticipant.name?.isEmpty == false)
+            ? room.localParticipant.name!
+            : senderID
+        let message = MumboByteStreamMessage(
+            id: info.id,
+            topic: topic,
+            senderID: senderID,
+            senderName: senderName,
+            channelID: activeChannelID,
+            name: name,
+            mimeType: mimeType,
+            data: data,
+            attributes: info.attributes
+        )
+        onByteStreamReceived?(message)
+    }
+
+    public func publishTelemetryFrame(
+        _ payload: Data,
+        trackName: String = MumboRealtimeTopics.telemetryAudioLevel,
+        timestampMs: UInt64? = nil
+    ) async throws {
+        guard let room, case .connected = connectionState else {
+            throw MumboStreamError.notConnected
+        }
+        guard MumboRealtimeTopics.isValidTelemetryTopic(trackName) else {
+            throw MumboStreamError.invalidTopic(trackName)
+        }
+        guard payload.count <= MumboStreamLimits.maxDataTrackFrameBytes else {
+            throw MumboStreamError.payloadTooLarge(limit: MumboStreamLimits.maxDataTrackFrameBytes, actual: payload.count)
+        }
+        let track: LocalDataTrack
+        if let existing = localDataTracksByName[trackName], existing.isPublished {
+            track = existing
+        } else {
+            let published = try await room.localParticipant.publishDataTrack(name: trackName)
+            localDataTracksByName[trackName] = published
+            track = published
+        }
+        let ts = timestampMs ?? UInt64(max(0, Date().timeIntervalSince1970 * 1000))
+        try track.tryPush(frame: DataTrackFrame(payload: payload, userTimestamp: ts))
+    }
+
+    public func registerRPCHandler(method: String, handler: @escaping MumboRPCHandler) async throws {
+        guard MumboRealtimeTopics.isValidRPCMethod(method) else {
+            throw MumboStreamError.invalidTopic(method)
+        }
+        pendingRPCHandlers[method] = handler
+        if let room, case .connected = connectionState {
+            await room.unregisterRpcMethod(method)
+            try await room.registerRpcMethod(method) { invocation in
+                let req = MumboRPCInvocation(
+                    requestID: invocation.requestId,
+                    method: method,
+                    callerIdentity: invocation.callerIdentity.stringValue,
+                    payload: invocation.payload,
+                    responseTimeout: invocation.responseTimeout
+                )
+                guard req.payload.utf8.count <= MumboStreamLimits.maxRPCPayloadBytes else {
+                    throw MumboStreamError.payloadTooLarge(
+                        limit: MumboStreamLimits.maxRPCPayloadBytes,
+                        actual: req.payload.utf8.count
+                    )
+                }
+                return try await handler(req)
+            }
+        }
+    }
+
+    public func unregisterRPCHandler(method: String) async {
+        pendingRPCHandlers.removeValue(forKey: method)
+        if let room {
+            await room.unregisterRpcMethod(method)
+        }
+    }
+
+    public func performRPC(
+        destinationIdentity: String,
+        method: String,
+        payload: String,
+        responseTimeout: TimeInterval = MumboStreamLimits.defaultRPCTimeoutSeconds
+    ) async throws -> String {
+        guard let room, case .connected = connectionState else {
+            throw MumboStreamError.notConnected
+        }
+        let dest = destinationIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !dest.isEmpty else {
+            throw MumboStreamError.emptyDestination
+        }
+        guard MumboRealtimeTopics.isValidRPCMethod(method) else {
+            throw MumboStreamError.invalidTopic(method)
+        }
+        let payloadBytes = payload.utf8.count
+        guard payloadBytes <= MumboStreamLimits.maxRPCPayloadBytes else {
+            throw MumboStreamError.payloadTooLarge(limit: MumboStreamLimits.maxRPCPayloadBytes, actual: payloadBytes)
+        }
+        do {
+            return try await room.localParticipant.performRpc(
+                destinationIdentity: Participant.Identity(from: dest),
+                method: method,
+                payload: payload,
+                responseTimeout: responseTimeout,
+                maxRoundTripLatency: MumboStreamLimits.defaultRPCMaxRoundTripLatencySeconds
+            )
+        } catch let error as RpcError {
+            switch error.code {
+            case RpcError.BuiltInError.connectionTimeout.code,
+                 RpcError.BuiltInError.responseTimeout.code:
+                throw MumboStreamError.rpcTimeout(method: method)
+            case RpcError.BuiltInError.unsupportedMethod.code:
+                throw MumboStreamError.rpcUnsupportedMethod(method: method)
+            default:
+                throw MumboStreamError.rpcFailed(code: error.code, message: error.message)
+            }
+        }
     }
 
     public func fetchConnectionStats() async -> MumboConnectionStats? {
@@ -689,6 +910,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         // Generation isolation: ignore disconnect callbacks from superseded rooms.
         guard let room, let sourceRoom, sourceRoom === room else { return }
         connectionGeneration &+= 1
+        cancelDataTrackSubscriptions()
+        for track in localDataTracksByName.values {
+            track.unpublish()
+        }
+        localDataTracksByName.removeAll()
         LiveKitAudioRackBridge.shared.detachProcessors()
         stopQoSSamplingLoop()
         stopMeteringLoop()
@@ -775,6 +1001,245 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             return #"{"accepted":false,"request_id":""}"#
         }
         return string
+    }
+
+    // MARK: - Structured Text/Byte Streams, Data Tracks & RPC
+
+    private func registerStructuredHandlers(on targetRoom: Room) async throws {
+        for topic in MumboRealtimeTopics.defaultTextTopics {
+            try await targetRoom.registerTextStreamHandler(for: topic) { [weak self, weak sourceRoom = targetRoom] reader, senderIdentity in
+                guard let self, let sourceRoom else { return }
+                await self.handleIncomingTextStream(
+                    reader: reader,
+                    topic: topic,
+                    senderIdentity: senderIdentity,
+                    sourceRoom: sourceRoom
+                )
+            }
+        }
+        for topic in MumboRealtimeTopics.defaultByteTopics {
+            try await targetRoom.registerByteStreamHandler(for: topic) { [weak self, weak sourceRoom = targetRoom] reader, senderIdentity in
+                guard let self, let sourceRoom else { return }
+                await self.handleIncomingByteStream(
+                    reader: reader,
+                    topic: topic,
+                    senderIdentity: senderIdentity,
+                    sourceRoom: sourceRoom
+                )
+            }
+        }
+        for (method, handler) in pendingRPCHandlers {
+            await targetRoom.unregisterRpcMethod(method)
+            try await targetRoom.registerRpcMethod(method) { invocation in
+                let req = MumboRPCInvocation(
+                    requestID: invocation.requestId,
+                    method: method,
+                    callerIdentity: invocation.callerIdentity.stringValue,
+                    payload: invocation.payload,
+                    responseTimeout: invocation.responseTimeout
+                )
+                guard req.payload.utf8.count <= MumboStreamLimits.maxRPCPayloadBytes else {
+                    throw MumboStreamError.payloadTooLarge(
+                        limit: MumboStreamLimits.maxRPCPayloadBytes,
+                        actual: req.payload.utf8.count
+                    )
+                }
+                return try await handler(req)
+            }
+        }
+    }
+
+    private func cleanupStructuredHandlers(on targetRoom: Room) async {
+        cancelDataTrackSubscriptions()
+        for track in localDataTracksByName.values {
+            track.unpublish()
+        }
+        localDataTracksByName.removeAll()
+        for topic in MumboRealtimeTopics.defaultTextTopics {
+            await targetRoom.unregisterTextStreamHandler(for: topic)
+        }
+        for topic in MumboRealtimeTopics.defaultByteTopics {
+            await targetRoom.unregisterByteStreamHandler(for: topic)
+        }
+        for method in pendingRPCHandlers.keys {
+            await targetRoom.unregisterRpcMethod(method)
+        }
+    }
+
+    private func cancelDataTrackSubscriptions() {
+        for task in remoteDataTrackTasksBySID.values {
+            task.cancel()
+        }
+        remoteDataTrackTasksBySID.removeAll()
+    }
+
+    nonisolated private func handleIncomingTextStream(
+        reader: TextStreamReader,
+        topic: String,
+        senderIdentity: Participant.Identity,
+        sourceRoom: Room
+    ) async {
+        guard await streamConcurrencyGate.tryAcquire() else { return }
+        defer {
+            Task { await self.streamConcurrencyGate.release() }
+        }
+        let info = reader.info
+        guard var accumulator = try? MumboBoundedTextAccumulator(
+            maxBytes: MumboStreamLimits.maxTextBytes,
+            declaredTotalBytes: info.totalLength
+        ) else {
+            return
+        }
+        do {
+            for try await chunk in reader {
+                try accumulator.append(chunk)
+            }
+            let fullText = try accumulator.finalize()
+            await deliverTextStream(
+                text: fullText,
+                topic: topic,
+                senderIdentity: senderIdentity.stringValue,
+                sourceRoom: sourceRoom
+            )
+        } catch {
+            // Drop malformed, oversized, or cancelled incoming streams.
+            return
+        }
+    }
+
+    private func deliverTextStream(
+        text: String,
+        topic: String,
+        senderIdentity: String,
+        sourceRoom: Room
+    ) {
+        guard let room, sourceRoom === room else { return }
+        let remoteParticipant = room.remoteParticipants.values.first {
+            $0.identity?.stringValue == senderIdentity
+        }
+        let result = MumboTextMessage.decodeRemote(
+            text: text,
+            topic: topic,
+            senderIdentity: senderIdentity,
+            senderName: remoteParticipant?.name,
+            activeChannelID: activeChannelID,
+            localIdentity: room.localParticipant.identity?.stringValue,
+            decoder: decoder
+        )
+        guard case let .success(message) = result else { return }
+        onTextStreamReceived?(message)
+        if message.topic == MumboRealtimeTopics.textChat {
+            onChatMessageReceived?(message.asChatMessage())
+        }
+    }
+
+    nonisolated private func handleIncomingByteStream(
+        reader: ByteStreamReader,
+        topic: String,
+        senderIdentity: Participant.Identity,
+        sourceRoom: Room
+    ) async {
+        guard await streamConcurrencyGate.tryAcquire() else { return }
+        defer {
+            Task { await self.streamConcurrencyGate.release() }
+        }
+        let info = reader.info
+        guard var accumulator = try? MumboBoundedByteAccumulator(
+            maxBytes: MumboStreamLimits.maxByteStreamBytes,
+            declaredTotalBytes: info.totalLength
+        ) else {
+            return
+        }
+        do {
+            for try await chunk in reader {
+                try accumulator.append(chunk)
+            }
+            let data = try accumulator.finalize()
+            let finalInfo = reader.info
+            await deliverByteStream(
+                id: finalInfo.id,
+                topic: topic,
+                senderIdentity: senderIdentity.stringValue,
+                name: finalInfo.name,
+                mimeType: finalInfo.mimeType,
+                data: data,
+                attributes: finalInfo.attributes,
+                sourceRoom: sourceRoom
+            )
+        } catch {
+            // Drop malformed, oversized, or cancelled incoming streams.
+            return
+        }
+    }
+
+    private func deliverByteStream(
+        id: String,
+        topic: String,
+        senderIdentity: String,
+        name: String?,
+        mimeType: String,
+        data: Data,
+        attributes: [String: String],
+        sourceRoom: Room
+    ) {
+        guard let room, sourceRoom === room else { return }
+        let remoteParticipant = room.remoteParticipants.values.first {
+            $0.identity?.stringValue == senderIdentity
+        }
+        let result = MumboByteStreamMessage.buildVerified(
+            id: id,
+            topic: topic,
+            senderIdentity: senderIdentity,
+            senderName: remoteParticipant?.name,
+            activeChannelID: activeChannelID,
+            localIdentity: room.localParticipant.identity?.stringValue,
+            name: name,
+            mimeType: mimeType,
+            data: data,
+            attributes: attributes
+        )
+        guard case let .success(message) = result else { return }
+        onByteStreamReceived?(message)
+    }
+
+    fileprivate func handleRoomDidPublishDataTrack(
+        participant: RemoteParticipant,
+        track: RemoteDataTrack,
+        sourceRoom: Room?
+    ) {
+        guard let room, let sourceRoom, sourceRoom === room else { return }
+        let trackName = track.info.name
+        guard MumboRealtimeTopics.isValidTelemetryTopic(trackName) else { return }
+        let sid = track.info.sid.stringValue
+        let publisherID = participant.identity?.stringValue ?? track.publisherIdentity.stringValue
+        remoteDataTrackTasksBySID[sid]?.cancel()
+        remoteDataTrackTasksBySID[sid] = Task { [weak self, weak sourceRoom] in
+            guard let stream = try? await track.subscribe(bufferSize: 16) else { return }
+            for await frame in stream {
+                guard !Task.isCancelled, let self, let sourceRoom else { break }
+                await MainActor.run {
+                    guard let activeRoom = self.room, activeRoom === sourceRoom else { return }
+                    let result = MumboTelemetryFrame.decodeRemote(
+                        payload: frame.payload,
+                        trackName: trackName,
+                        publisherIdentity: publisherID,
+                        activeChannelID: self.activeChannelID,
+                        localIdentity: activeRoom.localParticipant.identity?.stringValue,
+                        timestampMs: frame.userTimestamp
+                    )
+                    if case let .success(decoded) = result {
+                        self.onTelemetryFrameReceived?(decoded)
+                    }
+                }
+            }
+        }
+    }
+
+    fileprivate func handleRoomDidUnpublishDataTrack(sid: DataTrack.Sid, sourceRoom: Room?) {
+        guard let room, let sourceRoom, sourceRoom === room else { return }
+        let key = sid.stringValue
+        remoteDataTrackTasksBySID[key]?.cancel()
+        remoteDataTrackTasksBySID.removeValue(forKey: key)
     }
 
     private func rebuildParticipants() {
@@ -1001,6 +1466,22 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
                 participant: participant,
                 quality: quality
             )
+        }
+    }
+
+    func room(_ room: Room, participant: RemoteParticipant, didPublishDataTrack track: RemoteDataTrack) {
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleRoomDidPublishDataTrack(
+                participant: participant,
+                track: track,
+                sourceRoom: sourceRoom
+            )
+        }
+    }
+
+    func room(_ room: Room, participant: RemoteParticipant, didUnpublishDataTrack sid: DataTrack.Sid) {
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleRoomDidUnpublishDataTrack(sid: sid, sourceRoom: sourceRoom)
         }
     }
 

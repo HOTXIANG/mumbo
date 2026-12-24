@@ -78,16 +78,18 @@ func NormalizeE2EEPolicy(enabled bool, mode E2EEMode) (bool, E2EEMode, error) {
 
 // Channel represents a node in Mumbo's hierarchical channel tree.
 type Channel struct {
-	ID          string    `json:"id"`
-	ParentID    *string   `json:"parent_id"`
-	Name        string    `json:"name"`
-	Description string    `json:"description"`
-	Position    int       `json:"position"`
-	MaxUsers    int       `json:"max_users"`
-	Room        string    `json:"room_name"`
-	E2EEEnabled bool      `json:"e2ee_enabled"`
-	E2EEMode    E2EEMode  `json:"e2ee_mode"`
-	CreatedAt   time.Time `json:"created_at"`
+	ID               string    `json:"id"`
+	ParentID         *string   `json:"parent_id"`
+	Name             string    `json:"name"`
+	Description      string    `json:"description"`
+	Position         int       `json:"position"`
+	MaxUsers         int       `json:"max_users"`
+	AllowScreenShare bool      `json:"allow_screen_share"`
+	AllowVideo       bool      `json:"allow_video"`
+	Room             string    `json:"room_name"`
+	E2EEEnabled      bool      `json:"e2ee_enabled"`
+	E2EEMode         E2EEMode  `json:"e2ee_mode"`
+	CreatedAt        time.Time `json:"created_at"`
 }
 
 // RoomName returns the deterministic LiveKit room name mapped to this channel.
@@ -97,23 +99,28 @@ func (c Channel) RoomName() string {
 
 // CreateRequest describes parameters for creating a new channel.
 type CreateRequest struct {
-	ParentID    string   `json:"parent_id"`
-	Name        string   `json:"name"`
-	Description string   `json:"description"`
-	Position    int      `json:"position"`
-	MaxUsers    int      `json:"max_users"`
-	E2EEEnabled bool     `json:"e2ee_enabled"`
-	E2EEMode    E2EEMode `json:"e2ee_mode"`
+	ParentID         string   `json:"parent_id"`
+	Name             string   `json:"name"`
+	Description      string   `json:"description"`
+	Position         int      `json:"position"`
+	MaxUsers         int      `json:"max_users"`
+	AllowScreenShare bool     `json:"allow_screen_share,omitempty"`
+	AllowVideo       bool     `json:"allow_video,omitempty"`
+	E2EEEnabled      bool     `json:"e2ee_enabled"`
+	E2EEMode         E2EEMode `json:"e2ee_mode"`
 }
 
 // UpdateRequest describes an atomic partial update to an existing channel.
 // Nil fields are left unchanged.
 type UpdateRequest struct {
-	ParentID    *string `json:"parent_id,omitempty"`
-	Name        *string `json:"name,omitempty"`
-	Description *string `json:"description,omitempty"`
-	Position    *int    `json:"position,omitempty"`
-	MaxUsers    *int    `json:"max_users,omitempty"`
+	ParentID         *string `json:"parent_id,omitempty"`
+	Name             *string `json:"name,omitempty"`
+	Description      *string `json:"description,omitempty"`
+	Position         *int    `json:"position,omitempty"`
+	MaxUsers         *int    `json:"max_users,omitempty"`
+	E2EEEnabled      *bool   `json:"e2ee_enabled,omitempty"`
+	AllowScreenShare *bool   `json:"allow_screen_share,omitempty"`
+	AllowVideo       *bool   `json:"allow_video,omitempty"`
 }
 
 // Store is a thread-safe hierarchical channel tree with optional persistence.
@@ -314,16 +321,18 @@ func (s *Store) Create(req CreateRequest) (Channel, error) {
 
 	parentCopy := parentID
 	ch := Channel{
-		ID:          id,
-		ParentID:    &parentCopy,
-		Name:        name,
-		Description: description,
-		Position:    req.Position,
-		MaxUsers:    req.MaxUsers,
-		Room:        DefaultRoomPrefix + id,
-		E2EEEnabled: e2eeEnabled,
-		E2EEMode:    e2eeMode,
-		CreatedAt:   s.now(),
+		ID:               id,
+		ParentID:         &parentCopy,
+		Name:             name,
+		Description:      description,
+		Position:         req.Position,
+		MaxUsers:         req.MaxUsers,
+		AllowScreenShare: req.AllowScreenShare,
+		AllowVideo:       req.AllowVideo,
+		Room:             DefaultRoomPrefix + id,
+		E2EEEnabled:      e2eeEnabled,
+		E2EEMode:         e2eeMode,
+		CreatedAt:        s.now(),
 	}
 	s.channels[id] = ch
 	if s.persistence != nil {
@@ -401,6 +410,21 @@ func (s *Store) Update(id string, req UpdateRequest) (Channel, error) {
 			next.MaxUsers = *req.MaxUsers
 			changed = true
 		}
+	}
+
+	if req.E2EEEnabled != nil && *req.E2EEEnabled != prev.E2EEEnabled {
+		next.E2EEEnabled = *req.E2EEEnabled
+		changed = true
+	}
+
+	if req.AllowScreenShare != nil && *req.AllowScreenShare != prev.AllowScreenShare {
+		next.AllowScreenShare = *req.AllowScreenShare
+		changed = true
+	}
+
+	if req.AllowVideo != nil && *req.AllowVideo != prev.AllowVideo {
+		next.AllowVideo = *req.AllowVideo
+		changed = true
 	}
 
 	if req.ParentID != nil {

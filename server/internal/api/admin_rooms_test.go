@@ -19,6 +19,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
+	lkproto "github.com/livekit/protocol/livekit"
 )
 
 type mockModerationRoomManager struct {
@@ -180,6 +181,10 @@ func (m *mockModerationRoomManager) UpdateSubscriptions(_ context.Context, roomN
 		subscribe      bool
 	}{roomName, identity, append([]string(nil), trackSIDs...), subscribe})
 	return m.updateSubsErr
+}
+
+func (m *mockModerationRoomManager) SendData(_ context.Context, _ string, _ []byte, _ lkproto.DataPacket_Kind, _ string, _ []string) error {
+	return nil
 }
 
 type roleSessionStore struct {
@@ -499,6 +504,47 @@ func TestAdminRoomsModerationAndChannelPatch(t *testing.T) {
 	rec = doAdminRequest(t, h, http.MethodPatch, "/api/v1/admin/channels/"+teamCh.ID, "mod-sess", "mod-csrf", map[string]any{"max_users": 4, "description": "Squad"})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PATCH channel: want 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Toggle media ACL flags via PATCH /api/v1/admin/channels/{id} and verify audit changed_fields.
+	rec = doAdminRequest(t, h, http.MethodPatch, "/api/v1/admin/channels/"+teamCh.ID, "mod-sess", "mod-csrf", map[string]any{
+		"allow_screen_share": true,
+		"allow_video":        true,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PATCH channel media flags: want 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var updatedTeam channel.Channel
+	if err := json.Unmarshal(rec.Body.Bytes(), &updatedTeam); err != nil {
+		t.Fatalf("decode updated channel: %v", err)
+	}
+	if !updatedTeam.AllowScreenShare || !updatedTeam.AllowVideo {
+		t.Fatalf("expected updated media flags true, got %+v", updatedTeam)
+	}
+	auditMu.Lock()
+	var foundMediaAudit bool
+	for _, ev := range auditEvents {
+		if ev.Action != "channel_updated" || ev.TargetID != teamCh.ID {
+			continue
+		}
+		fields, _ := ev.Metadata["changed_fields"].([]string)
+		hasScreen, hasVideo := false, false
+		for _, f := range fields {
+			if f == "allow_screen_share" {
+				hasScreen = true
+			}
+			if f == "allow_video" {
+				hasVideo = true
+			}
+		}
+		if hasScreen && hasVideo {
+			foundMediaAudit = true
+			break
+		}
+	}
+	auditMu.Unlock()
+	if !foundMediaAudit {
+		t.Fatal("expected channel_updated audit entry with allow_screen_share and allow_video in changed_fields")
 	}
 
 	// Root rename & self-cycle rejected with 400.

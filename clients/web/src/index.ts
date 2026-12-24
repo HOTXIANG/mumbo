@@ -203,3 +203,116 @@ export type {
   WebConnectionState,
   WebParticipant,
 } from "./mcp.ts";
+
+/**
+ * Standardized LiveKit Text/Byte Streams, Data Tracks, and Participant RPC
+ * topic names and limits aligned 1:1 with protocol/openapi.yaml.
+ * Legacy "mumbo.chat" remains read-compatible during migration.
+ */
+export const MUMBO_REALTIME_TOPICS = {
+  legacyChat: "mumbo.chat",
+  textPrefix: "mumbo.text.",
+  textChat: "mumbo.text.chat",
+  textTyping: "mumbo.text.typing",
+  textCaption: "mumbo.text.caption",
+  bytesPrefix: "mumbo.bytes.",
+  bytesAttachment: "mumbo.bytes.attachment",
+  bytesPreset: "mumbo.bytes.preset",
+  telemetryPrefix: "mumbo.telemetry.",
+  telemetryAudioLevel: "mumbo.telemetry.audio_level",
+  telemetrySpatial: "mumbo.telemetry.spatial",
+  telemetryState: "mumbo.telemetry.state",
+  rpcPrefix: "mumbo.rpc.",
+  rpcPing: "mumbo.rpc.ping",
+  rpcChannelSync: "mumbo.rpc.channel_sync",
+  rpcPresetRequest: "mumbo.rpc.preset_request",
+  reservedLiveKitRpcPrefix: "lk.rpc",
+} as const;
+
+export const MUMBO_STREAM_LIMITS = {
+  payloadVersion: 1,
+  maxTextBytes: 65_536,
+  maxByteStreamBytes: 10_485_760,
+  maxDataTrackFrameBytes: 16_384,
+  maxRpcPayloadBytes: 65_536,
+  maxConcurrentStreams: 16,
+  defaultRpcTimeoutSeconds: 15,
+  dataNonceBytes: 16,
+} as const;
+
+export type MumboChatTransportMode = "legacy" | "text_stream";
+export type MumboTextOperation = "create" | "update" | "delete" | "reaction";
+
+export interface MumboTextMessagePayload {
+  version: 1;
+  id: string;
+  topic:
+    | typeof MUMBO_REALTIME_TOPICS.textChat
+    | typeof MUMBO_REALTIME_TOPICS.textTyping
+    | typeof MUMBO_REALTIME_TOPICS.textCaption;
+  /** Informational only; receivers MUST replace with SFU-verified participant identity. */
+  sender_id?: string;
+  /** Informational only; receivers MUST replace with SFU-verified participant name. */
+  sender_name?: string;
+  /** Informational only; receivers MUST replace with local active channel ID. */
+  channel_id?: string;
+  body: string;
+  operation: MumboTextOperation;
+  generated: boolean;
+  sent_at: string;
+}
+
+export interface MumboByteStreamMetadata {
+  version: 1;
+  topic:
+    | typeof MUMBO_REALTIME_TOPICS.bytesAttachment
+    | typeof MUMBO_REALTIME_TOPICS.bytesPreset;
+  name?: string;
+  mime_type: string;
+  total_bytes?: number;
+}
+
+export interface MumboTelemetryFramePayload {
+  version: 1;
+  topic:
+    | typeof MUMBO_REALTIME_TOPICS.telemetryAudioLevel
+    | typeof MUMBO_REALTIME_TOPICS.telemetrySpatial
+    | typeof MUMBO_REALTIME_TOPICS.telemetryState;
+  timestamp_ms: number;
+}
+
+export type MumboRpcMethodName =
+  | typeof MUMBO_REALTIME_TOPICS.rpcPing
+  | typeof MUMBO_REALTIME_TOPICS.rpcChannelSync
+  | typeof MUMBO_REALTIME_TOPICS.rpcPresetRequest
+  | `mumbo.rpc.${string}`;
+
+export interface MumboRpcEnvelope {
+  version: 1;
+  method: MumboRpcMethodName;
+  payload: string;
+}
+
+export function isValidMumboTopic(topic: string): boolean {
+  const trimmed = topic.trim();
+  if (trimmed.length === 0 || trimmed.length > 256) return false;
+  if (trimmed.startsWith(MUMBO_REALTIME_TOPICS.reservedLiveKitRpcPrefix)) return false;
+  return (
+    trimmed === MUMBO_REALTIME_TOPICS.legacyChat ||
+    (trimmed.startsWith(MUMBO_REALTIME_TOPICS.textPrefix) &&
+      trimmed.length > MUMBO_REALTIME_TOPICS.textPrefix.length) ||
+    (trimmed.startsWith(MUMBO_REALTIME_TOPICS.bytesPrefix) &&
+      trimmed.length > MUMBO_REALTIME_TOPICS.bytesPrefix.length) ||
+    (trimmed.startsWith(MUMBO_REALTIME_TOPICS.telemetryPrefix) &&
+      trimmed.length > MUMBO_REALTIME_TOPICS.telemetryPrefix.length)
+  );
+}
+
+export function isValidMumboRpcMethod(method: string): boolean {
+  const trimmed = method.trim();
+  if (trimmed.length <= MUMBO_REALTIME_TOPICS.rpcPrefix.length || trimmed.length > 256) {
+    return false;
+  }
+  if (trimmed.startsWith(MUMBO_REALTIME_TOPICS.reservedLiveKitRpcPrefix)) return false;
+  return trimmed.startsWith(MUMBO_REALTIME_TOPICS.rpcPrefix);
+}

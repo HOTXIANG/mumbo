@@ -356,6 +356,171 @@ func registerMumboTools(
 		})
 	})
 
+	srv.RegisterTool(Tool{
+		Name:        "list_agent_dispatches",
+		Description: "List explicit LiveKit Agent dispatches for a channel.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"channel_id"},
+			"properties": map[string]any{
+				"channel_id": map[string]any{"type": "string", "minLength": 1},
+			},
+		},
+	}, func(ctx context.Context, args json.RawMessage) (CallToolResult, error) {
+		var in struct {
+			ChannelID string `json:"channel_id"`
+		}
+		if err := decodeToolArgs(args, &in); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		ch, err := store.Get(in.ChannelID)
+		if err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		ad := srv.agentDispatcher()
+		if ad == nil {
+			return ToolErrorResult("agent dispatcher is not configured"), nil
+		}
+		dispatches, err := ad.ListDispatch(ctx, ch.RoomName())
+		if err != nil {
+			return ToolErrorResult("failed to list agent dispatches"), nil
+		}
+		if dispatches == nil {
+			dispatches = []livekit.AgentDispatchSnapshot{}
+		}
+		return ToolJSONResult(map[string]any{
+			"channel_id": ch.ID,
+			"room_name":  ch.RoomName(),
+			"dispatches": dispatches,
+		})
+	})
+
+	srv.RegisterTool(Tool{
+		Name:        "create_agent_dispatch",
+		Description: "Explicitly dispatch an external self-hosted LiveKit Agent worker to a non-E2EE channel.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"channel_id", "agent_name"},
+			"properties": map[string]any{
+				"channel_id": map[string]any{"type": "string", "minLength": 1},
+				"agent_name": map[string]any{"type": "string", "minLength": 1, "maxLength": livekit.MaxAgentNameLength},
+				"metadata":   map[string]any{"type": "string", "maxLength": maxMetadataLength},
+				"attributes": map[string]any{
+					"type":                 "object",
+					"additionalProperties": map[string]any{"type": "string"},
+				},
+			},
+		},
+	}, func(ctx context.Context, args json.RawMessage) (CallToolResult, error) {
+		var in struct {
+			ChannelID  string            `json:"channel_id"`
+			AgentName  string            `json:"agent_name"`
+			Metadata   string            `json:"metadata"`
+			Attributes map[string]string `json:"attributes"`
+		}
+		if err := decodeToolArgs(args, &in); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		ch, err := store.Get(in.ChannelID)
+		if err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		if ch.E2EEEnabled {
+			return ToolErrorResult("e2ee_agent_forbidden: agent dispatch is forbidden on E2EE-enabled channels"), nil
+		}
+		agentName := strings.TrimSpace(in.AgentName)
+		if agentName == "" || utf8.RuneCountInString(agentName) > livekit.MaxAgentNameLength {
+			return ToolErrorResult("agent_name is required and must not exceed maximum length"), nil
+		}
+		if err := livekit.ValidateMetadata(in.Metadata); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		attrs, err := livekit.ValidateAttributes(in.Attributes)
+		if err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		ad := srv.agentDispatcher()
+		if ad == nil {
+			return ToolErrorResult("agent dispatcher is not configured"), nil
+		}
+		snap, err := ad.CreateDispatch(ctx, livekit.AgentDispatchRequest{
+			RoomName:   ch.RoomName(),
+			AgentName:  agentName,
+			Metadata:   in.Metadata,
+			Attributes: attrs,
+		})
+		if err != nil {
+			return ToolErrorResult("failed to create agent dispatch"), nil
+		}
+		// Never record tokens or secrets in diagnostic event logs.
+		eventLog.Record("agent_dispatch_created", snap.ID, map[string]any{
+			"channel_id":  ch.ID,
+			"room_name":   ch.RoomName(),
+			"agent_name":  snap.AgentName,
+			"dispatch_id": snap.ID,
+			"source":      "mcp",
+		})
+		return ToolJSONResult(map[string]any{
+			"channel_id": ch.ID,
+			"room_name":  ch.RoomName(),
+			"dispatch":   snap,
+		})
+	})
+
+	srv.RegisterTool(Tool{
+		Name:        "delete_agent_dispatch",
+		Description: "Cancel and delete an explicit LiveKit Agent dispatch from a channel.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"channel_id", "dispatch_id"},
+			"properties": map[string]any{
+				"channel_id":  map[string]any{"type": "string", "minLength": 1},
+				"dispatch_id": map[string]any{"type": "string", "minLength": 1, "maxLength": livekit.MaxDispatchIDLength},
+			},
+		},
+	}, func(ctx context.Context, args json.RawMessage) (CallToolResult, error) {
+		var in struct {
+			ChannelID  string `json:"channel_id"`
+			DispatchID string `json:"dispatch_id"`
+		}
+		if err := decodeToolArgs(args, &in); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		ch, err := store.Get(in.ChannelID)
+		if err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		dispatchID := strings.TrimSpace(in.DispatchID)
+		if dispatchID == "" || utf8.RuneCountInString(dispatchID) > livekit.MaxDispatchIDLength {
+			return ToolErrorResult("dispatch_id is required and must not exceed maximum length"), nil
+		}
+		ad := srv.agentDispatcher()
+		if ad == nil {
+			return ToolErrorResult("agent dispatcher is not configured"), nil
+		}
+		if err := ad.DeleteDispatch(ctx, ch.RoomName(), dispatchID); err != nil {
+			if errors.Is(err, livekit.ErrAgentDispatchNotFound) {
+				return ToolErrorResult("agent dispatch not found"), nil
+			}
+			return ToolErrorResult("failed to delete agent dispatch"), nil
+		}
+		eventLog.Record("agent_dispatch_deleted", dispatchID, map[string]any{
+			"channel_id":  ch.ID,
+			"room_name":   ch.RoomName(),
+			"dispatch_id": dispatchID,
+			"source":      "mcp",
+		})
+		return ToolJSONResult(map[string]any{
+			"channel_id":  ch.ID,
+			"room_name":   ch.RoomName(),
+			"dispatch_id": dispatchID,
+			"deleted":     true,
+		})
+	})
+
 	if cfg.MCPAllowDebugTools {
 		srv.RegisterTool(Tool{
 			Name:        "simulate_webhook",
