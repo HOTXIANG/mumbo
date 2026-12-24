@@ -1,5 +1,23 @@
 import MumboCore
 import SwiftUI
+import UniformTypeIdentifiers
+
+private struct MumboBookmarkJSONDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+    var data: Data
+
+    init(data: Data = Data()) {
+        self.data = data
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        self.data = configuration.file.regularFileContents ?? Data()
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
 
 /// Page-scoped probe coordinator for `FavouriteServerListView`.
 /// Holds all in-flight status probe tasks at the page level (never inside
@@ -162,6 +180,10 @@ public struct FavouriteServerListView: View {
     @StateObject private var probeModel = FavouriteServerProbeViewModel()
     @State private var showingAddSheet = false
     @State private var editingBookmark: MumboServerBookmark?
+    @State private var bookmarkPendingDelete: MumboServerBookmark?
+    @State private var exportDocument: MumboBookmarkJSONDocument?
+    @State private var showingExporter = false
+    @State private var showingImporter = false
 
     public init(store: MumboSessionStore) {
         self.store = store
@@ -198,9 +220,7 @@ public struct FavouriteServerListView: View {
                                     editingBookmark = bookmark
                                 },
                                 onDelete: {
-                                    InteractionFeedback.cancel()
-                                    store.deleteBookmark(id: bookmark.id)
-                                    probeModel.syncBookmarks(store.bookmarks)
+                                    bookmarkPendingDelete = bookmark
                                 }
                             )
                         }
@@ -222,6 +242,24 @@ public struct FavouriteServerListView: View {
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
                     Button {
+                        showingImporter = true
+                    } label: {
+                        Label("Import JSON", systemImage: "square.and.arrow.down")
+                    }
+                    .help("Import bookmarks from JSON")
+                    Button {
+                        do {
+                            exportDocument = MumboBookmarkJSONDocument(data: try store.exportBookmarksJSON())
+                            showingExporter = true
+                        } catch {
+                            store.showToast("Export failed: \(error.localizedDescription)", type: .error)
+                        }
+                    } label: {
+                        Label("Export JSON", systemImage: "square.and.arrow.up")
+                    }
+                    .help("Export bookmarks to secret-free JSON")
+                    .disabled(store.bookmarks.isEmpty)
+                    Button {
                         probeModel.probeAll(bookmarks: store.bookmarks)
                     } label: {
                         Label("Refresh Ping", systemImage: "network")
@@ -232,6 +270,66 @@ public struct FavouriteServerListView: View {
                         Label("Add Server", systemImage: "plus")
                     }
                 }
+            }
+            .fileExporter(
+                isPresented: $showingExporter,
+                document: exportDocument,
+                contentType: .json,
+                defaultFilename: "mumbo-bookmarks.json"
+            ) { result in
+                exportDocument = nil
+                switch result {
+                case .success:
+                    store.showToast("Bookmarks exported", type: .success)
+                case let .failure(error):
+                    store.showToast("Export failed: \(error.localizedDescription)", type: .error)
+                }
+            }
+            .fileImporter(
+                isPresented: $showingImporter,
+                allowedContentTypes: [.json],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case let .success(urls):
+                    guard let url = urls.first else { return }
+                    let accessing = url.startAccessingSecurityScopedResource()
+                    defer {
+                        if accessing {
+                            url.stopAccessingSecurityScopedResource()
+                        }
+                    }
+                    do {
+                        let data = try Data(contentsOf: url)
+                        let count = try store.importBookmarksJSON(data, mergeStrategy: .merge)
+                        probeModel.probeAll(bookmarks: store.bookmarks)
+                        store.showToast("Imported \(count) bookmark\(count == 1 ? "" : "s")", type: .success)
+                    } catch {
+                        store.showToast("Import failed: \(error.localizedDescription)", type: .error)
+                    }
+                case let .failure(error):
+                    store.showToast("Import failed: \(error.localizedDescription)", type: .error)
+                }
+            }
+            .alert(
+                "Delete Server?",
+                isPresented: Binding(
+                    get: { bookmarkPendingDelete != nil },
+                    set: { if !$0 { bookmarkPendingDelete = nil } }
+                ),
+                presenting: bookmarkPendingDelete
+            ) { bookmark in
+                Button("Delete", role: .destructive) {
+                    bookmarkPendingDelete = nil
+                    InteractionFeedback.cancel()
+                    store.deleteBookmark(id: bookmark.id)
+                    probeModel.syncBookmarks(store.bookmarks)
+                }
+                Button("Cancel", role: .cancel) {
+                    bookmarkPendingDelete = nil
+                }
+            } message: { bookmark in
+                Text("Remove \"\(bookmark.name)\" from Favourite Servers?")
             }
             .task {
                 probeModel.probeAll(bookmarks: store.bookmarks)

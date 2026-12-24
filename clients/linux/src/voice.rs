@@ -9,6 +9,10 @@ use std::time::Duration;
 
 use mumbo_core::mcp::VoiceConnectionState;
 use mumbo_core::JoinTokenResponse;
+pub use mumbo_voice::{
+    clamp_loopback_gain, LoopbackMode, LoopbackState, LoopbackTelemetry, ServerLoopbackParams,
+    LOOPBACK_DEFAULT_GAIN,
+};
 
 /// Configurable capped exponential backoff + jitter policy for weak-network
 /// voice reconnection.
@@ -268,11 +272,49 @@ pub trait VoiceTransport: Send {
     /// Pulls any asynchronous state updates (participants, reconnect state,
     /// speaking levels) from the underlying voice backend.
     fn sync_from_backend(&mut self) {}
+
+    fn loopback_state(&self) -> LoopbackState {
+        LoopbackState::default()
+    }
+
+    fn set_loopback_local(&mut self, _enabled: bool) -> Result<(), VoiceError> {
+        Ok(())
+    }
+
+    fn start_server_loopback(&mut self, _params: ServerLoopbackParams) -> Result<(), VoiceError> {
+        Ok(())
+    }
+
+    fn stop_loopback(&mut self) -> Result<(), VoiceError> {
+        Ok(())
+    }
+
+    fn set_loopback_gain(&mut self, _gain: f32) -> f32 {
+        LOOPBACK_DEFAULT_GAIN
+    }
+
+    /// Enumerates available audio input and output devices without opening the
+    /// microphone on cold start.
+    fn list_audio_devices(&self) -> mumbo_voice::AudioDeviceList {
+        mumbo_voice::AudioDeviceList::default()
+    }
+
+    /// Selects the preferred audio input device (`None` resets to system default).
+    fn set_input_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        let _ = device_id;
+        Ok(())
+    }
+
+    /// Selects the preferred audio output device (`None` resets to system default).
+    fn set_output_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        let _ = device_id;
+        Ok(())
+    }
 }
 
 /// Offline in-memory [`VoiceTransport`] used for unit tests and UI previews
 /// until the LiveKit Rust SDK (`livekit = "0.7"`) adapter is wired.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct MockVoiceTransport {
     connection_state: VoiceConnectionState,
     active_channel_id: Option<String>,
@@ -281,6 +323,7 @@ pub struct MockVoiceTransport {
     is_deafened: bool,
     is_transmitting: bool,
     participants: Vec<ParticipantState>,
+    loopback: mumbo_voice::LoopbackController,
 }
 
 impl MockVoiceTransport {
@@ -357,6 +400,7 @@ impl VoiceTransport for MockVoiceTransport {
         self.connection_state = VoiceConnectionState::Connected {
             room_name: token.room_name.clone(),
         };
+        self.loopback.stop();
         self.active_channel_id = Some(token.channel_id.clone());
         self.active_room_name = Some(token.room_name.clone());
 
@@ -379,6 +423,7 @@ impl VoiceTransport for MockVoiceTransport {
     }
 
     fn disconnect(&mut self) -> Result<(), VoiceError> {
+        self.loopback.stop();
         self.connection_state = VoiceConnectionState::Disconnected;
         self.active_channel_id = None;
         self.active_room_name = None;
@@ -407,9 +452,43 @@ impl VoiceTransport for MockVoiceTransport {
     }
 
     fn set_transmitting(&mut self, transmitting: bool) -> Result<(), VoiceError> {
-        self.is_transmitting = transmitting && !self.is_muted;
+        self.is_transmitting = transmitting
+            && !self.is_muted
+            && !self.is_deafened
+            && !self.loopback.is_uplink_paused();
         self.update_local_participant();
         Ok(())
+    }
+
+    fn loopback_state(&self) -> LoopbackState {
+        self.loopback.snapshot(self.is_deafened)
+    }
+
+    fn set_loopback_local(&mut self, enabled: bool) -> Result<(), VoiceError> {
+        self.loopback.set_local(enabled);
+        if enabled {
+            self.is_transmitting = false;
+            self.update_local_participant();
+        }
+        Ok(())
+    }
+
+    fn start_server_loopback(&mut self, params: ServerLoopbackParams) -> Result<(), VoiceError> {
+        self.loopback
+            .start_server(params)
+            .map_err(|err| VoiceError::Transport(err.to_string()))?;
+        self.is_transmitting = false;
+        self.update_local_participant();
+        Ok(())
+    }
+
+    fn stop_loopback(&mut self) -> Result<(), VoiceError> {
+        self.loopback.stop();
+        Ok(())
+    }
+
+    fn set_loopback_gain(&mut self, gain: f32) -> f32 {
+        self.loopback.set_gain(gain)
     }
 }
 
@@ -755,6 +834,61 @@ impl VoiceTransport for DesktopVoiceAdapter {
 
     fn sync_from_backend(&mut self) {
         self.sync_from_inner();
+    }
+
+    fn loopback_state(&self) -> LoopbackState {
+        self.inner.loopback_state()
+    }
+
+    fn set_loopback_local(&mut self, enabled: bool) -> Result<(), VoiceError> {
+        self.inner
+            .set_loopback_local(enabled)
+            .map_err(|err| VoiceError::Transport(err.to_string()))?;
+        if enabled {
+            self.is_transmitting = false;
+        }
+        self.sync_from_inner();
+        Ok(())
+    }
+
+    fn start_server_loopback(&mut self, params: ServerLoopbackParams) -> Result<(), VoiceError> {
+        self.inner
+            .start_server_loopback(params)
+            .map_err(|err| VoiceError::Transport(err.to_string()))?;
+        self.is_transmitting = false;
+        self.sync_from_inner();
+        Ok(())
+    }
+
+    fn stop_loopback(&mut self) -> Result<(), VoiceError> {
+        self.inner
+            .stop_loopback()
+            .map_err(|err| VoiceError::Transport(err.to_string()))?;
+        self.sync_from_inner();
+        Ok(())
+    }
+
+    fn set_loopback_gain(&mut self, gain: f32) -> f32 {
+        self.inner.set_loopback_gain(gain)
+    }
+
+    fn list_audio_devices(&self) -> mumbo_voice::AudioDeviceList {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner.list_audio_devices()
+    }
+
+    fn set_input_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner
+            .set_input_device(device_id)
+            .map_err(|err| VoiceError::Transport(err.to_string()))
+    }
+
+    fn set_output_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner
+            .set_output_device(device_id)
+            .map_err(|err| VoiceError::Transport(err.to_string()))
     }
 }
 

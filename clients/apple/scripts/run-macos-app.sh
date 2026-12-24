@@ -74,7 +74,7 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
   <key>CFBundleExecutable</key>
   <string>MumboApp</string>
   <key>CFBundleIdentifier</key>
-  <string>com.hotxiang.mumbo</string>
+  <string>cn.hotxiang.mumbo</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>

@@ -356,6 +356,279 @@ final class AudioTransmitControllerTests: XCTestCase {
         ])
     }
 
+    // MARK: - Generalized PTT Binding Serialization & Matching
+
+    func testPTTBindingSerializationNormalizationAndLegacyMigration() throws {
+        let keyChord = MumboPTTBinding(kind: .key, code: 9, modifiers: [.control, .shift])
+        let encodedKey = try JSONEncoder().encode(keyChord)
+        let decodedKey = try JSONDecoder().decode(MumboPTTBinding.self, from: encodedKey)
+        XCTAssertEqual(decodedKey, keyChord)
+        XCTAssertEqual(decodedKey.displayName, "⌃⇧V")
+        XCTAssertTrue(decodedKey.isValid)
+
+        let modifier = MumboPTTBinding(kind: .modifier, code: 56, modifiers: [.shift, .command])
+        XCTAssertEqual(modifier.modifiers, [], "Standalone modifier bindings must strip chord modifiers")
+        XCTAssertEqual(modifier.displayName, "Left Shift")
+        let decodedMod = try JSONDecoder().decode(MumboPTTBinding.self, from: JSONEncoder().encode(modifier))
+        XCTAssertEqual(decodedMod, modifier)
+
+        let mouse = MumboPTTBinding(kind: .mouseButton, code: 3, modifiers: [])
+        let decodedMouse = try JSONDecoder().decode(MumboPTTBinding.self, from: JSONEncoder().encode(mouse))
+        XCTAssertEqual(decodedMouse, mouse)
+        XCTAssertEqual(decodedMouse.displayName, "Mouse 4 (Back)")
+        XCTAssertTrue(decodedMouse.isValid)
+
+        // Unknown modifier bits are masked off safely
+        let dirtyJSON = Data(#"{"kind":"key","code":49,"modifiers":4294967295}"#.utf8)
+        let sanitized = try JSONDecoder().decode(MumboPTTBinding.self, from: dirtyJSON)
+        XCTAssertEqual(sanitized.modifiers, .allSupported)
+
+        // Invalid bindings
+        XCTAssertFalse(MumboPTTBinding(kind: .key, code: -1).isValid)
+        XCTAssertFalse(MumboPTTBinding(kind: .key, code: Int(UInt16.max) + 1).isValid)
+        XCTAssertFalse(MumboPTTBinding(kind: .mouseButton, code: 0).isValid)
+        XCTAssertFalse(MumboPTTBinding(kind: .mouseButton, code: 1).isValid)
+        XCTAssertFalse(MumboPTTBinding(kind: .mouseButton, code: 32).isValid)
+
+        // Legacy key code migration distinguishes modifier keys from regular keys
+        XCTAssertEqual(
+            MumboPTTBinding.fromLegacyKeyCode(MumboPTTHotkeyOption.rightCommand.rawValue),
+            MumboPTTBinding(kind: .modifier, code: MumboPTTHotkeyOption.rightCommand.rawValue)
+        )
+        XCTAssertEqual(
+            MumboPTTBinding.fromLegacyKeyCode(MumboPTTHotkeyOption.space.rawValue),
+            MumboPTTBinding(kind: .key, code: MumboPTTHotkeyOption.space.rawValue)
+        )
+    }
+
+    func testPTTBindingMatchesPressAndReleasePreventsStuckModifierChord() {
+        let chord = MumboPTTBinding(kind: .key, code: 9, modifiers: [.control, .shift])
+        XCTAssertFalse(chord.matchesPress(.keyDown(code: 9, modifiers: [.control])))
+        XCTAssertFalse(chord.matchesPress(.keyDown(code: 9, modifiers: [.control, .shift], isAutoRepeat: true)))
+        XCTAssertTrue(chord.matchesPress(.keyDown(code: 9, modifiers: [.control, .shift])))
+        XCTAssertTrue(chord.matchesPress(.keyDown(code: 9, modifiers: [.control, .shift, .option])))
+        // Release matches keyUp regardless of whether modifiers were released first
+        XCTAssertTrue(chord.matchesRelease(.keyUp(code: 9)))
+        XCTAssertFalse(chord.matchesRelease(.keyUp(code: 10)))
+
+        let mod = MumboPTTBinding(kind: .modifier, code: 58)
+        XCTAssertTrue(mod.matchesPress(.modifierChanged(code: 58, isDown: true, modifiers: [.option])))
+        XCTAssertFalse(mod.matchesPress(.modifierChanged(code: 58, isDown: false, modifiers: [])))
+        XCTAssertFalse(mod.matchesPress(.modifierChanged(code: 61, isDown: true, modifiers: [.option])))
+        XCTAssertTrue(mod.matchesRelease(.modifierChanged(code: 58, isDown: false, modifiers: [])))
+
+        let mouse = MumboPTTBinding(kind: .mouseButton, code: 4)
+        XCTAssertTrue(mouse.matchesPress(.mouseDown(button: 4, modifiers: [])))
+        XCTAssertFalse(mouse.matchesPress(.mouseDown(button: 3, modifiers: [])))
+        XCTAssertTrue(mouse.matchesRelease(.mouseUp(button: 4)))
+    }
+
+    @MainActor
+    func testPreferencesStorePTTBindingPersistenceMigrationAndSync() {
+        let suiteName = "com.mumbo.ptt.binding.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Legacy key-only migration
+        defaults.set(MumboPTTHotkeyOption.leftOption.rawValue, forKey: "mumbo.prefs.pttHotkeyCode")
+        let migrated = MumboPreferencesStore(userDefaults: defaults)
+        XCTAssertEqual(migrated.pttBinding, MumboPTTBinding(kind: .modifier, code: MumboPTTHotkeyOption.leftOption.rawValue))
+
+        // Persist generalized chord and verify legacy hotkey code stays synced
+        let chord = MumboPTTBinding(kind: .key, code: 9, modifiers: [.control, .shift])
+        migrated.pttBinding = chord
+        XCTAssertEqual(migrated.pttHotkeyCode, 9)
+        let reloadedChord = MumboPreferencesStore(userDefaults: defaults)
+        XCTAssertEqual(reloadedChord.pttBinding, chord)
+        XCTAssertEqual(reloadedChord.pttHotkeyCode, 9)
+
+        // Persist mouse side button without overwriting last keyboard code
+        let mouse = MumboPTTBinding(kind: .mouseButton, code: 4)
+        reloadedChord.pttBinding = mouse
+        XCTAssertEqual(reloadedChord.pttHotkeyCode, 9)
+        let reloadedMouse = MumboPreferencesStore(userDefaults: defaults)
+        XCTAssertEqual(reloadedMouse.pttBinding, mouse)
+        XCTAssertEqual(reloadedMouse.pttHotkeyCode, 9)
+
+        // Invalid binding normalizes back to default Space
+        reloadedMouse.pttBinding = MumboPTTBinding(kind: .mouseButton, code: 0)
+        XCTAssertEqual(reloadedMouse.pttBinding, .defaultSpace)
+
+        // Corrupt JSON falls back gracefully to legacy hotkey code
+        defaults.set(Data("{invalid".utf8), forKey: "mumbo.prefs.pttBinding.v1")
+        defaults.set(MumboPTTHotkeyOption.tab.rawValue, forKey: "mumbo.prefs.pttHotkeyCode")
+        let recovered = MumboPreferencesStore(userDefaults: defaults)
+        XCTAssertEqual(recovered.pttBinding, MumboPTTBinding(kind: .key, code: MumboPTTHotkeyOption.tab.rawValue))
+    }
+
+    // MARK: - Stuck-Key Failsafe & Generalized Conflict Validator
+
+    func testStuckKeyFailsafeReleasesAllTriggersForEveryReason() {
+        for reason in MumboPTTStuckKeyReason.allCases {
+            var ptt = MumboPTTState(
+                transmitMode: .ptt,
+                isMuted: true,
+                isDeafened: false,
+                isConnected: true
+            )
+            ptt.pressTrigger(.hotkey)
+            ptt.pressTrigger(.floatingButton)
+            XCTAssertTrue(ptt.shouldTransmit, "Setup failed for \(reason)")
+
+            ptt.triggerStuckKeyFailsafe(reason: reason)
+            XCTAssertFalse(ptt.shouldTransmit, "PTT should stop for \(reason)")
+            XCTAssertTrue(ptt.activeTriggers.isEmpty, "Triggers should clear for \(reason)")
+            XCTAssertTrue(ptt.isMuted, "PTT should mute for \(reason)")
+            XCTAssertEqual(ptt.isConnected, reason != .disconnected)
+        }
+
+        // VAD manual mute state is preserved for non-disconnect failsafes
+        var vad = MumboPTTState(
+            transmitMode: .vad,
+            isMuted: false,
+            isDeafened: false,
+            isConnected: true
+        )
+        vad.triggerStuckKeyFailsafe(reason: .tapTimeout)
+        XCTAssertTrue(vad.shouldTransmit)
+        vad.triggerStuckKeyFailsafe(reason: .systemSleep)
+        XCTAssertTrue(vad.shouldTransmit)
+    }
+
+    func testGeneralizedHotkeyValidatorFlagsDuplicatesInvalidAndReservedShortcuts() {
+        let valid: [MumboHotkeyAction: MumboPTTBinding] = [
+            .pushToTalk: MumboPTTBinding(kind: .mouseButton, code: 3),
+            .toggleMute: MumboPTTBinding(kind: .key, code: 9, modifiers: [.control, .shift]),
+            .toggleDeafen: MumboPTTBinding(kind: .modifier, code: 61)
+        ]
+        XCTAssertTrue(MumboHotkeyConflictValidator.validateBindings(valid).isEmpty)
+
+        // Primary mouse button rejected by default
+        let primaryMouse = MumboHotkeyConflictValidator.validatePTTBinding(
+            MumboPTTBinding(kind: .mouseButton, code: 0)
+        )
+        XCTAssertEqual(primaryMouse, [
+            .invalidBinding(action: .pushToTalk, binding: MumboPTTBinding(kind: .mouseButton, code: 0))
+        ])
+
+        // Reserved system shortcut (⌘Q)
+        let cmdQ = MumboPTTBinding(kind: .key, code: 12, modifiers: [.command])
+        let reserved = MumboHotkeyConflictValidator.validatePTTBinding(cmdQ)
+        XCTAssertEqual(reserved.count, 1)
+        if case let .reservedSystemBinding(action, binding, _) = reserved[0] {
+            XCTAssertEqual(action, .pushToTalk)
+            XCTAssertEqual(binding, cmdQ)
+        } else {
+            XCTFail("Expected reservedSystemBinding, got \(reserved)")
+        }
+
+        // Duplicate binding across actions
+        let shared = MumboPTTBinding(kind: .mouseButton, code: 4)
+        let duplicates = MumboHotkeyConflictValidator.validateBindings([
+            .pushToTalk: shared,
+            .toggleMute: shared
+        ])
+        XCTAssertEqual(duplicates, [
+            .duplicateBinding(binding: shared, actions: [.pushToTalk, .toggleMute])
+        ])
+    }
+
+    // MARK: - Key Recorder State Machine & Event Router
+
+    func testKeyRecorderStateMachineHandlesKeysModifiersMouseCancelAndConflicts() {
+        var recorder = MumboPTTKeyRecorderState()
+        XCTAssertEqual(recorder.phase, .idle)
+
+        // Events while idle are ignored
+        XCTAssertNil(recorder.handleEvent(.keyDown(code: 9, modifiers: [])))
+
+        // Record regular key chord (⌃⇧V)
+        recorder.startRecording()
+        XCTAssertEqual(recorder.phase, .recording)
+        XCTAssertNil(recorder.handleEvent(.keyDown(code: 9, modifiers: [], isAutoRepeat: true)))
+        XCTAssertEqual(recorder.phase, .recording)
+        let chord = recorder.handleEvent(.keyDown(code: 9, modifiers: [.control, .shift]))
+        XCTAssertEqual(chord, MumboPTTBinding(kind: .key, code: 9, modifiers: [.control, .shift]))
+        XCTAssertEqual(recorder.phase, .idle)
+
+        // Record standalone modifier tap (Left Shift)
+        recorder.startRecording()
+        XCTAssertNil(recorder.handleEvent(.modifierChanged(code: 56, isDown: true, modifiers: [.shift])))
+        XCTAssertEqual(recorder.pendingModifierCode, 56)
+        let mod = recorder.handleEvent(.modifierChanged(code: 56, isDown: false, modifiers: []))
+        XCTAssertEqual(mod, MumboPTTBinding(kind: .modifier, code: 56))
+        XCTAssertEqual(recorder.phase, .idle)
+
+        // Modifier held + key pressed commits chord, not standalone modifier
+        recorder.startRecording()
+        XCTAssertNil(recorder.handleEvent(.modifierChanged(code: 59, isDown: true, modifiers: [.control])))
+        let modChord = recorder.handleEvent(.keyDown(code: 49, modifiers: [.control]))
+        XCTAssertEqual(modChord, MumboPTTBinding(kind: .key, code: 49, modifiers: [.control]))
+        XCTAssertEqual(recorder.phase, .idle)
+
+        // Mouse side button commits cleanly; primary mouse button stays recording with error
+        recorder.startRecording()
+        XCTAssertNil(recorder.handleEvent(.mouseDown(button: 0, modifiers: [])))
+        XCTAssertEqual(recorder.phase, .recording)
+        XCTAssertNotNil(recorder.lastError)
+        let mouse = recorder.handleEvent(.mouseDown(button: 3, modifiers: []))
+        XCTAssertEqual(mouse, MumboPTTBinding(kind: .mouseButton, code: 3))
+        XCTAssertNil(recorder.lastError)
+        XCTAssertEqual(recorder.phase, .idle)
+
+        // Reserved system shortcut rejected and stays in recording phase
+        recorder.startRecording()
+        XCTAssertNil(recorder.handleEvent(.keyDown(code: 12, modifiers: [.command])))
+        XCTAssertEqual(recorder.phase, .recording)
+        XCTAssertEqual(recorder.lastValidationConflicts.count, 1)
+
+        // Duplicate binding against existing action rejected
+        let existing: [MumboHotkeyAction: MumboPTTBinding] = [
+            .toggleMute: MumboPTTBinding(kind: .mouseButton, code: 4)
+        ]
+        XCTAssertNil(recorder.handleEvent(.mouseDown(button: 4, modifiers: []), existingBindings: existing))
+        XCTAssertEqual(recorder.phase, .recording)
+
+        // Escape cancels recording
+        XCTAssertNil(recorder.handleEvent(.keyDown(code: MumboPTTKeyRecorderState.escapeKeyCode, modifiers: [])))
+        XCTAssertEqual(recorder.phase, .idle)
+    }
+
+    func testEventRouterHandlesFocusSuppressionAlwaysReleaseAndForceRelease() {
+        var router = MumboPTTEventRouter(
+            binding: MumboPTTBinding(kind: .key, code: 49),
+            isEnabled: true
+        )
+
+        // Regular key suppressed while text input is focused
+        XCTAssertNil(router.handleEvent(.keyDown(code: 49, modifiers: []), isTextInputFocused: true))
+        XCTAssertFalse(router.isPressed)
+
+        // Normal press & auto-repeat ignored
+        XCTAssertEqual(router.handleEvent(.keyDown(code: 49, modifiers: [])), true)
+        XCTAssertTrue(router.isPressed)
+        XCTAssertNil(router.handleEvent(.keyDown(code: 49, modifiers: [], isAutoRepeat: true)))
+
+        // Release always fires even if text input became focused or disabled mid-hold
+        router.isEnabled = false
+        XCTAssertEqual(router.handleEvent(.keyUp(code: 49), isTextInputFocused: true), false)
+        XCTAssertFalse(router.isPressed)
+
+        // Force release emits true only when currently pressed
+        router.isEnabled = true
+        XCTAssertFalse(router.forceRelease(reason: .tapTimeout))
+        XCTAssertEqual(router.handleEvent(.keyDown(code: 49, modifiers: [])), true)
+        XCTAssertTrue(router.forceRelease(reason: .systemSleep))
+        XCTAssertEqual(router.lastFailsafeReason, .systemSleep)
+        XCTAssertFalse(router.isPressed)
+        XCTAssertFalse(router.forceRelease(reason: .systemSleep))
+
+        // Mouse side buttons still trigger even when text input is focused
+        router.binding = MumboPTTBinding(kind: .mouseButton, code: 3)
+        XCTAssertEqual(router.handleEvent(.mouseDown(button: 3, modifiers: []), isTextInputFocused: true), true)
+        XCTAssertEqual(router.handleEvent(.mouseUp(button: 3), isTextInputFocused: true), false)
+    }
+
     // MARK: - Continuous Mode, Silence Hold & 0–200% Soft-Limiter
 
     func testPTTStateContinuousModeSafetyInvariants() {

@@ -135,6 +135,49 @@ public struct AudioSettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+
+                    LabeledContent("Sample Rate") {
+                        Text("\(MumboPreferencesStore.lockedSampleRateHz / 1000) kHz (locked)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section("Output") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Output Volume")
+                            Spacer()
+                            Text("\(Int((preferences.globalOutputVolume * 100).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(
+                                    MumboPreferencesStore.isGlobalOutputVolumeAtUnityDetent(preferences.globalOutputVolume)
+                                        ? Color.accentColor
+                                        : .secondary
+                                )
+                            if !MumboPreferencesStore.isGlobalOutputVolumeAtUnityDetent(preferences.globalOutputVolume) {
+                                Button("Reset") {
+                                    preferences.globalOutputVolume = MumboPreferencesStore.globalOutputVolumeDefault
+                                }
+                                .font(.caption)
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                        Slider(
+                            value: $preferences.globalOutputVolume,
+                            in: MumboPreferencesStore.globalOutputVolumeRange
+                        )
+                        Text("Snaps automatically to 100% (±2.5% detent).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    #if os(iOS)
+                    Toggle("Speakerphone", isOn: $preferences.speakerOutputPreferred)
+                    Text("Prefers the built-in speaker over the earpiece receiver when no external route is active.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    #endif
                 }
 
                 Section("Transmit Mode") {

@@ -26,7 +26,10 @@ const (
 	// DefaultMaxInMemoryEntries caps retained entries in RAM while JSONL stores
 	// continue appending durably on disk.
 	DefaultMaxInMemoryEntries = 10000
-	maxJSONLLineBytes         = 1 << 20 // 1 MiB
+	// ActionAdminUserBioReset is the audit action recorded when a moderator/admin
+	// resets a target user's bio via DELETE /api/v1/admin/users/{id}/bio.
+	ActionAdminUserBioReset = "admin.user.bio.reset"
+	maxJSONLLineBytes       = 1 << 20 // 1 MiB
 )
 
 // ErrInvalidCursor is returned when a Query cursor cannot be resolved.
@@ -70,6 +73,41 @@ type Store interface {
 	Append(ctx context.Context, entry Entry) (Entry, error)
 	Query(ctx context.Context, q Query) (Page, error)
 	Close() error
+}
+
+// AdminBioResetRecord captures redacted fields for an admin target bio reset
+// audit event. Raw bio content is intentionally never accepted or logged.
+type AdminBioResetRecord struct {
+	Actor            string
+	Role             string
+	TargetUserID     string
+	Reason           string
+	ClientIP         string
+	HadBio           bool
+	PreviousBioBytes int
+}
+
+// RecordAdminBioReset appends a redacted audit entry for DELETE /api/v1/admin/users/{id}/bio.
+// It records only non-sensitive metadata (never raw bio text or credentials).
+func RecordAdminBioReset(ctx context.Context, store Store, rec AdminBioResetRecord) (Entry, error) {
+	if store == nil {
+		return Entry{}, nil
+	}
+	return store.Append(ctx, Entry{
+		Actor:    rec.Actor,
+		Role:     rec.Role,
+		Action:   ActionAdminUserBioReset,
+		Target:   rec.TargetUserID,
+		Reason:   rec.Reason,
+		ClientIP: rec.ClientIP,
+		Outcome:  "success",
+		Metadata: map[string]any{
+			"target_user_id":     rec.TargetUserID,
+			"had_bio":            rec.HadBio,
+			"previous_bio_bytes": rec.PreviousBioBytes,
+			"bio_redacted":       true,
+		},
+	})
 }
 
 // MemoryStore is a thread-safe bounded in-memory audit store.

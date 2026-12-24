@@ -19,6 +19,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/mcp"
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
+	"github.com/HOTXIANG/mumbo/server/internal/profile"
 )
 
 const maxWebhookFailures = 32
@@ -125,6 +126,13 @@ func NewAdminHandlerWithOptions(
 	if s.acl == nil {
 		s.acl = acl.NewMemoryStore()
 	}
+	s.initAuthService()
+	if s.profiles == nil {
+		s.profiles = profile.NewMemoryProfileStore()
+	}
+	if s.avatars == nil {
+		s.avatars = profile.NewMemoryAvatarStorage(s.effectiveAvatarMaxBytes())
+	}
 	if s.startedAt.IsZero() {
 		s.startedAt = time.Now().UTC()
 	}
@@ -135,6 +143,7 @@ func NewAdminHandlerWithOptions(
 	s.registerAdminRoutes(mux)
 	s.registerAdminPolicyRoutes(mux)
 	s.registerAdminACLRoutes(mux)
+	s.registerAdminInviteRoutes(mux)
 	if ui := s.resolvedAdminUIHandler(); ui != nil {
 		mux.Handle("/", ui)
 	}

@@ -4,6 +4,7 @@ import MumboUI
 import SwiftUI
 #if os(macOS)
 import AppKit
+import Combine
 #elseif os(iOS)
 import UIKit
 #endif
@@ -11,6 +12,9 @@ import UIKit
 @main
 struct MumboApp: App {
     @Environment(\.scenePhase) private var scenePhase
+    #if os(macOS)
+    @NSApplicationDelegateAdaptor(MumboMacAppDelegate.self) private var appDelegate
+    #endif
     @StateObject private var store: MumboSessionStore = {
         let transport = LiveKitVoiceTransport()
         return MumboSessionStore(
@@ -30,6 +34,7 @@ struct MumboApp: App {
     init() {
         #if os(macOS)
         NSApplication.shared.setActivationPolicy(.regular)
+        NSWindow.allowsAutomaticWindowTabbing = MumboWindowClosePolicy.allowsAutomaticWindowTabbing
         #endif
     }
 
@@ -42,11 +47,18 @@ struct MumboApp: App {
                 }
                 #if os(macOS)
                 .frame(minWidth: 480, minHeight: 400)
+                .background(
+                    MumboMacWindowAccessor { window in
+                        appDelegate.attachMainWindow(window)
+                    }
+                )
                 .onAppear {
+                    appDelegate.bind(store: store)
                     NSApplication.shared.activate(ignoringOtherApps: true)
                     bootstrapAudioRackIfNeeded()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    appDelegate.markTerminating()
                     rackManager.recordLifecycleState(.terminating)
                     Task { @MainActor in
                         await store.handleApplicationWillTerminate()
@@ -96,6 +108,41 @@ struct MumboApp: App {
         }
         #if os(macOS)
         .defaultSize(width: 1_100, height: 820)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("Show Mumbo") {
+                    appDelegate.reopenMainWindow()
+                }
+                .keyboardShortcut("0", modifiers: .command)
+            }
+            CommandMenu("Voice") {
+                Button(store.isMuted ? "Unmute" : "Mute") {
+                    Task { await store.toggleMute() }
+                }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+                .disabled(!store.isConnectedToServer || store.isServerMuted || store.isServerDeafened)
+
+                Button(store.isDeafened ? "Undeafen" : "Deafen") {
+                    Task { await store.toggleDeafen() }
+                }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
+                .disabled(!store.isConnectedToServer || store.isServerDeafened)
+
+                Divider()
+
+                Button("Leave Voice Channel") {
+                    Task { await store.leaveChannel() }
+                }
+                .keyboardShortcut("l", modifiers: [.command, .shift])
+                .disabled(!store.isVoiceActive)
+
+                Button("Disconnect from Server") {
+                    Task { await store.disconnectFromServer() }
+                }
+                .keyboardShortcut("k", modifiers: [.command, .shift])
+                .disabled(!store.isConnectedToServer)
+            }
+        }
         #endif
         #if os(macOS)
         Settings {
@@ -128,6 +175,9 @@ struct MumboApp: App {
         }
         rackManager.onSyncSendRoutes = { routes in
             LiveKitAudioRackBridge.shared.syncRoutes(routes)
+        }
+        rackManager.onSyncSidechainDucking = { config in
+            LiveKitAudioRackBridge.shared.syncDuckingConfig(config)
         }
         rackManager.onSafeModeChanged = { enabled in
             LiveKitAudioRackBridge.shared.isSafeModeEnabled = enabled
@@ -178,6 +228,314 @@ struct MumboApp: App {
     }
     #endif
 }
+
+#if os(macOS)
+@MainActor
+private final class MumboMainWindowDelegateProxy: NSObject, NSWindowDelegate {
+    weak var forwardedDelegate: (any NSWindowDelegate)?
+    private let shouldHideOnClose: () -> Bool
+
+    init(
+        forwardedDelegate: (any NSWindowDelegate)?,
+        shouldHideOnClose: @escaping () -> Bool
+    ) {
+        self.forwardedDelegate = forwardedDelegate
+        self.shouldHideOnClose = shouldHideOnClose
+        super.init()
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if shouldHideOnClose() {
+            sender.orderOut(nil)
+            return false
+        }
+        return forwardedDelegate?.windowShouldClose?(sender) ?? true
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        forwardedDelegate?.windowWillClose?(notification)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        forwardedDelegate?.windowDidBecomeKey?(notification)
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        forwardedDelegate?.windowDidResignKey?(notification)
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        forwardedDelegate?.windowDidResize?(notification)
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        forwardedDelegate?.windowDidMove?(notification)
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        forwardedDelegate?.windowDidMiniaturize?(notification)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        forwardedDelegate?.windowDidDeminiaturize?(notification)
+    }
+}
+
+@MainActor
+private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
+    private weak var boundStore: MumboSessionStore?
+    private weak var mainWindow: NSWindow?
+    private var windowDelegateProxy: MumboMainWindowDelegateProxy?
+    private var statusItem: NSStatusItem?
+    private var cancellables: Set<AnyCancellable> = []
+    private var lastSnapshot: MumboTrayMenuSnapshot?
+    private var isTerminating: Bool = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSWindow.allowsAutomaticWindowTabbing = MumboWindowClosePolicy.allowsAutomaticWindowTabbing
+        ensureStatusItem()
+        refreshStatusItem()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        MumboWindowClosePolicy.shouldTerminateAfterLastWindowClosed
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        !reopenMainWindow()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        isTerminating = true
+        cancellables.removeAll()
+        if let statusItem {
+            NSStatusBar.system.removeStatusItem(statusItem)
+            self.statusItem = nil
+        }
+    }
+
+    func markTerminating() {
+        isTerminating = true
+    }
+
+    func bind(store: MumboSessionStore) {
+        guard boundStore !== store else {
+            refreshStatusItem()
+            return
+        }
+        boundStore = store
+        cancellables.removeAll()
+        ensureStatusItem()
+        store.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshStatusItem()
+            }
+            .store(in: &cancellables)
+        refreshStatusItem()
+    }
+
+    func attachMainWindow(_ window: NSWindow) {
+        mainWindow = window
+        window.tabbingMode = .disallowed
+        window.setFrameAutosaveName(MumboWindowClosePolicy.mainWindowFrameAutosaveName)
+        if !(window.delegate is MumboMainWindowDelegateProxy) {
+            let proxy = MumboMainWindowDelegateProxy(forwardedDelegate: window.delegate) { [weak self] in
+                guard let self else { return false }
+                let action = MumboWindowClosePolicy.actionForMainWindowClose(
+                    isConnectedToServer: self.boundStore?.isConnectedToServer ?? false,
+                    isVoiceConnected: self.boundStore?.isVoiceActive ?? false,
+                    isTerminating: self.isTerminating
+                )
+                return action == .hideToTray
+            }
+            windowDelegateProxy = proxy
+            window.delegate = proxy
+        }
+    }
+
+    @discardableResult
+    func reopenMainWindow() -> Bool {
+        let targetWindow = mainWindow ?? NSApp.windows.first(where: { $0.canBecomeMain })
+        guard let window = targetWindow else {
+            NSApp.activate(ignoringOtherApps: true)
+            NotificationCenter.default.post(name: .mumboFocusMainWindow, object: nil)
+            return false
+        }
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        NotificationCenter.default.post(name: .mumboFocusMainWindow, object: nil)
+        return true
+    }
+
+    private func ensureStatusItem() {
+        guard statusItem == nil else { return }
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    }
+
+    private func refreshStatusItem() {
+        ensureStatusItem()
+        guard let statusItem else { return }
+        let input = boundStore?.trayInput ?? MumboTrayInput()
+        let snapshot = MumboTrayStatusReducer.buildMenu(from: input)
+        guard snapshot != lastSnapshot else { return }
+        lastSnapshot = snapshot
+
+        if let button = statusItem.button {
+            applyIcon(for: snapshot.iconState, tooltip: snapshot.statusLine, to: button)
+        }
+        statusItem.menu = buildNSMenu(from: snapshot)
+    }
+
+    private func applyIcon(
+        for state: MumboTrayIconState,
+        tooltip: String,
+        to button: NSStatusBarButton
+    ) {
+        let tintColor: NSColor
+        switch state.color {
+        case .red:
+            tintColor = .systemRed
+        case .orange:
+            tintColor = .systemOrange
+        case .green:
+            tintColor = .systemGreen
+        case .gray:
+            tintColor = .systemGray
+        case .translucent:
+            tintColor = .secondaryLabelColor.withAlphaComponent(0.45)
+        }
+
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [tintColor]))
+        if let image = NSImage(
+            systemSymbolName: state.symbolName,
+            accessibilityDescription: state.accessibilityLabel
+        )?.withSymbolConfiguration(symbolConfig) {
+            image.isTemplate = false
+            button.image = image
+        }
+        button.alphaValue = state.isTranslucent ? 0.5 : 1.0
+        button.toolTip = tooltip
+    }
+
+    private func buildNSMenu(from snapshot: MumboTrayMenuSnapshot) -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let header = NSMenuItem(title: snapshot.statusLine, action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        menu.addItem(.separator())
+
+        var previousWasConnectedOnly = false
+        for (index, item) in snapshot.items.enumerated() {
+            if index > 0 {
+                if item.isConnectedOnly && !previousWasConnectedOnly {
+                    menu.addItem(.separator())
+                } else if !item.isConnectedOnly && previousWasConnectedOnly {
+                    menu.addItem(.separator())
+                } else if item.action == .quit {
+                    menu.addItem(.separator())
+                }
+            }
+
+            let menuItem = NSMenuItem(
+                title: item.title,
+                action: #selector(handleTrayMenuItem(_:)),
+                keyEquivalent: keyEquivalent(for: item.action)
+            )
+            menuItem.target = self
+            menuItem.representedObject = item.action.rawValue
+            menuItem.isEnabled = item.isEnabled
+            menuItem.state = item.isChecked ? .on : .off
+            if item.action == .toggleMute || item.action == .toggleDeafen {
+                menuItem.keyEquivalentModifierMask = [.command, .shift]
+            } else if item.action == .quit {
+                menuItem.keyEquivalentModifierMask = [.command]
+            }
+            menu.addItem(menuItem)
+            previousWasConnectedOnly = item.isConnectedOnly
+        }
+
+        return menu
+    }
+
+    private func keyEquivalent(for action: MumboTrayMenuAction) -> String {
+        switch action {
+        case .toggleMute: return "m"
+        case .toggleDeafen: return "d"
+        case .quit: return "q"
+        default: return ""
+        }
+    }
+
+    @objc
+    private func handleTrayMenuItem(_ sender: NSMenuItem) {
+        guard let rawAction = sender.representedObject as? String,
+              let action = MumboTrayMenuAction(rawValue: rawAction) else {
+            return
+        }
+        switch action {
+        case .openMainWindow:
+            reopenMainWindow()
+        case .toggleMute:
+            Task { @MainActor [weak self] in
+                await self?.boundStore?.toggleMute()
+            }
+        case .toggleDeafen:
+            Task { @MainActor [weak self] in
+                await self?.boundStore?.toggleDeafen()
+            }
+        case .leaveChannel:
+            Task { @MainActor [weak self] in
+                await self?.boundStore?.leaveChannel()
+            }
+        case .disconnectFromServer:
+            Task { @MainActor [weak self] in
+                await self?.boundStore?.disconnectFromServer()
+            }
+        case .openPreferences:
+            reopenMainWindow()
+            NotificationCenter.default.post(name: .mumboOpenPreferences, object: nil)
+        case .quit:
+            isTerminating = true
+            NSApp.terminate(nil)
+        }
+    }
+}
+
+private struct MumboMacWindowAccessor: NSViewRepresentable {
+    let onWindowResolved: (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> WindowObserverNSView {
+        let view = WindowObserverNSView()
+        view.onWindowResolved = onWindowResolved
+        return view
+    }
+
+    func updateNSView(_ nsView: WindowObserverNSView, context: Context) {
+        nsView.onWindowResolved = onWindowResolved
+        if let window = nsView.window {
+            onWindowResolved(window)
+        }
+    }
+
+    final class WindowObserverNSView: NSView {
+        var onWindowResolved: ((NSWindow) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window {
+                onWindowResolved?(window)
+            }
+        }
+    }
+}
+#endif
 
 #if DEBUG
 @MainActor

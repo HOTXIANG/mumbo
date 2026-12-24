@@ -227,6 +227,10 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var participantVolumes: [String: Double] = [:]
     @Published public private(set) var locallyMutedParticipantIDs: Set<String> = []
     @Published public private(set) var participantSocialPreferences: [String: ParticipantSocialPreference] = [:]
+    @Published public private(set) var pinnedChannelIDs: Set<String> = []
+    @Published public private(set) var hiddenChannelIDs: Set<String> = []
+    @Published public private(set) var showHiddenChannels: Bool = false
+    @Published public private(set) var pendingPasswordPrompt: PendingChannelPasswordPrompt?
     @Published public private(set) var chatMessagesByChannel: [String: [MumboChatMessage]] = [:]
     @Published public private(set) var textStreamEventsByChannel: [String: [MumboTextMessage]] = [:]
     @Published public private(set) var byteStreamsByChannel: [String: [MumboByteStreamMessage]] = [:]
@@ -383,6 +387,12 @@ public final class MumboSessionStore: ObservableObject {
         return key.isEmpty ? nil : key
     }
 
+    public var currentChannelPrefsServerKey: String? {
+        guard let activeBookmark else { return nil }
+        let key = MumboServerURLNormalizer.channelPrefsServerKey(baseURLString: activeBookmark.baseURLString)
+        return key.isEmpty ? nil : key
+    }
+
     // MARK: - Initialization
 
     public init(
@@ -427,6 +437,12 @@ public final class MumboSessionStore: ObservableObject {
         self.voiceTransport.onRecordingStateChange = { [weak self] recording in
             guard let self else { return }
             self.isRecording = recording
+        }
+        self.voiceTransport.onAudioRouteFallback = { [weak self] message in
+            self?.showToast(message, type: .info, cooldownKey: "audio-route-fallback")
+        }
+        self.voiceTransport.onAudioHealthWarning = { [weak self] message in
+            self?.showToast(message, type: .info, cooldownKey: "audio-health-warning")
         }
         self.voiceTransport.onE2EEStateChange = { [weak self] _ in
             self?.syncE2EEFromTransport(clearErrorOnActive: true)
@@ -477,6 +493,10 @@ public final class MumboSessionStore: ObservableObject {
                 await self.replayParticipantAudioToTransport()
             }
         }
+        if let activeBookmark {
+            loadPersistedChannelDisplayPreferences(forServerURL: activeBookmark.baseURLString)
+        }
+        showHiddenChannels = preferences.showHiddenChannels
     }
 
     private func observePreferences() {
@@ -495,6 +515,24 @@ public final class MumboSessionStore: ObservableObject {
                 let updated = allByServer[serverKey] ?? [:]
                 if self.participantSocialPreferences != updated {
                     self.participantSocialPreferences = updated
+                }
+            }
+            .store(in: &preferencesCancellables)
+        preferences.$globalOutputVolume
+            .sink { [weak self] volume in
+                self?.voiceTransport.setGlobalOutputVolume(volume)
+            }
+            .store(in: &preferencesCancellables)
+        preferences.$speakerOutputPreferred
+            .sink { [weak self] preferred in
+                self?.voiceTransport.setSpeakerOutputPreferred(preferred)
+            }
+            .store(in: &preferencesCancellables)
+
+        preferences.$showHiddenChannels
+            .sink { [weak self] show in
+                if self?.showHiddenChannels != show {
+                    self?.showHiddenChannels = show
                 }
             }
             .store(in: &preferencesCancellables)
@@ -546,6 +584,8 @@ public final class MumboSessionStore: ObservableObject {
                 duckFactor: preferences.prioritySpeakerDuckFactor
             )
         )
+        voiceTransport.setGlobalOutputVolume(preferences.globalOutputVolume)
+        voiceTransport.setSpeakerOutputPreferred(preferences.speakerOutputPreferred)
     }
 
     private func syncPrioritySpeakerOverridesToTransport() {
@@ -676,6 +716,101 @@ public final class MumboSessionStore: ObservableObject {
             participantsByChannel: participantsByChannel,
             query: channelFilterText
         )
+    }
+
+    public var orderedChannelSections: OrderedChannelSections {
+        MumboChannelNode.orderWithPinAndHide(
+            channels: channels,
+            pinnedIDs: pinnedChannelIDs,
+            hiddenIDs: hiddenChannelIDs,
+            showHidden: showHiddenChannels
+        )
+    }
+
+    public var filteredOrderedChannelSections: OrderedChannelSections {
+        let sections = orderedChannelSections
+        let trimmed = channelFilterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return sections }
+        let grouped = participantsByChannel
+        let filteredPinned = sections.pinned.filter { channel in
+            if channel.name.localizedCaseInsensitiveContains(trimmed)
+                || channel.description.localizedCaseInsensitiveContains(trimmed) {
+                return true
+            }
+            return (grouped[channel.id] ?? []).contains { participant in
+                participant.displayName.localizedCaseInsensitiveContains(trimmed)
+                    || participant.id.localizedCaseInsensitiveContains(trimmed)
+            }
+        }
+        let filteredTree = MumboChannelNode.filter(
+            sections.tree,
+            participantsByChannel: grouped,
+            query: trimmed
+        )
+        return OrderedChannelSections(pinned: filteredPinned, tree: filteredTree)
+    }
+
+    public var hiddenChannelCount: Int {
+        let visibleIDs = Set(channels.map(\.id))
+        return hiddenChannelIDs.intersection(visibleIDs).count
+    }
+
+    public func isChannelPinned(_ channelID: String) -> Bool {
+        pinnedChannelIDs.contains(channelID)
+    }
+
+    public func isChannelHidden(_ channelID: String) -> Bool {
+        hiddenChannelIDs.contains(channelID)
+    }
+
+    public func setChannelPinned(_ channelID: String, pinned: Bool) {
+        if let activeBookmark {
+            preferences.setChannelPinned(serverURL: activeBookmark.baseURLString, channelID: channelID, pinned: pinned)
+            loadPersistedChannelDisplayPreferences(forServerURL: activeBookmark.baseURLString)
+            return
+        }
+        if pinned {
+            pinnedChannelIDs.insert(channelID)
+            hiddenChannelIDs.remove(channelID)
+        } else {
+            pinnedChannelIDs.remove(channelID)
+        }
+    }
+
+    public func togglePinChannel(_ channelID: String) {
+        setChannelPinned(channelID, pinned: !pinnedChannelIDs.contains(channelID))
+    }
+
+    public func setChannelHidden(_ channelID: String, hidden: Bool) {
+        let rootID = serverInfo?.rootChannelID ?? "root"
+        if hidden && channelID == rootID {
+            showToast("The root channel cannot be hidden.", type: .error)
+            return
+        }
+        if let activeBookmark {
+            preferences.setChannelHidden(serverURL: activeBookmark.baseURLString, channelID: channelID, hidden: hidden)
+            loadPersistedChannelDisplayPreferences(forServerURL: activeBookmark.baseURLString)
+            return
+        }
+        if hidden {
+            hiddenChannelIDs.insert(channelID)
+            pinnedChannelIDs.remove(channelID)
+        } else {
+            hiddenChannelIDs.remove(channelID)
+        }
+    }
+
+    public func toggleHideChannel(_ channelID: String) {
+        setChannelHidden(channelID, hidden: !hiddenChannelIDs.contains(channelID))
+    }
+
+    public func setShowHiddenChannels(_ show: Bool) {
+        showHiddenChannels = show
+        preferences.showHiddenChannels = show
+    }
+
+    public func toggleShowHiddenChannels() {
+        setShowHiddenChannels(!showHiddenChannels)
     }
 
     public func activeChannel() -> MumboChannel? {
@@ -1031,6 +1166,8 @@ public final class MumboSessionStore: ObservableObject {
             channelFilterText = ""
             loadPersistedParticipantSocialPreferences(forServerKey: nextServerKey)
             loadPersistedParticipantAudio(forServerKey: nextServerKey)
+            loadPersistedChannelDisplayPreferences(forServerURL: normalizedBookmark.baseURLString)
+            showHiddenChannels = preferences.showHiddenChannels
             syncDuckingConfigToTransport()
             syncPrioritySpeakerOverridesToTransport()
             recordRecentServer(from: normalizedBookmark, serverName: info.name)
@@ -1039,7 +1176,7 @@ public final class MumboSessionStore: ObservableObject {
 
             if autoJoinRoot,
                let rootChannel = fetchedChannels.first(where: { $0.id == info.rootChannelID }) ?? fetchedChannels.first {
-                await joinChannel(rootChannel)
+                await joinChannel(rootChannel, isUserInitiated: false)
             } else {
                 showToast("Connected to \(info.name)", type: .success)
             }
@@ -1125,6 +1262,9 @@ public final class MumboSessionStore: ObservableObject {
         participantVolumes = [:]
         locallyMutedParticipantIDs = []
         participantSocialPreferences = [:]
+        pinnedChannelIDs = []
+        hiddenChannelIDs = []
+        pendingPasswordPrompt = nil
         channelMediaACL = .audioOnly
         isScreenShareEnabled = false
         isCameraEnabled = false
@@ -1138,6 +1278,12 @@ public final class MumboSessionStore: ObservableObject {
 
     private func loadPersistedParticipantSocialPreferences(forServerKey serverKey: String) {
         participantSocialPreferences = preferences.participantSocialPreferences(forServerKey: serverKey)
+    }
+
+    private func loadPersistedChannelDisplayPreferences(forServerURL baseURLString: String) {
+        let saved = preferences.channelDisplayPreferences(forServerURL: baseURLString)
+        pinnedChannelIDs = Set(saved.pinnedChannelIDs)
+        hiddenChannelIDs = Set(saved.hiddenChannelIDs)
     }
 
     private func loadPersistedParticipantAudio(forServerKey serverKey: String) {
@@ -1176,10 +1322,54 @@ public final class MumboSessionStore: ObservableObject {
 
     // MARK: - Voice Channel Actions
 
-    public func joinChannel(_ channel: MumboChannel) async {
+    public static func isPasswordChallengeError(
+        statusCode: Int,
+        code: String,
+        channel: MumboChannel
+    ) -> Bool {
+        if statusCode == 403 {
+            return code == "channel_password_required" || code == "invalid_channel_password"
+        }
+        if statusCode == 401 {
+            return channel.isPasswordProtected
+                || code == "channel_password_required"
+                || code == "invalid_channel_password"
+                || code.localizedCaseInsensitiveContains("password")
+        }
+        return false
+    }
+
+    public func joinChannel(
+        _ channel: MumboChannel,
+        password: String? = nil,
+        isUserInitiated: Bool = true
+    ) async {
+        await performJoinChannel(channel, password: password, isUserInitiated: isUserInitiated)
+    }
+
+    @discardableResult
+    public func submitPendingChannelPassword(_ password: String) async -> Bool {
+        guard let prompt = pendingPasswordPrompt else { return false }
+        return await performJoinChannel(
+            prompt.channel,
+            password: password,
+            isUserInitiated: true
+        )
+    }
+
+    public func cancelPendingChannelPassword() {
+        pendingPasswordPrompt = nil
+    }
+
+    @discardableResult
+    private func performJoinChannel(
+        _ channel: MumboChannel,
+        password: String?,
+        isUserInitiated: Bool
+    ) async -> Bool {
         guard let apiClient, let activeBookmark else {
             showToast("Not connected to a Mumbo server.", type: .error)
-            return
+            return false
         }
 
         let previousLoading = isLoading
@@ -1187,11 +1377,13 @@ public final class MumboSessionStore: ObservableObject {
         defer { isLoading = previousLoading }
 
         do {
+            let trimmedPassword: String? = (password?.isEmpty == false) ? password : nil
             let tokenResponse = try await apiClient.requestJoinToken(
                 channelID: channel.id,
                 request: JoinTokenRequest(
                     identity: activeBookmark.identity,
-                    displayName: activeBookmark.displayName
+                    displayName: activeBookmark.displayName,
+                    password: trimmedPassword
                 )
             )
 
@@ -1232,13 +1424,16 @@ public final class MumboSessionStore: ObservableObject {
                 try await voiceTransport.setMuted(targetMuted)
             }
             mediaError = nil
+            pendingPasswordPrompt = nil
             if !tokenResponse.isE2EEEnabled && !voiceTransport.e2eeConfiguration.enabled {
                 e2eeStatus = .disabled
             }
             syncFromTransport()
             await refreshChannelsAndPresence()
             showToast("Joined \(channel.name)", type: .success)
+            return true
         } catch let MumboAPIError.httpError(statusCode, code, message) where statusCode == 409 && MumboE2EEPolicyError.allConflictCodes.contains(code) {
+            pendingPasswordPrompt = nil
             let formatted = recordE2EEPolicyConflict(code: code, message: message)
             if case .connected = voiceTransport.connectionState {
                 // Keep current room state if voice transport stayed connected.
@@ -1247,7 +1442,30 @@ public final class MumboSessionStore: ObservableObject {
             }
             syncFromTransport()
             showToast(formatted, type: .error)
+            return false
+        } catch let MumboAPIError.httpError(statusCode, code, _) where Self.isPasswordChallengeError(statusCode: statusCode, code: code, channel: channel) {
+            if case .connected = voiceTransport.connectionState {
+                // Keep current room state if voice transport stayed connected.
+            } else {
+                activeChannelID = nil
+            }
+            syncFromTransport()
+            if isUserInitiated {
+                let isRetry = (password != nil) || (code == "invalid_channel_password")
+                let errorMessage: String? = isRetry
+                    ? "Incorrect channel password. Please try again."
+                    : nil
+                pendingPasswordPrompt = PendingChannelPasswordPrompt(
+                    channel: channel,
+                    errorMessage: errorMessage,
+                    isRetry: isRetry
+                )
+            } else {
+                showToast("Password required to join \(channel.name).", type: .info)
+            }
+            return false
         } catch {
+            pendingPasswordPrompt = nil
             if case .connected = voiceTransport.connectionState {
                 // Keep current room state if voice transport stayed connected.
             } else {
@@ -1255,6 +1473,7 @@ public final class MumboSessionStore: ObservableObject {
             }
             syncFromTransport()
             showToast("Could not join \(channel.name): \(error.localizedDescription)", type: .error)
+            return false
         }
     }
 
@@ -1514,7 +1733,9 @@ public final class MumboSessionStore: ObservableObject {
         name: String,
         description: String = "",
         position: Int = 0,
-        maxUsers: Int = 0
+        maxUsers: Int = 0,
+        temporary: Bool = false,
+        password: String? = nil
     ) async -> Bool {
         guard let apiClient else {
             showToast("Not connected to a Mumbo server.", type: .error)
@@ -1531,13 +1752,16 @@ public final class MumboSessionStore: ObservableObject {
         defer { isLoading = false }
 
         do {
+            let cleanPassword: String? = (password?.isEmpty == false) ? password : nil
             let created = try await apiClient.createChannel(
                 CreateChannelRequest(
                     parentID: parentID,
                     name: trimmedName,
                     description: description.trimmingCharacters(in: .whitespacesAndNewlines),
-                    position: position,
-                    maxUsers: maxUsers
+                    position: max(0, position),
+                    maxUsers: max(0, maxUsers),
+                    temporary: temporary ? true : nil,
+                    password: cleanPassword
                 )
             )
             await refreshChannelsAndPresence()
@@ -1545,6 +1769,62 @@ public final class MumboSessionStore: ObservableObject {
             return true
         } catch {
             showToast("Failed to create channel: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
+    public func updateChannel(
+        id: String,
+        request: UpdateChannelRequest
+    ) async -> Bool {
+        guard let apiClient else {
+            showToast("Not connected to a Mumbo server.", type: .error)
+            return false
+        }
+
+        if request.isEmpty {
+            return true
+        }
+
+        let rootID = serverInfo?.rootChannelID ?? "root"
+        if id == rootID {
+            if let existingRoot = channels.first(where: { $0.id == rootID }) {
+                if let nextName = request.name, nextName != existingRoot.name {
+                    showToast(MumboChannelEditValidationError.rootCannotBeRenamed.localizedDescription, type: .error)
+                    return false
+                }
+            } else if request.name != nil {
+                showToast(MumboChannelEditValidationError.rootCannotBeRenamed.localizedDescription, type: .error)
+                return false
+            }
+            if request.parentID != nil {
+                showToast(MumboChannelEditValidationError.rootCannotBeMoved.localizedDescription, type: .error)
+                return false
+            }
+        }
+
+        if let nextParentID = request.parentID {
+            if nextParentID == id || MumboChannelNode.descendantIDs(of: id, in: channels).contains(nextParentID) {
+                showToast(MumboChannelEditValidationError.cycleDetected.localizedDescription, type: .error)
+                return false
+            }
+        }
+
+        isLoading = true
+        defer { isLoading = false }
+
+        do {
+            let updated = try await apiClient.updateChannel(id: id, request: request)
+            if let idx = channels.firstIndex(where: { $0.id == updated.id }) {
+                channels[idx] = updated
+            } else {
+                channels.append(updated)
+            }
+            await refreshChannelsAndPresence(silent: true)
+            showToast("Updated channel \"\(updated.name)\"", type: .success)
+            return true
+        } catch {
+            showToast("Failed to update channel: \(error.localizedDescription)", type: .error)
             return false
         }
     }
@@ -2444,6 +2724,190 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     // MARK: - Bookmarks & Recent Servers Persistence
+
+    public struct BookmarkExportEnvelope: Codable, Equatable, Sendable {
+        public static let currentSchemaVersion = 1
+
+        public let schemaVersion: Int
+        public let exportedAt: Date?
+        public let bookmarks: [MumboServerBookmark]
+
+        enum CodingKeys: String, CodingKey {
+            case schemaVersion = "schema_version"
+            case exportedAt = "exported_at"
+            case bookmarks
+        }
+
+        public init(
+            schemaVersion: Int = Self.currentSchemaVersion,
+            exportedAt: Date? = Date(),
+            bookmarks: [MumboServerBookmark]
+        ) {
+            self.schemaVersion = schemaVersion
+            self.exportedAt = exportedAt
+            self.bookmarks = bookmarks
+        }
+    }
+
+    public enum BookmarkImportError: Error, LocalizedError, Equatable, Sendable {
+        case invalidJSON
+        case unsupportedSchemaVersion(Int)
+        case forbiddenSecretField(name: String)
+        case invalidBookmarkURL
+        case emptyIdentity
+
+        public var errorDescription: String? {
+            switch self {
+            case .invalidJSON:
+                return "Bookmark import file is not valid Mumbo bookmark JSON."
+            case let .unsupportedSchemaVersion(version):
+                return "Unsupported bookmark schema version (\(version))."
+            case let .forbiddenSecretField(name):
+                return "Bookmark import rejected: secret field '\(name)' is not allowed."
+            case .invalidBookmarkURL:
+                return "Bookmark import rejected: contains an invalid server URL or embedded credentials."
+            case .emptyIdentity:
+                return "Bookmark import rejected: bookmark identity must not be empty."
+            }
+        }
+    }
+
+    public enum BookmarkImportMergeStrategy: Sendable {
+        case merge
+        case replace
+    }
+
+    private static let forbiddenBookmarkJSONKeys: Set<String> = MumboDeepLink.forbiddenQueryParameters
+
+    /// Exports bookmarks as secret-free, schema-versioned JSON (`schema_version: 1`).
+    /// Canonicalizes server URLs and rejects embedded credentials.
+    public func exportBookmarksJSON() throws -> Data {
+        let sanitized = try bookmarks.map { bookmark -> MumboServerBookmark in
+            let canonicalURL: String
+            do {
+                canonicalURL = try MumboServerURLNormalizer.canonicalKey(bookmark.baseURLString)
+            } catch {
+                throw BookmarkImportError.invalidBookmarkURL
+            }
+            return MumboServerBookmark(
+                id: bookmark.id,
+                name: bookmark.name,
+                baseURLString: canonicalURL,
+                identity: bookmark.identity,
+                displayName: bookmark.displayName
+            )
+        }
+        let envelope = BookmarkExportEnvelope(
+            schemaVersion: BookmarkExportEnvelope.currentSchemaVersion,
+            exportedAt: Date(),
+            bookmarks: sanitized
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(envelope)
+    }
+
+    /// Imports bookmarks from schema-versioned JSON, rejecting any embedded credentials
+    /// or forbidden secret keys without echoing secret values. Returns the number of imported entries.
+    @discardableResult
+    public func importBookmarksJSON(
+        _ data: Data,
+        mergeStrategy: BookmarkImportMergeStrategy = .merge
+    ) throws -> Int {
+        guard let rawObject = try? JSONSerialization.jsonObject(with: data),
+              let rootDict = rawObject as? [String: Any] else {
+            throw BookmarkImportError.invalidJSON
+        }
+        try Self.rejectForbiddenJSONKeys(in: rawObject)
+
+        guard let versionNumber = rootDict["schema_version"] as? Int else {
+            throw BookmarkImportError.invalidJSON
+        }
+        guard versionNumber == BookmarkExportEnvelope.currentSchemaVersion else {
+            throw BookmarkImportError.unsupportedSchemaVersion(versionNumber)
+        }
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let envelope = try? decoder.decode(BookmarkExportEnvelope.self, from: data) else {
+            throw BookmarkImportError.invalidJSON
+        }
+
+        var validated: [MumboServerBookmark] = []
+        validated.reserveCapacity(envelope.bookmarks.count)
+        for bookmark in envelope.bookmarks {
+            let trimmedIdentity = bookmark.identity.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedIdentity.isEmpty else {
+                throw BookmarkImportError.emptyIdentity
+            }
+            let canonicalURL: String
+            do {
+                canonicalURL = try MumboServerURLNormalizer.canonicalKey(bookmark.baseURLString)
+            } catch {
+                throw BookmarkImportError.invalidBookmarkURL
+            }
+            let trimmedName = bookmark.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedDisplayName = bookmark.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            validated.append(
+                MumboServerBookmark(
+                    id: bookmark.id,
+                    name: trimmedName.isEmpty ? (URL(string: canonicalURL)?.host ?? "Mumbo Server") : trimmedName,
+                    baseURLString: canonicalURL,
+                    identity: trimmedIdentity,
+                    displayName: trimmedDisplayName.isEmpty ? trimmedIdentity : trimmedDisplayName
+                )
+            )
+        }
+
+        switch mergeStrategy {
+        case .replace:
+            var deduped: [MumboServerBookmark] = []
+            for entry in validated {
+                let entryKey = "\(entry.identity.lowercased())@\(entry.baseURLString)"
+                if let idx = deduped.firstIndex(where: {
+                    $0.id == entry.id || "\($0.identity.lowercased())@\($0.baseURLString)" == entryKey
+                }) {
+                    deduped[idx] = entry
+                } else {
+                    deduped.append(entry)
+                }
+            }
+            bookmarks = deduped
+        case .merge:
+            for entry in validated {
+                let entryKey = "\(entry.identity.lowercased())@\(entry.baseURLString)"
+                if let idx = bookmarks.firstIndex(where: { existing in
+                    let existingCanonical = (try? MumboServerURLNormalizer.canonicalKey(existing.baseURLString))
+                        ?? existing.baseURLString.lowercased()
+                    return existing.id == entry.id
+                        || "\(existing.identity.lowercased())@\(existingCanonical)" == entryKey
+                }) {
+                    bookmarks[idx] = entry
+                } else {
+                    bookmarks.append(entry)
+                }
+            }
+        }
+        persistBookmarks()
+        return validated.count
+    }
+
+    private static func rejectForbiddenJSONKeys(in value: Any) throws {
+        if let dict = value as? [String: Any] {
+            for (key, nested) in dict {
+                let lowerKey = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if forbiddenBookmarkJSONKeys.contains(lowerKey) {
+                    throw BookmarkImportError.forbiddenSecretField(name: lowerKey)
+                }
+                try rejectForbiddenJSONKeys(in: nested)
+            }
+        } else if let array = value as? [Any] {
+            for item in array {
+                try rejectForbiddenJSONKeys(in: item)
+            }
+        }
+    }
 
     public func addBookmark(_ bookmark: MumboServerBookmark) {
         bookmarks.append(bookmark)

@@ -15,6 +15,7 @@ export interface ServerInfo {
   root_channel_id: string;
   channel_count: number;
   mcp_endpoint?: string;
+  server_loopback_enabled?: boolean;
 }
 
 export type E2EEMode = "none" | "sframe_shared_key" | "sframe_ratchet";
@@ -310,6 +311,27 @@ export class MumboAPIClient {
     return res.participants;
   }
 
+  async createLoopbackSession(
+    body: import("./loopback.ts").CreateLoopbackSessionRequest,
+  ): Promise<import("./loopback.ts").LoopbackSessionResponse> {
+    return this.request("POST", "/api/v1/loopback/session", body);
+  }
+
+  async deleteLoopbackSession(sessionId: string): Promise<void> {
+    const trimmed = sessionId.trim();
+    if (!trimmed) {
+      throw new Error("loopback session_id must not be empty");
+    }
+    try {
+      await this.request<void>("DELETE", `/api/v1/loopback/session/${encodeURIComponent(trimmed)}`);
+    } catch (err) {
+      if (err instanceof MumboAPIError && err.status === 404) {
+        return;
+      }
+      throw err;
+    }
+  }
+
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
     const headers: Record<string, string> = { Accept: "application/json" };
     const init: RequestInit = { method, headers };
@@ -537,6 +559,31 @@ export type {
   WebAudioNodeLike,
   WebAudioPannerNodeLike,
 } from "./livekit-transport.ts";
+
+export {
+  DualRoomServerLoopbackEngine,
+  INITIAL_LOOPBACK_STATE,
+  LOOPBACK_DEFAULT_GAIN,
+  LOOPBACK_MAX_GAIN,
+  LOOPBACK_MIN_GAIN,
+  WebAudioLocalLoopbackEngine,
+  clampLoopbackGain,
+  getServerLoopbackDisabledReason,
+  redactLoopbackSession,
+} from "./loopback.ts";
+export type {
+  CreateLoopbackSessionRequest,
+  LocalLoopbackAudioContextLike,
+  LocalLoopbackDeps,
+  LocalLoopbackGainNodeLike,
+  LocalLoopbackSourceNodeLike,
+  LocalLoopbackStreamLike,
+  LocalLoopbackTrackLike,
+  LoopbackMode,
+  LoopbackSessionResponse,
+  LoopbackStateSnapshot,
+  LoopbackTelemetry,
+} from "./loopback.ts";
 
 /**
  * Lazily mounts the Vite + Preact web client UI into `container` without

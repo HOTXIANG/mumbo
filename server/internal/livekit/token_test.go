@@ -81,6 +81,44 @@ func TestMintJoinToken(t *testing.T) {
 	}
 }
 
+func TestMintJoinTokenBindsUserID(t *testing.T) {
+	const (
+		apiKey    = "devkey"
+		apiSecret = "super-secret-dev-key-at-least-32-bytes"
+	)
+	minter, err := NewMinter(apiKey, apiSecret, time.Hour)
+	if err != nil {
+		t.Fatalf("NewMinter: %v", err)
+	}
+
+	res, err := minter.MintJoinToken(TokenRequest{
+		UserID:      "usr_0123456789abcdef",
+		Identity:    "spoofed-name",
+		DisplayName: "Alice Renamed",
+		RoomName:    "mumbo-root",
+	})
+	if err != nil {
+		t.Fatalf("MintJoinToken: %v", err)
+	}
+	if res.Identity != "usr_0123456789abcdef" || res.DisplayName != "Alice Renamed" {
+		t.Fatalf("expected bound user_id and mutable display_name, got %+v", res)
+	}
+	verifier, err := auth.ParseAPIToken(res.Token)
+	if err != nil {
+		t.Fatalf("ParseAPIToken: %v", err)
+	}
+	_, claims, err := verifier.Verify(apiSecret)
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if claims.Identity != "usr_0123456789abcdef" {
+		t.Fatalf("expected JWT sub=usr_0123456789abcdef, got %q", claims.Identity)
+	}
+	if claims.Name != "Alice Renamed" {
+		t.Fatalf("expected JWT name=Alice Renamed, got %q", claims.Name)
+	}
+}
+
 func TestMintJoinTokenValidation(t *testing.T) {
 	if _, err := NewMinter("", "secret", time.Hour); !errors.Is(err, ErrInvalidCredentials) {
 		t.Fatalf("expected ErrInvalidCredentials, got %v", err)

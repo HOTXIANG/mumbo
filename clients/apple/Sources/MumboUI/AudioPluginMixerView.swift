@@ -39,6 +39,8 @@ public struct AudioPluginMixerView: View {
     @State private var showingExporter = false
     @State private var showingImporter = false
     @State private var statusMessage: String?
+    @State private var categoryOverridePlugin: MumboTrackPlugin?
+    @State private var customCategoryName: String = ""
 
     public init(rackManager: AudioPluginRackManager, store: MumboSessionStore) {
         self.rackManager = rackManager
@@ -126,6 +128,28 @@ public struct AudioPluginMixerView: View {
             allowedContentTypes: [.json]
         ) { result in
             handleImport(result)
+        }
+        .alert(
+            "Custom Category",
+            isPresented: Binding(
+                get: { categoryOverridePlugin != nil },
+                set: { if !$0 { categoryOverridePlugin = nil } }
+            ),
+            presenting: categoryOverridePlugin
+        ) { plugin in
+            TextField("Category Name", text: $customCategoryName)
+            Button("Save") {
+                rackManager.setCategoryOverride(customCategoryName, for: plugin.identifier)
+                statusMessage = "Updated category for \"\(plugin.name)\"."
+                customCategoryName = ""
+                categoryOverridePlugin = nil
+            }
+            Button("Cancel", role: .cancel) {
+                customCategoryName = ""
+                categoryOverridePlugin = nil
+            }
+        } message: { plugin in
+            Text("Assign a custom category for \"\(plugin.name)\".")
         }
         .task {
             if rackManager.discoveredPlugins.isEmpty {
@@ -316,10 +340,19 @@ public struct AudioPluginMixerView: View {
                     sendTargetChip(destination: .masterBus1, allowedModes: [.audio, .sidechain])
                     sendTargetChip(destination: .masterBus2, allowedModes: [.audio, .sidechain])
                 }
+
+                if meterSnapshot.sidetoneEnabled {
+                    Label(
+                        "Local sidetone monitor is active (uplink capture untouched). Use headphones to avoid feedback.",
+                        systemImage: "headphones"
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
             } else if selectedTrack == .sidetone {
                 Label(
-                    "Sidetone Track only receives audio sends from Input Track and cannot emit sends.",
-                    systemImage: "info.circle"
+                    "Sidetone Track only receives audio sends from Input Track and plays locally without altering uplink.",
+                    systemImage: "headphones"
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -330,6 +363,8 @@ public struct AudioPluginMixerView: View {
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
+
+                masterBusSidechainSection(for: selectedTrack)
             }
 
             if let sendError = rackManager.lastSendError {
@@ -342,10 +377,179 @@ public struct AudioPluginMixerView: View {
         .modifier(GlassEffectModifier(cornerRadius: 12))
     }
 
+    private func masterBusSidechainSection(for track: MumboTrackKey) -> some View {
+        let statuses = rackManager.incomingSidechainStatuses(for: track.rawKey)
+        let currentDuckGain = track == .masterBus1
+            ? meterSnapshot.masterBus1DuckGain
+            : meterSnapshot.masterBus2DuckGain
+        let isDuckingActive = track == .masterBus1
+            ? meterSnapshot.masterBus1SidechainActive
+            : meterSnapshot.masterBus2SidechainActive
+        let hasLiveInputSidechain = statuses.contains { $0.isAvailable && $0.route.sourceKey == MumboTrackKey.input.rawKey }
+        let grDB = MumboSidechainDuckingConfig.gainToDB(currentDuckGain)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Divider()
+
+            HStack {
+                Text("Sidechain Sources")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                if isDuckingActive {
+                    Text(grDB < -0.2 ? String(format: "GR %.1f dB", grDB) : "Ready")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(grDB < -0.2 ? .orange : .green)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill((grDB < -0.2 ? Color.orange : Color.green).opacity(0.16)))
+                }
+            }
+
+            if statuses.isEmpty {
+                Label(
+                    "No sidechain source connected. Enable Input → \(track.displayTitle) (Sidechain Only) on Input Track to duck this bus.",
+                    systemImage: "arrow.triangle.branch"
+                )
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            } else {
+                ForEach(statuses) { status in
+                    if status.isAvailable {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .foregroundStyle(Color.accentColor)
+                            Text("\(status.displayName) (Pre-Fader)")
+                                .font(.caption.weight(.medium))
+                            Spacer()
+                            Button("Remove", role: .destructive) {
+                                rackManager.removeSendRoute(id: status.route.id)
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption2)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.10)))
+                    } else {
+                        // Unavailable sidechain source placeholder (preserves persisted route config).
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("\(status.displayName) — Unavailable")
+                                    .font(.caption.weight(.medium))
+                                if let reason = status.placeholderReason {
+                                    Text(reason)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Button("Remove", role: .destructive) {
+                                rackManager.removeSendRoute(id: status.route.id)
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption2)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(Color.orange.opacity(0.12))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
+                        )
+                    }
+                }
+            }
+
+            if hasLiveInputSidechain {
+                duckingControlsCard
+            }
+        }
+    }
+
+    private var duckingControlsCard: some View {
+        let config = rackManager.sidechainDuckingConfig
+        return VStack(alignment: .leading, spacing: 6) {
+            Toggle("Ducking Enabled", isOn: Binding(
+                get: { config.enabled },
+                set: { enabled in
+                    var next = config
+                    next.enabled = enabled
+                    rackManager.updateSidechainDuckingConfig(next)
+                }
+            ))
+            .font(.caption.weight(.medium))
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(String(format: "Threshold %.2f", config.thresholdLinear))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Slider(
+                        value: Binding(
+                            get: { Double(config.thresholdLinear) },
+                            set: { val in
+                                var next = config
+                                next.thresholdLinear = Float(val)
+                                rackManager.updateSidechainDuckingConfig(next)
+                            }
+                        ),
+                        in: 0.01...0.50
+                    )
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(String(format: "Ratio %.1f:1", config.ratio))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Slider(
+                        value: Binding(
+                            get: { Double(config.ratio) },
+                            set: { val in
+                                var next = config
+                                next.ratio = Float(val)
+                                rackManager.updateSidechainDuckingConfig(next)
+                            }
+                        ),
+                        in: 1.0...16.0
+                    )
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(String(format: "Release %.0f ms", config.releaseSeconds * 1000))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Slider(
+                        value: Binding(
+                            get: { Double(config.releaseSeconds) },
+                            set: { val in
+                                var next = config
+                                next.releaseSeconds = Float(val)
+                                rackManager.updateSidechainDuckingConfig(next)
+                            }
+                        ),
+                        in: 0.02...0.80
+                    )
+                }
+            }
+            .disabled(!config.enabled)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.05)))
+    }
+
     private func sendTargetChip(destination: MumboTrackKey, allowedModes: [TrackSendMode]) -> some View {
         let activeRoute = rackManager.outgoingSends(from: MumboTrackKey.input.rawKey)
             .first { $0.destinationKey == destination.rawKey }
         let isEnabled = activeRoute != nil
+        let duckGain: Float? = {
+            guard activeRoute?.mode == .sidechain else { return nil }
+            if destination == .masterBus1 { return meterSnapshot.masterBus1DuckGain }
+            if destination == .masterBus2 { return meterSnapshot.masterBus2DuckGain }
+            return nil
+        }()
 
         return Menu {
             Button {
@@ -382,9 +586,16 @@ public struct AudioPluginMixerView: View {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     if let activeRoute {
-                        Text(activeRoute.mode == .audio ? "Audio" : "Sidechain")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        let modeLabel = activeRoute.mode == .audio ? "Audio" : "Sidechain"
+                        if let duckGain, duckGain < 0.98 {
+                            Text("\(modeLabel) · \(String(format: "%.0f dB", MumboSidechainDuckingConfig.gainToDB(duckGain)))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.orange)
+                        } else {
+                            Text(modeLabel)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
                 Spacer(minLength: 0)
@@ -515,6 +726,8 @@ public struct AudioPluginMixerView: View {
     private func pluginSlotRow(index: Int, plugin: MumboTrackPlugin) -> some View {
         let isAutoBypassed = rackManager.autoBypassedPluginIDs.contains(plugin.id)
         let loadError = rackManager.lastLoadErrorByPlugin[plugin.id]
+        let categoryLabel = rackManager.category(for: plugin)
+        let isCustomCat = rackManager.isCustomCategory(for: plugin.identifier)
 
         return HStack(spacing: 10) {
             Text("\(index + 1)")
@@ -543,9 +756,19 @@ public struct AudioPluginMixerView: View {
                             .foregroundStyle(.orange)
                     }
                 }
-                Text(plugin.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Text(plugin.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(categoryLabel)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(isCustomCat ? Color.accentColor : Color.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            Capsule().fill(isCustomCat ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.08))
+                        )
+                }
                 if let loadError {
                     Text(loadError)
                         .font(.caption2)
@@ -603,6 +826,31 @@ public struct AudioPluginMixerView: View {
             RoundedRectangle(cornerRadius: 10)
                 .fill(Color.accentColor.opacity(plugin.bypassed ? 0.06 : 0.14))
         )
+        .contextMenu {
+            Menu("Category") {
+                ForEach(rackManager.availableCategories, id: \.self) { category in
+                    Button {
+                        rackManager.setCategoryOverride(category, for: plugin.identifier)
+                    } label: {
+                        Label(category, systemImage: categoryLabel == category ? "checkmark" : "tag")
+                    }
+                }
+                Divider()
+                Button {
+                    customCategoryName = categoryLabel
+                    categoryOverridePlugin = plugin
+                } label: {
+                    Label("Custom Category…", systemImage: "plus")
+                }
+                if isCustomCat {
+                    Button(role: .destructive) {
+                        rackManager.setCategoryOverride(nil, for: plugin.identifier)
+                    } label: {
+                        Label("Reset to Auto", systemImage: "arrow.counterclockwise")
+                    }
+                }
+            }
+        }
     }
 
     private func emptySlotRow(slotNumber: Int) -> some View {
@@ -665,6 +913,8 @@ public struct AudioPluginMixerView: View {
                     Label("Restore Previous Chain", systemImage: "arrow.uturn.backward")
                 }
                 .disabled(!canRestorePrevious)
+                .help("Restore the chain snapshot captured before the last preset was applied.")
+                .accessibilityLabel("Restore Previous Chain")
 
                 Button {
                     newPresetName = "\(selectedTrack.displayTitle) Chain"

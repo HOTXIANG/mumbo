@@ -18,7 +18,9 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
 	"github.com/HOTXIANG/mumbo/server/internal/adminui"
 	"github.com/HOTXIANG/mumbo/server/internal/api"
+	"github.com/HOTXIANG/mumbo/server/internal/attachments"
 	"github.com/HOTXIANG/mumbo/server/internal/audit"
+	"github.com/HOTXIANG/mumbo/server/internal/auth"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
 	"github.com/HOTXIANG/mumbo/server/internal/events"
@@ -28,6 +30,11 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/observability"
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
+	"github.com/HOTXIANG/mumbo/server/internal/profile"
+	"github.com/HOTXIANG/mumbo/server/internal/storage/migrate"
+	"github.com/HOTXIANG/mumbo/server/internal/storage/postgres"
+	"github.com/HOTXIANG/mumbo/server/internal/storage/sqlite"
+	"github.com/HOTXIANG/mumbo/server/internal/storage/sqlstore"
 )
 
 func main() {
@@ -66,84 +73,225 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		return err
 	}
 
-	var store *channel.Store
-	if cfg.DataPath != "" {
-		persistence, err := channel.NewJSONFilePersistence(cfg.DataPath)
+	var (
+		store             *channel.Store
+		messageStore      message.MessageStore
+		policyStore       policy.Store
+		aclStore          acl.Store
+		auditStore        audit.Store
+		adminSessionStore adminauth.SessionStore
+		persistenceProbe  func(ctx context.Context) error
+	)
+
+	dbDriver := cfg.EffectiveDBDriver()
+	if dbDriver == config.DBDriverSQLite || dbDriver == config.DBDriverPostgres {
+		initCtx, cancelInit := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancelInit()
+
+		var bundle *sqlstore.Bundle
+		switch dbDriver {
+		case config.DBDriverSQLite:
+			bundle, err = sqlite.Open(initCtx, cfg.DBDSN)
+		case config.DBDriverPostgres:
+			bundle, err = postgres.Open(initCtx, cfg.DBDSN)
+		}
 		if err != nil {
 			return err
 		}
-		store, err = channel.NewPersistentStore(persistence)
+		defer func() { _ = bundle.Close() }()
+
+		importRes, err := migrate.ImportLegacyJSON(initCtx, bundle.DB(), bundle.Dialect(), migrate.LegacyImportOptions{
+			DataPath:    cfg.DataPath,
+			PolicyPath:  cfg.PolicyPath,
+			AuditPath:   cfg.AuditPath,
+			ACLPath:     cfg.ACLPath,
+			MessagePath: cfg.MessagePath,
+		})
 		if err != nil {
 			return err
 		}
-		logger.Info("channel persistence enabled", "data_path", cfg.DataPath, "channel_count", store.Count())
+		if importRes.TotalImported() > 0 {
+			logger.Info("legacy JSON data imported into SQL database",
+				"db_driver", dbDriver,
+				"channels", importRes.Channels,
+				"bans", importRes.Bans,
+				"allowlist_entries", importRes.AllowlistEntries,
+				"audit_entries", importRes.AuditEntries,
+				"acls", importRes.ACLs,
+				"messages", importRes.Messages,
+			)
+		}
+
+		store, err = channel.NewPersistentStore(bundle.ChannelPersistence())
+		if err != nil {
+			return err
+		}
+		messageStore = bundle.MessageStore()
+		policyStore = bundle.PolicyStore()
+		aclStore = bundle.ACLStore()
+		sqlAuditStore := bundle.AuditStore()
+		defer func() { _ = sqlAuditStore.Close() }()
+		auditStore = sqlAuditStore
+		adminSessionStore = bundle.AdminSessionStore()
+		persistenceProbe = bundle.Ping
+
+		logger.Info("SQL persistence enabled", "db_driver", dbDriver, "channel_count", store.Count())
 	} else {
-		store = channel.NewStore()
-		logger.Info("channel persistence disabled; using in-memory store")
+		if cfg.DataPath != "" {
+			persistence, err := channel.NewJSONFilePersistence(cfg.DataPath)
+			if err != nil {
+				return err
+			}
+			store, err = channel.NewPersistentStore(persistence)
+			if err != nil {
+				return err
+			}
+			logger.Info("channel persistence enabled", "data_path", cfg.DataPath, "channel_count", store.Count())
+		} else {
+			store = channel.NewStore()
+			logger.Info("channel persistence disabled; using in-memory store")
+		}
+
+		messagePath := strings.TrimSpace(cfg.MessagePath)
+		if messagePath == "" && cfg.DataPath != "" {
+			messagePath = filepath.Join(filepath.Dir(cfg.DataPath), "messages.json")
+		}
+		if messagePath != "" {
+			jsonMessages, err := message.NewJSONFileStore(messagePath)
+			if err != nil {
+				return err
+			}
+			messageStore = jsonMessages
+			logger.Info("message persistence enabled", "message_path", messagePath)
+		} else {
+			messageStore = message.NewMemoryStore()
+			logger.Info("message persistence disabled; using in-memory store")
+		}
+
+		if cfg.PolicyPath != "" {
+			policyStore, err = policy.NewFileStore(cfg.PolicyPath)
+			if err != nil {
+				return err
+			}
+			logger.Info("policy persistence enabled", "policy_path", cfg.PolicyPath)
+		} else {
+			policyStore = policy.NewMemoryStore()
+			logger.Info("policy persistence disabled; using in-memory store")
+		}
+
+		aclPath := cfg.ACLPath
+		if aclPath == "" && cfg.DataPath != "" {
+			aclPath = filepath.Join(filepath.Dir(cfg.DataPath), "acls.json")
+		}
+		if aclPath != "" {
+			aclStore, err = acl.NewFileStore(aclPath)
+			if err != nil {
+				return err
+			}
+			logger.Info("channel ACL persistence enabled", "acl_path", aclPath)
+		} else {
+			aclStore = acl.NewMemoryStore()
+			logger.Info("channel ACL persistence disabled; using in-memory store")
+		}
+
+		if cfg.AuditPath != "" {
+			jsonlStore, err := audit.NewJSONLStore(cfg.AuditPath)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = jsonlStore.Close() }()
+			auditStore = jsonlStore
+			logger.Info("audit log persistence enabled", "audit_path", cfg.AuditPath)
+		} else {
+			auditStore = audit.NewMemoryStore()
+			logger.Info("audit log persistence disabled; using in-memory store")
+		}
 	}
 
 	eventLog := events.NewLog(events.DefaultLogCapacity)
 	tracker := presence.NewTracker()
 	mcpPresence := events.NewPresenceStoreWithBackend(tracker)
 	startedAt := time.Now().UTC()
-
-	var messageStore message.MessageStore
-	messagePath := strings.TrimSpace(cfg.MessagePath)
-	if messagePath == "" && cfg.DataPath != "" {
-		messagePath = filepath.Join(filepath.Dir(cfg.DataPath), "messages.json")
+	var profileStore profile.ProfileStore
+	profilePath := strings.TrimSpace(cfg.ProfilePath)
+	if profilePath == "" && cfg.DataPath != "" {
+		profilePath = filepath.Join(filepath.Dir(cfg.DataPath), "profiles.json")
 	}
-	if messagePath != "" {
-		jsonMessages, err := message.NewJSONFileStore(messagePath)
+	if profilePath != "" {
+		jsonProfiles, err := profile.NewJSONFileProfileStore(profilePath)
 		if err != nil {
 			return err
 		}
-		messageStore = jsonMessages
-		logger.Info("message persistence enabled", "message_path", messagePath)
+		profileStore = jsonProfiles
+		logger.Info("profile persistence enabled", "profile_path", profilePath)
 	} else {
-		messageStore = message.NewMemoryStore()
-		logger.Info("message persistence disabled; using in-memory store")
+		profileStore = profile.NewMemoryProfileStore()
+		logger.Info("profile persistence disabled; using in-memory store")
 	}
 
-	var policyStore policy.Store
-	if cfg.PolicyPath != "" {
-		policyStore, err = policy.NewFileStore(cfg.PolicyPath)
+	var avatarStorage profile.AvatarStorage
+	avatarDir := strings.TrimSpace(cfg.AvatarDir)
+	if avatarDir == "" && cfg.DataPath != "" {
+		avatarDir = filepath.Join(filepath.Dir(cfg.DataPath), "avatars")
+	}
+	if avatarDir != "" {
+		fileAvatars, err := profile.NewFileAvatarStorage(avatarDir, cfg.AvatarMaxBytes)
 		if err != nil {
 			return err
 		}
-		logger.Info("policy persistence enabled", "policy_path", cfg.PolicyPath)
+		avatarStorage = fileAvatars
+		logger.Info("avatar file storage enabled", "avatar_dir", avatarDir, "max_bytes", cfg.AvatarMaxBytes)
 	} else {
-		policyStore = policy.NewMemoryStore()
-		logger.Info("policy persistence disabled; using in-memory store")
+		avatarStorage = profile.NewMemoryAvatarStorage(cfg.AvatarMaxBytes)
+		logger.Info("avatar file storage disabled; using in-memory storage", "max_bytes", cfg.AvatarMaxBytes)
 	}
-
-	var aclStore acl.Store
-	aclPath := cfg.ACLPath
-	if aclPath == "" && cfg.DataPath != "" {
-		aclPath = filepath.Join(filepath.Dir(cfg.DataPath), "acls.json")
+	var attachmentStore attachments.Store
+	attachmentDir := strings.TrimSpace(cfg.AttachmentDir)
+	if attachmentDir == "" && cfg.DataPath != "" {
+		attachmentDir = filepath.Join(filepath.Dir(cfg.DataPath), "attachments")
 	}
-	if aclPath != "" {
-		aclStore, err = acl.NewFileStore(aclPath)
+	attachmentOpts := attachments.StoreOptions{
+		OrphanTTL:    cfg.AttachmentOrphanTTL,
+		RetentionTTL: cfg.AttachmentRetentionTTL,
+	}
+	if attachmentDir != "" {
+		diskAttachments, err := attachments.NewLocalDiskStore(attachmentDir, attachmentOpts)
 		if err != nil {
 			return err
 		}
-		logger.Info("channel ACL persistence enabled", "acl_path", aclPath)
+		attachmentStore = diskAttachments
+		logger.Info("attachment persistence enabled", "attachment_dir", attachmentDir)
 	} else {
-		aclStore = acl.NewMemoryStore()
-		logger.Info("channel ACL persistence disabled; using in-memory store")
+		attachmentStore = attachments.NewMemoryStore(attachmentOpts)
+		logger.Info("attachment persistence disabled; using in-memory store")
 	}
 
-	var auditStore audit.Store
-	if cfg.AuditPath != "" {
-		jsonlStore, err := audit.NewJSONLStore(cfg.AuditPath)
+	var authStore auth.Store
+	authPath := strings.TrimSpace(cfg.AuthPath)
+	if authPath == "" && cfg.DataPath != "" {
+		authPath = filepath.Join(filepath.Dir(cfg.DataPath), "auth.json")
+	}
+	if authPath != "" {
+		fileAuthStore, err := auth.NewFileStore(authPath)
 		if err != nil {
 			return err
 		}
-		defer func() { _ = jsonlStore.Close() }()
-		auditStore = jsonlStore
-		logger.Info("audit log persistence enabled", "audit_path", cfg.AuditPath)
+		authStore = fileAuthStore
+		logger.Info("auth persistence enabled", "auth_path", authPath, "auth_mode", cfg.EffectiveAuthMode())
 	} else {
-		auditStore = audit.NewMemoryStore()
-		logger.Info("audit log persistence disabled; using in-memory store")
+		authStore = auth.NewMemoryStore()
+		logger.Info("auth persistence disabled; using in-memory store", "auth_mode", cfg.EffectiveAuthMode())
+	}
+	authSvc, err := auth.NewService(auth.Options{
+		Store:                  authStore,
+		Mode:                   cfg.EffectiveAuthMode(),
+		InstancePassphraseHash: cfg.InstancePassphraseHash,
+		AccessTokenTTL:         cfg.AuthAccessTokenTTL,
+		RefreshTokenTTL:        cfg.AuthRefreshTokenTTL,
+		AllowLocalAccounts:     cfg.AuthAllowLocalAccounts,
+	})
+	if err != nil {
+		return err
 	}
 	webhookDiag := api.NewWebhookDiagnostics()
 
@@ -152,8 +300,9 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 
 	if mcpStdio {
 		healthChecker := observability.NewChecker(observability.CheckerOptions{
-			DataPath:  cfg.DataPath,
-			RedisAddr: cfg.RedisAddr,
+			DataPath:         cfg.DataPath,
+			RedisAddr:        cfg.RedisAddr,
+			PersistenceProbe: persistenceProbe,
 		})
 		mcpServer := mcp.NewMumboServer(cfg, store, minter, eventLog, mcpPresence)
 		mcpServer.SetDependencies(mcp.Dependencies{
@@ -210,6 +359,24 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		logger.Info("temporary channel reaper disabled")
 	}
 
+	if cfg.AttachmentCleanupInterval > 0 {
+		attachmentCleaner := attachments.NewCleaner(attachmentStore, cfg.AttachmentCleanupInterval, logger)
+		cleanerCtx, cancelCleaner := context.WithCancel(ctx)
+		cleanerDone := make(chan struct{})
+		go func() {
+			defer close(cleanerDone)
+			attachmentCleaner.Run(cleanerCtx)
+		}()
+		defer func() {
+			cancelCleaner()
+			<-cleanerDone
+		}()
+		logger.Info("attachment orphan cleaner enabled",
+			"interval", cfg.AttachmentCleanupInterval.String(),
+			"orphan_ttl", cfg.AttachmentOrphanTTL.String(),
+		)
+	}
+
 	reconciler := presence.NewReconciler(presence.ReconcilerOptions{
 		Tracker: tracker,
 		Rooms:   roomManager,
@@ -250,6 +417,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		}
 		adminSvc, err = adminauth.NewService(adminauth.Options{
 			BootstrapToken: cfg.AdminBootstrapToken,
+			Store:          adminSessionStore,
 			TrustedProxies: cfg.TrustedProxies,
 			CookiePath:     cookiePath,
 			CookieSecure:   cfg.AdminCookieSecure,
@@ -264,9 +432,10 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	}
 
 	healthChecker := observability.NewChecker(observability.CheckerOptions{
-		DataPath:  cfg.DataPath,
-		LiveKit:   roomManager,
-		RedisAddr: cfg.RedisAddr,
+		DataPath:         cfg.DataPath,
+		LiveKit:          roomManager,
+		RedisAddr:        cfg.RedisAddr,
+		PersistenceProbe: persistenceProbe,
 	})
 
 	var mcpServer *mcp.Server
@@ -291,6 +460,9 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	opts := []api.Option{
 		api.WithChannelStore(store),
 		api.WithMessageStore(messageStore),
+		api.WithProfileStore(profileStore),
+		api.WithAvatarStorage(avatarStorage),
+		api.WithAttachmentStore(attachmentStore),
 		api.WithTokenMinter(minter),
 		api.WithRoomManager(roomManager),
 		api.WithAgentDispatcher(roomManager),
@@ -305,6 +477,8 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		api.WithStartedAt(startedAt),
 		api.WithPolicyStore(policyStore),
 		api.WithACLStore(aclStore),
+		api.WithAuthStore(authStore),
+		api.WithAuthService(authSvc),
 		api.WithAuditHook(newAuditHook(auditStore, logger)),
 		api.WithPolicyAuditHook(newPolicyAuditHook(auditStore, logger)),
 		api.WithDisconnectHook(newBanDisconnectHook(roomManager, tracker, logger)),

@@ -9,12 +9,13 @@ import (
 	"net/http"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/HOTXIANG/mumbo/server/internal/acl"
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
 	"github.com/HOTXIANG/mumbo/server/internal/adminui"
+	"github.com/HOTXIANG/mumbo/server/internal/attachments"
 	"github.com/HOTXIANG/mumbo/server/internal/audit"
+	"github.com/HOTXIANG/mumbo/server/internal/auth"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
 	"github.com/HOTXIANG/mumbo/server/internal/events"
@@ -24,6 +25,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/observability"
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
+	"github.com/HOTXIANG/mumbo/server/internal/profile"
 )
 
 const (
@@ -38,6 +40,9 @@ type Server struct {
 	cfg                     config.Config
 	channels                *channel.Store
 	messages                message.MessageStore
+	profiles                profile.ProfileStore
+	avatars                 profile.AvatarStorage
+	attachments             attachments.Store
 	minter                  livekit.TokenMinter
 	webhooks                livekit.WebhookVerifier
 	rooms                   livekit.RoomManager
@@ -52,6 +57,8 @@ type Server struct {
 	mcpPresence             *events.PresenceStore
 	mcpServer               *mcp.Server
 	admin                   *adminauth.Service
+	authStore               auth.Store
+	auth                    *auth.Service
 	adminUI                 http.Handler
 	policy                  policy.Store
 	acl                     acl.Store
@@ -65,10 +72,12 @@ type Server struct {
 	sseHeartbeat            time.Duration
 	publicEvents            *PublicEventHub
 	publicEventSubBuf       int
+	authLimiter             *clientRateLimiter
 	tokenLimiter            *clientRateLimiter
 	channelCreateLimiter    *clientRateLimiter
 	messageLimiter          *clientRateLimiter
 	treeBroadcastLimiter    *clientRateLimiter
+	attachmentUploadLimiter *clientRateLimiter
 	statusLimiter           *clientRateLimiter
 	loopbackLimiter         *clientRateLimiter
 	loopbackIdentityLimiter *clientRateLimiter
@@ -303,9 +312,22 @@ func NewHandlerWithOptions(
 	if s.messages == nil {
 		s.messages = message.NewMemoryStore()
 	}
+	if s.profiles == nil {
+		s.profiles = profile.NewMemoryProfileStore()
+	}
+	if s.avatars == nil {
+		s.avatars = profile.NewMemoryAvatarStorage(s.effectiveAvatarMaxBytes())
+	}
+	if s.attachments == nil {
+		s.attachments = attachments.NewMemoryStore(attachments.StoreOptions{
+			OrphanTTL:    cfg.AttachmentOrphanTTL,
+			RetentionTTL: cfg.AttachmentRetentionTTL,
+		})
+	}
 	if s.acl == nil {
 		s.acl = acl.NewMemoryStore()
 	}
+	s.initAuthService()
 	if s.agents == nil && s.rooms != nil {
 		if ad, ok := s.rooms.(livekit.AgentDispatcher); ok {
 			s.agents = ad
@@ -320,6 +342,9 @@ func NewHandlerWithOptions(
 	if s.tokenLimiter == nil && cfg.TokenRateLimitPerMin > 0 {
 		s.tokenLimiter = newClientRateLimiter(cfg.TokenRateLimitPerMin, defaultRateLimitWindow, nil)
 	}
+	if s.authLimiter == nil && cfg.AuthRateLimitPerMin > 0 {
+		s.authLimiter = newClientRateLimiter(cfg.AuthRateLimitPerMin, defaultRateLimitWindow, nil)
+	}
 	if s.channelCreateLimiter == nil && cfg.ChannelCreateRateLimitPerMin > 0 {
 		s.channelCreateLimiter = newClientRateLimiter(cfg.ChannelCreateRateLimitPerMin, defaultRateLimitWindow, nil)
 	}
@@ -328,6 +353,9 @@ func NewHandlerWithOptions(
 	}
 	if s.treeBroadcastLimiter == nil && cfg.TreeBroadcastRateLimitPerMin > 0 {
 		s.treeBroadcastLimiter = newClientRateLimiter(cfg.TreeBroadcastRateLimitPerMin, defaultRateLimitWindow, nil)
+	}
+	if s.attachmentUploadLimiter == nil && cfg.AttachmentUploadRateLimitPerMin > 0 {
+		s.attachmentUploadLimiter = newClientRateLimiter(cfg.AttachmentUploadRateLimitPerMin, defaultRateLimitWindow, nil)
 	}
 	if s.statusLimiter == nil && cfg.StatusRateLimitPerMin > 0 {
 		s.statusLimiter = newClientRateLimiter(cfg.StatusRateLimitPerMin, defaultRateLimitWindow, nil)
@@ -346,6 +374,10 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /readyz", s.handleReady)
 	mux.HandleFunc("GET /api/v1/server", s.handleServerInfo)
+	mux.HandleFunc("POST /api/v1/auth/session", s.rateLimitMiddleware("auth_session", s.authLimiter, s.handleCreateAuthSession))
+	mux.HandleFunc("POST /api/v1/auth/refresh", s.rateLimitMiddleware("auth_refresh", s.authLimiter, s.handleRefreshAuthSession))
+	mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogoutAuthSession)
+	mux.HandleFunc("GET /api/v1/auth/me", s.handleAuthMe)
 	statusHandler := s.rateLimitMiddleware("status_probe", s.statusLimiter, s.handleStatus)
 	mux.HandleFunc("GET /api/v1/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -366,8 +398,15 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("PUT /api/v1/channels/{id}/read-cursor", s.handleSetReadCursor)
 	mux.HandleFunc("GET /api/v1/direct-messages/{identity}", s.handleListDirectMessages)
 	mux.HandleFunc("POST /api/v1/direct-messages/{identity}", s.rateLimitMiddleware("direct_message_send", s.messageLimiter, s.handleCreateDirectMessage))
+	mux.HandleFunc("POST /api/v1/attachments", s.rateLimitMiddleware("attachment_upload", s.attachmentUploadLimiter, s.handleUploadAttachment))
+	mux.HandleFunc("GET /api/v1/attachments/{id}", s.handleDownloadAttachment)
 	mux.HandleFunc("POST /api/v1/loopback/session", s.rateLimitMiddleware("loopback_session", s.loopbackLimiter, s.handleCreateLoopbackSession))
 	mux.HandleFunc("DELETE /api/v1/loopback/session/{session_id}", s.handleDeleteLoopbackSession)
+	mux.HandleFunc("GET /api/v1/users/{id}/profile", s.handleGetUserProfile)
+	mux.HandleFunc("PATCH /api/v1/users/{id}/profile", s.handlePatchUserProfile)
+	mux.HandleFunc("GET /api/v1/users/{id}/avatar", s.handleGetUserAvatar)
+	mux.HandleFunc("PUT /api/v1/users/{id}/avatar", s.handlePutUserAvatar)
+	mux.HandleFunc("DELETE /api/v1/users/{id}/avatar", s.handleDeleteUserAvatar)
 	mux.HandleFunc("GET /api/v1/presence", s.handleListPresence)
 	mux.HandleFunc("GET /api/v1/events", s.handleEventsStream)
 	mux.HandleFunc("POST /api/v1/webhooks/livekit", s.handleLiveKitWebhook)
@@ -429,6 +468,7 @@ func NewHandlerWithOptions(
 		s.registerAdminRoutes(mux)
 		s.registerAdminPolicyRoutes(mux)
 		s.registerAdminACLRoutes(mux)
+		s.registerAdminInviteRoutes(mux)
 		if cfg.AdminMountPath != "" {
 			s.mountAdminUI(mux, cfg.AdminMountPath)
 		}
@@ -497,7 +537,7 @@ type publicStatusResponse struct {
 	Version               string `json:"version"`
 	ChannelCount          int    `json:"channel_count"`
 	ActiveUsers           *int   `json:"active_users,omitempty"`
-	MaxUsers              int    `json:"max_users"`
+	MaxUsers              *int   `json:"max_users,omitempty"`
 	AllowAnonymous        bool   `json:"allow_anonymous"`
 	ServerLoopbackEnabled bool   `json:"server_loopback_enabled"`
 	ServerTime            string `json:"server_time"`
@@ -516,6 +556,7 @@ type createTokenRequest struct {
 	DisplayName string            `json:"display_name"`
 	Metadata    string            `json:"metadata"`
 	Password    string            `json:"password,omitempty"`
+	Passphrase  string            `json:"passphrase,omitempty"`
 	Attributes  map[string]string `json:"attributes,omitempty"`
 }
 
@@ -524,6 +565,7 @@ type refreshTokenRequest struct {
 	DisplayName   string            `json:"display_name,omitempty"`
 	Metadata      string            `json:"metadata,omitempty"`
 	Password      string            `json:"password,omitempty"`
+	Passphrase    string            `json:"passphrase,omitempty"`
 	Attributes    map[string]string `json:"attributes,omitempty"`
 	PreviousToken string            `json:"previous_token,omitempty"`
 }
@@ -612,12 +654,16 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var activeUsers *int
-	if s.cfg.PublicStatsEnabled {
-		_, _, activeParticipants := s.operationalCounts()
-		activeUsers = &activeParticipants
+	var maxUsersPtr *int
+	if s.cfg.StatusExposeCounts {
+		maxUsersPtr = &maxUsers
+		if s.cfg.PublicStatsEnabled {
+			_, _, activeParticipants := s.operationalCounts()
+			activeUsers = &activeParticipants
+		}
 	}
 
-	allowAnonymous := true
+	allowAnonymous := s.auth == nil || (!s.auth.RequiresSessionForToken() && !s.auth.HasInstancePassphrase())
 	if s.policy != nil {
 		state, err := s.policy.GetAllowlist(r.Context())
 		if err != nil {
@@ -632,7 +678,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Version:               s.cfg.ServerVersion,
 		ChannelCount:          channelCount,
 		ActiveUsers:           activeUsers,
-		MaxUsers:              maxUsers,
+		MaxUsers:              maxUsersPtr,
 		AllowAnonymous:        allowAnonymous,
 		ServerLoopbackEnabled: s.cfg.ServerLoopbackEnabled,
 		ServerTime:            time.Now().UTC().Format(time.RFC3339),
@@ -903,18 +949,8 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	identity := strings.TrimSpace(req.Identity)
-	if identity == "" {
-		writeError(w, http.StatusBadRequest, "invalid_identity", "identity is required")
-		return
-	}
-	if utf8.RuneCountInString(identity) > maxIdentityLength {
-		writeError(w, http.StatusBadRequest, "invalid_identity", "identity exceeds maximum length")
-		return
-	}
-	displayName := strings.TrimSpace(req.DisplayName)
-	if utf8.RuneCountInString(displayName) > maxDisplayNameLen {
-		writeError(w, http.StatusBadRequest, "invalid_display_name", "display_name exceeds maximum length")
+	identity, displayName, userID, ok := s.resolveTokenIdentity(w, r, req.Identity, req.DisplayName, req.Passphrase)
+	if !ok {
 		return
 	}
 	if err := livekit.ValidateMetadata(req.Metadata); err != nil {
@@ -957,7 +993,7 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	res, ok := s.mintChannelJoinToken(w, ch, identity, displayName, req.Metadata, attrs, perms)
+	res, ok := s.mintChannelJoinToken(w, ch, userID, identity, displayName, req.Metadata, attrs, perms)
 	if !ok {
 		return
 	}
@@ -991,18 +1027,8 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	identity := strings.TrimSpace(req.Identity)
-	if identity == "" {
-		writeError(w, http.StatusBadRequest, "invalid_identity", "identity is required")
-		return
-	}
-	if utf8.RuneCountInString(identity) > maxIdentityLength {
-		writeError(w, http.StatusBadRequest, "invalid_identity", "identity exceeds maximum length")
-		return
-	}
-	displayName := strings.TrimSpace(req.DisplayName)
-	if utf8.RuneCountInString(displayName) > maxDisplayNameLen {
-		writeError(w, http.StatusBadRequest, "invalid_display_name", "display_name exceeds maximum length")
+	identity, displayName, userID, ok := s.resolveTokenIdentity(w, r, req.Identity, req.DisplayName, req.Passphrase)
+	if !ok {
 		return
 	}
 	if err := livekit.ValidateMetadata(req.Metadata); err != nil {
@@ -1050,7 +1076,7 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	res, ok := s.mintChannelJoinToken(w, ch, identity, displayName, req.Metadata, attrs, perms)
+	res, ok := s.mintChannelJoinToken(w, ch, userID, identity, displayName, req.Metadata, attrs, perms)
 	if !ok {
 		return
 	}
@@ -1089,7 +1115,7 @@ func (s *Server) enforceChannelEnterACL(w http.ResponseWriter, r *http.Request, 
 func (s *Server) mintChannelJoinToken(
 	w http.ResponseWriter,
 	ch channel.Channel,
-	identity, displayName, metadata string,
+	userID, identity, displayName, metadata string,
 	attrs map[string]string,
 	perms acl.EffectivePermissions,
 ) (livekit.TokenResult, bool) {
@@ -1110,6 +1136,7 @@ func (s *Server) mintChannelJoinToken(
 	}
 
 	res, err := s.minter.MintJoinToken(livekit.TokenRequest{
+		UserID:            userID,
 		Identity:          identity,
 		DisplayName:       displayName,
 		RoomName:          ch.RoomName(),
