@@ -52,6 +52,9 @@ public sealed partial class MainWindow : Window
     private readonly MumboSessionStore _session;
     private readonly Win32HotKeyService _hotKeyService = new();
     private readonly HashSet<string> _collapsedChannelIds = new(StringComparer.Ordinal);
+    private int _openParticipantFlyoutCount;
+    private bool _pendingChannelListRebuild;
+    private bool _isDialogOpen;
     private bool _isPttButtonPressed;
     private bool _isHotKeyPttActive;
     private bool _isClosed;
@@ -110,6 +113,8 @@ public sealed partial class MainWindow : Window
     private void MainWindow_Closed(object sender, WindowEventArgs args)
     {
         _isClosed = true;
+        _openParticipantFlyoutCount = 0;
+        _pendingChannelListRebuild = false;
         _session.PropertyChanged -= OnSessionPropertyChanged;
         Activated -= MainWindow_Activated;
         PttButton.PointerCaptureLost -= PttButton_PointerEnded;
@@ -206,7 +211,15 @@ public sealed partial class MainWindow : Window
         ApplySidebarVisibility();
         UpdateToolbarState(connected);
         UpdateBookmarksList();
-        RebuildChannelCards();
+        if (_openParticipantFlyoutCount > 0)
+        {
+            _pendingChannelListRebuild = true;
+        }
+        else
+        {
+            RebuildChannelCards();
+        }
+
         UpdateSelectedChannelHeader();
         UpdateVadMeters();
         UpdateChatFeed();
@@ -671,6 +684,7 @@ public sealed partial class MainWindow : Window
     {
         ParticipantAudioPreference pref = _session.GetParticipantAudioPreference(participant.Identity);
         string identity = participant.Identity;
+        bool isUpdatingFlyout = false;
 
         var panel = new StackPanel
         {
@@ -708,6 +722,11 @@ public sealed partial class MainWindow : Window
         };
         slider.ValueChanged += (_, e) =>
         {
+            if (isUpdatingFlyout)
+            {
+                return;
+            }
+
             double normalized = ParticipantAudioPreference.NormalizeVolume(e.NewValue / 100.0);
             volumeValueText.Text = WorkspaceFormatting.FormatVolumePercent(normalized);
             _session.SetParticipantVolume(identity, normalized);
@@ -723,6 +742,11 @@ public sealed partial class MainWindow : Window
         };
         localMuteToggle.Click += (_, _) =>
         {
+            if (isUpdatingFlyout)
+            {
+                return;
+            }
+
             bool nextMuted = localMuteToggle.IsChecked == true;
             localMuteToggle.Content = nextMuted ? "Locally Muted" : "Local Mute";
             _session.SetParticipantLocalMuted(identity, nextMuted);
@@ -736,16 +760,35 @@ public sealed partial class MainWindow : Window
         };
         resetButton.Click += (_, _) =>
         {
-            _session.ResetParticipantAudio(identity);
-            slider.Value = ParticipantAudioPreference.DefaultVolume * 100.0;
-            localMuteToggle.IsChecked = false;
-            localMuteToggle.Content = "Local Mute";
-            volumeValueText.Text = WorkspaceFormatting.FormatVolumePercent(ParticipantAudioPreference.DefaultVolume);
+            isUpdatingFlyout = true;
+            try
+            {
+                _session.ResetParticipantAudio(identity);
+                slider.Value = ParticipantAudioPreference.DefaultVolume * 100.0;
+                localMuteToggle.IsChecked = false;
+                localMuteToggle.Content = "Local Mute";
+                volumeValueText.Text = WorkspaceFormatting.FormatVolumePercent(ParticipantAudioPreference.DefaultVolume);
+            }
+            finally
+            {
+                isUpdatingFlyout = false;
+            }
         };
         actionsRow.Children.Add(resetButton);
         panel.Children.Add(actionsRow);
 
-        return new Flyout { Content = panel };
+        var flyout = new Flyout { Content = panel };
+        flyout.Opened += (_, _) => _openParticipantFlyoutCount++;
+        flyout.Closed += (_, _) =>
+        {
+            _openParticipantFlyoutCount = Math.Max(0, _openParticipantFlyoutCount - 1);
+            if (_openParticipantFlyoutCount == 0 && _pendingChannelListRebuild && !_isClosed)
+            {
+                _pendingChannelListRebuild = false;
+                RebuildChannelCards();
+            }
+        };
+        return flyout;
     }
 
     private void UpdateSelectedChannelHeader()
@@ -1090,8 +1133,54 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void DisconnectButton_Click(object sender, RoutedEventArgs e) =>
-        await _session.DisconnectAsync();
+    private async Task<ContentDialogResult?> ShowDialogSafeAsync(ContentDialog dialog)
+    {
+        if (_isClosed || _isDialogOpen || RootGrid.XamlRoot is null)
+        {
+            return null;
+        }
+
+        _isDialogOpen = true;
+        dialog.XamlRoot = RootGrid.XamlRoot;
+        try
+        {
+            return await dialog.ShowAsync();
+        }
+        catch (Exception ex)
+        {
+            ShowErrorBar("Dialog error", ex.Message);
+            return null;
+        }
+        finally
+        {
+            _isDialogOpen = false;
+        }
+    }
+
+    private void ShowErrorBar(string title, string message)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        StatusInfoBar.Title = title;
+        StatusInfoBar.Message = message;
+        StatusInfoBar.Severity = InfoBarSeverity.Error;
+        StatusInfoBar.IsOpen = true;
+    }
+
+    private async void DisconnectButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await _session.DisconnectAsync();
+        }
+        catch (Exception ex)
+        {
+            ShowErrorBar("Disconnect failed", ex.Message);
+        }
+    }
 
     private async void RefreshButton_Click(object sender, RoutedEventArgs e)
     {
@@ -1132,10 +1221,9 @@ public sealed partial class MainWindow : Window
             PrimaryButtonText = "Create",
             CloseButtonText = "Cancel",
             Content = panel,
-            XamlRoot = RootGrid.XamlRoot,
         };
 
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary || string.IsNullOrWhiteSpace(nameBox.Text))
+        if (await ShowDialogSafeAsync(dialog) != ContentDialogResult.Primary || string.IsNullOrWhiteSpace(nameBox.Text))
         {
             return;
         }
@@ -1166,7 +1254,15 @@ public sealed partial class MainWindow : Window
             && string.Equals(_session.ActiveChannelId, channelId, StringComparison.Ordinal);
         if (isJoined)
         {
-            await _session.LeaveChannelAsync();
+            try
+            {
+                await _session.LeaveChannelAsync();
+            }
+            catch (Exception ex)
+            {
+                ShowErrorBar("Leave failed", ex.Message);
+            }
+
             return;
         }
 
@@ -1207,31 +1303,80 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void LeaveChannelButton_Click(object sender, RoutedEventArgs e) =>
-        await _session.LeaveChannelAsync();
+    private async void LeaveChannelButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await _session.LeaveChannelAsync();
+        }
+        catch (Exception ex)
+        {
+            ShowErrorBar("Leave failed", ex.Message);
+        }
+    }
 
     private async void MuteButton_Click(object sender, RoutedEventArgs e)
     {
-        await _session.ToggleMuteAsync();
-        UpdateToolbarState(_session.IsConnected);
+        try
+        {
+            await _session.ToggleMuteAsync();
+        }
+        catch (Exception ex)
+        {
+            ShowErrorBar("Mute failed", ex.Message);
+        }
+        finally
+        {
+            UpdateToolbarState(_session.IsConnected);
+        }
     }
 
     private async void DeafenButton_Click(object sender, RoutedEventArgs e)
     {
-        await _session.ToggleDeafenAsync();
-        UpdateToolbarState(_session.IsConnected);
+        try
+        {
+            await _session.ToggleDeafenAsync();
+        }
+        catch (Exception ex)
+        {
+            ShowErrorBar("Deafen failed", ex.Message);
+        }
+        finally
+        {
+            UpdateToolbarState(_session.IsConnected);
+        }
     }
 
     private async void VadModeButton_Click(object sender, RoutedEventArgs e)
     {
-        await _session.SetTransmitModeAsync(TransmitMode.VoiceActivity);
-        UpdateToolbarState(_session.IsConnected);
+        try
+        {
+            await _session.SetTransmitModeAsync(TransmitMode.VoiceActivity);
+        }
+        catch (Exception ex)
+        {
+            ShowErrorBar("Mode switch failed", ex.Message);
+        }
+        finally
+        {
+            UpdateToolbarState(_session.IsConnected);
+        }
     }
 
     private async void PttModeButton_Click(object sender, RoutedEventArgs e)
     {
-        await _session.SetTransmitModeAsync(TransmitMode.PushToTalk);
-        UpdateToolbarState(_session.IsConnected);
+        try
+        {
+            await _session.SetTransmitModeAsync(TransmitMode.PushToTalk);
+        }
+        catch (Exception ex)
+        {
+            ShowErrorBar("Mode switch failed", ex.Message);
+        }
+        finally
+        {
+            UpdateToolbarState(_session.IsConnected);
+        }
     }
 
     private async void PttButton_PointerPressed(object sender, PointerRoutedEventArgs e)
@@ -1242,7 +1387,14 @@ public sealed partial class MainWindow : Window
         }
 
         _isPttButtonPressed = true;
-        await _session.SetPushToTalkActiveAsync(true);
+        try
+        {
+            await _session.SetPushToTalkActiveAsync(true);
+        }
+        catch (Exception ex)
+        {
+            ShowErrorBar("PTT failed", ex.Message);
+        }
     }
 
     private async void PttButton_PointerReleased(object sender, PointerRoutedEventArgs e) =>
@@ -1261,7 +1413,14 @@ public sealed partial class MainWindow : Window
         _isPttButtonPressed = false;
         if (_session.TransmitMode == TransmitMode.PushToTalk)
         {
-            await _session.SetPushToTalkActiveAsync(false);
+            try
+            {
+                await _session.SetPushToTalkActiveAsync(false);
+            }
+            catch (Exception ex)
+            {
+                ShowErrorBar("PTT release failed", ex.Message);
+            }
         }
     }
 
@@ -1284,9 +1443,8 @@ public sealed partial class MainWindow : Window
                     : "End-to-end encryption is disabled for this channel.",
                 TextWrapping = TextWrapping.Wrap,
             },
-            XamlRoot = RootGrid.XamlRoot,
         };
-        await dialog.ShowAsync();
+        await ShowDialogSafeAsync(dialog);
     }
 
     private void ShareActionButton_Click(object sender, RoutedEventArgs e) =>
@@ -1327,9 +1485,8 @@ public sealed partial class MainWindow : Window
             Title = $"Streams — #{channel.Name}",
             CloseButtonText = "Close",
             Content = panel,
-            XamlRoot = RootGrid.XamlRoot,
         };
-        await dialog.ShowAsync();
+        await ShowDialogSafeAsync(dialog);
     }
 
     private async void AudioSettingsButton_Click(object sender, RoutedEventArgs e)
@@ -1374,10 +1531,9 @@ public sealed partial class MainWindow : Window
             PrimaryButtonText = "Apply",
             CloseButtonText = "Cancel",
             Content = panel,
-            XamlRoot = RootGrid.XamlRoot,
         };
 
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+        if (await ShowDialogSafeAsync(dialog) == ContentDialogResult.Primary)
         {
             _session.SetVadThresholds(
                 (float)(lowerSlider.Value / 100.0),

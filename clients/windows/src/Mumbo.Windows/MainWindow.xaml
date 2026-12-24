@@ -227,7 +227,7 @@
 
                     <Grid Grid.Row="0">
                         <TextBox x:Name="SearchBox"
-                                 PlaceholderText="Filter channels or users..."
+                                 PlaceholderText="Filter channels..."
                                  TextChanged="SearchBox_TextChanged" />
                     </Grid>
 
