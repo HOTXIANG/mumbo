@@ -33,6 +33,18 @@ public interface IVoiceTransport
     Task SetDeafenedAsync(bool deafened, CancellationToken cancellationToken = default);
 
     Task SetTransmittingAsync(bool transmitting, CancellationToken cancellationToken = default);
+
+    string? SelectedInputDeviceId => null;
+
+    string? SelectedOutputDeviceId => null;
+
+    AudioDeviceList ListAudioDevices() => AudioDeviceList.Empty;
+
+    Task SetInputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default) =>
+        Task.CompletedTask;
+
+    Task SetOutputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default) =>
+        Task.CompletedTask;
 }
 
 /// <summary>
@@ -42,6 +54,24 @@ public interface IVoiceTransport
 public sealed class MockVoiceTransport : IVoiceTransport
 {
     private readonly List<ParticipantState> _participants = [];
+    private List<AudioDeviceInfo> _inputDevices =
+    [
+        new AudioDeviceInfo(
+            Id: "mock-input-default",
+            Name: "Default Microphone",
+            Kind: "input",
+            Index: 0,
+            IsDefault: true),
+    ];
+    private List<AudioDeviceInfo> _outputDevices =
+    [
+        new AudioDeviceInfo(
+            Id: "mock-output-default",
+            Name: "Default Speakers",
+            Kind: "output",
+            Index: 0,
+            IsDefault: true),
+    ];
 
     public VoiceConnectionState ConnectionState { get; private set; } = VoiceConnectionState.Disconnected;
 
@@ -55,9 +85,59 @@ public sealed class MockVoiceTransport : IVoiceTransport
 
     public bool IsTransmitting { get; private set; }
 
+    public string? SelectedInputDeviceId { get; private set; }
+
+    public string? SelectedOutputDeviceId { get; private set; }
+
     public IReadOnlyList<ParticipantState> Participants => _participants.AsReadOnly();
 
     public event EventHandler? StateChanged;
+
+    /// <summary>Replaces the simulated audio input and output device lists for testing.</summary>
+    public void SetAvailableAudioDevices(
+        IEnumerable<AudioDeviceInfo> inputs,
+        IEnumerable<AudioDeviceInfo> outputs)
+    {
+        ArgumentNullException.ThrowIfNull(inputs);
+        ArgumentNullException.ThrowIfNull(outputs);
+        _inputDevices = [.. inputs];
+        _outputDevices = [.. outputs];
+    }
+
+    public AudioDeviceList ListAudioDevices() =>
+        new(
+            Inputs: _inputDevices.AsReadOnly(),
+            Outputs: _outputDevices.AsReadOnly(),
+            SelectedInputId: SelectedInputDeviceId,
+            SelectedOutputId: SelectedOutputDeviceId);
+
+    public Task SetInputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        string? normalized = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId.Trim();
+        if (normalized is not null && !_inputDevices.Any(d => string.Equals(d.Id, normalized, StringComparison.Ordinal)))
+        {
+            throw new InvalidOperationException($"Input device not found: {normalized}");
+        }
+
+        SelectedInputDeviceId = normalized;
+        RaiseStateChanged();
+        return Task.CompletedTask;
+    }
+
+    public Task SetOutputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        string? normalized = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId.Trim();
+        if (normalized is not null && !_outputDevices.Any(d => string.Equals(d.Id, normalized, StringComparison.Ordinal)))
+        {
+            throw new InvalidOperationException($"Output device not found: {normalized}");
+        }
+
+        SelectedOutputDeviceId = normalized;
+        RaiseStateChanged();
+        return Task.CompletedTask;
+    }
 
     public Task ConnectAsync(JoinTokenResponse token, CancellationToken cancellationToken = default)
     {

@@ -11,7 +11,7 @@ namespace Mumbo.Core.Interop;
 /// <list type="bullet">
 ///   <item><see cref="mumbo_voice_version"/> returns a static UTF-8 pointer and must never be freed.</item>
 ///   <item>Opaque handles returned by <see cref="mumbo_voice_create"/> must be released with <see cref="mumbo_voice_destroy"/>.</item>
-///   <item>Heap-allocated pointers returned by <see cref="mumbo_voice_state_json"/>, <see cref="mumbo_voice_qos_json"/>, <see cref="mumbo_voice_poll_channel_switch_json"/>, and <see cref="mumbo_voice_handle_channel_switch_rpc"/> must be released with <see cref="mumbo_voice_free_string"/>.</item>
+///   <item>Heap-allocated pointers returned by <see cref="mumbo_voice_state_json"/>, <see cref="mumbo_voice_qos_json"/>, <see cref="mumbo_voice_list_audio_devices_json"/>, <see cref="mumbo_voice_poll_channel_switch_json"/>, and <see cref="mumbo_voice_handle_channel_switch_rpc"/> must be released with <see cref="mumbo_voice_free_string"/>.</item>
 /// </list>
 /// </remarks>
 public static partial class MumboVoiceNative
@@ -80,6 +80,15 @@ public static partial class MumboVoiceNative
 
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_qos_json")]
     private static partial nint mumbo_voice_qos_json(nint handle);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_list_audio_devices_json")]
+    private static partial nint mumbo_voice_list_audio_devices_json(nint handle);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_set_input_device")]
+    private static partial int mumbo_voice_set_input_device(nint handle, nint deviceIdUtf8);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_set_output_device")]
+    private static partial int mumbo_voice_set_output_device(nint handle, nint deviceIdUtf8);
 
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_handle_channel_switch_rpc")]
     private static partial int mumbo_voice_handle_channel_switch_rpc(
@@ -312,6 +321,65 @@ public static partial class MumboVoiceNative
 
     /// <summary>Returns the latest sanitized <c>AudioQoSStats</c> JSON snapshot, or null if unavailable.</summary>
     public static string? GetQosJson(nint handle) => ReadAndFreeNativeString(handle == nint.Zero ? nint.Zero : mumbo_voice_qos_json(handle));
+
+    /// <summary>
+    /// Queries available audio input/output devices and selected device IDs as JSON.
+    /// Native strings are freed via <c>mumbo_voice_free_string</c>.
+    /// </summary>
+    public static string? ListAudioDevicesJson(nint handle) =>
+        ReadAndFreeNativeString(handle == nint.Zero ? nint.Zero : mumbo_voice_list_audio_devices_json(handle));
+
+    /// <summary>
+    /// Selects the preferred audio input (microphone) device by UTF-8 device ID.
+    /// Passing <see langword="null"/> or an empty string resets to the system default device.
+    /// Returns <c>0</c> on success and a non-zero error code on failure.
+    /// </summary>
+    public static int SetInputDevice(nint handle, string? deviceId)
+    {
+        if (handle == nint.Zero)
+        {
+            return -1;
+        }
+
+        nint idPtr = AllocUtf8OrZero(deviceId);
+        try
+        {
+            return mumbo_voice_set_input_device(handle, idPtr);
+        }
+        finally
+        {
+            if (idPtr != nint.Zero)
+            {
+                Marshal.FreeHGlobal(idPtr);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Selects the preferred audio output (speaker/headset) device by UTF-8 device ID.
+    /// Passing <see langword="null"/> or an empty string resets to the system default device.
+    /// Returns <c>0</c> on success and a non-zero error code on failure.
+    /// </summary>
+    public static int SetOutputDevice(nint handle, string? deviceId)
+    {
+        if (handle == nint.Zero)
+        {
+            return -1;
+        }
+
+        nint idPtr = AllocUtf8OrZero(deviceId);
+        try
+        {
+            return mumbo_voice_set_output_device(handle, idPtr);
+        }
+        finally
+        {
+            if (idPtr != nint.Zero)
+            {
+                Marshal.FreeHGlobal(idPtr);
+            }
+        }
+    }
 
     /// <summary>Validates an inbound <c>mumbo.channel.switch</c> RPC payload and returns the redacted acknowledgement JSON.</summary>
     public static (int StatusCode, string? AckJson) HandleChannelSwitchRpc(

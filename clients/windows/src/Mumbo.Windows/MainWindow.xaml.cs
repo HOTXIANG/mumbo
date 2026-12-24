@@ -21,6 +21,7 @@ public sealed partial class MainWindow : Window
     private readonly Win32HotKeyService _hotKeyService = new();
     private bool _isPttButtonPressed;
     private bool _isHotKeyPttActive;
+    private bool _isUpdatingAudioDevicePickers;
     private bool _isClosed;
 
     public MainWindow(MumboSessionStore session)
@@ -42,6 +43,19 @@ public sealed partial class MainWindow : Window
         _session.PropertyChanged += OnSessionPropertyChanged;
         Closed += MainWindow_Closed;
         UpdateUi();
+        _ = RestoreAudioDevicePreferencesSafeAsync();
+    }
+
+    private async Task RestoreAudioDevicePreferencesSafeAsync()
+    {
+        try
+        {
+            await _session.RestoreAudioDevicePreferencesAsync();
+        }
+        catch
+        {
+            // Non-fatal fallback toast is surfaced by MumboSessionStore.
+        }
     }
 
     private void LoadCoreVersionBadge()
@@ -166,7 +180,69 @@ public sealed partial class MainWindow : Window
         RebuildChannelTreeView();
         UpdateSelectedChannelDetails();
         UpdateParticipantsList();
+        UpdateAudioDevicePickers();
         UpdateToastBar();
+    }
+
+    private void UpdateAudioDevicePickers()
+    {
+        _isUpdatingAudioDevicePickers = true;
+        try
+        {
+            PopulateDeviceComboBox(InputDeviceComboBox, _session.InputDevices, _session.SelectedInputDeviceId);
+            PopulateDeviceComboBox(OutputDeviceComboBox, _session.OutputDevices, _session.SelectedOutputDeviceId);
+        }
+        finally
+        {
+            _isUpdatingAudioDevicePickers = false;
+        }
+    }
+
+    private static void PopulateDeviceComboBox(
+        ComboBox comboBox,
+        IReadOnlyList<AudioDeviceInfo> devices,
+        string? selectedDeviceId)
+    {
+        var desired = new List<AudioDeviceComboItem>(devices.Count + 1)
+        {
+            new(null, "System Default"),
+        };
+        AudioDeviceComboItem selectedItem = desired[0];
+        foreach (AudioDeviceInfo device in devices)
+        {
+            string label = string.IsNullOrWhiteSpace(device.Name) ? device.Id : device.Name;
+            var item = new AudioDeviceComboItem(device.Id, label);
+            desired.Add(item);
+            if (selectedDeviceId is not null
+                && string.Equals(device.Id, selectedDeviceId, StringComparison.Ordinal))
+            {
+                selectedItem = item;
+            }
+        }
+
+        bool itemsChanged = comboBox.Items.Count != desired.Count;
+        if (!itemsChanged)
+        {
+            for (int i = 0; i < desired.Count; i++)
+            {
+                if (comboBox.Items[i] is not AudioDeviceComboItem existing || existing != desired[i])
+                {
+                    itemsChanged = true;
+                    break;
+                }
+            }
+        }
+
+        if (itemsChanged)
+        {
+            comboBox.Items.Clear();
+            foreach (AudioDeviceComboItem item in desired)
+            {
+                comboBox.Items.Add(item);
+            }
+        }
+
+        comboBox.SelectedItem = selectedItem;
     }
 
     private void RebuildChannelTreeView()
@@ -461,9 +537,76 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void AudioSettingsFlyout_Opening(object? sender, object e)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        _session.RefreshAudioDevices();
+        UpdateAudioDevicePickers();
+    }
+
+    private void RefreshAudioDevicesButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        _session.RefreshAudioDevices();
+        UpdateAudioDevicePickers();
+    }
+
+    private async void InputDeviceComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isClosed || _isUpdatingAudioDevicePickers)
+        {
+            return;
+        }
+
+        if (InputDeviceComboBox.SelectedItem is AudioDeviceComboItem item)
+        {
+            try
+            {
+                await _session.SetInputDeviceAsync(item.DeviceId);
+            }
+            catch
+            {
+                // Fallback warning toast is surfaced by MumboSessionStore.
+            }
+        }
+    }
+
+    private async void OutputDeviceComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isClosed || _isUpdatingAudioDevicePickers)
+        {
+            return;
+        }
+
+        if (OutputDeviceComboBox.SelectedItem is AudioDeviceComboItem item)
+        {
+            try
+            {
+                await _session.SetOutputDeviceAsync(item.DeviceId);
+            }
+            catch
+            {
+                // Fallback warning toast is surfaced by MumboSessionStore.
+            }
+        }
+    }
+
     private void StatusInfoBar_Closed(InfoBar sender, InfoBarClosedEventArgs args)
     {
         _session.DismissToast();
+    }
+
+    private sealed record AudioDeviceComboItem(string? DeviceId, string Label)
+    {
+        public override string ToString() => Label;
     }
 
     private sealed record ChannelTreeItem(Channel Channel)

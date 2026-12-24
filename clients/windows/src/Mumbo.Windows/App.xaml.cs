@@ -16,7 +16,8 @@ public partial class App : Application
         InitializeComponent();
         Session = new MumboSessionStore(
             transport: NativeVoiceTransport.CreateDefault(),
-            bookmarkStore: new JsonBookmarkStore());
+            bookmarkStore: new JsonBookmarkStore(),
+            audioDevicePreferenceStore: new JsonAudioDevicePreferenceStore());
     }
 
     public MumboSessionStore Session { get; }
