@@ -35,6 +35,8 @@ tags:
     description: AI-native Model Context Protocol (MCP) Streamable HTTP endpoint
   - name: admin
     description: Fail-closed operator authentication and redacted runtime configuration API
+  - name: profiles
+    description: Authenticated user profiles and pluggable avatar file/object storage with ETag caching
 
 paths:
   /healthz:
@@ -3813,6 +3815,300 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/users/{id}/profile:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: User identity
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+    get:
+      tags: [profiles]
+      operationId: getUserProfile
+      summary: Get a user profile
+      description: |
+        Returns the user's profile metadata (display name, sanitized bio, and avatar
+        ETag/MIME/size metadata). Requires a valid `Authorization: Bearer <join JWT>` header.
+      responses:
+        "200":
+          description: User profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserProfile"
+        "400":
+          description: Invalid user id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      tags: [profiles]
+      operationId: updateUserProfile
+      summary: Update the authenticated user's own profile
+      description: |
+        Updates `display_name` and/or `bio` for the authenticated user (`{id}` must
+        match the bearer token identity). Strips control characters, enforces UTF-8
+        and 2048-byte bio limit, and rejects unsanitized raw HTML or dangerous URI schemes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateUserProfileRequest"
+      responses:
+        "200":
+          description: Updated user profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserProfile"
+        "400":
+          description: Invalid payload, empty update, or disallowed raw HTML
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Attempted to modify another user's profile or blocked by access policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Bio exceeds maximum byte length (2048 bytes)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/users/{id}/avatar:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: User identity
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+    get:
+      tags: [profiles]
+      operationId: getUserAvatar
+      summary: Fetch a user's avatar image with ETag caching
+      description: |
+        Returns the raw validated avatar image bytes (zero server-side transcoding)
+        with its magic-byte-detected `Content-Type` and strong SHA-256 `ETag`.
+        Honors `If-None-Match` and returns `304 Not Modified` when unchanged.
+      parameters:
+        - name: If-None-Match
+          in: header
+          required: false
+          description: Previously cached avatar ETag
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Raw avatar image bytes
+          headers:
+            ETag:
+              description: Quoted SHA-256 hex digest of the avatar bytes
+              schema:
+                type: string
+            Cache-Control:
+              description: "`private, max-age=0, must-revalidate`"
+              schema:
+                type: string
+          content:
+            image/png:
+              schema:
+                type: string
+                format: binary
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+            image/webp:
+              schema:
+                type: string
+                format: binary
+        "304":
+          description: Avatar unchanged (matched `If-None-Match` ETag)
+          headers:
+            ETag:
+              description: Quoted SHA-256 hex digest of the avatar bytes
+              schema:
+                type: string
+        "401":
+          description: Missing, invalid, or expired bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: User has no avatar uploaded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    put:
+      tags: [profiles]
+      operationId: uploadUserAvatar
+      summary: Upload or replace the authenticated user's avatar
+      description: |
+        Stores raw avatar image bytes in pluggable file/object storage (`#26-D3=A`)
+        without server-side image transcoding. Enforces configured max byte limit
+        (`MUMBO_AVATAR_MAX_BYTES`, default 2 MiB) and PNG/JPEG/WebP magic-byte validation.
+      requestBody:
+        required: true
+        content:
+          image/png:
+            schema:
+              type: string
+              format: binary
+          image/jpeg:
+            schema:
+              type: string
+              format: binary
+          image/webp:
+            schema:
+              type: string
+              format: binary
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: Avatar stored
+          headers:
+            ETag:
+              description: Quoted SHA-256 hex digest of the stored avatar
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AvatarUploadResponse"
+        "400":
+          description: Empty payload or invalid user id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Attempted to upload another user's avatar or blocked by access policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Avatar exceeds configured `MUMBO_AVATAR_MAX_BYTES` limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "415":
+          description: Payload magic bytes are not valid PNG, JPEG, or WebP (or contradict `Content-Type`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      tags: [profiles]
+      operationId: deleteUserAvatar
+      summary: Delete the authenticated user's avatar
+      description: Idempotently deletes the caller's avatar blob and clears avatar metadata on their profile.
+      responses:
+        "204":
+          description: Avatar deleted
+        "401":
+          description: Missing, invalid, or expired bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Attempted to delete another user's avatar
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/users/{id}/bio:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Target user identity whose bio will be reset
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+    delete:
+      tags: [admin, profiles]
+      operationId: adminResetUserBio
+      summary: Reset a target user's bio (moderator+)
+      description: |
+        Clears strictly the target user's (`{id}`) bio while leaving the caller's own
+        bio untouched, and records a redacted `admin.user.bio.reset` audit log entry
+        (never logging raw bio content or credentials). Requires `moderator` or `admin` role.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminResetUserBioRequest"
+      responses:
+        "200":
+          description: Target user bio cleared
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminResetUserBioResponse"
+        "400":
+          description: Invalid target user id or malformed request body
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid admin credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient role (requires moderator or admin) or CSRF failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
 components:
   securitySchemes:
     adminSessionCookie:
@@ -6730,6 +7026,84 @@ components:
           type: string
         message:
           $ref: "#/components/schemas/Message"
+
+    UserProfile:
+      type: object
+      required: [user_id, bio, has_avatar]
+      properties:
+        user_id:
+          type: string
+        display_name:
+          type: string
+          maxLength: 128
+        bio:
+          type: string
+          maxLength: 2048
+        has_avatar:
+          type: boolean
+        avatar_etag:
+          type: string
+          description: Lowercase SHA-256 hex digest of the stored avatar when `has_avatar` is true
+        avatar_mime_type:
+          type: string
+          enum: [image/png, image/jpeg, image/webp]
+        avatar_size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        updated_at:
+          type: string
+          format: date-time
+
+    UpdateUserProfileRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        display_name:
+          type: string
+          maxLength: 128
+        bio:
+          type: string
+          maxLength: 2048
+
+    AvatarUploadResponse:
+      type: object
+      required: [user_id, content_type, etag, size_bytes, updated_at]
+      properties:
+        user_id:
+          type: string
+        content_type:
+          type: string
+          enum: [image/png, image/jpeg, image/webp]
+        etag:
+          type: string
+          description: Strong quoted SHA-256 HTTP ETag
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 1
+        updated_at:
+          type: string
+          format: date-time
+
+    AdminResetUserBioRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          description: Optional operator reason recorded (redacted) in the audit log
+
+    AdminResetUserBioResponse:
+      type: object
+      required: [user_id, had_bio, profile]
+      properties:
+        user_id:
+          type: string
+        had_bio:
+          type: boolean
+        profile:
+          $ref: "#/components/schemas/UserProfile"
 
     PresetV2TrackSendRoute:
       type: object
