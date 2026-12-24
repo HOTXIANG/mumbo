@@ -14,6 +14,7 @@ public struct ChannelTreeView: View {
     public let onSelectChannel: (MumboChannel) -> Void
     public let onJoinChannel: ((MumboChannel) -> Void)?
     public let onCreateSubchannel: ((MumboChannel) -> Void)?
+    public let onCopyChannelLink: ((MumboChannel) -> Void)?
     public let onEditChannel: ((MumboChannel) -> Void)?
     public let onShowChannelInfo: ((MumboChannel) -> Void)?
     public let onTogglePinChannel: ((MumboChannel) -> Void)?
@@ -43,6 +44,7 @@ public struct ChannelTreeView: View {
         onSelectChannel: @escaping (MumboChannel) -> Void,
         onJoinChannel: ((MumboChannel) -> Void)? = nil,
         onCreateSubchannel: ((MumboChannel) -> Void)? = nil,
+        onCopyChannelLink: ((MumboChannel) -> Void)? = nil,
         onEditChannel: ((MumboChannel) -> Void)? = nil,
         onShowChannelInfo: ((MumboChannel) -> Void)? = nil,
         onTogglePinChannel: ((MumboChannel) -> Void)? = nil,
@@ -68,6 +70,7 @@ public struct ChannelTreeView: View {
         self.onSelectChannel = onSelectChannel
         self.onJoinChannel = onJoinChannel
         self.onCreateSubchannel = onCreateSubchannel
+        self.onCopyChannelLink = onCopyChannelLink
         self.onEditChannel = onEditChannel
         self.onShowChannelInfo = onShowChannelInfo
         self.onTogglePinChannel = onTogglePinChannel
@@ -135,6 +138,7 @@ public struct ChannelTreeView: View {
                             onSelect: { onSelectChannel(channel) },
                             onJoin: { (onJoinChannel ?? onSelectChannel)(channel) },
                             onCreateSubchannel: onCreateSubchannel.map { handler in { handler(channel) } },
+                            onCopyChannelLink: onCopyChannelLink.map { handler in { handler(channel) } },
                             onEdit: onEditChannel.map { handler in { handler(channel) } },
                             onShowInfo: onShowChannelInfo.map { handler in { handler(channel) } },
                             onTogglePin: onTogglePinChannel.map { handler in { handler(channel) } },
@@ -187,6 +191,9 @@ public struct ChannelTreeView: View {
                             (onJoinChannel ?? onSelectChannel)(channel)
                         },
                         onCreateSubchannel: onCreateSubchannel.map { handler in
+                            { handler(channel) }
+                        },
+                        onCopyChannelLink: onCopyChannelLink.map { handler in
                             { handler(channel) }
                         },
                         onEdit: onEditChannel.map { handler in
@@ -266,6 +273,7 @@ private struct ChannelRowView: View {
     let onSelect: () -> Void
     let onJoin: () -> Void
     let onCreateSubchannel: (() -> Void)?
+    let onCopyChannelLink: (() -> Void)?
     let onEdit: (() -> Void)?
     let onShowInfo: (() -> Void)?
     let onTogglePin: (() -> Void)?
@@ -433,6 +441,11 @@ private struct ChannelRowView: View {
                 if let onCreateSubchannel {
                     Button(action: onCreateSubchannel) {
                         Label("Create Sub-channel", systemImage: "plus.circle")
+                    }
+                }
+                if let onCopyChannelLink {
+                    Button(action: onCopyChannelLink) {
+                        Label("Copy Channel Link", systemImage: "link")
                     }
                 }
                 if let onDelete {

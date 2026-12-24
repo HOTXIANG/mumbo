@@ -3,9 +3,151 @@ import Foundation
 import LiveKit
 import MumboCore
 
+/// Dedicated local playback sink for processed `sidetone` (`MON`) audio.
+/// Pulls frames from `MumboLockFreePCMRingBuffer` inside an `AVAudioSourceNode` render callback
+/// with zero locks, zero heap allocation, and zero mutation of the uplink capture buffer.
+private final class MumboLocalSidetonePlayer: @unchecked Sendable {
+    private let ringBuffer: MumboLockFreePCMRingBuffer
+    private let controlLock = NSLock()
+    private let renderChannelPtrs: UnsafeMutablePointer<UnsafeMutablePointer<Float>>
+    private let sentinel: UnsafeMutablePointer<Float>
+    private var engine: AVAudioEngine?
+    private var sourceNode: AVAudioSourceNode?
+    private var configuredRate: Int = 0
+    private var configuredChannels: Int = 0
+    private var failedRate: Int = 0
+    private var failedChannels: Int = 0
+    private var _isRunning = false
+
+    init(ringBuffer: MumboLockFreePCMRingBuffer) {
+        self.ringBuffer = ringBuffer
+        sentinel = .allocate(capacity: 1)
+        sentinel.initialize(to: 0.0)
+        renderChannelPtrs = .allocate(capacity: ringBuffer.maxChannels)
+        for ch in 0..<ringBuffer.maxChannels {
+            renderChannelPtrs.advanced(by: ch).initialize(to: sentinel)
+        }
+    }
+
+    deinit {
+        stop()
+        renderChannelPtrs.deinitialize(count: ringBuffer.maxChannels)
+        renderChannelPtrs.deallocate()
+        sentinel.deinitialize(count: 1)
+        sentinel.deallocate()
+    }
+
+    var isRunning: Bool {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        return _isRunning
+    }
+
+    func ensureStarted(sampleRateHz: Int, channels: Int) {
+        let clampedRate = max(8_000, sampleRateHz)
+        let clampedChannels = max(1, min(ringBuffer.maxChannels, channels))
+
+        controlLock.lock()
+        defer { controlLock.unlock() }
+
+        if _isRunning && configuredRate == clampedRate && configuredChannels == clampedChannels {
+            return
+        }
+        if !_isRunning && failedRate == clampedRate && failedChannels == clampedChannels {
+            return
+        }
+
+        stopLocked(drainRing: configuredRate != clampedRate || configuredChannels != clampedChannels, clearFailure: true)
+
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: Double(clampedRate),
+            channels: AVAudioChannelCount(clampedChannels),
+            interleaved: false
+        ) else {
+            return
+        }
+
+        let newEngine = AVAudioEngine()
+        let capturedRing = ringBuffer
+        let capturedPtrs = renderChannelPtrs
+        let capturedSentinel = sentinel
+        let node = AVAudioSourceNode(format: format) { _, _, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            let totalFrames = Int(frameCount)
+            let maxCh = min(abl.count, capturedRing.maxChannels)
+            guard maxCh > 0, totalFrames > 0 else { return noErr }
+            let minBytes = totalFrames * MemoryLayout<Float>.size
+            for ch in 0..<maxCh {
+                if let raw = abl[ch].mData, Int(abl[ch].mDataByteSize) >= minBytes {
+                    capturedPtrs[ch] = raw.assumingMemoryBound(to: Float.self)
+                } else {
+                    capturedPtrs[ch] = capturedSentinel
+                    return noErr
+                }
+            }
+            capturedRing.readNonInterleaved(channels: capturedPtrs, channelCount: maxCh, frameCount: totalFrames)
+            return noErr
+        }
+
+        newEngine.attach(node)
+        newEngine.connect(node, to: newEngine.mainMixerNode, format: format)
+
+        do {
+            try newEngine.start()
+            engine = newEngine
+            sourceNode = node
+            configuredRate = clampedRate
+            configuredChannels = clampedChannels
+            failedRate = 0
+            failedChannels = 0
+            _isRunning = true
+        } catch {
+            // Headless environments or unavailable output routes fail open without crashing.
+            // Record the failing format so the 100ms maintenance timer does not recreate engines endlessly.
+            newEngine.stop()
+            engine = nil
+            sourceNode = nil
+            configuredRate = 0
+            configuredChannels = 0
+            failedRate = clampedRate
+            failedChannels = clampedChannels
+            _isRunning = false
+        }
+    }
+
+    func stop() {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        stopLocked(drainRing: true, clearFailure: true)
+    }
+
+    private func stopLocked(drainRing: Bool, clearFailure: Bool) {
+        if let engine {
+            engine.stop()
+            if let sourceNode {
+                engine.detach(sourceNode)
+            }
+        }
+        engine = nil
+        sourceNode = nil
+        configuredRate = 0
+        configuredChannels = 0
+        if clearFailure {
+            failedRate = 0
+            failedChannels = 0
+        }
+        _isRunning = false
+        if drainRing {
+            // Consumer-only drain preserves SPSC single-writer ownership even if capture is still in flight.
+            ringBuffer.drain()
+        }
+    }
+}
+
 /// LiveKit `AudioCustomProcessingDelegate` wrapping a real-time safe `MumboAudioUnitDSPChain`
-/// (plus an optional secondary post-mix chain for dual Master Bus `M1` -> `M2`, or a local
-/// monitor tap for `sidetone` `MON` that never mutates the uplink capture buffer).
+/// (plus optional dual Master Bus `M1` -> `M2`, lock-free pre-fader `input -> masterBus1/2`
+/// sidechain ducking, and local `sidetone` `MON` monitor tap that never mutates uplink capture).
 ///
 /// Audio callback invariants:
 /// - Zero locks (`NSLock`, `os_unfair_lock`, etc.).
@@ -18,6 +160,10 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
     public let chain: MumboAudioUnitDSPChain
     public let secondaryChain: MumboAudioUnitDSPChain?
     public let monitorTapChain: MumboAudioUnitDSPChain?
+    public let monitorRingBuffer: MumboLockFreePCMRingBuffer?
+    public let sidechainBus: MumboSidechainEnvelopeBus?
+    public let primaryDucker: MumboSidechainDucker?
+    public let secondaryDucker: MumboSidechainDucker?
     public let localLoopbackRingBuffer: MumboLockFreeMonitorRingBuffer?
     public let audioGate: MumboInStreamAudioGate?
     public let healthTracker: MumboAudioCallbackHealthTracker?
@@ -33,6 +179,7 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
     private let localLoopbackGainBits: UnsafeMutablePointer<Int32>
     private let uplinkPausedFlag: UnsafeMutablePointer<Int32>
     private let sampleRateAtomic: UnsafeMutablePointer<Int32>
+    private let channelCountAtomic: UnsafeMutablePointer<Int32>
     private let meterRMSBits: UnsafeMutablePointer<Int32>
     private let meterPeakBits: UnsafeMutablePointer<Int32>
     private let meterFrameCount: UnsafeMutablePointer<Int32>
@@ -44,6 +191,10 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         chain: MumboAudioUnitDSPChain,
         secondaryChain: MumboAudioUnitDSPChain? = nil,
         monitorTapChain: MumboAudioUnitDSPChain? = nil,
+        monitorRingBuffer: MumboLockFreePCMRingBuffer? = nil,
+        sidechainBus: MumboSidechainEnvelopeBus? = nil,
+        primaryDucker: MumboSidechainDucker? = nil,
+        secondaryDucker: MumboSidechainDucker? = nil,
         localLoopbackRingBuffer: MumboLockFreeMonitorRingBuffer? = nil,
         audioGate: MumboInStreamAudioGate? = nil,
         healthTracker: MumboAudioCallbackHealthTracker? = nil
@@ -52,6 +203,10 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         self.chain = chain
         self.secondaryChain = secondaryChain
         self.monitorTapChain = monitorTapChain
+        self.monitorRingBuffer = monitorRingBuffer
+        self.sidechainBus = sidechainBus
+        self.primaryDucker = primaryDucker
+        self.secondaryDucker = secondaryDucker
         self.localLoopbackRingBuffer = localLoopbackRingBuffer
         self.audioGate = audioGate
         self.healthTracker = healthTracker
@@ -80,6 +235,8 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         uplinkPausedFlag.initialize(to: 0)
         sampleRateAtomic = .allocate(capacity: 1)
         sampleRateAtomic.initialize(to: 48_000)
+        channelCountAtomic = .allocate(capacity: 1)
+        channelCountAtomic.initialize(to: 1)
         meterRMSBits = .allocate(capacity: 1)
         meterRMSBits.initialize(to: 0)
         meterPeakBits = .allocate(capacity: 1)
@@ -113,6 +270,8 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         uplinkPausedFlag.deallocate()
         sampleRateAtomic.deinitialize(count: 1)
         sampleRateAtomic.deallocate()
+        channelCountAtomic.deinitialize(count: 1)
+        channelCountAtomic.deallocate()
         meterRMSBits.deinitialize(count: 1)
         meterRMSBits.deallocate()
         meterPeakBits.deinitialize(count: 1)
@@ -127,6 +286,13 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
 
     public var audioProcessingName: String {
         cachedName
+    }
+
+    public func configuredFormat() -> (sampleRateHz: Int, channels: Int) {
+        (
+            sampleRateHz: Int(max(8_000, MumboLockFreeAtomics.loadInt32(sampleRateAtomic))),
+            channels: max(1, min(Self.maxChannels, Int(MumboLockFreeAtomics.loadInt32(channelCountAtomic))))
+        )
     }
 
     /// Reads the latest real-time PCM level telemetry lock-free off the audio thread.
@@ -148,6 +314,14 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         MumboLockFreeAtomics.storeInt32(0, to: meterFrameCount)
         MumboLockFreeAtomics.storeBool(false, to: meterGateOpenFlag)
         MumboLockFreeAtomics.storeBool(false, to: meterHasProcessedFlag)
+        if isInputTrack {
+            sidechainBus?.publishPreFaderRMS(0.0, for: .input)
+        } else {
+            primaryDucker?.requestReset()
+            secondaryDucker?.requestReset()
+            sidechainBus?.publishDuckGain(1.0, for: .masterBus1)
+            sidechainBus?.publishDuckGain(1.0, for: .masterBus2)
+        }
     }
 
     public func setMonitorTap(enabled: Bool, gain: Float) {
@@ -182,20 +356,37 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         let clampedRate = max(8_000, sampleRateHz)
         let maxFrames = max(1_024, clampedRate / 25)
         MumboLockFreeAtomics.storeInt32(Int32(clamping: clampedRate), to: sampleRateAtomic)
+        MumboLockFreeAtomics.storeInt32(Int32(clamping: clamped), to: channelCountAtomic)
         chain.configure(sampleRate: clampedRate, channels: clamped, maxFrames: maxFrames)
         secondaryChain?.configure(sampleRate: clampedRate, channels: clamped, maxFrames: maxFrames)
         monitorTapChain?.configure(sampleRate: clampedRate, channels: clamped, maxFrames: maxFrames)
     }
 
     public func audioProcessingProcess(audioBuffer: LKAudioBuffer) {
+        // Lock-free, zero-allocation, zero-ObjC 1/8 callback latency sampling.
+        let sampleStartNs: UInt64
+        if let healthTracker {
+            let shouldSample = isInputTrack
+                ? healthTracker.shouldSampleInputLatency()
+                : healthTracker.shouldSampleOutputLatency()
+            sampleStartNs = shouldSample ? mumboMonotonicNowNs() : 0
+        } else {
+            sampleStartNs = 0
+        }
         defer {
-            // Lock-free, zero-allocation, zero-ObjC timestamp stamp.
             // Silent frames also update health timestamps so silence is never mistaken for a stall.
             if let healthTracker {
+                let endNs = mumboMonotonicNowNs()
                 if isInputTrack {
-                    healthTracker.recordInputCallback()
+                    healthTracker.recordInputCallback(uptimeNs: endNs)
+                    if sampleStartNs != 0 {
+                        healthTracker.recordInputCallbackDuration(endNs >= sampleStartNs ? endNs - sampleStartNs : 0)
+                    }
                 } else {
-                    healthTracker.recordOutputCallback()
+                    healthTracker.recordOutputCallback(uptimeNs: endNs)
+                    if sampleStartNs != 0 {
+                        healthTracker.recordOutputCallbackDuration(endNs >= sampleStartNs ? endNs - sampleStartNs : 0)
+                    }
                 }
             }
         }
@@ -209,11 +400,28 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
             channelPointerStorage[ch] = audioBuffer.rawBuffer(forChannel: ch)
         }
 
+        // Publish pre-fader `input` RMS BEFORE insert chain or gate processing so sidechain
+        // ducking responds to raw mic speech with zero extra latency (Option B / ADR 0005).
+        if isInputTrack, let sidechainBus {
+            if audioGate?.isSidechainKeySuppressed == true {
+                sidechainBus.publishPreFaderRMS(0.0, for: .input)
+            } else {
+                let preLevels = MumboAudioDSPHelpers.computeLevelsNonInterleaved(
+                    from: channelPointerStorage,
+                    channelCount: safeChannels,
+                    frameOffset: 0,
+                    frameCount: frames,
+                    scale: MumboAudioDSPHelpers.int16ToUnit
+                )
+                sidechainBus.publishPreFaderRMS(preLevels.rms, for: .input)
+            }
+        }
+
         chain.processInPlace(channels: channelPointerStorage, channelCount: safeChannels, frameCount: frames)
 
         let clampedFrames = Int32(max(0, min(Int(Int32.max), frames)))
+        let currentRate = Int(max(8_000, MumboLockFreeAtomics.loadInt32(sampleRateAtomic)))
         if isInputTrack, let audioGate {
-            let currentRate = Int(max(8_000, MumboLockFreeAtomics.loadInt32(sampleRateAtomic)))
             audioGate.processInPlace(
                 channels: channelPointerStorage,
                 channelCount: safeChannels,
@@ -231,8 +439,30 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
                 MumboLockFreeAtomics.storeBool(true, to: meterHasProcessedFlag)
             }
         } else {
+            if let primaryDucker, let sidechainBus {
+                let keyRMS = sidechainBus.loadPreFaderRMS(for: .input)
+                let gain1 = primaryDucker.processNonInterleavedInPlace(
+                    channels: channelPointerStorage,
+                    channelCount: safeChannels,
+                    frameCount: frames,
+                    sampleRateHz: currentRate,
+                    keyRMS: keyRMS
+                )
+                sidechainBus.publishDuckGain(gain1, for: .masterBus1)
+            }
             if let secondaryChain {
                 secondaryChain.processInPlace(channels: channelPointerStorage, channelCount: safeChannels, frameCount: frames)
+            }
+            if let secondaryDucker, let sidechainBus {
+                let keyRMS = sidechainBus.loadPreFaderRMS(for: .input)
+                let gain2 = secondaryDucker.processNonInterleavedInPlace(
+                    channels: channelPointerStorage,
+                    channelCount: safeChannels,
+                    frameCount: frames,
+                    sampleRateHz: currentRate,
+                    keyRMS: keyRMS
+                )
+                sidechainBus.publishDuckGain(gain2, for: .masterBus2)
             }
             let levels = MumboAudioDSPHelpers.computeLevelsNonInterleaved(
                 from: channelPointerStorage,
@@ -270,7 +500,8 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
                 channels: channelPointerStorage,
                 channelCount: safeChannels,
                 frameCount: frames,
-                sendGain: gain
+                sendGain: gain,
+                monitorRingBuffer: monitorRingBuffer
             )
         }
 
@@ -292,8 +523,9 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
 }
 
 /// Decouples `MumboUI/AudioPluginRackManager` from `LiveKit` imports while pushing active
-/// `[AVAudioUnit]` chains, dry/wet mix values, stage gains, and validated `TrackSendRoute`s
-/// into LiveKit's 4 fixed rack tracks (`input`, `sidetone`, `masterBus1`, `masterBus2`).
+/// `[AVAudioUnit]` chains, dry/wet mix values, stage gains, sidechain ducking configs,
+/// and validated `TrackSendRoute`s into LiveKit's 4 fixed rack tracks (`input`, `sidetone`,
+/// `masterBus1`, `masterBus2`).
 public final class LiveKitAudioRackBridge: @unchecked Sendable {
     public static let shared = LiveKitAudioRackBridge()
 
@@ -301,6 +533,10 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
     public let sidetoneChain = MumboAudioUnitDSPChain(trackKey: MumboTrackKey.sidetone.rawKey)
     public let masterBus1Chain = MumboAudioUnitDSPChain(trackKey: MumboTrackKey.masterBus1.rawKey)
     public let masterBus2Chain = MumboAudioUnitDSPChain(trackKey: MumboTrackKey.masterBus2.rawKey)
+    public let sidechainBus = MumboSidechainEnvelopeBus()
+    public let masterBus1Ducker = MumboSidechainDucker(config: .disabled)
+    public let masterBus2Ducker = MumboSidechainDucker(config: .disabled)
+    public let sidetoneRingBuffer = MumboLockFreePCMRingBuffer(maxChannels: 2, capacityFrames: 16_384)
     public let inputGate = MumboInStreamAudioGate(mode: .vad)
     public let localLoopbackRingBuffer = MumboLockFreeMonitorRingBuffer(capacityFrames: 16_384, maxChannels: 2)
     public let healthTracker = MumboAudioCallbackHealthTracker()
@@ -308,10 +544,13 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
     /// Backwards-compatible alias for the primary master bus (`masterBus1`).
     public var masterBusChain: MumboAudioUnitDSPChain { masterBus1Chain }
 
+    private lazy var sidetonePlayer = MumboLocalSidetonePlayer(ringBuffer: sidetoneRingBuffer)
     private lazy var inputProcessor = LiveKitAudioRackProcessor(
         trackKey: MumboTrackKey.input.rawKey,
         chain: inputChain,
         monitorTapChain: sidetoneChain,
+        monitorRingBuffer: sidetoneRingBuffer,
+        sidechainBus: sidechainBus,
         localLoopbackRingBuffer: localLoopbackRingBuffer,
         audioGate: inputGate,
         healthTracker: healthTracker
@@ -320,6 +559,9 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         trackKey: MumboTrackKey.masterBus1.rawKey,
         chain: masterBus1Chain,
         secondaryChain: masterBus2Chain,
+        sidechainBus: sidechainBus,
+        primaryDucker: masterBus1Ducker,
+        secondaryDucker: masterBus2Ducker,
         audioGate: nil,
         healthTracker: healthTracker
     )
@@ -333,6 +575,9 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
     private var _onAutoBypassed: (@Sendable (String, String) -> Void)?
     private var _activeRoutes: [TrackSendRoute] = []
     private var _sidetoneEnabled = false
+    private var _duckingConfig: MumboSidechainDuckingConfig = .default
+    private var _master1SidechainGain: Float?
+    private var _master2SidechainGain: Float?
 
     private init() {
         let forwardBypass: @Sendable (String, String) -> Void = { [weak self] trackKey, pluginID in
@@ -392,11 +637,25 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         }
     }
 
+    /// Updates built-in sidechain ducking parameters for `masterBus1` / `masterBus2` lock-free.
+    public func syncDuckingConfig(_ config: MumboSidechainDuckingConfig) {
+        let sanitized = config.sanitized
+        lock.lock()
+        _duckingConfig = sanitized
+        let safeMode = _isSafeModeEnabled
+        let m1Gain = _master1SidechainGain
+        let m2Gain = _master2SidechainGain
+        lock.unlock()
+
+        applyDuckingConfigs(base: sanitized, safeMode: safeMode, m1RouteGain: m1Gain, m2RouteGain: m2Gain)
+    }
+
     /// Synchronizes validated send routes.
     ///
     /// Enforces both structural invariants:
-    /// - `sidetone` only taps `input` `.audio` sends (never mutates uplink capture buffer).
-    /// - Master Buses (`masterBus1`, `masterBus2`) never re-mix upstream sends (prevents comb filtering).
+    /// - `sidetone` only taps `input` `.audio` sends and plays locally without mutating uplink capture.
+    /// - Master Buses (`masterBus1`, `masterBus2`) never re-mix upstream `.audio` sends (prevents comb filtering),
+    ///   while `.sidechain` sends from `input` drive the lock-free pre-fader ducking envelope.
     public func syncRoutes(_ routes: [TrackSendRoute]) {
         let sanitized = MumboTrackSendRouter.sanitizedRoutes(routes)
         let sidetoneSends = MumboTrackSendRouter.effectiveMixableAudioSends(
@@ -410,10 +669,32 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         _ = MumboTrackSendRouter.effectiveMixableAudioSends(for: MumboTrackKey.masterBus1.rawKey, routes: sanitized)
         _ = MumboTrackSendRouter.effectiveMixableAudioSends(for: MumboTrackKey.masterBus2.rawKey, routes: sanitized)
 
+        let m1InputSidechain = MumboTrackSendRouter.effectiveSidechainSends(
+            for: MumboTrackKey.masterBus1.rawKey,
+            routes: sanitized
+        ).first { $0.sourceKey == MumboTrackKey.input.rawKey }
+        let m2InputSidechain = MumboTrackSendRouter.effectiveSidechainSends(
+            for: MumboTrackKey.masterBus2.rawKey,
+            routes: sanitized
+        ).first { $0.sourceKey == MumboTrackKey.input.rawKey }
+
         lock.lock()
         _activeRoutes = sanitized
         _sidetoneEnabled = activeSidetone != nil
+        _master1SidechainGain = m1InputSidechain?.gain
+        _master2SidechainGain = m2InputSidechain?.gain
+        let baseConfig = _duckingConfig
+        let safeMode = _isSafeModeEnabled
+        let shouldPlaySidetone = _isAttached && !_isSafeModeEnabled && activeSidetone != nil
         lock.unlock()
+
+        applyDuckingConfigs(
+            base: baseConfig,
+            safeMode: safeMode,
+            m1RouteGain: m1InputSidechain?.gain,
+            m2RouteGain: m2InputSidechain?.gain
+        )
+        reconcileSidetonePlayback(shouldRun: shouldPlaySidetone)
     }
 
     /// Attaches LiveKit audio processing delegates only when joining a voice room (and Safe Mode is off).
@@ -424,11 +705,13 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
             return
         }
         _isAttached = true
+        let shouldPlaySidetone = _sidetoneEnabled
         lock.unlock()
 
         AudioManager.shared.capturePostProcessingDelegate = inputProcessor
         AudioManager.shared.renderPreProcessingDelegate = masterBusProcessor
         startMaintenanceTimer()
+        reconcileSidetonePlayback(shouldRun: shouldPlaySidetone)
     }
 
     /// Cleanly detaches LiveKit audio processing delegates on disconnect / room teardown.
@@ -444,8 +727,10 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         stopMaintenanceTimer()
         AudioManager.shared.capturePostProcessingDelegate = nil
         AudioManager.shared.renderPreProcessingDelegate = nil
+        sidetonePlayer.stop()
         inputProcessor.resetMeter()
         masterBusProcessor.resetMeter()
+        sidechainBus.reset()
         drainAutoBypassEvents()
         reclaimRetiredSnapshots()
     }
@@ -478,6 +763,10 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         masterBus1Chain.clear()
         masterBus2Chain.clear()
         inputProcessor.setMonitorTap(enabled: false, gain: 0.0)
+        masterBus1Ducker.setEnabled(false, sendGain: 0.0)
+        masterBus2Ducker.setEnabled(false, sendGain: 0.0)
+        sidechainBus.reset()
+        sidetonePlayer.stop()
         inputProcessor.setLocalLoopback(enabled: false, gain: 0.0, muted: true)
         inputProcessor.setUplinkPaused(false)
     }
@@ -524,6 +813,8 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
 
         lock.lock()
         let sidetoneOn = _sidetoneEnabled
+        let m1SCActive = _master1SidechainGain != nil && _duckingConfig.enabled && !_isSafeModeEnabled
+        let m2SCActive = _master2SidechainGain != nil && _duckingConfig.enabled && !_isSafeModeEnabled
         lock.unlock()
 
         return MumboAudioRackMeterSnapshot(
@@ -543,8 +834,49 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
             activeMasterBus2Plugins: master2Meter.activePluginCount,
             sidetoneEnabled: sidetoneOn,
             masterBus1Enabled: true,
-            masterBus2Enabled: master2Meter.activePluginCount > 0
+            masterBus2Enabled: master2Meter.activePluginCount > 0,
+            inputPreFaderRMS: sidechainBus.loadPreFaderRMS(for: .input),
+            masterBus1DuckGain: sidechainBus.loadDuckGain(for: .masterBus1),
+            masterBus2DuckGain: sidechainBus.loadDuckGain(for: .masterBus2),
+            masterBus1SidechainActive: m1SCActive,
+            masterBus2SidechainActive: m2SCActive
         )
+    }
+
+    private func applyDuckingConfigs(
+        base: MumboSidechainDuckingConfig,
+        safeMode: Bool,
+        m1RouteGain: Float?,
+        m2RouteGain: Float?
+    ) {
+        var m1 = base
+        if !safeMode, base.enabled, let routeGain = m1RouteGain {
+            m1.enabled = true
+            m1.sendGain = MumboAudioRackConfig.sanitizeSendGain(base.sendGain * routeGain)
+        } else {
+            m1.enabled = false
+            sidechainBus.publishDuckGain(1.0, for: .masterBus1)
+        }
+        masterBus1Ducker.updateConfig(m1)
+
+        var m2 = base
+        if !safeMode, base.enabled, let routeGain = m2RouteGain {
+            m2.enabled = true
+            m2.sendGain = MumboAudioRackConfig.sanitizeSendGain(base.sendGain * routeGain)
+        } else {
+            m2.enabled = false
+            sidechainBus.publishDuckGain(1.0, for: .masterBus2)
+        }
+        masterBus2Ducker.updateConfig(m2)
+    }
+
+    private func reconcileSidetonePlayback(shouldRun: Bool) {
+        if shouldRun {
+            let fmt = inputProcessor.configuredFormat()
+            sidetonePlayer.ensureStarted(sampleRateHz: fmt.sampleRateHz, channels: fmt.channels)
+        } else {
+            sidetonePlayer.stop()
+        }
     }
 
     private func startMaintenanceTimer() {
@@ -553,8 +885,13 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
         let timer = DispatchSource.makeTimerSource(queue: controlQueue)
         timer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100))
         timer.setEventHandler { [weak self] in
-            self?.drainAutoBypassEvents()
-            self?.reclaimRetiredSnapshots()
+            guard let self else { return }
+            self.drainAutoBypassEvents()
+            self.reclaimRetiredSnapshots()
+            self.lock.lock()
+            let shouldPlay = self._isAttached && !self._isSafeModeEnabled && self._sidetoneEnabled
+            self.lock.unlock()
+            self.reconcileSidetonePlayback(shouldRun: shouldPlay)
         }
         maintenanceTimer = timer
         lock.unlock()

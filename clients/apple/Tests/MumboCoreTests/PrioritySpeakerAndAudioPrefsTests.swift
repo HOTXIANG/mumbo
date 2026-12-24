@@ -594,4 +594,87 @@ final class PrioritySpeakerAndAudioPrefsTests: XCTestCase {
         let prefs = MumboPreferencesStore(userDefaults: defaults, participantAudioStorageKey: "mumbo.bool.duck")
         XCTAssertEqual(prefs.prioritySpeakerDuckFactor, 0.25, accuracy: 1e-9)
     }
+
+    // MARK: - Unified 48 kHz Buffer Tiers, Global Output Volume Detent & Speakerphone
+
+    func testUnified48kHzBufferTiersAndLabels() {
+        XCTAssertEqual(MumboPreferencesStore.lockedSampleRateHz, 48_000)
+        XCTAssertEqual(MumboPreferencesStore.supportedBufferFrameTiers, [64, 128, 256, 480, 512, 1024, 2048])
+
+        XCTAssertEqual(MumboPreferencesStore.nearestBufferFrameTier(to: 16), 64)
+        XCTAssertEqual(MumboPreferencesStore.nearestBufferFrameTier(to: 64), 64)
+        XCTAssertEqual(MumboPreferencesStore.nearestBufferFrameTier(to: 100), 128)
+        XCTAssertEqual(MumboPreferencesStore.nearestBufferFrameTier(to: 256), 256)
+        XCTAssertEqual(MumboPreferencesStore.nearestBufferFrameTier(to: 480), 480)
+        XCTAssertEqual(MumboPreferencesStore.nearestBufferFrameTier(to: 512), 512)
+        XCTAssertEqual(MumboPreferencesStore.nearestBufferFrameTier(to: 960), 1024)
+        XCTAssertEqual(MumboPreferencesStore.nearestBufferFrameTier(to: 4096), 2048)
+
+        XCTAssertEqual(MumboPreferencesStore.bufferTierLabel(for: 480), "480 frames (10 ms)")
+        XCTAssertEqual(MumboPreferencesStore.bufferTierLabel(for: 64), "64 frames (1.3 ms)")
+        XCTAssertEqual(MumboPreferencesStore.bufferTierLabel(for: 2048), "2048 frames (42.7 ms)")
+    }
+
+    func testGlobalOutputVolumeClampAndUnityDetentBoundaries() {
+        XCTAssertEqual(MumboPreferencesStore.globalOutputVolumeRange, 0.0...2.0)
+        XCTAssertEqual(MumboPreferencesStore.globalOutputVolumeDetentTolerance, 0.025, accuracy: 1e-12)
+
+        XCTAssertEqual(MumboPreferencesStore.snapGlobalOutputVolume(-0.2), 0.0)
+        XCTAssertEqual(MumboPreferencesStore.snapGlobalOutputVolume(3.5), 2.0)
+        XCTAssertEqual(MumboPreferencesStore.snapGlobalOutputVolume(.infinity), 2.0)
+        XCTAssertEqual(MumboPreferencesStore.snapGlobalOutputVolume(-.infinity), 0.0)
+        XCTAssertEqual(MumboPreferencesStore.snapGlobalOutputVolume(.nan), 1.0)
+
+        // Detent zone: 1.0 ± 0.025 => [0.975, 1.025]
+        XCTAssertEqual(MumboPreferencesStore.snapGlobalOutputVolume(0.974), 0.974, accuracy: 1e-9)
+        XCTAssertFalse(MumboPreferencesStore.isGlobalOutputVolumeAtUnityDetent(0.974))
+        XCTAssertEqual(MumboPreferencesStore.snapGlobalOutputVolume(0.975), 1.0)
+        XCTAssertTrue(MumboPreferencesStore.isGlobalOutputVolumeAtUnityDetent(0.975))
+        XCTAssertEqual(MumboPreferencesStore.snapGlobalOutputVolume(1.025), 1.0)
+        XCTAssertTrue(MumboPreferencesStore.isGlobalOutputVolumeAtUnityDetent(1.025))
+        XCTAssertEqual(MumboPreferencesStore.snapGlobalOutputVolume(1.026), 1.026, accuracy: 1e-9)
+        XCTAssertFalse(MumboPreferencesStore.isGlobalOutputVolumeAtUnityDetent(1.026))
+    }
+
+    @MainActor
+    func testPreferencesAndSessionStoreSyncGlobalOutputSpeakerphoneAndFallbackToast() {
+        defaults.set(true, forKey: "mumbo.prefs.globalOutputVolume")
+        let prefs = MumboPreferencesStore(userDefaults: defaults, participantAudioStorageKey: "mumbo.output.audio")
+        XCTAssertEqual(prefs.globalOutputVolume, 1.0)
+        XCTAssertTrue(prefs.speakerOutputPreferred)
+
+        let transport = MockVoiceTransport()
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults,
+            preferences: prefs,
+            bookmarksStorageKey: "mumbo.output.bookmarks",
+            recentServersStorageKey: "mumbo.output.recents"
+        )
+
+        // Setting near 100% snaps to 1.0 and syncs to transport.
+        prefs.globalOutputVolume = 1.02
+        XCTAssertEqual(prefs.globalOutputVolume, 1.0)
+        XCTAssertEqual(transport.globalOutputVolume, 1.0)
+
+        prefs.globalOutputVolume = 1.5
+        XCTAssertEqual(transport.globalOutputVolume, 1.5, accuracy: 1e-9)
+
+        prefs.speakerOutputPreferred = false
+        XCTAssertFalse(transport.isSpeakerOutputPreferred)
+
+        prefs.pluginHostBufferFrames = 960
+        XCTAssertEqual(prefs.pluginHostBufferFrames, 1024)
+
+        // Hot-plug fallback callback emits non-blocking toast.
+        transport.onAudioRouteFallback?("Microphone \"USB Mic\" disconnected. Switched to System Default.")
+        XCTAssertEqual(store.toast?.message, "Microphone \"USB Mic\" disconnected. Switched to System Default.")
+        XCTAssertEqual(store.toast?.type, .info)
+
+        // Reload confirms persistence.
+        let reloaded = MumboPreferencesStore(userDefaults: defaults, participantAudioStorageKey: "mumbo.output.audio")
+        XCTAssertEqual(reloaded.globalOutputVolume, 1.5, accuracy: 1e-9)
+        XCTAssertFalse(reloaded.speakerOutputPreferred)
+        XCTAssertEqual(reloaded.pluginHostBufferFrames, 1024)
+    }
 }
