@@ -119,6 +119,7 @@ func (s *Server) handleAdminUpdateRoomMetadata(w http.ResponseWriter, r *http.Re
 	if snap != nil {
 		resultMeta = snap.Metadata
 	}
+	s.metrics.RecordModerationAction("update_metadata")
 	s.emitAudit(r.Context(), AuditEntry{
 		Action:     "room_metadata_updated",
 		TargetType: "room",
@@ -190,6 +191,7 @@ func (s *Server) handleAdminUpdateSubscriptions(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	s.metrics.RecordModerationAction("update_subscriptions")
 	s.emitAudit(r.Context(), AuditEntry{
 		Action:     "participant_subscriptions_updated",
 		TargetType: "participant",

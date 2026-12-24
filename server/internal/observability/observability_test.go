@@ -211,10 +211,16 @@ func TestMetricsPrometheusFormatAndCardinalityGuards(t *testing.T) {
 	m.RecordTokenMint(true)
 	m.RecordTokenMint(false)
 	m.RecordWebhookEvent("participant_joined", true)
+	m.RecordWebhookEvent("participant_connection_aborted", true)
 	m.RecordWebhookEvent("arbitrary-attacker-event-999", false)
 	m.RecordWebhookEvent("", false)
 	m.RecordMCPToolCall(false)
 	m.RecordModerationAction("kick")
+	m.RecordModerationAction("deafen")
+	m.RecordModerationAction("undeafen")
+	m.RecordModerationAction("move")
+	m.RecordModerationAction("update_metadata")
+	m.RecordModerationAction("update_subscriptions")
 	m.RecordModerationAction("unknown-action-xyz")
 
 	rec := httptest.NewRecorder()
@@ -264,11 +270,17 @@ func TestMetricsPrometheusFormatAndCardinalityGuards(t *testing.T) {
 		`mumbo_token_mints_total{outcome="ok"} 1`,
 		`mumbo_token_mints_total{outcome="error"} 1`,
 		`mumbo_webhook_events_total{event="participant_joined",outcome="verified"} 1`,
+		`mumbo_webhook_events_total{event="participant_connection_aborted",outcome="verified"} 1`,
 		`mumbo_webhook_events_total{event="other",outcome="failed"} 1`,
 		`mumbo_webhook_events_total{event="unknown",outcome="failed"} 1`,
 		"mumbo_mcp_tool_calls_total 6",
 		"mumbo_mcp_tool_errors_total 1",
 		`mumbo_moderation_actions_total{action="kick"} 1`,
+		`mumbo_moderation_actions_total{action="deafen"} 1`,
+		`mumbo_moderation_actions_total{action="undeafen"} 1`,
+		`mumbo_moderation_actions_total{action="move"} 1`,
+		`mumbo_moderation_actions_total{action="update_metadata"} 1`,
+		`mumbo_moderation_actions_total{action="update_subscriptions"} 1`,
 		`mumbo_moderation_actions_total{action="other"} 1`,
 	} {
 		if !strings.Contains(body, want) {
@@ -295,4 +307,72 @@ func TestMetricsConcurrency(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestNormalizeAllowlistsSync(t *testing.T) {
+	newRoutes := []string{
+		"GET /api/v1/admin/rooms/{roomName}/participants",
+		"POST /api/v1/admin/rooms/{roomName}/participants/{identity}/kick",
+		"POST /api/v1/admin/rooms/{roomName}/participants/{identity}/mute",
+		"POST /api/v1/admin/rooms/{roomName}/participants/{identity}/deafen",
+		"POST /api/v1/admin/rooms/{roomName}/participants/{identity}/move",
+		"POST /api/v1/admin/rooms/{roomName}/participants/{identity}/subscriptions",
+		"PUT /api/v1/admin/rooms/{roomName}/metadata",
+		"POST /api/v1/admin/rooms/{roomName}/egress/start",
+		"GET /api/v1/admin/bans",
+		"POST /api/v1/admin/bans",
+		"GET /api/v1/admin/bans/{id}",
+		"PATCH /api/v1/admin/bans/{id}",
+		"DELETE /api/v1/admin/bans/{id}",
+		"GET /api/v1/admin/allowlist",
+		"PUT /api/v1/admin/allowlist",
+		"POST /api/v1/admin/allowlist/{identity}",
+		"DELETE /api/v1/admin/allowlist/{identity}",
+		"GET /api/v1/admin/webhooks/diagnostics",
+		"GET /api/v1/admin/mcp/diagnostics",
+		"POST /api/v1/admin/channels/{id}/token",
+		"GET /api/v1/admin/channels/{id}/agents",
+		"POST /api/v1/admin/channels/{id}/agents",
+		"DELETE /api/v1/admin/channels/{id}/agents/{dispatchId}",
+		"GET /api/v1/admin/egress",
+		"POST /api/v1/admin/egress/{egressID}/stop",
+		"GET /api/v1/admin/ingress",
+		"POST /api/v1/admin/ingress",
+		"DELETE /api/v1/admin/ingress/{ingressID}",
+	}
+	for _, pat := range newRoutes {
+		_, want, _ := strings.Cut(pat, " ")
+		if got := NormalizeRoutePattern(pat); got != want {
+			t.Errorf("NormalizeRoutePattern(%q) = %q, want %q", pat, got, want)
+		}
+	}
+
+	staleRoutes := []string{
+		"/api/v1/admin/rooms/{room}",
+		"/api/v1/admin/rooms/{room}/kick",
+		"/api/v1/admin/rooms/{room}/mute",
+		"/api/v1/admin/events",
+		"/api/v1/admin/diagnostics",
+		"/api/v1/admin/webhooks",
+		"/api/v1/admin/mcp",
+		"/api/v1/admin/channels/{id}/move",
+	}
+	for _, pat := range staleRoutes {
+		if got := NormalizeRoutePattern(pat); got != "other" {
+			t.Errorf("stale route %q normalized to %q, want %q", pat, got, "other")
+		}
+	}
+
+	if got := NormalizeWebhookEvent("participant_connection_aborted"); got != "participant_connection_aborted" {
+		t.Errorf("NormalizeWebhookEvent(participant_connection_aborted) = %q", got)
+	}
+
+	for _, action := range []string{
+		"mute", "unmute", "deafen", "undeafen", "kick", "move",
+		"update_metadata", "update_subscriptions", "update_channel", "delete_room",
+	} {
+		if got := NormalizeModerationAction(action); got != action {
+			t.Errorf("NormalizeModerationAction(%q) = %q, want %q", action, got, action)
+		}
+	}
 }

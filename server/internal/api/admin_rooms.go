@@ -378,6 +378,7 @@ func (s *Server) handleAdminKickParticipant(w http.ResponseWriter, r *http.Reque
 	if s.presence != nil {
 		s.presence.RemoveParticipant(roomName, identity)
 	}
+	s.metrics.RecordModerationAction("kick")
 	s.emitAudit(r.Context(), AuditEntry{
 		Action:     "participant_kicked",
 		TargetType: "participant",
@@ -455,9 +456,12 @@ func (s *Server) handleAdminMuteParticipant(w http.ResponseWriter, r *http.Reque
 	}
 
 	action := "participant_unmuted"
+	metricAction := "unmute"
 	if targetMuted {
 		action = "participant_muted"
+		metricAction = "mute"
 	}
+	s.metrics.RecordModerationAction(metricAction)
 	s.emitAudit(r.Context(), AuditEntry{
 		Action:     action,
 		TargetType: "participant",
@@ -567,9 +571,12 @@ func (s *Server) handleAdminDeafenParticipant(w http.ResponseWriter, r *http.Req
 	}
 
 	action := "participant_undeafened"
+	metricAction := "undeafen"
 	if next.Deafened {
 		action = "participant_deafened"
+		metricAction = "deafen"
 	}
+	s.metrics.RecordModerationAction(metricAction)
 	s.emitAudit(r.Context(), AuditEntry{
 		Action:     action,
 		TargetType: "participant",
@@ -665,6 +672,7 @@ func (s *Server) handleAdminMoveParticipant(w http.ResponseWriter, r *http.Reque
 	if s.presence != nil {
 		s.presence.MoveParticipant(roomName, identity, target.RoomName(), target.ID)
 	}
+	s.metrics.RecordModerationAction("move")
 	s.emitAudit(r.Context(), AuditEntry{
 		Action:     "participant_moved",
 		TargetType: "participant",
