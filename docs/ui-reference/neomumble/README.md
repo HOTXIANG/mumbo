@@ -111,12 +111,12 @@
 | ![macOS Mixer Dark](screenshots/macos-mixer-dark.png) | ![macOS Mixer Light](screenshots/macos-mixer-light.png) |
 
 - **Preserve**：macOS 紧凑行高 `24pt`、默认主窗 `1100×820`（最小 `480×400`）、原生标题栏与右上方 `Deafen / Mute / Disconnect` 胶囊控制组、9 标签页 `Settings` 窗口（含输入设备选择、`Mono / Stereo Pair` 声道映射与 `Show VAD Tutorial Again`）、独立 `960×640` DAW 插件混音器窗口（左侧 `IN`/`MON`/`M1`/`M2` + 底部 `Buffer 256` / `Plugins`，右侧 `Track Sends` 与可变插入槽位）。
-- **Adapt**：移除 X.509 `Certificates` 标签页（`#19`），补齐桌面端输出设备选择器（`#28`）；Windows WinUI 3 与 Linux GTK4/libadwaita 端按各自原生设计语言复用双栏布局与语义色（`#32`）。
+- **Adapt**：移除 X.509 `Certificates` 标签页（`#19`），补齐桌面端输出设备选择器（`#28`）；Windows WinUI 3 与 Linux GTK4/libadwaita 端须使用各自原生 UI SDK 复刻 macOS 端的视觉效果、双栏布局、材质层次、语义色与交互逻辑（遵循 [`docs/UI_DESIGN_RULES.md`](../../UI_DESIGN_RULES.md) 与 `#32`）。
 
 ---
 
 ## 使用约束
 
 1. 截图均为 NeoMumble 实机/模拟器合成演示数据，不包含个人凭据或私有地址。
-2. 所有非 Apple 端只需复用信息层级、状态语义色、交互流程与边界规则，保持各平台原生 UI 栈（遵循 `ADR-0002`）。
+2. 遵循 [`docs/UI_DESIGN_RULES.md`](../../UI_DESIGN_RULES.md) 与 [`ADR-0002`](../../adr/0002-native-client-sdks.md)：所有新增/改版 UI 均须先在 Apple 平台按 Apple 规范、美学与人机工效设计实现，并将截图、布局尺寸与交互逻辑归档至 `docs/ui-reference/`；其他平台须在保持各自原生 UI SDK 栈的前提下，模仿复刻 Apple 端的视觉效果、材质层次、间距比例、语义色与交互逻辑（仅系统级窗口控制、托盘、通知与权限弹窗等 OS 壳层按平台惯例适配）。
 3. 本目录所有 PNG 均已做尺寸与体积优化，总体积保持轻量以友好控制仓库大小。

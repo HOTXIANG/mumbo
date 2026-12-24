@@ -11,6 +11,7 @@ All human contributors and automated agents **MUST** follow [`docs/DEVELOPMENT_R
 3. **Claim, Owner ID & Isolate:** Run `scripts/agent-flow.sh claim <id> --owner <ID> --agent <name>` to apply `status:in-progress` and your personal GitHub ID label (e.g., `HOTXIANG`), skip Issues with other users' ID labels, and work inside an isolated git worktree branched from `origin/main`. If a self-owned Issue appears stuck, run `scripts/agent-flow.sh inspect <id>` first and take over with `--takeover --reason "..."` only when confirmed `STALLED`. Never commit, push, or force-push directly to `main`.
 4. **PR Governance & CI-Gated Auto-Merge:** Submit via `scripts/agent-flow.sh pr-submit` (Conventional Commit title, `Closes #<id>` / `Part of #<id>`, concrete verification evidence). Same-repo non-draft PRs auto-merge (squash) once `Repo Hygiene & YAML Validation` and `CI Gate` pass, unless labeled `do-not-merge` or `status:blocked`.
 5. **Contract Sync & Security:** Keep `protocol/`, `server/`, `core/`, and affected clients synchronized; never commit secrets, local-only files, or build artifacts.
+6. **Apple-First UI Design & Replication:** For client UI changes, follow [`docs/UI_DESIGN_RULES.md`](docs/UI_DESIGN_RULES.md) — build on Apple (`clients/apple/`) first, archive screenshots and layout/logic specs under `docs/ui-reference/`, and faithfully replicate the Apple UI visually on other platforms using their native UI SDKs.
 
 ## Branch Naming
 
@@ -55,6 +56,7 @@ Examples:
 - No secrets, API keys (other than the standard local dev pair `devkey`/`secret` in dev configs), or personal paths committed.
 - Tests cover the changed behavior and pass cleanly.
 - Docs and ADRs updated if architecture, configuration, or public contracts change.
+- For UI changes, `docs/UI_DESIGN_RULES.md` is followed (Apple-first design/implementation, `docs/ui-reference/` screenshots & layout/logic spec archived, and faithful native-SDK visual replication on non-Apple platforms).
 
 ## Issue Triage & Label Taxonomy
 
@@ -70,7 +72,7 @@ Use the YAML Issue forms under `.github/ISSUE_TEMPLATE/` (start with `agent_task
 
 ## Native Client SDK Guidelines
 
-Mumbo is **native-first**. Do not replace native UI frameworks with cross-platform WebView wrappers:
+Mumbo is **native-first**. Do not replace native UI frameworks with cross-platform WebView wrappers. While SDK stacks remain native per platform, visual design and ergonomics follow the **Apple-first benchmark** documented in [`docs/UI_DESIGN_RULES.md`](docs/UI_DESIGN_RULES.md) — build on Apple first, archive screenshots and layout/logic specs under `docs/ui-reference/`, and faithfully replicate Apple's UI effect on other native platforms:
 
 - **Apple (`clients/apple/`)**: SwiftUI + LiveKit Swift SDK (`macOS 14+`, `iOS 17+`). Keep UI separated from `VoiceTransport` so unit tests run offline.
 - **Android (`clients/android/`)**: Kotlin + Jetpack Compose + LiveKit Android SDK.
