@@ -229,5 +229,100 @@ Fix formatting.
         self.assertTrue(res["ok"], res["errors"])
 
 
+class TestOwnershipAndStall(unittest.TestCase):
+    def test_is_owner_label(self) -> None:
+        for owner in ("HOTXIANG", "kalijerry", "alice-dev"):
+            self.assertTrue(vg.is_owner_label(owner), f"expected owner label: {owner}")
+        for system in (
+            "area:server",
+            "status:in-progress",
+            "prio:p1",
+            "type:migration",
+            "cat:audio",
+            "diff:small",
+            "phase:1",
+            "ci:fast",
+            "bug",
+            "enhancement",
+            "documentation",
+            "do-not-merge",
+            "handoff",
+            "ready",
+            "",
+        ):
+            self.assertFalse(vg.is_owner_label(system), f"expected system label: {system}")
+
+    def test_classify_issue_ownership(self) -> None:
+        res_unclaimed = vg.classify_issue_ownership(["area:server", "status:ready"], "HOTXIANG")
+        self.assertEqual(res_unclaimed["ownership"], "unclaimed")
+
+        res_self = vg.classify_issue_ownership(["area:server", "hotxiang", "status:in-progress"], "HOTXIANG")
+        self.assertEqual(res_self["ownership"], "self")
+        self.assertEqual(res_self["self_owners"], ["hotxiang"])
+
+        res_other = vg.classify_issue_ownership(["bug", "kalijerry"], "HOTXIANG")
+        self.assertEqual(res_other["ownership"], "other")
+        self.assertEqual(res_other["other_owners"], ["kalijerry"])
+
+        res_mixed = vg.classify_issue_ownership(["HOTXIANG", "kalijerry"], "HOTXIANG")
+        self.assertEqual(res_mixed["ownership"], "other")
+        self.assertEqual(res_mixed["other_owners"], ["kalijerry"])
+
+    def test_evaluate_stall_owned_by_other(self) -> None:
+        res = vg.evaluate_stall_status(
+            {"ownership": "other", "other_owners": ["kalijerry"], "stale_minutes": 30}
+        )
+        self.assertEqual(res["verdict"], "OWNED_BY_OTHER")
+        self.assertFalse(res["can_takeover"])
+
+    def test_evaluate_stall_active_signals(self) -> None:
+        base = {
+            "ownership": "self",
+            "other_owners": [],
+            "stale_minutes": 30,
+            "active_processes": [],
+            "open_prs": [],
+            "worktree_dirty_age_minutes": None,
+            "latest_commit_age_minutes": None,
+            "latest_issue_activity_age_minutes": None,
+        }
+        cases = [
+            {**base, "active_processes": ["1234 go test ./..."]},
+            {**base, "worktree_dirty_age_minutes": 5},
+            {**base, "latest_commit_age_minutes": 10},
+            {**base, "latest_issue_activity_age_minutes": 12},
+            {**base, "open_prs": [{"number": 9, "updated_age_minutes": 5, "pending_checks": 0, "merge_state": "BLOCKED"}]},
+            {**base, "open_prs": [{"number": 9, "updated_age_minutes": 120, "pending_checks": 2, "merge_state": "BLOCKED"}]},
+            {**base, "open_prs": [{"number": 9, "updated_age_minutes": 120, "pending_checks": 0, "merge_state": "CLEAN"}]},
+        ]
+        for payload in cases:
+            res = vg.evaluate_stall_status(payload)
+            self.assertEqual(res["verdict"], "ACTIVE", f"expected ACTIVE for {payload}")
+            self.assertFalse(res["can_takeover"])
+
+    def test_evaluate_stall_stalled(self) -> None:
+        res = vg.evaluate_stall_status(
+            {
+                "ownership": "self",
+                "other_owners": [],
+                "stale_minutes": 30,
+                "active_processes": [],
+                "open_prs": [
+                    {
+                        "number": 9,
+                        "updated_age_minutes": 95,
+                        "pending_checks": 0,
+                        "merge_state": "DIRTY",
+                    }
+                ],
+                "worktree_dirty_age_minutes": 60,
+                "latest_commit_age_minutes": 90,
+                "latest_issue_activity_age_minutes": 120,
+            }
+        )
+        self.assertEqual(res["verdict"], "STALLED")
+        self.assertTrue(res["can_takeover"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -102,10 +102,16 @@ func NewAdminHandlerWithOptions(
 	if s.policy == nil {
 		s.policy = policy.NewMemoryStore()
 	}
+	if s.startedAt.IsZero() {
+		s.startedAt = time.Now().UTC()
+	}
+	if s.metrics != nil && s.channels != nil {
+		s.metrics.SetSnapshotProvider(s.stateSnapshot)
+	}
 	mux := http.NewServeMux()
 	s.registerAdminRoutes(mux)
 	s.registerAdminPolicyRoutes(mux)
-	return s.loggingMiddleware(mux)
+	return s.loggingMiddleware(s.metricsMiddleware(mux))
 }
 
 func (s *Server) registerAdminDiagnosticRoutes(mux *http.ServeMux) {

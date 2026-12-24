@@ -54,6 +54,11 @@ const (
 	DefaultAdminListenAddr = "127.0.0.1:8090"
 	// DefaultAdminCookieSecure controls the Secure attribute on admin cookies when not over TLS.
 	DefaultAdminCookieSecure = false
+	// DefaultMetricsAddr keeps the dedicated Prometheus metrics listener disabled by default.
+	DefaultMetricsAddr = ""
+	// DefaultRedisAddr keeps the optional Redis readiness probe disabled by default.
+	// When set, expects a host:port TCP address without a redis:// scheme prefix.
+	DefaultRedisAddr = ""
 )
 
 // Config holds runtime configuration for mumbo-server.
@@ -87,6 +92,8 @@ type Config struct {
 	AdminBootstrapToken      string
 	AdminBootstrapTokenFile  string
 	AdminCookieSecure        bool
+	MetricsAddr              string
+	RedisAddr                string
 	TrustedProxies           []netip.Prefix
 	sources                  map[string]string
 }
@@ -185,6 +192,8 @@ func LoadFromEnv() (Config, error) {
 		AdminEnabled:             DefaultAdminEnabled,
 		AdminListenAddr:          adminListenAddr,
 		AdminCookieSecure:        DefaultAdminCookieSecure,
+		MetricsAddr:              getStr("MUMBO_METRICS_ADDR", DefaultMetricsAddr),
+		RedisAddr:                getStr("MUMBO_REDIS_ADDR", DefaultRedisAddr),
 		sources:                  sources,
 	}
 

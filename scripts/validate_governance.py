@@ -365,6 +365,141 @@ def check_pr(
     }
 
 
+SYSTEM_LABEL_PREFIXES = (
+    "area:",
+    "prio:",
+    "type:",
+    "status:",
+    "cat:",
+    "diff:",
+    "phase:",
+    "ci:",
+)
+
+SYSTEM_LABELS = {
+    "bug",
+    "enhancement",
+    "documentation",
+    "duplicate",
+    "good first issue",
+    "help wanted",
+    "invalid",
+    "question",
+    "wontfix",
+    "accessibility",
+    "do-not-merge",
+    "handoff",
+    "ready",
+}
+
+
+def is_owner_label(label: str) -> bool:
+    """Return True if label represents a personal contributor/owner ID."""
+    name = (label or "").strip()
+    if not name:
+        return False
+    lower = name.lower()
+    if lower in SYSTEM_LABELS:
+        return False
+    if any(lower.startswith(prefix) for prefix in SYSTEM_LABEL_PREFIXES):
+        return False
+    return True
+
+
+def classify_issue_ownership(labels: List[str], current_owner: str) -> Dict[str, object]:
+    """Classify an Issue's owner labels relative to current_owner."""
+    owner_labels = [l.strip() for l in labels if is_owner_label(l)]
+    me = (current_owner or "").strip().lower()
+    self_owners = [l for l in owner_labels if me and l.lower() == me]
+    other_owners = [l for l in owner_labels if not me or l.lower() != me]
+
+    if other_owners:
+        ownership = "other"
+    elif self_owners:
+        ownership = "self"
+    else:
+        ownership = "unclaimed"
+
+    return {
+        "ownership": ownership,
+        "owner_labels": owner_labels,
+        "self_owners": self_owners,
+        "other_owners": other_owners,
+        "current_owner": current_owner,
+    }
+
+
+def evaluate_stall_status(payload: Dict[str, object]) -> Dict[str, object]:
+    """Evaluate whether a claimed Issue is OWNED_BY_OTHER, ACTIVE, or STALLED."""
+    ownership = str(payload.get("ownership", "unclaimed"))
+    other_owners = list(payload.get("other_owners") or [])
+    stale_minutes = float(payload.get("stale_minutes", 30))
+
+    if ownership == "other":
+        owners_str = ", ".join(str(x) for x in other_owners) or "another contributor"
+        return {
+            "verdict": "OWNED_BY_OTHER",
+            "can_takeover": False,
+            "reasons": [
+                f"Issue carries another contributor's ID label ({owners_str}); do not claim or take over."
+            ],
+        }
+
+    active_reasons: List[str] = []
+
+    for proc in list(payload.get("active_processes") or []):
+        active_reasons.append(f"Active local process: {proc}")
+
+    for pr in list(payload.get("open_prs") or []):
+        if not isinstance(pr, dict):
+            continue
+        pr_num = pr.get("number", "?")
+        pending = int(pr.get("pending_checks") or 0)
+        merge_state = str(pr.get("merge_state") or "")
+        age = pr.get("updated_age_minutes")
+        if pending > 0:
+            active_reasons.append(f"Open PR #{pr_num} has {pending} pending/running check(s).")
+        if merge_state == "CLEAN":
+            active_reasons.append(f"Open PR #{pr_num} is CLEAN and ready to merge.")
+        if age is not None and float(age) < stale_minutes:
+            active_reasons.append(
+                f"Open PR #{pr_num} was updated {float(age):.1f}m ago (< {stale_minutes:.0f}m threshold)."
+            )
+
+    dirty_age = payload.get("worktree_dirty_age_minutes")
+    if dirty_age is not None and float(dirty_age) < stale_minutes:
+        active_reasons.append(
+            f"Local worktree has uncommitted edits modified {float(dirty_age):.1f}m ago (< {stale_minutes:.0f}m threshold)."
+        )
+
+    commit_age = payload.get("latest_commit_age_minutes")
+    if commit_age is not None and float(commit_age) < stale_minutes:
+        active_reasons.append(
+            f"Latest branch/worktree commit is {float(commit_age):.1f}m old (< {stale_minutes:.0f}m threshold)."
+        )
+
+    issue_age = payload.get("latest_issue_activity_age_minutes")
+    if issue_age is not None and float(issue_age) < stale_minutes:
+        active_reasons.append(
+            f"Latest Issue comment/update is {float(issue_age):.1f}m old (< {stale_minutes:.0f}m threshold)."
+        )
+
+    if active_reasons:
+        return {
+            "verdict": "ACTIVE",
+            "can_takeover": False,
+            "reasons": active_reasons,
+        }
+
+    return {
+        "verdict": "STALLED",
+        "can_takeover": True,
+        "reasons": [
+            f"No live processes, active PR checks, or recent commits/edits/comments within {stale_minutes:.0f}m."
+        ],
+    }
+
+
 def _read_text(file_path: Optional[str], use_stdin: bool) -> str:
     if file_path and use_stdin:
         raise ValueError("Specify only one of --file / --body-file or stdin.")
@@ -412,6 +547,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_pr.add_argument("--json", action="store_true", help="Emit JSON result.")
 
+    p_owner = sub.add_parser(
+        "check-owner", help="Classify Issue ownership labels relative to an owner ID."
+    )
+    p_owner.add_argument("--owner", required=True, help="Current contributor/owner ID (e.g. HOTXIANG).")
+    p_owner.add_argument("--labels-json", help="JSON array of label name strings.")
+    p_owner.add_argument("--stdin", action="store_true", help="Read JSON array of label names from stdin.")
+    p_owner.add_argument("--json", action="store_true", help="Emit JSON result.")
+
+    p_stall = sub.add_parser(
+        "evaluate-stall", help="Evaluate whether a claimed Issue is ACTIVE, STALLED, or OWNED_BY_OTHER."
+    )
+    p_stall.add_argument("--file", help="Path to JSON payload file.")
+    p_stall.add_argument("--stdin", action="store_true", help="Read JSON payload from stdin.")
+    p_stall.add_argument("--json", action="store_true", help="Emit JSON result.")
+
     return parser
 
 
@@ -431,6 +581,28 @@ def main(argv: Optional[List[str]] = None) -> int:
                 encoding="utf-8"
             ).splitlines()
         return _print_result(check_pr(args.title, body, changed_files), args.json)
+
+    if args.command == "check-owner":
+        raw = args.labels_json if args.labels_json is not None else sys.stdin.read()
+        labels = json.loads(raw) if raw.strip() else []
+        res = classify_issue_ownership([str(x) for x in labels], args.owner)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(res["ownership"])
+        return 0
+
+    if args.command == "evaluate-stall":
+        raw = _read_text(args.file, args.stdin)
+        payload = json.loads(raw)
+        res = evaluate_stall_status(payload)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(f"{res['verdict']} (can_takeover={res['can_takeover']})")
+            for reason in res["reasons"]:  # type: ignore[union-attr]
+                print(f"  - {reason}")
+        return 0 if res["can_takeover"] else 1
 
     parser.error(f"Unknown command: {args.command}")
     return 2

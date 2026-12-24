@@ -8,7 +8,7 @@ All human contributors and automated agents **MUST** follow [`docs/DEVELOPMENT_R
 
 1. **Pre-Read:** Read [`AGENTS.md`](AGENTS.md), [`docs/DEVELOPMENT_RULES.md`](docs/DEVELOPMENT_RULES.md), and untracked `AGENTS.local.md` (if present; never commit it).
 2. **Issue-First & Zero-Context Executable:** Open a self-contained Issue (`scripts/agent-flow.sh issue-create` or `.github/ISSUE_TEMPLATE/agent_task.yml`) with Background & Goal, Scope & Code Entrypoints, Non-Goals, Dependencies, Acceptance Criteria checkboxes, and Verification Commands.
-3. **Claim & Isolate:** Run `scripts/agent-flow.sh claim <id> --agent <name>` to claim the Issue and work inside an isolated git worktree branched from `origin/main`. Never commit, push, or force-push directly to `main`.
+3. **Claim, Owner ID & Isolate:** Run `scripts/agent-flow.sh claim <id> --owner <ID> --agent <name>` to apply `status:in-progress` and your personal GitHub ID label (e.g., `HOTXIANG`), skip Issues with other users' ID labels, and work inside an isolated git worktree branched from `origin/main`. If a self-owned Issue appears stuck, run `scripts/agent-flow.sh inspect <id>` first and take over with `--takeover --reason "..."` only when confirmed `STALLED`. Never commit, push, or force-push directly to `main`.
 4. **PR Governance & CI-Gated Auto-Merge:** Submit via `scripts/agent-flow.sh pr-submit` (Conventional Commit title, `Closes #<id>` / `Part of #<id>`, concrete verification evidence). Same-repo non-draft PRs auto-merge (squash) once `Repo Hygiene & YAML Validation` and `CI Gate` pass, unless labeled `do-not-merge` or `status:blocked`.
 5. **Contract Sync & Security:** Keep `protocol/`, `server/`, `core/`, and affected clients synchronized; never commit secrets, local-only files, or build artifacts.
 
@@ -61,6 +61,7 @@ Examples:
 | Category | Labels |
 | --- | --- |
 | Workflow Status | `status:ready`, `status:needs-spec`, `status:in-progress`, `status:blocked`, `do-not-merge` |
+| Owner ID | Contributor GitHub ID labels (e.g., `HOTXIANG`); auto-applied on `claim` to prevent duplicate work across users/agents. Never claim or take over an Issue carrying another contributor's ID label. |
 | Area | `area:server`, `area:apple`, `area:android`, `area:windows`, `area:linux`, `area:web`, `area:livekit`, `area:protocol`, `area:ci` |
 | Type | `type:migration` (plus standard `bug`, `enhancement`, `documentation`) |
 | Priority | `prio:p0` (blocker/outage), `prio:p1` (milestone critical), `prio:p2` (nice-to-have / backlog) |
