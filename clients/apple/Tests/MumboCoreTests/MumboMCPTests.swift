@@ -65,6 +65,159 @@ final class MumboMCPTests: XCTestCase {
         XCTAssertNil(infoWithout.mcpEndpoint)
     }
 
+    private static let forbiddenCamelCaseParticipantKeys: Set<String> = [
+        "displayName",
+        "channelID",
+        "isMuted",
+        "isDeafened",
+        "talkingState",
+        "isSelf",
+        "isLocalMuted",
+        "localVolume",
+        "audioLevel",
+        "isHidden",
+        "isAgent",
+        "isRecorder"
+    ]
+
+    private func assertSnakeCaseParticipantObject(_ object: [String: JSONValue], file: StaticString = #filePath, line: UInt = #line) {
+        let requiredSnakeCaseKeys: Set<String> = [
+            "id",
+            "display_name",
+            "channel_id",
+            "is_muted",
+            "is_deafened",
+            "talking_state",
+            "is_self",
+            "is_local_muted",
+            "local_volume",
+            "audio_level"
+        ]
+        for key in requiredSnakeCaseKeys {
+            XCTAssertNotNil(object[key], "Expected snake_case key '\(key)' in participant payload", file: file, line: line)
+        }
+        for key in Self.forbiddenCamelCaseParticipantKeys {
+            XCTAssertNil(object[key], "Unexpected camelCase key '\(key)' in participant payload", file: file, line: line)
+        }
+    }
+
+    func testMumboParticipantSnakeCaseCodableRoundTrip() throws {
+        let full = MumboParticipant(
+            id: "bob",
+            displayName: "Bob",
+            channelID: "lab",
+            isMuted: true,
+            isDeafened: false,
+            talkingState: .talking,
+            isSelf: false,
+            isLocalMuted: true,
+            localVolume: 0.75,
+            audioLevel: 0.42,
+            attributes: ["role": "mod"],
+            isHidden: false,
+            isAgent: true,
+            isRecorder: false
+        )
+        let fullData = try JSONEncoder().encode(full)
+        let fullJSON = try JSONDecoder().decode(JSONValue.self, from: fullData)
+        let fullObject = try XCTUnwrap(fullJSON.objectValue)
+        assertSnakeCaseParticipantObject(fullObject)
+        XCTAssertEqual(
+            Set(fullObject.keys),
+            [
+                "id",
+                "display_name",
+                "channel_id",
+                "is_muted",
+                "is_deafened",
+                "talking_state",
+                "is_self",
+                "is_local_muted",
+                "local_volume",
+                "audio_level",
+                "attributes",
+                "is_hidden",
+                "is_agent",
+                "is_recorder"
+            ]
+        )
+        XCTAssertEqual(fullObject["display_name"]?.stringValue, "Bob")
+        XCTAssertEqual(fullObject["channel_id"]?.stringValue, "lab")
+        XCTAssertEqual(fullObject["is_muted"]?.boolValue, true)
+        XCTAssertEqual(fullObject["is_deafened"]?.boolValue, false)
+        XCTAssertEqual(fullObject["talking_state"]?.stringValue, "talking")
+        XCTAssertEqual(fullObject["is_self"]?.boolValue, false)
+        XCTAssertEqual(fullObject["is_local_muted"]?.boolValue, true)
+        XCTAssertEqual(fullObject["is_hidden"]?.boolValue, false)
+        XCTAssertEqual(fullObject["is_agent"]?.boolValue, true)
+        XCTAssertEqual(fullObject["is_recorder"]?.boolValue, false)
+
+        let decodedFull = try JSONDecoder().decode(MumboParticipant.self, from: fullData)
+        XCTAssertEqual(decodedFull, full)
+
+        let minimal = MumboParticipant(id: "alice", displayName: "Alice", channelID: "root")
+        let minimalData = try JSONEncoder().encode(minimal)
+        let minimalJSON = try JSONDecoder().decode(JSONValue.self, from: minimalData)
+        assertSnakeCaseParticipantObject(try XCTUnwrap(minimalJSON.objectValue))
+        XCTAssertEqual(try JSONDecoder().decode(MumboParticipant.self, from: minimalData), minimal)
+    }
+
+    @MainActor
+    func testMCPParticipantPayloadsUseSnakeCaseKeys() async throws {
+        let session = MumboSessionController(platform: "macos", transport: MockVoiceTransport())
+        let server = MumboClientMCPServer(session: session)
+
+        let simResp = await sendRPC(
+            server,
+            #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"client_simulate_participant","arguments":{"action":"upsert","id":"bob","display_name":"Bob","channel_id":"lab","is_muted":false,"is_deafened":true,"talking_state":"talking"}}}"#
+        )
+        let simParticipant = try XCTUnwrap(
+            simResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["participant"]?.objectValue
+        )
+        assertSnakeCaseParticipantObject(simParticipant)
+        XCTAssertEqual(simParticipant["display_name"]?.stringValue, "Bob")
+        XCTAssertEqual(simParticipant["channel_id"]?.stringValue, "lab")
+        XCTAssertEqual(simParticipant["is_muted"]?.boolValue, true)
+        XCTAssertEqual(simParticipant["is_deafened"]?.boolValue, true)
+        XCTAssertEqual(simParticipant["talking_state"]?.stringValue, "talking")
+
+        let listResp = await sendRPC(
+            server,
+            #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"client_list_participants","arguments":{"channel_id":"lab"}}}"#
+        )
+        let listItems = try XCTUnwrap(
+            listResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["participants"]?.arrayValue
+        )
+        XCTAssertEqual(listItems.count, 1)
+        let listedParticipant = try XCTUnwrap(listItems.first?.objectValue)
+        assertSnakeCaseParticipantObject(listedParticipant)
+        XCTAssertEqual(listedParticipant["channel_id"]?.stringValue, "lab")
+
+        let resourceResp = await sendRPC(
+            server,
+            #"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"mumbo-client://participants"}}"#
+        )
+        let resourceText = try XCTUnwrap(
+            resourceResp?.objectValue?["result"]?.objectValue?["contents"]?.arrayValue?.first?.objectValue?["text"]?.stringValue
+        )
+        let resourceJSON = try JSONDecoder().decode(JSONValue.self, from: Data(resourceText.utf8))
+        let resourceItems = try XCTUnwrap(resourceJSON.objectValue?["participants"]?.arrayValue)
+        XCTAssertEqual(resourceItems.count, 1)
+        let resourceParticipant = try XCTUnwrap(resourceItems.first?.objectValue)
+        assertSnakeCaseParticipantObject(resourceParticipant)
+        XCTAssertEqual(resourceParticipant["display_name"]?.stringValue, "Bob")
+        let decodedFromResource = try JSONDecoder().decode(
+            MumboParticipant.self,
+            from: JSONEncoder().encode(resourceItems[0])
+        )
+        XCTAssertEqual(decodedFromResource.id, "bob")
+        XCTAssertEqual(decodedFromResource.displayName, "Bob")
+        XCTAssertEqual(decodedFromResource.channelID, "lab")
+        XCTAssertEqual(decodedFromResource.isMuted, true)
+        XCTAssertEqual(decodedFromResource.isDeafened, true)
+        XCTAssertEqual(decodedFromResource.talkingState, .talking)
+    }
+
     @MainActor
     private func sendRPC(_ server: MumboClientMCPServer, _ json: String) async -> JSONValue? {
         guard let out = await server.handleJSON(Data(json.utf8)) else {
