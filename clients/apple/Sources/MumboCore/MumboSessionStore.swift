@@ -226,6 +226,10 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var selectedOutputDeviceID: String?
     @Published public private(set) var participantVolumes: [String: Double] = [:]
     @Published public private(set) var locallyMutedParticipantIDs: Set<String> = []
+    @Published public private(set) var pinnedChannelIDs: Set<String> = []
+    @Published public private(set) var hiddenChannelIDs: Set<String> = []
+    @Published public private(set) var showHiddenChannels: Bool = false
+    @Published public private(set) var pendingPasswordPrompt: PendingChannelPasswordPrompt?
     @Published public private(set) var chatMessagesByChannel: [String: [MumboChatMessage]] = [:]
     @Published public private(set) var textStreamEventsByChannel: [String: [MumboTextMessage]] = [:]
     @Published public private(set) var byteStreamsByChannel: [String: [MumboByteStreamMessage]] = [:]
@@ -382,6 +386,12 @@ public final class MumboSessionStore: ObservableObject {
         return key.isEmpty ? nil : key
     }
 
+    public var currentChannelPrefsServerKey: String? {
+        guard let activeBookmark else { return nil }
+        let key = MumboServerURLNormalizer.channelPrefsServerKey(baseURLString: activeBookmark.baseURLString)
+        return key.isEmpty ? nil : key
+    }
+
     // MARK: - Initialization
 
     public init(
@@ -481,6 +491,10 @@ public final class MumboSessionStore: ObservableObject {
                 await self.replayParticipantAudioToTransport()
             }
         }
+        if let activeBookmark {
+            loadPersistedChannelDisplayPreferences(forServerURL: activeBookmark.baseURLString)
+        }
+        showHiddenChannels = preferences.showHiddenChannels
     }
 
     private func observePreferences() {
@@ -501,6 +515,14 @@ public final class MumboSessionStore: ObservableObject {
         preferences.$speakerOutputPreferred
             .sink { [weak self] preferred in
                 self?.voiceTransport.setSpeakerOutputPreferred(preferred)
+            }
+            .store(in: &preferencesCancellables)
+
+        preferences.$showHiddenChannels
+            .sink { [weak self] show in
+                if self?.showHiddenChannels != show {
+                    self?.showHiddenChannels = show
+                }
             }
             .store(in: &preferencesCancellables)
 
@@ -683,6 +705,101 @@ public final class MumboSessionStore: ObservableObject {
             participantsByChannel: participantsByChannel,
             query: channelFilterText
         )
+    }
+
+    public var orderedChannelSections: OrderedChannelSections {
+        MumboChannelNode.orderWithPinAndHide(
+            channels: channels,
+            pinnedIDs: pinnedChannelIDs,
+            hiddenIDs: hiddenChannelIDs,
+            showHidden: showHiddenChannels
+        )
+    }
+
+    public var filteredOrderedChannelSections: OrderedChannelSections {
+        let sections = orderedChannelSections
+        let trimmed = channelFilterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return sections }
+        let grouped = participantsByChannel
+        let filteredPinned = sections.pinned.filter { channel in
+            if channel.name.localizedCaseInsensitiveContains(trimmed)
+                || channel.description.localizedCaseInsensitiveContains(trimmed) {
+                return true
+            }
+            return (grouped[channel.id] ?? []).contains { participant in
+                participant.displayName.localizedCaseInsensitiveContains(trimmed)
+                    || participant.id.localizedCaseInsensitiveContains(trimmed)
+            }
+        }
+        let filteredTree = MumboChannelNode.filter(
+            sections.tree,
+            participantsByChannel: grouped,
+            query: trimmed
+        )
+        return OrderedChannelSections(pinned: filteredPinned, tree: filteredTree)
+    }
+
+    public var hiddenChannelCount: Int {
+        let visibleIDs = Set(channels.map(\.id))
+        return hiddenChannelIDs.intersection(visibleIDs).count
+    }
+
+    public func isChannelPinned(_ channelID: String) -> Bool {
+        pinnedChannelIDs.contains(channelID)
+    }
+
+    public func isChannelHidden(_ channelID: String) -> Bool {
+        hiddenChannelIDs.contains(channelID)
+    }
+
+    public func setChannelPinned(_ channelID: String, pinned: Bool) {
+        if let activeBookmark {
+            preferences.setChannelPinned(serverURL: activeBookmark.baseURLString, channelID: channelID, pinned: pinned)
+            loadPersistedChannelDisplayPreferences(forServerURL: activeBookmark.baseURLString)
+            return
+        }
+        if pinned {
+            pinnedChannelIDs.insert(channelID)
+            hiddenChannelIDs.remove(channelID)
+        } else {
+            pinnedChannelIDs.remove(channelID)
+        }
+    }
+
+    public func togglePinChannel(_ channelID: String) {
+        setChannelPinned(channelID, pinned: !pinnedChannelIDs.contains(channelID))
+    }
+
+    public func setChannelHidden(_ channelID: String, hidden: Bool) {
+        let rootID = serverInfo?.rootChannelID ?? "root"
+        if hidden && channelID == rootID {
+            showToast("The root channel cannot be hidden.", type: .error)
+            return
+        }
+        if let activeBookmark {
+            preferences.setChannelHidden(serverURL: activeBookmark.baseURLString, channelID: channelID, hidden: hidden)
+            loadPersistedChannelDisplayPreferences(forServerURL: activeBookmark.baseURLString)
+            return
+        }
+        if hidden {
+            hiddenChannelIDs.insert(channelID)
+            pinnedChannelIDs.remove(channelID)
+        } else {
+            hiddenChannelIDs.remove(channelID)
+        }
+    }
+
+    public func toggleHideChannel(_ channelID: String) {
+        setChannelHidden(channelID, hidden: !hiddenChannelIDs.contains(channelID))
+    }
+
+    public func setShowHiddenChannels(_ show: Bool) {
+        showHiddenChannels = show
+        preferences.showHiddenChannels = show
+    }
+
+    public func toggleShowHiddenChannels() {
+        setShowHiddenChannels(!showHiddenChannels)
     }
 
     public func activeChannel() -> MumboChannel? {
@@ -916,6 +1033,8 @@ public final class MumboSessionStore: ObservableObject {
             syncServerModerationFromPresence()
             channelFilterText = ""
             loadPersistedParticipantAudio(forServerKey: nextServerKey)
+            loadPersistedChannelDisplayPreferences(forServerURL: normalizedBookmark.baseURLString)
+            showHiddenChannels = preferences.showHiddenChannels
             syncDuckingConfigToTransport()
             syncPrioritySpeakerOverridesToTransport()
             recordRecentServer(from: normalizedBookmark, serverName: info.name)
@@ -924,7 +1043,7 @@ public final class MumboSessionStore: ObservableObject {
 
             if autoJoinRoot,
                let rootChannel = fetchedChannels.first(where: { $0.id == info.rootChannelID }) ?? fetchedChannels.first {
-                await joinChannel(rootChannel)
+                await joinChannel(rootChannel, isUserInitiated: false)
             } else {
                 showToast("Connected to \(info.name)", type: .success)
             }
@@ -1009,6 +1128,9 @@ public final class MumboSessionStore: ObservableObject {
         seenTextStreamKeysByChannel = [:]
         participantVolumes = [:]
         locallyMutedParticipantIDs = []
+        pinnedChannelIDs = []
+        hiddenChannelIDs = []
+        pendingPasswordPrompt = nil
         channelMediaACL = .audioOnly
         isScreenShareEnabled = false
         isCameraEnabled = false
@@ -1018,6 +1140,12 @@ public final class MumboSessionStore: ObservableObject {
         isRecording = false
         e2eeStatus = .disabled
         voiceTransport.setPrioritySpeakerOverrides([])
+    }
+
+    private func loadPersistedChannelDisplayPreferences(forServerURL baseURLString: String) {
+        let saved = preferences.channelDisplayPreferences(forServerURL: baseURLString)
+        pinnedChannelIDs = Set(saved.pinnedChannelIDs)
+        hiddenChannelIDs = Set(saved.hiddenChannelIDs)
     }
 
     private func loadPersistedParticipantAudio(forServerKey serverKey: String) {
@@ -1048,10 +1176,54 @@ public final class MumboSessionStore: ObservableObject {
 
     // MARK: - Voice Channel Actions
 
-    public func joinChannel(_ channel: MumboChannel) async {
+    public static func isPasswordChallengeError(
+        statusCode: Int,
+        code: String,
+        channel: MumboChannel
+    ) -> Bool {
+        if statusCode == 403 {
+            return code == "channel_password_required" || code == "invalid_channel_password"
+        }
+        if statusCode == 401 {
+            return channel.isPasswordProtected
+                || code == "channel_password_required"
+                || code == "invalid_channel_password"
+                || code.localizedCaseInsensitiveContains("password")
+        }
+        return false
+    }
+
+    public func joinChannel(
+        _ channel: MumboChannel,
+        password: String? = nil,
+        isUserInitiated: Bool = true
+    ) async {
+        await performJoinChannel(channel, password: password, isUserInitiated: isUserInitiated)
+    }
+
+    @discardableResult
+    public func submitPendingChannelPassword(_ password: String) async -> Bool {
+        guard let prompt = pendingPasswordPrompt else { return false }
+        return await performJoinChannel(
+            prompt.channel,
+            password: password,
+            isUserInitiated: true
+        )
+    }
+
+    public func cancelPendingChannelPassword() {
+        pendingPasswordPrompt = nil
+    }
+
+    @discardableResult
+    private func performJoinChannel(
+        _ channel: MumboChannel,
+        password: String?,
+        isUserInitiated: Bool
+    ) async -> Bool {
         guard let apiClient, let activeBookmark else {
             showToast("Not connected to a Mumbo server.", type: .error)
-            return
+            return false
         }
 
         let previousLoading = isLoading
@@ -1059,11 +1231,13 @@ public final class MumboSessionStore: ObservableObject {
         defer { isLoading = previousLoading }
 
         do {
+            let trimmedPassword: String? = (password?.isEmpty == false) ? password : nil
             let tokenResponse = try await apiClient.requestJoinToken(
                 channelID: channel.id,
                 request: JoinTokenRequest(
                     identity: activeBookmark.identity,
-                    displayName: activeBookmark.displayName
+                    displayName: activeBookmark.displayName,
+                    password: trimmedPassword
                 )
             )
 
@@ -1104,13 +1278,16 @@ public final class MumboSessionStore: ObservableObject {
                 try await voiceTransport.setMuted(targetMuted)
             }
             mediaError = nil
+            pendingPasswordPrompt = nil
             if !tokenResponse.isE2EEEnabled && !voiceTransport.e2eeConfiguration.enabled {
                 e2eeStatus = .disabled
             }
             syncFromTransport()
             await refreshChannelsAndPresence()
             showToast("Joined \(channel.name)", type: .success)
+            return true
         } catch let MumboAPIError.httpError(statusCode, code, message) where statusCode == 409 && MumboE2EEPolicyError.allConflictCodes.contains(code) {
+            pendingPasswordPrompt = nil
             let formatted = recordE2EEPolicyConflict(code: code, message: message)
             if case .connected = voiceTransport.connectionState {
                 // Keep current room state if voice transport stayed connected.
@@ -1119,7 +1296,30 @@ public final class MumboSessionStore: ObservableObject {
             }
             syncFromTransport()
             showToast(formatted, type: .error)
+            return false
+        } catch let MumboAPIError.httpError(statusCode, code, _) where Self.isPasswordChallengeError(statusCode: statusCode, code: code, channel: channel) {
+            if case .connected = voiceTransport.connectionState {
+                // Keep current room state if voice transport stayed connected.
+            } else {
+                activeChannelID = nil
+            }
+            syncFromTransport()
+            if isUserInitiated {
+                let isRetry = (password != nil) || (code == "invalid_channel_password")
+                let errorMessage: String? = isRetry
+                    ? "Incorrect channel password. Please try again."
+                    : nil
+                pendingPasswordPrompt = PendingChannelPasswordPrompt(
+                    channel: channel,
+                    errorMessage: errorMessage,
+                    isRetry: isRetry
+                )
+            } else {
+                showToast("Password required to join \(channel.name).", type: .info)
+            }
+            return false
         } catch {
+            pendingPasswordPrompt = nil
             if case .connected = voiceTransport.connectionState {
                 // Keep current room state if voice transport stayed connected.
             } else {
@@ -1127,6 +1327,7 @@ public final class MumboSessionStore: ObservableObject {
             }
             syncFromTransport()
             showToast("Could not join \(channel.name): \(error.localizedDescription)", type: .error)
+            return false
         }
     }
 
@@ -1386,7 +1587,9 @@ public final class MumboSessionStore: ObservableObject {
         name: String,
         description: String = "",
         position: Int = 0,
-        maxUsers: Int = 0
+        maxUsers: Int = 0,
+        temporary: Bool = false,
+        password: String? = nil
     ) async -> Bool {
         guard let apiClient else {
             showToast("Not connected to a Mumbo server.", type: .error)
@@ -1403,13 +1606,16 @@ public final class MumboSessionStore: ObservableObject {
         defer { isLoading = false }
 
         do {
+            let cleanPassword: String? = (password?.isEmpty == false) ? password : nil
             let created = try await apiClient.createChannel(
                 CreateChannelRequest(
                     parentID: parentID,
                     name: trimmedName,
                     description: description.trimmingCharacters(in: .whitespacesAndNewlines),
-                    position: position,
-                    maxUsers: maxUsers
+                    position: max(0, position),
+                    maxUsers: max(0, maxUsers),
+                    temporary: temporary ? true : nil,
+                    password: cleanPassword
                 )
             )
             await refreshChannelsAndPresence()
@@ -1417,6 +1623,62 @@ public final class MumboSessionStore: ObservableObject {
             return true
         } catch {
             showToast("Failed to create channel: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
+    public func updateChannel(
+        id: String,
+        request: UpdateChannelRequest
+    ) async -> Bool {
+        guard let apiClient else {
+            showToast("Not connected to a Mumbo server.", type: .error)
+            return false
+        }
+
+        if request.isEmpty {
+            return true
+        }
+
+        let rootID = serverInfo?.rootChannelID ?? "root"
+        if id == rootID {
+            if let existingRoot = channels.first(where: { $0.id == rootID }) {
+                if let nextName = request.name, nextName != existingRoot.name {
+                    showToast(MumboChannelEditValidationError.rootCannotBeRenamed.localizedDescription, type: .error)
+                    return false
+                }
+            } else if request.name != nil {
+                showToast(MumboChannelEditValidationError.rootCannotBeRenamed.localizedDescription, type: .error)
+                return false
+            }
+            if request.parentID != nil {
+                showToast(MumboChannelEditValidationError.rootCannotBeMoved.localizedDescription, type: .error)
+                return false
+            }
+        }
+
+        if let nextParentID = request.parentID {
+            if nextParentID == id || MumboChannelNode.descendantIDs(of: id, in: channels).contains(nextParentID) {
+                showToast(MumboChannelEditValidationError.cycleDetected.localizedDescription, type: .error)
+                return false
+            }
+        }
+
+        isLoading = true
+        defer { isLoading = false }
+
+        do {
+            let updated = try await apiClient.updateChannel(id: id, request: request)
+            if let idx = channels.firstIndex(where: { $0.id == updated.id }) {
+                channels[idx] = updated
+            } else {
+                channels.append(updated)
+            }
+            await refreshChannelsAndPresence(silent: true)
+            showToast("Updated channel \"\(updated.name)\"", type: .success)
+            return true
+        } catch {
+            showToast("Failed to update channel: \(error.localizedDescription)", type: .error)
             return false
         }
     }
