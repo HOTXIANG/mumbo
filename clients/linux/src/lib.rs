@@ -1,0 +1,14 @@
+//! Mumbo Linux desktop client library.
+//!
+//! Shares protocol DTOs, deterministic hierarchical channel-tree logic, and the
+//! client MCP debug bridge directly with [`mumbo_core`] (zero FFI overhead).
+//! Headless modules (`api`, `state`, `voice`) compile and run offline tests on
+//! any platform; the native GTK4/libadwaita UI lives in [`views`] behind the
+//! `gui` feature flag.
+
+pub mod api;
+pub mod state;
+pub mod voice;
+
+#[cfg(feature = "gui")]
+pub mod views;
