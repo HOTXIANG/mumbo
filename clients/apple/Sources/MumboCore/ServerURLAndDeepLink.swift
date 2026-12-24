@@ -109,6 +109,12 @@ public enum MumboServerURLNormalizer {
         (try? canonicalKey(baseURLString)) ?? ""
     }
 
+    /// Returns a validated canonical URL key (`scheme://host[:port][/path]`) for
+    /// platform secure credential scoping (Keychain), never keying by host alone.
+    public static func credentialScopeKey(baseURLString: String) throws -> String {
+        try canonicalKey(baseURLString)
+    }
+
     /// Builds a deterministic deduplication ID for recent-server records using
     /// the trimmed identity and canonicalized control-plane URL.
     /// Equivalent URLs (casing, trailing slashes, default ports) produce identical IDs.

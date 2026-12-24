@@ -316,10 +316,11 @@ public enum MumboDisconnectReason: Equatable, Sendable {
     case serverUnavailable
     case unexpectedClose(message: String)
 
-    // Non-retryable via generic backoff (handled by token refresh or terminal stop)
+    // Non-retryable via generic backoff (handled by token refresh, credential unlock wait, or terminal stop)
     case userInitiated
     case kicked
     case tokenExpiredOrRevoked
+    case credentialStoreLocked
     case invalidConfiguration
     case channelFull
     case duplicateIdentityRejected
@@ -328,7 +329,7 @@ public enum MumboDisconnectReason: Equatable, Sendable {
         switch self {
         case .networkLoss, .transportTimeout, .serverUnavailable, .unexpectedClose:
             return true
-        case .userInitiated, .kicked, .tokenExpiredOrRevoked, .invalidConfiguration, .channelFull, .duplicateIdentityRejected:
+        case .userInitiated, .kicked, .tokenExpiredOrRevoked, .credentialStoreLocked, .invalidConfiguration, .channelFull, .duplicateIdentityRejected:
             return false
         }
     }
@@ -338,9 +339,15 @@ public enum MumboDisconnectReason: Equatable, Sendable {
         self == .tokenExpiredOrRevoked
     }
 
+    /// True when reconnect must pause until platform secure storage unlocks (`errSecInteractionNotAllowed`)
+    /// rather than downgrading to anonymous or switching identity.
+    public var isDeferredForCredentialUnlock: Bool {
+        self == .credentialStoreLocked
+    }
+
     /// True when automatic reconnection must stop immediately.
     public var isTerminalStop: Bool {
-        !isRetryable && !requiresTokenRefresh
+        !isRetryable && !requiresTokenRefresh && !isDeferredForCredentialUnlock
     }
 
     /// Redacted, user-facing explanation for non-user-initiated terminal stops.
@@ -358,6 +365,8 @@ public enum MumboDisconnectReason: Equatable, Sendable {
             return "This identity is already connected from another session."
         case .tokenExpiredOrRevoked:
             return "Voice session expired; refreshing credentials."
+        case .credentialStoreLocked:
+            return "Waiting for secure storage to unlock before reconnecting."
         case .networkLoss:
             return "Network connection lost."
         case .transportTimeout:
@@ -568,6 +577,7 @@ public enum MumboConnectionLifecycleState: Equatable, Sendable {
         generation: UInt64
     )
     case pausedOffline(generation: UInt64)
+    case pausedCredentialLocked(generation: UInt64)
     case exhausted(lastReason: MumboDisconnectReason, totalAttempts: Int)
 }
 
@@ -576,6 +586,7 @@ public enum MumboConnectionLifecycleState: Equatable, Sendable {
 public enum MumboRecoveryEffect: Equatable, Sendable {
     case none
     case cancelPendingRetry
+    case pauseForCredentialUnlock
     case scheduleRetry(delaySeconds: TimeInterval, attempt: Int, generation: UInt64)
     case attemptConnect(attempt: Int, generation: UInt64)
     case surfaceTerminalFailure(reason: MumboDisconnectReason)
@@ -620,6 +631,8 @@ public struct MumboConnectionRecoveryMachine: Equatable, Sendable {
     private var connectedAt: Date?
     /// Last retryable disconnect reason preserved while paused offline.
     private var pendingOfflineReason: MumboDisconnectReason?
+    /// Last disconnect reason preserved while paused awaiting Keychain unlock.
+    private var pendingCredentialLockReason: MumboDisconnectReason?
 
     public init(policy: MumboReconnectPolicy = .default) {
         self.policy = policy
@@ -632,6 +645,7 @@ public struct MumboConnectionRecoveryMachine: Equatable, Sendable {
         attemptsUsed = 0
         connectedAt = nil
         pendingOfflineReason = nil
+        pendingCredentialLockReason = nil
         state = .connecting(attempt: 0, generation: currentGeneration)
         return .attemptConnect(attempt: 0, generation: currentGeneration)
     }
@@ -661,7 +675,7 @@ public struct MumboConnectionRecoveryMachine: Equatable, Sendable {
             pendingOfflineReason = nil
             state = .connected(roomName: roomName, generation: currentGeneration)
             return .cancelPendingRetry
-        case .connecting, .connected, .pausedOffline:
+        case .connecting, .connected, .pausedOffline, .pausedCredentialLocked:
             if let connectedAt {
                 self.connectedAt = connectedAt
             } else {
@@ -669,6 +683,7 @@ public struct MumboConnectionRecoveryMachine: Equatable, Sendable {
                 attemptsUsed = 0
             }
             pendingOfflineReason = nil
+            pendingCredentialLockReason = nil
             state = .connected(roomName: roomName, generation: currentGeneration)
             return .none
         }
@@ -703,7 +718,7 @@ public struct MumboConnectionRecoveryMachine: Equatable, Sendable {
         switch state {
         case .idle, .exhausted:
             return .none
-        case .connecting, .connected, .reconnecting, .pausedOffline:
+        case .connecting, .connected, .reconnecting, .pausedOffline, .pausedCredentialLocked:
             break
         }
 
@@ -719,14 +734,24 @@ public struct MumboConnectionRecoveryMachine: Equatable, Sendable {
             currentGeneration &+= 1
             attemptsUsed = 0
             pendingOfflineReason = nil
+            pendingCredentialLockReason = nil
             state = .idle
             return .cancelPendingRetry
+        }
+
+        if reason.isDeferredForCredentialUnlock {
+            currentGeneration &+= 1
+            pendingCredentialLockReason = pendingOfflineReason ?? pendingCredentialLockReason ?? .tokenExpiredOrRevoked
+            pendingOfflineReason = nil
+            state = .pausedCredentialLocked(generation: currentGeneration)
+            return .pauseForCredentialUnlock
         }
 
         if !reason.isRetryable {
             let total = attemptsUsed
             currentGeneration &+= 1
             pendingOfflineReason = nil
+            pendingCredentialLockReason = nil
             state = .exhausted(lastReason: reason, totalAttempts: total)
             return .surfaceTerminalFailure(reason: reason)
         }
@@ -830,6 +855,50 @@ public struct MumboConnectionRecoveryMachine: Equatable, Sendable {
         )
     }
 
+    /// Resumes recovery after platform secure storage unlocks from `.pausedCredentialLocked`.
+    /// Preserves the original retry budget and never switches or downgrades identity.
+    @discardableResult
+    public mutating func credentialStoreUnlocked(
+        isNetworkAvailable: Bool = true,
+        jitterUnit: Double = 0.5
+    ) -> MumboRecoveryEffect {
+        guard case .pausedCredentialLocked = state else { return .none }
+        let reason = pendingCredentialLockReason ?? .tokenExpiredOrRevoked
+        pendingCredentialLockReason = nil
+        currentGeneration &+= 1
+
+        if !isNetworkAvailable {
+            pendingOfflineReason = reason.isRetryable ? reason : .networkLoss
+            state = .pausedOffline(generation: currentGeneration)
+            return .cancelPendingRetry
+        }
+
+        if reason.requiresTokenRefresh {
+            state = .connecting(attempt: attemptsUsed, generation: currentGeneration)
+            return .attemptConnect(attempt: attemptsUsed, generation: currentGeneration)
+        }
+
+        let nextAttempt = attemptsUsed + 1
+        guard nextAttempt <= policy.maxAttempts else {
+            let total = attemptsUsed
+            state = .exhausted(lastReason: reason, totalAttempts: total)
+            return .surfaceTerminalFailure(reason: reason)
+        }
+
+        let delay = policy.delay(forAttempt: nextAttempt, jitterUnit: jitterUnit)
+        state = .reconnecting(
+            attempt: nextAttempt,
+            nextDelaySeconds: delay,
+            reason: reason,
+            generation: currentGeneration
+        )
+        return .scheduleRetry(
+            delaySeconds: delay,
+            attempt: nextAttempt,
+            generation: currentGeneration
+        )
+    }
+
     /// Cancels active or pending recovery due to explicit user action.
     @discardableResult
     public mutating func cancelByUser() -> MumboRecoveryEffect {
@@ -839,7 +908,7 @@ public struct MumboConnectionRecoveryMachine: Equatable, Sendable {
             return .none
         case .exhausted:
             shouldEmitCancel = false
-        case .connecting, .connected, .reconnecting, .pausedOffline:
+        case .connecting, .connected, .reconnecting, .pausedOffline, .pausedCredentialLocked:
             shouldEmitCancel = true
         }
 
@@ -847,6 +916,7 @@ public struct MumboConnectionRecoveryMachine: Equatable, Sendable {
         attemptsUsed = 0
         connectedAt = nil
         pendingOfflineReason = nil
+        pendingCredentialLockReason = nil
         state = .idle
         return shouldEmitCancel ? .cancelPendingRetry : .none
     }

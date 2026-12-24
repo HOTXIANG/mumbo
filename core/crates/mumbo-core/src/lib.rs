@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 pub mod channel_switch;
+pub mod credentials;
 pub mod mcp;
 pub mod mcp_http;
 pub mod preset_v2;
@@ -1315,6 +1316,223 @@ pub mod ffi {
     pub const MUMBO_CORE_ERR_EXHAUSTED: i32 = -2;
     /// Status code indicating an internal panic was caught at the FFI boundary.
     pub const MUMBO_CORE_ERR_INTERNAL: i32 = -5;
+    /// Status code indicating platform secure storage is temporarily locked
+    /// (aligned with Apple Keychain `errSecInteractionNotAllowed`).
+    pub const MUMBO_CRED_ERR_LOCKED: i32 = -10;
+
+    /// C callback table allowing native desktop hosts (Windows Credential Manager,
+    /// Linux Secret Service) to back [`credentials::SecureCredentialStore`].
+    #[repr(C)]
+    pub struct MumboCredentialStoreCallbacks {
+        pub context: *mut std::ffi::c_void,
+        pub save: Option<
+            unsafe extern "C" fn(
+                ctx: *mut std::ffi::c_void,
+                account_key: *const c_char,
+                data: *const u8,
+                len: usize,
+            ) -> i32,
+        >,
+        pub load: Option<
+            unsafe extern "C" fn(
+                ctx: *mut std::ffi::c_void,
+                account_key: *const c_char,
+                out_data: *mut *mut u8,
+                out_len: *mut usize,
+            ) -> i32,
+        >,
+        pub delete: Option<
+            unsafe extern "C" fn(ctx: *mut std::ffi::c_void, account_key: *const c_char) -> i32,
+        >,
+        pub free_bytes:
+            Option<unsafe extern "C" fn(ctx: *mut std::ffi::c_void, data: *mut u8, len: usize)>,
+    }
+
+    /// Opaque handle owning a thread-safe [`credentials::ResolvedIdentityCache`].
+    pub struct ResolvedIdentityCacheHandle(Mutex<credentials::ResolvedIdentityCache>);
+
+    /// Builds a canonical, collision-free credential account key
+    /// (`scheme://host[:port][/path]#<kind>`) for the given server URL and kind.
+    ///
+    /// Returns null on invalid URL, unknown kind, null pointer, invalid UTF-8, or panic.
+    /// Free non-null results with [`mumbo_core_free_string`].
+    ///
+    /// # Safety
+    ///
+    /// `server_url_utf8` and `kind_utf8` must be null or valid pointers to
+    /// NUL-terminated UTF-8 C strings for the duration of the call.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_credential_account_key(
+        server_url_utf8: *const c_char,
+        kind_utf8: *const c_char,
+    ) -> *mut c_char {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if server_url_utf8.is_null() || kind_utf8.is_null() {
+                return std::ptr::null_mut();
+            }
+            let Ok(raw_url) = CStr::from_ptr(server_url_utf8).to_str() else {
+                return std::ptr::null_mut();
+            };
+            let Ok(raw_kind) = CStr::from_ptr(kind_utf8).to_str() else {
+                return std::ptr::null_mut();
+            };
+            let Some(kind) = credentials::CredentialKind::parse(raw_kind) else {
+                return std::ptr::null_mut();
+            };
+            let Ok(key) = credentials::CredentialKey::new(raw_url, kind) else {
+                return std::ptr::null_mut();
+            };
+            match CString::new(key.account_string()) {
+                Ok(cstr) => cstr.into_raw(),
+                Err(_) => std::ptr::null_mut(),
+            }
+        }));
+        result.unwrap_or(std::ptr::null_mut())
+    }
+
+    /// Creates a new session-scoped [`credentials::ResolvedIdentityCache`] handle.
+    /// Free with [`mumbo_core_identity_cache_destroy`].
+    #[no_mangle]
+    pub extern "C" fn mumbo_core_identity_cache_create() -> *mut ResolvedIdentityCacheHandle {
+        Box::into_raw(Box::new(ResolvedIdentityCacheHandle(Mutex::new(
+            credentials::ResolvedIdentityCache::new(),
+        ))))
+    }
+
+    /// Stores a secret-free JSON [`credentials::ResolvedIdentitySummary`] inside `handle`.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be null or returned by [`mumbo_core_identity_cache_create`].
+    /// `summary_json` must be null or a valid NUL-terminated UTF-8 C string.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_identity_cache_store_json(
+        handle: *mut ResolvedIdentityCacheHandle,
+        summary_json: *const c_char,
+    ) -> i32 {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if handle.is_null() || summary_json.is_null() {
+                return MUMBO_CORE_ERR_NULL;
+            }
+            let Ok(raw) = CStr::from_ptr(summary_json).to_str() else {
+                return MUMBO_CORE_ERR_EXHAUSTED;
+            };
+            let Ok(summary) = serde_json::from_str::<credentials::ResolvedIdentitySummary>(raw)
+            else {
+                return MUMBO_CORE_ERR_EXHAUSTED;
+            };
+            let Ok(mut guard) = (*handle).0.lock() else {
+                return MUMBO_CORE_ERR_INTERNAL;
+            };
+            guard.store(summary);
+            MUMBO_CORE_OK
+        }));
+        result.unwrap_or(MUMBO_CORE_ERR_INTERNAL)
+    }
+
+    /// Returns the cached secret-free JSON [`credentials::ResolvedIdentitySummary`]
+    /// for `server_url_utf8`, or null if absent/invalid.
+    /// Free non-null results with [`mumbo_core_free_string`].
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be null or returned by [`mumbo_core_identity_cache_create`].
+    /// `server_url_utf8` must be null or a valid NUL-terminated UTF-8 C string.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_identity_cache_get_json(
+        handle: *mut ResolvedIdentityCacheHandle,
+        server_url_utf8: *const c_char,
+    ) -> *mut c_char {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if handle.is_null() || server_url_utf8.is_null() {
+                return std::ptr::null_mut();
+            }
+            let Ok(raw_url) = CStr::from_ptr(server_url_utf8).to_str() else {
+                return std::ptr::null_mut();
+            };
+            let Ok(guard) = (*handle).0.lock() else {
+                return std::ptr::null_mut();
+            };
+            let Some(summary) = guard.get(raw_url) else {
+                return std::ptr::null_mut();
+            };
+            into_raw_json(summary)
+        }));
+        result.unwrap_or(std::ptr::null_mut())
+    }
+
+    /// Marks the cached identity for `server_url_utf8` as waiting on a locked vault.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be null or returned by [`mumbo_core_identity_cache_create`].
+    /// `server_url_utf8` must be null or a valid NUL-terminated UTF-8 C string.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_identity_cache_set_locked(
+        handle: *mut ResolvedIdentityCacheHandle,
+        server_url_utf8: *const c_char,
+        locked: bool,
+    ) -> i32 {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if handle.is_null() || server_url_utf8.is_null() {
+                return MUMBO_CORE_ERR_NULL;
+            }
+            let Ok(raw_url) = CStr::from_ptr(server_url_utf8).to_str() else {
+                return MUMBO_CORE_ERR_EXHAUSTED;
+            };
+            let Ok(mut guard) = (*handle).0.lock() else {
+                return MUMBO_CORE_ERR_INTERNAL;
+            };
+            if guard.set_locked(raw_url, locked) {
+                MUMBO_CORE_OK
+            } else {
+                MUMBO_CORE_ERR_EXHAUSTED
+            }
+        }));
+        result.unwrap_or(MUMBO_CORE_ERR_INTERNAL)
+    }
+
+    /// Removes the cached identity for `server_url_utf8`.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be null or returned by [`mumbo_core_identity_cache_create`].
+    /// `server_url_utf8` must be null or a valid NUL-terminated UTF-8 C string.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_identity_cache_remove(
+        handle: *mut ResolvedIdentityCacheHandle,
+        server_url_utf8: *const c_char,
+    ) -> i32 {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if handle.is_null() || server_url_utf8.is_null() {
+                return MUMBO_CORE_ERR_NULL;
+            }
+            let Ok(raw_url) = CStr::from_ptr(server_url_utf8).to_str() else {
+                return MUMBO_CORE_ERR_EXHAUSTED;
+            };
+            let Ok(mut guard) = (*handle).0.lock() else {
+                return MUMBO_CORE_ERR_INTERNAL;
+            };
+            guard.remove(raw_url);
+            MUMBO_CORE_OK
+        }));
+        result.unwrap_or(MUMBO_CORE_ERR_INTERNAL)
+    }
+
+    /// Destroys a handle returned by [`mumbo_core_identity_cache_create`].
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be null or a live pointer returned by
+    /// [`mumbo_core_identity_cache_create`], and must not be freed more than once.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_identity_cache_destroy(
+        handle: *mut ResolvedIdentityCacheHandle,
+    ) {
+        if !handle.is_null() {
+            drop(Box::from_raw(handle));
+        }
+    }
 
     /// Computes the deterministic reconnect backoff delay in milliseconds for a
     /// 1-based retry `attempt` using bounded exponential backoff with symmetric jitter.
@@ -2584,6 +2802,100 @@ mod tests {
             parse_deep_link("https://voice.mumbo.example/频道"),
             Err(DeepLinkError::UnsupportedScheme)
         );
+    }
+
+    #[cfg(feature = "ffi")]
+    #[test]
+    fn ffi_credential_account_key_and_identity_cache_roundtrip() {
+        use std::ffi::{CStr, CString};
+        unsafe {
+            assert!(
+                ffi::mumbo_core_credential_account_key(std::ptr::null(), std::ptr::null())
+                    .is_null()
+            );
+            let url1 = CString::new("HTTPS://Voice.Example.COM:443/team/").unwrap();
+            let url2 = CString::new("https://voice.example.com:8443/team").unwrap();
+            let kind = CString::new("refresh_token").unwrap();
+            let bad_kind = CString::new("unknown_kind").unwrap();
+            let bad_url = CString::new("https://user:secret@voice.example.com").unwrap();
+
+            assert!(
+                ffi::mumbo_core_credential_account_key(url1.as_ptr(), bad_kind.as_ptr()).is_null()
+            );
+            assert!(
+                ffi::mumbo_core_credential_account_key(bad_url.as_ptr(), kind.as_ptr()).is_null()
+            );
+
+            let k1_ptr = ffi::mumbo_core_credential_account_key(url1.as_ptr(), kind.as_ptr());
+            let k2_ptr = ffi::mumbo_core_credential_account_key(url2.as_ptr(), kind.as_ptr());
+            assert!(!k1_ptr.is_null() && !k2_ptr.is_null());
+            let k1 = CStr::from_ptr(k1_ptr).to_str().unwrap().to_owned();
+            let k2 = CStr::from_ptr(k2_ptr).to_str().unwrap().to_owned();
+            ffi::mumbo_core_free_string(k1_ptr);
+            ffi::mumbo_core_free_string(k2_ptr);
+            assert_eq!(k1, "https://voice.example.com/team#refresh_token");
+            assert_eq!(k2, "https://voice.example.com:8443/team#refresh_token");
+            assert_ne!(k1, k2);
+
+            let handle = ffi::mumbo_core_identity_cache_create();
+            assert!(!handle.is_null());
+
+            let summary_json = CString::new(
+                serde_json::json!({
+                    "canonical_server_url": "HTTPS://Voice.Example.COM:443/team/",
+                    "user_id": "usr_ffi_alice",
+                    "display_name": "Alice",
+                    "username": "alice",
+                    "provider": "local",
+                    "auth_method": "local_login",
+                    "roles": ["member"],
+                    "is_guest": false,
+                    "has_stored_credentials": true,
+                    "is_credential_store_locked": false
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                ffi::mumbo_core_identity_cache_store_json(
+                    std::ptr::null_mut(),
+                    summary_json.as_ptr()
+                ),
+                ffi::MUMBO_CORE_ERR_NULL
+            );
+            assert_eq!(
+                ffi::mumbo_core_identity_cache_store_json(handle, summary_json.as_ptr()),
+                ffi::MUMBO_CORE_OK
+            );
+            assert_eq!(
+                ffi::mumbo_core_identity_cache_set_locked(handle, url1.as_ptr(), true),
+                ffi::MUMBO_CORE_OK
+            );
+
+            let lookup_ptr = ffi::mumbo_core_identity_cache_get_json(handle, url1.as_ptr());
+            assert!(!lookup_ptr.is_null());
+            let lookup_str = CStr::from_ptr(lookup_ptr).to_str().unwrap().to_owned();
+            ffi::mumbo_core_free_string(lookup_ptr);
+            let parsed: serde_json::Value = serde_json::from_str(&lookup_str).unwrap();
+            assert_eq!(parsed["user_id"], "usr_ffi_alice");
+            assert_eq!(
+                parsed["canonical_server_url"],
+                "https://voice.example.com/team"
+            );
+            assert_eq!(parsed["is_credential_store_locked"], true);
+
+            // Different port does not collide.
+            assert!(ffi::mumbo_core_identity_cache_get_json(handle, url2.as_ptr()).is_null());
+
+            assert_eq!(
+                ffi::mumbo_core_identity_cache_remove(handle, url1.as_ptr()),
+                ffi::MUMBO_CORE_OK
+            );
+            assert!(ffi::mumbo_core_identity_cache_get_json(handle, url1.as_ptr()).is_null());
+
+            ffi::mumbo_core_identity_cache_destroy(handle);
+            ffi::mumbo_core_identity_cache_destroy(std::ptr::null_mut());
+        }
     }
 
     #[cfg(feature = "ffi")]

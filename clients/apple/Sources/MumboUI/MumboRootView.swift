@@ -168,6 +168,7 @@ public struct MumboWorkspaceView: View {
     @State private var showingPreferences = false
     @State private var showingE2EESettings = false
     @State private var showingStreamsPanel = false
+    @State private var showingLogoutConfirmation = false
     private let onWindowReopened: (() -> Void)?
 
     public init(
@@ -352,6 +353,17 @@ public struct MumboWorkspaceView: View {
                     store.cancelPendingChannelPassword()
                 }
             )
+        }
+        .alert(
+            "Log Out & Clear Credentials?",
+            isPresented: $showingLogoutConfirmation
+        ) {
+            Button("Log Out", role: .destructive) {
+                Task { await store.logoutAndClearCredentials() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This revokes your active refresh token on the server and removes all stored Keychain credentials for this server.")
         }
         .alert(
             "Delete Channel?",
@@ -646,6 +658,34 @@ public struct MumboWorkspaceView: View {
 
     private var sidebarFooter: some View {
         VStack(spacing: 6) {
+            if let identity = store.resolvedIdentity {
+                HStack(spacing: 6) {
+                    Image(systemName: store.isCredentialStoreLocked ? "lock.fill" : (identity.isGuest ? "person.crop.circle" : "checkmark.shield.fill"))
+                        .font(.caption2)
+                        .foregroundStyle(store.isCredentialStoreLocked ? Color.orange : (identity.isGuest ? Color.secondary : Color.accentColor))
+                    Text("\(identity.identityTypeLabel) · \(identity.userID)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if !identity.roles.isEmpty {
+                        Text(identity.roles.joined(separator: ","))
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Button {
+                        showingLogoutConfirmation = true
+                    } label: {
+                        Image(systemName: "rectangle.portrait.and.arrow.right")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Log out and clear stored credentials")
+                    .accessibilityLabel("Log out and clear stored credentials")
+                }
+            }
             if let activeChannel = store.activeChannel() {
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -710,6 +750,18 @@ public struct MumboWorkspaceView: View {
     @ViewBuilder
     private var detailView: some View {
         VStack(spacing: 0) {
+            if store.isCredentialStoreLocked {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.fill")
+                        .foregroundStyle(.orange)
+                    Text("Secure storage is locked — reconnect paused to preserve your identity.")
+                        .font(.caption)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.14))
+            }
             if store.loopbackMode.isActive {
                 MumboLoopbackBannerView(
                     mode: store.loopbackMode,

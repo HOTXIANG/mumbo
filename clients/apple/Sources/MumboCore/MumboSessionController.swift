@@ -483,6 +483,27 @@ public final class MumboSessionController {
 
     // MARK: - Dual-Plane Recovery & Generation Isolation
 
+    /// Resumes recovery after platform secure storage unlocks from a transient
+    /// `errSecInteractionNotAllowed` pause, preserving the original identity.
+    public func handleCredentialStoreUnlocked() {
+        guard case .pausedCredentialLocked = recoveryMachine.state else { return }
+        let requestGen = generations.connectionRequestGeneration
+        let reconnectGen = generations.nextReconnect()
+        let effect = recoveryMachine.credentialStoreUnlocked(
+            isNetworkAvailable: isNetworkAvailable,
+            jitterUnit: jitterProvider()
+        )
+        recordEvent(
+            type: "credential_store_unlocked",
+            summary: "Resuming reconnect with preserved identity"
+        )
+        applyRecoveryEffect(
+            effect,
+            requestGeneration: requestGen,
+            reconnectGeneration: reconnectGen
+        )
+    }
+
     /// Updates control-plane state without ever tearing down an active LiveKit voice session.
     /// When `generation` is provided, stale updates that do not match `controlStreamGeneration` are ignored.
     @discardableResult
@@ -619,6 +640,22 @@ public final class MumboSessionController {
             return
         }
 
+        if reason.isDeferredForCredentialUnlock {
+            let effect = recoveryMachine.didDisconnect(
+                reason: reason,
+                generation: recoveryMachine.currentGeneration,
+                isNetworkAvailable: isNetworkAvailable,
+                jitterUnit: jitterProvider(),
+                disconnectedAt: nowProvider()
+            )
+            applyRecoveryEffect(
+                effect,
+                requestGeneration: requestGen,
+                reconnectGeneration: reconnectGen
+            )
+            return
+        }
+
         if reason.isTerminalStop {
             _ = recoveryMachine.didDisconnect(
                 reason: reason,
@@ -679,6 +716,19 @@ public final class MumboSessionController {
         switch effect {
         case .none:
             break
+        case .pauseForCredentialUnlock:
+            // Preserve restoreTarget, identity, and cachedJoinToken; never downgrade to anonymous.
+            mediaPlaneState = .reconnecting(attempt: currentReconnectAttempt(), nextRetryAt: nil)
+            recordEvent(
+                type: "media_paused_credential_locked",
+                summary: "Secure storage locked; reconnect paused to preserve identity"
+            )
+            emitNotice(
+                MumboDisconnectReason.credentialStoreLocked.userFacingMessage
+                    ?? "Waiting for secure storage to unlock before reconnecting.",
+                type: .info,
+                cooldownKey: "credential_store_locked"
+            )
         case .cancelPendingRetry:
             if case .pausedOffline = recoveryMachine.state {
                 mediaPlaneState = .reconnecting(attempt: currentReconnectAttempt(), nextRetryAt: nil)

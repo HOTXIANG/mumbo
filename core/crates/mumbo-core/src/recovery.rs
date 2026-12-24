@@ -171,6 +171,7 @@ pub enum DisconnectReason {
     UserInitiated,
     Kicked,
     TokenExpiredOrRevoked,
+    CredentialStoreLocked,
     InvalidConfiguration,
     ChannelFull,
     DuplicateIdentityRejected,
