@@ -1,0 +1,438 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using Mumbo.Core.Interop;
+using Mumbo.Core.Models;
+
+namespace Mumbo.Core.Services;
+
+/// <summary>
+/// Persistence abstraction for saved server bookmarks.
+/// </summary>
+public interface IBookmarkStore
+{
+    IReadOnlyList<ServerBookmark> Load();
+
+    void Save(IReadOnlyList<ServerBookmark> bookmarks);
+}
+
+/// <summary>
+/// Stateful session coordinator shared by WinUI 3 views and unit tests.
+/// Uses <see cref="MumboCoreNative"/> for deterministic channel tree building/flattening
+/// and <see cref="IVoiceTransport"/> for decoupled voice session control.
+/// </summary>
+public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
+{
+    private readonly IVoiceTransport _transport;
+    private readonly IBookmarkStore? _bookmarkStore;
+    private readonly Func<string, MumboApiClient> _clientFactory;
+    private readonly List<ServerBookmark> _bookmarks = [];
+
+    private MumboApiClient? _apiClient;
+    private ServerBookmark? _activeBookmark;
+    private ServerInfo? _serverInfo;
+    private IReadOnlyList<Channel> _channels = [];
+    private IReadOnlyList<ChannelNode> _channelTree = [];
+    private IReadOnlyList<FlatChannelEntry> _flatChannels = [];
+    private string _searchQuery = string.Empty;
+    private string? _selectedChannelId;
+    private long? _latencyMs;
+    private bool _isConnected;
+    private bool _isBusy;
+    private TransmitMode _transmitMode = TransmitMode.VoiceActivity;
+    private ToastMessage? _latestToast;
+
+    public MumboSessionStore(
+        IVoiceTransport transport,
+        IBookmarkStore? bookmarkStore = null,
+        Func<string, MumboApiClient>? clientFactory = null)
+    {
+        _transport = transport ?? throw new ArgumentNullException(nameof(transport));
+        _bookmarkStore = bookmarkStore;
+        _clientFactory = clientFactory ?? (url => new MumboApiClient(url));
+
+        _transport.StateChanged += OnTransportStateChanged;
+
+        IReadOnlyList<ServerBookmark>? loaded = _bookmarkStore?.Load();
+        if (loaded is { Count: > 0 })
+        {
+            _bookmarks.AddRange(loaded);
+        }
+        else
+        {
+            _bookmarks.Add(ServerBookmark.CreateDefault());
+        }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public IReadOnlyList<ServerBookmark> Bookmarks => _bookmarks.AsReadOnly();
+
+    public ServerBookmark? ActiveBookmark
+    {
+        get => _activeBookmark;
+        private set => SetProperty(ref _activeBookmark, value);
+    }
+
+    public ServerInfo? ServerInfo
+    {
+        get => _serverInfo;
+        private set => SetProperty(ref _serverInfo, value);
+    }
+
+    public IReadOnlyList<Channel> Channels
+    {
+        get => _channels;
+        private set => SetProperty(ref _channels, value);
+    }
+
+    public IReadOnlyList<ChannelNode> ChannelTree
+    {
+        get => _channelTree;
+        private set => SetProperty(ref _channelTree, value);
+    }
+
+    public IReadOnlyList<FlatChannelEntry> FlatChannels
+    {
+        get => _flatChannels;
+        private set => SetProperty(ref _flatChannels, value);
+    }
+
+    public string SearchQuery
+    {
+        get => _searchQuery;
+        set
+        {
+            if (SetProperty(ref _searchQuery, value))
+            {
+                RebuildFilteredTree();
+            }
+        }
+    }
+
+    public string? SelectedChannelId
+    {
+        get => _selectedChannelId;
+        set => SetProperty(ref _selectedChannelId, value);
+    }
+
+    public long? LatencyMs
+    {
+        get => _latencyMs;
+        private set => SetProperty(ref _latencyMs, value);
+    }
+
+    public bool IsConnected
+    {
+        get => _isConnected;
+        private set => SetProperty(ref _isConnected, value);
+    }
+
+    public bool IsBusy
+    {
+        get => _isBusy;
+        private set => SetProperty(ref _isBusy, value);
+    }
+
+    public TransmitMode TransmitMode
+    {
+        get => _transmitMode;
+        set => SetProperty(ref _transmitMode, value);
+    }
+
+    public ToastMessage? LatestToast
+    {
+        get => _latestToast;
+        private set => SetProperty(ref _latestToast, value);
+    }
+
+    public VoiceConnectionState VoiceState => _transport.ConnectionState;
+
+    public string? ActiveChannelId => _transport.ActiveChannelId;
+
+    public bool IsMuted => _transport.IsMuted;
+
+    public bool IsDeafened => _transport.IsDeafened;
+
+    public bool IsTransmitting => _transport.IsTransmitting;
+
+    public IReadOnlyList<ParticipantState> Participants => _transport.Participants;
+
+    public void AddOrUpdateBookmark(ServerBookmark bookmark)
+    {
+        ArgumentNullException.ThrowIfNull(bookmark);
+        int index = _bookmarks.FindIndex(b => b.Id == bookmark.Id);
+        if (index >= 0)
+        {
+            _bookmarks[index] = bookmark;
+        }
+        else
+        {
+            _bookmarks.Add(bookmark);
+        }
+
+        _bookmarkStore?.Save(_bookmarks);
+        OnPropertyChanged(nameof(Bookmarks));
+    }
+
+    public void RemoveBookmark(string bookmarkId)
+    {
+        int removed = _bookmarks.RemoveAll(b => b.Id == bookmarkId);
+        if (removed > 0)
+        {
+            _bookmarkStore?.Save(_bookmarks);
+            OnPropertyChanged(nameof(Bookmarks));
+        }
+    }
+
+    public async Task ConnectAsync(ServerBookmark bookmark, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(bookmark);
+        IsBusy = true;
+        try
+        {
+            MumboApiClient client = _clientFactory(bookmark.BaseUrl);
+            var stopwatch = Stopwatch.StartNew();
+            _ = await client.GetHealthAsync(cancellationToken).ConfigureAwait(false);
+            stopwatch.Stop();
+
+            ServerInfo info = await client.GetServerInfoAsync(cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<Channel> channels = await client.ListChannelsAsync(cancellationToken).ConfigureAwait(false);
+
+            _apiClient = client;
+            ActiveBookmark = bookmark;
+            ServerInfo = info;
+            LatencyMs = stopwatch.ElapsedMilliseconds;
+            IsConnected = true;
+
+            ApplyChannels(channels);
+            SelectedChannelId ??= info.RootChannelId;
+            PushToast("Connected", $"Connected to {info.Name} ({LatencyMs} ms).", ToastSeverity.Success);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            IsConnected = false;
+            PushToast("Connection failed", ex.Message, ToastSeverity.Error);
+            throw;
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    public async Task DisconnectAsync(CancellationToken cancellationToken = default)
+    {
+        await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
+        _apiClient = null;
+        ActiveBookmark = null;
+        ServerInfo = null;
+        LatencyMs = null;
+        IsConnected = false;
+        SelectedChannelId = null;
+        ApplyChannels([]);
+        PushToast("Disconnected", "Disconnected from server.", ToastSeverity.Info);
+    }
+
+    public async Task RefreshChannelsAsync(CancellationToken cancellationToken = default)
+    {
+        MumboApiClient client = RequireClient();
+        IsBusy = true;
+        try
+        {
+            IReadOnlyList<Channel> channels = await client.ListChannelsAsync(cancellationToken).ConfigureAwait(false);
+            ApplyChannels(channels);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            PushToast("Refresh failed", ex.Message, ToastSeverity.Error);
+            throw;
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    public async Task<Channel> CreateChannelAsync(
+        CreateChannelRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        MumboApiClient client = RequireClient();
+        IsBusy = true;
+        try
+        {
+            Channel created = await client.CreateChannelAsync(request, cancellationToken).ConfigureAwait(false);
+            await RefreshChannelsAsync(cancellationToken).ConfigureAwait(false);
+            SelectedChannelId = created.Id;
+            PushToast("Channel created", $"Created \"{created.Name}\".", ToastSeverity.Success);
+            return created;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            PushToast("Create failed", ex.Message, ToastSeverity.Error);
+            throw;
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    public async Task DeleteChannelAsync(string channelId, CancellationToken cancellationToken = default)
+    {
+        MumboApiClient client = RequireClient();
+        IsBusy = true;
+        try
+        {
+            await client.DeleteChannelAsync(channelId, cancellationToken).ConfigureAwait(false);
+            if (ActiveChannelId == channelId)
+            {
+                await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await RefreshChannelsAsync(cancellationToken).ConfigureAwait(false);
+            PushToast("Channel deleted", $"Deleted channel {channelId}.", ToastSeverity.Info);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            PushToast("Delete failed", ex.Message, ToastSeverity.Error);
+            throw;
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    public async Task JoinChannelAsync(string channelId, CancellationToken cancellationToken = default)
+    {
+        MumboApiClient client = RequireClient();
+        ServerBookmark bookmark = ActiveBookmark
+            ?? throw new InvalidOperationException("No active server bookmark.");
+
+        IsBusy = true;
+        try
+        {
+            var tokenRequest = new JoinTokenRequest(
+                Identity: bookmark.Identity,
+                DisplayName: string.IsNullOrWhiteSpace(bookmark.DisplayName)
+                    ? bookmark.Identity
+                    : bookmark.DisplayName);
+
+            JoinTokenResponse token = await client.RequestJoinTokenAsync(channelId, tokenRequest, cancellationToken)
+                .ConfigureAwait(false);
+            await _transport.ConnectAsync(token, cancellationToken).ConfigureAwait(false);
+            SelectedChannelId = channelId;
+            PushToast("Joined channel", $"Joined {token.RoomName}.", ToastSeverity.Success);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            PushToast("Join failed", ex.Message, ToastSeverity.Error);
+            throw;
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    public Task LeaveChannelAsync(CancellationToken cancellationToken = default) =>
+        _transport.DisconnectAsync(cancellationToken);
+
+    public Task ToggleMuteAsync(CancellationToken cancellationToken = default) =>
+        _transport.SetMutedAsync(!_transport.IsMuted, cancellationToken);
+
+    public Task ToggleDeafenAsync(CancellationToken cancellationToken = default) =>
+        _transport.SetDeafenedAsync(!_transport.IsDeafened, cancellationToken);
+
+    public Task SetPushToTalkActiveAsync(bool active, CancellationToken cancellationToken = default) =>
+        _transport.SetTransmittingAsync(active, cancellationToken);
+
+    public void DismissToast() => LatestToast = null;
+
+    public void Dispose()
+    {
+        _transport.StateChanged -= OnTransportStateChanged;
+    }
+
+    private void ApplyChannels(IReadOnlyList<Channel> channels)
+    {
+        Channels = channels;
+        RebuildFilteredTree();
+    }
+
+    private void RebuildFilteredTree()
+    {
+        if (_channels.Count == 0)
+        {
+            ChannelTree = [];
+            FlatChannels = [];
+            return;
+        }
+
+        IReadOnlyList<Channel> filtered = FilterChannels(_channels, _searchQuery);
+        ChannelTree = MumboCoreNative.BuildChannelTree(filtered);
+        FlatChannels = MumboCoreNative.FlattenChannelTree(filtered);
+    }
+
+    private static IReadOnlyList<Channel> FilterChannels(IReadOnlyList<Channel> channels, string query)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            return channels;
+        }
+
+        string trimmed = query.Trim();
+        var byId = channels.ToDictionary(c => c.Id, StringComparer.Ordinal);
+        var keep = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (Channel channel in channels)
+        {
+            if (channel.Name.Contains(trimmed, StringComparison.OrdinalIgnoreCase)
+                || channel.Description.Contains(trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                string? currentId = channel.Id;
+                while (currentId is not null && keep.Add(currentId))
+                {
+                    currentId = byId.TryGetValue(currentId, out Channel? current)
+                        ? current.ParentId
+                        : null;
+                }
+            }
+        }
+
+        return channels.Where(c => keep.Contains(c.Id)).ToList();
+    }
+
+    private MumboApiClient RequireClient() =>
+        _apiClient ?? throw new InvalidOperationException("Not connected to a Mumbo server.");
+
+    private void PushToast(string title, string message, ToastSeverity severity) =>
+        LatestToast = new ToastMessage(title, message, severity);
+
+    private void OnTransportStateChanged(object? sender, EventArgs e)
+    {
+        OnPropertyChanged(nameof(VoiceState));
+        OnPropertyChanged(nameof(ActiveChannelId));
+        OnPropertyChanged(nameof(IsMuted));
+        OnPropertyChanged(nameof(IsDeafened));
+        OnPropertyChanged(nameof(IsTransmitting));
+        OnPropertyChanged(nameof(Participants));
+    }
+
+    private bool SetProperty<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)
+    {
+        if (EqualityComparer<T>.Default.Equals(field, value))
+        {
+            return false;
+        }
+
+        field = value;
+        OnPropertyChanged(propertyName);
+        return true;
+    }
+
+    private void OnPropertyChanged([CallerMemberName] string? propertyName = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+}
