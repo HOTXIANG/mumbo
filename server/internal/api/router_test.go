@@ -879,3 +879,138 @@ func TestAdminLoginRateLimitReturns429(t *testing.T) {
 		t.Fatal("expected Retry-After header on 429 response")
 	}
 }
+
+func TestE2EEChannelContractAndFailClosed(t *testing.T) {
+	store := channel.NewStore()
+	cfg := config.Config{
+		LiveKitURL:          "ws://localhost:7880",
+		LiveKitAPIKey:       testAPIKey,
+		LiveKitAPISecret:    testAPISecret,
+		ServerName:          "Mumbo Test",
+		ServerVersion:       "0.1.0",
+		ProtocolVersion:     "1",
+		TokenTTL:            time.Hour,
+		ShutdownTimeout:     5 * time.Second,
+		AdminEnabled:        true,
+		AdminBootstrapToken: "bootstrap-secret",
+	}
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatalf("NewMinter: %v", err)
+	}
+	h := NewHandlerWithOptions(cfg, store, minter, minter, nil)
+
+	// Reject unknown plaintext key fields on channel creation.
+	recBadKey := doJSON(t, h, http.MethodPost, "/api/v1/channels", map[string]any{
+		"name":         "Leak Attempt",
+		"e2ee_enabled": true,
+		"e2ee_key":     "super-secret-plaintext-key",
+	})
+	if recBadKey.Code != http.StatusBadRequest {
+		t.Fatalf("plaintext key field: want 400, got %d (%s)", recBadKey.Code, recBadKey.Body.String())
+	}
+
+	// Create an E2EE-enabled channel (defaults e2ee_mode to sframe_shared_key).
+	recCreate := doJSON(t, h, http.MethodPost, "/api/v1/channels", map[string]any{
+		"name":         "Private Room",
+		"e2ee_enabled": true,
+	})
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("create E2EE channel: want 201, got %d (%s)", recCreate.Code, recCreate.Body.String())
+	}
+	var ch channel.Channel
+	if err := json.Unmarshal(recCreate.Body.Bytes(), &ch); err != nil {
+		t.Fatalf("decode created channel: %v", err)
+	}
+	if !ch.E2EEEnabled || ch.E2EEMode != channel.E2EEModeSFrameSharedKey {
+		t.Fatalf("unexpected E2EE policy on created channel: %+v", ch)
+	}
+
+	// GET /api/v1/channels/{id} returns E2EE metadata.
+	recGet := doJSON(t, h, http.MethodGet, "/api/v1/channels/"+ch.ID, nil)
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("get E2EE channel: want 200, got %d (%s)", recGet.Code, recGet.Body.String())
+	}
+	var fetched channel.Channel
+	if err := json.Unmarshal(recGet.Body.Bytes(), &fetched); err != nil {
+		t.Fatalf("decode fetched channel: %v", err)
+	}
+	if !fetched.E2EEEnabled || fetched.E2EEMode != channel.E2EEModeSFrameSharedKey {
+		t.Fatalf("unexpected E2EE policy on fetched channel: %+v", fetched)
+	}
+
+	// GET missing channel returns 404.
+	if recMissing := doJSON(t, h, http.MethodGet, "/api/v1/channels/nonexistent", nil); recMissing.Code != http.StatusNotFound {
+		t.Fatalf("get missing channel: want 404, got %d", recMissing.Code)
+	}
+
+	// Join token exposes e2ee_enabled and e2ee_mode.
+	recTok := doJSON(t, h, http.MethodPost, "/api/v1/channels/"+ch.ID+"/token", map[string]any{
+		"identity":     "alice",
+		"display_name": "Alice",
+	})
+	if recTok.Code != http.StatusOK {
+		t.Fatalf("mint E2EE token: want 200, got %d (%s)", recTok.Code, recTok.Body.String())
+	}
+	var tokResp joinTokenResponse
+	if err := json.Unmarshal(recTok.Body.Bytes(), &tokResp); err != nil {
+		t.Fatalf("decode joinTokenResponse: %v", err)
+	}
+	if !tokResp.E2EEEnabled || tokResp.E2EEMode != channel.E2EEModeSFrameSharedKey {
+		t.Fatalf("unexpected E2EE policy on token response: %+v", tokResp)
+	}
+
+	// Ensure default root channel reports false / none on token minting.
+	rootTok := doJSON(t, h, http.MethodPost, "/api/v1/channels/root/token", map[string]any{
+		"identity": "bob",
+	})
+	if rootTok.Code != http.StatusOK {
+		t.Fatalf("mint root token: want 200, got %d (%s)", rootTok.Code, rootTok.Body.String())
+	}
+	var rootResp joinTokenResponse
+	if err := json.Unmarshal(rootTok.Body.Bytes(), &rootResp); err != nil {
+		t.Fatalf("decode root token response: %v", err)
+	}
+	if rootResp.E2EEEnabled || rootResp.E2EEMode != channel.E2EEModeNone {
+		t.Fatalf("expected root token E2EE false/none, got %+v", rootResp)
+	}
+
+	// Admin privileged agent/recorder tokens must fail-closed on E2EE channels.
+	loginRec := doJSON(t, h, http.MethodPost, "/api/v1/admin/auth/login", map[string]string{"token": "bootstrap-secret"})
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("admin login: want 200, got %d", loginRec.Code)
+	}
+	var loginPayload struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	if err := json.Unmarshal(loginRec.Body.Bytes(), &loginPayload); err != nil {
+		t.Fatalf("decode login: %v", err)
+	}
+	cookie := loginRec.Result().Cookies()[0]
+
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{name: "agent", body: map[string]any{"identity": "ai-bot", "agent": true}},
+		{name: "recorder", body: map[string]any{"identity": "egress-1", "recorder": true}},
+	} {
+		reqBody, _ := json.Marshal(tc.body)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/channels/"+ch.ID+"/token", bytes.NewReader(reqBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", loginPayload.CSRFToken)
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("%s on E2EE channel: want 409, got %d (%s)", tc.name, rec.Code, rec.Body.String())
+		}
+		var errResp errorEnvelope
+		if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+			t.Fatalf("decode error envelope: %v", err)
+		}
+		if errResp.Error.Code != "e2ee_incompatible_grant" {
+			t.Fatalf("%s on E2EE channel: want error code e2ee_incompatible_grant, got %q", tc.name, errResp.Error.Code)
+		}
+	}
+}

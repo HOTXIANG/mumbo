@@ -192,6 +192,10 @@ export type {
   McpResourceDefinition,
   McpToolDefinition,
   McpToolResult,
+  MediaConnectionQuality,
+  MediaICEState,
+  MediaQoSSnapshot,
+  MediaTransportType,
   MumboServerMCPClientOptions,
   TalkingState,
   WebClientDebugEvent,
@@ -295,9 +299,12 @@ export function isValidMumboTopic(topic: string): boolean {
   if (trimmed.startsWith(MUMBO_REALTIME_TOPICS.reservedLiveKitRpcPrefix)) return false;
   return (
     trimmed === MUMBO_REALTIME_TOPICS.legacyChat ||
-    trimmed.startsWith(MUMBO_REALTIME_TOPICS.textPrefix) ||
-    trimmed.startsWith(MUMBO_REALTIME_TOPICS.bytesPrefix) ||
-    trimmed.startsWith(MUMBO_REALTIME_TOPICS.telemetryPrefix)
+    (trimmed.startsWith(MUMBO_REALTIME_TOPICS.textPrefix) &&
+      trimmed.length > MUMBO_REALTIME_TOPICS.textPrefix.length) ||
+    (trimmed.startsWith(MUMBO_REALTIME_TOPICS.bytesPrefix) &&
+      trimmed.length > MUMBO_REALTIME_TOPICS.bytesPrefix.length) ||
+    (trimmed.startsWith(MUMBO_REALTIME_TOPICS.telemetryPrefix) &&
+      trimmed.length > MUMBO_REALTIME_TOPICS.telemetryPrefix.length)
   );
 }
 
