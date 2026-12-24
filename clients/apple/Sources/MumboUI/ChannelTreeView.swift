@@ -345,8 +345,8 @@ private struct UserRowView: View {
             )
 
             Text(participant.displayName)
-                .font(.system(size: MumboChannelMetrics.fontSize, weight: .medium))
-                .foregroundStyle(participant.isSelf ? Color.cyan : .primary)
+                .font(.system(size: MumboChannelMetrics.fontSize, weight: participant.effectiveIsTalking ? .semibold : .medium))
+                .foregroundStyle(participant.isSelf ? Color.cyan : (participant.effectiveIsTalking ? Color.green : .primary))
                 .shadow(radius: participant.isSelf ? 1 : 0)
                 .lineLimit(1)
 
@@ -373,6 +373,15 @@ private struct UserRowView: View {
         }
         .padding(.vertical, 2)
         .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(participant.effectiveIsTalking ? Color.green.opacity(0.11) : .clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(participant.effectiveIsTalking ? Color.green.opacity(0.28) : .clear, lineWidth: 1)
+        )
+        .animation(.easeOut(duration: 0.10), value: participant.effectiveIsTalking)
         .contentShape(Rectangle())
         .onTapGesture {
             if hasAudioControls {
@@ -480,12 +489,18 @@ private struct TalkingAvatarView: View {
     let isTalking: Bool
 
     var body: some View {
-        Image(systemName: "person.fill")
-            .font(.system(size: MumboChannelMetrics.iconSize))
-            .foregroundStyle(isTalking ? .green : .gray)
-            .shadow(color: isTalking ? Color.green.opacity(0.78) : .clear, radius: isTalking ? 6 : 0)
-            .frame(width: MumboChannelMetrics.contentHeight, height: MumboChannelMetrics.contentHeight, alignment: .center)
-            .animation(.easeInOut(duration: 0.18), value: isTalking)
+        ZStack {
+            Circle()
+                .fill(isTalking ? Color.green.opacity(0.22) : .clear)
+            Circle()
+                .strokeBorder(isTalking ? Color.green : .clear, lineWidth: 1.75)
+            Image(systemName: "person.fill")
+                .font(.system(size: MumboChannelMetrics.iconSize))
+                .foregroundStyle(isTalking ? Color.green : .gray)
+        }
+        .shadow(color: isTalking ? Color.green.opacity(0.72) : .clear, radius: isTalking ? 5 : 0)
+        .frame(width: MumboChannelMetrics.contentHeight, height: MumboChannelMetrics.contentHeight, alignment: .center)
+        .animation(.easeOut(duration: 0.10), value: isTalking)
     }
 }
 

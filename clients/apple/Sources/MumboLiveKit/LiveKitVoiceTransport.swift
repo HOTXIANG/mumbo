@@ -15,7 +15,7 @@ import AVFAudio
 @MainActor
 public final class LiveKitVoiceTransport: VoiceTransport {
     private static let chatTopic = "mumbo.chat"
-    private static let meteringInterval: Duration = .milliseconds(80)
+    private static let meteringInterval: Duration = .milliseconds(33)
     public static let channelSwitchRPCMethod = ChannelSwitchCommand.rpcMethod
     private static let qosSamplingInterval: Duration = .seconds(2)
     private static let qosMinOnDemandIntervalNanoseconds: UInt64 = 1_000_000_000
@@ -95,6 +95,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var e2eeParticipantIDsWithKeys: Set<String> = []
     private var hasStagedE2EEKey: Bool = false
     private var meteringTask: Task<Void, Never>?
+    private var localLevelSmoother = MumboAudioLevelSmoother(ballistics: .local)
+    private var remoteLevelSmoothers: [String: MumboAudioLevelSmoother] = [:]
+    private var lastMeterPollUptimeNs: UInt64 = 0
+    private var remoteMixSilenceSeconds: TimeInterval = 0.0
     private var healthWatchdogTask: Task<Void, Never>?
     private var healthWatchdog = MumboAudioHealthWatchdog()
     private var bluetoothMuteLock = MumboBluetoothMuteIntentLock()
@@ -798,6 +802,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         bluetoothMuteLock.userExplicitlySetMute(effectiveMuted)
         if effectiveMuted {
             localAudioLevel = 0.0
+            localLevelSmoother.reset()
         }
         let wasIdleHardwareMuted = isIdleHardwareMuted
         if !effectiveMuted {
@@ -865,6 +870,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             isMuted = true
             isIdleHardwareMuted = false
             localAudioLevel = 0.0
+            localLevelSmoother.reset()
         } else if !isMuted {
             isIdleHardwareMuted = false
         }
@@ -925,6 +931,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         bluetoothMuteLock.userExplicitlySetMute(nextMuted)
         if nextMuted {
             localAudioLevel = 0.0
+            localLevelSmoother.reset()
         }
         let gate = LiveKitAudioRackBridge.shared.inputGate
         gate.setSelfMuted(nextMuted)
@@ -1920,8 +1927,16 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     // MARK: - Audio Metering
 
+    private func resetMeteringState() {
+        localLevelSmoother.reset()
+        remoteLevelSmoothers.removeAll()
+        lastMeterPollUptimeNs = 0
+        remoteMixSilenceSeconds = 0.0
+    }
+
     private func startMeteringLoop() {
         stopMeteringLoop()
+        lastMeterPollUptimeNs = mumboMonotonicNowNs()
         meteringTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: Self.meteringInterval)
@@ -1934,49 +1949,148 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private func stopMeteringLoop() {
         meteringTask?.cancel()
         meteringTask = nil
+        resetMeteringState()
     }
 
     private func pollAudioLevels(in room: Room) {
+        let nowNs = mumboMonotonicNowNs()
+        let deltaTime: TimeInterval
+        if lastMeterPollUptimeNs > 0 && nowNs > lastMeterPollUptimeNs {
+            deltaTime = min(0.25, max(0.005, Double(nowNs - lastMeterPollUptimeNs) / 1_000_000_000.0))
+        } else {
+            deltaTime = 0.033
+        }
+        lastMeterPollUptimeNs = nowNs
+
         let localHardMuted = isMuted || isDeafened || isServerMuted || isServerDeafened
-        let unclampedLocal = localHardMuted ? Float(0.0) : max(0.0, min(1.0, room.localParticipant.audioLevel))
-        let rawLocal: Float = unclampedLocal < 0.015 ? 0.0 : unclampedLocal
-        var changed = abs(rawLocal - localAudioLevel) > 0.015 || (rawLocal == 0.0 && localAudioLevel != 0.0)
-        if changed {
-            localAudioLevel = rawLocal
+        let bridge = LiveKitAudioRackBridge.shared
+        let inputSnap = bridge.inputLevelSnapshot()
+        let useProcessorInput = !bridge.isSafeModeEnabled && inputSnap.hasProcessedFrames
+        let rawLocal: Float
+        let localGateOpen: Bool
+        if localHardMuted {
+            rawLocal = 0.0
+            localGateOpen = false
+        } else if useProcessorInput {
+            rawLocal = MumboAudioDSPHelpers.displayMeterLevel(rms: inputSnap.rms, peak: inputSnap.peak)
+            localGateOpen = (currentTransmitMode == .vad) && inputSnap.isGateOpen
+        } else {
+            rawLocal = max(0.0, min(1.0, room.localParticipant.audioLevel))
+            localGateOpen = false
         }
 
-        let currentLocalTalking = room.localParticipant.isSpeaking || rawLocal > 0.05
-        let localID = room.localParticipant.identity?.stringValue
+        let localResult = localLevelSmoother.update(
+            rawLevel: rawLocal,
+            deltaTimeSeconds: deltaTime,
+            isHardMuted: localHardMuted,
+            externalSpeaking: localHardMuted ? false : room.localParticipant.isSpeaking,
+            gateOpen: localGateOpen
+        )
 
+        var changed = false
+        var talkingChanged = localResult.talkingChanged
+        if localResult.levelChanged || (localHardMuted && localAudioLevel != 0.0) {
+            localAudioLevel = localHardMuted ? 0.0 : localResult.level
+            changed = true
+        }
+
+        let outputSnap = bridge.outputLevelSnapshot()
+        let isMixProcessorActive = !bridge.isSafeModeEnabled
+            && outputSnap.hasProcessedFrames
+            && !isDeafened
+            && !isServerDeafened
+        let mixOutputLevel: Float = isMixProcessorActive
+            ? MumboAudioDSPHelpers.displayMeterLevel(rms: outputSnap.rms, peak: outputSnap.peak)
+            : 0.0
+        if isMixProcessorActive && mixOutputLevel < MumboAudioLevelBallistics.remote.silenceEpsilon {
+            remoteMixSilenceSeconds = min(10.0, remoteMixSilenceSeconds + deltaTime)
+        } else {
+            remoteMixSilenceSeconds = 0.0
+        }
+
+        var eligibleRemoteIDs: [String] = []
+        var hasZeroVolumeUnmutedRemote = false
+        for entry in participants where !entry.isSelf {
+            let hardMuted = entry.isMuted || entry.isServerMuted || entry.isServerDeafened
+            if !hardMuted && !entry.isLocalMuted {
+                if entry.localVolume > 0.01 {
+                    eligibleRemoteIDs.append(entry.id)
+                } else {
+                    hasZeroVolumeUnmutedRemote = true
+                }
+            }
+        }
+        let singleEligibleRemoteID: String? = (eligibleRemoteIDs.count == 1 && !hasZeroVolumeUnmutedRemote)
+            ? eligibleRemoteIDs.first
+            : nil
+        let canExtinguishFromMixSilence = !hasZeroVolumeUnmutedRemote && !eligibleRemoteIDs.isEmpty
+
+        let localID = room.localParticipant.identity?.stringValue
+        var activeRemoteIDs = Set<String>()
         var updated = participants
         for idx in updated.indices {
             if updated[idx].id == localID {
-                let nextState: MumboTalkingState = localHardMuted ? .passive : (currentLocalTalking ? .talking : .passive)
+                let nextState: MumboTalkingState = localHardMuted ? .passive : (localResult.isTalking ? .talking : .passive)
+                let nextLevel: Float = localHardMuted ? 0.0 : localResult.level
                 if updated[idx].talkingState != nextState
-                    || abs(updated[idx].audioLevel - rawLocal) > 0.015
-                    || (rawLocal == 0.0 && updated[idx].audioLevel != 0.0) {
+                    || abs(updated[idx].audioLevel - nextLevel) >= MumboAudioLevelBallistics.local.publishEpsilon
+                    || (nextLevel == 0.0 && updated[idx].audioLevel != 0.0) {
+                    if updated[idx].talkingState != nextState {
+                        talkingChanged = true
+                    }
                     updated[idx].talkingState = nextState
-                    updated[idx].audioLevel = rawLocal
+                    updated[idx].audioLevel = nextLevel
                     changed = true
                 }
             } else if let remote = room.remoteParticipants.values.first(where: { $0.identity?.stringValue == updated[idx].id }) {
+                let remoteID = updated[idx].id
+                activeRemoteIDs.insert(remoteID)
                 let remoteHardMuted = updated[idx].isMuted || updated[idx].isServerMuted || updated[idx].isServerDeafened
-                let unclampedRemote = remoteHardMuted ? Float(0.0) : max(0.0, min(1.0, remote.audioLevel))
-                let rawRemote: Float = unclampedRemote < 0.015 ? 0.0 : unclampedRemote
-                let nextState: MumboTalkingState = remoteHardMuted ? .passive : ((remote.isSpeaking || rawRemote > 0.05) ? .talking : .passive)
+                let fused = MumboAudioLevelSmoother.fuseRemoteInput(
+                    activeSpeakerFlag: remote.isSpeaking,
+                    remoteAudioLevel: remote.audioLevel,
+                    mixOutputLevel: mixOutputLevel,
+                    isMixProcessorActive: isMixProcessorActive,
+                    isSingleEligibleRemote: remoteID == singleEligibleRemoteID,
+                    mixSilenceSeconds: remoteMixSilenceSeconds,
+                    canExtinguishFromMixSilence: canExtinguishFromMixSilence,
+                    holdSeconds: MumboAudioLevelBallistics.remote.talkingHoldSeconds,
+                    isHardMuted: remoteHardMuted
+                )
+
+                var smoother = remoteLevelSmoothers[remoteID] ?? MumboAudioLevelSmoother(ballistics: .remote)
+                let result = smoother.update(
+                    rawLevel: fused.rawLevel,
+                    deltaTimeSeconds: deltaTime,
+                    isHardMuted: remoteHardMuted,
+                    externalSpeaking: fused.externalSpeaking
+                )
+                remoteLevelSmoothers[remoteID] = smoother
+
+                let nextState: MumboTalkingState = remoteHardMuted ? .passive : (result.isTalking ? .talking : .passive)
+                let nextLevel: Float = remoteHardMuted ? 0.0 : result.level
                 if updated[idx].talkingState != nextState
-                    || abs(updated[idx].audioLevel - rawRemote) > 0.015
-                    || (rawRemote == 0.0 && updated[idx].audioLevel != 0.0) {
+                    || result.levelChanged
+                    || (nextLevel == 0.0 && updated[idx].audioLevel != 0.0) {
+                    if updated[idx].talkingState != nextState {
+                        talkingChanged = true
+                    }
                     updated[idx].talkingState = nextState
-                    updated[idx].audioLevel = rawRemote
+                    updated[idx].audioLevel = nextLevel
                     changed = true
                 }
             }
         }
 
+        if remoteLevelSmoothers.count != activeRemoteIDs.count {
+            remoteLevelSmoothers = remoteLevelSmoothers.filter { activeRemoteIDs.contains($0.key) }
+        }
+
         if changed {
             participants = updated
-            updateDuckingAndPlayoutVolumes(in: room)
+            if talkingChanged {
+                updateDuckingAndPlayoutVolumes(in: room)
+            }
             onStateChange?()
         }
     }
@@ -2138,11 +2252,13 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             isDeafened = true
             isMuted = true
             localAudioLevel = 0.0
+            localLevelSmoother.reset()
             LiveKitAudioRackBridge.shared.inputGate.setDeafened(true)
             LiveKitAudioRackBridge.shared.inputGate.setSelfMuted(true)
         } else if nextServerMuted {
             isMuted = true
             localAudioLevel = 0.0
+            localLevelSmoother.reset()
             LiveKitAudioRackBridge.shared.inputGate.setSelfMuted(true)
         }
     }
@@ -2689,7 +2805,26 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 ? room.localParticipant.name!
                 : localID
             let localHardMuted = isMuted || isDeafened || isServerMuted || isServerDeafened
-            let rawLocal = localHardMuted ? Float(0.0) : max(0.0, min(1.0, room.localParticipant.audioLevel))
+            let inputSnap = LiveKitAudioRackBridge.shared.inputLevelSnapshot()
+            let fallbackLocal = max(0.0, min(1.0, room.localParticipant.audioLevel))
+            let rawLocal: Float
+            let localTalking: Bool
+            if localHardMuted {
+                localLevelSmoother.reset()
+                rawLocal = 0.0
+                localTalking = false
+            } else if !LiveKitAudioRackBridge.shared.isSafeModeEnabled && inputSnap.hasProcessedFrames {
+                rawLocal = localLevelSmoother.level > 0.0
+                    ? localLevelSmoother.level
+                    : MumboAudioDSPHelpers.displayMeterLevel(rms: inputSnap.rms, peak: inputSnap.peak)
+                localTalking = localLevelSmoother.isTalking
+                    || (currentTransmitMode == .vad && inputSnap.isGateOpen)
+                    || room.localParticipant.isSpeaking
+                    || rawLocal >= MumboAudioLevelBallistics.local.talkingOnThreshold
+            } else {
+                rawLocal = localLevelSmoother.level > 0.0 ? localLevelSmoother.level : fallbackLocal
+                localTalking = localLevelSmoother.isTalking || room.localParticipant.isSpeaking || rawLocal >= MumboAudioLevelBallistics.local.talkingOnThreshold
+            }
             let localAttrs = room.localParticipant.attributes
             let localPriority = prioritySpeakerOverrides.contains(localID)
                 || MumboPrioritySpeakerAttribute.parse(localAttrs[MumboPrioritySpeakerAttribute.attributeKey])
@@ -2702,7 +2837,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     isDeafened: isDeafened || isServerDeafened,
                     isServerMuted: isServerMuted || isServerDeafened,
                     isServerDeafened: isServerDeafened,
-                    talkingState: localHardMuted ? .passive : (room.localParticipant.isSpeaking || rawLocal > 0.05 ? .talking : .passive),
+                    talkingState: localHardMuted ? .passive : (localTalking ? .talking : .passive),
                     isSelf: true,
                     isLocalMuted: false,
                     localVolume: 1.0,
@@ -2720,7 +2855,26 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             let remoteServerMuted = !remote.permissions.canPublish || remoteServerDeafened
             let remoteMuted = !remote.isMicrophoneEnabled() || remoteServerMuted
             let remoteHardMuted = remoteMuted || remoteServerDeafened
-            let rawRemote = remoteHardMuted ? Float(0.0) : max(0.0, min(1.0, remote.audioLevel))
+            let remoteSmoother = remoteLevelSmoothers[remoteID]
+            let rawRemote: Float
+            let remoteTalking: Bool
+            let isMixActive = !LiveKitAudioRackBridge.shared.isSafeModeEnabled
+                && LiveKitAudioRackBridge.shared.outputLevelSnapshot().hasProcessedFrames
+                && !isDeafened
+                && !isServerDeafened
+            let remoteMixQuiet = isMixActive
+                && remoteMixSilenceSeconds >= MumboAudioLevelBallistics.remote.talkingHoldSeconds
+            if remoteHardMuted {
+                rawRemote = 0.0
+                remoteTalking = false
+            } else if let remoteSmoother {
+                rawRemote = remoteSmoother.level
+                remoteTalking = remoteSmoother.isTalking || (remote.isSpeaking && !remoteMixQuiet)
+            } else {
+                rawRemote = max(0.0, min(1.0, remote.audioLevel))
+                remoteTalking = (remote.isSpeaking && !remoteMixQuiet)
+                    || rawRemote >= MumboAudioLevelBallistics.remote.talkingOnThreshold
+            }
             let remoteAttrs = remote.attributes
             let remotePriority = prioritySpeakerOverrides.contains(remoteID)
                 || MumboPrioritySpeakerAttribute.parse(remoteAttrs[MumboPrioritySpeakerAttribute.attributeKey])
@@ -2733,7 +2887,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     isDeafened: remoteServerDeafened,
                     isServerMuted: remoteServerMuted,
                     isServerDeafened: remoteServerDeafened,
-                    talkingState: remoteHardMuted ? .passive : ((remote.isSpeaking || rawRemote > 0.05) ? .talking : .passive),
+                    talkingState: remoteHardMuted ? .passive : (remoteTalking ? .talking : .passive),
                     isSelf: false,
                     isLocalMuted: locallyMutedParticipantIDs.contains(remoteID),
                     localVolume: participantVolumes[remoteID] ?? 1.0,

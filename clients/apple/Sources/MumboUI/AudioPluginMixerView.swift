@@ -133,7 +133,7 @@ public struct AudioPluginMixerView: View {
             }
             while !Task.isCancelled {
                 meterSnapshot = store.voiceTransport.rackMeterSnapshot
-                try? await Task.sleep(for: .milliseconds(80))
+                try? await Task.sleep(for: .milliseconds(40))
             }
         }
         .onAppear {
