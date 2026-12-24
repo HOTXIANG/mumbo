@@ -3,8 +3,11 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Optional TypeScript web client for Mumbo (LiveKit JS SDK + Mumbo Go Control Plane)",
+  "description": "Optional TypeScript + Vite + Preact web client for Mumbo (LiveKit JS SDK + Mumbo Go Control Plane)",
   "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22"
+  },
   "exports": {
     ".": "./src/index.ts",
     "./events": "./src/events.ts",
@@ -12,17 +15,20 @@
     "./mcp": "./src/mcp.ts",
     "./session": "./src/session.ts"
   },
-  "peerDependencies": {
-    "livekit-client": "^2.9.0"
-  },
-  "peerDependenciesMeta": {
-    "livekit-client": {
-      "optional": true
-    }
-  },
   "scripts": {
+    "dev": "vite",
     "check": "tsc --noEmit",
-    "build": "tsc",
-    "test": "node --test test/*.test.ts"
+    "test": "node --test test/*.test.ts",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "livekit-client": "^2.9.0",
+    "preact": "^10.26.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.6"
   }
 }

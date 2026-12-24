@@ -10,10 +10,14 @@ public struct MumboRootView: View {
     public let isMuted: Bool
     public let isDeafened: Bool
     public let isRecording: Bool
+    public let loopbackMode: MumboLoopbackMode
+    public let isLoopbackOutputMuted: Bool
+    public let loopbackTelemetry: MumboLoopbackTelemetry?
     public let mcpDebugEndpoint: String?
     public let onSelectChannel: (MumboChannel) -> Void
     public let onToggleMute: () -> Void
     public let onToggleDeafen: () -> Void
+    public let onStopLoopback: () -> Void
 
     @State private var selectedChannelID: String?
 
@@ -25,10 +29,14 @@ public struct MumboRootView: View {
         isMuted: Bool = false,
         isDeafened: Bool = false,
         isRecording: Bool = false,
+        loopbackMode: MumboLoopbackMode = .off,
+        isLoopbackOutputMuted: Bool = false,
+        loopbackTelemetry: MumboLoopbackTelemetry? = nil,
         mcpDebugEndpoint: String? = nil,
         onSelectChannel: @escaping (MumboChannel) -> Void = { _ in },
         onToggleMute: @escaping () -> Void = {},
-        onToggleDeafen: @escaping () -> Void = {}
+        onToggleDeafen: @escaping () -> Void = {},
+        onStopLoopback: @escaping () -> Void = {}
     ) {
         self.serverInfo = serverInfo
         self.channels = channels
@@ -37,10 +45,14 @@ public struct MumboRootView: View {
         self.isMuted = isMuted
         self.isDeafened = isDeafened
         self.isRecording = isRecording
+        self.loopbackMode = loopbackMode
+        self.isLoopbackOutputMuted = isLoopbackOutputMuted
+        self.loopbackTelemetry = loopbackTelemetry
         self.mcpDebugEndpoint = mcpDebugEndpoint
         self.onSelectChannel = onSelectChannel
         self.onToggleMute = onToggleMute
         self.onToggleDeafen = onToggleDeafen
+        self.onStopLoopback = onStopLoopback
     }
 
     private var channelTree: [MumboChannelNode] {
@@ -87,6 +99,14 @@ public struct MumboRootView: View {
             }
         } detail: {
             VStack(spacing: 0) {
+                if loopbackMode.isActive {
+                    MumboLoopbackBannerView(
+                        mode: loopbackMode,
+                        isOutputMuted: isLoopbackOutputMuted,
+                        telemetry: loopbackTelemetry,
+                        onStop: onStopLoopback
+                    )
+                }
                 if isRecording {
                     MumboRecordingBannerView()
                 }
@@ -175,7 +195,7 @@ public struct MumboWorkspaceView: View {
             if store.isConnectedToServer {
                 connectedSplitView
             } else {
-                WelcomeView(store: store)
+                WelcomeView(store: store, preferences: preferences)
             }
 
             if store.isConnectedToServer && isPTTActive && store.showPTTButton {
@@ -559,6 +579,16 @@ public struct MumboWorkspaceView: View {
     @ViewBuilder
     private var detailView: some View {
         VStack(spacing: 0) {
+            if store.loopbackMode.isActive {
+                MumboLoopbackBannerView(
+                    mode: store.loopbackMode,
+                    isOutputMuted: store.isLoopbackOutputMuted,
+                    telemetry: store.loopbackTelemetry,
+                    onStop: {
+                        Task { await store.stopLoopback() }
+                    }
+                )
+            }
             if store.isRecording {
                 MumboRecordingBannerView()
             }

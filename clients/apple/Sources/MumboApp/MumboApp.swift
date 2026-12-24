@@ -4,6 +4,8 @@ import MumboUI
 import SwiftUI
 #if os(macOS)
 import AppKit
+#elseif os(iOS)
+import UIKit
 #endif
 
 @main
@@ -46,10 +48,18 @@ struct MumboApp: App {
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     rackManager.recordLifecycleState(.terminating)
+                    Task { @MainActor in
+                        await store.handleApplicationWillTerminate()
+                    }
                 }
                 #else
                 .onAppear {
                     bootstrapAudioRackIfNeeded()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
+                    Task { @MainActor in
+                        await store.handleApplicationWillTerminate()
+                    }
                 }
                 #endif
                 .onChange(of: scenePhase) { _, newPhase in
