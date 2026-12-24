@@ -62,6 +62,7 @@ type Server struct {
 	publicEventSubBuf    int
 	tokenLimiter         *clientRateLimiter
 	channelCreateLimiter *clientRateLimiter
+	statusLimiter        *clientRateLimiter
 	logger               *slog.Logger
 }
 
@@ -171,6 +172,14 @@ func WithTokenRateLimiter(limitPerMin int, now func() time.Time) Option {
 func WithChannelCreateRateLimiter(limitPerMin int, now func() time.Time) Option {
 	return func(s *Server) {
 		s.channelCreateLimiter = newClientRateLimiter(limitPerMin, defaultRateLimitWindow, now)
+	}
+}
+
+// WithStatusRateLimiter overrides the per-IP sliding-window limiter for
+// GET /api/v1/status. A non-positive limitPerMin disables limiting.
+func WithStatusRateLimiter(limitPerMin int, now func() time.Time) Option {
+	return func(s *Server) {
+		s.statusLimiter = newClientRateLimiter(limitPerMin, defaultRateLimitWindow, now)
 	}
 }
 
@@ -291,11 +300,15 @@ func NewHandlerWithOptions(
 	if s.channelCreateLimiter == nil && cfg.ChannelCreateRateLimitPerMin > 0 {
 		s.channelCreateLimiter = newClientRateLimiter(cfg.ChannelCreateRateLimitPerMin, defaultRateLimitWindow, nil)
 	}
+	if s.statusLimiter == nil && cfg.StatusRateLimitPerMin > 0 {
+		s.statusLimiter = newClientRateLimiter(cfg.StatusRateLimitPerMin, defaultRateLimitWindow, nil)
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /readyz", s.handleReady)
 	mux.HandleFunc("GET /api/v1/server", s.handleServerInfo)
+	mux.HandleFunc("GET /api/v1/status", s.rateLimitMiddleware("status_probe", s.statusLimiter, s.handleStatus))
 	mux.HandleFunc("GET /api/v1/channels", s.handleListChannels)
 	mux.HandleFunc("POST /api/v1/channels", s.rateLimitMiddleware("channel_create", s.channelCreateLimiter, s.handleCreateChannel))
 	mux.HandleFunc("GET /api/v1/channels/{id}", s.handleGetChannel)
@@ -416,6 +429,16 @@ type serverInfoResponse struct {
 	MCPEndpoint     string `json:"mcp_endpoint,omitempty"`
 }
 
+type publicStatusResponse struct {
+	Status         string `json:"status"`
+	Version        string `json:"version"`
+	ChannelCount   int    `json:"channel_count"`
+	ActiveUsers    *int   `json:"active_users,omitempty"`
+	MaxUsers       int    `json:"max_users"`
+	AllowAnonymous bool   `json:"allow_anonymous"`
+	ServerTime     string `json:"server_time"`
+}
+
 type channelListResponse struct {
 	Channels []channel.Channel `json:"channels"`
 }
@@ -478,6 +501,61 @@ func (s *Server) handleServerInfo(w http.ResponseWriter, _ *http.Request) {
 		RootChannelID:   channel.RootChannelID,
 		ChannelCount:    s.channels.Count(),
 		MCPEndpoint:     mcpEndpoint,
+	})
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+
+	status := "ok"
+	channelCount := 0
+	maxUsers := 0
+	if s.channels == nil {
+		status = "degraded"
+	} else {
+		list := s.channels.List()
+		channelCount = len(list)
+		if channelCount > 0 {
+			unlimited := false
+			totalMax := 0
+			for _, ch := range list {
+				if ch.MaxUsers <= 0 {
+					unlimited = true
+					break
+				}
+				totalMax += ch.MaxUsers
+			}
+			if !unlimited {
+				maxUsers = totalMax
+			}
+		}
+	}
+
+	var activeUsers *int
+	if s.cfg.PublicStatsEnabled {
+		_, _, activeParticipants := s.operationalCounts()
+		activeUsers = &activeParticipants
+	}
+
+	allowAnonymous := true
+	if s.policy != nil {
+		state, err := s.policy.GetAllowlist(r.Context())
+		if err != nil {
+			status = "degraded"
+		} else if state.Mode == policy.AllowlistModeEnforce {
+			allowAnonymous = false
+		}
+	}
+
+	writeJSON(w, http.StatusOK, publicStatusResponse{
+		Status:         status,
+		Version:        s.cfg.ServerVersion,
+		ChannelCount:   channelCount,
+		ActiveUsers:    activeUsers,
+		MaxUsers:       maxUsers,
+		AllowAnonymous: allowAnonymous,
+		ServerTime:     time.Now().UTC().Format(time.RFC3339),
 	})
 }
 

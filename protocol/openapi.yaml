@@ -97,6 +97,49 @@ paths:
                 channel_count: 1
                 mcp_endpoint: /mcp
 
+  /api/v1/status:
+    get:
+      tags: [server]
+      operationId: getPublicStatus
+      summary: Lightweight public status probe
+      description: |
+        Anonymous latency-friendly status probe replacing Murmur UDP ping for
+        favourite server lists. Never exposes secrets, internal topology IPs,
+        participant lists, or private keys. `active_users` is omitted when
+        `MUMBO_PUBLIC_STATS_ENABLED=false`. Protected by lightweight per-IP rate limiting.
+      responses:
+        "200":
+          description: Compact server status snapshot
+          headers:
+            Cache-Control:
+              description: Always `no-store` so clients measure fresh RTT and status
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublicStatusResponse"
+              example:
+                status: ok
+                version: 0.1.0
+                channel_count: 3
+                active_users: 4
+                max_users: 0
+                allow_anonymous: true
+                server_time: "2026-12-24T19:30:00Z"
+        "429":
+          description: Per-IP status probe rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/channels:
     get:
       tags: [channels]
@@ -1013,6 +1056,78 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: Admin endpoints disabled (fail-closed)
+
+  /api/v1/admin/rooms/{roomName}/participants/{identity}/stats:
+    parameters:
+      - name: roomName
+        in: path
+        required: true
+        description: LiveKit room name
+        schema:
+          type: string
+          minLength: 1
+      - name: identity
+        in: path
+        required: true
+        description: Participant identity
+        schema:
+          type: string
+          minLength: 1
+    get:
+      tags: [admin]
+      operationId: adminGetParticipantStats
+      summary: Get participant state and track stats snapshot
+      description: |
+        Requires `moderator` or `admin` role (`viewer` receives `403`, unauthenticated
+        receives `401`). Calls LiveKit `RoomService.GetParticipant` and returns structured
+        permission and published track metadata. Sensitive `region` metadata is returned
+        only to `admin` and is never written to logs.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      responses:
+        "200":
+          description: Participant track and permission snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminParticipantStatsResponse"
+        "400":
+          description: Invalid room name or identity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient role (requires moderator or admin)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Participant or room not found (or admin endpoints disabled)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: LiveKit SFU request failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: LiveKit room inspector is not configured
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/admin/rooms/{roomName}/participants/{identity}/kick:
     parameters:
@@ -3328,6 +3443,120 @@ components:
           $ref: "#/components/schemas/AdminSecretField"
         trusted_proxies:
           $ref: "#/components/schemas/AdminStringsField"
+
+    PublicStatusResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - version
+        - channel_count
+        - max_users
+        - allow_anonymous
+        - server_time
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        version:
+          type: string
+        channel_count:
+          type: integer
+          minimum: 0
+        active_users:
+          type: integer
+          minimum: 0
+          description: Present only when `MUMBO_PUBLIC_STATS_ENABLED=true`.
+        max_users:
+          type: integer
+          minimum: 0
+          description: Aggregated channel capacity across rooms; `0` means unlimited.
+        allow_anonymous:
+          type: boolean
+        server_time:
+          type: string
+          format: date-time
+
+    AdminParticipantStatsPermission:
+      type: object
+      additionalProperties: false
+      required: [can_publish, can_subscribe, can_publish_data]
+      properties:
+        can_publish:
+          type: boolean
+        can_subscribe:
+          type: boolean
+        can_publish_data:
+          type: boolean
+
+    AdminParticipantTrackStats:
+      type: object
+      additionalProperties: false
+      required: [sid, type, source, muted, simulcast]
+      properties:
+        sid:
+          type: string
+        name:
+          type: string
+        type:
+          type: string
+        source:
+          type: string
+        mime_type:
+          type: string
+        codecs:
+          type: array
+          items:
+            type: string
+        muted:
+          type: boolean
+        simulcast:
+          type: boolean
+        width:
+          type: integer
+          minimum: 0
+        height:
+          type: integer
+          minimum: 0
+
+    AdminParticipantStatsResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - identity
+        - name
+        - sid
+        - room_name
+        - state
+        - joined_at
+        - is_publisher
+        - permission
+        - tracks
+      properties:
+        identity:
+          type: string
+        name:
+          type: string
+        sid:
+          type: string
+        room_name:
+          type: string
+        state:
+          type: string
+        joined_at:
+          type: string
+          format: date-time
+        is_publisher:
+          type: boolean
+        region:
+          type: string
+          description: Present only for `admin` role when reported by LiveKit SFU; never logged.
+        permission:
+          $ref: "#/components/schemas/AdminParticipantStatsPermission"
+        tracks:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminParticipantTrackStats"
 
     HealthStatus:
       type: string

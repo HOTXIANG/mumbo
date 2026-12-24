@@ -404,3 +404,123 @@ func TestRevokeParticipantTokens(t *testing.T) {
 		t.Fatalf("expected ErrInvalidRevokeTokenTs, got %v", err)
 	}
 }
+
+func TestTwirpRoomManagerGetParticipantStats(t *testing.T) {
+	const (
+		apiKey    = "devkey"
+		apiSecret = "super-secret-dev-key-at-least-32-bytes"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/twirp/livekit.RoomService/GetParticipant" {
+			http.NotFound(w, r)
+			return
+		}
+		hdr := r.Header.Get("Authorization")
+		verifier, err := auth.ParseAPIToken(strings.TrimPrefix(hdr, "Bearer "))
+		if err != nil {
+			t.Fatalf("ParseAPIToken: %v", err)
+		}
+		_, claims, err := verifier.Verify(apiSecret)
+		if err != nil {
+			t.Fatalf("Verify: %v", err)
+		}
+		if claims.Video == nil || !claims.Video.RoomAdmin || claims.Video.Room != "mumbo-root" {
+			t.Fatalf("GetParticipant missing roomAdmin grant: %+v", claims.Video)
+		}
+
+		body, _ := io.ReadAll(r.Body)
+		var req lkproto.RoomParticipantIdentity
+		if err := proto.Unmarshal(body, &req); err != nil {
+			t.Fatalf("unmarshal request: %v", err)
+		}
+		if req.GetIdentity() == "missing" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":"not_found","msg":"participant does not exist"}`))
+			return
+		}
+
+		info := &lkproto.ParticipantInfo{
+			Sid:         "PA_123",
+			Identity:    req.GetIdentity(),
+			Name:        "Alice",
+			State:       lkproto.ParticipantInfo_ACTIVE,
+			JoinedAtMs:  1766600000000,
+			Region:      "us-west-2",
+			IsPublisher: true,
+			Permission: &lkproto.ParticipantPermission{
+				CanPublish:     true,
+				CanSubscribe:   true,
+				CanPublishData: false,
+			},
+			Tracks: []*lkproto.TrackInfo{
+				{
+					Sid:       "TR_audio_1",
+					Name:      "mic",
+					Type:      lkproto.TrackType_AUDIO,
+					Source:    lkproto.TrackSource_MICROPHONE,
+					MimeType:  "audio/opus",
+					Muted:     false,
+					Simulcast: false,
+				},
+				{
+					Sid:       "TR_video_1",
+					Name:      "cam",
+					Type:      lkproto.TrackType_VIDEO,
+					Source:    lkproto.TrackSource_CAMERA,
+					MimeType:  "video/vp8",
+					Muted:     true,
+					Simulcast: true,
+					Width:     1280,
+					Height:    720,
+					Codecs: []*lkproto.SimulcastCodecInfo{
+						{MimeType: "video/vp8"},
+						{MimeType: "video/vp8"},
+						{MimeType: "video/h264"},
+					},
+				},
+			},
+		}
+		raw, err := proto.Marshal(info)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/protobuf")
+		_, _ = w.Write(raw)
+	}))
+	defer srv.Close()
+
+	mgr, err := NewTwirpRoomManager(srv.URL, apiKey, apiSecret, WithMaxAttempts(1))
+	if err != nil {
+		t.Fatalf("NewTwirpRoomManager: %v", err)
+	}
+
+	snap, err := mgr.GetParticipant(context.Background(), "mumbo-root", "alice")
+	if err != nil {
+		t.Fatalf("GetParticipant: %v", err)
+	}
+	if snap.SID != "PA_123" || snap.Identity != "alice" || snap.Name != "Alice" || snap.State != "active" {
+		t.Fatalf("unexpected participant snapshot: %+v", snap)
+	}
+	if !snap.IsPublisher || snap.Region != "us-west-2" {
+		t.Fatalf("expected IsPublisher=true and Region=us-west-2, got %+v", snap)
+	}
+	if !snap.Permission.CanPublish || !snap.Permission.CanSubscribe || snap.Permission.CanPublishData {
+		t.Fatalf("unexpected permissions: %+v", snap.Permission)
+	}
+	if len(snap.Tracks) != 2 {
+		t.Fatalf("expected 2 tracks, got %d", len(snap.Tracks))
+	}
+	if snap.Tracks[0].Source != "microphone" || snap.Tracks[0].MimeType != "audio/opus" || snap.Tracks[0].Muted {
+		t.Fatalf("unexpected audio track: %+v", snap.Tracks[0])
+	}
+	if !snap.Tracks[1].Simulcast || snap.Tracks[1].Width != 1280 || len(snap.Tracks[1].Codecs) != 2 {
+		t.Fatalf("unexpected video track: %+v", snap.Tracks[1])
+	}
+
+	if _, err := mgr.GetParticipant(context.Background(), "mumbo-root", "missing"); !errors.Is(err, ErrParticipantNotFound) {
+		t.Fatalf("expected ErrParticipantNotFound, got %v", err)
+	}
+}
