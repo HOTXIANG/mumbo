@@ -117,8 +117,14 @@ public sealed partial class PreferencesView : UserControl
     private PreferencesVadDetectionMode _vadDetectionMode = PreferencesVadDetectionMode.Amplitude;
     private float _vadLowerThreshold = VadMeterZones.DefaultLowerThreshold;
     private float _vadUpperThreshold = VadMeterZones.DefaultUpperThreshold;
+    private float _lastBgLowerThreshold = float.NaN;
+    private float _lastBgUpperThreshold = float.NaN;
     private int _vadHoldMilliseconds = 100;
     private float _currentInputLevel;
+    private string? _lastInputSelectedId;
+    private string? _lastOutputSelectedId;
+    private bool _hasPopulatedInputDevices;
+    private bool _hasPopulatedOutputDevices;
     private bool _isUpdatingControls = true;
     private bool _isRefreshingDevices;
     private CancellationTokenSource? _refreshCts;
@@ -232,6 +238,13 @@ public sealed partial class PreferencesView : UserControl
     {
         ArgumentNullException.ThrowIfNull(devices);
 
+        if (_hasPopulatedInputDevices
+            && string.Equals(_lastInputSelectedId, selectedDeviceId, StringComparison.Ordinal)
+            && DeviceItemsMatch(_inputItems, devices))
+        {
+            return;
+        }
+
         _isUpdatingControls = true;
         try
         {
@@ -251,6 +264,8 @@ public sealed partial class PreferencesView : UserControl
             InputDeviceComboBox.ItemsSource = _inputItems;
             InputDeviceComboBox.SelectedIndex = FindSelectedIndex(_inputItems, selectedDeviceId);
             InputDeviceCountText.Text = FormatDeviceCount(devices.Count, "microphone", "microphones");
+            _lastInputSelectedId = selectedDeviceId;
+            _hasPopulatedInputDevices = true;
         }
         finally
         {
@@ -262,6 +277,13 @@ public sealed partial class PreferencesView : UserControl
     public void UpdateOutputDevices(IReadOnlyList<AudioDeviceInfo> devices, string? selectedDeviceId)
     {
         ArgumentNullException.ThrowIfNull(devices);
+
+        if (_hasPopulatedOutputDevices
+            && string.Equals(_lastOutputSelectedId, selectedDeviceId, StringComparison.Ordinal)
+            && DeviceItemsMatch(_outputItems, devices))
+        {
+            return;
+        }
 
         _isUpdatingControls = true;
         try
@@ -282,11 +304,43 @@ public sealed partial class PreferencesView : UserControl
             OutputDeviceComboBox.ItemsSource = _outputItems;
             OutputDeviceComboBox.SelectedIndex = FindSelectedIndex(_outputItems, selectedDeviceId);
             OutputDeviceCountText.Text = FormatDeviceCount(devices.Count, "output device", "output devices");
+            _lastOutputSelectedId = selectedDeviceId;
+            _hasPopulatedOutputDevices = true;
         }
         finally
         {
             _isUpdatingControls = false;
         }
+    }
+
+    private static bool DeviceItemsMatch(
+        IReadOnlyList<DevicePickerItem> currentItems,
+        IReadOnlyList<AudioDeviceInfo> incoming)
+    {
+        if (currentItems.Count != incoming.Count + 1)
+        {
+            return false;
+        }
+
+        string expectedDefault = BuildDefaultDeviceLabel(incoming);
+        if (!string.Equals(currentItems[0].DisplayName, expectedDefault, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        for (int i = 0; i < incoming.Count; i++)
+        {
+            AudioDeviceInfo device = incoming[i];
+            string expectedLabel = device.IsDefault ? $"{device.Name} (Default)" : device.Name;
+            DevicePickerItem item = currentItems[i + 1];
+            if (!string.Equals(item.DeviceId, device.Id, StringComparison.Ordinal)
+                || !string.Equals(item.DisplayName, expectedLabel, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>Toggles the inline loading indicator on both Input and Output device refresh controls.</summary>
@@ -984,11 +1038,26 @@ public sealed partial class PreferencesView : UserControl
     private void UpdateVadMeterVisuals()
     {
         double width = VadMeterHost.ActualWidth;
-        VadMeterZones zones = VadMeterZones.Compute(_currentInputLevel, _vadLowerThreshold, _vadUpperThreshold, width);
+        double safeWidth = double.IsFinite(width) && width > 0 ? width : 0;
+        VadMeterZones zones = VadMeterZones.Compute(_currentInputLevel, _vadLowerThreshold, _vadUpperThreshold, safeWidth);
 
-        VadBgRedCol.Width = new GridLength(Math.Max(zones.ClampedLower, 0.001), GridUnitType.Star);
-        VadBgYellowCol.Width = new GridLength(Math.Max(zones.ClampedUpper - zones.ClampedLower, 0.001), GridUnitType.Star);
-        VadBgGreenCol.Width = new GridLength(Math.Max(1.0 - zones.ClampedUpper, 0.001), GridUnitType.Star);
+        if (Math.Abs(_lastBgLowerThreshold - (float)zones.ClampedLower) > 0.0005f
+            || Math.Abs(_lastBgUpperThreshold - (float)zones.ClampedUpper) > 0.0005f
+            || float.IsNaN(_lastBgLowerThreshold))
+        {
+            _lastBgLowerThreshold = (float)zones.ClampedLower;
+            _lastBgUpperThreshold = (float)zones.ClampedUpper;
+            VadBgRedCol.Width = new GridLength(Math.Max(zones.ClampedLower, 0.001), GridUnitType.Star);
+            VadBgYellowCol.Width = new GridLength(Math.Max(zones.ClampedUpper - zones.ClampedLower, 0.001), GridUnitType.Star);
+            VadBgGreenCol.Width = new GridLength(Math.Max(1.0 - zones.ClampedUpper, 0.001), GridUnitType.Star);
+        }
+
+        VadLevelPercentText.Text = $"{zones.Percentage}%";
+
+        if (safeWidth <= 0)
+        {
+            return;
+        }
 
         VadRedFill.Width = zones.RedFillWidth;
         Canvas.SetLeft(VadRedFill, 0);
@@ -999,10 +1068,9 @@ public sealed partial class PreferencesView : UserControl
         VadGreenFill.Width = zones.GreenFillWidth;
         Canvas.SetLeft(VadGreenFill, zones.UpperX);
 
-        Canvas.SetLeft(VadLowerMarker, Math.Max(0, zones.LowerX - 1));
-        Canvas.SetLeft(VadUpperMarker, Math.Max(0, zones.UpperX - 1));
-
-        VadLevelPercentText.Text = $"{zones.Percentage}%";
+        double maxMarkerX = Math.Max(0, safeWidth - 2);
+        Canvas.SetLeft(VadLowerMarker, Math.Clamp(zones.LowerX - 1, 0, maxMarkerX));
+        Canvas.SetLeft(VadUpperMarker, Math.Clamp(zones.UpperX - 1, 0, maxMarkerX));
     }
 
     private Brush ResolveBrush(string resourceKey, Brush fallback)

@@ -248,4 +248,112 @@ public sealed class AudioMeterTests
         Assert.Equal(0.15f, meter.LowerThreshold, precision: 4);
         Assert.Equal(0.45f, meter.UpperThreshold, precision: 4);
     }
+
+    [Fact]
+    public void Update_ContinuousDecayAcrossTimerTicksWithoutNewInputSamples()
+    {
+        var meter = new AudioMeterModel(
+            attackTauMs: 25f,
+            releaseTauMs: 180f,
+            peakHoldMs: 650.0,
+            peakDecayPerSecond: 0.65f);
+
+        meter.Update(0.9f, deltaMs: 100.0);
+        float peakAfterSpeech = meter.Level;
+        Assert.True(peakAfterSpeech > 0.8f);
+
+        float previous = peakAfterSpeech;
+        int monotonicDrops = 0;
+        for (int tick = 0; tick < 30; tick++)
+        {
+            AudioMeterSnapshot snap = meter.Update(0f, deltaMs: AudioMeterModel.RefreshIntervalMs);
+            Assert.True(snap.Level <= previous, $"Expected smooth release decay at tick {tick}.");
+            if (snap.Level < previous)
+            {
+                monotonicDrops++;
+            }
+
+            previous = snap.Level;
+        }
+
+        Assert.True(monotonicDrops >= 20, "Meter should decay smoothly across consecutive timer ticks.");
+        Assert.InRange(meter.Level, 0.01f, 0.25f);
+        Assert.Equal(peakAfterSpeech, meter.PeakLevel, precision: 4);
+
+        // Advance past peak hold window (650ms) and confirm peak tick decays monotonically.
+        float peakBeforeDecay = meter.PeakLevel;
+        for (int tick = 0; tick < 30; tick++)
+        {
+            meter.Update(0f, deltaMs: AudioMeterModel.RefreshIntervalMs);
+        }
+
+        Assert.True(meter.PeakLevel < peakBeforeDecay, "Peak hold tick should decay after hold window elapses.");
+    }
+
+    [Fact]
+    public async Task SessionStore_LevelOnlyTransportUpdate_OnlyRaisesLocalAudioLevel()
+    {
+        int pollCalls = 0;
+        string currentLevelJson = "0.25";
+        string BuildSnapshot()
+        {
+            int count = Interlocked.Increment(ref pollCalls);
+            string level = count <= 2 ? "0.25" : currentLevelJson;
+            return $$"""
+            {
+              "state": "Connected",
+              "room_name": "mumbo-root",
+              "channel_id": "root",
+              "identity": "alice",
+              "muted": false,
+              "deafened": false,
+              "transmitting": true,
+              "local_audio_level": {{level}},
+              "participants": [
+                {
+                  "identity": "alice",
+                  "display_name": "Alice",
+                  "is_speaking": true,
+                  "is_muted": false,
+                  "is_deafened": false,
+                  "audio_level": {{level}}
+                }
+              ]
+            }
+            """;
+        }
+
+        using var transport = new NativeVoiceTransport(
+            stateJsonProvider: BuildSnapshot,
+            pollInterval: TimeSpan.FromMilliseconds(15));
+        using var session = new MumboSessionStore(transport);
+
+        var token = new JoinTokenResponse(
+            Url: "ws://127.0.0.1:7880",
+            Token: "tok",
+            ChannelId: "root",
+            RoomName: "mumbo-root",
+            Identity: "alice",
+            DisplayName: "Alice",
+            ExpiresAt: "2099-01-01T00:00:00Z");
+        await transport.ConnectAsync(token);
+
+        var changedProperties = new System.Collections.Concurrent.ConcurrentQueue<string?>();
+        session.PropertyChanged += (_, e) => changedProperties.Enqueue(e.PropertyName);
+
+        currentLevelJson = "0.72";
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.Elapsed < TimeSpan.FromSeconds(2)
+            && !changedProperties.Contains(nameof(MumboSessionStore.LocalAudioLevel)))
+        {
+            await Task.Delay(10);
+        }
+
+        string?[] observed = changedProperties.ToArray();
+        Assert.NotEmpty(observed);
+        Assert.All(
+            observed,
+            prop => Assert.Equal(nameof(MumboSessionStore.LocalAudioLevel), prop));
+        Assert.InRange(session.LocalAudioLevel, 0.70f, 0.74f);
+    }
 }
