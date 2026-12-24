@@ -108,6 +108,7 @@ func (s *Server) moveParticipantViaRPC(
 	}
 
 	// Never record the raw JWT token in event logs, audit records, or HTTP responses.
+	s.metrics.RecordModerationAction("move")
 	s.emitAudit(r.Context(), AuditEntry{
 		Action:     "participant_moved",
 		TargetType: "participant",
