@@ -87,6 +87,10 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Verify Cargo.lock freshness (--locked)
+        working-directory: clients/linux
+        run: cargo metadata --locked --format-version 1 >/dev/null
+
       - name: Check formatting
         working-directory: clients/linux
         run: cargo fmt --check
