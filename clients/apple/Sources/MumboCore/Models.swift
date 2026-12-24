@@ -1336,6 +1336,15 @@ public struct MumboConnectionStats: Equatable, Sendable {
 public enum MumboTransmitMode: String, Codable, CaseIterable, Equatable, Sendable {
     case vad
     case ptt
+    case continuous
+
+    public var displayName: String {
+        switch self {
+        case .vad: return "Voice Activity"
+        case .ptt: return "Push to Talk"
+        case .continuous: return "Continuous"
+        }
+    }
 }
 
 // MARK: - Channel Tree & Participant Models

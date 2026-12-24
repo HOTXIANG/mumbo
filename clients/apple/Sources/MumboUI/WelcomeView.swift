@@ -5,6 +5,7 @@ import SwiftUI
 /// Strictly obeys the Audio Lifecycle Rule: never activates microphone capture or joins a room here.
 public struct WelcomeView: View {
     @ObservedObject var store: MumboSessionStore
+    @ObservedObject var preferences: MumboPreferencesStore
 
     @State private var quickURLString: String = MumboServerBookmark.localDevDefault.baseURLString
     @State private var quickIdentity: String = MumboServerBookmark.localDevDefault.identity
@@ -14,6 +15,7 @@ public struct WelcomeView: View {
     @State private var pingFailed: Bool = false
 
     @State private var showingFavouriteServers = false
+    @State private var showingVADOnboarding = false
 
     #if os(macOS)
     private let logoSize: CGFloat = 130
@@ -21,8 +23,9 @@ public struct WelcomeView: View {
     private let logoSize: CGFloat = 190
     #endif
 
-    public init(store: MumboSessionStore) {
+    public init(store: MumboSessionStore, preferences: MumboPreferencesStore? = nil) {
         self.store = store
+        self.preferences = preferences ?? store.preferences
     }
 
     public var body: some View {
@@ -30,6 +33,7 @@ public struct WelcomeView: View {
             VStack(spacing: 20) {
                 headerSection
                 favouriteServersCardButton
+                vadOnboardingCardButton
                 recentConnectionsSection
                 quickConnectCard
             }
@@ -42,6 +46,55 @@ public struct WelcomeView: View {
         .sheet(isPresented: $showingFavouriteServers) {
             FavouriteServerListView(store: store)
         }
+        .sheet(isPresented: $showingVADOnboarding) {
+            VADOnboardingView(store: store, preferences: preferences)
+        }
+    }
+
+    private var vadOnboardingCardButton: some View {
+        Button {
+            InteractionFeedback.action()
+            showingVADOnboarding = true
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: "waveform.badge.mic")
+                    .font(.system(size: 18))
+                    .foregroundStyle(.indigo)
+                    .frame(width: 28)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text(preferences.hasCompletedVADOnboarding ? "Show VAD Tutorial Again" : "Set Up Microphone")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        if !preferences.hasCompletedVADOnboarding {
+                            Text("Recommended")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.indigo)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.indigo.opacity(0.14), in: Capsule())
+                        }
+                    }
+                    Text("Tune Voice Activity thresholds, silence hold, and mic gain (mic stays off until opened).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+            .modifier(GlassEffectModifier(cornerRadius: 16))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(preferences.hasCompletedVADOnboarding ? "Show VAD Tutorial Again" : "Set Up Microphone")
     }
 
     private var headerSection: some View {

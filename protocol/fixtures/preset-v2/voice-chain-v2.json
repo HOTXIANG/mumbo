@@ -1,0 +1,121 @@
+{
+  "schema_version": 2,
+  "name": "Broadcast Voice Chain",
+  "exported_at": "2026-12-25T00:00:00Z",
+  "source_track_key": "masterBus1",
+  "source_track_title": "Master Bus 1",
+  "slot_count": 8,
+  "nodes": [
+    {
+      "kind": "builtin",
+      "type_id": "builtin.eq",
+      "name": "Voice EQ",
+      "bypassed": false,
+      "stage_gain": 1.0,
+      "mix": 1.0,
+      "auto_load": true,
+      "parameters": {
+        "hpf_hz": 85.0,
+        "mid_freq_hz": 2800.0,
+        "mid_gain_db": 2.5,
+        "mid_q": 1.2,
+        "high_shelf_hz": 8500.0,
+        "high_shelf_gain_db": 1.5
+      }
+    },
+    {
+      "kind": "builtin",
+      "type_id": "builtin.gate",
+      "name": "Noise Gate",
+      "bypassed": false,
+      "stage_gain": 1.0,
+      "mix": 1.0,
+      "auto_load": true,
+      "parameters": {
+        "threshold_db": -42.0,
+        "hysteresis_db": 4.0,
+        "range_db": -36.0,
+        "attack_ms": 2.0,
+        "hold_ms": 60.0,
+        "release_ms": 140.0
+      }
+    },
+    {
+      "kind": "builtin",
+      "type_id": "builtin.compressor",
+      "name": "Voice Compressor",
+      "bypassed": false,
+      "stage_gain": 1.0,
+      "mix": 0.9,
+      "auto_load": true,
+      "parameters": {
+        "threshold_db": -18.0,
+        "ratio": 4.0,
+        "attack_ms": 5.0,
+        "release_ms": 80.0,
+        "makeup_gain_db": 3.0
+      }
+    },
+    {
+      "kind": "builtin",
+      "type_id": "builtin.ducker",
+      "name": "Input Sidechain Ducker",
+      "bypassed": false,
+      "stage_gain": 1.0,
+      "mix": 1.0,
+      "auto_load": true,
+      "parameters": {
+        "threshold_db": -24.0,
+        "depth_db": -12.0,
+        "ratio": 6.0,
+        "attack_ms": 5.0,
+        "hold_ms": 120.0,
+        "release_ms": 250.0
+      }
+    },
+    {
+      "kind": "builtin",
+      "type_id": "builtin.limiter",
+      "name": "Safety Limiter",
+      "bypassed": false,
+      "stage_gain": 1.0,
+      "mix": 1.0,
+      "auto_load": true,
+      "parameters": {
+        "ceiling_db": -1.0,
+        "release_ms": 50.0,
+        "input_gain_db": 0.0
+      }
+    },
+    {
+      "kind": "platform_native",
+      "platform": "apple",
+      "source": "audioUnit",
+      "identifier": "au:1635083896:1718579815:1634758764",
+      "name": "AUParametricEQ",
+      "subtitle": "Apple · Effect",
+      "bypassed": false,
+      "stage_gain": 1.0,
+      "mix": 0.75,
+      "auto_load": true,
+      "saved_parameter_values": {
+        "0": 0.5,
+        "1": 2000.0
+      }
+    }
+  ],
+  "routes": [
+    {
+      "source_key": "input",
+      "destination_key": "masterBus1",
+      "mode": "sidechain",
+      "gain": 1.0
+    },
+    {
+      "source_key": "remote:alice",
+      "destination_key": "masterBus2",
+      "mode": "sidechain",
+      "gain": 0.8
+    }
+  ]
+}

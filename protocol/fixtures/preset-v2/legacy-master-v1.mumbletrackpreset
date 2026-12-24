@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "exportedAt": "2026-01-15T12:30:00Z",
+  "name": "Legacy Master Chain",
+  "sourceTrackKey": "masterBus",
+  "sourceTrackTitle": "Master Bus (Output)",
+  "slotCount": 4,
+  "plugins": [
+    {
+      "name": "AUDynamicsProcessor",
+      "subtitle": "Apple · Effect",
+      "source": "audioUnit",
+      "identifier": "au:1635083896:1684237680:1634758764",
+      "bypassed": false,
+      "stageGain": 1.25,
+      "autoLoad": true,
+      "savedParameterValues": {
+        "0": -20.0,
+        "1": 40.0
+      }
+    },
+    {
+      "name": "AUPeakLimiter",
+      "subtitle": "Apple · Effect",
+      "source": "audioUnit",
+      "identifier": "au:1635083896:1819112562:1634758764",
+      "bypassed": true,
+      "stageGain": 1.0,
+      "mix": 0.5,
+      "autoLoad": false,
+      "savedParameterValues": {
+        "0": 0.02
+      }
+    }
+  ]
+}

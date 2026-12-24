@@ -6865,6 +6865,289 @@ components:
         profile:
           $ref: "#/components/schemas/UserProfile"
 
+    PresetV2TrackSendRoute:
+      type: object
+      additionalProperties: false
+      required: [source_key, destination_key, mode, gain]
+      properties:
+        source_key:
+          type: string
+          pattern: "^(input|sidetone|masterBus1|masterBus2|remote:[^\\s]+)$"
+        destination_key:
+          type: string
+          pattern: "^(input|sidetone|masterBus1|masterBus2|remote:[^\\s]+)$"
+        mode:
+          type: string
+          enum: [audio, sidechain]
+        gain:
+          type: number
+          format: float
+          minimum: 0.0
+          maximum: 2.0
+
+    PresetV2BuiltinEqParams:
+      type: object
+      additionalProperties: false
+      required: [hpf_hz, mid_freq_hz, mid_gain_db, mid_q, high_shelf_hz, high_shelf_gain_db]
+      properties:
+        hpf_hz:
+          type: number
+          format: float
+          minimum: 20.0
+          maximum: 500.0
+        mid_freq_hz:
+          type: number
+          format: float
+          minimum: 200.0
+          maximum: 8000.0
+        mid_gain_db:
+          type: number
+          format: float
+          minimum: -18.0
+          maximum: 18.0
+        mid_q:
+          type: number
+          format: float
+          minimum: 0.3
+          maximum: 10.0
+        high_shelf_hz:
+          type: number
+          format: float
+          minimum: 2000.0
+          maximum: 16000.0
+        high_shelf_gain_db:
+          type: number
+          format: float
+          minimum: -18.0
+          maximum: 18.0
+
+    PresetV2BuiltinGateParams:
+      type: object
+      additionalProperties: false
+      required: [threshold_db, hysteresis_db, range_db, attack_ms, hold_ms, release_ms]
+      properties:
+        threshold_db:
+          type: number
+          format: float
+          minimum: -80.0
+          maximum: 0.0
+        hysteresis_db:
+          type: number
+          format: float
+          minimum: 0.0
+          maximum: 24.0
+        range_db:
+          type: number
+          format: float
+          minimum: -80.0
+          maximum: 0.0
+        attack_ms:
+          type: number
+          format: float
+          minimum: 0.1
+          maximum: 100.0
+        hold_ms:
+          type: number
+          format: float
+          minimum: 0.0
+          maximum: 1000.0
+        release_ms:
+          type: number
+          format: float
+          minimum: 5.0
+          maximum: 2000.0
+
+    PresetV2BuiltinCompressorParams:
+      type: object
+      additionalProperties: false
+      required: [threshold_db, ratio, attack_ms, release_ms, makeup_gain_db]
+      properties:
+        threshold_db:
+          type: number
+          format: float
+          minimum: -60.0
+          maximum: 0.0
+        ratio:
+          type: number
+          format: float
+          minimum: 1.0
+          maximum: 20.0
+        attack_ms:
+          type: number
+          format: float
+          minimum: 0.1
+          maximum: 200.0
+        release_ms:
+          type: number
+          format: float
+          minimum: 5.0
+          maximum: 2000.0
+        makeup_gain_db:
+          type: number
+          format: float
+          minimum: 0.0
+          maximum: 24.0
+
+    PresetV2BuiltinDuckerParams:
+      type: object
+      additionalProperties: false
+      required: [threshold_db, depth_db, ratio, attack_ms, hold_ms, release_ms]
+      properties:
+        threshold_db:
+          type: number
+          format: float
+          minimum: -60.0
+          maximum: 0.0
+        depth_db:
+          type: number
+          format: float
+          minimum: -48.0
+          maximum: 0.0
+        ratio:
+          type: number
+          format: float
+          minimum: 1.0
+          maximum: 20.0
+        attack_ms:
+          type: number
+          format: float
+          minimum: 0.1
+          maximum: 200.0
+        hold_ms:
+          type: number
+          format: float
+          minimum: 0.0
+          maximum: 2000.0
+        release_ms:
+          type: number
+          format: float
+          minimum: 10.0
+          maximum: 3000.0
+
+    PresetV2BuiltinLimiterParams:
+      type: object
+      additionalProperties: false
+      required: [ceiling_db, release_ms, input_gain_db]
+      properties:
+        ceiling_db:
+          type: number
+          format: float
+          minimum: -24.0
+          maximum: 0.0
+        release_ms:
+          type: number
+          format: float
+          minimum: 5.0
+          maximum: 1000.0
+        input_gain_db:
+          type: number
+          format: float
+          minimum: 0.0
+          maximum: 24.0
+
+    PresetV2Node:
+      type: object
+      description: Discriminated preset node (`kind=builtin` with `type_id` in `builtin.{eq,gate,compressor,ducker,limiter}`, or `kind=platform_native`). See `protocol/preset-v2.schema.json` for full per-variant constraints.
+      required: [kind, name, bypassed, stage_gain, mix, auto_load]
+      properties:
+        kind:
+          type: string
+          enum: [builtin, platform_native]
+        type_id:
+          type: string
+          enum: [builtin.eq, builtin.gate, builtin.compressor, builtin.ducker, builtin.limiter]
+        platform:
+          type: string
+          enum: [apple, windows, linux]
+        source:
+          type: string
+          enum: [audioUnit, vst3, clap]
+        identifier:
+          type: string
+          minLength: 1
+          maxLength: 256
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        subtitle:
+          type: string
+          maxLength: 256
+        bypassed:
+          type: boolean
+        stage_gain:
+          type: number
+          format: float
+          minimum: 0.0
+          maximum: 4.0
+        mix:
+          type: number
+          format: float
+          minimum: 0.0
+          maximum: 1.0
+        auto_load:
+          type: boolean
+        parameters:
+          oneOf:
+            - $ref: "#/components/schemas/PresetV2BuiltinEqParams"
+            - $ref: "#/components/schemas/PresetV2BuiltinGateParams"
+            - $ref: "#/components/schemas/PresetV2BuiltinCompressorParams"
+            - $ref: "#/components/schemas/PresetV2BuiltinDuckerParams"
+            - $ref: "#/components/schemas/PresetV2BuiltinLimiterParams"
+        saved_parameter_values:
+          type: object
+          additionalProperties:
+            type: number
+            format: float
+
+    PresetV2:
+      type: object
+      description: Platform-agnostic DAW audio rack Preset v2 document aligned with `protocol/preset-v2.schema.json`.
+      required: [schema_version, name, exported_at, source_track_key, source_track_title, slot_count, nodes]
+      properties:
+        schema_version:
+          type: integer
+          enum: [2]
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        exported_at:
+          type: string
+          format: date-time
+        source_track_key:
+          type: string
+          pattern: "^(input|sidetone|masterBus1|masterBus2|remote:[^\\s]+)$"
+        source_track_title:
+          type: string
+          minLength: 1
+          maxLength: 128
+        slot_count:
+          type: integer
+          minimum: 1
+          maximum: 100
+        migrated_from_version:
+          type: integer
+          enum: [1]
+        legacy_source_track_key:
+          type: string
+          minLength: 1
+          maxLength: 128
+        legacy_source_track_title:
+          type: string
+          minLength: 1
+          maxLength: 128
+        nodes:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/PresetV2Node"
+        routes:
+          type: array
+          maxItems: 256
+          items:
+            $ref: "#/components/schemas/PresetV2TrackSendRoute"
+
 x-mumbo-realtime-transport:
   payload_version: 1
   legacy_topics:
