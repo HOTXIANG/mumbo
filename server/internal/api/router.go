@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
+	"github.com/HOTXIANG/mumbo/server/internal/adminui"
 	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
@@ -45,6 +46,7 @@ type Server struct {
 	mcpPresence       *events.PresenceStore
 	mcpServer         *mcp.Server
 	admin             *adminauth.Service
+	adminUI           http.Handler
 	policy            policy.Store
 	disconnectHook    DisconnectHook
 	policyAuditHook   PolicyAuditHook
@@ -65,6 +67,14 @@ type Option func(*Server)
 func WithAdminService(svc *adminauth.Service) Option {
 	return func(s *Server) {
 		s.admin = svc
+	}
+}
+
+// WithAdminUIHandler wires a pre-constructed static SPA handler for the admin
+// ops panel (served on the dedicated admin listener or opt-in MUMBO_ADMIN_MOUNT_PATH).
+func WithAdminUIHandler(h http.Handler) Option {
+	return func(s *Server) {
+		s.adminUI = h
 	}
 }
 
@@ -264,9 +274,45 @@ func NewHandlerWithOptions(
 		}
 		s.registerAdminRoutes(mux)
 		s.registerAdminPolicyRoutes(mux)
+		if cfg.AdminMountPath != "" {
+			s.mountAdminUI(mux, cfg.AdminMountPath)
+		}
 	}
 
 	return s.loggingMiddleware(s.metricsMiddleware(mux))
+}
+
+func (s *Server) resolvedAdminUIHandler() http.Handler {
+	if s.adminUI != nil {
+		return s.adminUI
+	}
+	h, err := adminui.NewHandler(adminui.Options{UIDir: s.cfg.AdminUIDir})
+	if err != nil {
+		s.logger.Warn("admin UI handler disabled due to invalid configuration", "error", err)
+		return nil
+	}
+	return h
+}
+
+func (s *Server) mountAdminUI(mux *http.ServeMux, mountPath string) {
+	ui := s.resolvedAdminUIHandler()
+	if ui == nil {
+		return
+	}
+	mount := strings.TrimRight(strings.TrimSpace(mountPath), "/")
+	if mount == "" || mount == "/" {
+		return
+	}
+	mux.HandleFunc("GET "+mount, func(w http.ResponseWriter, r *http.Request) {
+		target := mount + "/"
+		if r.URL.RawQuery != "" {
+			target += "?" + r.URL.RawQuery
+		}
+		adminui.SetSecurityHeaders(w.Header())
+		w.Header().Set("Cache-Control", adminui.CacheControlNoStore)
+		http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+	})
+	mux.Handle(mount+"/", http.StripPrefix(mount, ui))
 }
 
 // NewAdminHandler constructs a dedicated HTTP handler serving only /api/v1/admin/*

@@ -25,6 +25,7 @@ jobs:
       desktop: ${{ steps.filter.outputs.desktop }}
       android: ${{ steps.filter.outputs.android }}
       web: ${{ steps.filter.outputs.web }}
+      admin: ${{ steps.filter.outputs.admin }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -52,6 +53,7 @@ jobs:
               "desktop": re.compile(r"^(core/|clients/linux/|clients/windows/|\.github/workflows/ci-desktop\.yml$)"),
               "android": re.compile(r"^(clients/android/|\.github/workflows/ci-android\.yml$)"),
               "web": re.compile(r"^(clients/web/|\.github/workflows/ci-web\.yml$)"),
+              "admin": re.compile(r"^(admin/|server/internal/adminui/|protocol/|\.github/workflows/ci-admin\.yml$)"),
           }
 
           def git_diff(a: str, b: str, triple: bool) -> list[str]:
@@ -218,10 +220,15 @@ jobs:
     if: needs.detect-changes.outputs.web == 'true'
     uses: ./.github/workflows/ci-web.yml
 
+  admin:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.admin == 'true'
+    uses: ./.github/workflows/ci-admin.yml
+
   ci-gate:
     name: CI Gate
     if: always()
-    needs: [detect-changes, pr-governance, server, apple, desktop, android, web]
+    needs: [detect-changes, pr-governance, server, apple, desktop, android, web, admin]
     runs-on: ubuntu-latest
     steps:
       - name: Evaluate aggregated CI results
@@ -234,6 +241,7 @@ jobs:
           DESKTOP_RESULT: ${{ needs.desktop.result }}
           ANDROID_RESULT: ${{ needs.android.result }}
           WEB_RESULT: ${{ needs.web.result }}
+          ADMIN_RESULT: ${{ needs.admin.result }}
         run: |
           python3 - <<'PY'
           import os, sys
@@ -247,6 +255,7 @@ jobs:
               "desktop": os.environ["DESKTOP_RESULT"],
               "android": os.environ["ANDROID_RESULT"],
               "web": os.environ["WEB_RESULT"],
+              "admin": os.environ["ADMIN_RESULT"],
           }
 
           print(f"detect-changes: {detect}")

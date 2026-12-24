@@ -5,6 +5,7 @@ import type { MessageKey } from "../i18n/messages.ts";
 export type AppRoute =
   | "dashboard"
   | "channels"
+  | "rooms"
   | "policy"
   | "events"
   | "webhooks"
@@ -22,7 +23,8 @@ export interface RouteMeta {
 
 export const ROUTES: ReadonlyArray<RouteMeta> = [
   { id: "dashboard", labelKey: "nav.dashboard", minRole: "viewer", implemented: true },
-  { id: "channels", labelKey: "nav.channels", minRole: "moderator", implemented: false },
+  { id: "channels", labelKey: "nav.channels", minRole: "viewer", implemented: true },
+  { id: "rooms", labelKey: "nav.rooms", minRole: "viewer", implemented: true },
   { id: "policy", labelKey: "nav.policy", minRole: "viewer", implemented: true },
   { id: "events", labelKey: "nav.events", minRole: "viewer", implemented: true },
   { id: "webhooks", labelKey: "nav.webhooks", minRole: "viewer", implemented: true },

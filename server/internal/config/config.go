@@ -41,6 +41,10 @@ const (
 	DefaultLiveKitRPCRetryBaseDelay = 100 * time.Millisecond
 	// DefaultLiveKitRPCRetryMaxDelay is the default cap on exponential backoff delay.
 	DefaultLiveKitRPCRetryMaxDelay = 2 * time.Second
+	// DefaultLiveKitTokenRevocationEnabled keeps LiveKit token revocation opt-in by default.
+	DefaultLiveKitTokenRevocationEnabled = false
+	// DefaultLiveKitTokenRevocationTTL defers to LiveKit's built-in default (11m10s) when 0.
+	DefaultLiveKitTokenRevocationTTL = time.Duration(0)
 	// DefaultMCPEnabled enables the native Streamable HTTP MCP endpoint by default.
 	DefaultMCPEnabled = true
 	// DefaultMCPPath is the default HTTP path for the Streamable HTTP MCP endpoint.
@@ -54,6 +58,11 @@ const (
 	DefaultAdminListenAddr = "127.0.0.1:8090"
 	// DefaultAdminCookieSecure controls the Secure attribute on admin cookies when not over TLS.
 	DefaultAdminCookieSecure = false
+	// DefaultAdminMountPath disables mounting the admin UI under a sub-path on the main listener by default.
+	// Set to e.g. "/admin" to opt in to same-listener mounting.
+	DefaultAdminMountPath = ""
+	// DefaultAdminUIDir keeps embedded assets (when built with -tags adminui) active with no disk override.
+	DefaultAdminUIDir = ""
 	// DefaultMetricsAddr keeps the dedicated Prometheus metrics listener disabled by default.
 	DefaultMetricsAddr = ""
 	// DefaultRedisAddr keeps the optional Redis readiness probe disabled by default.
@@ -63,39 +72,43 @@ const (
 
 // Config holds runtime configuration for mumbo-server.
 type Config struct {
-	ListenAddr               string
-	LiveKitURL               string
-	LiveKitAPIKey            string
-	LiveKitAPISecret         string
-	LiveKitRPCTimeout        time.Duration
-	LiveKitRPCMaxAttempts    int
-	LiveKitRPCRetryBaseDelay time.Duration
-	LiveKitRPCRetryMaxDelay  time.Duration
-	DataPath                 string
-	PolicyPath               string
-	AuditPath                string
-	ServerName               string
-	ServerVersion            string
-	ProtocolVersion          string
-	ReadHeaderTimeout        time.Duration
-	ReadTimeout              time.Duration
-	WriteTimeout             time.Duration
-	IdleTimeout              time.Duration
-	ShutdownTimeout          time.Duration
-	TokenTTL                 time.Duration
-	MCPEnabled               bool
-	MCPPath                  string
-	MCPAuthToken             string
-	MCPAllowDebugTools       bool
-	AdminEnabled             bool
-	AdminListenAddr          string
-	AdminBootstrapToken      string
-	AdminBootstrapTokenFile  string
-	AdminCookieSecure        bool
-	MetricsAddr              string
-	RedisAddr                string
-	TrustedProxies           []netip.Prefix
-	sources                  map[string]string
+	ListenAddr                    string
+	LiveKitURL                    string
+	LiveKitAPIKey                 string
+	LiveKitAPISecret              string
+	LiveKitRPCTimeout             time.Duration
+	LiveKitRPCMaxAttempts         int
+	LiveKitRPCRetryBaseDelay      time.Duration
+	LiveKitRPCRetryMaxDelay       time.Duration
+	LiveKitTokenRevocationEnabled bool
+	LiveKitTokenRevocationTTL     time.Duration
+	DataPath                      string
+	PolicyPath                    string
+	AuditPath                     string
+	ServerName                    string
+	ServerVersion                 string
+	ProtocolVersion               string
+	ReadHeaderTimeout             time.Duration
+	ReadTimeout                   time.Duration
+	WriteTimeout                  time.Duration
+	IdleTimeout                   time.Duration
+	ShutdownTimeout               time.Duration
+	TokenTTL                      time.Duration
+	MCPEnabled                    bool
+	MCPPath                       string
+	MCPAuthToken                  string
+	MCPAllowDebugTools            bool
+	AdminEnabled                  bool
+	AdminListenAddr               string
+	AdminBootstrapToken           string
+	AdminBootstrapTokenFile       string
+	AdminCookieSecure             bool
+	AdminMountPath                string
+	AdminUIDir                    string
+	MetricsAddr                   string
+	RedisAddr                     string
+	TrustedProxies                []netip.Prefix
+	sources                       map[string]string
 }
 
 // FieldSource returns the configuration origin ("default", "env", or "file")
@@ -165,36 +178,40 @@ func LoadFromEnv() (Config, error) {
 	}
 
 	cfg := Config{
-		ListenAddr:               getStr("MUMBO_LISTEN_ADDR", DefaultListenAddr),
-		LiveKitURL:               getStr("LIVEKIT_URL", DefaultLiveKitURL),
-		LiveKitAPIKey:            getStr("LIVEKIT_API_KEY", DefaultLiveKitAPIKey),
-		LiveKitAPISecret:         getStr("LIVEKIT_API_SECRET", DefaultLiveKitAPISecret),
-		LiveKitRPCTimeout:        DefaultLiveKitRPCTimeout,
-		LiveKitRPCMaxAttempts:    DefaultLiveKitRPCMaxAttempts,
-		LiveKitRPCRetryBaseDelay: DefaultLiveKitRPCRetryBaseDelay,
-		LiveKitRPCRetryMaxDelay:  DefaultLiveKitRPCRetryMaxDelay,
-		DataPath:                 dataPath,
-		PolicyPath:               policyPath,
-		AuditPath:                auditPath,
-		ServerName:               getStr("MUMBO_SERVER_NAME", DefaultServerName),
-		ServerVersion:            getStr("MUMBO_SERVER_VERSION", DefaultServerVersion),
-		ProtocolVersion:          DefaultProtocolVersion,
-		ReadHeaderTimeout:        5 * time.Second,
-		ReadTimeout:              15 * time.Second,
-		WriteTimeout:             15 * time.Second,
-		IdleTimeout:              60 * time.Second,
-		ShutdownTimeout:          10 * time.Second,
-		TokenTTL:                 DefaultTokenTTL,
-		MCPEnabled:               DefaultMCPEnabled,
-		MCPPath:                  getStr("MUMBO_MCP_PATH", DefaultMCPPath),
-		MCPAuthToken:             mcpAuthToken,
-		MCPAllowDebugTools:       DefaultMCPAllowDebugTools,
-		AdminEnabled:             DefaultAdminEnabled,
-		AdminListenAddr:          adminListenAddr,
-		AdminCookieSecure:        DefaultAdminCookieSecure,
-		MetricsAddr:              getStr("MUMBO_METRICS_ADDR", DefaultMetricsAddr),
-		RedisAddr:                getStr("MUMBO_REDIS_ADDR", DefaultRedisAddr),
-		sources:                  sources,
+		ListenAddr:                    getStr("MUMBO_LISTEN_ADDR", DefaultListenAddr),
+		LiveKitURL:                    getStr("LIVEKIT_URL", DefaultLiveKitURL),
+		LiveKitAPIKey:                 getStr("LIVEKIT_API_KEY", DefaultLiveKitAPIKey),
+		LiveKitAPISecret:              getStr("LIVEKIT_API_SECRET", DefaultLiveKitAPISecret),
+		LiveKitRPCTimeout:             DefaultLiveKitRPCTimeout,
+		LiveKitRPCMaxAttempts:         DefaultLiveKitRPCMaxAttempts,
+		LiveKitRPCRetryBaseDelay:      DefaultLiveKitRPCRetryBaseDelay,
+		LiveKitRPCRetryMaxDelay:       DefaultLiveKitRPCRetryMaxDelay,
+		LiveKitTokenRevocationEnabled: DefaultLiveKitTokenRevocationEnabled,
+		LiveKitTokenRevocationTTL:     DefaultLiveKitTokenRevocationTTL,
+		DataPath:                      dataPath,
+		PolicyPath:                    policyPath,
+		AuditPath:                     auditPath,
+		ServerName:                    getStr("MUMBO_SERVER_NAME", DefaultServerName),
+		ServerVersion:                 getStr("MUMBO_SERVER_VERSION", DefaultServerVersion),
+		ProtocolVersion:               DefaultProtocolVersion,
+		ReadHeaderTimeout:             5 * time.Second,
+		ReadTimeout:                   15 * time.Second,
+		WriteTimeout:                  15 * time.Second,
+		IdleTimeout:                   60 * time.Second,
+		ShutdownTimeout:               10 * time.Second,
+		TokenTTL:                      DefaultTokenTTL,
+		MCPEnabled:                    DefaultMCPEnabled,
+		MCPPath:                       getStr("MUMBO_MCP_PATH", DefaultMCPPath),
+		MCPAuthToken:                  mcpAuthToken,
+		MCPAllowDebugTools:            DefaultMCPAllowDebugTools,
+		AdminEnabled:                  DefaultAdminEnabled,
+		AdminListenAddr:               adminListenAddr,
+		AdminCookieSecure:             DefaultAdminCookieSecure,
+		AdminMountPath:                normalizeMountPath(getStr("MUMBO_ADMIN_MOUNT_PATH", DefaultAdminMountPath)),
+		AdminUIDir:                    getStr("MUMBO_ADMIN_UI_DIR", DefaultAdminUIDir),
+		MetricsAddr:                   getStr("MUMBO_METRICS_ADDR", DefaultMetricsAddr),
+		RedisAddr:                     getStr("MUMBO_REDIS_ADDR", DefaultRedisAddr),
+		sources:                       sources,
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_MCP_ENABLED")); raw != "" {
@@ -267,6 +284,24 @@ func LoadFromEnv() (Config, error) {
 		}
 		cfg.LiveKitRPCRetryMaxDelay = delay
 		sources["LIVEKIT_RPC_RETRY_MAX_DELAY"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("LIVEKIT_TOKEN_REVOCATION_ENABLED")); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid LIVEKIT_TOKEN_REVOCATION_ENABLED %q: %w", raw, err)
+		}
+		cfg.LiveKitTokenRevocationEnabled = enabled
+		sources["LIVEKIT_TOKEN_REVOCATION_ENABLED"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("LIVEKIT_TOKEN_REVOCATION_TTL")); raw != "" {
+		ttl, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid LIVEKIT_TOKEN_REVOCATION_TTL %q: %w", raw, err)
+		}
+		cfg.LiveKitTokenRevocationTTL = ttl
+		sources["LIVEKIT_TOKEN_REVOCATION_TTL"] = "env"
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_ADMIN_ENABLED")); raw != "" {
@@ -359,6 +394,9 @@ func (c Config) Validate() error {
 	if c.LiveKitRPCRetryMaxDelay > 0 && c.LiveKitRPCRetryBaseDelay > c.LiveKitRPCRetryMaxDelay {
 		return errors.New("LIVEKIT_RPC_RETRY_MAX_DELAY must be >= LIVEKIT_RPC_RETRY_BASE_DELAY")
 	}
+	if c.LiveKitTokenRevocationTTL < 0 {
+		return errors.New("LIVEKIT_TOKEN_REVOCATION_TTL must be non-negative")
+	}
 	if c.MCPEnabled {
 		path := strings.TrimSpace(c.MCPPath)
 		if path == "" || !strings.HasPrefix(path, "/") {
@@ -367,6 +405,9 @@ func (c Config) Validate() error {
 	}
 	if c.AdminEnabled && strings.TrimSpace(c.AdminBootstrapToken) == "" {
 		return errors.New("MUMBO_ADMIN_BOOTSTRAP_TOKEN or MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE must be set when MUMBO_ADMIN_ENABLED=true")
+	}
+	if err := validateAdminMountPath(c.AdminMountPath, c.MCPEnabled, c.MCPPath); err != nil {
+		return err
 	}
 	for _, p := range c.TrustedProxies {
 		if !p.IsValid() {
@@ -391,4 +432,36 @@ func parseTrustedProxies(raw string) ([]netip.Prefix, error) {
 		proxies = append(proxies, prefix.Masked())
 	}
 	return proxies, nil
+}
+
+func normalizeMountPath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" || p == "/" {
+		return p
+	}
+	return strings.TrimRight(p, "/")
+}
+
+func validateAdminMountPath(mountPath string, mcpEnabled bool, mcpPath string) error {
+	if mountPath == "" {
+		return nil
+	}
+	if !strings.HasPrefix(mountPath, "/") || mountPath == "/" {
+		return errors.New("MUMBO_ADMIN_MOUNT_PATH must start with / and must not be /")
+	}
+	if strings.ContainsAny(mountPath, " \t\r\n?#\\") || strings.Contains(mountPath, "..") {
+		return errors.New("MUMBO_ADMIN_MOUNT_PATH contains invalid characters")
+	}
+	for _, reserved := range []string{"/api", "/mcp", "/healthz", "/readyz", "/metrics"} {
+		if mountPath == reserved || strings.HasPrefix(mountPath, reserved+"/") {
+			return fmt.Errorf("MUMBO_ADMIN_MOUNT_PATH %q conflicts with reserved prefix %q", mountPath, reserved)
+		}
+	}
+	if mcpEnabled {
+		mcp := strings.TrimRight(strings.TrimSpace(mcpPath), "/")
+		if mcp != "" && (mountPath == mcp || strings.HasPrefix(mountPath, mcp+"/") || strings.HasPrefix(mcp, mountPath+"/")) {
+			return fmt.Errorf("MUMBO_ADMIN_MOUNT_PATH %q conflicts with MUMBO_MCP_PATH %q", mountPath, mcpPath)
+		}
+	}
+	return nil
 }

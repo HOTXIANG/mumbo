@@ -20,6 +20,8 @@ Contract specification: [`../protocol/openapi.yaml`](../protocol/openapi.yaml).
 | `LIVEKIT_RPC_MAX_ATTEMPTS` | `3` | Maximum attempts for retryable LiveKit Twirp RPC calls |
 | `LIVEKIT_RPC_RETRY_BASE_DELAY` | `100ms` | Initial exponential backoff delay before applying full jitter |
 | `LIVEKIT_RPC_RETRY_MAX_DELAY` | `2s` | Maximum backoff delay cap between LiveKit Twirp RPC retries |
+| `LIVEKIT_TOKEN_REVOCATION_ENABLED` | `false` | Optional flag advertising LiveKit SFU `token_revocation` usage |
+| `LIVEKIT_TOKEN_REVOCATION_TTL` | `0s` | Optional revocation retention TTL (`>= 0`; `0` defers to LiveKit default `11m10s`, set above `MUMBO_TOKEN_TTL` in production) |
 | `MUMBO_MCP_ENABLED` | `true` | Enable native Streamable HTTP MCP endpoint |
 | `MUMBO_MCP_PATH` | `/mcp` | HTTP path for the MCP endpoint |
 | `MUMBO_MCP_AUTH_TOKEN` | _(empty)_ | Optional `Authorization: Bearer` token protecting `/mcp` |

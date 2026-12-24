@@ -294,3 +294,107 @@ export interface AdminUpsertAllowlistEntryRequest {
   note?: string;
   version?: number;
 }
+
+export type PresenceFreshnessSource = "none" | "webhook" | "livekit_poll";
+
+export type ModerationAction = "kick" | "mute" | "deafen" | "move";
+
+export interface Channel {
+  id: string;
+  parent_id: string | null;
+  name: string;
+  description: string;
+  position: number;
+  max_users: number;
+  room_name: string;
+  created_at: string;
+}
+
+export interface ChannelListResponse {
+  channels: Channel[];
+}
+
+export interface UpdateChannelRequest {
+  parent_id?: string;
+  name?: string;
+  description?: string;
+  position?: number;
+  max_users?: number;
+}
+
+export interface AdminRoomSummary {
+  room_name: string;
+  channel_id?: string;
+  channel_name?: string;
+  num_participants: number;
+  max_participants: number;
+  active: boolean;
+  started_at?: string;
+}
+
+export interface AdminRoomsResponse {
+  rooms: AdminRoomSummary[];
+  active_count: number;
+  total_users: number;
+  source: PresenceFreshnessSource;
+  last_updated_at?: string;
+  stale: boolean;
+  warning?: string;
+}
+
+export interface AdminParticipantSummary {
+  identity: string;
+  display_name: string;
+  channel_id?: string;
+  room_name: string;
+  is_muted: boolean;
+  is_deafened: boolean;
+  was_muted_before_deafen: boolean;
+  can_subscribe?: boolean;
+  can_publish?: boolean;
+  joined_at: string;
+}
+
+export interface AdminRoomParticipantsResponse {
+  room_name: string;
+  channel_id?: string;
+  participants: AdminParticipantSummary[];
+  source: PresenceFreshnessSource;
+  last_updated_at?: string;
+  stale: boolean;
+  warning?: string;
+}
+
+export interface AdminKickRequest {
+  reason?: string;
+}
+
+export interface AdminMuteRequest {
+  muted: boolean;
+  reason?: string;
+}
+
+export interface AdminDeafenRequest {
+  deafened: boolean;
+  reason?: string;
+}
+
+export interface AdminMoveRequest {
+  target_channel_id: string;
+  reason?: string;
+}
+
+export interface AdminModerationResponse {
+  room_name: string;
+  identity: string;
+  action: ModerationAction;
+  reason?: string;
+  ok: boolean;
+  muted?: boolean;
+  deafened?: boolean;
+  was_muted_before_deafen?: boolean;
+  can_subscribe?: boolean;
+  muted_track_sids?: string[];
+  target_channel_id?: string;
+  destination_room?: string;
+}

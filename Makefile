@@ -1,4 +1,4 @@
-.PHONY: dev-livekit dev-server dev-mcp-stdio dev-desktop-mcp dev-apple-mcp test-server test-apple test-core test-governance test-all lint
+.PHONY: dev-livekit dev-server dev-admin dev-admin-mock dev-mcp-stdio dev-desktop-mcp dev-apple-mcp test-server test-admin test-apple test-core test-governance test-all build-admin-embedded lint
 
 LIVEKIT_SRC_DIR ?= /Users/hotxiang/Coding/livekit
 MUMBO_LISTEN_ADDR ?= :8080
@@ -17,6 +17,13 @@ dev-server:
 		LIVEKIT_API_SECRET="$(LIVEKIT_API_SECRET)" \
 		go run ./cmd/mumbo-server
 
+dev-admin:
+	cd admin && npm run dev
+
+dev-admin-mock:
+	@echo "Tip: toggle Mock Mode on the login screen (demo token: mock-admin-token)"
+	cd admin && npm run dev
+
 dev-mcp-stdio:
 	cd server && \
 		LIVEKIT_URL="$(LIVEKIT_URL)" \
@@ -33,6 +40,15 @@ dev-apple-mcp:
 test-server:
 	cd server && go vet ./... && go test -race ./... && go build -o mumbo-server ./cmd/mumbo-server && go build -o mumbo-mcp ./cmd/mumbo-mcp && rm -f mumbo-server mumbo-mcp
 
+test-admin:
+	cd admin && npm run check && npm run lint && npm run test && npm run build
+
+build-admin-embedded:
+	cd admin && npm run build
+	rm -rf server/internal/adminui/dist
+	cp -R admin/dist server/internal/adminui/dist
+	cd server && CGO_ENABLED=0 go build -tags adminui -o mumbo-server ./cmd/mumbo-server
+
 test-apple:
 	cd clients/apple && swift test
 
@@ -43,7 +59,7 @@ test-governance:
 	python3 -m unittest discover -s scripts -p 'test_*.py' -v
 	for f in scripts/*.sh; do test -x "$$f" && bash -n "$$f"; done
 
-test-all: test-server test-apple test-core test-governance
+test-all: test-server test-admin test-apple test-core test-governance
 
 lint: test-governance
 	cd server && golangci-lint run

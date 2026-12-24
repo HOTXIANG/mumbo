@@ -13,8 +13,15 @@ import type {
   AdminBanListResponse,
   AdminConfigResponse,
   AdminCreateBanRequest,
+  AdminDeafenRequest,
+  AdminKickRequest,
+  AdminModerationResponse,
+  AdminMoveRequest,
+  AdminMuteRequest,
   AdminOverviewResponse,
   AdminRole,
+  AdminRoomParticipantsResponse,
+  AdminRoomsResponse,
   AdminSessionResponse,
   AdminSetAllowlistModeRequest,
   AdminUpdateBanRequest,
@@ -22,9 +29,12 @@ import type {
   AuditPageResponse,
   AuditQueryParams,
   AuthState,
+  Channel,
+  ChannelListResponse,
   ErrorResponse,
   MCPDiagnosticsResponse,
   ReadinessResponse,
+  UpdateChannelRequest,
   WebhookDiagnosticsResponse,
 } from "./types.ts";
 
@@ -79,6 +89,30 @@ export interface OpsAPIClient {
     expectedVersion?: number,
   ): Promise<AdminAllowlistEntryResponse>;
   deleteAllowlistEntry(identity: string, expectedVersion?: number): Promise<void>;
+  listChannels(): Promise<ChannelListResponse>;
+  updateChannel(channelId: string, req: UpdateChannelRequest): Promise<Channel>;
+  listRooms(): Promise<AdminRoomsResponse>;
+  listRoomParticipants(roomName: string): Promise<AdminRoomParticipantsResponse>;
+  kickParticipant(
+    roomName: string,
+    identity: string,
+    req?: AdminKickRequest,
+  ): Promise<AdminModerationResponse>;
+  muteParticipant(
+    roomName: string,
+    identity: string,
+    req: AdminMuteRequest,
+  ): Promise<AdminModerationResponse>;
+  deafenParticipant(
+    roomName: string,
+    identity: string,
+    req: AdminDeafenRequest,
+  ): Promise<AdminModerationResponse>;
+  moveParticipant(
+    roomName: string,
+    identity: string,
+    req: AdminMoveRequest,
+  ): Promise<AdminModerationResponse>;
   setBearerToken(token: string | null): void;
   setCsrfToken(token: string | null): void;
   getAuthState(): AuthState;
@@ -326,6 +360,83 @@ export class HttpOpsAPIClient implements OpsAPIClient {
     );
   }
 
+  listChannels(): Promise<ChannelListResponse> {
+    return this.#request<ChannelListResponse>("GET", "/api/v1/channels");
+  }
+
+  updateChannel(channelId: string, req: UpdateChannelRequest): Promise<Channel> {
+    const id = encodeSegment(channelId, "channelId");
+    return this.#request<Channel>("PATCH", `/api/v1/admin/channels/${id}`, { body: req });
+  }
+
+  listRooms(): Promise<AdminRoomsResponse> {
+    return this.#request<AdminRoomsResponse>("GET", "/api/v1/admin/rooms");
+  }
+
+  listRoomParticipants(roomName: string): Promise<AdminRoomParticipantsResponse> {
+    const room = encodeSegment(roomName, "roomName");
+    return this.#request<AdminRoomParticipantsResponse>(
+      "GET",
+      `/api/v1/admin/rooms/${room}/participants`,
+    );
+  }
+
+  kickParticipant(
+    roomName: string,
+    identity: string,
+    req: AdminKickRequest = {},
+  ): Promise<AdminModerationResponse> {
+    const room = encodeSegment(roomName, "roomName");
+    const user = encodeSegment(identity, "identity");
+    return this.#request<AdminModerationResponse>(
+      "POST",
+      `/api/v1/admin/rooms/${room}/participants/${user}/kick`,
+      { body: req },
+    );
+  }
+
+  muteParticipant(
+    roomName: string,
+    identity: string,
+    req: AdminMuteRequest,
+  ): Promise<AdminModerationResponse> {
+    const room = encodeSegment(roomName, "roomName");
+    const user = encodeSegment(identity, "identity");
+    return this.#request<AdminModerationResponse>(
+      "POST",
+      `/api/v1/admin/rooms/${room}/participants/${user}/mute`,
+      { body: req },
+    );
+  }
+
+  deafenParticipant(
+    roomName: string,
+    identity: string,
+    req: AdminDeafenRequest,
+  ): Promise<AdminModerationResponse> {
+    const room = encodeSegment(roomName, "roomName");
+    const user = encodeSegment(identity, "identity");
+    return this.#request<AdminModerationResponse>(
+      "POST",
+      `/api/v1/admin/rooms/${room}/participants/${user}/deafen`,
+      { body: req },
+    );
+  }
+
+  moveParticipant(
+    roomName: string,
+    identity: string,
+    req: AdminMoveRequest,
+  ): Promise<AdminModerationResponse> {
+    const room = encodeSegment(roomName, "roomName");
+    const user = encodeSegment(identity, "identity");
+    return this.#request<AdminModerationResponse>(
+      "POST",
+      `/api/v1/admin/rooms/${room}/participants/${user}/move`,
+      { body: req },
+    );
+  }
+
   async #request<T>(
     method: string,
     path: string,
@@ -430,4 +541,12 @@ function normalizeToken(token: string | null | undefined): string | null {
   if (!token) return null;
   const trimmed = token.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+function encodeSegment(value: string, label: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw new OpsAPIError(400, "invalid_request", `${label} is required`);
+  }
+  return encodeURIComponent(trimmed);
 }

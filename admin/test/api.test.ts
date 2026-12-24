@@ -287,8 +287,10 @@ test("RBAC helpers, hash routes, and EN/ZH i18n parity", () => {
   assert.equal(routeHref("dashboard"), "#/dashboard");
 
   assert.equal(canAccessRoute("viewer", "dashboard"), true);
-  assert.equal(canAccessRoute("viewer", "channels"), false);
+  assert.equal(canAccessRoute("viewer", "channels"), true);
+  assert.equal(canAccessRoute("viewer", "rooms"), true);
   assert.equal(canAccessRoute("moderator", "channels"), true);
+  assert.equal(canAccessRoute("moderator", "rooms"), true);
   assert.equal(canAccessRoute("moderator", "config"), false);
   assert.equal(canAccessRoute("admin", "config"), true);
 

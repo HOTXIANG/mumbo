@@ -1,0 +1,28 @@
+# Example Caddy reverse proxy configuration for the Mumbo Server Admin Ops Panel.
+#
+# Prerequisites on mumbo-server:
+#   MUMBO_ADMIN_ENABLED=true
+#   MUMBO_ADMIN_LISTEN_ADDR=127.0.0.1:8090
+#   MUMBO_ADMIN_COOKIE_SECURE=true
+#   MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE=/path/to/admin.token
+#   MUMBO_TRUSTED_PROXIES=127.0.0.1/32,::1/128
+#
+# Replace admin.example.com and the IP allowlist below with your own domain
+# and operator network ranges before deploying.
+
+admin.example.com {
+	# Restrict access to loopback, private operator networks, or VPN CIDRs.
+	@blocked not remote_ip 127.0.0.1/32 ::1/128 10.0.0.0/8 192.168.0.0/16
+	respond @blocked "Forbidden" 403
+
+	# Keep TLS termination strict and prevent search-engine indexing.
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Robots-Tag "noindex, nofollow"
+	}
+
+	# Proxy to the loopback-only dedicated admin listener (never expose 8090 publicly).
+	reverse_proxy 127.0.0.1:8090 {
+		flush_interval -1
+	}
+}

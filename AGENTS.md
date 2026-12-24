@@ -14,7 +14,8 @@ Every AI agent and human contributor **MUST** follow [`docs/DEVELOPMENT_RULES.md
 
 ## Repository Layout
 
-- `server/` — Go control plane (`github.com/HOTXIANG/mumbo/server`). Entrypoint: `cmd/mumbo-server`.
+- `server/` — Go control plane (`github.com/HOTXIANG/mumbo/server`). Entrypoint: `cmd/mumbo-server`. Optional embedded admin UI via `-tags adminui` (`server/internal/adminui`).
+- `admin/` — Standalone TypeScript + Vite + Preact web operations panel (zero-CDN, no LiveKit client SDK).
 - `protocol/` — OpenAPI 3.1 contract (`protocol/openapi.yaml`).
 - `core/` — Shared Rust workspace (`core/crates/mumbo-core`) for desktop FFI & tree/protocol models.
 - `clients/apple/` — Swift Package (`MumboCore`, `MumboUI`) for macOS 14+ / iOS 17+ using SwiftUI + LiveKit Swift SDK.
@@ -36,6 +37,9 @@ Run only the checks relevant to your change (or `make test-all` when changing sh
   `cd clients/apple && swift test && swift build --product MumboAppleMCP`
 - **Rust core (`core/`)**:
   `cd core && cargo fmt --check && cargo clippy -- -D warnings && cargo test`
+- **Admin UI (`admin/`)**:
+  `cd admin && npm ci && npm run check && npm run lint && npm run test && npm run build`
+  Embedded single-binary build: `make build-admin-embedded` (builds `admin/dist/`, copies to gitignored `server/internal/adminui/dist/`, compiles with `-tags adminui`).
 - **Web (`clients/web/`)**:
   `node --test clients/web/test/mcp.test.ts` (and `cd clients/web && npx tsc --noEmit` when dependencies are installed)
 - **Repo / YAML / Shell / Governance**:
