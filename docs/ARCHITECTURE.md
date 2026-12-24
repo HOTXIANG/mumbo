@@ -162,3 +162,16 @@ All official LiveKit SDKs share compatible SFrame frame formats and `keyIndex` s
 - Server-side media consumers (LiveKit **Egress / Recording** and **AI Agents**) cannot decrypt SFrame E2EE payloads.
 - The control plane enforces a **Fail-Closed** guard: `POST /api/v1/admin/channels/{id}/token` rejects requests with `agent: true` or `recorder: true` on any channel where `e2ee_enabled=true`, returning **`409 Conflict`** with `error.code="e2ee_incompatible_grant"`.
 - Future Egress and Agent orchestration APIs must enforce the same check before dispatching jobs into encrypted channels.
+
+---
+
+## 10. Post-`#205` LiveKit Official Technical Roadmap
+
+For the complete 10-domain mapping to official LiveKit docs (`docs.livekit.io`), SDKs, example repositories, companion services, OSS `v1.14.1` caveats, phased execution order (P0 → P1 → P2), and sub-issue index (`#226`–`#232`), see [`architecture/livekit-official-roadmap.md`](architecture/livekit-official-roadmap.md) (tracked in `#234`, part of `#18`).
+
+Key baseline invariants enforced across all roadmap workstreams:
+
+- Keep `HOTXIANG/livekit` close to upstream OSS `v1.14.1`; do not rely on Cloud-only APIs (`MoveParticipant`, `ForwardParticipant`, Krisp NC, Agent Insights).
+- Keep SFrame E2EE parameters aligned across all SDKs (PBKDF2 for string passphrases vs. HKDF for raw keys; matching `ratchetSalt` / `ratchetWindowSize` / `keyRingSize` / `keySize`).
+- Keep `7881/tcp` ICE-TCP out from behind L7 TLS terminators, and preserve fail-closed E2EE mutual exclusion with server-side recording and AI Agents.
+- Preserve zero-dependency client MCP bridges and strict secret/JWT/IP redaction in logs and diagnostic event rings.
