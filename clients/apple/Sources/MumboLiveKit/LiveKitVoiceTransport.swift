@@ -10,6 +10,8 @@ import MumboCore
 public final class LiveKitVoiceTransport: VoiceTransport {
     private static let chatTopic = "mumbo.chat"
     private static let meteringInterval: Duration = .milliseconds(80)
+    private static let qosSamplingInterval: Duration = .seconds(2)
+    private static let qosMinOnDemandIntervalNanoseconds: UInt64 = 1_000_000_000
 
     public private(set) var connectionState: VoiceConnectionState = .disconnected {
         didSet { onStateChange?() }
@@ -22,6 +24,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public private(set) var outputDevices: [MumboAudioDevice] = []
     public private(set) var selectedInputDeviceID: String?
     public private(set) var selectedOutputDeviceID: String?
+    public private(set) var currentMediaQoS: MediaQoSSnapshot?
     public var rackMeterSnapshot: MumboAudioRackMeterSnapshot {
         LiveKitAudioRackBridge.shared.meterSnapshot()
     }
@@ -31,6 +34,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var room: Room?
     private var delegateProxy: RoomDelegateProxy?
     private var meteringTask: Task<Void, Never>?
+    private var qosSamplingTask: Task<Void, Never>?
+    private var lastQoSSampleUptime: UInt64 = 0
+    private var latestConnectionQuality: MediaConnectionQuality = .unknown
     private var activeChannelID: String = ""
     private var activeRoomName: String = ""
     private var participantVolumes: [String: Double] = [:]
@@ -73,9 +79,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             connectionState = .connected(roomName: joinToken.roomName)
             refreshAudioDevices()
             startMeteringLoop()
+            startQoSSamplingLoop()
             rebuildParticipants()
         } catch {
             LiveKitAudioRackBridge.shared.detachProcessors()
+            stopQoSSamplingLoop()
             stopMeteringLoop()
             stopObservingAudioDevices()
             resetRemoteVolumeQueue()
@@ -94,6 +102,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     public func disconnect() async {
         LiveKitAudioRackBridge.shared.detachProcessors()
+        stopQoSSamplingLoop()
         stopMeteringLoop()
         stopObservingAudioDevices()
         resetRemoteVolumeQueue()
@@ -215,16 +224,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         guard let room, case .connected = connectionState else { return nil }
 
         let meter = LiveKitAudioRackBridge.shared.meterSnapshot()
-        let quality: String = {
-            switch room.localParticipant.connectionQuality {
-            case .excellent: return "excellent"
-            case .good: return "good"
-            case .poor: return "poor"
-            case .lost: return "lost"
-            case .unknown: return "unknown"
-            @unknown default: return "unknown"
-            }
-        }()
+        let quality = Self.mapConnectionQuality(room.localParticipant.connectionQuality)
 
         var outboundBps: UInt64 = 0
         var inboundBps: UInt64 = 0
@@ -266,7 +266,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             serverName: room.name ?? activeRoomName,
             roomName: activeRoomName,
             channelName: activeChannelID,
-            connectionQuality: quality,
+            connectionQuality: quality.rawValue,
             rttMs: rttMs,
             inboundBitrateKbps: Double(inboundBps) / 1000.0,
             outboundBitrateKbps: Double(outboundBps) / 1000.0,
@@ -277,6 +277,172 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             activeInputPluginCount: meter.activeInputPlugins,
             activeMasterPluginCount: meter.activeMasterPlugins
         )
+    }
+
+    public func fetchMediaQoS() async -> MediaQoSSnapshot? {
+        guard let room, case .connected = connectionState else {
+            return nil
+        }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if let cached = currentMediaQoS,
+           lastQoSSampleUptime > 0,
+           now >= lastQoSSampleUptime,
+           (now - lastQoSSampleUptime) < Self.qosMinOnDemandIntervalNanoseconds
+        {
+            return cached
+        }
+        return sampleAndStoreMediaQoS(in: room)
+    }
+
+    // MARK: - Media QoS Sampling
+
+    private func startQoSSamplingLoop() {
+        stopQoSSamplingLoop()
+        guard let room, case .connected = connectionState else { return }
+        latestConnectionQuality = Self.mapConnectionQuality(room.localParticipant.connectionQuality)
+        _ = sampleAndStoreMediaQoS(in: room)
+        qosSamplingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.qosSamplingInterval)
+                guard !Task.isCancelled,
+                      let self,
+                      let activeRoom = self.room,
+                      case .connected = self.connectionState
+                else {
+                    break
+                }
+                _ = self.sampleAndStoreMediaQoS(in: activeRoom)
+            }
+        }
+    }
+
+    private func stopQoSSamplingLoop() {
+        qosSamplingTask?.cancel()
+        qosSamplingTask = nil
+        currentMediaQoS = nil
+        latestConnectionQuality = .unknown
+        lastQoSSampleUptime = 0
+    }
+
+    private func sampleAndStoreMediaQoS(in room: Room) -> MediaQoSSnapshot {
+        let quality = Self.mapConnectionQuality(room.localParticipant.connectionQuality)
+        latestConnectionQuality = quality
+
+        var outboundBps: UInt64 = 0
+        var inboundBps: UInt64 = 0
+        var sawRtpStream = false
+        var totalLost: Int64 = 0
+        var totalReceived: UInt64 = 0
+        var remoteFractionLost: Double?
+        var rttMs: Double?
+        var jitterMs: Double?
+        var codecName: String?
+        var transportType: MediaTransportType = .unknown
+        var iceState: MediaICEState = .unknown
+
+        func inspectTransportAndCandidate(_ stats: TrackStatistics) {
+            if iceState == .unknown, let state = stats.transportStats?.iceState {
+                iceState = Self.mapICEState(state)
+            }
+            if transportType == .unknown, let localCandidate = stats.localIceCandidate {
+                // Only pass coarse enums/protocol strings; never read IP, port, or URL fields.
+                transportType = MediaQoSSnapshot.sanitizedTransportType(
+                    candidateType: localCandidate.candidateType?.rawValue,
+                    protocolName: localCandidate.protocol,
+                    relayProtocol: localCandidate.relayProtocol?.rawValue
+                )
+            }
+            if rttMs == nil {
+                let selectedPairID = stats.transportStats?.selectedCandidatePairId
+                let selectedPair = selectedPairID.flatMap { id in
+                    stats.iceCandidatePair.first(where: { $0.id == id })
+                } ?? stats.iceCandidatePair.first(where: { $0.nominated == true })
+                    ?? stats.iceCandidatePair.first
+                if let pairRTT = selectedPair?.currentRoundTripTime {
+                    rttMs = pairRTT * 1000.0
+                }
+            }
+            if codecName == nil, let mime = stats.codec.first?.mimeType, !mime.isEmpty {
+                codecName = mime
+            }
+        }
+
+        for publication in room.localParticipant.audioTracks {
+            guard let stats = publication.track?.statistics else { continue }
+            inspectTransportAndCandidate(stats)
+            for out in stats.outboundRtpStream {
+                sawRtpStream = true
+                outboundBps += out.bps
+            }
+            if let remoteInbound = stats.remoteInboundRtpStream.first {
+                if rttMs == nil, let rrtt = remoteInbound.roundTripTime {
+                    rttMs = rrtt * 1000.0
+                }
+                if remoteFractionLost == nil, let frac = remoteInbound.fractionLost {
+                    remoteFractionLost = frac
+                }
+            }
+        }
+
+        for remote in room.remoteParticipants.values {
+            for publication in remote.audioTracks {
+                guard let stats = publication.track?.statistics else { continue }
+                inspectTransportAndCandidate(stats)
+                for inbound in stats.inboundRtpStream {
+                    sawRtpStream = true
+                    inboundBps += inbound.bps
+                    totalLost += max(Int64(0), inbound.packetsLost ?? 0)
+                    totalReceived += inbound.packetsReceived ?? 0
+                    if jitterMs == nil, let jitter = inbound.jitter {
+                        jitterMs = jitter * 1000.0
+                    }
+                }
+            }
+        }
+
+        let packetLossRatio = MediaQoSSnapshot.computePacketLossRatio(
+            packetsLost: totalLost,
+            packetsReceived: totalReceived
+        ) ?? remoteFractionLost
+
+        let bitrateKbps: Double? = sawRtpStream ? Double(inboundBps + outboundBps) / 1000.0 : nil
+        let snapshot = MediaQoSSnapshot(
+            connectionQuality: quality,
+            rttMs: rttMs,
+            jitterMs: jitterMs,
+            packetLossRatio: packetLossRatio,
+            bitrateKbps: bitrateKbps,
+            audioCodec: codecName,
+            transportType: transportType,
+            iceState: iceState
+        )
+        currentMediaQoS = snapshot
+        lastQoSSampleUptime = DispatchTime.now().uptimeNanoseconds
+        return snapshot
+    }
+
+    private static func mapConnectionQuality(_ quality: ConnectionQuality) -> MediaConnectionQuality {
+        switch quality {
+        case .excellent: return .excellent
+        case .good: return .good
+        case .poor: return .poor
+        case .lost: return .lost
+        case .unknown: return .unknown
+        @unknown default: return .unknown
+        }
+    }
+
+    private static func mapICEState(_ state: IceTransportState) -> MediaICEState {
+        switch state {
+        case .new: return .new
+        case .checking: return .checking
+        case .connected: return .connected
+        case .completed: return .completed
+        case .disconnected: return .disconnected
+        case .failed: return .failed
+        case .closed: return .closed
+        @unknown default: return .unknown
+        }
     }
 
     // MARK: - Audio Devices
@@ -405,9 +571,39 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         onChatMessageReceived?(message)
     }
 
+    fileprivate func handleRoomDidUpdateConnectionQuality(
+        sourceRoom: Room?,
+        participant: Participant,
+        quality: ConnectionQuality
+    ) {
+        guard let room, let sourceRoom, sourceRoom === room,
+              case .connected = connectionState,
+              participant === room.localParticipant
+        else {
+            return
+        }
+        let mapped = Self.mapConnectionQuality(quality)
+        latestConnectionQuality = mapped
+        if let existing = currentMediaQoS {
+            currentMediaQoS = MediaQoSSnapshot(
+                connectionQuality: mapped,
+                rttMs: existing.rttMs,
+                jitterMs: existing.jitterMs,
+                packetLossRatio: existing.packetLossRatio,
+                bitrateKbps: existing.bitrateKbps,
+                audioCodec: existing.audioCodec,
+                transportType: existing.transportType,
+                iceState: existing.iceState
+            )
+        } else {
+            currentMediaQoS = MediaQoSSnapshot(connectionQuality: mapped)
+        }
+    }
+
     fileprivate func handleRoomDidDisconnect(error: LiveKitError?) {
         guard room != nil else { return }
         LiveKitAudioRackBridge.shared.detachProcessors()
+        stopQoSSamplingLoop()
         stopMeteringLoop()
         stopObservingAudioDevices()
         resetRemoteVolumeQueue()
@@ -636,6 +832,20 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
                 sourceRoom: sourceRoom,
                 senderIdentity: senderIdentity,
                 senderName: senderName
+            )
+        }
+    }
+
+    func room(
+        _ room: Room,
+        participant: Participant,
+        didUpdateConnectionQuality quality: ConnectionQuality
+    ) {
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleRoomDidUpdateConnectionQuality(
+                sourceRoom: sourceRoom,
+                participant: participant,
+                quality: quality
             )
         }
     }

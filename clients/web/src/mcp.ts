@@ -81,6 +81,38 @@ export interface McpInitializeResult {
 
 export type TalkingState = "passive" | "talking";
 
+export type MediaConnectionQuality = "unknown" | "excellent" | "good" | "poor" | "lost";
+
+export type MediaTransportType = "unknown" | "udp" | "tcp" | "turn" | "webtransport";
+
+export type MediaICEState =
+  | "unknown"
+  | "new"
+  | "checking"
+  | "connected"
+  | "completed"
+  | "disconnected"
+  | "failed"
+  | "closed";
+
+/**
+ * Standardized cross-platform client media QoS snapshot aligned with
+ * `protocol/openapi.yaml`. Contains only aggregated network metrics and
+ * coarse transport/ICE state enums; never exposes candidate IPs, TURN
+ * credentials, or room JWTs.
+ */
+export interface MediaQoSSnapshot {
+  connection_quality: MediaConnectionQuality;
+  rtt_ms: number | null;
+  jitter_ms: number | null;
+  packet_loss_ratio: number | null;
+  bitrate_kbps: number | null;
+  audio_codec: string | null;
+  transport_type: MediaTransportType;
+  ice_state: MediaICEState;
+  updated_at: string;
+}
+
 export interface WebParticipant {
   id: string;
   display_name: string;
@@ -253,7 +285,7 @@ const ERR_INVALID_PARAMS = -32602;
 
 /**
  * In-browser canonical Mumbo Client MCP Debug Bridge.
- * Implements all 10 tools, 4 resources, and 2 prompts from `protocol/mcp.yaml`.
+ * Implements all 11 tools, 5 resources, and 2 prompts from `protocol/mcp.yaml`.
  */
 export class MumboWebClientMCPBridge {
   private readonly platform: string;
@@ -266,12 +298,21 @@ export class MumboWebClientMCPBridge {
   private channels: Channel[] = [];
   private participants: WebParticipant[] = [];
   private events: WebClientDebugEvent[] = [];
+  private mediaQoS: MediaQoSSnapshot | null = null;
   private nextEventId = 1;
 
   constructor(options: { platform?: string; serverUrl?: string | null } = {}) {
     this.platform = options.platform ?? "web";
     this.serverUrl = options.serverUrl ?? null;
     this.recordEvent("session_initialized", "MumboWebClientMCPBridge ready");
+  }
+
+  getMediaQoS(): MediaQoSSnapshot | null {
+    return this.mediaQoS;
+  }
+
+  setMediaQoS(snapshot: MediaQoSSnapshot | null): void {
+    this.mediaQoS = snapshot;
   }
 
   getState(): WebClientDebugState {
@@ -447,6 +488,7 @@ export class MumboWebClientMCPBridge {
 
       case "client_disconnect":
         this.connectionState = { status: "disconnected" };
+        this.mediaQoS = null;
         this.recordEvent("disconnected", "voice transport disconnected");
         return jsonToolResult(this.getState());
 
@@ -569,6 +611,13 @@ export class MumboWebClientMCPBridge {
         return errorToolResult("action must be 'upsert' or 'remove'");
       }
 
+      case "get_media_qos":
+        return jsonToolResult({
+          available: this.mediaQoS !== null,
+          connection_state: this.connectionState,
+          qos: this.mediaQoS,
+        });
+
       default:
         throw new RpcDispatchError(ERR_METHOD_NOT_FOUND, `unknown tool: ${name}`);
     }
@@ -593,6 +642,16 @@ export class MumboWebClientMCPBridge {
       case "mumbo-client://events":
         return JSON.stringify(
           { count: this.events.length, events: this.events },
+          null,
+          2,
+        );
+      case "mumbo-client://media-qos":
+        return JSON.stringify(
+          {
+            available: this.mediaQoS !== null,
+            connection_state: this.connectionState,
+            qos: this.mediaQoS,
+          },
           null,
           2,
         );
@@ -737,6 +796,12 @@ function webToolDefinitions(): McpToolDefinition[] {
         },
       },
     },
+    {
+      name: "get_media_qos",
+      description:
+        "Read the client's standardized MediaQoSSnapshot (connection quality, RTT, jitter, packet loss ratio, bitrate, audio codec, transport type, ICE state, updated_at). Read-only, loopback/debug-only, and strictly redacted: never exposes candidate IPs, TURN credentials, or room JWTs.",
+      inputSchema: { type: "object", additionalProperties: false, properties: {} },
+    },
   ];
 }
 
@@ -746,6 +811,7 @@ function webResourceDefinitions(): McpResourceDefinition[] {
     { uri: "mumbo-client://channels", name: "Client Channel Tree", mimeType: "application/json" },
     { uri: "mumbo-client://participants", name: "Client Participants", mimeType: "application/json" },
     { uri: "mumbo-client://events", name: "Client Debug Events", mimeType: "application/json" },
+    { uri: "mumbo-client://media-qos", name: "Client Media QoS", mimeType: "application/json" },
   ];
 }
 
