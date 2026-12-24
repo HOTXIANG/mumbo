@@ -89,8 +89,8 @@ func TestInitializePingNotificationsAndTools(t *testing.T) {
 	if err := json.Unmarshal(rawTools, &toolList); err != nil {
 		t.Fatalf("decode tools/list: %v", err)
 	}
-	if len(toolList.Tools) != 10 {
-		t.Fatalf("expected 10 tools, got %d", len(toolList.Tools))
+	if len(toolList.Tools) != 13 {
+		t.Fatalf("expected 13 tools, got %d", len(toolList.Tools))
 	}
 
 	// Create channel, get it, mint token, check events redact token & secrets.
@@ -173,8 +173,8 @@ func TestDebugToolsGatingAndResourcesPrompts(t *testing.T) {
 	raw, _ := json.Marshal(resp.Result)
 	var toolList ToolsListResult
 	_ = json.Unmarshal(raw, &toolList)
-	if len(toolList.Tools) != 8 {
-		t.Fatalf("expected 8 tools when debug tools disabled, got %d", len(toolList.Tools))
+	if len(toolList.Tools) != 11 {
+		t.Fatalf("expected 11 tools when debug tools disabled, got %d", len(toolList.Tools))
 	}
 
 	// simulate_webhook should return method not found.

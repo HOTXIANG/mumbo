@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 )
 
 // ToolHandler executes a registered MCP tool.
@@ -47,6 +49,7 @@ type Server struct {
 	prompts      []registeredPrompt
 	promptIdx    map[string]int
 	onToolCall   func(name string, isError bool)
+	agents       livekit.AgentDispatcher
 	diagMu       sync.RWMutex
 	toolStats    map[string]*toolCounter
 	totalCalls   uint64
@@ -71,6 +74,19 @@ func NewServer(name, version, instructions string) *Server {
 // SetToolObserver attaches an optional callback invoked after each tools/call execution.
 func (s *Server) SetToolObserver(fn func(name string, isError bool)) {
 	s.onToolCall = fn
+}
+
+// SetAgentDispatcher wires a LiveKit AgentDispatcher for controlled agent dispatch MCP tools.
+func (s *Server) SetAgentDispatcher(ad livekit.AgentDispatcher) {
+	s.diagMu.Lock()
+	defer s.diagMu.Unlock()
+	s.agents = ad
+}
+
+func (s *Server) agentDispatcher() livekit.AgentDispatcher {
+	s.diagMu.RLock()
+	defer s.diagMu.RUnlock()
+	return s.agents
 }
 
 // RegisterTool adds or replaces a tool handler.

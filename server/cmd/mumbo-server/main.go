@@ -174,12 +174,14 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	var mcpServer *mcp.Server
 	if cfg.MCPEnabled {
 		mcpServer = mcp.NewMumboServer(cfg, store, minter, eventLog, mcpPresence)
+		mcpServer.SetAgentDispatcher(roomManager)
 	}
 
 	opts := []api.Option{
 		api.WithChannelStore(store),
 		api.WithTokenMinter(minter),
 		api.WithRoomManager(roomManager),
+		api.WithAgentDispatcher(roomManager),
 		api.WithPresenceTracker(tracker),
 		api.WithEventLog(eventLog),
 		api.WithAuditStore(auditStore),

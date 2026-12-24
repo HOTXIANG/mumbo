@@ -170,6 +170,7 @@ type TwirpRoomManager struct {
 	jitterFn       func() float64
 	httpClient     lkproto.HTTPClient
 	client         lkproto.RoomService
+	agents         lkproto.AgentDispatchService
 }
 
 // NormalizeHTTPBaseURL converts ws:// and wss:// URLs into http:// and https://
@@ -233,6 +234,7 @@ func NewTwirpRoomManager(livekitURL, apiKey, apiSecret string, opts ...RoomManag
 		m.httpClient = newDefaultHTTPClient(m.httpTimeout)
 	}
 	m.client = lkproto.NewRoomServiceProtobufClient(m.baseURL, m.httpClient)
+	m.agents = lkproto.NewAgentDispatchServiceProtobufClient(m.baseURL, m.httpClient)
 	return m, nil
 }
 
