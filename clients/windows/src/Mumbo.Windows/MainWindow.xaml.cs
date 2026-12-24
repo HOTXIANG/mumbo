@@ -11,7 +11,6 @@ using Mumbo.Core.Interop;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
 using Mumbo.Windows.Services;
-using Windows.System;
 using Windows.UI;
 using WinRT.Interop;
 
@@ -229,7 +228,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        DispatcherQueue? queue = DispatcherQueue;
+        Microsoft.UI.Dispatching.DispatcherQueue? queue = DispatcherQueue;
         if (queue is null || !queue.TryEnqueue(() =>
         {
             Interlocked.Exchange(ref _uiUpdatePending, 0);
@@ -1881,7 +1880,7 @@ public sealed partial class MainWindow : Window
 
     private void ChatInputBox_KeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key == VirtualKey.Enter)
+        if (e.Key == Windows.System.VirtualKey.Enter)
         {
             SubmitChatMessage();
             e.Handled = true;
