@@ -864,14 +864,16 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             isIdleHardwareMuted = false
         }
         bluetoothMuteLock.userExplicitlySetMute(isMuted)
-        LiveKitAudioRackBridge.shared.inputGate.setDeafened(deafened)
-        if !deafened {
+        LiveKitAudioRackBridge.shared.inputGate.setDeafened(effectiveDeafened)
+        if !effectiveDeafened {
             LiveKitAudioRackBridge.shared.inputGate.setSelfMuted(isMuted)
         }
         if let room {
             updateDuckingAndPlayoutVolumes(in: room)
             if case .connected = connectionState {
-                let shouldEnableMic = inStreamAudioGatingEnabled ? (!deafened && !isIdleHardwareMuted) : willEnableMic
+                let shouldEnableMic = inStreamAudioGatingEnabled
+                    ? (!effectiveDeafened && !isServerMuted && !isServerDeafened && !isIdleHardwareMuted)
+                    : willEnableMic
                 let opGeneration = connectionGeneration
                 do {
                     try await room.localParticipant.setMicrophone(
@@ -927,7 +929,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             isIdleHardwareMuted = false
         }
         if (!inStreamAudioGatingEnabled || shouldWakeIdleMic), let room, case .connected = connectionState {
-            let enable = active && !isDeafened
+            let enable = active && !isDeafened && !isServerMuted && !isServerDeafened
             _ = try? await room.localParticipant.setMicrophone(
                 enabled: enable,
                 captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
