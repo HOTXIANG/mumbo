@@ -43,7 +43,7 @@ export function ChannelsView({
   const [formError, setFormError] = useState<string | null>(null);
   const [formSuccess, setFormSuccess] = useState<string | null>(null);
 
-  const canEdit = canEditChannels(role);
+  const canEdit = canEditChannels(role, fallbackFromRooms);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -206,12 +206,10 @@ export function ChannelsView({
       ) : null}
 
       {fallbackFromRooms ? (
-        <div class="callout callout-info" role="status">
+        <div class="callout callout-warn" role="alert">
           <span>{t(locale, "channels.fallbackNotice")}</span>
         </div>
-      ) : null}
-
-      {!canEdit ? (
+      ) : !canEdit ? (
         <div class="callout callout-info" role="status">
           <span>{t(locale, "channels.readOnlyNotice", { role })}</span>
         </div>

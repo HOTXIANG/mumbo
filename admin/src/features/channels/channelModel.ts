@@ -26,7 +26,8 @@ export type ChannelPatchResult =
   | { ok: true; patch: UpdateChannelRequest; changedFields: string[] }
   | { ok: false; error: "no_changes" | "invalid_name" | "invalid_description" | "invalid_position" | "invalid_max_users" | "empty_parent" };
 
-export function canEditChannels(role: AdminRole): boolean {
+export function canEditChannels(role: AdminRole, fallbackFromRooms = false): boolean {
+  if (fallbackFromRooms) return false;
   return hasRole(role, "moderator");
 }
 

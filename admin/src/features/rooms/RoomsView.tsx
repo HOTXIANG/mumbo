@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { OpsAPIError, hasRole } from "../../api/client.ts";
 import type { OpsAPIClient } from "../../api/client.ts";
 import type {
@@ -71,6 +71,7 @@ export function RoomsView({
   const [moveTargetId, setMoveTargetId] = useState("");
   const [dialogBusy, setDialogBusy] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
+  const participantsReqSeqRef = useRef(0);
 
   const canModerate = hasRole(role, "moderator");
 
@@ -103,18 +104,23 @@ export function RoomsView({
 
   const loadParticipants = useCallback(
     async (roomName: string) => {
+      const seq = ++participantsReqSeqRef.current;
       setLoadingParticipants(true);
       setActionError(null);
       try {
         const res = await client.listRoomParticipants(roomName);
+        if (seq !== participantsReqSeqRef.current) return;
         setParticipantsRes(res);
       } catch (err) {
+        if (seq !== participantsReqSeqRef.current) return;
         if (err instanceof OpsAPIError && err.status === 401) {
           return;
         }
         setActionError(formatAPIErrorMessage(err, t(locale, "rooms.error.participants")));
       } finally {
-        setLoadingParticipants(false);
+        if (seq === participantsReqSeqRef.current) {
+          setLoadingParticipants(false);
+        }
       }
     },
     [client, locale],
@@ -146,6 +152,7 @@ export function RoomsView({
 
   useEffect(() => {
     if (selectedRoomName) {
+      setParticipantsRes(null);
       void loadParticipants(selectedRoomName);
     }
   }, [selectedRoomName, loadParticipants]);

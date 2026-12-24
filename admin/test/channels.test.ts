@@ -14,6 +14,7 @@ import {
   formatAPIErrorMessage,
   sortChannelsDeterministically,
 } from "../src/features/channels/channelModel.ts";
+import { t } from "../src/i18n/messages.ts";
 
 function sampleChannels(): Channel[] {
   return [
@@ -186,6 +187,10 @@ test("MockOpsAPIClient surfaces 400 root/cycle, 403 viewer, 404 missing, and 409
   assert.equal(canEditChannels("viewer"), false);
   assert.equal(canEditChannels("moderator"), true);
   assert.equal(canEditChannels("admin"), true);
+  // Fallback mode derived from /api/v1/admin/rooms must disable editing for every role.
+  assert.equal(canEditChannels("viewer", true), false);
+  assert.equal(canEditChannels("moderator", true), false);
+  assert.equal(canEditChannels("admin", true), false);
 
   const viewerClient = new MockOpsAPIClient({ role: "viewer" });
   await assert.rejects(
@@ -323,4 +328,6 @@ test("deriveChannelsFromRooms provides fallback mapping when /api/v1/channels is
       { id: "ch-ops", parent_id: "root", max_users: 10 },
     ],
   );
+  assert.match(t("en", "channels.fallbackNotice"), /Editing is disabled/i);
+  assert.match(t("zh", "channels.fallbackNotice"), /已禁用编辑/);
 });
