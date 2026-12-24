@@ -185,6 +185,31 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 
 	metrics := observability.NewMetrics(startedAt)
 
+	reaper := api.NewTempChannelReaper(api.TempChannelReaperOptions{
+		Channels:    store,
+		Presence:    tracker,
+		Rooms:       roomManager,
+		ACL:         aclStore,
+		EventLog:    eventLog,
+		GracePeriod: cfg.TempChannelGracePeriod,
+		Logger:      logger,
+	})
+	if cfg.TempChannelGracePeriod > 0 {
+		reaperCtx, cancelReaper := context.WithCancel(ctx)
+		reaperDone := make(chan struct{})
+		go func() {
+			defer close(reaperDone)
+			reaper.Run(reaperCtx)
+		}()
+		defer func() {
+			cancelReaper()
+			<-reaperDone
+		}()
+		logger.Info("temporary channel reaper enabled", "grace_period", cfg.TempChannelGracePeriod.String())
+	} else {
+		logger.Info("temporary channel reaper disabled")
+	}
+
 	reconciler := presence.NewReconciler(presence.ReconcilerOptions{
 		Tracker: tracker,
 		Rooms:   roomManager,
@@ -198,6 +223,9 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		Timeout:  presence.ComputeReconcileTimeout(cfg.PresenceReconcileInterval),
 		Metrics:  metrics,
 		Logger:   logger,
+		OnReconciled: func(context.Context) {
+			reaper.Sweep()
+		},
 	})
 	reconcileCtx, cancelReconcile := context.WithCancel(ctx)
 	reconcileDone := make(chan struct{})
