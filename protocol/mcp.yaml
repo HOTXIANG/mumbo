@@ -388,12 +388,103 @@ client:
         type: object
         additionalProperties: false
         properties: {}
+    - name: client_set_transmit_mode
+      description: Set transmit mode ('vad' or 'ptt') and optional PTT transmitting state.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [transmit_mode]
+        properties:
+          transmit_mode:
+            type: string
+            enum: [vad, ptt]
+          transmitting:
+            type: boolean
+    - name: client_send_chat
+      description: Send a text chat message over mumbo.text.chat or legacy transport mode.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [text]
+        properties:
+          channel_id: { type: string }
+          text: { type: string, minLength: 1 }
+          sender: { type: string }
+          transport_mode:
+            type: string
+            enum: [text_stream, legacy]
+            default: text_stream
+    - name: client_list_chat
+      description: List cached chat messages optionally filtered by channel_id and limit.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          channel_id: { type: string }
+          limit: { type: integer, minimum: 1, maximum: 256, default: 50 }
+    - name: client_set_participant_audio
+      description: Configure local mute and/or local volume (clamped 0.0..2.0) for a participant.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [participant_id]
+        properties:
+          participant_id: { type: string, minLength: 1 }
+          local_muted: { type: boolean }
+          local_volume: { type: number, minimum: 0.0, maximum: 2.0 }
+    - name: client_list_audio_devices
+      description: List available audio input/output devices and currently selected device IDs.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
+    - name: client_select_audio_device
+      description: Select active input or output audio device by device_id.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [kind, device_id]
+        properties:
+          kind:
+            type: string
+            enum: [input, output]
+          device_id: { type: string, minLength: 1 }
+    - name: client_manage_bookmarks
+      description: List, add, or remove saved server bookmarks.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [action]
+        properties:
+          action:
+            type: string
+            enum: [list, add, remove]
+          id: { type: string }
+          name: { type: string }
+          base_url: { type: string }
+          identity: { type: string }
+          display_name: { type: string }
+    - name: client_simulate_rpc
+      description: Simulate a participant RPC call (requires mumbo.rpc.* prefix; rejects reserved lk.rpc* prefix).
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [method, payload]
+        properties:
+          method: { type: string, minLength: 1 }
+          payload: { type: string }
+          source_identity: { type: string }
+          target_channel_id: { type: string }
 
   optional_connected_tools:
     - name: client_refresh_from_server
       description: Fetch server metadata and channels from the attached MumboAPIClient.
     - name: client_join_channel
       description: Request a LiveKit join token from MumboAPIClient and connect VoiceTransport.
+    - name: client_get_audio_rack
+      description: Apple optional DAW audio plugin rack state (tracks, plugins, presets, safe mode).
+    - name: client_configure_audio_rack
+      description: Apple optional DAW audio plugin rack control (toggle safe mode, plugin bypass, stage gain).
 
   resources:
     - uri: mumbo-client://state
@@ -412,6 +503,14 @@ client:
       name: Client Media QoS
       mime_type: application/json
       description: Aggregated client media QoS snapshot without candidate IPs, TURN credentials, or room JWTs.
+    - uri: mumbo-client://chat
+      name: Client Chat Messages
+      mime_type: application/json
+      description: Cached client text stream and legacy chat messages.
+    - uri: mumbo-client://audio
+      name: Client Audio Devices & Mode
+      mime_type: application/json
+      description: Transmit mode, PTT transmitting flag, audio devices, selected IDs, and per-participant local audio overrides.
 
   prompts:
     - name: diagnose_client_session

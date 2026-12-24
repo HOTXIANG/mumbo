@@ -114,10 +114,10 @@ final class MumboMCPTests: XCTestCase {
         let notifResp = await sendRPC(server, #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
         XCTAssertNil(notifResp)
 
-        // Tools list includes 11 canonical + 2 connected tools = 13.
+        // Tools list includes 19 canonical + 2 connected tools = 21.
         let toolsResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
         let toolsCount = toolsResp?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue?.count
-        XCTAssertEqual(toolsCount, 13)
+        XCTAssertEqual(toolsCount, 21)
 
         // Disconnected get_media_qos returns available=false and qos=null without fabricating metrics.
         let disconnectedQoS = await sendRPC(server, #"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"get_media_qos","arguments":{}}}"#)
@@ -164,8 +164,31 @@ final class MumboMCPTests: XCTestCase {
         XCTAssertFalse(qosText.lowercased().contains("password"))
         XCTAssertFalse(qosText.lowercased().contains("credential"))
 
+        // Extended canonical tools: PTT, chat, local participant audio, devices, bookmarks, RPC.
+        let ptt = await sendRPC(server, #"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"client_set_transmit_mode","arguments":{"transmit_mode":"ptt","transmitting":true}}}"#)
+        XCTAssertEqual(ptt?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["is_transmitting"]?.boolValue, true)
+
+        let chat = await sendRPC(server, #"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"client_send_chat","arguments":{"channel_id":"lab","text":"hi apple","transport_mode":"text_stream"}}}"#)
+        XCTAssertEqual(chat?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["text"]?.stringValue, "hi apple")
+        let chatList = await sendRPC(server, #"{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"client_list_chat","arguments":{"channel_id":"lab"}}}"#)
+        XCTAssertEqual(chatList?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["count"]?.intValue, 1)
+
+        let pa = await sendRPC(server, #"{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"client_set_participant_audio","arguments":{"participant_id":"bob","local_muted":true,"local_volume":3.0}}}"#)
+        XCTAssertEqual(pa?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["local_muted"]?.boolValue, true)
+
+        let devSel = await sendRPC(server, #"{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"client_select_audio_device","arguments":{"kind":"input","device_id":"loopback-input"}}}"#)
+        XCTAssertEqual(devSel?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["selected_device_id"]?.stringValue, "loopback-input")
+
+        let bmAdd = await sendRPC(server, #"{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"client_manage_bookmarks","arguments":{"action":"add","id":"bm1","base_url":"http://127.0.0.1:8080","identity":"alice"}}}"#)
+        XCTAssertEqual(bmAdd?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["count"]?.intValue, 1)
+
+        let badRPC = await sendRPC(server, #"{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"client_simulate_rpc","arguments":{"method":"lk.rpc.nope","payload":"{}"}}}"#)
+        XCTAssertEqual(badRPC?.objectValue?["result"]?.objectValue?["isError"]?.boolValue, true)
+        let okRPC = await sendRPC(server, #"{"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"name":"client_simulate_rpc","arguments":{"method":"mumbo.rpc.ping","payload":"{}"}}}"#)
+        XCTAssertEqual(okRPC?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["accepted"]?.boolValue, true)
+
         // Resources & prompts.
-        for uri in ["mumbo-client://state", "mumbo-client://channels", "mumbo-client://participants", "mumbo-client://events", "mumbo-client://media-qos"] {
+        for uri in ["mumbo-client://state", "mumbo-client://channels", "mumbo-client://participants", "mumbo-client://events", "mumbo-client://media-qos", "mumbo-client://chat", "mumbo-client://audio"] {
             let rr = await sendRPC(server, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"resources/read\",\"params\":{\"uri\":\"\(uri)\"}}")
             XCTAssertNil(rr?.objectValue?["error"])
         }
@@ -219,4 +242,45 @@ final class MumboMCPTests: XCTestCase {
         XCTAssertEqual((delResp as? HTTPURLResponse)?.statusCode, 204)
     }
     #endif
+
+    @MainActor
+    func testAudioRackAdapterOptionalTools() async {
+        final class FakeAudioRackAdapter: MumboAudioRackMCPAdapter {
+            var safeMode = false
+            var bypassed = false
+            var stageGain = 1.0
+
+            func audioRackSnapshotJSON() -> JSONValue {
+                .object([
+                    "safe_mode": .bool(safeMode),
+                    "bypassed": .bool(bypassed),
+                    "stage_gain": .double(stageGain)
+                ])
+            }
+
+            func configureAudioRack(args: [String: JSONValue]) throws -> JSONValue {
+                if let sm = args["safe_mode"]?.boolValue { safeMode = sm }
+                if let bp = args["bypassed"]?.boolValue { bypassed = bp }
+                if case let .double(g) = args["stage_gain"] { stageGain = g }
+                return audioRackSnapshotJSON()
+            }
+        }
+
+        let session = MumboSessionController(platform: "macos", transport: MockVoiceTransport())
+        let adapter = FakeAudioRackAdapter()
+        session.audioRackAdapter = adapter
+        let server = MumboClientMCPServer(session: session)
+
+        let toolsResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        XCTAssertEqual(toolsResp?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue?.count, 21)
+
+        let getResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"client_get_audio_rack","arguments":{}}}"#)
+        XCTAssertEqual(getResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["safe_mode"]?.boolValue, false)
+
+        let cfgResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"client_configure_audio_rack","arguments":{"safe_mode":true,"bypassed":true,"stage_gain":0.75}}}"#)
+        let sc = cfgResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue
+        XCTAssertEqual(sc?["safe_mode"]?.boolValue, true)
+        XCTAssertEqual(sc?["bypassed"]?.boolValue, true)
+        XCTAssertEqual(sc?["stage_gain"], .double(0.75))
+    }
 }
