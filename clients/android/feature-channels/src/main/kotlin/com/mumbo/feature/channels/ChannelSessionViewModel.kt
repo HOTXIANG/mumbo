@@ -344,11 +344,6 @@ class ChannelSessionViewModel(
         _uiState.update { it.copy(feedback = FeedbackMessage(type, message)) }
     }
 
-    override fun onCleared() {
-        super.onCleared()
-        voiceTransport.release()
-    }
-
     companion object {
         fun factory(
             voiceTransport: VoiceTransport,

@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -29,7 +30,7 @@ class LiveKitVoiceTransport(
 ) : VoiceTransport {
 
     private val appContext: Context = context.applicationContext
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var scope: CoroutineScope = newScope()
 
     private val _state = MutableStateFlow(VoiceSessionSnapshot())
     override val state: StateFlow<VoiceSessionSnapshot> = _state.asStateFlow()
@@ -50,7 +51,7 @@ class LiveKitVoiceTransport(
 
         val newRoom = LiveKit.create(appContext)
         room = newRoom
-        eventJob = scope.launch {
+        eventJob = ensureScope().launch {
             newRoom.events.collect { event ->
                 handleRoomEvent(event, newRoom)
             }
@@ -90,10 +91,11 @@ class LiveKitVoiceTransport(
     }
 
     override suspend fun setMuted(muted: Boolean) {
-        _state.update { it.copy(isMuted = muted) }
+        val effectiveMuted = if (_state.value.isDeafened) true else muted
+        _state.update { it.copy(isMuted = effectiveMuted) }
         val activeRoom = room
         if (activeRoom != null) {
-            activeRoom.localParticipant.setMicrophoneEnabled(!muted)
+            activeRoom.localParticipant.setMicrophoneEnabled(!effectiveMuted)
             rebuildParticipants(activeRoom)
         }
     }
@@ -115,6 +117,16 @@ class LiveKitVoiceTransport(
         teardownRoom()
         scope.cancel()
     }
+
+    private fun ensureScope(): CoroutineScope {
+        if (!scope.isActive) {
+            scope = newScope()
+        }
+        return scope
+    }
+
+    private fun newScope(): CoroutineScope =
+        CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private fun teardownRoom() {
         eventJob?.cancel()
@@ -168,6 +180,8 @@ class LiveKitVoiceTransport(
                 } else {
                     VoiceConnectionState.Disconnected
                 }
+                activeChannelId = ""
+                activeRoomName = ""
                 _state.update {
                     it.copy(connectionState = nextState, participants = emptyList())
                 }

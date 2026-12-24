@@ -30,6 +30,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private var pendingJoinChannel: Channel? = null
+    private var notificationActionListener: VoiceNotificationActionListener? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -46,11 +47,13 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        VoiceForegroundService.actionListener = object : VoiceNotificationActionListener {
+        val listener = object : VoiceNotificationActionListener {
             override fun onToggleMute() = viewModel.toggleMute()
             override fun onToggleDeafen() = viewModel.toggleDeafen()
             override fun onDisconnect() = viewModel.leaveChannel()
         }
+        notificationActionListener = listener
+        VoiceForegroundService.actionListener = listener
 
         setContent {
             MumboTheme {
@@ -109,7 +112,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        VoiceForegroundService.actionListener = null
+        if (VoiceForegroundService.actionListener === notificationActionListener) {
+            VoiceForegroundService.actionListener = null
+        }
+        notificationActionListener = null
         super.onDestroy()
     }
 
