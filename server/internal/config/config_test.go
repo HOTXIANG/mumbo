@@ -524,3 +524,67 @@ func TestLoadFromEnvPresenceReconcileInterval(t *testing.T) {
 		t.Fatal("expected Validate error for negative PresenceReconcileInterval")
 	}
 }
+
+func TestLoadFromEnvIdentityConflictPolicy(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+	t.Setenv("MUMBO_IDENTITY_CONFLICT_POLICY", "")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv defaults: %v", err)
+	}
+	if cfg.IdentityConflictPolicy != DefaultIdentityConflictPolicy {
+		t.Fatalf("expected default policy %q, got %q", DefaultIdentityConflictPolicy, cfg.IdentityConflictPolicy)
+	}
+	if cfg.EffectiveIdentityConflictPolicy() != IdentityConflictPolicyAllowSFUDefault {
+		t.Fatalf("expected effective default %q, got %q", IdentityConflictPolicyAllowSFUDefault, cfg.EffectiveIdentityConflictPolicy())
+	}
+	if cfg.FieldSource("MUMBO_IDENTITY_CONFLICT_POLICY") != "default" {
+		t.Fatalf("expected default source, got %q", cfg.FieldSource("MUMBO_IDENTITY_CONFLICT_POLICY"))
+	}
+
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"reject", IdentityConflictPolicyReject},
+		{"  TAKEOVER ", IdentityConflictPolicyTakeover},
+		{"allow_sfu_default", IdentityConflictPolicyAllowSFUDefault},
+	} {
+		t.Setenv("MUMBO_IDENTITY_CONFLICT_POLICY", tc.raw)
+		cfg, err = LoadFromEnv()
+		if err != nil {
+			t.Fatalf("LoadFromEnv(%q): %v", tc.raw, err)
+		}
+		if cfg.IdentityConflictPolicy != tc.want {
+			t.Fatalf("raw=%q: expected %q, got %q", tc.raw, tc.want, cfg.IdentityConflictPolicy)
+		}
+		if cfg.FieldSource("MUMBO_IDENTITY_CONFLICT_POLICY") != "env" {
+			t.Fatalf("raw=%q: expected env source, got %q", tc.raw, cfg.FieldSource("MUMBO_IDENTITY_CONFLICT_POLICY"))
+		}
+	}
+
+	for _, bad := range []string{"kick", "deny", "sfu", "allow"} {
+		t.Setenv("MUMBO_IDENTITY_CONFLICT_POLICY", bad)
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected fail-fast error for invalid MUMBO_IDENTITY_CONFLICT_POLICY=%q", bad)
+		}
+	}
+
+	badCfg := cfg
+	badCfg.IdentityConflictPolicy = "invalid_mode"
+	if err := badCfg.Validate(); err == nil {
+		t.Fatal("expected Validate error for invalid IdentityConflictPolicy")
+	}
+
+	emptyCfg := cfg
+	emptyCfg.IdentityConflictPolicy = ""
+	if err := emptyCfg.Validate(); err != nil {
+		t.Fatalf("expected empty IdentityConflictPolicy to validate as default, got %v", err)
+	}
+	if emptyCfg.EffectiveIdentityConflictPolicy() != DefaultIdentityConflictPolicy {
+		t.Fatalf("expected empty policy to resolve to default %q, got %q", DefaultIdentityConflictPolicy, emptyCfg.EffectiveIdentityConflictPolicy())
+	}
+}

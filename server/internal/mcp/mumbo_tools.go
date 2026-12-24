@@ -752,6 +752,7 @@ func registerMumboResources(
 				{"method": "PATCH", "path": "/api/v1/channels/{id}", "summary": "Atomically update channel attributes and password"},
 				{"method": "DELETE", "path": "/api/v1/channels/{id}", "summary": "Delete leaf channel"},
 				{"method": "POST", "path": "/api/v1/channels/{id}/token", "summary": "Issue LiveKit join token"},
+				{"method": "POST", "path": "/api/v1/channels/{id}/token/refresh", "summary": "Refresh LiveKit join token"},
 				{"method": "GET", "path": "/api/v1/presence", "summary": "List active participants"},
 				{"method": "GET", "path": "/api/v1/events", "summary": "Real-time channel and presence SSE stream"},
 				{"method": "POST", "path": "/api/v1/webhooks/livekit", "summary": "Verify and ingest LiveKit webhooks"},

@@ -85,6 +85,14 @@ const (
 	// DefaultPresenceReconcileInterval is the default interval for periodic LiveKit
 	// room-to-presence reconciliation. Set to 0 to disable periodic reconciliation.
 	DefaultPresenceReconcileInterval = 30 * time.Second
+	// IdentityConflictPolicyAllowSFUDefault preserves LiveKit SFU's default duplicate-identity behavior.
+	IdentityConflictPolicyAllowSFUDefault = "allow_sfu_default"
+	// IdentityConflictPolicyReject rejects duplicate active identities in the same room with 409 identity_in_use.
+	IdentityConflictPolicyReject = "reject"
+	// IdentityConflictPolicyTakeover disconnects the existing active participant before minting a new join token.
+	IdentityConflictPolicyTakeover = "takeover"
+	// DefaultIdentityConflictPolicy is the default duplicate-identity conflict policy.
+	DefaultIdentityConflictPolicy = IdentityConflictPolicyAllowSFUDefault
 )
 
 // Config holds runtime configuration for mumbo-server.
@@ -131,7 +139,31 @@ type Config struct {
 	PublicStatsEnabled            bool
 	StatusRateLimitPerMin         int
 	PresenceReconcileInterval     time.Duration
+	IdentityConflictPolicy        string
 	sources                       map[string]string
+}
+
+// IsValidIdentityConflictPolicy reports whether raw is a supported
+// MUMBO_IDENTITY_CONFLICT_POLICY value.
+func IsValidIdentityConflictPolicy(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case IdentityConflictPolicyAllowSFUDefault,
+		IdentityConflictPolicyReject,
+		IdentityConflictPolicyTakeover:
+		return true
+	default:
+		return false
+	}
+}
+
+// EffectiveIdentityConflictPolicy returns the normalized duplicate-identity
+// conflict policy, falling back to DefaultIdentityConflictPolicy when unset.
+func (c Config) EffectiveIdentityConflictPolicy() string {
+	normalized := strings.ToLower(strings.TrimSpace(c.IdentityConflictPolicy))
+	if normalized == "" {
+		return DefaultIdentityConflictPolicy
+	}
+	return normalized
 }
 
 // FieldSource returns the configuration origin ("default", "env", or "file")
@@ -240,8 +272,10 @@ func LoadFromEnv() (Config, error) {
 		PublicStatsEnabled:            DefaultPublicStatsEnabled,
 		StatusRateLimitPerMin:         DefaultStatusRateLimitPerMin,
 		PresenceReconcileInterval:     DefaultPresenceReconcileInterval,
+		IdentityConflictPolicy:        DefaultIdentityConflictPolicy,
 		sources:                       sources,
 	}
+	sources["MUMBO_IDENTITY_CONFLICT_POLICY"] = "default"
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_MCP_ENABLED")); raw != "" {
 		enabled, err := strconv.ParseBool(raw)
@@ -436,6 +470,21 @@ func LoadFromEnv() (Config, error) {
 		sources["MUMBO_PRESENCE_RECONCILE_INTERVAL"] = "env"
 	}
 
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_IDENTITY_CONFLICT_POLICY")); raw != "" {
+		normalized := strings.ToLower(raw)
+		if !IsValidIdentityConflictPolicy(normalized) {
+			return Config{}, fmt.Errorf(
+				"invalid MUMBO_IDENTITY_CONFLICT_POLICY %q: must be one of %q, %q, %q",
+				raw,
+				IdentityConflictPolicyAllowSFUDefault,
+				IdentityConflictPolicyReject,
+				IdentityConflictPolicyTakeover,
+			)
+		}
+		cfg.IdentityConflictPolicy = normalized
+		sources["MUMBO_IDENTITY_CONFLICT_POLICY"] = "env"
+	}
+
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -508,6 +557,15 @@ func (c Config) Validate() error {
 	}
 	if c.PresenceReconcileInterval < 0 {
 		return errors.New("MUMBO_PRESENCE_RECONCILE_INTERVAL must be non-negative")
+	}
+	if strings.TrimSpace(c.IdentityConflictPolicy) != "" && !IsValidIdentityConflictPolicy(c.IdentityConflictPolicy) {
+		return fmt.Errorf(
+			"invalid MUMBO_IDENTITY_CONFLICT_POLICY %q: must be one of %q, %q, %q",
+			c.IdentityConflictPolicy,
+			IdentityConflictPolicyAllowSFUDefault,
+			IdentityConflictPolicyReject,
+			IdentityConflictPolicyTakeover,
+		)
 	}
 	return nil
 }
