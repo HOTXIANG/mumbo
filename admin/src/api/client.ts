@@ -7,13 +7,20 @@ import type {
   EventStreamSubscription,
 } from "../features/events/sse.ts";
 import type {
+  AdminAgentDispatchListResponse,
   AdminAllowlistEntryResponse,
   AdminAllowlistState,
   AdminBan,
   AdminBanListResponse,
   AdminConfigResponse,
+  AdminCreateAgentDispatchRequest,
   AdminCreateBanRequest,
+  AdminCreateIngressRequest,
   AdminDeafenRequest,
+  AdminDeleteAgentDispatchResponse,
+  AdminEgressActionResponse,
+  AdminEgressListResponse,
+  AdminIngressListResponse,
   AdminKickRequest,
   AdminModerationResponse,
   AdminMoveRequest,
@@ -24,14 +31,17 @@ import type {
   AdminRoomsResponse,
   AdminSessionResponse,
   AdminSetAllowlistModeRequest,
+  AdminStartEgressRequest,
   AdminUpdateBanRequest,
   AdminUpsertAllowlistEntryRequest,
+  AgentDispatchSnapshot,
   AuditPageResponse,
   AuditQueryParams,
   AuthState,
   Channel,
   ChannelListResponse,
   ErrorResponse,
+  IngressSnapshot,
   MCPDiagnosticsResponse,
   ReadinessResponse,
   UpdateChannelRequest,
@@ -113,6 +123,21 @@ export interface OpsAPIClient {
     identity: string,
     req: AdminMoveRequest,
   ): Promise<AdminModerationResponse>;
+  listEgress(options?: { roomName?: string; active?: boolean }): Promise<AdminEgressListResponse>;
+  startEgress(roomName: string, req: AdminStartEgressRequest): Promise<AdminEgressActionResponse>;
+  stopEgress(egressId: string): Promise<AdminEgressActionResponse>;
+  listIngress(options?: { roomName?: string }): Promise<AdminIngressListResponse>;
+  createIngress(req: AdminCreateIngressRequest): Promise<IngressSnapshot>;
+  deleteIngress(ingressId: string): Promise<IngressSnapshot>;
+  listAgentDispatches(channelId: string): Promise<AdminAgentDispatchListResponse>;
+  createAgentDispatch(
+    channelId: string,
+    req: AdminCreateAgentDispatchRequest,
+  ): Promise<AgentDispatchSnapshot>;
+  deleteAgentDispatch(
+    channelId: string,
+    dispatchId: string,
+  ): Promise<AdminDeleteAgentDispatchResponse>;
   setBearerToken(token: string | null): void;
   setCsrfToken(token: string | null): void;
   getAuthState(): AuthState;
@@ -434,6 +459,80 @@ export class HttpOpsAPIClient implements OpsAPIClient {
       "POST",
       `/api/v1/admin/rooms/${room}/participants/${user}/move`,
       { body: req },
+    );
+  }
+
+  listEgress(options: { roomName?: string; active?: boolean } = {}): Promise<AdminEgressListResponse> {
+    const query = new URLSearchParams();
+    if (options.roomName?.trim()) {
+      query.set("room_name", options.roomName.trim());
+    }
+    if (options.active !== undefined) {
+      query.set("active", options.active ? "true" : "false");
+    }
+    return this.#request<AdminEgressListResponse>("GET", "/api/v1/admin/egress", { query });
+  }
+
+  startEgress(roomName: string, req: AdminStartEgressRequest): Promise<AdminEgressActionResponse> {
+    const room = encodeSegment(roomName, "roomName");
+    return this.#request<AdminEgressActionResponse>(
+      "POST",
+      `/api/v1/admin/rooms/${room}/egress/start`,
+      { body: req },
+    );
+  }
+
+  stopEgress(egressId: string): Promise<AdminEgressActionResponse> {
+    const id = encodeSegment(egressId, "egressId");
+    return this.#request<AdminEgressActionResponse>("POST", `/api/v1/admin/egress/${id}/stop`);
+  }
+
+  listIngress(options: { roomName?: string } = {}): Promise<AdminIngressListResponse> {
+    const query = new URLSearchParams();
+    if (options.roomName?.trim()) {
+      query.set("room_name", options.roomName.trim());
+    }
+    return this.#request<AdminIngressListResponse>("GET", "/api/v1/admin/ingress", { query });
+  }
+
+  createIngress(req: AdminCreateIngressRequest): Promise<IngressSnapshot> {
+    return this.#request<IngressSnapshot>("POST", "/api/v1/admin/ingress", { body: req });
+  }
+
+  deleteIngress(ingressId: string): Promise<IngressSnapshot> {
+    const id = encodeSegment(ingressId, "ingressId");
+    return this.#request<IngressSnapshot>("DELETE", `/api/v1/admin/ingress/${id}`);
+  }
+
+  listAgentDispatches(channelId: string): Promise<AdminAgentDispatchListResponse> {
+    const id = encodeSegment(channelId, "channelId");
+    return this.#request<AdminAgentDispatchListResponse>(
+      "GET",
+      `/api/v1/admin/channels/${id}/agents`,
+    );
+  }
+
+  createAgentDispatch(
+    channelId: string,
+    req: AdminCreateAgentDispatchRequest,
+  ): Promise<AgentDispatchSnapshot> {
+    const id = encodeSegment(channelId, "channelId");
+    return this.#request<AgentDispatchSnapshot>(
+      "POST",
+      `/api/v1/admin/channels/${id}/agents`,
+      { body: req },
+    );
+  }
+
+  deleteAgentDispatch(
+    channelId: string,
+    dispatchId: string,
+  ): Promise<AdminDeleteAgentDispatchResponse> {
+    const id = encodeSegment(channelId, "channelId");
+    const disp = encodeSegment(dispatchId, "dispatchId");
+    return this.#request<AdminDeleteAgentDispatchResponse>(
+      "DELETE",
+      `/api/v1/admin/channels/${id}/agents/${disp}`,
     );
   }
 
