@@ -1109,6 +1109,8 @@ mod tests {
                 channel_id: "lounge".to_string(),
                 room_name: "mumbo-lounge".to_string(),
                 is_muted: true,
+                server_muted: false,
+                server_deafened: false,
                 joined_at: "2026-12-24T00:01:00Z".to_string(),
             }],
         }));
