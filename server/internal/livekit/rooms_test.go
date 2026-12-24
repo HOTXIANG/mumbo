@@ -256,3 +256,58 @@ func TestTwirpRoomManagerLifecycleAndAuth(t *testing.T) {
 		t.Fatalf("expected empty participants, got %+v", empty)
 	}
 }
+
+func TestComputeRetryDelayCapAndJitter(t *testing.T) {
+	mgr, err := NewTwirpRoomManager(
+		"ws://127.0.0.1:7880",
+		"devkey",
+		"super-secret-dev-key-at-least-32-bytes",
+		WithRetryBaseDelay(100*time.Millisecond),
+		WithRetryMaxDelay(350*time.Millisecond),
+		WithJitterSource(func() float64 { return 1.0 }),
+	)
+	if err != nil {
+		t.Fatalf("NewTwirpRoomManager: %v", err)
+	}
+
+	if got := mgr.computeRetryDelay(0); got != 100*time.Millisecond {
+		t.Fatalf("attempt 0: want 100ms, got %v", got)
+	}
+	if got := mgr.computeRetryDelay(1); got != 200*time.Millisecond {
+		t.Fatalf("attempt 1: want 200ms, got %v", got)
+	}
+	if got := mgr.computeRetryDelay(2); got != 350*time.Millisecond {
+		t.Fatalf("attempt 2 (capped): want 350ms, got %v", got)
+	}
+	if got := mgr.computeRetryDelay(100); got != 350*time.Millisecond {
+		t.Fatalf("attempt 100 (overflow-safe cap): want 350ms, got %v", got)
+	}
+
+	mgr.jitterFn = func() float64 { return 0.5 }
+	if got := mgr.computeRetryDelay(1); got != 100*time.Millisecond {
+		t.Fatalf("attempt 1 with 0.5 jitter: want 100ms, got %v", got)
+	}
+
+	mgr.jitterFn = func() float64 { return -0.5 }
+	if got := mgr.computeRetryDelay(1); got != 0 {
+		t.Fatalf("attempt 1 with negative jitter clamped: want 0, got %v", got)
+	}
+}
+
+func TestIsRetryableError(t *testing.T) {
+	if isRetryableError(context.Canceled) {
+		t.Fatal("context.Canceled must not be retryable")
+	}
+	if isRetryableError(context.DeadlineExceeded) {
+		t.Fatal("context.DeadlineExceeded must not be retryable")
+	}
+	if isRetryableError(twirp.NewError(twirp.InvalidArgument, "bad")) {
+		t.Fatal("InvalidArgument must not be retryable")
+	}
+	if !isRetryableError(twirp.NewError(twirp.Unavailable, "down")) {
+		t.Fatal("Unavailable must be retryable")
+	}
+	if !isRetryableError(twirp.NewError(twirp.ResourceExhausted, "busy")) {
+		t.Fatal("ResourceExhausted must be retryable")
+	}
+}

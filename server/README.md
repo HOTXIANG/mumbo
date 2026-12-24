@@ -16,6 +16,10 @@ Contract specification: [`../protocol/openapi.yaml`](../protocol/openapi.yaml).
 | `LIVEKIT_URL` | `ws://localhost:7880` | LiveKit SFU WebSocket URL advertised to clients |
 | `LIVEKIT_API_KEY` | `devkey` | LiveKit API key for signing tokens and verifying webhooks |
 | `LIVEKIT_API_SECRET` | `secret` | LiveKit API secret (use a strong secret in production) |
+| `LIVEKIT_RPC_TIMEOUT` | `5s` | Per-attempt HTTP timeout for LiveKit Twirp RoomService RPC calls |
+| `LIVEKIT_RPC_MAX_ATTEMPTS` | `3` | Maximum attempts for retryable LiveKit Twirp RPC calls |
+| `LIVEKIT_RPC_RETRY_BASE_DELAY` | `100ms` | Initial exponential backoff delay before applying full jitter |
+| `LIVEKIT_RPC_RETRY_MAX_DELAY` | `2s` | Maximum backoff delay cap between LiveKit Twirp RPC retries |
 | `MUMBO_MCP_ENABLED` | `true` | Enable native Streamable HTTP MCP endpoint |
 | `MUMBO_MCP_PATH` | `/mcp` | HTTP path for the MCP endpoint |
 | `MUMBO_MCP_AUTH_TOKEN` | _(empty)_ | Optional `Authorization: Bearer` token protecting `/mcp` |

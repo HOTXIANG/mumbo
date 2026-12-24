@@ -88,7 +88,15 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		return mcpServer.ServeStdio(ctx, os.Stdin, os.Stdout)
 	}
 
-	roomManager, err := livekit.NewTwirpRoomManager(cfg.LiveKitURL, cfg.LiveKitAPIKey, cfg.LiveKitAPISecret)
+	roomManager, err := livekit.NewTwirpRoomManager(
+		cfg.LiveKitURL,
+		cfg.LiveKitAPIKey,
+		cfg.LiveKitAPISecret,
+		livekit.WithHTTPTimeout(cfg.LiveKitRPCTimeout),
+		livekit.WithMaxAttempts(cfg.LiveKitRPCMaxAttempts),
+		livekit.WithRetryBaseDelay(cfg.LiveKitRPCRetryBaseDelay),
+		livekit.WithRetryMaxDelay(cfg.LiveKitRPCRetryMaxDelay),
+	)
 	if err != nil {
 		return err
 	}

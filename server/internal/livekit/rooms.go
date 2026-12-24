@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strings"
@@ -18,9 +19,25 @@ import (
 const (
 	defaultRoomMaxAttempts    = 3
 	defaultRoomRetryBaseDelay = 100 * time.Millisecond
+	defaultRoomRetryMaxDelay  = 2 * time.Second
 	defaultRoomTokenTTL       = time.Minute
 	defaultRoomHTTPTimeout    = 5 * time.Second
 )
+
+func newDefaultHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = defaultRoomHTTPTimeout
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 100
+	transport.MaxIdleConnsPerHost = 20
+	transport.IdleConnTimeout = 90 * time.Second
+	transport.TLSHandshakeTimeout = 5 * time.Second
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+	}
+}
 
 // RoomSnapshot captures minimal live room state from LiveKit.
 type RoomSnapshot struct {
@@ -76,6 +93,34 @@ func WithRetryBaseDelay(delay time.Duration) RoomManagerOption {
 	}
 }
 
+// WithRetryMaxDelay overrides the maximum backoff cap between retries.
+func WithRetryMaxDelay(delay time.Duration) RoomManagerOption {
+	return func(m *TwirpRoomManager) {
+		if delay >= 0 {
+			m.retryMaxDelay = delay
+		}
+	}
+}
+
+// WithHTTPTimeout overrides the default HTTP client timeout for Twirp requests
+// when a custom HTTP client is not supplied.
+func WithHTTPTimeout(timeout time.Duration) RoomManagerOption {
+	return func(m *TwirpRoomManager) {
+		if timeout > 0 {
+			m.httpTimeout = timeout
+		}
+	}
+}
+
+// WithJitterSource overrides the [0,1) random source used for full-jitter backoff.
+func WithJitterSource(fn func() float64) RoomManagerOption {
+	return func(m *TwirpRoomManager) {
+		if fn != nil {
+			m.jitterFn = fn
+		}
+	}
+}
+
 // WithAdminTokenTTL overrides the validity duration of signed Twirp admin JWTs.
 func WithAdminTokenTTL(ttl time.Duration) RoomManagerOption {
 	return func(m *TwirpRoomManager) {
@@ -93,6 +138,9 @@ type TwirpRoomManager struct {
 	tokenTTL       time.Duration
 	maxAttempts    int
 	retryBaseDelay time.Duration
+	retryMaxDelay  time.Duration
+	httpTimeout    time.Duration
+	jitterFn       func() float64
 	httpClient     lkproto.HTTPClient
 	client         lkproto.RoomService
 }
@@ -145,12 +193,17 @@ func NewTwirpRoomManager(livekitURL, apiKey, apiSecret string, opts ...RoomManag
 		tokenTTL:       defaultRoomTokenTTL,
 		maxAttempts:    defaultRoomMaxAttempts,
 		retryBaseDelay: defaultRoomRetryBaseDelay,
-		httpClient:     &http.Client{Timeout: defaultRoomHTTPTimeout},
+		retryMaxDelay:  defaultRoomRetryMaxDelay,
+		httpTimeout:    defaultRoomHTTPTimeout,
+		jitterFn:       rand.Float64,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(m)
 		}
+	}
+	if m.httpClient == nil {
+		m.httpClient = newDefaultHTTPClient(m.httpTimeout)
 	}
 	m.client = lkproto.NewRoomServiceProtobufClient(m.baseURL, m.httpClient)
 	return m, nil
@@ -308,7 +361,7 @@ func (m *TwirpRoomManager) doWithRetry(ctx context.Context, grant *auth.VideoGra
 		if !isRetryableError(err) || attempt == m.maxAttempts-1 {
 			return err
 		}
-		delay := m.retryBaseDelay << attempt
+		delay := m.computeRetryDelay(attempt)
 		if delay <= 0 {
 			continue
 		}
@@ -321,6 +374,31 @@ func (m *TwirpRoomManager) doWithRetry(ctx context.Context, grant *auth.VideoGra
 		}
 	}
 	return lastErr
+}
+
+func (m *TwirpRoomManager) computeRetryDelay(attempt int) time.Duration {
+	if m.retryBaseDelay <= 0 || attempt < 0 {
+		return 0
+	}
+	var capDelay time.Duration
+	if attempt >= 62 || m.retryBaseDelay > time.Duration(math.MaxInt64>>attempt) {
+		capDelay = time.Duration(math.MaxInt64)
+	} else {
+		capDelay = m.retryBaseDelay << attempt
+	}
+	if m.retryMaxDelay > 0 && capDelay > m.retryMaxDelay {
+		capDelay = m.retryMaxDelay
+	}
+	if m.jitterFn == nil {
+		return capDelay
+	}
+	sample := m.jitterFn()
+	if sample < 0 {
+		sample = 0
+	} else if sample > 1 {
+		sample = 1
+	}
+	return time.Duration(float64(capDelay) * sample)
 }
 
 func (m *TwirpRoomManager) withAuthHeader(ctx context.Context, grant *auth.VideoGrant) (context.Context, error) {
