@@ -21,10 +21,12 @@ public sealed partial class Win32HotKeyService : IDisposable
 
     private readonly object _sync = new();
     private nint _hwnd;
+    private WeakReference<Win32HotKeyService>? _selfRef;
     private uint _virtualKey;
     private bool _isRegistered;
     private bool _isSubclassed;
     private bool _isHotKeyDown;
+    private long _pressGeneration;
     private Timer? _releasePollTimer;
 
     public event EventHandler? HotKeyPressed;
@@ -96,70 +98,98 @@ public sealed partial class Win32HotKeyService : IDisposable
 
         Unregister();
 
-        ActiveInstances[hwnd] = new WeakReference<Win32HotKeyService>(this);
-        if (!SetWindowSubclass(hwnd, &SubclassCallback, SubclassId, 0))
-        {
-            ActiveInstances.TryRemove(hwnd, out _);
-            return false;
-        }
-
-        if (!RegisterHotKey(hwnd, DefaultHotKeyId, config.Modifiers, config.VirtualKey))
-        {
-            RemoveWindowSubclass(hwnd, &SubclassCallback, SubclassId);
-            ActiveInstances.TryRemove(hwnd, out _);
-            return false;
-        }
-
+        var selfRef = new WeakReference<Win32HotKeyService>(this);
+        bool registered = false;
         lock (_sync)
         {
-            _hwnd = hwnd;
-            _virtualKey = config.VirtualKey;
-            _isSubclassed = true;
-            _isRegistered = true;
+            if (!TryClaimHwnd(hwnd, selfRef))
+            {
+                return false;
+            }
+
+            bool subclassed = false;
+            try
+            {
+                subclassed = SetWindowSubclass(hwnd, &SubclassCallback, SubclassId, 0);
+                if (!subclassed)
+                {
+                    return false;
+                }
+
+                if (!RegisterHotKey(hwnd, DefaultHotKeyId, config.Modifiers, config.VirtualKey))
+                {
+                    return false;
+                }
+
+                _hwnd = hwnd;
+                _selfRef = selfRef;
+                _virtualKey = config.VirtualKey;
+                _isSubclassed = true;
+                _isRegistered = true;
+                registered = true;
+            }
+            finally
+            {
+                if (!registered)
+                {
+                    if (subclassed)
+                    {
+                        RemoveWindowSubclass(hwnd, &SubclassCallback, SubclassId);
+                    }
+
+                    ActiveInstances.TryRemove(
+                        new KeyValuePair<nint, WeakReference<Win32HotKeyService>>(hwnd, selfRef));
+                }
+            }
         }
 
-        return true;
+        return registered;
     }
 
     public unsafe void Unregister()
     {
-        nint hwnd;
-        bool wasRegistered;
-        bool wasSubclassed;
         bool wasDown;
         Timer? timer;
 
         lock (_sync)
         {
-            hwnd = _hwnd;
-            wasRegistered = _isRegistered;
-            wasSubclassed = _isSubclassed;
+            nint hwnd = _hwnd;
+            WeakReference<Win32HotKeyService>? selfRef = _selfRef;
+            bool wasRegistered = _isRegistered;
+            bool wasSubclassed = _isSubclassed;
             wasDown = _isHotKeyDown;
             timer = _releasePollTimer;
 
             _hwnd = nint.Zero;
+            _selfRef = null;
             _virtualKey = 0;
             _isRegistered = false;
             _isSubclassed = false;
             _isHotKeyDown = false;
+            _pressGeneration++;
             _releasePollTimer = null;
+
+            if (hwnd != nint.Zero)
+            {
+                if (wasSubclassed)
+                {
+                    RemoveWindowSubclass(hwnd, &SubclassCallback, SubclassId);
+                }
+
+                if (wasRegistered)
+                {
+                    UnregisterHotKey(hwnd, DefaultHotKeyId);
+                }
+
+                if (selfRef is not null)
+                {
+                    ActiveInstances.TryRemove(
+                        new KeyValuePair<nint, WeakReference<Win32HotKeyService>>(hwnd, selfRef));
+                }
+            }
         }
 
         timer?.Dispose();
-
-        if (hwnd != nint.Zero)
-        {
-            ActiveInstances.TryRemove(hwnd, out _);
-            if (wasSubclassed)
-            {
-                RemoveWindowSubclass(hwnd, &SubclassCallback, SubclassId);
-            }
-
-            if (wasRegistered)
-            {
-                UnregisterHotKey(hwnd, DefaultHotKeyId);
-            }
-        }
 
         if (wasDown)
         {
@@ -168,6 +198,31 @@ public sealed partial class Win32HotKeyService : IDisposable
     }
 
     public void Dispose() => Unregister();
+
+    private static bool TryClaimHwnd(nint hwnd, WeakReference<Win32HotKeyService> selfRef)
+    {
+        while (true)
+        {
+            if (ActiveInstances.TryAdd(hwnd, selfRef))
+            {
+                return true;
+            }
+
+            if (!ActiveInstances.TryGetValue(hwnd, out WeakReference<Win32HotKeyService>? existing))
+            {
+                continue;
+            }
+
+            if (existing.TryGetTarget(out _))
+            {
+                return false;
+            }
+
+            // Reclaim stale entry left behind by a garbage-collected instance.
+            ActiveInstances.TryRemove(
+                new KeyValuePair<nint, WeakReference<Win32HotKeyService>>(hwnd, existing));
+        }
+    }
 
     private void OnWmHotKey()
     {
@@ -180,8 +235,9 @@ public sealed partial class Win32HotKeyService : IDisposable
             }
 
             _isHotKeyDown = true;
+            long generation = ++_pressGeneration;
             oldTimer = _releasePollTimer;
-            _releasePollTimer = new Timer(PollKeyRelease, null, PollInterval, PollInterval);
+            _releasePollTimer = new Timer(PollKeyRelease, generation, PollInterval, PollInterval);
         }
 
         oldTimer?.Dispose();
@@ -190,10 +246,15 @@ public sealed partial class Win32HotKeyService : IDisposable
 
     private void PollKeyRelease(object? state)
     {
+        if (state is not long generation)
+        {
+            return;
+        }
+
         uint virtualKey;
         lock (_sync)
         {
-            if (!_isHotKeyDown || _virtualKey == 0)
+            if (generation != _pressGeneration || !_isHotKeyDown || _virtualKey == 0)
             {
                 return;
             }
@@ -209,12 +270,13 @@ public sealed partial class Win32HotKeyService : IDisposable
         Timer? timer;
         lock (_sync)
         {
-            if (!_isHotKeyDown)
+            if (generation != _pressGeneration || !_isHotKeyDown)
             {
                 return;
             }
 
             _isHotKeyDown = false;
+            _pressGeneration++;
             timer = _releasePollTimer;
             _releasePollTimer = null;
         }
@@ -224,7 +286,7 @@ public sealed partial class Win32HotKeyService : IDisposable
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
-    private static nint SubclassCallback(
+    private static unsafe nint SubclassCallback(
         nint hWnd,
         uint uMsg,
         nuint wParam,
@@ -247,10 +309,22 @@ public sealed partial class Win32HotKeyService : IDisposable
 
             if (uMsg == WmNcDestroy)
             {
-                if (ActiveInstances.TryGetValue(hWnd, out WeakReference<Win32HotKeyService>? weakRef)
-                    && weakRef.TryGetTarget(out Win32HotKeyService? service))
+                if (ActiveInstances.TryGetValue(hWnd, out WeakReference<Win32HotKeyService>? weakRef))
                 {
-                    service.Unregister();
+                    if (weakRef.TryGetTarget(out Win32HotKeyService? service))
+                    {
+                        service.Unregister();
+                    }
+                    else
+                    {
+                        ActiveInstances.TryRemove(
+                            new KeyValuePair<nint, WeakReference<Win32HotKeyService>>(hWnd, weakRef));
+                        RemoveWindowSubclass(hWnd, &SubclassCallback, SubclassId);
+                    }
+                }
+                else
+                {
+                    RemoveWindowSubclass(hWnd, &SubclassCallback, SubclassId);
                 }
             }
         }

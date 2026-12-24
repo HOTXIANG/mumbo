@@ -102,7 +102,7 @@ public sealed partial class MainWindow : Window
 
     private void OnHotKeyPressed(object? sender, EventArgs e)
     {
-        DispatcherQueue.TryEnqueue(async () =>
+        DispatcherQueue?.TryEnqueue(async () =>
         {
             if (_isClosed || _session.TransmitMode != TransmitMode.PushToTalk)
             {
@@ -116,7 +116,7 @@ public sealed partial class MainWindow : Window
 
     private void OnHotKeyReleased(object? sender, EventArgs e)
     {
-        DispatcherQueue.TryEnqueue(async () =>
+        DispatcherQueue?.TryEnqueue(async () =>
         {
             if (_isClosed || !_isHotKeyPttActive)
             {
@@ -387,6 +387,11 @@ public sealed partial class MainWindow : Window
 
     private async void PttButton_PointerPressed(object sender, PointerRoutedEventArgs e)
     {
+        if (_isClosed || _session.TransmitMode != TransmitMode.PushToTalk)
+        {
+            return;
+        }
+
         _isPttButtonPressed = true;
         await _session.SetPushToTalkActiveAsync(true);
     }
@@ -409,7 +414,10 @@ public sealed partial class MainWindow : Window
         }
 
         _isPttButtonPressed = false;
-        await _session.SetPushToTalkActiveAsync(false);
+        if (_session.TransmitMode == TransmitMode.PushToTalk)
+        {
+            await _session.SetPushToTalkActiveAsync(false);
+        }
     }
 
     private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)

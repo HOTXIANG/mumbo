@@ -344,7 +344,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
             else
             {
-                if (_transmitMode == TransmitMode.PushToTalk && _transport.IsTransmitting)
+                if (_transport.IsTransmitting)
                 {
                     await TrySetTransmittingAsync(false, cancellationToken).ConfigureAwait(false);
                 }

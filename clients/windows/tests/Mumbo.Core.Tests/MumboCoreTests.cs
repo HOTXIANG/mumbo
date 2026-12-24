@@ -589,15 +589,17 @@ public sealed class MumboCoreTests
         Assert.False(session.IsTransmitting);
         Assert.Empty(transport.TransmitCalls);
 
-        // Undeafen (remains muted) -> rejoin still keeps transmitting off.
+        // Undeafen (remains muted) -> rejoin still keeps transmitting off even if transport reports transmitting.
         await session.ToggleDeafenAsync();
         Assert.False(session.IsDeafened);
         Assert.True(session.IsMuted);
         await session.LeaveChannelAsync();
         transport.TransmitCalls.Clear();
+        transport.ForceTransmittingOnConnect = true;
         await session.JoinChannelAsync("general");
         Assert.False(session.IsTransmitting);
-        Assert.Empty(transport.TransmitCalls);
+        Assert.Equal([false], transport.TransmitCalls);
+        transport.ForceTransmittingOnConnect = false;
     }
 
     [Fact]
@@ -802,6 +804,7 @@ public sealed class MumboCoreTests
     private sealed class RecordingVoiceTransport : IVoiceTransport
     {
         private readonly MockVoiceTransport _inner = new();
+        private bool _forceTransmittingActive;
 
         public RecordingVoiceTransport()
         {
@@ -824,7 +827,7 @@ public sealed class MumboCoreTests
 
         public bool IsDeafened => _inner.IsDeafened;
 
-        public bool IsTransmitting => _inner.IsTransmitting;
+        public bool IsTransmitting => _forceTransmittingActive || _inner.IsTransmitting;
 
         public IReadOnlyList<ParticipantState> Participants => _inner.Participants;
 
@@ -833,14 +836,18 @@ public sealed class MumboCoreTests
         public async Task ConnectAsync(JoinTokenResponse token, CancellationToken cancellationToken = default)
         {
             await _inner.ConnectAsync(token, cancellationToken);
+            _forceTransmittingActive = ForceTransmittingOnConnect;
             if (ForceTransmittingOnConnect)
             {
                 await _inner.SetTransmittingAsync(true, cancellationToken);
             }
         }
 
-        public Task DisconnectAsync(CancellationToken cancellationToken = default) =>
-            _inner.DisconnectAsync(cancellationToken);
+        public Task DisconnectAsync(CancellationToken cancellationToken = default)
+        {
+            _forceTransmittingActive = false;
+            return _inner.DisconnectAsync(cancellationToken);
+        }
 
         public Task SetMutedAsync(bool muted, CancellationToken cancellationToken = default) =>
             _inner.SetMutedAsync(muted, cancellationToken);
@@ -854,6 +861,11 @@ public sealed class MumboCoreTests
             if (transmitting && TransmitException is not null)
             {
                 return Task.FromException(TransmitException);
+            }
+
+            if (!transmitting)
+            {
+                _forceTransmittingActive = false;
             }
 
             return _inner.SetTransmittingAsync(transmitting, cancellationToken);
