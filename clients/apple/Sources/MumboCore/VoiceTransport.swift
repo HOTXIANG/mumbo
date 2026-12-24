@@ -22,8 +22,10 @@ public protocol VoiceTransport: AnyObject {
     var selectedInputDeviceID: String? { get }
     var selectedOutputDeviceID: String? { get }
     var rackMeterSnapshot: MumboAudioRackMeterSnapshot { get }
+    var connectionOptions: VoiceConnectionOptions { get set }
     var onStateChange: (() -> Void)? { get set }
     var onChatMessageReceived: ((MumboChatMessage) -> Void)? { get set }
+    var onChannelSwitchRequested: ((ChannelSwitchCommand) -> Void)? { get set }
 
     func connect(using joinToken: JoinTokenResponse) async throws
     func disconnect() async
@@ -68,13 +70,18 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var selectedInputDeviceID: String? = "default-in"
     public private(set) var selectedOutputDeviceID: String? = "default-out"
     public var rackMeterSnapshot: MumboAudioRackMeterSnapshot = .empty
+    public var connectionOptions: VoiceConnectionOptions = .default
     public var mockConnectionStats: MumboConnectionStats?
     public var onStateChange: (() -> Void)?
     public var onChatMessageReceived: ((MumboChatMessage) -> Void)?
+    public var onChannelSwitchRequested: ((ChannelSwitchCommand) -> Void)?
 
     public private(set) var lastJoinToken: JoinTokenResponse?
     public private(set) var connectCallCount: Int = 0
     public private(set) var disconnectCallCount: Int = 0
+    public private(set) var connectionGeneration: UInt64 = 0
+    public private(set) var lastSwitchAck: ChannelSwitchAck?
+    public private(set) var switchValidator = ChannelSwitchValidator()
     public private(set) var participantVolumes: [String: Double] = [:]
     public private(set) var locallyMutedParticipantIDs: Set<String> = []
     public private(set) var participantVolumesAtLastConnect: [String: Double] = [:]
@@ -86,6 +93,7 @@ public final class MockVoiceTransport: VoiceTransport {
     }
 
     public func connect(using joinToken: JoinTokenResponse) async throws {
+        connectionGeneration &+= 1
         connectCallCount += 1
         participantVolumesAtLastConnect = participantVolumes
         locallyMutedParticipantIDsAtLastConnect = locallyMutedParticipantIDs
@@ -95,12 +103,77 @@ public final class MockVoiceTransport: VoiceTransport {
     }
 
     public func disconnect() async {
+        connectionGeneration &+= 1
         disconnectCallCount += 1
         lastJoinToken = nil
         localAudioLevel = 0.0
         participantVolumes.removeAll()
         locallyMutedParticipantIDs.removeAll()
         connectionState = .disconnected
+    }
+
+    /// Simulates a stale disconnect callback from a prior room generation.
+    /// Returns `false` when ignored due to generation mismatch.
+    @discardableResult
+    public func simulateDisconnect(forGeneration generation: UInt64) -> Bool {
+        guard generation == connectionGeneration else {
+            return false
+        }
+        lastJoinToken = nil
+        localAudioLevel = 0.0
+        connectionState = .disconnected
+        return true
+    }
+
+    /// Validates and executes an incoming `mumbo.channel.switch` RPC command offline.
+    @discardableResult
+    public func simulateIncomingChannelSwitchRPC(
+        payload: String,
+        callerIdentity: String,
+        rpcRequestID: String,
+        now: Date = Date()
+    ) async -> ChannelSwitchAck {
+        guard case let .connected(activeRoomName) = connectionState else {
+            let ack = ChannelSwitchAck.rejected(requestID: rpcRequestID, error: .sourceRoomMismatch)
+            lastSwitchAck = ack
+            return ack
+        }
+        let localID = lastJoinToken?.identity
+        let remoteIDs = Set(participants.filter { !$0.isSelf }.map(\.id))
+        do {
+            let command = try switchValidator.validate(
+                payload: payload,
+                callerIdentity: callerIdentity,
+                rpcRequestID: rpcRequestID,
+                activeRoomName: activeRoomName,
+                activeServerURL: lastJoinToken?.url,
+                localIdentity: localID,
+                remoteParticipantIdentities: remoteIDs,
+                now: now
+            )
+            onChannelSwitchRequested?(command)
+            let join = command.asJoinTokenResponse(
+                identity: localID ?? "local",
+                displayName: lastJoinToken?.displayName ?? localID ?? "local"
+            )
+            try await connect(using: join)
+            let ack = ChannelSwitchAck.accepted(for: command)
+            lastSwitchAck = ack
+            return ack
+        } catch let err as ChannelSwitchValidationError {
+            let ack = ChannelSwitchAck.rejected(requestID: rpcRequestID, error: err)
+            lastSwitchAck = ack
+            return ack
+        } catch {
+            let ack = ChannelSwitchAck(
+                accepted: false,
+                requestID: rpcRequestID,
+                errorCode: "switch_failed",
+                message: "Channel switch failed"
+            )
+            lastSwitchAck = ack
+            return ack
+        }
     }
 
     public func setMuted(_ muted: Bool) async throws {

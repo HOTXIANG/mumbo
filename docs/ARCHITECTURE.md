@@ -93,7 +93,32 @@ See [`architecture/neomumble-ui-migration.md`](architecture/neomumble-ui-migrati
 
 ---
 
-## 7. AI-Native MCP Architecture
+## 7. OSS LiveKit Compatibility: Fast Channel Switch & Cross-Channel Boundary
+
+In OSS `livekit-server` `v1.14.1` (`pkg/service/roommanager.go:949-955`), both `RoomService.MoveParticipant` and `RoomService.ForwardParticipant` are **Cloud-only stubs** that return `errors.New("not implemented")`. Mumbo never assumes those RPCs exist in self-hosted deployments and does not fork `HOTXIANG/livekit` to reimplement them.
+
+### Forced Move & Fast Channel Switch (`sfu_move` vs `rpc_switch`)
+
+- `POST /api/v1/admin/rooms/{roomName}/participants/{identity}/move` attempts `RoomService.MoveParticipant` first (`move_mode: "sfu_move"`).
+- When the SFU returns Twirp `Unimplemented` or OSS's `"not implemented"` stub error, the control plane falls back to **`RoomService.PerformRpc`** (fully implemented in OSS `v1.14.1`) with method **`mumbo.channel.switch`** (`move_mode: "rpc_switch"`).
+- The payload carries a freshly minted, **short-lived target-room JWT (TTL ≤ 60s)** without privileged flags (`hidden`, `agent`, `recorder`). Raw JWTs are strictly redacted from logs, event buffers, error messages, and MCP responses; only `request_id`, `target_channel_id`, and `destination_room` are audited.
+- On the client (`LiveKitVoiceTransport` / `MumboCore`), the handler verifies:
+  1. Server-originated RPC caller (`callerIdentity` matches LiveKit OSS's `requestId` or is empty; rejects local and remote participant identities).
+  2. Active `source_room` match, WebSocket scheme/origin match, `expires_at - issued_at <= 60s`, expiry window, and bounded `request_id` replay deduplication.
+  3. **Generation isolation**: switching increments `connectionGeneration` and rejects stale room callbacks (`sourceRoom === room`) so disconnecting the old room never clobbers the new room's state, while preserving mute/deafen state and avoiding mic activation when muted/deafened.
+  4. Configurable **`singlePeerConnection`** (`RoomOptions.singlePeerConnection`, default `true`) for low-latency reconnects on LiveKit OSS `>= 1.9.2`.
+- Presence reconciliation for `rpc_switch` is driven by LiveKit webhooks (`participant_left` / `participant_joined`) after the client switches rooms.
+
+### Cross-Channel Listening, Whisper & Channel Links (Boundary for #23)
+
+Because `ForwardParticipant` is Cloud-only in OSS `v1.14.1`, future cross-channel listening, whisper, and channel-link features (`#23`) must **not** depend on `ForwardParticipant`. Instead, they will be built on OSS-compatible mechanisms:
+
+- **Client-assisted multi-`Room` connections**: subscribing to secondary linked/whisper rooms via additional LiveKit `Room` instances using scoped, read-only or targeted-publish join tokens minted by `server/`.
+- **Control-plane orchestration**: ACL validation, whisper target resolution, and per-room token lifecycle managed inside `server/`, keeping `HOTXIANG/livekit` close to upstream.
+
+---
+
+## 8. AI-Native MCP Architecture
 
 Both the control plane (`server/`) and clients expose native **Model Context Protocol (MCP `2025-03-26`)** interfaces specified in [`../protocol/mcp.yaml`](../protocol/mcp.yaml) so AI agents can inspect, control, and debug Mumbo end-to-end:
 

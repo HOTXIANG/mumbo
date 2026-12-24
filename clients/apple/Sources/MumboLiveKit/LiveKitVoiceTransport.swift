@@ -10,6 +10,7 @@ import MumboCore
 public final class LiveKitVoiceTransport: VoiceTransport {
     private static let chatTopic = "mumbo.chat"
     private static let meteringInterval: Duration = .milliseconds(80)
+    public static let channelSwitchRPCMethod = ChannelSwitchCommand.rpcMethod
 
     public private(set) var connectionState: VoiceConnectionState = .disconnected {
         didSet { onStateChange?() }
@@ -22,17 +23,25 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public private(set) var outputDevices: [MumboAudioDevice] = []
     public private(set) var selectedInputDeviceID: String?
     public private(set) var selectedOutputDeviceID: String?
+    public var connectionOptions: VoiceConnectionOptions = .default
     public var rackMeterSnapshot: MumboAudioRackMeterSnapshot {
         LiveKitAudioRackBridge.shared.meterSnapshot()
     }
     public var onStateChange: (() -> Void)?
     public var onChatMessageReceived: ((MumboChatMessage) -> Void)?
+    public var onChannelSwitchRequested: ((ChannelSwitchCommand) -> Void)?
 
     private var room: Room?
     private var delegateProxy: RoomDelegateProxy?
     private var meteringTask: Task<Void, Never>?
+    private var switchTask: Task<Void, Never>?
+    private var connectionGeneration: UInt64 = 0
     private var activeChannelID: String = ""
     private var activeRoomName: String = ""
+    private var activeServerURL: String = ""
+    private var lastIdentity: String = ""
+    private var lastDisplayName: String = ""
+    private var switchValidator = ChannelSwitchValidator()
     private var participantVolumes: [String: Double] = [:]
     private var locallyMutedParticipantIDs: Set<String> = []
     private var volumeGeneration: UInt64 = 0
@@ -41,58 +50,133 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
-    public init() {}
+    public init(connectionOptions: VoiceConnectionOptions = .default) {
+        self.connectionOptions = connectionOptions
+    }
 
     public func connect(using joinToken: JoinTokenResponse) async throws {
-        if room != nil {
-            await disconnect()
+        try await connect(using: joinToken, preserveParticipantAudioSettings: false)
+    }
+
+    private func connect(using joinToken: JoinTokenResponse, preserveParticipantAudioSettings: Bool) async throws {
+        connectionGeneration &+= 1
+        let expectedGeneration = connectionGeneration
+
+        if !preserveParticipantAudioSettings {
+            participantVolumes.removeAll()
+            locallyMutedParticipantIDs.removeAll()
         }
 
-        activeChannelID = joinToken.channelID
-        activeRoomName = joinToken.roomName
-        connectionState = .connecting(roomName: joinToken.roomName)
+        let previousRoom = room
+        let previousProxy = delegateProxy
+        LiveKitAudioRackBridge.shared.detachProcessors()
+        stopMeteringLoop()
+        resetRemoteVolumeQueue()
 
-        let newRoom = Room()
+        let roomOptions = RoomOptions(singlePeerConnection: connectionOptions.singlePeerConnection)
+        let newRoom = Room(roomOptions: roomOptions)
         let proxy = RoomDelegateProxy(owner: self)
         newRoom.add(delegate: proxy)
 
         self.room = newRoom
         self.delegateProxy = proxy
+        self.activeChannelID = joinToken.channelID
+        self.activeRoomName = joinToken.roomName
+        self.activeServerURL = joinToken.url
+        self.lastIdentity = joinToken.identity
+        self.lastDisplayName = joinToken.displayName
+        self.participants = []
+        self.localAudioLevel = 0.0
+        self.connectionState = .connecting(roomName: joinToken.roomName)
+
+        if let previousRoom {
+            if let previousProxy {
+                previousRoom.remove(delegate: previousProxy)
+            }
+            await previousRoom.unregisterRpcMethod(Self.channelSwitchRPCMethod)
+            await previousRoom.disconnect()
+        }
+
+        guard expectedGeneration == connectionGeneration, self.room === newRoom else {
+            newRoom.remove(delegate: proxy)
+            await newRoom.disconnect()
+            return
+        }
 
         startObservingAudioDevices()
         refreshAudioDevices()
 
         do {
+            try await newRoom.registerRpcMethod(Self.channelSwitchRPCMethod) { [weak self, weak sourceRoom = newRoom] data in
+                guard let self else {
+                    return Self.rejectedAckJSON(requestID: data.requestId, errorCode: "transport_released", message: "Transport released")
+                }
+                return await self.handleIncomingChannelSwitchRPC(
+                    payload: data.payload,
+                    callerIdentity: data.callerIdentity.stringValue,
+                    rpcRequestID: data.requestId,
+                    sourceRoom: sourceRoom,
+                    expectedGeneration: expectedGeneration
+                )
+            }
+
             try await newRoom.connect(url: joinToken.url, token: joinToken.token)
+
+            guard expectedGeneration == connectionGeneration, self.room === newRoom else {
+                newRoom.remove(delegate: proxy)
+                await newRoom.unregisterRpcMethod(Self.channelSwitchRPCMethod)
+                await newRoom.disconnect()
+                return
+            }
+
             LiveKitAudioRackBridge.shared.attachProcessors()
             applyAllRemoteAudioPlayoutVolumes(in: newRoom)
 
             let shouldEnableMic = !isMuted && !isDeafened
             try await newRoom.localParticipant.setMicrophone(enabled: shouldEnableMic)
 
+            guard expectedGeneration == connectionGeneration, self.room === newRoom else {
+                LiveKitAudioRackBridge.shared.detachProcessors()
+                newRoom.remove(delegate: proxy)
+                await newRoom.unregisterRpcMethod(Self.channelSwitchRPCMethod)
+                await newRoom.disconnect()
+                return
+            }
+
             connectionState = .connected(roomName: joinToken.roomName)
             refreshAudioDevices()
             startMeteringLoop()
             rebuildParticipants()
         } catch {
+            newRoom.remove(delegate: proxy)
+            await newRoom.unregisterRpcMethod(Self.channelSwitchRPCMethod)
+            await newRoom.disconnect()
+
+            // Generation isolation: never let a stale connection failure overwrite a newer room.
+            guard expectedGeneration == connectionGeneration, self.room === newRoom else {
+                throw error
+            }
+
             LiveKitAudioRackBridge.shared.detachProcessors()
             stopMeteringLoop()
             stopObservingAudioDevices()
             resetRemoteVolumeQueue()
-            newRoom.remove(delegate: proxy)
-            await newRoom.disconnect()
             self.room = nil
             self.delegateProxy = nil
             self.participants = []
             self.localAudioLevel = 0.0
             self.activeChannelID = ""
             self.activeRoomName = ""
+            self.activeServerURL = ""
             connectionState = .failed(error.localizedDescription)
             throw error
         }
     }
 
     public func disconnect() async {
+        connectionGeneration &+= 1
+        switchTask?.cancel()
+        switchTask = nil
         LiveKitAudioRackBridge.shared.detachProcessors()
         stopMeteringLoop()
         stopObservingAudioDevices()
@@ -105,6 +189,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         delegateProxy = nil
         activeChannelID = ""
         activeRoomName = ""
+        activeServerURL = ""
         participants = []
         localAudioLevel = 0.0
         participantVolumes.removeAll()
@@ -114,6 +199,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             if let existingProxy {
                 existingRoom.remove(delegate: existingProxy)
             }
+            await existingRoom.unregisterRpcMethod(Self.channelSwitchRPCMethod)
             await existingRoom.disconnect()
         }
 
@@ -368,14 +454,17 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     // MARK: - Participant & Audio Sync
 
-    fileprivate func handleRoomDidUpdateParticipants() {
+    fileprivate func handleRoomDidUpdateParticipants(sourceRoom: Room?) {
+        guard let room, let sourceRoom, sourceRoom === room else { return }
         rebuildParticipants()
     }
 
     fileprivate func handleRoomDidSubscribeRemoteTrack(
+        sourceRoom: Room?,
         participant: RemoteParticipant,
         publication: RemoteTrackPublication
     ) {
+        guard let room, let sourceRoom, sourceRoom === room else { return }
         if publication.kind == .audio, let audioTrack = publication.track as? RemoteAudioTrack {
             let remoteID = participant.identity?.stringValue ?? ""
             let targetVolume = effectiveVolume(for: remoteID)
@@ -405,18 +494,21 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         onChatMessageReceived?(message)
     }
 
-    fileprivate func handleRoomDidDisconnect(error: LiveKitError?) {
-        guard room != nil else { return }
+    fileprivate func handleRoomDidDisconnect(sourceRoom: Room?, error: LiveKitError?) {
+        // Generation isolation: ignore disconnect callbacks from superseded rooms.
+        guard let room, let sourceRoom, sourceRoom === room else { return }
+        connectionGeneration &+= 1
         LiveKitAudioRackBridge.shared.detachProcessors()
         stopMeteringLoop()
         stopObservingAudioDevices()
         resetRemoteVolumeQueue()
-        room = nil
+        self.room = nil
         delegateProxy = nil
         participants = []
         localAudioLevel = 0.0
         activeChannelID = ""
         activeRoomName = ""
+        activeServerURL = ""
         participantVolumes.removeAll()
         locallyMutedParticipantIDs.removeAll()
 
@@ -425,6 +517,72 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         } else {
             connectionState = .disconnected
         }
+    }
+
+    private func handleIncomingChannelSwitchRPC(
+        payload: String,
+        callerIdentity: String,
+        rpcRequestID: String,
+        sourceRoom: Room?,
+        expectedGeneration: UInt64
+    ) async -> String {
+        guard expectedGeneration == connectionGeneration,
+              let room,
+              let sourceRoom,
+              sourceRoom === room else {
+            return encodeAck(ChannelSwitchAck.rejected(requestID: rpcRequestID, error: .sourceRoomMismatch))
+        }
+
+        let localIdentity = room.localParticipant.identity?.stringValue
+        let remoteIDs = Set(room.remoteParticipants.values.compactMap { $0.identity?.stringValue })
+
+        do {
+            let command = try switchValidator.validate(
+                payload: payload,
+                callerIdentity: callerIdentity,
+                rpcRequestID: rpcRequestID,
+                activeRoomName: activeRoomName,
+                activeServerURL: activeServerURL,
+                localIdentity: localIdentity,
+                remoteParticipantIdentities: remoteIDs
+            )
+            let identity = localIdentity ?? lastIdentity
+            let displayName = (room.localParticipant.name?.isEmpty == false)
+                ? room.localParticipant.name!
+                : (lastDisplayName.isEmpty ? identity : lastDisplayName)
+            let joinToken = command.asJoinTokenResponse(identity: identity, displayName: displayName)
+
+            onChannelSwitchRequested?(command)
+
+            switchTask?.cancel()
+            switchTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                try? await self.connect(using: joinToken, preserveParticipantAudioSettings: true)
+            }
+
+            return encodeAck(ChannelSwitchAck.accepted(for: command))
+        } catch let validationError as ChannelSwitchValidationError {
+            return encodeAck(ChannelSwitchAck.rejected(requestID: rpcRequestID, error: validationError))
+        } catch {
+            return encodeAck(ChannelSwitchAck(accepted: false, requestID: rpcRequestID, errorCode: "invalid_payload", message: "Channel switch rejected"))
+        }
+    }
+
+    private func encodeAck(_ ack: ChannelSwitchAck) -> String {
+        guard let data = try? encoder.encode(ack),
+              let string = String(data: data, encoding: .utf8) else {
+            return #"{"accepted":false,"request_id":""}"#
+        }
+        return string
+    }
+
+    private nonisolated static func rejectedAckJSON(requestID: String, errorCode: String, message: String) -> String {
+        let ack = ChannelSwitchAck(accepted: false, requestID: requestID, errorCode: errorCode, message: message)
+        guard let data = try? JSONEncoder().encode(ack),
+              let string = String(data: data, encoding: .utf8) else {
+            return #"{"accepted":false,"request_id":""}"#
+        }
+        return string
     }
 
     private func rebuildParticipants() {
@@ -566,35 +724,35 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
     }
 
     func room(_ room: Room, participantDidConnect participant: RemoteParticipant) {
-        notifyParticipantsChanged()
+        notifyParticipantsChanged(from: room)
     }
 
     func room(_ room: Room, participantDidDisconnect participant: RemoteParticipant) {
-        notifyParticipantsChanged()
+        notifyParticipantsChanged(from: room)
     }
 
     func room(_ room: Room, didUpdateSpeakingParticipants participants: [Participant]) {
-        notifyParticipantsChanged()
+        notifyParticipantsChanged(from: room)
     }
 
     func room(_ room: Room, participant: Participant, didUpdateName name: String) {
-        notifyParticipantsChanged()
+        notifyParticipantsChanged(from: room)
     }
 
     func room(_ room: Room, participant: LocalParticipant, didPublishTrack publication: LocalTrackPublication) {
-        notifyParticipantsChanged()
+        notifyParticipantsChanged(from: room)
     }
 
     func room(_ room: Room, participant: LocalParticipant, didUnpublishTrack publication: LocalTrackPublication) {
-        notifyParticipantsChanged()
+        notifyParticipantsChanged(from: room)
     }
 
     func room(_ room: Room, participant: RemoteParticipant, didPublishTrack publication: RemoteTrackPublication) {
-        notifyParticipantsChanged()
+        notifyParticipantsChanged(from: room)
     }
 
     func room(_ room: Room, participant: RemoteParticipant, didUnpublishTrack publication: RemoteTrackPublication) {
-        notifyParticipantsChanged()
+        notifyParticipantsChanged(from: room)
     }
 
     func room(
@@ -602,13 +760,13 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
         participant: RemoteParticipant,
         didSubscribeTrack publication: RemoteTrackPublication
     ) {
-        Task { @MainActor [weak self] in
-            self?.owner?.handleRoomDidSubscribeRemoteTrack(participant: participant, publication: publication)
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleRoomDidSubscribeRemoteTrack(sourceRoom: sourceRoom, participant: participant, publication: publication)
         }
     }
 
     func room(_ room: Room, participant: RemoteParticipant, didUnsubscribeTrack publication: RemoteTrackPublication) {
-        notifyParticipantsChanged()
+        notifyParticipantsChanged(from: room)
     }
 
     func room(
@@ -617,7 +775,7 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
         trackPublication: TrackPublication,
         didUpdateIsMuted isMuted: Bool
     ) {
-        notifyParticipantsChanged()
+        notifyParticipantsChanged(from: room)
     }
 
     func room(
@@ -641,14 +799,14 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
     }
 
     func room(_ room: Room, didDisconnectWithError error: LiveKitError?) {
-        Task { @MainActor [weak self] in
-            self?.owner?.handleRoomDidDisconnect(error: error)
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleRoomDidDisconnect(sourceRoom: sourceRoom, error: error)
         }
     }
 
-    private func notifyParticipantsChanged() {
-        Task { @MainActor [weak self] in
-            self?.owner?.handleRoomDidUpdateParticipants()
+    private func notifyParticipantsChanged(from room: Room) {
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleRoomDidUpdateParticipants(sourceRoom: sourceRoom)
         }
     }
 }

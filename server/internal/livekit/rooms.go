@@ -86,6 +86,7 @@ type RoomManager interface {
 	MutePublishedTrack(ctx context.Context, roomName, identity, trackSID string, muted bool) error
 	UpdateParticipant(ctx context.Context, req UpdateParticipantRequest) (*ParticipantSnapshot, error)
 	MoveParticipant(ctx context.Context, roomName, identity, destinationRoom string) error
+	PerformRpc(ctx context.Context, roomName, destinationIdentity, method, payload string, responseTimeoutMs uint32) (string, error)
 	UpdateRoomMetadata(ctx context.Context, roomName, metadata string) (*RoomSnapshot, error)
 	UpdateSubscriptions(ctx context.Context, roomName, identity string, trackSIDs []string, subscribe bool) error
 }
