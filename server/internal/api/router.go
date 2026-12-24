@@ -40,6 +40,7 @@ type Server struct {
 	rooms             livekit.RoomManager
 	egress            livekit.EgressManager
 	ingress           livekit.IngressManager
+	agents            livekit.AgentDispatcher
 	presence          *presence.Tracker
 	eventLog          *events.Log
 	auditStore        audit.Store
@@ -237,6 +238,11 @@ func NewHandlerWithOptions(
 	if s.policy == nil {
 		s.policy = policy.NewMemoryStore()
 	}
+	if s.agents == nil && s.rooms != nil {
+		if ad, ok := s.rooms.(livekit.AgentDispatcher); ok {
+			s.agents = ad
+		}
+	}
 	if s.startedAt.IsZero() {
 		s.startedAt = time.Now().UTC()
 	}
@@ -266,6 +272,9 @@ func NewHandlerWithOptions(
 		}
 		if s.mcpServer == nil {
 			s.mcpServer = mcp.NewMumboServer(cfg, channels, minter, s.eventLog, s.mcpPresence)
+			if s.agents != nil {
+				s.mcpServer.SetAgentDispatcher(s.agents)
+			}
 		}
 		mcpHTTP := s.mcpServer.HTTPHandler(cfg.MCPAuthToken)
 		mux.Handle("POST "+mcpPath, mcpHTTP)

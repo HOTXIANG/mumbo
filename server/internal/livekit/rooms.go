@@ -172,6 +172,7 @@ type TwirpRoomManager struct {
 	client         lkproto.RoomService
 	egressClient   lkproto.Egress
 	ingressClient  lkproto.Ingress
+	agents         lkproto.AgentDispatchService
 }
 
 // NormalizeHTTPBaseURL converts ws:// and wss:// URLs into http:// and https://
@@ -237,6 +238,7 @@ func NewTwirpRoomManager(livekitURL, apiKey, apiSecret string, opts ...RoomManag
 	m.client = lkproto.NewRoomServiceProtobufClient(m.baseURL, m.httpClient)
 	m.egressClient = lkproto.NewEgressProtobufClient(m.baseURL, m.httpClient)
 	m.ingressClient = lkproto.NewIngressProtobufClient(m.baseURL, m.httpClient)
+	m.agents = lkproto.NewAgentDispatchServiceProtobufClient(m.baseURL, m.httpClient)
 	return m, nil
 }
 

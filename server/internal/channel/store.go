@@ -118,6 +118,7 @@ type UpdateRequest struct {
 	Description      *string `json:"description,omitempty"`
 	Position         *int    `json:"position,omitempty"`
 	MaxUsers         *int    `json:"max_users,omitempty"`
+	E2EEEnabled      *bool   `json:"e2ee_enabled,omitempty"`
 	AllowScreenShare *bool   `json:"allow_screen_share,omitempty"`
 	AllowVideo       *bool   `json:"allow_video,omitempty"`
 }
@@ -409,6 +410,11 @@ func (s *Store) Update(id string, req UpdateRequest) (Channel, error) {
 			next.MaxUsers = *req.MaxUsers
 			changed = true
 		}
+	}
+
+	if req.E2EEEnabled != nil && *req.E2EEEnabled != prev.E2EEEnabled {
+		next.E2EEEnabled = *req.E2EEEnabled
+		changed = true
 	}
 
 	if req.AllowScreenShare != nil && *req.AllowScreenShare != prev.AllowScreenShare {
