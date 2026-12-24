@@ -178,6 +178,149 @@ public sealed class MumboCoreTests
         Assert.Equal("Ctrl+Shift+Space", config.DisplayLabel);
     }
 
+    [Fact]
+    public void ProtocolModels_DefaultOptionalE2eeAndMediaAclFields()
+    {
+        const string legacyChannelJson = """
+            {
+              "id": "general",
+              "parent_id": "root",
+              "name": "General",
+              "description": "",
+              "position": 1,
+              "max_users": 0,
+              "room_name": "mumbo-general",
+              "created_at": "2026-12-24T00:00:00Z"
+            }
+            """;
+        Channel? legacyChannel = JsonSerializer.Deserialize<Channel>(legacyChannelJson);
+        Assert.NotNull(legacyChannel);
+        Assert.False(legacyChannel.E2eeEnabled);
+        Assert.Equal("none", legacyChannel.E2eeMode);
+        Assert.False(legacyChannel.AllowScreenShare);
+        Assert.False(legacyChannel.AllowVideo);
+
+        const string legacyCreateJson = """
+            {
+              "parent_id": "root",
+              "name": "Secure"
+            }
+            """;
+        CreateChannelRequest? legacyCreate = JsonSerializer.Deserialize<CreateChannelRequest>(legacyCreateJson);
+        Assert.NotNull(legacyCreate);
+        Assert.False(legacyCreate.E2eeEnabled);
+        Assert.Equal("none", legacyCreate.E2eeMode);
+        Assert.False(legacyCreate.AllowScreenShare);
+        Assert.False(legacyCreate.AllowVideo);
+
+        const string legacyTokenJson = """
+            {
+              "url": "ws://127.0.0.1:7880",
+              "token": "jwt",
+              "channel_id": "general",
+              "room_name": "mumbo-general",
+              "identity": "alice",
+              "display_name": "Alice",
+              "expires_at": "2026-12-25T00:00:00Z"
+            }
+            """;
+        JoinTokenResponse? legacyToken = JsonSerializer.Deserialize<JoinTokenResponse>(legacyTokenJson);
+        Assert.NotNull(legacyToken);
+        Assert.False(legacyToken.E2eeEnabled);
+        Assert.Equal("none", legacyToken.E2eeMode);
+        Assert.False(legacyToken.AllowScreenShare);
+        Assert.False(legacyToken.AllowVideo);
+
+        var updatedChannel = legacyChannel with
+        {
+            E2eeEnabled = true,
+            E2eeMode = "sframe_shared_key",
+            AllowScreenShare = true,
+            AllowVideo = true,
+        };
+        string serialized = JsonSerializer.Serialize(updatedChannel);
+        Assert.Contains("\"e2ee_enabled\":true", serialized);
+        Assert.Contains("\"e2ee_mode\":\"sframe_shared_key\"", serialized);
+        Assert.Contains("\"allow_screen_share\":true", serialized);
+        Assert.Contains("\"allow_video\":true", serialized);
+
+        Channel? roundtripped = JsonSerializer.Deserialize<Channel>(serialized);
+        Assert.NotNull(roundtripped);
+        Assert.True(roundtripped.E2eeEnabled);
+        Assert.Equal("sframe_shared_key", roundtripped.E2eeMode);
+        Assert.True(roundtripped.AllowScreenShare);
+        Assert.True(roundtripped.AllowVideo);
+    }
+
+    [Fact]
+    public void NativeFfi_McpHandleRoundtripsAndIsNullSafe()
+    {
+        Assert.Null(MumboCoreNative.HandleMcpJson(nint.Zero, null));
+        Assert.Null(MumboCoreNative.HandleMcpJson(nint.Zero, "{}"));
+        MumboCoreNative.DestroyMcpHandle(nint.Zero);
+
+        nint handle = MumboCoreNative.CreateMcpHandle("windows");
+        Assert.NotEqual(nint.Zero, handle);
+        try
+        {
+            Assert.Null(MumboCoreNative.HandleMcpJson(handle, null));
+
+            const string notification = """{"jsonrpc":"2.0","method":"notifications/initialized"}""";
+            Assert.Null(MumboCoreNative.HandleMcpJson(handle, notification));
+
+            const string request = """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"client_get_state","arguments":{}}}""";
+            string? response = MumboCoreNative.HandleMcpJson(handle, request);
+            Assert.NotNull(response);
+            Assert.Contains("windows", response);
+        }
+        finally
+        {
+            MumboCoreNative.DestroyMcpHandle(handle);
+        }
+    }
+
+    [Fact]
+    public void ReconnectPolicy_ComputesCappedExponentialBackoffWithFullJitter()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new ReconnectPolicy(TimeSpan.Zero, TimeSpan.FromSeconds(1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new ReconnectPolicy(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(1)));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new ReconnectPolicy(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5), maxAttempts: -1));
+
+        var maxJitter = new ReconnectPolicy(
+            baseDelay: TimeSpan.FromMilliseconds(100),
+            maxDelay: TimeSpan.FromMilliseconds(500),
+            maxAttempts: 4,
+            randomDouble: () => 1.0);
+
+        Assert.Equal(TimeSpan.FromMilliseconds(100), maxJitter.GetDelay(0));
+        Assert.Equal(TimeSpan.FromMilliseconds(200), maxJitter.GetDelay(1));
+        Assert.Equal(TimeSpan.FromMilliseconds(400), maxJitter.GetDelay(2));
+        Assert.Equal(TimeSpan.FromMilliseconds(500), maxJitter.GetDelay(3));
+        Assert.Equal(TimeSpan.FromMilliseconds(500), maxJitter.GetDelay(100));
+        Assert.Throws<ArgumentOutOfRangeException>(() => maxJitter.GetDelay(-1));
+
+        Assert.False(maxJitter.ShouldRetry(-1));
+        Assert.True(maxJitter.ShouldRetry(0));
+        Assert.True(maxJitter.ShouldRetry(3));
+        Assert.False(maxJitter.ShouldRetry(4));
+
+        var halfJitter = new ReconnectPolicy(
+            baseDelay: TimeSpan.FromMilliseconds(200),
+            maxDelay: TimeSpan.FromSeconds(10),
+            randomDouble: () => 0.5);
+        Assert.Equal(TimeSpan.FromMilliseconds(100), halfJitter.GetDelay(0));
+        Assert.Equal(TimeSpan.FromMilliseconds(200), halfJitter.GetDelay(1));
+
+        var zeroJitter = new ReconnectPolicy(
+            baseDelay: TimeSpan.FromMilliseconds(200),
+            maxDelay: TimeSpan.FromSeconds(10),
+            randomDouble: () => 0.0);
+        Assert.Equal(TimeSpan.Zero, zeroJitter.GetDelay(5));
+    }
+
     private static HttpResponseMessage JsonResponse<T>(HttpStatusCode statusCode, T payload) =>
         new(statusCode)
         {

@@ -13,6 +13,7 @@ namespace Mumbo.Core.Interop;
 /// <list type="bullet">
 ///   <item><see cref="mumbo_core_version"/> returns a static UTF-8 pointer and must never be freed.</item>
 ///   <item>All heap-allocated pointers returned by Rust must be released with <see cref="mumbo_core_free_string"/>.</item>
+///   <item>Opaque handles returned by <see cref="mumbo_core_mcp_create"/> must be released with <see cref="mumbo_core_mcp_destroy"/>.</item>
 /// </list>
 /// </remarks>
 public static partial class MumboCoreNative
@@ -35,6 +36,15 @@ public static partial class MumboCoreNative
 
     [LibraryImport(LibraryName, EntryPoint = "mumbo_core_free_string")]
     private static partial void mumbo_core_free_string(nint ptr);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_core_mcp_create")]
+    private static partial nint mumbo_core_mcp_create(nint platformUtf8);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_core_mcp_handle_json")]
+    private static partial nint mumbo_core_mcp_handle_json(nint handle, nint requestJsonUtf8);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_core_mcp_destroy")]
+    private static partial void mumbo_core_mcp_destroy(nint handle);
 
     /// <summary>Returns the semantic version of the loaded native <c>mumbo_core</c> library.</summary>
     public static string GetVersion()
@@ -92,6 +102,59 @@ public static partial class MumboCoreNative
     /// </summary>
     public static string? FlattenChannelTreeJson(string? channelsResponseJson) =>
         InvokeJsonTransform(channelsResponseJson, mumbo_core_flatten_channel_tree_json);
+
+    /// <summary>
+    /// Creates a new opaque client MCP debug bridge handle for the specified platform label.
+    /// Passing <see langword="null"/> or empty text defaults the label to <c>"desktop"</c>.
+    /// The returned handle must be released with <see cref="DestroyMcpHandle"/>.
+    /// </summary>
+    public static nint CreateMcpHandle(string? platform = null)
+    {
+        if (platform is null)
+        {
+            return mumbo_core_mcp_create(nint.Zero);
+        }
+
+        byte[] utf8 = Encoding.UTF8.GetBytes(platform);
+        nint inputPtr = Marshal.AllocHGlobal(utf8.Length + 1);
+        try
+        {
+            Marshal.Copy(utf8, 0, inputPtr, utf8.Length);
+            Marshal.WriteByte(inputPtr, utf8.Length, 0);
+            return mumbo_core_mcp_create(inputPtr);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(inputPtr);
+        }
+    }
+
+    /// <summary>
+    /// Dispatches a JSON-RPC 2.0 MCP request against <paramref name="handle"/>.
+    /// Returns <see langword="null"/> for null handles/inputs, invalid UTF-8, or notifications
+    /// that require no reply. Native response strings are freed via <c>mumbo_core_free_string</c>.
+    /// </summary>
+    public static string? HandleMcpJson(nint handle, string? requestJson)
+    {
+        if (handle == nint.Zero || requestJson is null)
+        {
+            return null;
+        }
+
+        return InvokeJsonTransform(requestJson, inputPtr => mumbo_core_mcp_handle_json(handle, inputPtr));
+    }
+
+    /// <summary>
+    /// Destroys a handle previously returned by <see cref="CreateMcpHandle"/>.
+    /// Passing <see cref="nint.Zero"/> is a safe no-op.
+    /// </summary>
+    public static void DestroyMcpHandle(nint handle)
+    {
+        if (handle != nint.Zero)
+        {
+            mumbo_core_mcp_destroy(handle);
+        }
+    }
 
     private static string? InvokeJsonTransform(string? inputJson, Func<nint, nint> nativeCall)
     {

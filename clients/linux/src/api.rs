@@ -4,6 +4,7 @@
 //! [`StdHttpTransport`] provides zero-extra-dependency `http://` networking via
 //! `std::net::TcpStream` for local development and integration testing.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -15,7 +16,36 @@ use mumbo_core::{
     JoinTokenRequest, JoinTokenResponse, PresenceParticipant, PresenceResponse, ServerInfo,
 };
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+fn default_true() -> bool {
+    true
+}
+
+/// Optional per-channel E2EE and media-ACL metadata parsed alongside
+/// [`Channel`] without modifying `mumbo_core::Channel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelCapabilities {
+    #[serde(default)]
+    pub e2ee_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_mode: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_screen_share: bool,
+    #[serde(default = "default_true")]
+    pub allow_video: bool,
+}
+
+impl Default for ChannelCapabilities {
+    fn default() -> Self {
+        Self {
+            e2ee_enabled: false,
+            e2ee_mode: None,
+            allow_screen_share: true,
+            allow_video: true,
+        }
+    }
+}
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -202,6 +232,32 @@ impl MumboApiClient {
     pub fn list_channels(&self) -> Result<Vec<Channel>, ApiError> {
         let resp: ChannelsResponse = self.get_json("/api/v1/channels")?;
         Ok(resp.channels)
+    }
+
+    /// `GET /api/v1/channels`, also parsing optional E2EE and media-ACL fields
+    /// into a per-channel capability map for backward-compatible badge display.
+    pub fn list_channels_with_capabilities(
+        &self,
+    ) -> Result<(Vec<Channel>, HashMap<String, ChannelCapabilities>), ApiError> {
+        let raw: serde_json::Value = self.get_json("/api/v1/channels")?;
+        let items = raw
+            .get("channels")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                ApiError::Json("decode response: missing 'channels' array".to_string())
+            })?;
+
+        let mut channels = Vec::with_capacity(items.len());
+        let mut capabilities = HashMap::with_capacity(items.len());
+        for item in items {
+            let channel: Channel = serde_json::from_value(item.clone())
+                .map_err(|err| ApiError::Json(format!("decode channel: {err}")))?;
+            let caps: ChannelCapabilities =
+                serde_json::from_value(item.clone()).unwrap_or_default();
+            capabilities.insert(channel.id.clone(), caps);
+            channels.push(channel);
+        }
+        Ok((channels, capabilities))
     }
 
     /// `POST /api/v1/channels`

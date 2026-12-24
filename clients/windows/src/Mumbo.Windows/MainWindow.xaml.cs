@@ -131,6 +131,7 @@ public sealed partial class MainWindow : Window
         {
             SelectedChannelNameText.Text = "Select a channel";
             SelectedChannelMetaText.Text = string.Empty;
+            ChannelPolicyBadgesPanel.Visibility = Visibility.Collapsed;
             SelectedChannelDescText.Text = string.Empty;
             JoinChannelButton.IsEnabled = false;
             DeleteChannelButton.IsEnabled = false;
@@ -139,6 +140,16 @@ public sealed partial class MainWindow : Window
 
         SelectedChannelNameText.Text = selected.Name;
         SelectedChannelMetaText.Text = $"ID: {selected.Id}  |  Room: {selected.RoomName}";
+        E2eeBadgeText.Text = selected.E2eeEnabled
+            ? $"E2EE: {selected.E2eeMode}"
+            : "E2EE: Off";
+        ScreenShareBadgeText.Text = selected.AllowScreenShare
+            ? "Screen Share: Allowed"
+            : "Screen Share: Off";
+        VideoBadgeText.Text = selected.AllowVideo
+            ? "Video: Allowed"
+            : "Video: Off";
+        ChannelPolicyBadgesPanel.Visibility = Visibility.Visible;
         SelectedChannelDescText.Text = selected.Description;
         JoinChannelButton.IsEnabled = !_session.IsBusy;
         DeleteChannelButton.IsEnabled = !_session.IsBusy && selected.ParentId is not null;

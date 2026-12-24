@@ -14,8 +14,53 @@ use mumbo_core::{
     FlatChannelEntry, JoinTokenRequest, PresenceParticipant, ServerInfo,
 };
 
+pub use crate::api::ChannelCapabilities;
 use crate::api::{ApiError, HttpTransport, MumboApiClient};
 use crate::voice::{ParticipantState, TransmitMode, VoiceError, VoiceTransport};
+
+/// User-facing badge descriptor derived from optional channel capabilities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelBadge {
+    pub label: String,
+    pub css_class: &'static str,
+}
+
+/// Builds status badges for a channel's E2EE and media-ACL capabilities.
+pub fn channel_badges(caps: &ChannelCapabilities) -> Vec<ChannelBadge> {
+    let mut badges = Vec::new();
+    if caps.e2ee_enabled {
+        let label = match caps.e2ee_mode.as_deref().map(str::trim) {
+            Some(mode) if !mode.is_empty() => format!("E2EE ({mode})"),
+            _ => "E2EE".to_string(),
+        };
+        badges.push(ChannelBadge {
+            label,
+            css_class: "accent",
+        });
+    }
+    if !caps.allow_screen_share {
+        badges.push(ChannelBadge {
+            label: "No Screen Share".to_string(),
+            css_class: "warning",
+        });
+    }
+    if !caps.allow_video {
+        badges.push(ChannelBadge {
+            label: "No Video".to_string(),
+            css_class: "warning",
+        });
+    }
+    badges
+}
+
+/// Formats channel capability badges as a compact dot-separated summary string.
+pub fn format_channel_badges_summary(caps: &ChannelCapabilities) -> String {
+    channel_badges(caps)
+        .into_iter()
+        .map(|b| b.label)
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
 
 /// Saved Mumbo server connection profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +145,7 @@ pub struct SessionSnapshot {
     pub server_info: Option<ServerInfo>,
     pub latency_ms: Option<u64>,
     pub flat_channels: Vec<FlatChannelEntry>,
+    pub channel_capabilities: HashMap<String, ChannelCapabilities>,
     pub selected_channel_id: Option<String>,
     pub active_channel_id: Option<String>,
     pub voice_state: VoiceConnectionState,
@@ -111,6 +157,17 @@ pub struct SessionSnapshot {
     pub local_participants: Vec<ParticipantState>,
 }
 
+impl SessionSnapshot {
+    /// Returns E2EE and media-ACL badges for `channel_id`, defaulting cleanly
+    /// when a server omits optional capability fields.
+    pub fn channel_badges(&self, channel_id: &str) -> Vec<ChannelBadge> {
+        self.channel_capabilities
+            .get(channel_id)
+            .map(channel_badges)
+            .unwrap_or_default()
+    }
+}
+
 /// Session state manager shared by headless tests and the GTK4 UI.
 pub struct MumboSessionState {
     voice: Box<dyn VoiceTransport>,
@@ -120,6 +177,7 @@ pub struct MumboSessionState {
     active_bookmark: Option<ServerBookmark>,
     server_info: Option<ServerInfo>,
     channels: Vec<Channel>,
+    channel_capabilities: HashMap<String, ChannelCapabilities>,
     channel_tree: Vec<ChannelNode>,
     flat_channels: Vec<FlatChannelEntry>,
     presence: Vec<PresenceParticipant>,
@@ -151,6 +209,7 @@ impl MumboSessionState {
             active_bookmark: None,
             server_info: None,
             channels: Vec::new(),
+            channel_capabilities: HashMap::new(),
             channel_tree: Vec::new(),
             flat_channels: Vec::new(),
             presence: Vec::new(),
@@ -188,6 +247,27 @@ impl MumboSessionState {
 
     pub fn channels(&self) -> &[Channel] {
         &self.channels
+    }
+
+    /// Returns parsed E2EE/media-ACL capabilities for `channel_id`, or defaults.
+    pub fn channel_capabilities(&self, channel_id: &str) -> ChannelCapabilities {
+        self.channel_capabilities
+            .get(channel_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Returns display badges for `channel_id`.
+    pub fn channel_badges(&self, channel_id: &str) -> Vec<ChannelBadge> {
+        self.channel_capabilities
+            .get(channel_id)
+            .map(channel_badges)
+            .unwrap_or_default()
+    }
+
+    /// Updates the optional per-channel E2EE/media-ACL capability map.
+    pub fn set_channel_capabilities(&mut self, capabilities: HashMap<String, ChannelCapabilities>) {
+        self.channel_capabilities = capabilities;
     }
 
     pub fn channel_tree(&self) -> &[ChannelNode] {
@@ -288,10 +368,11 @@ impl MumboSessionState {
         let elapsed_ms = start.elapsed().as_millis() as u64;
 
         let info = client.server_info()?;
-        let channels = client.list_channels()?;
+        let (channels, capabilities) = client.list_channels_with_capabilities()?;
         let presence = client.list_presence().unwrap_or_default();
 
         self.apply_connected(client, bookmark, info, channels, presence, elapsed_ms)?;
+        self.set_channel_capabilities(capabilities);
         Ok(())
     }
 
@@ -396,6 +477,7 @@ impl MumboSessionState {
         self.latency_ms = None;
         self.is_connected = false;
         self.selected_channel_id = None;
+        self.channel_capabilities.clear();
         self.apply_channels(Vec::new());
         self.push_toast(
             "Disconnected",
@@ -408,8 +490,9 @@ impl MumboSessionState {
     /// Refreshes the channel list from the control plane.
     pub fn refresh_channels(&mut self) -> Result<(), SessionError> {
         let client = self.require_client()?.clone();
-        let channels = client.list_channels()?;
+        let (channels, capabilities) = client.list_channels_with_capabilities()?;
         self.apply_channels(channels);
+        self.set_channel_capabilities(capabilities);
         Ok(())
     }
 
@@ -516,6 +599,7 @@ impl MumboSessionState {
             server_info: self.server_info.clone(),
             latency_ms: self.latency_ms,
             flat_channels: self.flat_channels.clone(),
+            channel_capabilities: self.channel_capabilities.clone(),
             selected_channel_id: self.selected_channel_id.clone(),
             active_channel_id: self.voice.active_channel_id().map(str::to_string),
             voice_state: self.voice.connection_state().clone(),
@@ -825,5 +909,71 @@ mod tests {
             .expect("connect B");
         assert_eq!(session.selected_channel_id(), Some("root-b"));
         assert!(session.connection_epoch() > epoch1);
+    }
+
+    #[test]
+    fn channel_capabilities_parse_with_defaults_and_surface_badges() {
+        let http = QueueTransport::new(vec![
+            json_resp(200, r#"{"status":"ok"}"#),
+            json_resp(
+                200,
+                r#"{"name":"Mumbo E2EE","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":3}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"channels":[
+                    {"id":"root","parent_id":null,"name":"Root","description":"Legacy","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-24T00:00:00Z"},
+                    {"id":"secret","parent_id":"root","name":"Secret","description":"","position":1,"max_users":0,"room_name":"mumbo-secret","created_at":"2026-12-24T00:00:00Z","e2ee_enabled":true,"e2ee_mode":"aes-gcm","allow_screen_share":false,"allow_video":false},
+                    {"id":"audio-only","parent_id":"root","name":"Audio","description":"","position":2,"max_users":0,"room_name":"mumbo-audio","created_at":"2026-12-24T00:00:00Z","e2ee_enabled":true,"allow_screen_share":true,"allow_video":false}
+                ]}"#,
+            ),
+            json_resp(200, r#"{"participants":[]}"#),
+        ]);
+
+        let mut session =
+            MumboSessionState::with_http_transport(Box::new(MockVoiceTransport::new()), Some(http));
+        session
+            .connect(ServerBookmark::default_local())
+            .expect("connect");
+
+        // Legacy channel without capability fields defaults safely.
+        assert_eq!(
+            session.channel_capabilities("root"),
+            ChannelCapabilities {
+                e2ee_enabled: false,
+                e2ee_mode: None,
+                allow_screen_share: true,
+                allow_video: true,
+            }
+        );
+        assert!(session.channel_badges("root").is_empty());
+
+        // Channel with E2EE mode and restricted screen-share/video.
+        let secret_caps = session.channel_capabilities("secret");
+        assert!(secret_caps.e2ee_enabled);
+        assert_eq!(secret_caps.e2ee_mode.as_deref(), Some("aes-gcm"));
+        assert!(!secret_caps.allow_screen_share);
+        assert!(!secret_caps.allow_video);
+        assert_eq!(
+            format_channel_badges_summary(&secret_caps),
+            "E2EE (aes-gcm) · No Screen Share · No Video"
+        );
+
+        // Channel with E2EE enabled (no mode) and video disabled.
+        let snap = session.snapshot();
+        let audio_labels: Vec<&str> = snap
+            .channel_badges("audio-only")
+            .into_iter()
+            .map(|b| match b.label.as_str() {
+                "E2EE" => "E2EE",
+                "No Video" => "No Video",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(audio_labels, vec!["E2EE", "No Video"]);
+
+        // Disconnect clears cached capabilities.
+        session.disconnect().expect("disconnect");
+        assert!(session.channel_badges("secret").is_empty());
     }
 }
