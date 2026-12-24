@@ -82,6 +82,11 @@ server:
           max_users:
             type: integer
             minimum: 0
+          temporary:
+            type: boolean
+          password:
+            type: string
+            maxLength: 128
           audio_profile:
             type: string
             enum: [voice, low_bandwidth, music_hifi]
@@ -124,6 +129,9 @@ server:
           metadata:
             type: string
             maxLength: 2048
+          password:
+            type: string
+            maxLength: 128
           attributes:
             type: object
             additionalProperties:
@@ -199,7 +207,7 @@ server:
             maxLength: 128
     - name: update_channel
       admin_only: true
-      description: Partially update a channel's metadata, parent, position, capacity, audio profile, media ACLs, or E2EE setting.
+      description: Partially update a channel's metadata, parent, position, capacity, temporary flag, password, audio profile, media ACLs, or E2EE setting.
       input_schema:
         type: object
         required: [id]

@@ -500,6 +500,7 @@ fn wire_signals(
                             identity: bookmark.identity,
                             display_name,
                             metadata: String::new(),
+                            password: None,
                         },
                     )?;
                     let mut guard = match session.lock() {
@@ -556,6 +557,8 @@ fn wire_signals(
                     description: String::new(),
                     position: 0,
                     max_users: 0,
+                    temporary: false,
+                    password: None,
                     allow_screen_share: false,
                     allow_video: false,
                     e2ee_enabled: false,
