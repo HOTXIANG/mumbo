@@ -131,10 +131,31 @@ jobs:
       - name: Package macOS app or CLI bundle
         run: |
           mkdir -p dist
-          if [[ -x "clients/apple/.build/release/MumboApp" ]]; then
+          BIN_DIR="$(cd clients/apple && swift build -c release --show-bin-path)"
+          if [[ -x "${BIN_DIR}/MumboApp" ]]; then
             APP="dist/Mumbo.app"
-            mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
-            cp "clients/apple/.build/release/MumboApp" "${APP}/Contents/MacOS/MumboApp"
+            rm -rf "${APP}"
+            mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Frameworks" "${APP}/Contents/Resources"
+            cp "${BIN_DIR}/MumboApp" "${APP}/Contents/MacOS/MumboApp"
+            chmod +x "${APP}/Contents/MacOS/MumboApp"
+
+            shopt -s nullglob
+            for fw in "${BIN_DIR}"/*.framework; do
+              if [[ -d "${fw}" ]]; then
+                ditto "${fw}" "${APP}/Contents/Frameworks/$(basename "${fw}")"
+              fi
+            done
+            for bundle in "${BIN_DIR}"/*.bundle; do
+              if [[ -d "${bundle}" ]]; then
+                ditto "${bundle}" "${APP}/Contents/Resources/$(basename "${bundle}")"
+              fi
+            done
+            shopt -u nullglob
+
+            if ! otool -l "${APP}/Contents/MacOS/MumboApp" | awk '/cmd LC_RPATH/{f=1; next} f && $1=="path"{print $2; f=0}' | grep -Fxq '@executable_path/../Frameworks'; then
+              install_name_tool -add_rpath '@executable_path/../Frameworks' "${APP}/Contents/MacOS/MumboApp"
+            fi
+
             cat > "${APP}/Contents/Info.plist" <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -159,16 +180,37 @@ jobs:
           </dict>
           </plist>
           PLIST
+
+            shopt -s nullglob
+            for fw in "${APP}/Contents/Frameworks/"*.framework; do
+              codesign --force --deep --sign - "${fw}"
+            done
+            for bundle in "${APP}/Contents/Resources/"*.bundle; do
+              if [[ -f "${bundle}/Contents/Info.plist" ]]; then
+                codesign --force --deep --sign - "${bundle}"
+              else
+                echo "Skipping standalone codesign for flat resource bundle: ${bundle}"
+              fi
+            done
+            shopt -u nullglob
             codesign --force --deep --sign - "${APP}"
+
+            test -d "${APP}/Contents/Frameworks/RustLiveKitFFI.framework"
+            test -d "${APP}/Contents/Frameworks/LiveKitWebRTC.framework"
+            test -d "${APP}/Contents/Resources/MumboApple_MumboUI.bundle"
+            test -d "${APP}/Contents/Resources/LiveKit_LiveKit.bundle"
+            otool -l "${APP}/Contents/MacOS/MumboApp" | awk '/cmd LC_RPATH/{f=1; next} f && $1=="path"{print $2; f=0}' | grep -Fxq '@executable_path/../Frameworks'
+            codesign --verify --deep --strict --verbose=2 "${APP}"
+
             ditto -c -k --sequesterRsrc --keepParent "${APP}" "dist/mumbo-macos-arm64.zip"
             rm -rf "${APP}"
-          elif [[ -x "clients/apple/.build/release/MumboAppleMCP" ]]; then
+          elif [[ -x "${BIN_DIR}/MumboAppleMCP" ]]; then
             mkdir -p dist/mumbo-apple-mcp-macos-arm64
-            cp "clients/apple/.build/release/MumboAppleMCP" dist/mumbo-apple-mcp-macos-arm64/
+            cp "${BIN_DIR}/MumboAppleMCP" dist/mumbo-apple-mcp-macos-arm64/
             ditto -c -k --sequesterRsrc --keepParent dist/mumbo-apple-mcp-macos-arm64 "dist/mumbo-apple-mcp-macos-arm64.zip"
             rm -rf dist/mumbo-apple-mcp-macos-arm64
           else
-            echo "::error::No macOS release binary found under clients/apple/.build/release/"
+            echo "::error::No macOS release binary found under ${BIN_DIR}/"
             exit 1
           fi
           ls -lh dist
