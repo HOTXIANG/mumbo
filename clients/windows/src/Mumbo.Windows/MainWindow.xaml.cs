@@ -270,6 +270,7 @@ public sealed partial class MainWindow : Window
         FloatingPtt.ForceRelease();
         if (hadActivePtt)
         {
+            _hotKeyService.ForceRelease(PttReleaseReason.Teardown);
             _ = _session.SetPushToTalkActiveAsync(false);
         }
 
@@ -368,8 +369,15 @@ public sealed partial class MainWindow : Window
     {
         DispatcherQueue?.TryEnqueue(async () =>
         {
-            if (_isClosed || _session.TransmitMode != TransmitMode.PushToTalk)
+            if (_isClosed
+                || _session.TransmitMode != TransmitMode.PushToTalk
+                || _session.VoiceState != VoiceConnectionState.Connected
+                || _session.IsMuted
+                || _session.IsDeafened
+                || _session.IsLocalServerMuted
+                || _session.IsLocalServerDeafened)
             {
+                _hotKeyService.ForceRelease(PttReleaseReason.Disconnected);
                 return;
             }
 
@@ -380,6 +388,8 @@ public sealed partial class MainWindow : Window
             }
             catch (Exception ex)
             {
+                _isHotKeyPttActive = false;
+                _hotKeyService.ForceRelease(PttReleaseReason.Disconnected);
                 ToastBanner.Show(ToastKind.Error, "PTT failed", ex.Message);
             }
         });
@@ -395,18 +405,37 @@ public sealed partial class MainWindow : Window
             }
 
             _isHotKeyPttActive = false;
-            if (_session.TransmitMode == TransmitMode.PushToTalk)
+            try
             {
-                try
-                {
-                    await _session.SetPushToTalkActiveAsync(false);
-                }
-                catch (Exception ex)
-                {
-                    ToastBanner.Show(ToastKind.Error, "PTT release failed", ex.Message);
-                }
+                await _session.SetPushToTalkActiveAsync(false);
+            }
+            catch (Exception ex)
+            {
+                ToastBanner.Show(ToastKind.Error, "PTT release failed", ex.Message);
             }
         });
+    }
+
+    private void ForceReleaseHotKeyPttIfNeeded(bool connected, bool muted)
+    {
+        if (!_isHotKeyPttActive && !_hotKeyService.IsHotKeyDown)
+        {
+            return;
+        }
+
+        bool canTransmit = connected
+            && _session.VoiceState == VoiceConnectionState.Connected
+            && _session.TransmitMode == TransmitMode.PushToTalk
+            && !muted;
+        if (!canTransmit)
+        {
+            PttReleaseReason reason = _session.TransmitMode != TransmitMode.PushToTalk
+                ? PttReleaseReason.ModeChanged
+                : PttReleaseReason.Disconnected;
+            _isHotKeyPttActive = false;
+            _hotKeyService.ForceRelease(reason);
+            _ = _session.SetPushToTalkActiveAsync(false);
+        }
     }
 
     private void OnSessionPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -612,6 +641,7 @@ public sealed partial class MainWindow : Window
         bool isPtt = _session.TransmitMode == TransmitMode.PushToTalk;
         VadModeButton.IsChecked = !isPtt;
         PttModeButton.IsChecked = isPtt;
+        ForceReleaseHotKeyPttIfNeeded(connected, muted);
 
         if (_preferencesWindow is not null)
         {
@@ -976,28 +1006,55 @@ public sealed partial class MainWindow : Window
         LoopbackTestCard.Visibility = Visibility.Collapsed;
     }
 
-    private async void LoopbackOffButton_Click(object sender, RoutedEventArgs e) =>
+    private async void LoopbackOffButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_session is null || _isClosed) return;
         await _session.SetLoopbackModeAsync(LoopbackMode.Off);
+    }
 
-    private async void LoopbackLocalButton_Click(object sender, RoutedEventArgs e) =>
+    private async void LoopbackLocalButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_session is null || _isClosed) return;
         await _session.SetLoopbackModeAsync(LoopbackMode.Local);
+    }
 
-    private async void LoopbackServerButton_Click(object sender, RoutedEventArgs e) =>
+    private async void LoopbackServerButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_session is null || _isClosed) return;
         await _session.SetLoopbackModeAsync(LoopbackMode.Server);
+    }
 
-    private async void LoopbackStopButton_Click(object sender, RoutedEventArgs e) =>
+    private async void LoopbackStopButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_session is null || _isClosed) return;
         await _session.StopLoopbackAsync();
+    }
 
     private async void LoopbackGainSlider_ValueChanged(
         object sender,
         Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
     {
-        if (_syncingLoopbackGain || _isClosed)
+        if (_session is null || _syncingLoopbackGain || _isClosed)
         {
             return;
         }
 
         await _session.SetLoopbackGainAsync(e.NewValue);
+    }
+
+    private Brush ResolveThemeBrush(string key, Windows.UI.Color fallback)
+    {
+        if (RootGrid?.Resources.TryGetValue(key, out object? localObj) == true && localObj is Brush localBrush)
+        {
+            return localBrush;
+        }
+
+        if (Application.Current?.Resources.TryGetValue(key, out object? appObj) == true && appObj is Brush appBrush)
+        {
+            return appBrush;
+        }
+
+        return new SolidColorBrush(fallback);
     }
 
     private void UpdateLoopbackUi()
@@ -1042,11 +1099,17 @@ public sealed partial class MainWindow : Window
         LoopbackLocalButton.Background = mode == LoopbackMode.Local
             ? new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x00, 0x89, 0x7B))
             : clear;
-        LoopbackLocalButton.Foreground = mode == LoopbackMode.Local ? white : (Brush)RootGrid.Resources["NeoPrimaryTextBrush"];
+        Brush primaryBrush = ResolveThemeBrush(
+            "NeoPrimaryTextBrush",
+            Windows.UI.Color.FromArgb(0xFF, 0xF5, 0xF5, 0xF7));
+        Brush secondaryBrush = ResolveThemeBrush(
+            "NeoSecondaryTextBrush",
+            Windows.UI.Color.FromArgb(0xA6, 0x8E, 0x8E, 0x93));
+        LoopbackLocalButton.Foreground = mode == LoopbackMode.Local ? white : primaryBrush;
         LoopbackServerButton.Background = isServer
             ? new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x58, 0x56, 0xD6))
             : clear;
-        LoopbackServerButton.Foreground = isServer ? white : (Brush)RootGrid.Resources["NeoPrimaryTextBrush"];
+        LoopbackServerButton.Foreground = isServer ? white : primaryBrush;
 
         _syncingLoopbackGain = true;
         try
@@ -1063,7 +1126,7 @@ public sealed partial class MainWindow : Window
         LoopbackVolumeIcon.Glyph = isDeafened ? "\uE74F" : "\uE767";
         LoopbackVolumeIcon.Foreground = isDeafened
             ? new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x45, 0x3A))
-            : (Brush)RootGrid.Resources["NeoSecondaryTextBrush"];
+            : secondaryBrush;
 
         float level = isDeafened || !isActive ? 0f : _session.LoopbackAudioLevel;
         float lower = _session.VadLowerThreshold;

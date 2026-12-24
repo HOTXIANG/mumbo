@@ -1109,7 +1109,8 @@ impl LiveKitVoiceAdapter {
     }
 
     /// Pushes a PCM16 microphone frame into the lock-free SPSC local loopback
-    /// ring buffer when `Local` loopback mode is active.
+    /// ring buffer and drains a scaled, deafen-gated monitoring frame so gain
+    /// and mute invariants are enforced on every sample.
     pub fn push_local_loopback_pcm(&self, samples: &[i16]) -> usize {
         if !self.loopback.active.load(Ordering::Acquire)
             || self.loopback.mode != LoopbackMode::Local
@@ -1119,10 +1120,27 @@ impl LiveKitVoiceAdapter {
         let written = self.loopback.ring.push(samples);
         if written > 0 {
             let now_ms = meter_now_ms(self.loopback.meter_origin);
-            self.loopback
-                .meter
-                .observe_pcm_i16(&samples[..written], now_ms);
+            let deafened = self.loopback.deafened.load(Ordering::Acquire);
+            if deafened {
+                self.loopback.meter.reset();
+            } else {
+                let gain = self.loopback.gain();
+                let mut scaled = vec![0i16; written];
+                for (dst, &src) in scaled.iter_mut().zip(samples[..written].iter()) {
+                    *dst = (src as f32 * gain).round().clamp(-32_768.0, 32_767.0) as i16;
+                }
+                self.loopback.meter.observe_pcm_i16(&scaled, now_ms);
+            }
         }
+        written
+    }
+
+    /// Processes a single local loopback PCM16 capture frame through the
+    /// lock-free SPSC ring buffer into `output`, applying `gain` and `deafened`
+    /// gating and updating the loopback meter with the post-gain level.
+    pub fn pump_local_loopback_frame(&self, input: &[i16], output: &mut [i16]) -> usize {
+        let written = self.push_local_loopback_pcm(input);
+        let _ = self.pop_local_loopback_pcm(output);
         written
     }
 
@@ -1177,6 +1195,33 @@ impl LiveKitVoiceAdapter {
         self.loopback.mode = LoopbackMode::Local;
         self.loopback.uplink_paused = true;
         self.loopback.active.store(true, Ordering::Release);
+
+        // If a local microphone track is already available, attach a real-time
+        // NativeAudioStream pump feeding `push_local_loopback_pcm` -> SPSC ring ->
+        // `pop_local_loopback_pcm` (scaled by `gain_bits`, gated by `deafened`).
+        if let Some(track) = self.local_audio_track.lock().ok().and_then(|g| g.clone()) {
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let stream = NativeAudioStream::with_options(
+                track.rtc_track(),
+                REMOTE_AUDIO_SAMPLE_RATE_HZ,
+                REMOTE_AUDIO_CHANNELS,
+                NativeAudioStreamOptions {
+                    queue_size_frames: Some(REMOTE_AUDIO_QUEUE_FRAMES),
+                },
+            );
+            let task = tokio::spawn(run_local_loopback_monitor_task(
+                stream,
+                cancel_rx,
+                Arc::clone(&self.loopback.active),
+                Arc::clone(&self.loopback.deafened),
+                Arc::clone(&self.loopback.gain_bits),
+                Arc::clone(&self.loopback.ring),
+                Arc::clone(&self.loopback.meter),
+                self.loopback.meter_origin,
+            ));
+            self.loopback.cancel_tx = Some(cancel_tx);
+            self.loopback.tasks = vec![task];
+        }
         Ok(())
     }
 
@@ -1388,6 +1433,8 @@ impl LiveKitVoiceAdapter {
             cancel_rx.clone(),
             Arc::clone(&active_flag),
             Arc::clone(&deafened_flag),
+            Arc::clone(&self.loopback.gain_bits),
+            Arc::clone(&self.loopback.ring),
             Arc::clone(&meter),
             meter_origin,
         ));
@@ -2315,16 +2362,68 @@ impl Drop for LiveKitVoiceAdapter {
     }
 }
 
+async fn run_local_loopback_monitor_task(
+    mut stream: NativeAudioStream,
+    mut cancel_rx: watch::Receiver<bool>,
+    active: Arc<AtomicBool>,
+    deafened: Arc<AtomicBool>,
+    gain_bits: Arc<std::sync::atomic::AtomicU32>,
+    ring: Arc<LockFreeSpscRingBuffer>,
+    meter: Arc<AtomicAudioMeter>,
+    meter_origin: Instant,
+) {
+    let mut scratch = Vec::<i16>::new();
+    loop {
+        if !active.load(Ordering::Acquire) || *cancel_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
+                    break;
+                }
+            }
+            maybe_frame = poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)) => {
+                let Some(frame) = maybe_frame else {
+                    break;
+                };
+                if !active.load(Ordering::Acquire) {
+                    break;
+                }
+                let written = ring.push(&frame.data);
+                if written == 0 {
+                    continue;
+                }
+                if scratch.len() < written {
+                    scratch.resize(written, 0);
+                }
+                let is_deafened = deafened.load(Ordering::Acquire);
+                let gain = clamp_loopback_gain(f32::from_bits(gain_bits.load(Ordering::Acquire)));
+                let popped = ring.pop_scaled(&mut scratch[..written], gain, is_deafened);
+                if is_deafened || gain == 0.0 {
+                    meter.reset();
+                } else if popped > 0 {
+                    meter.observe_pcm_i16(&scratch[..popped], meter_now_ms(meter_origin));
+                }
+            }
+        }
+    }
+    meter.reset();
+    stream.close();
+}
+
 async fn run_loopback_subscriber_event_loop(
     mut events: mpsc::UnboundedReceiver<RoomEvent>,
     mut cancel_rx: watch::Receiver<bool>,
     active: Arc<AtomicBool>,
     deafened: Arc<AtomicBool>,
+    gain_bits: Arc<std::sync::atomic::AtomicU32>,
+    ring: Arc<LockFreeSpscRingBuffer>,
     meter: Arc<AtomicAudioMeter>,
     meter_origin: Instant,
 ) {
     let mut stream_tasks: HashMap<String, (watch::Sender<bool>, JoinHandle<()>)> = HashMap::new();
-    let frames_processed = Arc::new(AtomicU64::new(0));
 
     loop {
         if !active.load(Ordering::Acquire) || *cancel_rx.borrow() {
@@ -2361,11 +2460,16 @@ async fn run_loopback_subscriber_event_loop(
                                 queue_size_frames: Some(REMOTE_AUDIO_QUEUE_FRAMES),
                             },
                         );
-                        let task = tokio::spawn(run_remote_audio_stream_task(
+                        // Scale/gate subscribed SFU loopback PCM via `gain_bits` and `deafened`
+                        // and push into the shared SPSC monitor ring buffer for playout/metering.
+                        // Direct OS speaker playout is driven by WebRTC AdmProxy (`PlatformAudio`).
+                        let task = tokio::spawn(run_local_loopback_monitor_task(
                             stream,
                             rx,
+                            Arc::clone(&active),
                             Arc::clone(&deafened),
-                            Arc::clone(&frames_processed),
+                            Arc::clone(&gain_bits),
+                            Arc::clone(&ring),
                             Arc::clone(&meter),
                             meter_origin,
                         ));

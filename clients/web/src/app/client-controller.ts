@@ -82,6 +82,7 @@ export class MumboWebClientController {
   private nextMsgSeq = 1;
   private unsubSession?: () => void;
   private unsubExtended?: () => void;
+  private unloadHandler?: () => void;
 
   constructor(options: MumboWebClientControllerOptions) {
     this.transport = options.transport;
@@ -90,8 +91,19 @@ export class MumboWebClientController {
     this.mcpBridge = new MumboWebClientMCPBridge({ platform: "web" });
     this.localLoopback = new WebAudioLocalLoopbackEngine();
     this.serverLoopback = options.roomFactory
-      ? new DualRoomServerLoopbackEngine(options.roomFactory)
+      ? new DualRoomServerLoopbackEngine(options.roomFactory, (telemetry) => {
+          if (this.state.loopback.mode === "server") {
+            this.patchLoopback({ telemetry });
+          }
+        })
       : null;
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      this.unloadHandler = () => {
+        void this.stopLoopback();
+      };
+      window.addEventListener("pagehide", this.unloadHandler);
+      window.addEventListener("beforeunload", this.unloadHandler);
+    }
 
     if (options.attachMcpBridge) {
       this.mcpBridge.attachGlobalDebugBridge();
@@ -686,6 +698,15 @@ export class MumboWebClientController {
 
   dispose(): void {
     this.disposed = true;
+    if (
+      this.unloadHandler &&
+      typeof window !== "undefined" &&
+      typeof window.removeEventListener === "function"
+    ) {
+      window.removeEventListener("pagehide", this.unloadHandler);
+      window.removeEventListener("beforeunload", this.unloadHandler);
+      this.unloadHandler = undefined;
+    }
     void this.stopLoopback();
     this.stopEventStream();
     this.clearStreamHandlers();

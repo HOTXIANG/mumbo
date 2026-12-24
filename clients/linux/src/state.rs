@@ -18,6 +18,10 @@ use crate::api::{
     ApiError, CreateLoopbackSessionRequest, DecodedSseEvent, HttpTransport, MumboApiClient,
 };
 pub use crate::api::{ChannelCapabilities, ServerCapabilities};
+use crate::hotkey::{
+    probe_current_ptt_backend, GlobalHotkeyBinding, PttAction, PttBackend, PttHotkeyController,
+    PttReleaseReason, PttSource,
+};
 use crate::voice::{
     LoopbackState, ParticipantState, ServerLoopbackParams, TransmitMode, VoiceError, VoiceTransport,
 };
@@ -161,6 +165,8 @@ pub struct SessionSnapshot {
     pub loopback: LoopbackState,
     pub loopback_disabled_reason: Option<String>,
     pub loopback_error: Option<String>,
+    pub ptt_backend: PttBackend,
+    pub ptt_hotkey: GlobalHotkeyBinding,
     pub presence: Vec<PresenceParticipant>,
     pub local_participants: Vec<ParticipantState>,
 }
@@ -195,6 +201,7 @@ pub struct MumboSessionState {
     latency_ms: Option<u64>,
     is_connected: bool,
     transmit_mode: TransmitMode,
+    ptt_controller: PttHotkeyController,
     latest_toast: Option<ToastMessage>,
     connection_epoch: u64,
     active_loopback_session_id: Option<String>,
@@ -231,6 +238,7 @@ impl MumboSessionState {
             latency_ms: None,
             is_connected: false,
             transmit_mode: TransmitMode::VoiceActivity,
+            ptt_controller: PttHotkeyController::default(),
             latest_toast: None,
             connection_epoch: 0,
             active_loopback_session_id: None,
@@ -360,6 +368,96 @@ impl MumboSessionState {
 
     pub fn set_transmit_mode(&mut self, mode: TransmitMode) {
         self.transmit_mode = mode;
+        if !mode.is_push_to_talk() {
+            let _ = self.force_release_ptt(PttReleaseReason::ModeChanged);
+        }
+    }
+
+    pub fn ptt_backend(&self) -> PttBackend {
+        self.ptt_controller.backend()
+    }
+
+    pub fn ptt_hotkey(&self) -> &GlobalHotkeyBinding {
+        self.ptt_controller.binding()
+    }
+
+    pub fn set_ptt_backend(&mut self, backend: PttBackend) {
+        self.ptt_controller.set_backend(backend);
+    }
+
+    /// Probes the current desktop session for Wayland XDG GlobalShortcuts portal
+    /// or X11 fallback, degrading cleanly to window-focus fallback.
+    pub fn probe_ptt_backend(&mut self) -> PttBackend {
+        let backend = probe_current_ptt_backend();
+        self.ptt_controller.set_backend(backend);
+        backend
+    }
+
+    /// Handles a PTT press or release event from the active global or focus fallback source.
+    pub fn handle_ptt_key_event(
+        &mut self,
+        source: PttSource,
+        pressed: bool,
+    ) -> Result<(), SessionError> {
+        if pressed {
+            let can_transmit = self.transmit_mode.is_push_to_talk()
+                && matches!(
+                    self.voice.connection_state(),
+                    VoiceConnectionState::Connected { .. }
+                )
+                && !self.voice.is_muted()
+                && !self.voice.is_deafened();
+            if !can_transmit {
+                return Ok(());
+            }
+            if self.ptt_controller.on_key_down(source, Instant::now())
+                == PttAction::StartTransmitting
+            {
+                self.voice.set_transmitting(true)?;
+            }
+        } else if matches!(
+            self.ptt_controller.on_key_up(source),
+            PttAction::StopTransmitting(_)
+        ) {
+            self.voice.set_transmitting(false)?;
+        }
+        Ok(())
+    }
+
+    /// Releases PTT if active via window-focus fallback when the window loses focus.
+    /// Global Wayland portal and X11 holds stay active across focus changes.
+    pub fn handle_window_focus_lost(&mut self) -> Result<(), SessionError> {
+        if matches!(
+            self.ptt_controller.on_focus_lost(),
+            PttAction::StopTransmitting(_)
+        ) {
+            self.voice.set_transmitting(false)?;
+        }
+        Ok(())
+    }
+
+    /// Evaluates the stuck-key failsafe timer and releases PTT if overdue.
+    pub fn check_ptt_failsafe(&mut self) -> Result<bool, SessionError> {
+        if matches!(
+            self.ptt_controller.evaluate_failsafe(Instant::now()),
+            PttAction::StopTransmitting(_)
+        ) {
+            self.voice.set_transmitting(false)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Forces PTT release immediately (disconnect, leave, mode change, mute, or teardown).
+    pub fn force_release_ptt(&mut self, reason: PttReleaseReason) -> Result<(), SessionError> {
+        let released = matches!(
+            self.ptt_controller.force_release(reason),
+            PttAction::StopTransmitting(_)
+        );
+        if released || self.voice.is_transmitting() {
+            self.voice.set_transmitting(false)?;
+        }
+        Ok(())
     }
 
     pub fn add_or_update_bookmark(&mut self, bookmark: ServerBookmark) {
@@ -492,15 +590,33 @@ impl MumboSessionState {
     }
 
     pub fn stop_loopback(&mut self) -> Result<(), SessionError> {
+        let (cleanup, stop_res) = self.stop_loopback_inner();
+        if let Some((client, session_id)) = cleanup {
+            let _ = client.delete_loopback_session(&session_id);
+        }
+        stop_res?;
+        Ok(())
+    }
+
+    /// Stops local/server voice loopback under lock and returns any remote
+    /// session cleanup handle so callers (e.g. window close) can send HTTP
+    /// `DELETE` after dropping the session mutex.
+    pub fn stop_loopback_take_cleanup(&mut self) -> Option<(MumboApiClient, String)> {
+        self.stop_loopback_inner().0
+    }
+
+    fn stop_loopback_inner(
+        &mut self,
+    ) -> (Option<(MumboApiClient, String)>, Result<(), VoiceError>) {
         self.loopback_generation = self.loopback_generation.wrapping_add(1);
         let session_id = self.active_loopback_session_id.take();
         let client = self.api_client.clone();
         let stop_res = self.voice.stop_loopback();
-        if let (Some(sid), Some(c)) = (session_id, client) {
-            let _ = c.delete_loopback_session(&sid);
-        }
-        stop_res?;
-        Ok(())
+        let cleanup = match (client, session_id) {
+            (Some(c), Some(sid)) => Some((c, sid)),
+            _ => None,
+        };
+        (cleanup, stop_res)
     }
 
     /// Commits a completed control-plane connection fetched outside the session lock.
@@ -570,6 +686,7 @@ impl MumboSessionState {
             }
             DecodedSseEvent::ChannelDeleted { channel_id } => {
                 if self.voice.active_channel_id() == Some(channel_id.as_str()) {
+                    let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
                     let _ = self.voice.disconnect();
                 }
                 if self.selected_channel_id.as_deref() == Some(channel_id.as_str()) {
@@ -616,6 +733,7 @@ impl MumboSessionState {
         channels: Vec<Channel>,
     ) -> Result<(), SessionError> {
         if self.voice.active_channel_id() == Some(channel_id) {
+            let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
             self.voice.disconnect()?;
         }
         if self.selected_channel_id.as_deref() == Some(channel_id) {
@@ -651,6 +769,7 @@ impl MumboSessionState {
     /// Disconnects from both the voice transport and control-plane session.
     pub fn disconnect(&mut self) -> Result<(), SessionError> {
         let _ = self.stop_loopback();
+        let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
         self.voice.disconnect()?;
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
         self.api_client = None;
@@ -710,6 +829,7 @@ impl MumboSessionState {
         let client = self.require_client()?.clone();
         client.delete_channel(channel_id)?;
         if self.voice.active_channel_id() == Some(channel_id) {
+            let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
             self.voice.disconnect()?;
         }
         if self.selected_channel_id.as_deref() == Some(channel_id) {
@@ -758,24 +878,35 @@ impl MumboSessionState {
 
     pub fn leave_channel(&mut self) -> Result<(), SessionError> {
         let _ = self.stop_loopback();
+        let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
         self.voice.disconnect()?;
         Ok(())
     }
 
     pub fn toggle_mute(&mut self) -> Result<bool, SessionError> {
         let next = !self.voice.is_muted();
+        if next {
+            let _ = self.force_release_ptt(PttReleaseReason::MutedOrDeafened);
+        }
         self.voice.set_muted(next)?;
         Ok(self.voice.is_muted())
     }
 
     pub fn toggle_deafen(&mut self) -> Result<bool, SessionError> {
         let next = !self.voice.is_deafened();
+        if next {
+            let _ = self.force_release_ptt(PttReleaseReason::MutedOrDeafened);
+        }
         self.voice.set_deafened(next)?;
         Ok(self.voice.is_deafened())
     }
 
     pub fn set_push_to_talk_active(&mut self, active: bool) -> Result<(), SessionError> {
-        self.voice.set_transmitting(active)?;
+        if !active {
+            let _ = self.force_release_ptt(PttReleaseReason::KeyUp);
+            return Ok(());
+        }
+        self.voice.set_transmitting(true)?;
         Ok(())
     }
 
@@ -798,6 +929,8 @@ impl MumboSessionState {
             loopback: self.voice.loopback_state(),
             loopback_disabled_reason: self.loopback_server_disabled_reason(),
             loopback_error: self.loopback_error.clone(),
+            ptt_backend: self.ptt_controller.backend(),
+            ptt_hotkey: self.ptt_controller.binding().clone(),
             presence: self.presence.clone(),
             local_participants: self.voice.participants().to_vec(),
         }
@@ -1362,5 +1495,73 @@ mod tests {
             crate::voice::LoopbackMode::Off
         );
         assert_eq!(*deleted.lock().unwrap(), vec!["lnx-lb-1".to_string()]);
+    }
+
+    #[test]
+    fn ptt_session_handles_focus_loss_disconnect_mute_and_mode_change() {
+        let http = QueueTransport::new(vec![
+            json_resp(200, r#"{"status":"ok"}"#),
+            json_resp(
+                200,
+                r#"{"name":"Mumbo PTT","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":1}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"channels":[{"id":"root","parent_id":null,"name":"Root","description":"","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-24T00:00:00Z"}]}"#,
+            ),
+            json_resp(200, r#"{"participants":[]}"#),
+            json_resp(
+                200,
+                r#"{"url":"ws://127.0.0.1:7880","token":"jwt-ptt","channel_id":"root","room_name":"mumbo-root","identity":"alice","display_name":"Alice","expires_at":"2026-12-25T00:00:00Z"}"#,
+            ),
+        ]);
+
+        let mut session =
+            MumboSessionState::with_http_transport(Box::new(MockVoiceTransport::new()), Some(http));
+        session
+            .connect(ServerBookmark::default_local())
+            .expect("connect");
+        session.join_channel("root").expect("join");
+        session.set_transmit_mode(TransmitMode::PushToTalk);
+
+        // Window-focus fallback releases PTT when window loses focus.
+        session.set_ptt_backend(PttBackend::WindowFocusFallback);
+        session
+            .handle_ptt_key_event(PttSource::WindowFocus, true)
+            .expect("press");
+        assert!(session.is_transmitting());
+        session.handle_window_focus_lost().expect("focus lost");
+        assert!(!session.is_transmitting());
+
+        // Global Wayland portal hold stays active across focus loss.
+        session.set_ptt_backend(PttBackend::WaylandPortal);
+        session
+            .handle_ptt_key_event(PttSource::GlobalPortal, true)
+            .expect("portal press");
+        assert!(session.is_transmitting());
+        session.handle_window_focus_lost().expect("focus lost");
+        assert!(session.is_transmitting());
+
+        // Switching back to VAD forces PTT release.
+        session.set_transmit_mode(TransmitMode::VoiceActivity);
+        assert!(!session.is_transmitting());
+
+        // Muting forces PTT release.
+        session.set_transmit_mode(TransmitMode::PushToTalk);
+        session
+            .handle_ptt_key_event(PttSource::GlobalPortal, true)
+            .expect("portal press 2");
+        assert!(session.is_transmitting());
+        assert!(session.toggle_mute().expect("mute"));
+        assert!(!session.is_transmitting());
+        assert!(!session.toggle_mute().expect("unmute"));
+
+        // Disconnect forces PTT release.
+        session
+            .handle_ptt_key_event(PttSource::GlobalPortal, true)
+            .expect("portal press 3");
+        assert!(session.is_transmitting());
+        session.disconnect().expect("disconnect");
+        assert!(!session.is_transmitting());
     }
 }

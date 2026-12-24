@@ -22,6 +22,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 class ChannelSessionViewModel(
@@ -58,6 +61,7 @@ class ChannelSessionViewModel(
                     }
                     current.copy(
                         connectionState = snapshot.connectionState,
+                        mediaQoS = snapshot.mediaQoS,
                         isMuted = snapshot.isMuted,
                         isDeafened = snapshot.isDeafened,
                         isScreenSharing = snapshot.isScreenSharing,
@@ -124,11 +128,31 @@ class ChannelSessionViewModel(
                     } ?: serverInfo.rootChannelId.takeIf { id ->
                         channels.any { it.id == id }
                     } ?: channels.firstOrNull()?.id
+                    val welcomeChannelId = selected ?: serverInfo.rootChannelId
+                    val existingMessages = current.chatMessagesByChannel[welcomeChannelId].orEmpty()
+                    val nextMessages = if (existingMessages.isEmpty()) {
+                        current.chatMessagesByChannel + (
+                            welcomeChannelId to listOf(
+                                ChannelChatMessage(
+                                    id = "system-welcome-$welcomeChannelId",
+                                    channelId = welcomeChannelId,
+                                    senderId = "system",
+                                    senderName = "System",
+                                    body = "Welcome to ${serverInfo.name}. Room chat is ready.",
+                                    timestampLabel = formatTimestamp(),
+                                    isSystem = true,
+                                ),
+                            )
+                            )
+                    } else {
+                        current.chatMessagesByChannel
+                    }
                     current.copy(
                         serverInfo = serverInfo,
                         channels = channels,
                         presenceParticipants = presence,
                         selectedChannelId = selected,
+                        chatMessagesByChannel = nextMessages,
                         isLoading = false,
                     )
                 }
@@ -154,6 +178,7 @@ class ChannelSessionViewModel(
 
     fun disconnectFromServer() {
         stopEventSync()
+        releasePtt()
         viewModelScope.launch {
             voiceTransport.disconnect()
             apiClient = null
@@ -166,6 +191,9 @@ class ChannelSessionViewModel(
                     selectedChannelId = null,
                     activeChannelId = null,
                     searchQuery = "",
+                    mediaQoS = null,
+                    chatMessagesByChannel = emptyMap(),
+                    activeTab = ChannelTab.CHANNELS,
                     isPttPressed = false,
                     isScreenSharing = false,
                     isRecording = false,
@@ -238,7 +266,17 @@ class ChannelSessionViewModel(
                 }
             }
             result.onSuccess {
-                _uiState.update { it.copy(isLoading = false) }
+                _uiState.update { current ->
+                    val nextMsgs = appendSystemMessage(
+                        existing = current.chatMessagesByChannel,
+                        channelId = channel.id,
+                        body = "Joined #${channel.name}",
+                    )
+                    current.copy(
+                        isLoading = false,
+                        chatMessagesByChannel = nextMsgs,
+                    )
+                }
                 showFeedback(FeedbackType.Success, "Joined ${channel.name}.")
             }.onFailure { err ->
                 _uiState.update {
@@ -256,9 +294,27 @@ class ChannelSessionViewModel(
     }
 
     fun leaveChannel() {
+        val prevChannel = _uiState.value.activeChannel
+        releasePtt()
         viewModelScope.launch {
             voiceTransport.disconnect()
-            _uiState.update { it.copy(activeChannelId = null, isPttPressed = false) }
+            _uiState.update { current ->
+                val nextMsgs = if (prevChannel != null) {
+                    appendSystemMessage(
+                        existing = current.chatMessagesByChannel,
+                        channelId = prevChannel.id,
+                        body = "Left #${prevChannel.name}",
+                    )
+                } else {
+                    current.chatMessagesByChannel
+                }
+                current.copy(
+                    activeChannelId = null,
+                    isPttPressed = false,
+                    mediaQoS = null,
+                    chatMessagesByChannel = nextMsgs,
+                )
+            }
             refreshChannels()
         }
     }
@@ -354,6 +410,116 @@ class ChannelSessionViewModel(
             if (!_uiState.value.isDeafened) {
                 voiceTransport.setMuted(!pressed)
             }
+        }
+    }
+
+    /**
+     * Immediately releases Push-to-Talk transmission (safe and idempotent).
+     * Invoked on lifecycle pause/stop, composable dispose, or disconnect.
+     */
+    fun releasePtt() {
+        if (!_uiState.value.isPttPressed) return
+        _uiState.update { it.copy(isPttPressed = false) }
+        if (_uiState.value.transmitMode == TransmitMode.PTT && !_uiState.value.isDeafened) {
+            viewModelScope.launch {
+                voiceTransport.setMuted(true)
+            }
+        }
+    }
+
+    fun setActiveTab(tab: ChannelTab) {
+        _uiState.update { it.copy(activeTab = tab) }
+    }
+
+    fun sendChatMessage(rawBody: String) {
+        val body = rawBody.trim()
+        if (body.isEmpty()) return
+        val state = _uiState.value
+        val channelId = state.currentChatChannelId ?: return
+        val senderId = state.activeBookmark?.identity ?: "local"
+        val senderName = state.activeBookmark?.displayName ?: "You"
+        val message = ChannelChatMessage(
+            id = UUID.randomUUID().toString(),
+            channelId = channelId,
+            senderId = senderId,
+            senderName = senderName,
+            body = body,
+            timestampLabel = formatTimestamp(),
+            isLocal = true,
+            isSystem = false,
+        )
+        _uiState.update { current ->
+            val updated = current.chatMessagesByChannel[channelId].orEmpty() + message
+            current.copy(
+                chatMessagesByChannel = current.chatMessagesByChannel + (channelId to updated),
+            )
+        }
+    }
+
+    fun updateVadDetectionMode(mode: VadDetectionMode) {
+        _uiState.update { it.copy(audioSettings = it.audioSettings.copy(detectionMode = mode)) }
+    }
+
+    fun updateVadThresholds(lower: Float, upper: Float) {
+        _uiState.update { current ->
+            current.copy(
+                audioSettings = current.audioSettings.withClampedThresholds(lower, upper),
+            )
+        }
+    }
+
+    fun updateSilenceHoldMs(holdMs: Int) {
+        val clamped = holdMs.coerceIn(
+            AudioSettingsState.MIN_SILENCE_HOLD_MS,
+            AudioSettingsState.MAX_SILENCE_HOLD_MS,
+        )
+        _uiState.update { it.copy(audioSettings = it.audioSettings.copy(silenceHoldMs = clamped)) }
+    }
+
+    fun updateMicVolume(volume: Float) {
+        val clamped = volume.coerceIn(
+            AudioSettingsState.MIN_MIC_VOLUME,
+            AudioSettingsState.MAX_MIC_VOLUME,
+        )
+        _uiState.update { it.copy(audioSettings = it.audioSettings.copy(micVolume = clamped)) }
+    }
+
+    fun setStereoInput(enabled: Boolean) {
+        _uiState.update { it.copy(audioSettings = it.audioSettings.copy(stereoInput = enabled)) }
+    }
+
+    fun setUserVolume(userId: String, rawVolume: Float) {
+        if (userId.isBlank()) return
+        val snapped = UserAudioOverride.snapVolume(rawVolume)
+        _uiState.update { current ->
+            val existing = current.userAudioOverride(userId)
+            val next = existing.copy(volume = snapped)
+            val nextMap = if (next.isDefault) {
+                current.userAudioOverrides - userId
+            } else {
+                current.userAudioOverrides + (userId to next)
+            }
+            current.copy(userAudioOverrides = nextMap)
+        }
+    }
+
+    fun setUserLocallyMuted(userId: String, muted: Boolean) {
+        if (userId.isBlank()) return
+        _uiState.update { current ->
+            val existing = current.userAudioOverride(userId)
+            val next = existing.copy(isLocallyMuted = muted)
+            val nextMap = if (next.isDefault) {
+                current.userAudioOverrides - userId
+            } else {
+                current.userAudioOverrides + (userId to next)
+            }
+            current.copy(userAudioOverrides = nextMap)
+        }
+    }
+
+    fun resetUserAudio(userId: String) {
+        _uiState.update { current ->
+            current.copy(userAudioOverrides = current.userAudioOverrides - userId)
         }
     }
 
@@ -477,6 +643,33 @@ class ChannelSessionViewModel(
 
     private fun showFeedback(type: FeedbackType, message: String) {
         _uiState.update { it.copy(feedback = FeedbackMessage(type, message)) }
+    }
+
+    private fun appendSystemMessage(
+        existing: Map<String, List<ChannelChatMessage>>,
+        channelId: String,
+        body: String,
+    ): Map<String, List<ChannelChatMessage>> {
+        val currentList = existing[channelId].orEmpty()
+        // Deduplicate adjacent identical system events (`screens-catalog.md` §5).
+        if (currentList.lastOrNull()?.let { it.isSystem && it.body == body } == true) {
+            return existing
+        }
+        val msg = ChannelChatMessage(
+            id = UUID.randomUUID().toString(),
+            channelId = channelId,
+            senderId = "system",
+            senderName = "System",
+            body = body,
+            timestampLabel = formatTimestamp(),
+            isSystem = true,
+        )
+        return existing + (channelId to (currentList + msg))
+    }
+
+    private fun formatTimestamp(): String {
+        val formatter = SimpleDateFormat("HH:mm", Locale.US)
+        return formatter.format(Date())
     }
 
     companion object {

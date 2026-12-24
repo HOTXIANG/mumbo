@@ -188,6 +188,8 @@ mod tests {
             loopback: crate::voice::LoopbackState::default(),
             loopback_disabled_reason: None,
             loopback_error: None,
+            ptt_backend: crate::hotkey::PttBackend::WindowFocusFallback,
+            ptt_hotkey: crate::hotkey::GlobalHotkeyBinding::default_ptt(),
             presence: Vec::new(),
             local_participants: vec![ParticipantState {
                 identity: "alice".to_string(),

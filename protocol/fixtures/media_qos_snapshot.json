@@ -1,0 +1,11 @@
+{
+  "connection_quality": "excellent",
+  "rtt_ms": 18.5,
+  "jitter_ms": 2.1,
+  "packet_loss_ratio": 0.004,
+  "bitrate_kbps": 48.2,
+  "audio_codec": "audio/opus",
+  "transport_type": "udp",
+  "ice_state": "connected",
+  "updated_at": "2026-12-24T12:10:00Z"
+}

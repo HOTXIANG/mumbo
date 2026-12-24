@@ -10,6 +10,22 @@ public struct MumboVADConfiguration: Codable, Equatable, Sendable {
     public static let defaultMinAttackSamples: Int = 2
     public static let minimumHysteresisGap: Float = 0.05
     public static let maximumInStreamHoldDurationSeconds: TimeInterval = 0.30
+    public static let silenceHoldRangeMs: ClosedRange<Int> = 0...300
+    public static let silenceHoldStepMs: Int = 10
+    public static let defaultSilenceHoldMs: Int = 100
+
+    /// Clamps silence hold duration (milliseconds) to `[0, 300]`.
+    public static func clampSilenceHoldMs(_ ms: Int) -> Int {
+        min(max(silenceHoldRangeMs.lowerBound, ms), silenceHoldRangeMs.upperBound)
+    }
+
+    /// Snaps a silence hold duration (milliseconds) to the nearest `10 ms` step within `[0, 300]`.
+    public static func snapSilenceHoldMs(_ ms: Int) -> Int {
+        let clamped = clampSilenceHoldMs(ms)
+        let step = Double(silenceHoldStepMs)
+        let snapped = Int((Double(clamped) / step).rounded() * step)
+        return clampSilenceHoldMs(snapped)
+    }
 
     public static let `default` = MumboVADConfiguration()
 
@@ -237,10 +253,11 @@ public struct MumboPTTState: Equatable, Sendable {
     /// - `isConnected == false` or `isDeafened == true` unconditionally yields `false`.
     /// - In `.ptt` mode, transmission requires `!isMuted` and at least one active trigger.
     /// - In `.vad` mode, transmission requires `!isMuted` (subject to external VAD gating).
+    /// - In `.continuous` mode, transmission requires `!isMuted`.
     public var shouldTransmit: Bool {
         guard isConnected, !isDeafened else { return false }
         switch transmitMode {
-        case .vad:
+        case .vad, .continuous:
             return !isMuted
         case .ptt:
             return !isMuted && !activeTriggers.isEmpty
@@ -348,6 +365,77 @@ public struct MumboPTTState: Equatable, Sendable {
         if transmitMode == .ptt {
             isMuted = true
         }
+    }
+}
+
+// MARK: - Input Mic Gain & Soft Limiter
+
+/// Lock-free, zero-allocation `0–200%` microphone gain stage with C1-continuous soft-knee limiting.
+///
+/// Design:
+/// - Linear pass-through for `|x| <= 0.9` so normal speech and unity `100%` gain stay bit-exact.
+/// - Smooth algebraic saturation above `0.9` compressing `[0.9, +∞)` asymptotically into `[0.9, 1.0)`
+///   with zero transcendental math (`tanh`), zero branches on the hot loop beyond knee comparison,
+///   odd symmetry (`apply(-x) == -apply(x)`), and strict finite `[-1.0, 1.0]` output bounds.
+/// - Non-finite samples (`NaN`, `±Infinity`) sanitize fail-safe to `0.0`.
+public enum MumboMicGainLimiter {
+    public static let minGain: Float = 0.0
+    public static let defaultGain: Float = 1.0
+    public static let maxGain: Float = 2.0
+    public static let minPercent: Double = 0.0
+    public static let defaultPercent: Double = 100.0
+    public static let maxPercent: Double = 200.0
+    public static let knee: Float = 0.9
+    private static let headroom: Float = 1.0 - knee
+
+    /// Sanitizes a control-plane gain multiplier into `[0.0, 2.0]`, mapping `NaN` to `1.0`.
+    public static func sanitizeGain(_ raw: Float) -> Float {
+        guard raw.isFinite else {
+            if raw == .infinity { return maxGain }
+            if raw == -.infinity { return minGain }
+            return defaultGain
+        }
+        return min(max(minGain, raw), maxGain)
+    }
+
+    /// Sanitizes a control-plane percentage into `[0.0, 200.0]`, mapping `NaN` to `100.0`.
+    public static func sanitizePercent(_ raw: Double) -> Double {
+        guard raw.isFinite else {
+            if raw == .infinity { return maxPercent }
+            if raw == -.infinity { return minPercent }
+            return defaultPercent
+        }
+        return min(max(minPercent, raw), maxPercent)
+    }
+
+    /// Applies soft-knee limiting to a normalized sample so output stays finite in `[-1.0, 1.0]`.
+    @inline(__always)
+    public static func softLimit(_ sample: Float) -> Float {
+        guard sample.isFinite else { return 0.0 }
+        let absX = abs(sample)
+        guard absX > knee else { return sample }
+        let excess = absX - knee
+        let denom = headroom + excess
+        guard denom.isFinite, denom > 0 else {
+            return sample >= 0 ? 1.0 : -1.0
+        }
+        let limited = knee + headroom * (excess / denom)
+        guard limited.isFinite else {
+            return sample >= 0 ? 1.0 : -1.0
+        }
+        let signed = sample >= 0 ? limited : -limited
+        return min(max(-1.0, signed), 1.0)
+    }
+
+    /// Applies `0–200%` gain followed by soft-knee limiting on the real-time audio thread.
+    /// Non-finite samples or gains fail safe to `0.0`.
+    @inline(__always)
+    public static func apply(normalizedSample sample: Float, gain: Float) -> Float {
+        guard sample.isFinite, gain.isFinite else { return 0.0 }
+        let safeGain = min(max(minGain, gain), maxGain)
+        if safeGain == 0.0 { return 0.0 }
+        let scaled = sample * safeGain
+        return softLimit(scaled)
     }
 }
 

@@ -283,13 +283,19 @@ export class DualRoomServerLoopbackEngine {
   private readonly roomFactory: LiveKitRoomFactory;
   private pubRoom: LiveKitRoomLike | null = null;
   private subRoom: LiveKitRoomLike | null = null;
+  private trackSubscribedHandler: (() => void) | null = null;
   private activeSessionId: string | null = null;
   private telemetry: LoopbackTelemetry | null = null;
   private muted = false;
   private gain = LOOPBACK_DEFAULT_GAIN;
+  private readonly onTelemetryUpdate?: (telemetry: LoopbackTelemetry | null) => void;
 
-  constructor(roomFactory: LiveKitRoomFactory) {
+  constructor(
+    roomFactory: LiveKitRoomFactory,
+    onTelemetryUpdate?: (telemetry: LoopbackTelemetry | null) => void,
+  ) {
     this.roomFactory = roomFactory;
+    this.onTelemetryUpdate = onTelemetryUpdate;
   }
 
   isRunning(): boolean {
@@ -323,14 +329,21 @@ export class DualRoomServerLoopbackEngine {
       adaptiveStream: false,
       dynacast: false,
       singlePeerConnection: true,
+      webAudioMix: false,
     });
     const subRoom = this.roomFactory.createRoom({
       adaptiveStream: false,
       dynacast: false,
       singlePeerConnection: true,
+      webAudioMix: false,
     });
 
+    const onTrackSubscribed = () => {
+      this.applySubscriberVolume(subRoom);
+    };
+
     try {
+      subRoom.on("trackSubscribed", onTrackSubscribed);
       await pubRoom.connect(session.url, session.publisher_token);
       await subRoom.connect(session.url, session.subscriber_token);
       if (pubRoom.localParticipant?.setMicrophoneEnabled) {
@@ -340,6 +353,7 @@ export class DualRoomServerLoopbackEngine {
 
       this.pubRoom = pubRoom;
       this.subRoom = subRoom;
+      this.trackSubscribedHandler = onTrackSubscribed;
       this.activeSessionId = session.session_id;
       this.telemetry = {
         rtt_ms: null,
@@ -349,15 +363,25 @@ export class DualRoomServerLoopbackEngine {
         audio_codec: "opus",
         audio_profile: session.audio_profile,
       };
+      this.onTelemetryUpdate?.(this.telemetry);
     } catch {
       // Never echo underlying SDK errors that might include room name or JWT tokens.
+      subRoom.off?.("trackSubscribed", onTrackSubscribed);
       await Promise.allSettled([subRoom.disconnect(true), pubRoom.disconnect(true)]);
       this.pubRoom = null;
       this.subRoom = null;
+      this.trackSubscribedHandler = null;
       this.activeSessionId = null;
       this.telemetry = null;
+      this.onTelemetryUpdate?.(null);
       throw new Error("Failed to establish dual-room SFU loopback session.");
     }
+  }
+
+  updateTelemetry(partial: Partial<LoopbackTelemetry>): void {
+    if (!this.telemetry) return;
+    this.telemetry = { ...this.telemetry, ...partial };
+    this.onTelemetryUpdate?.(this.telemetry);
   }
 
   setGain(gain: number): number {
@@ -394,10 +418,17 @@ export class DualRoomServerLoopbackEngine {
     const sessionId = this.activeSessionId;
     const subRoom = this.subRoom;
     const pubRoom = this.pubRoom;
+    const handler = this.trackSubscribedHandler;
     this.activeSessionId = null;
     this.subRoom = null;
     this.pubRoom = null;
+    this.trackSubscribedHandler = null;
     this.telemetry = null;
+    this.onTelemetryUpdate?.(null);
+
+    if (subRoom && handler) {
+      subRoom.off?.("trackSubscribed", handler);
+    }
 
     await Promise.allSettled([
       subRoom ? subRoom.disconnect(true) : Promise.resolve(),

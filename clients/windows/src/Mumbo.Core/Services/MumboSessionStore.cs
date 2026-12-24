@@ -1138,6 +1138,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     public async Task ConnectAsync(ServerBookmark bookmark, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(bookmark);
+        await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
         IsBusy = true;
         try
         {
@@ -1496,7 +1497,21 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 AudioProfile: session.AudioProfile);
             NotifyLoopbackChanged();
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (OperationCanceledException)
+        {
+            if (createdSessionId is not null)
+            {
+                await TryDeleteLoopbackSessionAsync(client, createdSessionId).ConfigureAwait(false);
+            }
+
+            _activeLoopbackSessionId = null;
+            _loopbackMode = LoopbackMode.Off;
+            _isLoopbackUplinkPaused = false;
+            _loopbackTelemetry = null;
+            NotifyLoopbackChanged();
+            throw;
+        }
+        catch (Exception ex)
         {
             if (createdSessionId is not null)
             {

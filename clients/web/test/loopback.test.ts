@@ -125,74 +125,103 @@ test("DualRoomServerLoopbackEngine isolates pub/sub rooms, scales volume, and re
   const connectedTokens: string[] = [];
   let disconnects = 0;
   let micEnabledCalls: boolean[] = [];
+  const createdOptions: Array<{ webAudioMix?: boolean }> = [];
+  const subListeners = new Map<string, Array<() => void>>();
   let remoteVolume = 1;
+  let roomIndex = 0;
 
-  const makeRoom = (): LiveKitRoomLike => ({
-    isRecording: false,
-    localParticipant: {
-      identity: "p",
-      async setMicrophoneEnabled(enabled: boolean) {
-        micEnabledCalls.push(enabled);
+  const makeRoom = (): LiveKitRoomLike => {
+    const idx = roomIndex++;
+    return {
+      isRecording: false,
+      localParticipant: {
+        identity: "p",
+        async setMicrophoneEnabled(enabled: boolean) {
+          micEnabledCalls.push(enabled);
+        },
       },
-    },
-    remoteParticipants: new Map([
-      [
-        "pub-alice",
-        {
-          identity: "pub-alice",
-          audioTrackPublications: new Map([
-            [
-              "tr-1",
-              {
-                track: {
-                  setVolume(v: number) {
-                    remoteVolume = v;
+      remoteParticipants: new Map([
+        [
+          "pub-alice",
+          {
+            identity: "pub-alice",
+            audioTrackPublications: new Map([
+              [
+                "tr-1",
+                {
+                  track: {
+                    setVolume(v: number) {
+                      remoteVolume = v;
+                    },
                   },
                 },
-              },
-            ],
-          ]),
-        },
-      ],
-    ]),
-    async connect(_url: string, token: string) {
-      connectedTokens.push(token);
-      if (token === "FAIL_SECRET_TOKEN") {
-        throw new Error(`boom ${token}`);
-      }
-    },
-    async disconnect() {
-      disconnects += 1;
-    },
-    on() {
-      return this;
-    },
-    off() {
-      return this;
-    },
-    registerTextStreamHandler() {},
-    unregisterTextStreamHandler() {},
-    registerByteStreamHandler() {},
-    unregisterByteStreamHandler() {},
-  });
-
-  const factory: LiveKitRoomFactory = {
-    createRoom: () => makeRoom(),
+              ],
+            ]),
+          },
+        ],
+      ]),
+      async connect(_url: string, token: string) {
+        connectedTokens.push(token);
+        if (token === "FAIL_SECRET_TOKEN") {
+          throw new Error(`boom ${token}`);
+        }
+      },
+      async disconnect() {
+        disconnects += 1;
+      },
+      on(event: string, handler: (...args: unknown[]) => void) {
+        if (idx === 1) {
+          const list = subListeners.get(event) ?? [];
+          list.push(() => handler());
+          subListeners.set(event, list);
+        }
+        return this;
+      },
+      off(event: string) {
+        if (idx === 1) subListeners.delete(event);
+        return this;
+      },
+      registerTextStreamHandler() {},
+      unregisterTextStreamHandler() {},
+      registerByteStreamHandler() {},
+      unregisterByteStreamHandler() {},
+    };
   };
 
-  const engine = new DualRoomServerLoopbackEngine(factory);
+  const factory: LiveKitRoomFactory = {
+    createRoom: (options) => {
+      createdOptions.push(options);
+      return makeRoom();
+    },
+  };
+
+  let lastTelemetry: unknown = null;
+  const engine = new DualRoomServerLoopbackEngine(factory, (tel) => {
+    lastTelemetry = tel;
+  });
   await engine.start(makeFakeSession(), 0.75, false);
   assert.equal(engine.isRunning(), true);
+  assert.equal(createdOptions.length, 2);
+  assert.equal(createdOptions[0].webAudioMix, false);
+  assert.equal(createdOptions[1].webAudioMix, false);
   assert.deepEqual(connectedTokens, ["SECRET_PUB_JWT_TOKEN", "SECRET_SUB_JWT_TOKEN"]);
   assert.deepEqual(micEnabledCalls, [true]);
   assert.equal(remoteVolume, 0.75);
 
+  // Late trackSubscribed applies current gain & deafen state.
+  remoteVolume = 1;
   engine.setMuted(true);
+  remoteVolume = 1;
+  for (const fn of subListeners.get("trackSubscribed") ?? []) fn();
   assert.equal(remoteVolume, 0);
+
+  engine.updateTelemetry({ rtt_ms: 19, jitter_ms: 1.2 });
+  assert.equal((lastTelemetry as { rtt_ms?: number } | null)?.rtt_ms, 19);
 
   const stoppedId = await engine.stop();
   assert.equal(stoppedId, "web-lb-1");
   assert.equal(disconnects, 2);
+  assert.equal(lastTelemetry, null);
 
   await assert.rejects(
     () => engine.start(makeFakeSession({ publisher_token: "FAIL_SECRET_TOKEN" }), 0.8, false),

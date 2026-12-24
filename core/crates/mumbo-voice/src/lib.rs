@@ -1666,18 +1666,27 @@ impl LockFreeSpscRingBuffer {
     pub fn pop_scaled(&self, output: &mut [i16], gain: f32, muted: bool) -> usize {
         use std::sync::atomic::Ordering;
         let mut read = self.read_idx.load(Ordering::Relaxed);
-        let write = self.write_idx.load(Ordering::Acquire);
+        // Load `target_epoch` BEFORE `reset_target_write` and `write_idx` so any
+        // observed reset cursor is strictly `<= write` under concurrent push/reset.
         let target_epoch = self.reset_epoch.load(Ordering::Acquire);
         let current_epoch = self.consumer_epoch.load(Ordering::Relaxed);
-        if target_epoch != current_epoch {
-            let target_read = self.reset_target_write.load(Ordering::Acquire);
+        let (target_read_opt, next_epoch) = if target_epoch != current_epoch {
+            (
+                Some(self.reset_target_write.load(Ordering::Acquire)),
+                target_epoch,
+            )
+        } else {
+            (None, current_epoch)
+        };
+        let write = self.write_idx.load(Ordering::Acquire);
+        if let Some(target_read) = target_read_opt {
             let available = write.wrapping_sub(read);
-            let skip = target_read.wrapping_sub(read);
-            if skip > 0 && skip <= available {
-                read = target_read;
+            let skip = target_read.wrapping_sub(read).min(available);
+            if skip > 0 {
+                read = read.wrapping_add(skip);
                 self.read_idx.store(read, Ordering::Release);
             }
-            self.consumer_epoch.store(target_epoch, Ordering::Release);
+            self.consumer_epoch.store(next_epoch, Ordering::Release);
         }
 
         let available = write.wrapping_sub(read);
@@ -2739,7 +2748,10 @@ impl VoiceTransport for MockVoiceTransport {
     }
 }
 
+pub mod dsp;
 pub mod ffi;
+
+pub use dsp::*;
 
 /// Optional LiveKit adapter boundary compiled only when `--features livekit` is
 /// enabled. Keeps default desktop CI builds free of WebRTC/native dependencies.
