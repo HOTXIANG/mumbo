@@ -48,6 +48,7 @@ type Server struct {
 	policy            policy.Store
 	disconnectHook    DisconnectHook
 	policyAuditHook   PolicyAuditHook
+	auditHook         AuditHook
 	health            observability.HealthChecker
 	metrics           *observability.Metrics
 	startedAt         time.Time
@@ -203,6 +204,9 @@ func NewHandlerWithOptions(
 	}
 	if s.webhookDiag == nil {
 		s.webhookDiag = NewWebhookDiagnostics()
+	}
+	if s.presence != nil && s.mcpPresence == nil {
+		s.mcpPresence = events.NewPresenceStoreWithBackend(s.presence)
 	}
 	if s.mcpPresence == nil {
 		s.mcpPresence = events.NewPresenceStore()
@@ -559,8 +563,9 @@ func (s *Server) handleLiveKitWebhook(w http.ResponseWriter, r *http.Request) {
 
 	if s.presence != nil {
 		s.presence.HandleWebhookEvent(event, s.resolveChannelID)
+	} else {
+		s.mcpPresence.ApplyWebhook(event.Event, event.Room.Name, event.Participant.Identity, event.Participant.Name)
 	}
-	s.mcpPresence.ApplyWebhook(event.Event, event.Room.Name, event.Participant.Identity, event.Participant.Name)
 	s.metrics.RecordWebhookEvent(event.Event, true)
 	s.webhookDiag.recordVerified(event.Event)
 	s.eventLog.Record("webhook_received", event.Event, map[string]any{

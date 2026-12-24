@@ -48,6 +48,22 @@ func (f *fakeRoomManager) ListParticipants(_ context.Context, _ string) ([]livek
 	return nil, nil
 }
 
+func (f *fakeRoomManager) RemoveParticipant(_ context.Context, _, _ string) error {
+	return nil
+}
+
+func (f *fakeRoomManager) MutePublishedTrack(_ context.Context, _, _, _ string, _ bool) error {
+	return nil
+}
+
+func (f *fakeRoomManager) UpdateParticipant(_ context.Context, _ livekit.UpdateParticipantRequest) (*livekit.ParticipantSnapshot, error) {
+	return nil, nil
+}
+
+func (f *fakeRoomManager) MoveParticipant(_ context.Context, _, _, _ string) error {
+	return nil
+}
+
 func signWebhook(t *testing.T, body []byte) string {
 	t.Helper()
 	sum := sha256.Sum256(body)

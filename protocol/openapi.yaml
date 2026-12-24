@@ -827,6 +827,465 @@ paths:
         "404":
           description: Admin endpoints disabled (fail-closed)
 
+  /api/v1/admin/rooms:
+    get:
+      tags: [admin]
+      operationId: adminListRooms
+      summary: List live rooms and channel mappings with presence freshness
+      description: |
+        Requires `viewer` role or higher. Returns live LiveKit room summaries merged
+        with configured channels and presence freshness metadata (`webhook`,
+        `livekit_poll`, `none`, stale flag, and warning). Never returns tokens or secrets.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      responses:
+        "200":
+          description: Live room summaries and freshness status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminRoomsResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Admin endpoints disabled (fail-closed)
+
+  /api/v1/admin/rooms/{roomName}/participants:
+    parameters:
+      - name: roomName
+        in: path
+        required: true
+        description: LiveKit room name
+        schema:
+          type: string
+          minLength: 1
+    get:
+      tags: [admin]
+      operationId: adminListRoomParticipants
+      summary: List participants in a live room
+      description: |
+        Requires `viewer` role or higher. Returns participant summaries enriched with
+        server-side mute/deafen moderation state and presence freshness metadata.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      responses:
+        "200":
+          description: Room participant summaries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminRoomParticipantsResponse"
+        "400":
+          description: Invalid room name
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Admin endpoints disabled (fail-closed)
+
+  /api/v1/admin/rooms/{roomName}/participants/{identity}/kick:
+    parameters:
+      - name: roomName
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - name: identity
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+    post:
+      tags: [admin]
+      operationId: adminKickParticipant
+      summary: Remove a participant from a live room
+      description: Requires `moderator` role or higher. Invokes LiveKit `RoomService.RemoveParticipant`.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminKickRequest"
+      responses:
+        "200":
+          description: Participant kicked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminModerationResponse"
+        "400":
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden Origin, CSRF failure, or insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Participant not found or admin disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: LiveKit SFU error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: LiveKit room manager unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/rooms/{roomName}/participants/{identity}/mute:
+    parameters:
+      - name: roomName
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - name: identity
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+    post:
+      tags: [admin]
+      operationId: adminMuteParticipant
+      summary: Server-mute or unmute a participant's audio tracks
+      description: |
+        Requires `moderator` role or higher. Invokes LiveKit `RoomService.MutePublishedTrack`.
+        Rejects unmuting a currently deafened participant with `409 Conflict`.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminMuteRequest"
+      responses:
+        "200":
+          description: Participant mute state updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminModerationResponse"
+        "400":
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden Origin, CSRF failure, or insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Participant not found or admin disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Cannot unmute while participant is deafened
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: LiveKit SFU error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: LiveKit room manager unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/rooms/{roomName}/participants/{identity}/deafen:
+    parameters:
+      - name: roomName
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - name: identity
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+    post:
+      tags: [admin]
+      operationId: adminDeafenParticipant
+      summary: Server-deafen or undeafen a participant
+      description: |
+        Requires `moderator` role or higher. Setting `deafened=true` forces `muted=true`,
+        preserves `was_muted_before_deafen`, sets `CanSubscribe: false` via LiveKit
+        `UpdateParticipant`, and mutes published audio tracks. Setting `deafened=false`
+        restores `CanSubscribe: true` and prior mute intent.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminDeafenRequest"
+      responses:
+        "200":
+          description: Participant deafen state updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminModerationResponse"
+        "400":
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden Origin, CSRF failure, or insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Participant not found or admin disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: LiveKit SFU error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: LiveKit room manager unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/rooms/{roomName}/participants/{identity}/move:
+    parameters:
+      - name: roomName
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - name: identity
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+    post:
+      tags: [admin]
+      operationId: adminMoveParticipant
+      summary: Move a participant to another channel's LiveKit room
+      description: |
+        Requires `moderator` role or higher. Validates target channel existence and
+        `max_users` capacity before invoking LiveKit `RoomService.MoveParticipant`.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminMoveRequest"
+      responses:
+        "200":
+          description: Participant moved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminModerationResponse"
+        "400":
+          description: Invalid request or same target channel
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden Origin, CSRF failure, or insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target channel or participant not found, or admin disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Target channel has reached max_users capacity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "501":
+          description: MoveParticipant RPC is not implemented by the connected LiveKit SFU
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: LiveKit SFU error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: LiveKit room manager unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/channels/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Channel identifier
+        schema:
+          type: string
+          minLength: 1
+    patch:
+      tags: [admin]
+      operationId: adminUpdateChannel
+      summary: Atomically update channel metadata or parent
+      description: |
+        Requires `moderator` role or higher. Performs an atomic partial update on
+        `name`, `description`, `position`, `max_users`, and/or `parent_id`. Rejects
+        parent-child cycles and root channel rename/parent changes with `400`.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateChannelRequest"
+      responses:
+        "200":
+          description: Updated channel
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Channel"
+        "400":
+          description: Invalid payload, hierarchy cycle, or protected root rename/reparent
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden Origin, CSRF failure, or insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel or parent channel not found, or admin disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Duplicate sibling channel name
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/admin/bans:
     get:
       tags: [admin]
@@ -2174,6 +2633,226 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/MCPToolCallStats"
+
+    UpdateChannelRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        parent_id:
+          type: string
+          minLength: 1
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        description:
+          type: string
+          maxLength: 512
+        position:
+          type: integer
+          minimum: 0
+        max_users:
+          type: integer
+          minimum: 0
+
+    AdminRoomSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - room_name
+        - num_participants
+        - max_participants
+        - active
+      properties:
+        room_name:
+          type: string
+        channel_id:
+          type: string
+        channel_name:
+          type: string
+        num_participants:
+          type: integer
+          minimum: 0
+        max_participants:
+          type: integer
+          minimum: 0
+        active:
+          type: boolean
+        started_at:
+          type: string
+          format: date-time
+
+    AdminRoomsResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - rooms
+        - active_count
+        - total_users
+        - source
+        - stale
+      properties:
+        rooms:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminRoomSummary"
+        active_count:
+          type: integer
+          minimum: 0
+        total_users:
+          type: integer
+          minimum: 0
+        source:
+          type: string
+          enum: [none, webhook, livekit_poll]
+        last_updated_at:
+          type: string
+          format: date-time
+        stale:
+          type: boolean
+        warning:
+          type: string
+
+    AdminParticipantSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - identity
+        - display_name
+        - room_name
+        - is_muted
+        - is_deafened
+        - was_muted_before_deafen
+        - joined_at
+      properties:
+        identity:
+          type: string
+        display_name:
+          type: string
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        is_muted:
+          type: boolean
+        is_deafened:
+          type: boolean
+        was_muted_before_deafen:
+          type: boolean
+        can_subscribe:
+          type: boolean
+        can_publish:
+          type: boolean
+        joined_at:
+          type: string
+          format: date-time
+
+    AdminRoomParticipantsResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - room_name
+        - participants
+        - source
+        - stale
+      properties:
+        room_name:
+          type: string
+        channel_id:
+          type: string
+        participants:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminParticipantSummary"
+        source:
+          type: string
+          enum: [none, webhook, livekit_poll]
+        last_updated_at:
+          type: string
+          format: date-time
+        stale:
+          type: boolean
+        warning:
+          type: string
+
+    AdminKickRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          maxLength: 256
+
+    AdminMuteRequest:
+      type: object
+      additionalProperties: false
+      required: [muted]
+      properties:
+        muted:
+          type: boolean
+        reason:
+          type: string
+          maxLength: 256
+
+    AdminDeafenRequest:
+      type: object
+      additionalProperties: false
+      required: [deafened]
+      properties:
+        deafened:
+          type: boolean
+        reason:
+          type: string
+          maxLength: 256
+
+    AdminMoveRequest:
+      type: object
+      additionalProperties: false
+      required: [target_channel_id]
+      properties:
+        target_channel_id:
+          type: string
+          minLength: 1
+        reason:
+          type: string
+          maxLength: 256
+
+    AdminModerationResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - room_name
+        - identity
+        - action
+        - ok
+      properties:
+        room_name:
+          type: string
+        identity:
+          type: string
+        action:
+          type: string
+          enum: [kick, mute, deafen, move]
+        reason:
+          type: string
+        ok:
+          type: boolean
+        muted:
+          type: boolean
+        deafened:
+          type: boolean
+        was_muted_before_deafen:
+          type: boolean
+        can_subscribe:
+          type: boolean
+        muted_track_sids:
+          type: array
+          items:
+            type: string
+        target_channel_id:
+          type: string
+        destination_room:
+          type: string
 
     AdminBan:
       type: object

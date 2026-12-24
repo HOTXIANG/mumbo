@@ -1,0 +1,287 @@
+package livekit
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"strings"
+
+	"github.com/livekit/protocol/auth"
+	lkproto "github.com/livekit/protocol/livekit"
+	"github.com/twitchtv/twirp"
+)
+
+var (
+	// ErrParticipantNotFound indicates the target participant (or room) was not found in LiveKit.
+	ErrParticipantNotFound = errors.New("livekit participant not found")
+	// ErrUnsupportedRPC indicates the connected LiveKit SFU does not implement the requested RPC.
+	ErrUnsupportedRPC = errors.New("livekit RPC not supported by SFU")
+)
+
+// ParticipantPermissionUpdate specifies partial permission updates for a participant.
+// Nil fields preserve existing values fetched from LiveKit when updating permissions.
+type ParticipantPermissionUpdate struct {
+	CanSubscribe   *bool
+	CanPublish     *bool
+	CanPublishData *bool
+	CanUpdateMeta  *bool
+}
+
+// UpdateParticipantRequest captures parameters for LiveKit RoomService.UpdateParticipant.
+type UpdateParticipantRequest struct {
+	RoomName   string
+	Identity   string
+	Name       string
+	Metadata   string
+	Permission *ParticipantPermissionUpdate
+	Attributes map[string]string
+}
+
+// RemoveParticipant kicks a participant from a LiveKit room via RoomService.RemoveParticipant.
+func (m *TwirpRoomManager) RemoveParticipant(ctx context.Context, roomName, identity string) error {
+	roomName = strings.TrimSpace(roomName)
+	identity = strings.TrimSpace(identity)
+	if roomName == "" {
+		return errors.New("room name must not be empty")
+	}
+	if identity == "" {
+		return errors.New("participant identity must not be empty")
+	}
+
+	grant := &auth.VideoGrant{
+		RoomAdmin: true,
+		Room:      roomName,
+	}
+	return m.doWithRetry(ctx, grant, func(callCtx context.Context) error {
+		_, err := m.client.RemoveParticipant(callCtx, &lkproto.RoomParticipantIdentity{
+			Room:     roomName,
+			Identity: identity,
+		})
+		if isTwirpCode(err, twirp.NotFound) {
+			return fmt.Errorf("%w: %w", ErrParticipantNotFound, err)
+		}
+		return err
+	})
+}
+
+// MutePublishedTrack mutes or unmutes a specific published track via RoomService.MutePublishedTrack.
+func (m *TwirpRoomManager) MutePublishedTrack(ctx context.Context, roomName, identity, trackSID string, muted bool) error {
+	roomName = strings.TrimSpace(roomName)
+	identity = strings.TrimSpace(identity)
+	trackSID = strings.TrimSpace(trackSID)
+	if roomName == "" {
+		return errors.New("room name must not be empty")
+	}
+	if identity == "" {
+		return errors.New("participant identity must not be empty")
+	}
+	if trackSID == "" {
+		return errors.New("track SID must not be empty")
+	}
+
+	grant := &auth.VideoGrant{
+		RoomAdmin: true,
+		Room:      roomName,
+	}
+	return m.doWithRetry(ctx, grant, func(callCtx context.Context) error {
+		_, err := m.client.MutePublishedTrack(callCtx, &lkproto.MuteRoomTrackRequest{
+			Room:     roomName,
+			Identity: identity,
+			TrackSid: trackSID,
+			Muted:    muted,
+		})
+		if isTwirpCode(err, twirp.NotFound) {
+			return fmt.Errorf("%w: %w", ErrParticipantNotFound, err)
+		}
+		return err
+	})
+}
+
+// UpdateParticipant updates participant metadata, attributes, name, or permissions
+// via RoomService.UpdateParticipant. When Permission has unset fields, existing
+// permissions are fetched first via GetParticipant so unrelated grants are preserved.
+func (m *TwirpRoomManager) UpdateParticipant(ctx context.Context, req UpdateParticipantRequest) (*ParticipantSnapshot, error) {
+	roomName := strings.TrimSpace(req.RoomName)
+	identity := strings.TrimSpace(req.Identity)
+	if roomName == "" {
+		return nil, errors.New("room name must not be empty")
+	}
+	if identity == "" {
+		return nil, errors.New("participant identity must not be empty")
+	}
+
+	grant := &auth.VideoGrant{
+		RoomAdmin: true,
+		Room:      roomName,
+	}
+
+	var updated *ParticipantSnapshot
+	err := m.doWithRetry(ctx, grant, func(callCtx context.Context) error {
+		var perm *lkproto.ParticipantPermission
+		if req.Permission != nil {
+			var err error
+			perm, err = m.mergeParticipantPermission(callCtx, roomName, identity, req.Permission)
+			if err != nil {
+				return err
+			}
+		}
+
+		rpcReq := &lkproto.UpdateParticipantRequest{
+			Room:       roomName,
+			Identity:   identity,
+			Name:       req.Name,
+			Metadata:   req.Metadata,
+			Permission: perm,
+		}
+		if len(req.Attributes) > 0 {
+			rpcReq.Attributes = maps.Clone(req.Attributes)
+		}
+
+		info, err := m.client.UpdateParticipant(callCtx, rpcReq)
+		if err != nil {
+			if isTwirpCode(err, twirp.NotFound) {
+				return fmt.Errorf("%w: %w", ErrParticipantNotFound, err)
+			}
+			return err
+		}
+		if info != nil {
+			snap := participantSnapshotFromProto(roomName, info)
+			updated = &snap
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+// MoveParticipant moves a connected participant to another LiveKit room via
+// RoomService.MoveParticipant.
+func (m *TwirpRoomManager) MoveParticipant(ctx context.Context, roomName, identity, destinationRoom string) error {
+	roomName = strings.TrimSpace(roomName)
+	identity = strings.TrimSpace(identity)
+	destinationRoom = strings.TrimSpace(destinationRoom)
+	if roomName == "" {
+		return errors.New("room name must not be empty")
+	}
+	if identity == "" {
+		return errors.New("participant identity must not be empty")
+	}
+	if destinationRoom == "" {
+		return errors.New("destination room must not be empty")
+	}
+
+	grant := &auth.VideoGrant{
+		RoomAdmin:       true,
+		Room:            roomName,
+		DestinationRoom: destinationRoom,
+	}
+	return m.doWithRetry(ctx, grant, func(callCtx context.Context) error {
+		_, err := m.client.MoveParticipant(callCtx, &lkproto.MoveParticipantRequest{
+			Room:            roomName,
+			Identity:        identity,
+			DestinationRoom: destinationRoom,
+		})
+		if isTwirpCode(err, twirp.NotFound) {
+			return fmt.Errorf("%w: %w", ErrParticipantNotFound, err)
+		}
+		if isTwirpCode(err, twirp.Unimplemented) {
+			return fmt.Errorf("%w: %w", ErrUnsupportedRPC, err)
+		}
+		return err
+	})
+}
+
+func (m *TwirpRoomManager) mergeParticipantPermission(
+	ctx context.Context,
+	roomName, identity string,
+	patch *ParticipantPermissionUpdate,
+) (*lkproto.ParticipantPermission, error) {
+	base := &lkproto.ParticipantPermission{
+		CanSubscribe:   true,
+		CanPublish:     true,
+		CanPublishData: true,
+	}
+	needsFetch := patch.CanSubscribe == nil ||
+		patch.CanPublish == nil ||
+		patch.CanPublishData == nil ||
+		patch.CanUpdateMeta == nil
+
+	if needsFetch {
+		info, err := m.client.GetParticipant(ctx, &lkproto.RoomParticipantIdentity{
+			Room:     roomName,
+			Identity: identity,
+		})
+		if err != nil {
+			if isTwirpCode(err, twirp.NotFound) {
+				return nil, fmt.Errorf("%w: %w", ErrParticipantNotFound, err)
+			}
+			return nil, err
+		}
+		if existing := info.GetPermission(); existing != nil {
+			base = &lkproto.ParticipantPermission{
+				CanSubscribe:            existing.GetCanSubscribe(),
+				CanPublish:              existing.GetCanPublish(),
+				CanPublishData:          existing.GetCanPublishData(),
+				CanPublishSources:       append([]lkproto.TrackSource(nil), existing.GetCanPublishSources()...),
+				Hidden:                  existing.GetHidden(),
+				CanUpdateMetadata:       existing.GetCanUpdateMetadata(),
+				CanSubscribeMetrics:     existing.GetCanSubscribeMetrics(),
+				CanManageAgentSession:   existing.GetCanManageAgentSession(),
+				CanReceiveSensitiveData: append([]lkproto.SensitivityClass(nil), existing.GetCanReceiveSensitiveData()...),
+			}
+		}
+	}
+
+	if patch.CanSubscribe != nil {
+		base.CanSubscribe = *patch.CanSubscribe
+	}
+	if patch.CanPublish != nil {
+		base.CanPublish = *patch.CanPublish
+	}
+	if patch.CanPublishData != nil {
+		base.CanPublishData = *patch.CanPublishData
+	}
+	if patch.CanUpdateMeta != nil {
+		base.CanUpdateMetadata = *patch.CanUpdateMeta
+	}
+	return base, nil
+}
+
+func participantSnapshotFromProto(roomName string, p *lkproto.ParticipantInfo) ParticipantSnapshot {
+	displayName := strings.TrimSpace(p.GetName())
+	if displayName == "" {
+		displayName = p.GetIdentity()
+	}
+	canSubscribe := true
+	canPublish := true
+	if perm := p.GetPermission(); perm != nil {
+		canSubscribe = perm.GetCanSubscribe()
+		canPublish = perm.GetCanPublish()
+	}
+	var audioTracks []TrackSnapshot
+	for _, t := range p.GetTracks() {
+		if t == nil || t.GetType() != lkproto.TrackType_AUDIO {
+			continue
+		}
+		if sid := strings.TrimSpace(t.GetSid()); sid != "" {
+			audioTracks = append(audioTracks, TrackSnapshot{
+				SID:   sid,
+				Type:  "audio",
+				Muted: t.GetMuted(),
+			})
+		}
+	}
+	return ParticipantSnapshot{
+		Identity:     p.GetIdentity(),
+		Name:         displayName,
+		RoomName:     roomName,
+		IsMuted:      participantAudioMuted(p),
+		CanSubscribe: canSubscribe,
+		CanPublish:   canPublish,
+		AudioTracks:  audioTracks,
+		JoinedAt:     participantJoinedAt(p),
+	}
+}

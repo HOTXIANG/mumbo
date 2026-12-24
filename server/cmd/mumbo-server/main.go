@@ -81,7 +81,8 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	}
 
 	eventLog := events.NewLog(events.DefaultLogCapacity)
-	mcpPresence := events.NewPresenceStore()
+	tracker := presence.NewTracker()
+	mcpPresence := events.NewPresenceStoreWithBackend(tracker)
 	startedAt := time.Now().UTC()
 
 	var policyStore policy.Store
@@ -132,8 +133,6 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	if err != nil {
 		return err
 	}
-
-	tracker := presence.NewTracker()
 
 	reconcileCtx, cancelReconcile := context.WithTimeout(context.Background(), reconcileTimeout)
 	reconcileInitialPresence(reconcileCtx, roomManager, store, tracker, logger)
