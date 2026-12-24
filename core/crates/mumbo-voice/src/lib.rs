@@ -433,30 +433,12 @@ impl VoiceTransport for MockVoiceTransport {
     }
 }
 
+pub mod ffi;
+
 /// Optional LiveKit adapter boundary compiled only when `--features livekit` is
 /// enabled. Keeps default desktop CI builds free of WebRTC/native dependencies.
 #[cfg(feature = "livekit")]
-pub mod livekit_adapter {
-    use super::*;
-
-    /// Placeholder configuration for future `livekit::Room` transport wiring.
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct LiveKitAdapterConfig {
-        pub auto_subscribe: bool,
-        pub dynacast: bool,
-        pub fast_switch_rpc_method: String,
-    }
-
-    impl Default for LiveKitAdapterConfig {
-        fn default() -> Self {
-            Self {
-                auto_subscribe: true,
-                dynacast: false,
-                fast_switch_rpc_method: "mumbo.channel.switch".to_string(),
-            }
-        }
-    }
-}
+pub mod livekit_adapter;
 
 #[cfg(test)]
 mod tests {
