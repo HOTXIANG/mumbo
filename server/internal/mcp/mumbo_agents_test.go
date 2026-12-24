@@ -3,7 +3,10 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -154,5 +157,92 @@ func TestMCPAgentDispatchToolsAndE2EEFailClosed(t *testing.T) {
 	evRaw, _ := json.Marshal(eventLog.List("", 50))
 	if strings.Contains(string(evRaw), apiSecret) || strings.Contains(string(evRaw), mcpSecret) {
 		t.Fatalf("event log leaked secret: %s", string(evRaw))
+	}
+}
+
+func TestMCPListAgentDispatchesUncreatedRoomReturnsEmptyWithoutError(t *testing.T) {
+	const (
+		apiKey    = "devkey"
+		apiSecret = "super-secret-livekit-api-secret-32bytes"
+	)
+
+	var attempts atomic.Int32
+	lkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/twirp/livekit.AgentDispatchService/ListDispatch" {
+			t.Fatalf("unexpected Twirp path: %s", r.URL.Path)
+		}
+		attempts.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"code":"unavailable","msg":"no response from servers"}`))
+	}))
+	defer lkSrv.Close()
+
+	mgr, err := livekit.NewTwirpRoomManager(
+		"ws://"+strings.TrimPrefix(lkSrv.URL, "http://"),
+		apiKey,
+		apiSecret,
+		livekit.WithMaxAttempts(3),
+		livekit.WithRetryBaseDelay(time.Second),
+	)
+	if err != nil {
+		t.Fatalf("NewTwirpRoomManager: %v", err)
+	}
+
+	cfg := config.Config{
+		ServerName:       "Mumbo",
+		ServerVersion:    "0.1.0",
+		ProtocolVersion:  "1",
+		LiveKitURL:       "ws://" + strings.TrimPrefix(lkSrv.URL, "http://"),
+		LiveKitAPIKey:    apiKey,
+		LiveKitAPISecret: apiSecret,
+		MCPEnabled:       true,
+		MCPPath:          "/mcp",
+	}
+
+	store := channel.NewStore()
+	srv := NewMumboServer(cfg, store, nil, events.NewLog(16), events.NewPresenceStore())
+	srv.SetAgentDispatcher(mgr)
+
+	payload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "list_agent_dispatches",
+			"arguments": map[string]any{"channel_id": "root"},
+		},
+	})
+	start := time.Now()
+	out, ok, err := srv.HandleRaw(context.Background(), payload)
+	elapsed := time.Since(start)
+	if err != nil || !ok {
+		t.Fatalf("HandleRaw(list_agent_dispatches): ok=%v err=%v", ok, err)
+	}
+	var resp struct {
+		Result CallToolResult `json:"result"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if resp.Result.IsError {
+		t.Fatalf("expected isError=false for uncreated room, got %+v", resp.Result.Content)
+	}
+	if len(resp.Result.Content) == 0 {
+		t.Fatalf("expected non-empty content")
+	}
+	var body struct {
+		ChannelID  string                          `json:"channel_id"`
+		RoomName   string                          `json:"room_name"`
+		Dispatches []livekit.AgentDispatchSnapshot `json:"dispatches"`
+	}
+	if err := json.Unmarshal([]byte(resp.Result.Content[0].Text), &body); err != nil {
+		t.Fatalf("unmarshal tool payload: %v", err)
+	}
+	if body.ChannelID != "root" || body.Dispatches == nil || len(body.Dispatches) != 0 {
+		t.Fatalf("unexpected payload: %+v", body)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("expected 1 attempt without retry stall, got %d (elapsed=%v)", attempts.Load(), elapsed)
 	}
 }
