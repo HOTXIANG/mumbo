@@ -529,11 +529,19 @@ func importMessages(ctx context.Context, db *sql.DB, dialect sqlstore.Dialect, p
 		if seq == 0 {
 			seq = uint64(i + 1)
 		}
+		var attachmentsJSON string
+		if len(m.AttachmentIDs) > 0 {
+			raw, err := json.Marshal(m.AttachmentIDs)
+			if err != nil {
+				return 0, 0, fmt.Errorf("encode imported message %q attachment_ids: %w", m.ID, err)
+			}
+			attachmentsJSON = string(raw)
+		}
 		if _, err := tx.ExecContext(ctx, dialect.Rebind(`
 			INSERT INTO messages (
 				seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-				recipient_identity, body, format, reply_to_id, tree_root_id, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(id) DO NOTHING
 		`),
 			seq,
@@ -548,6 +556,7 @@ func importMessages(ctx context.Context, db *sql.DB, dialect sqlstore.Dialect, p
 			string(m.Format),
 			m.ReplyToID,
 			m.TreeRootID,
+			attachmentsJSON,
 			m.CreatedAt.UTC().Format(time.RFC3339Nano),
 		); err != nil {
 			return 0, 0, fmt.Errorf("import message %q: %w", m.ID, err)

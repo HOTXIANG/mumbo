@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -116,14 +117,52 @@ func normalizeMsgListLimit(limit int) (int, error) {
 	return limit, nil
 }
 
+func validateMsgAttachmentIDs(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > message.MaxAttachmentsPerMessage {
+		return nil, fmt.Errorf("%w: attachment_ids exceeds maximum of %d", message.ErrInvalidInput, message.MaxAttachmentsPerMessage)
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		id, err := validateMsgOptionalID("attachment_id", item)
+		if err != nil {
+			return nil, err
+		}
+		if id == "" {
+			return nil, fmt.Errorf("%w: attachment_ids must not contain empty values", message.ErrInvalidInput)
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+func encodeAttachmentIDs(ids []string) (string, error) {
+	if len(ids) == 0 {
+		return "", nil
+	}
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
 func scanMessage(scanner interface {
 	Scan(dest ...any) error
 }) (message.Message, error) {
 	var (
-		m          message.Message
-		scopeStr   string
-		formatStr  string
-		createdRaw string
+		m              message.Message
+		scopeStr       string
+		formatStr      string
+		attachmentsRaw string
+		createdRaw     string
 	)
 	if err := scanner.Scan(
 		&m.Seq,
@@ -138,12 +177,18 @@ func scanMessage(scanner interface {
 		&formatStr,
 		&m.ReplyToID,
 		&m.TreeRootID,
+		&attachmentsRaw,
 		&createdRaw,
 	); err != nil {
 		return message.Message{}, err
 	}
 	m.Scope = message.Scope(scopeStr)
 	m.Format = message.Format(formatStr)
+	if strings.TrimSpace(attachmentsRaw) != "" {
+		if err := json.Unmarshal([]byte(attachmentsRaw), &m.AttachmentIDs); err != nil {
+			return message.Message{}, fmt.Errorf("parse message %q attachment_ids: %w", m.ID, err)
+		}
+	}
 	ts, err := parseTime(createdRaw)
 	if err != nil {
 		return message.Message{}, fmt.Errorf("parse message %q created_at: %w", m.ID, err)
@@ -173,9 +218,16 @@ func (s *MessageStore) Create(in message.CreateInput) (message.Message, bool, er
 	if err != nil {
 		return message.Message{}, false, err
 	}
-	body, err := message.SanitizeAndValidateBody(in.Body)
+	attachmentIDs, err := validateMsgAttachmentIDs(in.AttachmentIDs)
 	if err != nil {
 		return message.Message{}, false, err
+	}
+	var body string
+	if strings.TrimSpace(in.Body) != "" || len(attachmentIDs) == 0 {
+		body, err = message.SanitizeAndValidateBody(in.Body)
+		if err != nil {
+			return message.Message{}, false, err
+		}
 	}
 	replyToID, err := validateMsgOptionalID("reply_to_id", in.ReplyToID)
 	if err != nil {
@@ -211,7 +263,7 @@ func (s *MessageStore) Create(in message.CreateInput) (message.Message, bool, er
 	// Check idempotency by client_msg_id.
 	existing, err := scanMessage(tx.QueryRowContext(ctx, s.dialect.Rebind(`
 		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-		       recipient_identity, body, format, reply_to_id, tree_root_id, created_at
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
 		FROM messages
 		WHERE client_msg_id = ?
 		ORDER BY seq ASC
@@ -233,6 +285,10 @@ func (s *MessageStore) Create(in message.CreateInput) (message.Message, bool, er
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM messages`).Scan(&maxSeq); err != nil {
 		return message.Message{}, false, fmt.Errorf("query max message seq: %w", err)
 	}
+	attachmentsJSON, err := encodeAttachmentIDs(attachmentIDs)
+	if err != nil {
+		return message.Message{}, false, fmt.Errorf("encode attachment_ids: %w", err)
+	}
 	seq := maxSeq + 1
 	msg := message.Message{
 		ID:                makeMsgID(seq),
@@ -246,14 +302,15 @@ func (s *MessageStore) Create(in message.CreateInput) (message.Message, bool, er
 		Body:              body,
 		Format:            format,
 		ReplyToID:         replyToID,
+		AttachmentIDs:     attachmentIDs,
 		CreatedAt:         s.now(),
 	}
 
 	if _, err := tx.ExecContext(ctx, s.dialect.Rebind(`
 		INSERT INTO messages (
 			seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-			recipient_identity, body, format, reply_to_id, tree_root_id, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`),
 		msg.Seq,
 		msg.ID,
@@ -267,6 +324,7 @@ func (s *MessageStore) Create(in message.CreateInput) (message.Message, bool, er
 		string(msg.Format),
 		msg.ReplyToID,
 		msg.TreeRootID,
+		attachmentsJSON,
 		formatTime(msg.CreatedAt),
 	); err != nil {
 		return message.Message{}, false, fmt.Errorf("insert message: %w", err)
@@ -300,9 +358,16 @@ func (s *MessageStore) CreateTreeBroadcast(in message.TreeBroadcastInput) ([]mes
 	if err != nil {
 		return nil, false, err
 	}
-	body, err := message.SanitizeAndValidateBody(in.Body)
+	attachmentIDs, err := validateMsgAttachmentIDs(in.AttachmentIDs)
 	if err != nil {
 		return nil, false, err
+	}
+	var body string
+	if strings.TrimSpace(in.Body) != "" || len(attachmentIDs) == 0 {
+		body, err = message.SanitizeAndValidateBody(in.Body)
+		if err != nil {
+			return nil, false, err
+		}
 	}
 	replyToID, err := validateMsgOptionalID("reply_to_id", in.ReplyToID)
 	if err != nil {
@@ -339,7 +404,7 @@ func (s *MessageStore) CreateTreeBroadcast(in message.TreeBroadcastInput) ([]mes
 	// Check existing tree broadcast with same (sender_identity, root_channel_id, client_msg_id).
 	rows, err := tx.QueryContext(ctx, s.dialect.Rebind(`
 		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-		       recipient_identity, body, format, reply_to_id, tree_root_id, created_at
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
 		FROM messages
 		WHERE client_msg_id = ?
 		ORDER BY seq ASC
@@ -383,13 +448,17 @@ func (s *MessageStore) CreateTreeBroadcast(in message.TreeBroadcastInput) ([]mes
 		return nil, false, fmt.Errorf("query max message seq: %w", err)
 	}
 
+	attachmentsJSON, err := encodeAttachmentIDs(attachmentIDs)
+	if err != nil {
+		return nil, false, fmt.Errorf("encode attachment_ids: %w", err)
+	}
 	now := s.now()
 	created := make([]message.Message, 0, len(targets))
 	insertSQL := s.dialect.Rebind(`
 		INSERT INTO messages (
 			seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-			recipient_identity, body, format, reply_to_id, tree_root_id, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	for _, tid := range targets {
 		maxSeq++
@@ -405,6 +474,7 @@ func (s *MessageStore) CreateTreeBroadcast(in message.TreeBroadcastInput) ([]mes
 			Format:            format,
 			ReplyToID:         replyToID,
 			TreeRootID:        rootID,
+			AttachmentIDs:     attachmentIDs,
 			CreatedAt:         now,
 		}
 		if _, err := tx.ExecContext(ctx, insertSQL,
@@ -420,6 +490,7 @@ func (s *MessageStore) CreateTreeBroadcast(in message.TreeBroadcastInput) ([]mes
 			string(msg.Format),
 			msg.ReplyToID,
 			msg.TreeRootID,
+			attachmentsJSON,
 			formatTime(msg.CreatedAt),
 		); err != nil {
 			return nil, false, fmt.Errorf("insert tree broadcast message: %w", err)
@@ -440,7 +511,7 @@ func (s *MessageStore) resolveBeforeSeq(ctx context.Context, raw string, matches
 	}
 	m, err := scanMessage(s.db.QueryRowContext(ctx, s.dialect.Rebind(`
 		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-		       recipient_identity, body, format, reply_to_id, tree_root_id, created_at
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
 		FROM messages
 		WHERE id = ?
 	`), cursor))
@@ -499,7 +570,7 @@ func (s *MessageStore) ListChannelMessages(channelID string, opts message.ListOp
 
 	query := `
 		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-		       recipient_identity, body, format, reply_to_id, tree_root_id, created_at
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
 		FROM messages
 		WHERE scope IN ('channel', 'tree') AND channel_id = ?
 	`
@@ -559,7 +630,7 @@ func (s *MessageStore) ListDirectMessages(identityA, identityB string, opts mess
 
 	query := `
 		SELECT seq, id, client_msg_id, scope, channel_id, sender_identity, sender_display_name,
-		       recipient_identity, body, format, reply_to_id, tree_root_id, created_at
+		       recipient_identity, body, format, reply_to_id, tree_root_id, attachment_ids_json, created_at
 		FROM messages
 		WHERE scope = 'direct'
 		  AND ((sender_identity = ? AND recipient_identity = ?) OR (sender_identity = ? AND recipient_identity = ?))
