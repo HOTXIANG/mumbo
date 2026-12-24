@@ -32,6 +32,8 @@ type mockModerationRoomManager struct {
 	muteErr       error
 	updateErr     error
 	moveErr       error
+	rpcErr        error
+	rpcResp       string
 	updateMetaErr error
 	updateSubsErr error
 
@@ -43,6 +45,10 @@ type mockModerationRoomManager struct {
 	updateCalls []livekit.UpdateParticipantRequest
 	moveCalls   []struct {
 		from, identity, to string
+	}
+	rpcCalls []struct {
+		room, identity, method, payload string
+		timeoutMs                       uint32
 	}
 	updateMetaCalls []struct {
 		room, metadata string
@@ -132,6 +138,19 @@ func (m *mockModerationRoomManager) MoveParticipant(_ context.Context, roomName,
 		from, identity, to string
 	}{roomName, identity, destinationRoom})
 	return m.moveErr
+}
+
+func (m *mockModerationRoomManager) PerformRpc(_ context.Context, roomName, destinationIdentity, method, payload string, responseTimeoutMs uint32) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.rpcCalls = append(m.rpcCalls, struct {
+		room, identity, method, payload string
+		timeoutMs                       uint32
+	}{roomName, destinationIdentity, method, payload, responseTimeoutMs})
+	if m.rpcErr != nil {
+		return "", m.rpcErr
+	}
+	return m.rpcResp, nil
 }
 
 func (m *mockModerationRoomManager) UpdateRoomMetadata(_ context.Context, roomName, metadata string) (*livekit.RoomSnapshot, error) {
@@ -536,18 +555,30 @@ func TestAdminRoomsModerationAndChannelPatch(t *testing.T) {
 		t.Fatalf("cycle PATCH: want 400, got %d", rec.Code)
 	}
 
-	// Move Alice when SFU returns Unimplemented -> 501.
+	// Move Alice when SFU returns Unimplemented -> OSS PerformRpc fallback succeeds with move_mode=rpc_switch.
 	mockRooms.moveErr = livekit.ErrUnsupportedRPC
+	mockRooms.rpcErr = nil
+	mockRooms.rpcResp = `{"accepted":true}`
 	rec = doAdminRequest(t, h, http.MethodPost, "/api/v1/admin/rooms/mumbo-root/participants/alice/move", "mod-sess", "mod-csrf", map[string]any{"target_channel_id": teamCh.ID})
-	if rec.Code != http.StatusNotImplemented {
-		t.Fatalf("move unsupported RPC: want 501, got %d (%s)", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("move unsupported RPC fallback: want 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var rpcMoveResp adminModerationResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &rpcMoveResp)
+	if rpcMoveResp.MoveMode != livekit.MoveModeRPCSwitch || rpcMoveResp.RequestID == "" {
+		t.Fatalf("expected rpc_switch move response, got %+v", rpcMoveResp)
 	}
 
-	// Move Alice succeeds -> updates tracker.
+	// Move Alice succeeds via MoveParticipant -> move_mode=sfu_move and updates tracker.
 	mockRooms.moveErr = nil
 	rec = doAdminRequest(t, h, http.MethodPost, "/api/v1/admin/rooms/mumbo-root/participants/alice/move", "mod-sess", "mod-csrf", map[string]any{"target_channel_id": teamCh.ID, "reason": "moved"})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("move alice: want 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var sfuMoveResp adminModerationResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &sfuMoveResp)
+	if sfuMoveResp.MoveMode != livekit.MoveModeSFU {
+		t.Fatalf("expected sfu_move move response, got %+v", sfuMoveResp)
 	}
 	if !tracker.HasParticipant(teamCh.RoomName(), "alice") || tracker.HasParticipant("mumbo-root", "alice") {
 		t.Fatal("expected tracker to reflect moved participant")

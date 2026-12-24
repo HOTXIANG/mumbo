@@ -1183,6 +1183,12 @@ paths:
       description: |
         Requires `moderator` role or higher. Validates target channel existence and
         `max_users` capacity before invoking LiveKit `RoomService.MoveParticipant`.
+        When running against OSS `livekit-server` v1.14.1 (where `MoveParticipant`
+        returns `not implemented` / `Unimplemented`), the control plane automatically
+        falls back to `RoomService.PerformRpc` (`mumbo.channel.switch`) carrying a
+        short-lived (≤ 60s) target-room JWT (`move_mode: "rpc_switch"`). Presence
+        updates on `rpc_switch` are reconciled via LiveKit webhooks once the client
+        switches rooms.
       security:
         - adminSessionCookie: []
         - adminBearerAuth: []
@@ -1194,7 +1200,7 @@ paths:
               $ref: "#/components/schemas/AdminMoveRequest"
       responses:
         "200":
-          description: Participant moved
+          description: Participant moved (`move_mode=sfu_move`) or switch RPC accepted by client (`move_mode=rpc_switch`)
           content:
             application/json:
               schema:
@@ -1224,13 +1230,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: Target channel has reached max_users capacity
+          description: Target channel has reached max_users capacity, or client rejected the `mumbo.channel.switch` RPC
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "501":
-          description: MoveParticipant RPC is not implemented by the connected LiveKit SFU
+          description: MoveParticipant RPC is not implemented and `rpc_switch` fallback is unavailable
           content:
             application/json:
               schema:
@@ -1243,6 +1249,12 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "503":
           description: LiveKit room manager unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "504":
+          description: Timed out waiting for participant response to `mumbo.channel.switch` RPC
           content:
             application/json:
               schema:
@@ -3815,6 +3827,13 @@ components:
           type: string
         destination_room:
           type: string
+        move_mode:
+          type: string
+          enum: [sfu_move, rpc_switch]
+          description: Present on `action=move`; distinguishes direct SFU move from OSS `PerformRpc` fallback.
+        request_id:
+          type: string
+          description: Present on `move_mode=rpc_switch`; correlates audit logs without exposing the short-lived JWT.
 
     AdminBan:
       type: object
@@ -4608,6 +4627,73 @@ components:
         payload:
           type: string
           maxLength: 65536
+
+    ChannelSwitchRPCPayload:
+      type: object
+      additionalProperties: false
+      description: |
+        Payload sent by the control plane via LiveKit `RoomService.PerformRpc`
+        using method `mumbo.channel.switch` (OSS-safe fallback for Cloud-only
+        `MoveParticipant`). Clients must validate caller origin, `source_room`,
+        `url` origin, replay uniqueness of `request_id`, and `expires_at - issued_at <= 60s`.
+        The `token` field must never be written to logs, errors, or event buffers.
+      required:
+        - request_id
+        - source_room
+        - target_channel_id
+        - target_room_name
+        - url
+        - token
+        - issued_at
+        - expires_at
+      properties:
+        request_id:
+          type: string
+          minLength: 1
+        source_room:
+          type: string
+          minLength: 1
+        target_channel_id:
+          type: string
+          minLength: 1
+        target_room_name:
+          type: string
+          minLength: 1
+        url:
+          type: string
+          format: uri
+        token:
+          type: string
+          minLength: 1
+          description: Short-lived (<= 60s) LiveKit join JWT scoped to `target_room_name`. Never log.
+        reason:
+          type: string
+          maxLength: 256
+        issued_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+
+    ChannelSwitchRPCAck:
+      type: object
+      additionalProperties: false
+      description: JSON acknowledgement returned by clients handling `mumbo.channel.switch`.
+      required: [accepted, request_id]
+      properties:
+        accepted:
+          type: boolean
+        request_id:
+          type: string
+        target_channel_id:
+          type: string
+        target_room_name:
+          type: string
+        error_code:
+          type: string
+        message:
+          type: string
 
 x-mumbo-realtime-transport:
   payload_version: 1

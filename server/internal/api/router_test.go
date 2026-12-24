@@ -66,6 +66,10 @@ func (f *fakeRoomManager) MoveParticipant(_ context.Context, _, _, _ string) err
 	return nil
 }
 
+func (f *fakeRoomManager) PerformRpc(_ context.Context, _, _, _, _ string, _ uint32) (string, error) {
+	return "", nil
+}
+
 func (f *fakeRoomManager) UpdateRoomMetadata(_ context.Context, roomName, metadata string) (*livekit.RoomSnapshot, error) {
 	return &livekit.RoomSnapshot{Name: roomName, Metadata: metadata}, nil
 }

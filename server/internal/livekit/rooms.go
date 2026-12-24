@@ -86,6 +86,7 @@ type RoomManager interface {
 	MutePublishedTrack(ctx context.Context, roomName, identity, trackSID string, muted bool) error
 	UpdateParticipant(ctx context.Context, req UpdateParticipantRequest) (*ParticipantSnapshot, error)
 	MoveParticipant(ctx context.Context, roomName, identity, destinationRoom string) error
+	PerformRpc(ctx context.Context, roomName, destinationIdentity, method, payload string, responseTimeoutMs uint32) (string, error)
 	UpdateRoomMetadata(ctx context.Context, roomName, metadata string) (*RoomSnapshot, error)
 	UpdateSubscriptions(ctx context.Context, roomName, identity string, trackSIDs []string, subscribe bool) error
 	SendData(ctx context.Context, roomName string, data []byte, kind lkproto.DataPacket_Kind, topic string, destinationIdentities []string) error
@@ -482,7 +483,7 @@ func isTwirpCode(err error, code twirp.ErrorCode) bool {
 }
 
 func isRetryableError(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isUnsupportedRPCError(err) {
 		return false
 	}
 	var twErr twirp.Error
