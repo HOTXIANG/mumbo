@@ -37,6 +37,62 @@ public struct MumboAPIClient: Sendable {
         try await send(method: "GET", path: "healthz")
     }
 
+    public func fetchStatus() async throws -> MumboPublicStatus {
+        let data = try await perform(method: "GET", path: "api/v1/status", cachePolicy: .reloadIgnoringLocalCacheData)
+        return try decode(MumboPublicStatus.self, from: data)
+    }
+
+    /// Probes `GET /api/v1/status` and reports wall-clock RTT alongside whether
+    /// the HTTP connection was reused (warm) or required an initial TCP/TLS handshake.
+    public func probeStatus() async throws -> MumboStatusProbeResult {
+        var request = URLRequest(url: try makeURL(path: "api/v1/status"))
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+
+        let metricsDelegate = StatusProbeMetricsDelegate()
+        let clock = ContinuousClock()
+        let start = clock.now
+        let (data, response) = try await session.data(for: request, delegate: metricsDelegate)
+        let elapsed = start.duration(to: clock.now)
+        let rttMs = max(
+            0,
+            Int(
+                elapsed.components.seconds * 1000
+                    + elapsed.components.attoseconds / 1_000_000_000_000_000
+            )
+        )
+
+        guard let http = response as? HTTPURLResponse else {
+            throw MumboAPIError.invalidResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            if let envelope = try? decoder.decode(MumboAPIErrorEnvelope.self, from: data) {
+                throw MumboAPIError.httpError(
+                    statusCode: http.statusCode,
+                    code: envelope.error.code,
+                    message: envelope.error.message
+                )
+            }
+            let fallback = String(data: data, encoding: .utf8) ?? "Unexpected HTTP error"
+            throw MumboAPIError.httpError(
+                statusCode: http.statusCode,
+                code: "http_error",
+                message: fallback
+            )
+        }
+
+        let status = try decode(MumboPublicStatus.self, from: data)
+        let collected = metricsDelegate.snapshot()
+        return MumboStatusProbeResult(
+            status: status,
+            rttMs: rttMs,
+            isReusedConnection: collected.isReusedConnection,
+            handshakeMs: collected.isReusedConnection ? nil : collected.handshakeMs
+        )
+    }
+
     public func fetchServerInfo() async throws -> MumboServerInfo {
         try await send(method: "GET", path: "api/v1/server")
     }
@@ -201,10 +257,12 @@ public struct MumboAPIClient: Sendable {
     private func perform(
         method: String,
         path: String,
-        bodyData: Data? = nil
+        bodyData: Data? = nil,
+        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy
     ) async throws -> Data {
         var request = URLRequest(url: try makeURL(path: path))
         request.httpMethod = method
+        request.cachePolicy = cachePolicy
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let bodyData {
             request.httpBody = bodyData
@@ -241,5 +299,50 @@ public struct MumboAPIClient: Sendable {
         } catch {
             throw MumboAPIError.decodingFailed(error.localizedDescription)
         }
+    }
+}
+
+private final class StatusProbeMetricsDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    struct Snapshot: Sendable {
+        var isReusedConnection: Bool = false
+        var handshakeMs: Int?
+    }
+
+    private let lock = NSLock()
+    private var collected = Snapshot()
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        guard let tx = metrics.transactionMetrics.last else { return }
+        var handshakeSeconds: TimeInterval = 0
+        var hasHandshake = false
+
+        if let start = tx.connectStartDate, let end = tx.connectEndDate {
+            handshakeSeconds += max(0, end.timeIntervalSince(start))
+            hasHandshake = true
+        }
+        // `secureConnectionStart/End` is included inside `connectStart/End` on Apple platforms,
+        // so only add TLS duration when TCP connect bounds are absent.
+        if !hasHandshake, let start = tx.secureConnectionStartDate, let end = tx.secureConnectionEndDate {
+            handshakeSeconds += max(0, end.timeIntervalSince(start))
+            hasHandshake = true
+        }
+
+        let snap = Snapshot(
+            isReusedConnection: tx.isReusedConnection,
+            handshakeMs: (!tx.isReusedConnection && hasHandshake) ? max(0, Int((handshakeSeconds * 1000).rounded())) : nil
+        )
+        lock.lock()
+        collected = snap
+        lock.unlock()
+    }
+
+    func snapshot() -> Snapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return collected
     }
 }

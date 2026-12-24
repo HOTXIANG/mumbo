@@ -160,12 +160,25 @@ All official LiveKit SDKs share compatible SFrame frame formats and `keyIndex` s
 ### Fail-Closed Mutual Exclusion (Egress / Recording / AI Agents)
 
 - Server-side media consumers (LiveKit **Egress / Recording** and **AI Agents**) cannot decrypt SFrame E2EE payloads.
-- The control plane enforces a **Fail-Closed** guard: `POST /api/v1/admin/channels/{id}/token` rejects requests with `agent: true` or `recorder: true` on any channel where `e2ee_enabled=true`, returning **`409 Conflict`** with `error.code="e2ee_incompatible_grant"`.
-- Future Egress and Agent orchestration APIs must enforce the same check before dispatching jobs into encrypted channels.
+- The control plane enforces three **Fail-Closed `409 Conflict`** guards:
+  - `e2ee_incompatible_grant` (`server/internal/api/admin_grants.go:247`) — `POST /api/v1/admin/channels/{id}/token` rejects `agent: true` or `recorder: true` on E2EE channels.
+  - `e2ee_agent_forbidden` (`server/internal/api/admin_agents.go:112`) — `POST /api/v1/admin/channels/{id}/agents` rejects Agent dispatch on E2EE channels.
+  - `e2ee_recording_forbidden` (`server/internal/api/admin_media.go:138`) — `POST /api/v1/admin/rooms/{roomName}/egress/start` rejects Egress recording on E2EE channels.
 
 ---
 
-## 10. Post-`#205` LiveKit Official Technical Roadmap
+## 10. Self-Hosted Companion Services & Production HA Topology
+
+Mumbo keeps `HOTXIANG/livekit` as a clean upstream mirror and runs optional LiveKit companion services (`agents`, `egress`, `ingress`) as external processes coordinated over Redis.
+
+See [`../deploy/README.md`](../deploy/README.md) for:
+- Optional Compose profiles (`server`, `media-ext`, `agents`) and standalone dev templates (`deploy/egress.dev.yaml`, `deploy/ingress.dev.yaml`).
+- `RoomAgentDispatch` / `lk.chat` / `lk.transcription` / `lk.agent.state` / OTel integration contract.
+- `livekit-helm` HA checklist (`hostNetwork: true`, `7881/tcp` non-L7 rule, Redis Sentinel/Cluster, `regionaware` routing, `ServiceMonitor` on `:6789/metrics`, and OSS `v1.14.1` Cloud-only boundaries).
+
+---
+
+## 11. Post-`#205` LiveKit Official Technical Roadmap
 
 For the complete 10-domain mapping to official LiveKit docs (`docs.livekit.io`), SDKs, example repositories, companion services, OSS `v1.14.1` caveats, phased execution order (P0 → P1 → P2), and sub-issue index (`#226`–`#232`), see [`architecture/livekit-official-roadmap.md`](architecture/livekit-official-roadmap.md) (tracked in `#234`, part of `#18`).
 

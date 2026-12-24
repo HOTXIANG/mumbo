@@ -19,6 +19,72 @@ public struct HealthResponse: Codable, Equatable, Sendable {
     }
 }
 
+/// Compact anonymous status probe payload aligned with `GET /api/v1/status`.
+/// `activeUsers` is omitted (`nil`) when `MUMBO_PUBLIC_STATS_ENABLED=false`.
+public struct MumboPublicStatus: Codable, Equatable, Sendable {
+    public let status: String
+    public let version: String
+    public let channelCount: Int
+    public let activeUsers: Int?
+    public let maxUsers: Int
+    public let allowAnonymous: Bool
+    public let serverTime: String
+
+    public var isFull: Bool {
+        guard let activeUsers, maxUsers > 0 else { return false }
+        return activeUsers >= maxUsers
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case version
+        case channelCount = "channel_count"
+        case activeUsers = "active_users"
+        case maxUsers = "max_users"
+        case allowAnonymous = "allow_anonymous"
+        case serverTime = "server_time"
+    }
+
+    public init(
+        status: String,
+        version: String,
+        channelCount: Int,
+        activeUsers: Int? = nil,
+        maxUsers: Int = 0,
+        allowAnonymous: Bool = true,
+        serverTime: String
+    ) {
+        self.status = status
+        self.version = version
+        self.channelCount = channelCount
+        self.activeUsers = activeUsers
+        self.maxUsers = maxUsers
+        self.allowAnonymous = allowAnonymous
+        self.serverTime = serverTime
+    }
+}
+
+/// Result of probing `GET /api/v1/status`, distinguishing initial TCP/TLS
+/// handshake probes from reused keep-alive connection probes.
+public struct MumboStatusProbeResult: Equatable, Sendable {
+    public let status: MumboPublicStatus
+    public let rttMs: Int
+    public let isReusedConnection: Bool
+    public let handshakeMs: Int?
+
+    public init(
+        status: MumboPublicStatus,
+        rttMs: Int,
+        isReusedConnection: Bool = false,
+        handshakeMs: Int? = nil
+    ) {
+        self.status = status
+        self.rttMs = max(0, rttMs)
+        self.isReusedConnection = isReusedConnection
+        self.handshakeMs = handshakeMs.map { max(0, $0) }
+    }
+}
+
 public struct MumboServerInfo: Codable, Equatable, Sendable {
     public let serverID: String?
     public let name: String

@@ -1,0 +1,36 @@
+# Local development LiveKit Ingress configuration template for Mumbo.
+# WARNING: devkey/secret are strictly for local development. Never use in production.
+# NEVER commit real API secrets, RTMP stream keys, or TLS private keys.
+#
+# Usage:
+#   Mount read-only into the ingress container as /etc/ingress.yaml and set
+#   INGRESS_CONFIG_FILE=/etc/ingress.yaml (instead of inline INGRESS_CONFIG_BODY).
+#
+# Transcoding notes:
+#   - RTMP_INPUT / URL_INPUT always transcode.
+#   - WHIP_INPUT skips transcoding by default (enable_transcoding: false /
+#     bypass_transcoding: true) for lowest latency and CPU usage.
+#
+# Secret hygiene:
+#   Mumbo's IngressSnapshot intentionally omits raw stream_key values and only
+#   exposes `has_stream_key: true|false` (server/internal/livekit/ingress.go).
+
+api_key: devkey
+api_secret: secret
+ws_url: ws://livekit:7880
+
+log_level: info
+
+redis:
+  address: redis:6379
+  # username: ""
+  # password: ""
+  # db: 0
+  # use_tls: false
+
+rtmp_port: 1935
+whip_port: 8085
+
+# Prometheus metrics endpoint (/metrics).
+# Alert on `livekit_ingress_available == 0` when ingest capacity is required.
+prometheus_port: 6792

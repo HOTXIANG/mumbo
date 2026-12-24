@@ -1,13 +1,165 @@
 import MumboCore
 import SwiftUI
 
-/// NeoMumble-styled Favourite Server list with live `/healthz` latency badges and CRUD sheets.
+/// Page-scoped probe coordinator for `FavouriteServerListView`.
+/// Holds all in-flight status probe tasks at the page level (never inside
+/// `LazyVStack` rows), cancels superseded requests on endpoint change or
+/// disappearance, and isolates late responses with monotonic `probeGeneration`.
+@MainActor
+public final class FavouriteServerProbeViewModel: ObservableObject {
+    public typealias ProbeHandler = @Sendable (URL) async throws -> MumboStatusProbeResult
+
+    @Published public private(set) var resultsByID: [UUID: MumboStatusProbeResult] = [:]
+    @Published public private(set) var failedIDs: Set<UUID> = []
+    @Published public private(set) var probingIDs: Set<UUID> = []
+
+    private var tasksByID: [UUID: Task<Void, Never>] = [:]
+    private var endpointByID: [UUID: String] = [:]
+    private var generationByID: [UUID: UInt64] = [:]
+    private let probeHandler: ProbeHandler
+
+    public init(
+        probeHandler: @escaping ProbeHandler = { url in
+            try await MumboAPIClient(baseURL: url).probeStatus()
+        }
+    ) {
+        self.probeHandler = probeHandler
+    }
+
+    public func currentGeneration(for bookmarkID: UUID) -> UInt64 {
+        generationByID[bookmarkID] ?? 0
+    }
+
+    public func activeTaskCount() -> Int {
+        tasksByID.count
+    }
+
+    public func probeAll(bookmarks: [MumboServerBookmark]) {
+        let validIDs = Set(bookmarks.map(\.id))
+        pruneRemovedBookmarks(keeping: validIDs)
+        for bookmark in bookmarks {
+            probeBookmark(bookmark)
+        }
+    }
+
+    /// Cancels probes for deleted bookmarks and re-probes any bookmark whose endpoint changed.
+    public func syncBookmarks(_ bookmarks: [MumboServerBookmark]) {
+        let validIDs = Set(bookmarks.map(\.id))
+        pruneRemovedBookmarks(keeping: validIDs)
+        for bookmark in bookmarks {
+            let normalized = Self.normalizeEndpoint(bookmark.baseURLString)
+            if let previous = endpointByID[bookmark.id], previous != normalized {
+                probeBookmark(bookmark)
+            }
+        }
+    }
+
+    public func probeBookmark(_ bookmark: MumboServerBookmark) {
+        let id = bookmark.id
+        let normalized = Self.normalizeEndpoint(bookmark.baseURLString)
+        let endpointChanged = endpointByID[id] != normalized
+
+        // Always cancel any prior task for this bookmark and advance its generation.
+        tasksByID[id]?.cancel()
+        tasksByID.removeValue(forKey: id)
+        let nextGeneration = (generationByID[id] ?? 0) &+ 1
+        generationByID[id] = nextGeneration
+        endpointByID[id] = normalized
+
+        if endpointChanged {
+            resultsByID.removeValue(forKey: id)
+            failedIDs.remove(id)
+        }
+
+        guard let url = URL(string: normalized),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host != nil else {
+            probingIDs.remove(id)
+            resultsByID.removeValue(forKey: id)
+            failedIDs.insert(id)
+            return
+        }
+
+        probingIDs.insert(id)
+        let handler = self.probeHandler
+        let task = Task { [weak self] in
+            do {
+                let result = try await handler(url)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self else { return }
+                    guard self.generationByID[id] == nextGeneration,
+                          self.endpointByID[id] == normalized else {
+                        return
+                    }
+                    self.tasksByID.removeValue(forKey: id)
+                    self.probingIDs.remove(id)
+                    self.resultsByID[id] = result
+                    self.failedIDs.remove(id)
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    guard let self, self.generationByID[id] == nextGeneration else { return }
+                    self.tasksByID.removeValue(forKey: id)
+                    self.probingIDs.remove(id)
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self else { return }
+                    guard self.generationByID[id] == nextGeneration,
+                          self.endpointByID[id] == normalized else {
+                        return
+                    }
+                    self.tasksByID.removeValue(forKey: id)
+                    self.probingIDs.remove(id)
+                    self.resultsByID.removeValue(forKey: id)
+                    self.failedIDs.insert(id)
+                }
+            }
+        }
+        tasksByID[id] = task
+    }
+
+    public func cancelAll() {
+        for (id, task) in tasksByID {
+            task.cancel()
+            generationByID[id] = (generationByID[id] ?? 0) &+ 1
+        }
+        tasksByID.removeAll()
+        probingIDs.removeAll()
+    }
+
+    private func pruneRemovedBookmarks(keeping validIDs: Set<UUID>) {
+        let removedIDs = Set(endpointByID.keys)
+            .union(tasksByID.keys)
+            .union(resultsByID.keys)
+            .union(failedIDs)
+            .subtracting(validIDs)
+        for id in removedIDs {
+            tasksByID[id]?.cancel()
+            tasksByID.removeValue(forKey: id)
+            generationByID[id] = (generationByID[id] ?? 0) &+ 1
+            endpointByID.removeValue(forKey: id)
+            resultsByID.removeValue(forKey: id)
+            failedIDs.remove(id)
+            probingIDs.remove(id)
+        }
+    }
+
+    private static func normalizeEndpoint(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// NeoMumble-styled Favourite Server list with lifecycle-isolated `/api/v1/status`
+/// latency/user probes and CRUD sheets.
 public struct FavouriteServerListView: View {
     @ObservedObject var store: MumboSessionStore
     @Environment(\.dismiss) private var dismiss
 
-    @State private var latenciesByID: [UUID: Int] = [:]
-    @State private var failedIDs: Set<UUID> = []
+    @StateObject private var probeModel = FavouriteServerProbeViewModel()
     @State private var showingAddSheet = false
     @State private var editingBookmark: MumboServerBookmark?
 
@@ -28,12 +180,17 @@ public struct FavouriteServerListView: View {
                         .padding(.top, 40)
                     } else {
                         ForEach(store.bookmarks) { bookmark in
+                            let probe = probeModel.resultsByID[bookmark.id]
                             FavouriteServerRowView(
                                 bookmark: bookmark,
-                                latencyMs: latenciesByID[bookmark.id],
-                                pingFailed: failedIDs.contains(bookmark.id),
+                                latencyMs: probe?.rttMs,
+                                pingFailed: probeModel.failedIDs.contains(bookmark.id),
+                                publicStatus: probe?.status,
+                                isReusedConnection: probe?.isReusedConnection,
+                                handshakeMs: probe?.handshakeMs,
                                 onConnect: {
                                     InteractionFeedback.action()
+                                    probeModel.cancelAll()
                                     dismiss()
                                     Task { await store.connect(to: bookmark) }
                                 },
@@ -43,6 +200,7 @@ public struct FavouriteServerListView: View {
                                 onDelete: {
                                     InteractionFeedback.cancel()
                                     store.deleteBookmark(id: bookmark.id)
+                                    probeModel.syncBookmarks(store.bookmarks)
                                 }
                             )
                         }
@@ -58,12 +216,13 @@ public struct FavouriteServerListView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") {
+                        probeModel.cancelAll()
                         dismiss()
                     }
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
                     Button {
-                        Task { await pingAll() }
+                        probeModel.probeAll(bookmarks: store.bookmarks)
                     } label: {
                         Label("Refresh Ping", systemImage: "network")
                     }
@@ -75,18 +234,24 @@ public struct FavouriteServerListView: View {
                 }
             }
             .task {
-                await pingAll()
+                probeModel.probeAll(bookmarks: store.bookmarks)
+            }
+            .onChange(of: store.bookmarks) { _, updated in
+                probeModel.syncBookmarks(updated)
+            }
+            .onDisappear {
+                probeModel.cancelAll()
             }
             .sheet(isPresented: $showingAddSheet) {
                 ServerBookmarkEditorView { bookmark in
                     store.addBookmark(bookmark)
-                    Task { await pingBookmark(bookmark) }
+                    probeModel.probeBookmark(bookmark)
                 }
             }
             .sheet(item: $editingBookmark) { bookmark in
                 ServerBookmarkEditorView(bookmark: bookmark) { updated in
                     store.updateBookmark(updated)
-                    Task { await pingBookmark(updated) }
+                    probeModel.probeBookmark(updated)
                 }
             }
         }
@@ -94,34 +259,15 @@ public struct FavouriteServerListView: View {
         .frame(minWidth: 520, minHeight: 420)
         #endif
     }
-
-    private func pingAll() async {
-        for bookmark in store.bookmarks {
-            await pingBookmark(bookmark)
-        }
-    }
-
-    private func pingBookmark(_ bookmark: MumboServerBookmark) async {
-        let trimmed = bookmark.baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed) else {
-            failedIDs.insert(bookmark.id)
-            latenciesByID.removeValue(forKey: bookmark.id)
-            return
-        }
-        if let ms = await store.pingLatency(baseURL: url) {
-            latenciesByID[bookmark.id] = ms
-            failedIDs.remove(bookmark.id)
-        } else {
-            latenciesByID.removeValue(forKey: bookmark.id)
-            failedIDs.insert(bookmark.id)
-        }
-    }
 }
 
 public struct FavouriteServerRowView: View {
     public let bookmark: MumboServerBookmark
     public let latencyMs: Int?
     public let pingFailed: Bool
+    public let publicStatus: MumboPublicStatus?
+    public let isReusedConnection: Bool?
+    public let handshakeMs: Int?
     public let onConnect: () -> Void
     public let onEdit: () -> Void
     public let onDelete: () -> Void
@@ -138,22 +284,27 @@ public struct FavouriteServerRowView: View {
     private let hostFontSize: CGFloat = 12
     private let usernameFontSize: CGFloat = 11
     private let pingFontSize: CGFloat = 12
+    private let usersFontSize: CGFloat = 11
     #else
     private let rowHStackSpacing: CGFloat = 16
     private let rowVStackSpacing: CGFloat = 4
     private let rowHorizontalPadding: CGFloat = 20
     private let rowVerticalPadding: CGFloat = 16
-    private let rowCornerRadius: CGFloat = 24
+    private let rowCornerRadius: CGFloat = 27
     private let titleFontSize: CGFloat = 17
     private let hostFontSize: CGFloat = 14
     private let usernameFontSize: CGFloat = 12
     private let pingFontSize: CGFloat = 14
+    private let usersFontSize: CGFloat = 13
     #endif
 
     public init(
         bookmark: MumboServerBookmark,
         latencyMs: Int? = nil,
         pingFailed: Bool = false,
+        publicStatus: MumboPublicStatus? = nil,
+        isReusedConnection: Bool? = nil,
+        handshakeMs: Int? = nil,
         onConnect: @escaping () -> Void,
         onEdit: @escaping () -> Void,
         onDelete: @escaping () -> Void
@@ -161,23 +312,59 @@ public struct FavouriteServerRowView: View {
         self.bookmark = bookmark
         self.latencyMs = latencyMs
         self.pingFailed = pingFailed
+        self.publicStatus = publicStatus
+        self.isReusedConnection = isReusedConnection
+        self.handshakeMs = handshakeMs
         self.onConnect = onConnect
         self.onEdit = onEdit
         self.onDelete = onDelete
     }
 
-    private var pingColor: Color {
+    public static func latencyColor(latencyMs: Int?, pingFailed: Bool) -> Color {
         if pingFailed { return .red }
         guard let latencyMs else { return .secondary }
-        if latencyMs < 80 { return .green }
-        if latencyMs < 180 { return .orange }
-        return .red
+        switch MumboLatencyTier.classify(latencyMs: latencyMs) {
+        case .good:
+            return .green
+        case .fair:
+            return .yellow
+        case .poor, .unreachable:
+            return .red
+        }
+    }
+
+    private var pingColor: Color {
+        Self.latencyColor(latencyMs: latencyMs, pingFailed: pingFailed)
     }
 
     private var pingLabel: String {
         if pingFailed { return "Offline" }
         guard let latencyMs else { return "…" }
         return "\(latencyMs) ms"
+    }
+
+    private var connectionHint: String? {
+        guard !pingFailed, latencyMs != nil, let isReusedConnection else { return nil }
+        if isReusedConnection {
+            return "reused"
+        }
+        if let handshakeMs {
+            return "init (\(handshakeMs)ms hs)"
+        }
+        return "init"
+    }
+
+    private var usersLabel: String? {
+        guard let activeUsers = publicStatus?.activeUsers else { return nil }
+        let maxUsers = publicStatus?.maxUsers ?? 0
+        if maxUsers > 0 {
+            return "\(activeUsers)/\(maxUsers)"
+        }
+        return "\(activeUsers)"
+    }
+
+    private var usersColor: Color {
+        publicStatus?.isFull == true ? .red : .secondary
     }
 
     public var body: some View {
@@ -204,15 +391,37 @@ public struct FavouriteServerRowView: View {
 
                     Spacer()
 
-                    HStack(spacing: 4) {
-                        Text(pingLabel)
-                            .font(.system(size: pingFontSize, weight: .bold).monospacedDigit())
-                            .foregroundStyle(pingColor)
-                        Image(systemName: "network")
-                            .font(.system(size: 12))
-                            .foregroundStyle(pingColor)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        HStack(spacing: 4) {
+                            Text(pingLabel)
+                                .font(.system(size: pingFontSize, weight: .bold).monospacedDigit())
+                                .foregroundStyle(pingColor)
+                            Image(systemName: "network")
+                                .font(.system(size: 12))
+                                .foregroundStyle(pingColor)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+
+                        HStack(spacing: 6) {
+                            if let connectionHint {
+                                Text(connectionHint)
+                                    .font(.system(size: 10).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .help(isReusedConnection == true
+                                        ? "Measured on a reused HTTP keep-alive connection"
+                                        : "First probe includes TCP/TLS handshake overhead")
+                            }
+                            if let usersLabel {
+                                HStack(spacing: 2) {
+                                    Image(systemName: "person.2.fill")
+                                        .font(.system(size: 9))
+                                    Text(usersLabel)
+                                        .font(.system(size: usersFontSize, weight: publicStatus?.isFull == true ? .semibold : .regular).monospacedDigit())
+                                }
+                                .foregroundStyle(usersColor)
+                            }
+                        }
                     }
-                    .fixedSize(horizontal: true, vertical: false)
 
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.bold))
