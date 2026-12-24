@@ -4,10 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -289,4 +294,334 @@ func TestHTTPTransportAuthOriginAndProxy(t *testing.T) {
 
 	// Ensure unused io import isn't an issue if future test changes.
 	_ = io.EOF
+}
+
+func TestHTTPSessionInvalidationOnDelete(t *testing.T) {
+	srv := newTestMumboMCP(t, false, "")
+	ts := httptest.NewServer(srv.HTTPHandler(""))
+	defer ts.Close()
+
+	post := func(sessionID, body string) (*http.Response, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, ts.URL, strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("new POST request: %v", err)
+		}
+		if sessionID != "" {
+			req.Header.Set(sessionHeader, sessionID)
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("POST request: %v", err)
+		}
+		respBody, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read POST body: %v", err)
+		}
+		return resp, respBody
+	}
+
+	del := func(sessionID string) int {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodDelete, ts.URL, nil)
+		if err != nil {
+			t.Fatalf("new DELETE request: %v", err)
+		}
+		if sessionID != "" {
+			req.Header.Set(sessionHeader, sessionID)
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("DELETE request: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	ping := `{"jsonrpc":"2.0","id":1,"method":"ping"}`
+
+	// Initial POST without session ID receives a generated session ID.
+	resp, _ := post("", ping)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on initial POST, got %d", resp.StatusCode)
+	}
+	sid := resp.Header.Get(sessionHeader)
+	if sid == "" {
+		t.Fatalf("expected generated %s header", sessionHeader)
+	}
+
+	// Reusing active session ID succeeds.
+	resp, _ = post(sid, ping)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 reusing active session ID, got %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get(sessionHeader); got != sid {
+		t.Fatalf("expected echoed session ID %q, got %q", sid, got)
+	}
+
+	// DELETE without session ID returns 204 and does not affect active sessions.
+	if status := del(""); status != http.StatusNoContent {
+		t.Fatalf("expected 204 on DELETE without session ID, got %d", status)
+	}
+	resp, _ = post(sid, ping)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected active session to remain valid after headerless DELETE, got %d", resp.StatusCode)
+	}
+
+	// DELETE with active session ID invalidates it.
+	if status := del(sid); status != http.StatusNoContent {
+		t.Fatalf("expected 204 on DELETE active session, got %d", status)
+	}
+
+	// Reusing closed session ID is rejected with 404 before dispatching RPC.
+	resp, body := post(sid, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_channel","arguments":{"name":"ShouldNotExist","parent_id":"root"}}}`)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 reusing closed session ID, got %d (body=%s)", resp.StatusCode, string(body))
+	}
+	if !strings.Contains(string(body), "session_closed") {
+		t.Fatalf("expected session_closed error code, got %s", string(body))
+	}
+	// Verify the rejected RPC did not mutate server state.
+	resp, body = post("", `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_channels","arguments":{}}}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on stateless POST after closing previous session, got %d", resp.StatusCode)
+	}
+	if strings.Contains(string(body), "ShouldNotExist") {
+		t.Fatalf("closed session POST unexpectedly executed create_channel")
+	}
+	newSID := resp.Header.Get(sessionHeader)
+	if newSID == "" || newSID == sid {
+		t.Fatalf("expected new distinct session ID after omitting header, got %q (old=%q)", newSID, sid)
+	}
+
+	// DELETE with an unknown session ID returns 204 and prevents subsequent reuse.
+	unknownSID := "unknown-session-id"
+	if status := del(unknownSID); status != http.StatusNoContent {
+		t.Fatalf("expected 204 on DELETE unknown session ID, got %d", status)
+	}
+	resp, _ = post(unknownSID, ping)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 reusing deleted unknown session ID, got %d", resp.StatusCode)
+	}
+
+	// Repeated DELETE of the same session ID stays idempotent.
+	if status := del(sid); status != http.StatusNoContent {
+		t.Fatalf("expected 204 on repeated DELETE, got %d", status)
+	}
+	resp, _ = post(sid, ping)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on repeated reuse of closed session ID, got %d", resp.StatusCode)
+	}
+}
+
+func TestClosedSessionTrackerBoundedAndConcurrent(t *testing.T) {
+	tracker := newClosedSessionTracker(3)
+	tracker.close("s1")
+	tracker.close("s2")
+	tracker.close("s3")
+	// Duplicate close must not evict older entries.
+	tracker.close("s1")
+	if !tracker.isClosed("s1") || !tracker.isClosed("s2") || !tracker.isClosed("s3") {
+		t.Fatalf("duplicate close unexpectedly evicted an existing entry")
+	}
+
+	// Adding a 4th distinct ID evicts the oldest ("s1").
+	tracker.close("s4")
+	if tracker.isClosed("s1") {
+		t.Fatalf("expected oldest session s1 to be evicted when cap reached")
+	}
+	if !tracker.isClosed("s2") || !tracker.isClosed("s3") || !tracker.isClosed("s4") {
+		t.Fatalf("expected s2, s3, s4 to remain closed")
+	}
+	if len(tracker.ring) != 3 || len(tracker.set) != 3 {
+		t.Fatalf("expected tracker size bounded at 3, got ring=%d set=%d", len(tracker.ring), len(tracker.set))
+	}
+
+	// Concurrent stress test against HTTPHandler for -race verification.
+	srv := newTestMumboMCP(t, false, "")
+	ts := httptest.NewServer(srv.HTTPHandler(""))
+	defer ts.Close()
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range 25 {
+				id := fmt.Sprintf("worker-%d-session-%d", worker, i)
+				delReq, _ := http.NewRequest(http.MethodDelete, ts.URL, nil)
+				delReq.Header.Set(sessionHeader, id)
+				resp, err := ts.Client().Do(delReq)
+				if err != nil {
+					t.Errorf("concurrent DELETE %s: %v", id, err)
+					return
+				}
+				_ = resp.Body.Close()
+
+				postReq, _ := http.NewRequest(http.MethodPost, ts.URL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+				postReq.Header.Set(sessionHeader, id)
+				resp, err = ts.Client().Do(postReq)
+				if err != nil {
+					t.Errorf("concurrent POST %s: %v", id, err)
+					return
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusNotFound {
+					t.Errorf("expected 404 for closed session %s, got %d", id, resp.StatusCode)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestProtocolEndpointsResourceMatchesRouter(t *testing.T) {
+	routerBytes, err := os.ReadFile("../api/router.go")
+	if err != nil {
+		t.Fatalf("read ../api/router.go: %v", err)
+	}
+	routerSrc := string(routerBytes)
+
+	routeRe := regexp.MustCompile(`mux\.HandleFunc\("(GET|POST|PUT|PATCH|DELETE)\s+([^"]+)"`)
+	matches := routeRe.FindAllStringSubmatch(routerSrc, -1)
+	if len(matches) < 10 {
+		t.Fatalf("expected at least 10 core routes parsed from router.go, got %d", len(matches))
+	}
+
+	required := make(map[string]bool)
+	for _, m := range matches {
+		required[m[1]+" "+m[2]] = true
+	}
+
+	mcpRouteRe := regexp.MustCompile(`mux\.Handle\("(GET|POST|PUT|PATCH|DELETE)\s+"\s*\+\s*mcpPath`)
+	for _, m := range mcpRouteRe.FindAllStringSubmatch(routerSrc, -1) {
+		required[m[1]+" /mcp"] = true
+	}
+
+	for _, key := range []string{
+		"GET /readyz",
+		"GET /api/v1/channels/{id}",
+		"GET /api/v1/presence",
+		"POST /mcp",
+		"DELETE /mcp",
+	} {
+		if !required[key] {
+			t.Fatalf("expected route %q to be parsed from router.go", key)
+		}
+	}
+
+	srv := newTestMumboMCP(t, false, "")
+	resp, ok := callRPC(t, srv, `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"mumbo://protocol/endpoints"}}`)
+	if !ok || resp.Error != nil {
+		t.Fatalf("resources/read(mumbo://protocol/endpoints) failed: ok=%v resp=%+v", ok, resp)
+	}
+	rawResult, _ := json.Marshal(resp.Result)
+	var readRes ReadResourceResult
+	if err := json.Unmarshal(rawResult, &readRes); err != nil {
+		t.Fatalf("decode ReadResourceResult: %v", err)
+	}
+	if len(readRes.Contents) == 0 {
+		t.Fatalf("expected non-empty resource contents")
+	}
+
+	var doc struct {
+		Endpoints []struct {
+			Method string `json:"method"`
+			Path   string `json:"path"`
+		} `json:"endpoints"`
+	}
+	if err := json.Unmarshal([]byte(readRes.Contents[0].Text), &doc); err != nil {
+		t.Fatalf("decode endpoints JSON: %v", err)
+	}
+
+	listed := make(map[string]bool, len(doc.Endpoints))
+	for _, ep := range doc.Endpoints {
+		listed[ep.Method+" "+ep.Path] = true
+	}
+
+	for route := range required {
+		if !listed[route] {
+			t.Errorf("mumbo://protocol/endpoints is missing route registered in router.go: %s", route)
+		}
+	}
+}
+
+type stubChannelPersistence struct {
+	saveErr error
+}
+
+func (s *stubChannelPersistence) Load() ([]channel.Channel, error) {
+	return nil, nil
+}
+
+func (s *stubChannelPersistence) Save(_ []channel.Channel) error {
+	return s.saveErr
+}
+
+func TestResetDevStatePersistenceFailure(t *testing.T) {
+	persist := &stubChannelPersistence{}
+	store, err := channel.NewPersistentStore(persist)
+	if err != nil {
+		t.Fatalf("NewPersistentStore: %v", err)
+	}
+	ch, err := store.Create(channel.CreateRequest{Name: "PersistMe"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	cfg := config.Config{
+		ListenAddr:         ":0",
+		LiveKitURL:         "ws://127.0.0.1:7880",
+		LiveKitAPIKey:      "devkey",
+		LiveKitAPISecret:   "super-secret-value-never-exposed-123456",
+		ServerName:         "Mumbo Test",
+		ServerVersion:      "0.1.0",
+		ProtocolVersion:    "1",
+		TokenTTL:           time.Hour,
+		ShutdownTimeout:    5 * time.Second,
+		MCPEnabled:         true,
+		MCPPath:            "/mcp",
+		MCPAllowDebugTools: true,
+		MCPAllowAdminTools: false,
+	}
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatalf("NewMinter: %v", err)
+	}
+	eventLog := events.NewLog(64)
+	eventLog.Record("test_event", "kept", nil)
+	presence := events.NewPresenceStore()
+	presence.ApplyWebhook("participant_joined", ch.RoomName(), "alice", "Alice")
+
+	srv := NewMumboServer(cfg, store, minter, eventLog, presence)
+
+	persist.saveErr = errors.New("disk full")
+	resp, ok := callRPC(t, srv, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"reset_dev_state","arguments":{}}}`)
+	if !ok || resp.Error != nil {
+		t.Fatalf("unexpected RPC error: ok=%v resp=%+v", ok, resp)
+	}
+	raw, _ := json.Marshal(resp.Result)
+	var toolRes CallToolResult
+	if err := json.Unmarshal(raw, &toolRes); err != nil {
+		t.Fatalf("unmarshal CallToolResult: %v", err)
+	}
+	if !toolRes.IsError {
+		t.Fatalf("expected IsError=true when persistence save fails, got %+v", toolRes)
+	}
+	if len(toolRes.Content) == 0 || !strings.Contains(toolRes.Content[0].Text, "disk full") {
+		t.Fatalf("expected error message containing persistence failure, got %+v", toolRes.Content)
+	}
+	if strings.Contains(string(raw), `"reset":true`) || strings.Contains(string(raw), `"reset": true`) {
+		t.Fatalf("did not expect reset:true on failure: %s", string(raw))
+	}
+	if store.Count() != 2 {
+		t.Fatalf("expected channel store rollback to keep 2 channels, got %d", store.Count())
+	}
+	if presence.ActiveRoomCount() != 1 {
+		t.Fatalf("expected presence not to be reset on store failure, got %d rooms", presence.ActiveRoomCount())
+	}
+	if got := len(eventLog.List("test_event", 10)); got != 1 {
+		t.Fatalf("expected event log not to be reset on store failure, got %d events", got)
+	}
 }

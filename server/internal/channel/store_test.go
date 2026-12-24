@@ -3,6 +3,7 @@ package channel
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -199,7 +200,9 @@ func TestStoreReset(t *testing.T) {
 		t.Fatalf("expected 3 channels before reset, got %d", store.Count())
 	}
 
-	store.Reset()
+	if err := store.Reset(); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
 
 	if store.Count() != 1 {
 		t.Fatalf("expected 1 channel after reset, got %d", store.Count())
@@ -210,6 +213,69 @@ func TestStoreReset(t *testing.T) {
 	}
 	if root.RoomName() != "mumbo-root" {
 		t.Fatalf("expected room mumbo-root, got %q", root.RoomName())
+	}
+}
+
+func TestStoreResetPersistenceAndReload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "channels.json")
+	p, err := NewJSONFilePersistence(path)
+	if err != nil {
+		t.Fatalf("NewJSONFilePersistence: %v", err)
+	}
+
+	store, err := NewPersistentStore(p)
+	if err != nil {
+		t.Fatalf("NewPersistentStore: %v", err)
+	}
+	ch, err := store.Create(CreateRequest{Name: "General"})
+	if err != nil {
+		t.Fatalf("Create General: %v", err)
+	}
+	if store.Count() != 2 {
+		t.Fatalf("expected 2 channels before reset, got %d", store.Count())
+	}
+
+	if err := store.Reset(); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	if store.Count() != 1 {
+		t.Fatalf("expected 1 channel after reset, got %d", store.Count())
+	}
+
+	reloaded, err := NewPersistentStore(p)
+	if err != nil {
+		t.Fatalf("reload NewPersistentStore: %v", err)
+	}
+	if reloaded.Count() != 1 {
+		t.Fatalf("expected 1 channel after reload, got %d", reloaded.Count())
+	}
+	if _, err := reloaded.Get(RootChannelID); err != nil {
+		t.Fatalf("Get(root) after reload: %v", err)
+	}
+	if _, err := reloaded.Get(ch.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected channel %q to be absent after reload, got %v", ch.ID, err)
+	}
+
+	// Verify rollback on persistence write failure.
+	saveErr := errors.New("disk full")
+	fp := &failingPersistence{}
+	memStore, err := NewPersistentStore(fp)
+	if err != nil {
+		t.Fatalf("NewPersistentStore(fp): %v", err)
+	}
+	keep, err := memStore.Create(CreateRequest{Name: "KeepMe"})
+	if err != nil {
+		t.Fatalf("Create KeepMe: %v", err)
+	}
+	fp.saveErr = saveErr
+	if err := memStore.Reset(); !errors.Is(err, saveErr) {
+		t.Fatalf("expected save error on Reset, got %v", err)
+	}
+	if memStore.Count() != 2 {
+		t.Fatalf("expected Reset rollback to keep count 2, got %d", memStore.Count())
+	}
+	if _, err := memStore.Get(keep.ID); err != nil {
+		t.Fatalf("expected Reset rollback to retain channel %q, got %v", keep.ID, err)
 	}
 }
 

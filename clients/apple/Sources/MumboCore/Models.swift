@@ -610,6 +610,23 @@ public struct MumboParticipant: Identifiable, Codable, Equatable, Sendable {
     public var isAgent: Bool?
     public var isRecorder: Bool?
 
+    enum CodingKeys: String, CodingKey {
+        case id
+        case displayName = "display_name"
+        case channelID = "channel_id"
+        case isMuted = "is_muted"
+        case isDeafened = "is_deafened"
+        case talkingState = "talking_state"
+        case isSelf = "is_self"
+        case isLocalMuted = "is_local_muted"
+        case localVolume = "local_volume"
+        case audioLevel = "audio_level"
+        case attributes
+        case isHidden = "is_hidden"
+        case isAgent = "is_agent"
+        case isRecorder = "is_recorder"
+    }
+
     public init(
         id: String,
         displayName: String,

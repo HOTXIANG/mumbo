@@ -14,6 +14,9 @@ struct MumboApp: App {
 
     @State private var didBootstrapRack = false
     @State private var pendingRecoveryContext: MumboAudioPluginStartupRecoveryContext?
+    #if DEBUG
+    @State private var debugMCPBridge: MumboClientMCPHTTPBridge?
+    #endif
 
     init() {
         #if os(macOS)
@@ -94,5 +97,85 @@ struct MumboApp: App {
         } else {
             Task { await rackManager.initializeOnStartup(useSafeMode: false) }
         }
+
+        #if DEBUG
+        startDebugMCPBridgeIfEnabled()
+        #endif
+    }
+
+    #if DEBUG
+    private func startDebugMCPBridgeIfEnabled() {
+        guard debugMCPBridge == nil else { return }
+        let env = ProcessInfo.processInfo.environment
+        if env["MUMBO_APPLE_MCP_DISABLED"] == "1" {
+            return
+        }
+        let port = env["MUMBO_APPLE_MCP_PORT"].flatMap(UInt16.init) ?? 8081
+        let controller = MumboSessionController(
+            platform: "apple",
+            transport: store.voiceTransport,
+            channels: store.channels
+        )
+        controller.audioRackAdapter = LiveAudioRackMCPAdapter(rackManager: rackManager)
+        let mcpServer = MumboClientMCPServer(session: controller)
+        let bridge = MumboClientMCPHTTPBridge(server: mcpServer, port: port)
+        debugMCPBridge = bridge
+        Task {
+            if let bound = try? await bridge.start() {
+                let msg = "[Mumbo] DEBUG MCP bridge listening on http://127.0.0.1:\(bound)/mcp\n"
+                FileHandle.standardError.write(Data(msg.utf8))
+            }
+        }
+    }
+    #endif
+}
+
+#if DEBUG
+@MainActor
+private final class LiveAudioRackMCPAdapter: MumboAudioRackMCPAdapter {
+    private let rackManager: AudioPluginRackManager
+
+    init(rackManager: AudioPluginRackManager) {
+        self.rackManager = rackManager
+    }
+
+    func audioRackSnapshotJSON() -> JSONValue {
+        let tracks = Dictionary(uniqueKeysWithValues: rackManager.pluginChainByTrack.map { key, plugins in
+            (key, JSONValue.array(plugins.map { plugin in
+                .object([
+                    "id": .string(plugin.id),
+                    "name": .string(plugin.name),
+                    "bypassed": .bool(plugin.bypassed),
+                    "stage_gain": .double(Double(plugin.stageGain))
+                ])
+            }))
+        })
+        return .object([
+            "safe_mode": .bool(rackManager.isSafeModeActive),
+            "preset_count": .int(rackManager.presets.count),
+            "auto_bypassed_count": .int(rackManager.autoBypassedPluginIDs.count),
+            "tracks": .object(tracks)
+        ])
+    }
+
+    func configureAudioRack(args: [String: JSONValue]) throws -> JSONValue {
+        if let safeMode = args["safe_mode"]?.boolValue {
+            Task { await rackManager.initializeOnStartup(useSafeMode: safeMode) }
+        }
+        if let trackKey = args["track_key"]?.stringValue,
+           let pluginID = args["plugin_id"]?.stringValue,
+           var plugins = rackManager.pluginChainByTrack[trackKey],
+           let idx = plugins.firstIndex(where: { $0.id == pluginID })
+        {
+            if let bypassed = args["bypassed"]?.boolValue {
+                plugins[idx].bypassed = bypassed
+            }
+            if case let .double(gain) = args["stage_gain"] {
+                plugins[idx].stageGain = Float(max(0.0, min(2.0, gain)))
+            }
+            rackManager.pluginChainByTrack[trackKey] = plugins
+        }
+        return audioRackSnapshotJSON()
     }
 }
+#endif

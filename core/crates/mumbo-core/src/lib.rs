@@ -55,6 +55,7 @@ pub struct Channel {
     pub e2ee_enabled: bool,
     #[serde(default = "default_e2ee_mode")]
     pub e2ee_mode: String,
+    #[serde(default)]
     pub created_at: String,
 }
 
