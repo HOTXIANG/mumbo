@@ -222,6 +222,13 @@ pub enum TransmitMode {
     PushToTalk,
 }
 
+impl TransmitMode {
+    /// Returns `true` when transmission is controlled by push-to-talk hold/release.
+    pub const fn is_push_to_talk(self) -> bool {
+        matches!(self, Self::PushToTalk)
+    }
+}
+
 /// Errors returned by [`VoiceTransport`] operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceError {
@@ -261,6 +268,24 @@ pub trait VoiceTransport: Send {
     /// Pulls any asynchronous state updates (participants, reconnect state,
     /// speaking levels) from the underlying voice backend.
     fn sync_from_backend(&mut self) {}
+
+    /// Enumerates available audio input and output devices without opening the
+    /// microphone on cold start.
+    fn list_audio_devices(&self) -> mumbo_voice::AudioDeviceList {
+        mumbo_voice::AudioDeviceList::default()
+    }
+
+    /// Selects the preferred audio input device (`None` resets to system default).
+    fn set_input_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        let _ = device_id;
+        Ok(())
+    }
+
+    /// Selects the preferred audio output device (`None` resets to system default).
+    fn set_output_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        let _ = device_id;
+        Ok(())
+    }
 }
 
 /// Offline in-memory [`VoiceTransport`] used for unit tests and UI previews
@@ -749,6 +774,25 @@ impl VoiceTransport for DesktopVoiceAdapter {
     fn sync_from_backend(&mut self) {
         self.sync_from_inner();
     }
+
+    fn list_audio_devices(&self) -> mumbo_voice::AudioDeviceList {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner.list_audio_devices()
+    }
+
+    fn set_input_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner
+            .set_input_device(device_id)
+            .map_err(|err| VoiceError::Transport(err.to_string()))
+    }
+
+    fn set_output_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner
+            .set_output_device(device_id)
+            .map_err(|err| VoiceError::Transport(err.to_string()))
+    }
 }
 
 #[cfg(test)]
@@ -800,6 +844,12 @@ mod tests {
         );
         assert_eq!(transport.active_channel_id(), None);
         assert!(transport.participants().is_empty());
+    }
+
+    #[test]
+    fn transmit_mode_helper_identifies_push_to_talk() {
+        assert!(!TransmitMode::VoiceActivity.is_push_to_talk());
+        assert!(TransmitMode::PushToTalk.is_push_to_talk());
     }
 
     #[test]

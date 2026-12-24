@@ -52,6 +52,7 @@ public enum MumboColorSchemeOption: String, CaseIterable, Identifiable, Codable,
 @MainActor
 public final class MumboPreferencesStore: ObservableObject {
     nonisolated public static let defaultParticipantAudioStorageKey = "mumbo.prefs.participantAudio.v1"
+    nonisolated public static let defaultChannelDisplayStorageKey = "mumbo.prefs.channelDisplay.v1"
 
     private enum Keys {
         static let colorSchemeOption = "mumbo.prefs.colorSchemeOption"
@@ -72,10 +73,12 @@ public final class MumboPreferencesStore: ObservableObject {
         static let ttsEnabled = "mumbo.prefs.ttsEnabled"
         static let ttsEnabledEvents = "mumbo.prefs.ttsEnabledEvents.v1"
         static let ttsAutoDetectLanguage = "mumbo.prefs.ttsAutoDetectLanguage"
+        static let showHiddenChannels = "mumbo.prefs.showHiddenChannels"
     }
 
     private let userDefaults: UserDefaults
     private let participantAudioStorageKey: String
+    private let channelDisplayStorageKey: String
 
     @Published public var colorSchemeOption: MumboColorSchemeOption {
         didSet { userDefaults.set(colorSchemeOption.rawValue, forKey: Keys.colorSchemeOption) }
@@ -225,12 +228,22 @@ public final class MumboPreferencesStore: ObservableObject {
     /// Default entries (`volume == 1.0 && !isLocallyMuted`) and empty server maps are pruned automatically.
     @Published public private(set) var participantAudioPreferencesByServer: [String: [String: ParticipantAudioPreference]]
 
+    /// Whether locally hidden channels are shown in the channel tree.
+    @Published public var showHiddenChannels: Bool {
+        didSet { userDefaults.set(showHiddenChannels, forKey: Keys.showHiddenChannels) }
+    }
+
+    /// Persisted per-server channel pin & hide sets keyed by canonical server URL (`scheme://host[:port][/path]`).
+    @Published public private(set) var channelDisplayPreferencesByServer: [String: ChannelDisplayPreferences]
+
     public init(
         userDefaults: UserDefaults = .standard,
-        participantAudioStorageKey: String = MumboPreferencesStore.defaultParticipantAudioStorageKey
+        participantAudioStorageKey: String = MumboPreferencesStore.defaultParticipantAudioStorageKey,
+        channelDisplayStorageKey: String = MumboPreferencesStore.defaultChannelDisplayStorageKey
     ) {
         self.userDefaults = userDefaults
         self.participantAudioStorageKey = participantAudioStorageKey
+        self.channelDisplayStorageKey = channelDisplayStorageKey
 
         self.colorSchemeOption = userDefaults.string(forKey: Keys.colorSchemeOption)
             .flatMap(MumboColorSchemeOption.init(rawValue:)) ?? .system
@@ -296,6 +309,112 @@ public final class MumboPreferencesStore: ObservableObject {
             from: userDefaults,
             key: participantAudioStorageKey
         )
+        self.showHiddenChannels = userDefaults.object(forKey: Keys.showHiddenChannels) as? Bool ?? false
+        self.channelDisplayPreferencesByServer = Self.loadChannelDisplayPreferences(
+            from: userDefaults,
+            key: channelDisplayStorageKey
+        )
+    }
+
+    // MARK: - Canonical Server-URL-Scoped Channel Pin & Hide Persistence
+
+    public func channelDisplayPreferences(forServerURL baseURLString: String) -> ChannelDisplayPreferences {
+        let canonical = MumboServerURLNormalizer.channelPrefsServerKey(baseURLString: baseURLString)
+        guard !canonical.isEmpty else { return ChannelDisplayPreferences() }
+        return channelDisplayPreferencesByServer[canonical] ?? ChannelDisplayPreferences()
+    }
+
+    public func isChannelPinned(serverURL baseURLString: String, channelID: String) -> Bool {
+        guard let normalizedID = Self.normalizedComponent(channelID) else { return false }
+        return channelDisplayPreferences(forServerURL: baseURLString).pinnedChannelIDs.contains(normalizedID)
+    }
+
+    public func isChannelHidden(serverURL baseURLString: String, channelID: String) -> Bool {
+        guard let normalizedID = Self.normalizedComponent(channelID) else { return false }
+        return channelDisplayPreferences(forServerURL: baseURLString).hiddenChannelIDs.contains(normalizedID)
+    }
+
+    public func setChannelPinned(serverURL baseURLString: String, channelID: String, pinned: Bool) {
+        let canonical = MumboServerURLNormalizer.channelPrefsServerKey(baseURLString: baseURLString)
+        guard !canonical.isEmpty, let normalizedID = Self.normalizedComponent(channelID) else { return }
+        var prefs = channelDisplayPreferencesByServer[canonical] ?? ChannelDisplayPreferences()
+        var pinnedSet = Set(prefs.pinnedChannelIDs)
+        var hiddenSet = Set(prefs.hiddenChannelIDs)
+        if pinned {
+            pinnedSet.insert(normalizedID)
+            hiddenSet.remove(normalizedID)
+        } else {
+            pinnedSet.remove(normalizedID)
+        }
+        prefs.pinnedChannelIDs = pinnedSet.sorted()
+        prefs.hiddenChannelIDs = hiddenSet.sorted()
+        storeChannelDisplayPreferences(prefs, forCanonicalServerURL: canonical)
+    }
+
+    public func setChannelHidden(serverURL baseURLString: String, channelID: String, hidden: Bool) {
+        let canonical = MumboServerURLNormalizer.channelPrefsServerKey(baseURLString: baseURLString)
+        guard !canonical.isEmpty, let normalizedID = Self.normalizedComponent(channelID) else { return }
+        var prefs = channelDisplayPreferencesByServer[canonical] ?? ChannelDisplayPreferences()
+        var pinnedSet = Set(prefs.pinnedChannelIDs)
+        var hiddenSet = Set(prefs.hiddenChannelIDs)
+        if hidden {
+            hiddenSet.insert(normalizedID)
+            pinnedSet.remove(normalizedID)
+        } else {
+            hiddenSet.remove(normalizedID)
+        }
+        prefs.pinnedChannelIDs = pinnedSet.sorted()
+        prefs.hiddenChannelIDs = hiddenSet.sorted()
+        storeChannelDisplayPreferences(prefs, forCanonicalServerURL: canonical)
+    }
+
+    private func storeChannelDisplayPreferences(
+        _ preferences: ChannelDisplayPreferences,
+        forCanonicalServerURL canonicalURL: String
+    ) {
+        var next = channelDisplayPreferencesByServer
+        if preferences.isEmpty {
+            next.removeValue(forKey: canonicalURL)
+        } else {
+            next[canonicalURL] = preferences
+        }
+        channelDisplayPreferencesByServer = next
+        persistChannelDisplayPreferences()
+    }
+
+    private func persistChannelDisplayPreferences() {
+        if channelDisplayPreferencesByServer.isEmpty {
+            userDefaults.removeObject(forKey: channelDisplayStorageKey)
+            return
+        }
+        if let data = try? JSONEncoder().encode(channelDisplayPreferencesByServer) {
+            userDefaults.set(data, forKey: channelDisplayStorageKey)
+        }
+    }
+
+    private static func loadChannelDisplayPreferences(
+        from userDefaults: UserDefaults,
+        key: String
+    ) -> [String: ChannelDisplayPreferences] {
+        guard let data = userDefaults.data(forKey: key),
+              let rawRoot = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            return [:]
+        }
+        var sanitized: [String: ChannelDisplayPreferences] = [:]
+        for (rawKey, rawValue) in rawRoot {
+            let canonical = MumboServerURLNormalizer.channelPrefsServerKey(baseURLString: rawKey)
+            guard !canonical.isEmpty,
+                  let dict = rawValue as? [String: Any] else {
+                continue
+            }
+            let pinned = (dict["pinned_channel_ids"] as? [Any])?.compactMap { $0 as? String }.compactMap(normalizedComponent) ?? []
+            let hidden = (dict["hidden_channel_ids"] as? [Any])?.compactMap { $0 as? String }.compactMap(normalizedComponent) ?? []
+            let prefs = ChannelDisplayPreferences(pinnedChannelIDs: pinned, hiddenChannelIDs: hidden)
+            if !prefs.isEmpty {
+                sanitized[canonical] = prefs
+            }
+        }
+        return sanitized
     }
 
     // MARK: - Canonical Per-User Audio Persistence

@@ -14,7 +14,7 @@ clients/linux/
     ├── state.rs          # MumboSessionState (mumbo-core tree/flatten, SSE sync, search, bookmarks, toasts)
     ├── mcp_bridge.rs     # Zero-new-dep ClientMcpServer adapter & sanitized voice state snapshot
     ├── views.rs          # GTK4 / libadwaita AdwNavigationSplitView UI + SSE background sync (feature = "gui")
-    └── main.rs           # AdwApplication entrypoint (org.mumbo.LinuxClient)
+    └── main.rs           # AdwApplication entrypoint (cn.hotxiang.mumbo.linux)
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the process diagram, threading model, and roadmap.
