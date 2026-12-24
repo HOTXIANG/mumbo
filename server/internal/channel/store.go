@@ -228,6 +228,25 @@ func (s *Store) Delete(id string) error {
 	return nil
 }
 
+// Reset removes all non-root channels and restores the default root channel.
+func (s *Store) Reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	root := Channel{
+		ID:          RootChannelID,
+		ParentID:    nil,
+		Name:        "Root",
+		Description: "Default root channel",
+		Position:    0,
+		MaxUsers:    0,
+		Room:        DefaultRoomPrefix + RootChannelID,
+		CreatedAt:   s.now(),
+	}
+	s.channels = map[string]Channel{
+		RootChannelID: root,
+	}
+}
+
 func cloneChannel(ch Channel) Channel {
 	if ch.ParentID != nil {
 		p := *ch.ParentID

@@ -8,11 +8,14 @@ See [../../docs/architecture/neomumble-ui-migration.md](../../docs/architecture/
 
 - `Sources/MumboCore/`:
   - `Models.swift` — DTOs aligned 1:1 with `protocol/openapi.yaml` (`MumboServerInfo`, `MumboChannel`, `JoinTokenResponse`, `PresenceResponse`, `PresenceParticipant`, `MumboChannelNode.buildTree`, `MumboChannelNode.filter`), plus client models (`MumboServerBookmark`, `MumboToast`, `MumboTransmitMode`).
-  - `MumboAPIClient.swift` — `URLSession` `async`/`await` REST client including `fetchPresence()`.
+  - `MumboAPIClient.swift` — `URLSession` `async`/`await` REST client including `fetchPresence()` and structured error envelope decoding.
   - `VoiceTransport.swift` — Protocol abstraction boundary (with `onStateChange`) for `livekit/client-sdk-swift`, plus `MockVoiceTransport` for offline tests & SwiftUI previews.
   - `MumboSessionStore.swift` — `@MainActor ObservableObject` managing server connection, bookmarks persistence, channel CRUD, presence polling + live LiveKit participant merging, mute/deafen/PTT controls, and toast notifications.
+  - `MumboSessionController.swift` — `@MainActor` session controller decoupling UI and MCP tooling from concrete voice transports.
+  - `MCPProtocol.swift`, `MumboClientMCPServer.swift`, `MCPHTTPBridge.swift` — Native Swift MCP (`2025-03-26`) debug bridge and `Network.framework` loopback-only Streamable HTTP server.
 - `Sources/MumboLiveKit/`:
   - `LiveKitVoiceTransport.swift` — `VoiceTransport` implementation backed by `livekit/client-sdk-swift` v2 (`LiveKit.Room` + `RoomDelegate`).
+- `Sources/MumboAppleMCP/` — Standalone CLI supporting `--stdio`, `--http <port>`, and `--server-url <url>`.
 - `Sources/MumboUI/`:
   - `PlatformTypes.swift` & `PlatformHaptics.swift` — Cross-platform iOS/macOS helpers, haptics, and NeoMumble channel layout metrics.
   - `ToastView.swift` — Glass banner toast (max width 620pt on macOS/iPad).

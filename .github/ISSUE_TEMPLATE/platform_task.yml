@@ -17,10 +17,28 @@ body:
     validations:
       required: true
   - type: textarea
+    id: goal
+    attributes:
+      label: Background & Goal
+      description: What this platform task delivers and why it is needed.
+    validations:
+      required: true
+  - type: textarea
     id: scope
     attributes:
-      label: Scope & Boundaries
-      description: Specify directories/modules in scope and any explicit non-goals.
+      label: Scope & Code Entrypoints
+      description: Exact directories, files, and modules in scope.
+      placeholder: |
+        - `clients/apple/Sources/MumboCore/...`
+    validations:
+      required: true
+  - type: textarea
+    id: non_goals
+    attributes:
+      label: Non-Goals
+      description: Explicit boundaries and modules that must NOT be changed.
+      placeholder: |
+        - Do not touch `server/` or other client platforms.
     validations:
       required: true
   - type: textarea
@@ -28,7 +46,7 @@ body:
     attributes:
       label: Dependencies / Related Issues
       placeholder: |
-        - Depends on #...
+        - Depends on: None (or `Depends on #...`)
         - Related ADR: docs/adr/...
   - type: textarea
     id: done
@@ -38,5 +56,15 @@ body:
         - [ ] Implementation complete on native SDK stack
         - [ ] Tests and linters pass locally and in CI
         - [ ] Docs/OpenAPI synced if contract changed
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification Commands
+      description: Exact copy-pasteable verification commands.
+      render: shell
+      placeholder: |
+        cd clients/apple && swift test
     validations:
       required: true

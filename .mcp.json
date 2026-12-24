@@ -1,0 +1,36 @@
+{
+  "mcpServers": {
+    "mumbo-server": {
+      "type": "http",
+      "url": "http://127.0.0.1:8080/mcp"
+    },
+    "mumbo-server-stdio": {
+      "command": "go",
+      "args": ["run", "./cmd/mumbo-server", "--mcp-stdio"],
+      "cwd": "server"
+    },
+    "mumbo-client-desktop": {
+      "command": "cargo",
+      "args": [
+        "run",
+        "--quiet",
+        "--manifest-path",
+        "core/Cargo.toml",
+        "--bin",
+        "mumbo-client-mcp",
+        "--",
+        "--stdio"
+      ]
+    },
+    "mumbo-client-apple": {
+      "command": "swift",
+      "args": [
+        "run",
+        "--package-path",
+        "clients/apple",
+        "MumboAppleMCP",
+        "--stdio"
+      ]
+    }
+  }
+}

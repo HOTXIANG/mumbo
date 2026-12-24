@@ -12,7 +12,9 @@ import (
 
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
+	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+	"github.com/HOTXIANG/mumbo/server/internal/mcp"
 )
 
 const (
@@ -24,14 +26,18 @@ const (
 
 // Server wires HTTP routes for the Mumbo control plane API.
 type Server struct {
-	cfg      config.Config
-	channels *channel.Store
-	minter   livekit.TokenMinter
-	webhooks livekit.WebhookVerifier
-	logger   *slog.Logger
+	cfg       config.Config
+	channels  *channel.Store
+	minter    livekit.TokenMinter
+	webhooks  livekit.WebhookVerifier
+	eventLog  *events.Log
+	presence  *events.PresenceStore
+	mcpServer *mcp.Server
+	logger    *slog.Logger
 }
 
-// NewHandler constructs the configured HTTP handler for mumbo-server.
+// NewHandler constructs the configured HTTP handler for mumbo-server with default
+// in-memory diagnostic event log and presence store instances.
 func NewHandler(
 	cfg config.Config,
 	channels *channel.Store,
@@ -39,14 +45,37 @@ func NewHandler(
 	webhooks livekit.WebhookVerifier,
 	logger *slog.Logger,
 ) http.Handler {
+	return NewHandlerWithDeps(cfg, channels, minter, webhooks, events.NewLog(events.DefaultLogCapacity), events.NewPresenceStore(), logger)
+}
+
+// NewHandlerWithDeps constructs the configured HTTP handler with explicit shared
+// diagnostic event log and presence store dependencies.
+func NewHandlerWithDeps(
+	cfg config.Config,
+	channels *channel.Store,
+	minter livekit.TokenMinter,
+	webhooks livekit.WebhookVerifier,
+	eventLog *events.Log,
+	presence *events.PresenceStore,
+	logger *slog.Logger,
+) http.Handler {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
+	if eventLog == nil {
+		eventLog = events.NewLog(events.DefaultLogCapacity)
+	}
+	if presence == nil {
+		presence = events.NewPresenceStore()
+	}
+
 	s := &Server{
 		cfg:      cfg,
 		channels: channels,
 		minter:   minter,
 		webhooks: webhooks,
+		eventLog: eventLog,
+		presence: presence,
 		logger:   logger,
 	}
 
@@ -58,6 +87,18 @@ func NewHandler(
 	mux.HandleFunc("DELETE /api/v1/channels/{id}", s.handleDeleteChannel)
 	mux.HandleFunc("POST /api/v1/channels/{id}/token", s.handleCreateToken)
 	mux.HandleFunc("POST /api/v1/webhooks/livekit", s.handleLiveKitWebhook)
+
+	if cfg.MCPEnabled {
+		mcpPath := strings.TrimSpace(cfg.MCPPath)
+		if mcpPath == "" {
+			mcpPath = config.DefaultMCPPath
+		}
+		s.mcpServer = mcp.NewMumboServer(cfg, channels, minter, eventLog, presence)
+		mcpHTTP := s.mcpServer.HTTPHandler(cfg.MCPAuthToken)
+		mux.Handle("POST "+mcpPath, mcpHTTP)
+		mux.Handle("DELETE "+mcpPath, mcpHTTP)
+	}
+
 	return s.loggingMiddleware(mux)
 }
 
@@ -72,6 +113,7 @@ type serverInfoResponse struct {
 	LiveKitURL      string `json:"livekit_url"`
 	RootChannelID   string `json:"root_channel_id"`
 	ChannelCount    int    `json:"channel_count"`
+	MCPEndpoint     string `json:"mcp_endpoint,omitempty"`
 }
 
 type channelListResponse struct {
@@ -112,6 +154,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleServerInfo(w http.ResponseWriter, _ *http.Request) {
+	mcpEndpoint := ""
+	if s.cfg.MCPEnabled {
+		mcpEndpoint = s.cfg.MCPPath
+		if strings.TrimSpace(mcpEndpoint) == "" {
+			mcpEndpoint = config.DefaultMCPPath
+		}
+	}
 	writeJSON(w, http.StatusOK, serverInfoResponse{
 		Name:            s.cfg.ServerName,
 		Version:         s.cfg.ServerVersion,
@@ -119,6 +168,7 @@ func (s *Server) handleServerInfo(w http.ResponseWriter, _ *http.Request) {
 		LiveKitURL:      s.cfg.LiveKitURL,
 		RootChannelID:   channel.RootChannelID,
 		ChannelCount:    s.channels.Count(),
+		MCPEndpoint:     mcpEndpoint,
 	})
 }
 
@@ -149,6 +199,12 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.eventLog.Record("channel_created", ch.ID, map[string]any{
+		"channel_id": ch.ID,
+		"name":       ch.Name,
+		"room_name":  ch.RoomName(),
+		"source":     "http",
+	})
 	writeJSON(w, http.StatusCreated, ch)
 }
 
@@ -174,6 +230,10 @@ func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.eventLog.Record("channel_deleted", id, map[string]any{
+		"channel_id": id,
+		"source":     "http",
+	})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -227,6 +287,12 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.eventLog.Record("token_minted", ch.ID, map[string]any{
+		"channel_id": ch.ID,
+		"room_name":  res.RoomName,
+		"identity":   res.Identity,
+		"source":     "http",
+	})
 	writeJSON(w, http.StatusOK, joinTokenResponse{
 		URL:         s.cfg.LiveKitURL,
 		Token:       res.Token,
@@ -252,13 +318,26 @@ func (s *Server) handleLiveKitWebhook(w http.ResponseWriter, r *http.Request) {
 
 	var event struct {
 		Event string `json:"event"`
+		Room  struct {
+			Name string `json:"name"`
+		} `json:"room"`
+		Participant struct {
+			Identity string `json:"identity"`
+			Name     string `json:"name"`
+		} `json:"participant"`
 	}
 	if len(strings.TrimSpace(string(body))) == 0 || json.Unmarshal(body, &event) != nil {
 		writeError(w, http.StatusBadRequest, "invalid_body", "webhook payload must be valid JSON")
 		return
 	}
 
-	s.logger.Info("accepted livekit webhook", "event", event.Event)
+	s.presence.ApplyWebhook(event.Event, event.Room.Name, event.Participant.Identity, event.Participant.Name)
+	s.eventLog.Record("webhook_received", event.Event, map[string]any{
+		"event":                event.Event,
+		"room_name":            event.Room.Name,
+		"participant_identity": event.Participant.Identity,
+	})
+	s.logger.Info("accepted livekit webhook", "event", event.Event, "room", event.Room.Name)
 	writeJSON(w, http.StatusOK, webhookAckResponse{Received: true})
 }
 

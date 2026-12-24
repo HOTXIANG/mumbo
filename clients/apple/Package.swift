@@ -23,6 +23,10 @@ let package = Package(
         .executable(
             name: "MumboApp",
             targets: ["MumboApp"]
+        ),
+        .executable(
+            name: "MumboAppleMCP",
+            targets: ["MumboAppleMCP"]
         )
     ],
     dependencies: [
@@ -47,6 +51,10 @@ let package = Package(
         .executableTarget(
             name: "MumboApp",
             dependencies: ["MumboCore", "MumboUI", "MumboLiveKit"]
+        ),
+        .executableTarget(
+            name: "MumboAppleMCP",
+            dependencies: ["MumboCore"]
         ),
         .testTarget(
             name: "MumboCoreTests",

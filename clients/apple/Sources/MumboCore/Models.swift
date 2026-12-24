@@ -17,6 +17,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
     public let livekitURL: String
     public let rootChannelID: String
     public let channelCount: Int
+    public let mcpEndpoint: String?
 
     enum CodingKeys: String, CodingKey {
         case name
@@ -25,6 +26,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         case livekitURL = "livekit_url"
         case rootChannelID = "root_channel_id"
         case channelCount = "channel_count"
+        case mcpEndpoint = "mcp_endpoint"
     }
 
     public init(
@@ -33,7 +35,8 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         protocolVersion: String,
         livekitURL: String,
         rootChannelID: String,
-        channelCount: Int
+        channelCount: Int,
+        mcpEndpoint: String? = nil
     ) {
         self.name = name
         self.version = version
@@ -41,6 +44,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         self.livekitURL = livekitURL
         self.rootChannelID = rootChannelID
         self.channelCount = channelCount
+        self.mcpEndpoint = mcpEndpoint
     }
 }
 
@@ -379,12 +383,12 @@ public struct MumboChannelNode: Identifiable, Equatable, Sendable {
     }
 }
 
-public enum MumboTalkingState: Equatable, Sendable {
+public enum MumboTalkingState: String, Codable, Equatable, Sendable {
     case passive
     case talking
 }
 
-public struct MumboParticipant: Identifiable, Equatable, Sendable {
+public struct MumboParticipant: Identifiable, Codable, Equatable, Sendable {
     public let id: String
     public let displayName: String
     public let channelID: String
