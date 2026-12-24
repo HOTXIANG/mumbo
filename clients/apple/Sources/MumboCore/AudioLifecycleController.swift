@@ -1,0 +1,1219 @@
+import CMumboAtomics
+import Foundation
+
+// MARK: - Monotonic Clock & C11 Lock-Free Atomic Boxes
+
+/// Returns monotonic uptime in nanoseconds using zero-lock, zero-allocation, zero-ObjC C clock reads.
+@inline(__always)
+public func mumboMonotonicNowNs() -> UInt64 {
+    mumbo_monotonic_now_ns()
+}
+
+/// Safe `UInt64` elapsed subtraction returning `0` if `now < start`.
+@inline(__always)
+func mumboElapsedNs(from start: UInt64, to now: UInt64) -> UInt64 {
+    now >= start ? now - start : 0
+}
+
+/// Safe `UInt64` addition saturating at `UInt64.max`.
+@inline(__always)
+func mumboSaturatingAddNs(_ base: UInt64, _ delta: UInt64) -> UInt64 {
+    let (sum, overflow) = base.addingReportingOverflow(delta)
+    return overflow ? UInt64.max : sum
+}
+
+/// Converts a finite positive duration in seconds to nanoseconds, clamping negatives/NaN to `0`
+/// and `+infinity`/huge values safely without trapping.
+@inline(__always)
+func mumboSecondsToNs(_ seconds: TimeInterval) -> UInt64 {
+    guard seconds.isFinite, seconds > 0 else { return 0 }
+    let scaled = seconds * 1_000_000_000.0
+    if scaled >= Double(UInt64.max) {
+        return UInt64.max
+    }
+    return UInt64(scaled)
+}
+
+/// Single-allocation C11 atomic `UInt32` wrapper.
+/// All reads and writes are lock-free, wait-free on ARM64/x86_64, zero-allocation, and zero-ObjC.
+final class MumboAtomicU32: @unchecked Sendable {
+    private let storage: UnsafeMutablePointer<mumbo_atomic_u32_t>
+
+    init(_ initialValue: UInt32 = 0) {
+        storage = .allocate(capacity: 1)
+        mumbo_atomic_u32_init(storage, initialValue)
+    }
+
+    deinit {
+        storage.deallocate()
+    }
+
+    @inline(__always)
+    func loadRelaxed() -> UInt32 {
+        mumbo_atomic_u32_load_relaxed(storage)
+    }
+
+    @inline(__always)
+    func loadAcquire() -> UInt32 {
+        mumbo_atomic_u32_load_acquire(storage)
+    }
+
+    @inline(__always)
+    func storeRelaxed(_ value: UInt32) {
+        mumbo_atomic_u32_store_relaxed(storage, value)
+    }
+
+    @inline(__always)
+    func storeRelease(_ value: UInt32) {
+        mumbo_atomic_u32_store_release(storage, value)
+    }
+}
+
+/// Single-allocation C11 atomic `UInt64` wrapper.
+/// All reads and writes are lock-free, wait-free on ARM64/x86_64, zero-allocation, and zero-ObjC.
+final class MumboAtomicU64: @unchecked Sendable {
+    private let storage: UnsafeMutablePointer<mumbo_atomic_u64_t>
+
+    init(_ initialValue: UInt64 = 0) {
+        storage = .allocate(capacity: 1)
+        mumbo_atomic_u64_init(storage, initialValue)
+    }
+
+    deinit {
+        storage.deallocate()
+    }
+
+    @inline(__always)
+    func loadRelaxed() -> UInt64 {
+        mumbo_atomic_u64_load_relaxed(storage)
+    }
+
+    @inline(__always)
+    func loadAcquire() -> UInt64 {
+        mumbo_atomic_u64_load_acquire(storage)
+    }
+
+    @inline(__always)
+    func storeRelaxed(_ value: UInt64) {
+        mumbo_atomic_u64_store_relaxed(storage, value)
+    }
+
+    @inline(__always)
+    func storeRelease(_ value: UInt64) {
+        mumbo_atomic_u64_store_release(storage, value)
+    }
+}
+
+// MARK: - In-Stream VAD / PTT Audio Gating
+
+/// Capture transmission mode evaluated on the real-time audio thread.
+public enum MumboInStreamTransmitMode: UInt32, CaseIterable, Codable, Sendable {
+    case vad = 0
+    case ptt = 1
+    case continuous = 2
+
+    public init(transmitMode: MumboTransmitMode) {
+        switch transmitMode {
+        case .vad: self = .vad
+        case .ptt: self = .ptt
+        }
+    }
+}
+
+/// Policy controlling optional hardware microphone mute fallback alongside hot-mic in-stream gating.
+public struct MumboHardwareMutePolicy: Codable, Equatable, Sendable {
+    public static let defaultModeSwitchBlankingSeconds: TimeInterval = 0.15
+    public static let `default` = MumboHardwareMutePolicy()
+
+    /// When `false` (default), explicit mute keeps the capture track hot and zeroes PCM in-stream.
+    /// When `true`, explicit mute also requests hardware mute via `setMicrophone(enabled: false)`.
+    public var muteHardwareOnExplicitMute: Bool
+
+    /// Optional prolonged closed-gate duration (in seconds) after which hardware mute may engage.
+    /// `nil` disables automatic idle hardware mute to prevent first-syllable clipping.
+    public var idleHardwareMuteAfterSeconds: TimeInterval?
+
+    /// Brief blanking window (seconds) after switching transmit modes to prevent level jumps.
+    public var modeSwitchBlankingSeconds: TimeInterval
+
+    public init(
+        muteHardwareOnExplicitMute: Bool = false,
+        idleHardwareMuteAfterSeconds: TimeInterval? = nil,
+        modeSwitchBlankingSeconds: TimeInterval = defaultModeSwitchBlankingSeconds
+    ) {
+        self.muteHardwareOnExplicitMute = muteHardwareOnExplicitMute
+        if let idle = idleHardwareMuteAfterSeconds, idle.isFinite, idle > 0 {
+            self.idleHardwareMuteAfterSeconds = idle
+        } else {
+            self.idleHardwareMuteAfterSeconds = nil
+        }
+        self.modeSwitchBlankingSeconds = modeSwitchBlankingSeconds.isFinite && modeSwitchBlankingSeconds > 0
+            ? min(modeSwitchBlankingSeconds, 1.0)
+            : 0.0
+    }
+}
+
+/// Snapshot of real-time metering and gate state read off the audio thread.
+public struct MumboAudioGateMeterSnapshot: Equatable, Sendable {
+    public let rawInputRMS: Float
+    public let rawInputPeak: Float
+    public let outputRMS: Float
+    public let outputPeak: Float
+    public let isGateOpen: Bool
+    public let closedSinceUptimeNs: UInt64
+
+    public init(
+        rawInputRMS: Float = 0.0,
+        rawInputPeak: Float = 0.0,
+        outputRMS: Float = 0.0,
+        outputPeak: Float = 0.0,
+        isGateOpen: Bool = false,
+        closedSinceUptimeNs: UInt64 = 0
+    ) {
+        self.rawInputRMS = rawInputRMS
+        self.rawInputPeak = rawInputPeak
+        self.outputRMS = outputRMS
+        self.outputPeak = outputPeak
+        self.isGateOpen = isGateOpen
+        self.closedSinceUptimeNs = closedSinceUptimeNs
+    }
+}
+
+/// Lock-free, zero-allocation, zero-ObjC in-stream capture gate executing in `O(channels * frames)`.
+///
+/// Design:
+/// - Control-plane writers publish configuration & flags via C11 atomics (`storeRelease`).
+/// - The single real-time capture thread owns the VAD hysteresis FSM scalars exclusively
+///   (zero locks, zero CAS retry loops, zero heap allocations, zero Swift ARC/ObjC traffic).
+/// - Closed/muted/deafened frames are zeroed in place while preserving hot-mic capture state.
+/// - Non-finite samples (`NaN`, `±Infinity`) are sanitized fail-safe to `0.0`.
+public final class MumboInStreamAudioGate: @unchecked Sendable {
+    private static let vadStateSilent: UInt32 = 0
+    private static let vadStateAttacking: UInt32 = 1
+    private static let vadStateSpeaking: UInt32 = 2
+    private static let vadStateHold: UInt32 = 3
+
+    // Control-plane -> RT thread atomics.
+    private let modeRaw: MumboAtomicU32
+    private let selfMuted = MumboAtomicU32(0)
+    private let deafened = MumboAtomicU32(0)
+    private let pttActive = MumboAtomicU32(0)
+    private let lowerThresholdBits: MumboAtomicU32
+    private let upperThresholdBits: MumboAtomicU32
+    private let holdDurationMs: MumboAtomicU32
+    private let minAttackFrames: MumboAtomicU32
+    private let blankingDurationMs: MumboAtomicU32
+    private let configGeneration = MumboAtomicU64(1)
+
+    // RT thread -> Control-plane telemetry atomics.
+    private let rawInputRMSBits = MumboAtomicU32(Float(0.0).bitPattern)
+    private let rawInputPeakBits = MumboAtomicU32(Float(0.0).bitPattern)
+    private let outputRMSBits = MumboAtomicU32(Float(0.0).bitPattern)
+    private let outputPeakBits = MumboAtomicU32(Float(0.0).bitPattern)
+    private let isGateOpenAtomic = MumboAtomicU32(0)
+    private let closedSinceUptimeNs = MumboAtomicU64(0)
+
+    // RT-thread-exclusive VAD hysteresis & blanking state (never touched outside processInPlace).
+    private var rtLastGeneration: UInt64 = 0
+    private var rtVADState: UInt32 = 0
+    private var rtAttackFrames: UInt32 = 0
+    private var rtHoldElapsedFrames: UInt64 = 0
+    private var rtBlankingFramesLeft: UInt64 = 0
+    private var rtWasOpen: Bool = false
+
+    public init(
+        mode: MumboInStreamTransmitMode = .vad,
+        vadConfiguration: MumboVADConfiguration = .default,
+        blankingSeconds: TimeInterval = MumboHardwareMutePolicy.defaultModeSwitchBlankingSeconds
+    ) {
+        let clamped = vadConfiguration.clampedForInStreamGating()
+        self.modeRaw = MumboAtomicU32(mode.rawValue)
+        self.lowerThresholdBits = MumboAtomicU32(clamped.lowerThreshold.bitPattern)
+        self.upperThresholdBits = MumboAtomicU32(clamped.upperThreshold.bitPattern)
+        self.holdDurationMs = MumboAtomicU32(Self.secondsToClampedMs(clamped.holdDurationSeconds, maxMs: 300))
+        self.minAttackFrames = MumboAtomicU32(UInt32(max(1, clamped.minAttackSamples)))
+        self.blankingDurationMs = MumboAtomicU32(Self.secondsToClampedMs(blankingSeconds, maxMs: 1_000))
+    }
+
+    public func setMode(_ mode: MumboInStreamTransmitMode, blankingSeconds: TimeInterval? = nil) {
+        if let blankingSeconds {
+            blankingDurationMs.storeRelaxed(Self.secondsToClampedMs(blankingSeconds, maxMs: 1_000))
+        }
+        let previous = modeRaw.loadRelaxed()
+        guard previous != mode.rawValue else { return }
+        modeRaw.storeRelease(mode.rawValue)
+        if mode != .ptt {
+            pttActive.storeRelease(0)
+        }
+        bumpGeneration()
+    }
+
+    public func setSelfMuted(_ muted: Bool) {
+        selfMuted.storeRelease(muted ? 1 : 0)
+        if muted {
+            pttActive.storeRelease(0)
+        }
+    }
+
+    public func setDeafened(_ isDeafened: Bool) {
+        deafened.storeRelease(isDeafened ? 1 : 0)
+        if isDeafened {
+            selfMuted.storeRelease(1)
+            pttActive.storeRelease(0)
+        }
+    }
+
+    public func setPTTActive(_ active: Bool) {
+        pttActive.storeRelease(active ? 1 : 0)
+    }
+
+    public func updateVADConfiguration(_ configuration: MumboVADConfiguration) {
+        let clamped = configuration.clampedForInStreamGating()
+        lowerThresholdBits.storeRelaxed(clamped.lowerThreshold.bitPattern)
+        upperThresholdBits.storeRelaxed(clamped.upperThreshold.bitPattern)
+        holdDurationMs.storeRelaxed(Self.secondsToClampedMs(clamped.holdDurationSeconds, maxMs: 300))
+        minAttackFrames.storeRelease(UInt32(max(1, clamped.minAttackSamples)))
+    }
+
+    public func meterSnapshot() -> MumboAudioGateMeterSnapshot {
+        let rawRMS = Float(bitPattern: rawInputRMSBits.loadRelaxed())
+        let rawPeak = Float(bitPattern: rawInputPeakBits.loadRelaxed())
+        let outRMS = Float(bitPattern: outputRMSBits.loadRelaxed())
+        let outPeak = Float(bitPattern: outputPeakBits.loadRelaxed())
+        let open = isGateOpenAtomic.loadAcquire() != 0
+        let closedAt = closedSinceUptimeNs.loadRelaxed()
+        return MumboAudioGateMeterSnapshot(
+            rawInputRMS: rawRMS.isFinite ? rawRMS : 0.0,
+            rawInputPeak: rawPeak.isFinite ? rawPeak : 0.0,
+            outputRMS: outRMS.isFinite ? outRMS : 0.0,
+            outputPeak: outPeak.isFinite ? outPeak : 0.0,
+            isGateOpen: open,
+            closedSinceUptimeNs: closedAt
+        )
+    }
+
+    /// Evaluates whether prolonged closed-gate silence exceeds the configured hardware-mute policy.
+    public func shouldHardwareMuteForProlongedSilence(
+        policy: MumboHardwareMutePolicy,
+        nowUptimeNs: UInt64 = mumboMonotonicNowNs()
+    ) -> Bool {
+        guard let idleSeconds = policy.idleHardwareMuteAfterSeconds, idleSeconds > 0 else {
+            return false
+        }
+        guard isGateOpenAtomic.loadAcquire() == 0 else {
+            return false
+        }
+        let closedAt = closedSinceUptimeNs.loadRelaxed()
+        guard closedAt > 0 else { return false }
+        return mumboElapsedNs(from: closedAt, to: nowUptimeNs) >= mumboSecondsToNs(idleSeconds)
+    }
+
+    /// Processes non-interleaved Float32 channel buffers in place on the real-time audio thread.
+    /// Zero locks, zero heap allocations, zero Objective-C message sends, `O(channels * frames)`.
+    ///
+    /// - Parameters:
+    ///   - channels: Pointer to per-channel mutable Float32 buffers.
+    ///   - channelCount: Number of valid channels.
+    ///   - frameCount: Number of frames per channel.
+    ///   - sampleRateHz: Stream sample rate in Hz.
+    ///   - sampleScale: Multiplier converting raw sample values to normalized `[-1.0, 1.0]`
+    ///     (use `1.0 / 32_768.0` for LiveKit's Int16-scaled Float32 buffers).
+    /// - Returns: `true` if audio passed through open gate; `false` if zeroed in place.
+    @discardableResult
+    public func processInPlace(
+        channels: UnsafePointer<UnsafeMutablePointer<Float>>,
+        channelCount: Int,
+        frameCount: Int,
+        sampleRateHz: Int,
+        sampleScale: Float = 1.0
+    ) -> Bool {
+        guard channelCount > 0, frameCount > 0 else {
+            return false
+        }
+
+        let safeRate = UInt64(max(1, sampleRateHz))
+        let safeScale: Float = (sampleScale.isFinite && sampleScale > 0) ? sampleScale : 0.0
+        let frameCountU64 = UInt64(frameCount)
+
+        // Detect mode switch generation bump and start brief blanking window to prevent jumps.
+        let currentGen = configGeneration.loadAcquire()
+        if currentGen != rtLastGeneration {
+            let isFirstCallback = (rtLastGeneration == 0)
+            rtLastGeneration = currentGen
+            rtVADState = Self.vadStateSilent
+            rtAttackFrames = 0
+            rtHoldElapsedFrames = 0
+            if !isFirstCallback {
+                let blankMs = UInt64(blankingDurationMs.loadRelaxed())
+                rtBlankingFramesLeft = (safeRate * blankMs) / 1_000
+            } else {
+                rtBlankingFramesLeft = 0
+            }
+        }
+
+        // Single-pass level computation and NaN/±Infinity sanitization.
+        var sumSquares: Double = 0.0
+        var peak: Float = 0.0
+        for ch in 0..<channelCount {
+            let buf = channels[ch]
+            for i in 0..<frameCount {
+                let raw = buf[i]
+                if !raw.isFinite {
+                    buf[i] = 0.0
+                    continue
+                }
+                var normalized = raw * safeScale
+                if normalized > 1.0 {
+                    normalized = 1.0
+                } else if normalized < -1.0 {
+                    normalized = -1.0
+                }
+                let absVal = abs(normalized)
+                if absVal > peak { peak = absVal }
+                sumSquares += Double(normalized * normalized)
+            }
+        }
+        let totalSamples = Double(channelCount * frameCount)
+        let rms = Float((sumSquares / totalSamples).squareRoot())
+        let safeRMS = rms.isFinite ? rms : 0.0
+        let safePeak = peak.isFinite ? peak : 0.0
+
+        let mutedFlag = selfMuted.loadAcquire() != 0
+        let deafenedFlag = deafened.loadAcquire() != 0
+
+        if mutedFlag || deafenedFlag {
+            rawInputRMSBits.storeRelaxed(Float(0.0).bitPattern)
+            rawInputPeakBits.storeRelaxed(Float(0.0).bitPattern)
+        } else {
+            rawInputRMSBits.storeRelaxed(safeRMS.bitPattern)
+            rawInputPeakBits.storeRelaxed(safePeak.bitPattern)
+        }
+
+        // Determine gate open/closed without blocking or allocation.
+        var gateOpen = false
+        if !mutedFlag && !deafenedFlag {
+            if rtBlankingFramesLeft > 0 {
+                if rtBlankingFramesLeft > frameCountU64 {
+                    rtBlankingFramesLeft -= frameCountU64
+                } else {
+                    rtBlankingFramesLeft = 0
+                }
+                gateOpen = false
+            } else {
+                let mode = modeRaw.loadAcquire()
+                if mode == MumboInStreamTransmitMode.continuous.rawValue {
+                    gateOpen = true
+                } else if mode == MumboInStreamTransmitMode.ptt.rawValue {
+                    gateOpen = pttActive.loadAcquire() != 0
+                } else {
+                    let lower = Float(bitPattern: lowerThresholdBits.loadRelaxed())
+                    let upper = Float(bitPattern: upperThresholdBits.loadRelaxed())
+                    let holdMs = UInt64(holdDurationMs.loadRelaxed())
+                    let holdLimitFrames = (safeRate * holdMs) / 1_000
+                    let attackNeeded = max(1, minAttackFrames.loadAcquire())
+                    gateOpen = stepVADLockedFree(
+                        level: safeRMS,
+                        lower: lower,
+                        upper: upper,
+                        holdLimitFrames: holdLimitFrames,
+                        attackNeeded: attackNeeded,
+                        frameCount: frameCountU64
+                    )
+                }
+            }
+        } else {
+            rtVADState = Self.vadStateSilent
+            rtAttackFrames = 0
+            rtHoldElapsedFrames = 0
+        }
+
+        if gateOpen {
+            outputRMSBits.storeRelaxed(safeRMS.bitPattern)
+            outputPeakBits.storeRelaxed(safePeak.bitPattern)
+            isGateOpenAtomic.storeRelease(1)
+            rtWasOpen = true
+            return true
+        }
+
+        // Closed gate: zero every channel buffer in place while keeping capture track hot.
+        for ch in 0..<channelCount {
+            let buf = channels[ch]
+            for i in 0..<frameCount {
+                buf[i] = 0.0
+            }
+        }
+        outputRMSBits.storeRelaxed(Float(0.0).bitPattern)
+        outputPeakBits.storeRelaxed(Float(0.0).bitPattern)
+        isGateOpenAtomic.storeRelease(0)
+        if rtWasOpen || closedSinceUptimeNs.loadRelaxed() == 0 {
+            closedSinceUptimeNs.storeRelaxed(mumboMonotonicNowNs())
+        }
+        rtWasOpen = false
+        return false
+    }
+
+    @inline(__always)
+    private func stepVADLockedFree(
+        level: Float,
+        lower: Float,
+        upper: Float,
+        holdLimitFrames: UInt64,
+        attackNeeded: UInt32,
+        frameCount: UInt64
+    ) -> Bool {
+        switch rtVADState {
+        case Self.vadStateSilent:
+            if level >= upper {
+                if attackNeeded <= 1 {
+                    rtVADState = Self.vadStateSpeaking
+                    rtAttackFrames = 0
+                    rtHoldElapsedFrames = 0
+                    return true
+                }
+                rtVADState = Self.vadStateAttacking
+                rtAttackFrames = 1
+            }
+            return false
+
+        case Self.vadStateAttacking:
+            if level >= upper {
+                rtAttackFrames &+= 1
+                if rtAttackFrames >= attackNeeded {
+                    rtVADState = Self.vadStateSpeaking
+                    rtAttackFrames = 0
+                    rtHoldElapsedFrames = 0
+                    return true
+                }
+            } else {
+                rtVADState = Self.vadStateSilent
+                rtAttackFrames = 0
+            }
+            return false
+
+        case Self.vadStateSpeaking:
+            if level > lower {
+                return true
+            }
+            if holdLimitFrames == 0 || frameCount >= holdLimitFrames {
+                rtVADState = Self.vadStateSilent
+                rtHoldElapsedFrames = 0
+                return false
+            }
+            rtVADState = Self.vadStateHold
+            rtHoldElapsedFrames = frameCount
+            return true
+
+        default: // Self.vadStateHold
+            if level > lower {
+                rtVADState = Self.vadStateSpeaking
+                rtHoldElapsedFrames = 0
+                return true
+            }
+            let (nextElapsed, overflow) = rtHoldElapsedFrames.addingReportingOverflow(frameCount)
+            if overflow || nextElapsed >= holdLimitFrames {
+                rtVADState = Self.vadStateSilent
+                rtHoldElapsedFrames = 0
+                return false
+            }
+            rtHoldElapsedFrames = nextElapsed
+            return true
+        }
+    }
+
+    private func bumpGeneration() {
+        let next = configGeneration.loadRelaxed() &+ 1
+        configGeneration.storeRelease(next == 0 ? 1 : next)
+    }
+
+    private static func secondsToClampedMs(_ seconds: TimeInterval, maxMs: UInt32) -> UInt32 {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        let ms = (seconds * 1_000.0).rounded()
+        if ms >= Double(maxMs) { return maxMs }
+        return UInt32(max(0.0, ms))
+    }
+}
+
+// MARK: - 4-Whitelist Audio Ownership & Serial Handoff Coordinator
+
+/// The only 4 scenarios permitted to hold microphone ownership.
+public enum MumboAudioOwnershipLease: String, CaseIterable, Codable, Hashable, Sendable {
+    case vadOnboarding = "vad_onboarding"
+    case inputSettings = "input_settings"
+    case audioMixer = "audio_mixer"
+    case activeCall = "active_call"
+}
+
+/// Effective hardware session mode arbitrated from active leases and preserve tokens.
+public enum MumboAudioSessionCategoryMode: String, Equatable, Sendable {
+    /// No active leases: iOS switches to `.ambient` / `.default` and deactivates without interrupting music.
+    case idleAmbient = "idle_ambient"
+    /// Local mic preview / settings / VAD onboarding / mixer without LiveKit owning capture.
+    case localMonitor = "local_monitor"
+    /// LiveKit `AudioManager` owns capture/playout exclusively.
+    case activeVoiceCall = "active_voice_call"
+}
+
+public enum MumboAudioPermissionStatus: String, Equatable, Sendable {
+    case granted
+    case denied
+    case restricted
+    case undetermined
+}
+
+public enum MumboAudioSessionError: LocalizedError, Equatable, Sendable {
+    case microphonePermissionDenied
+    case microphonePermissionRestricted
+    case invalidPreserveToken
+    case preserveTokenExpired
+    case driverFailure(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .microphonePermissionDenied:
+            return "Microphone permission is denied."
+        case .microphonePermissionRestricted:
+            return "Microphone access is restricted by system policy."
+        case .invalidPreserveToken:
+            return "Audio preserve handoff token is invalid."
+        case .preserveTokenExpired:
+            return "Audio preserve handoff token expired."
+        case let .driverFailure(message):
+            return "Audio session transition failed: \(message)"
+        }
+    }
+}
+
+/// Token keeping local microphone active across a transient sheet transition
+/// (e.g., `inputSettings` -> `vadOnboarding`) without stop/start glitching.
+public struct MumboAudioPreserveToken: Identifiable, Equatable, Hashable, Sendable {
+    public let id: UUID
+    public let fromLease: MumboAudioOwnershipLease
+    public let toLease: MumboAudioOwnershipLease
+    public let expiresAtUptimeNs: UInt64
+
+    public init(
+        id: UUID = UUID(),
+        fromLease: MumboAudioOwnershipLease,
+        toLease: MumboAudioOwnershipLease,
+        expiresAtUptimeNs: UInt64
+    ) {
+        self.id = id
+        self.fromLease = fromLease
+        self.toLease = toLease
+        self.expiresAtUptimeNs = expiresAtUptimeNs
+    }
+}
+
+/// Recorded transition emitted by `MumboAudioOwnershipState`.
+public enum MumboAudioSessionAction: Equatable, Sendable {
+    case startLocalMonitor
+    case stopLocalMonitor
+    case enterActiveCall
+    case leaveActiveCall
+    case deactivateToAmbient
+}
+
+/// Pure deterministic state machine for 4-whitelist lazy mic activation,
+/// preserve-token handoff, timeout auto-release, and serial local->LiveKit ownership transfer.
+public struct MumboAudioOwnershipState: Equatable, Sendable {
+    public private(set) var activeLeases: Set<MumboAudioOwnershipLease> = []
+    public private(set) var preserveTokens: [UUID: MumboAudioPreserveToken] = [:]
+    public private(set) var mode: MumboAudioSessionCategoryMode = .idleAmbient
+
+    public init() {}
+
+    public var isMicrophoneActive: Bool {
+        mode != .idleAmbient
+    }
+
+    public mutating func acquire(
+        _ lease: MumboAudioOwnershipLease,
+        preserveToken: MumboAudioPreserveToken? = nil,
+        nowUptimeNs: UInt64
+    ) throws -> [MumboAudioSessionAction] {
+        var actions = sweepExpiredTokens(nowUptimeNs: nowUptimeNs)
+
+        if let token = preserveToken {
+            guard let stored = preserveTokens[token.id],
+                  stored.toLease == lease else {
+                throw MumboAudioSessionError.invalidPreserveToken
+            }
+            preserveTokens.removeValue(forKey: token.id)
+            if nowUptimeNs >= stored.expiresAtUptimeNs {
+                actions.append(contentsOf: reconcileMode())
+                throw MumboAudioSessionError.preserveTokenExpired
+            }
+        }
+
+        activeLeases.insert(lease)
+        actions.append(contentsOf: reconcileMode())
+        return actions
+    }
+
+    @discardableResult
+    public mutating func release(
+        _ lease: MumboAudioOwnershipLease,
+        nowUptimeNs: UInt64
+    ) -> [MumboAudioSessionAction] {
+        var actions = sweepExpiredTokens(nowUptimeNs: nowUptimeNs)
+        activeLeases.remove(lease)
+        actions.append(contentsOf: reconcileMode())
+        return actions
+    }
+
+    public mutating func beginPreserveHandoff(
+        from: MumboAudioOwnershipLease,
+        to: MumboAudioOwnershipLease,
+        timeoutSeconds: TimeInterval,
+        nowUptimeNs: UInt64,
+        tokenID: UUID = UUID()
+    ) -> MumboAudioPreserveToken {
+        let clampedTimeout = timeoutSeconds.isFinite && timeoutSeconds > 0
+            ? min(timeoutSeconds, 30.0)
+            : 5.0
+        let expiresAt = mumboSaturatingAddNs(nowUptimeNs, mumboSecondsToNs(clampedTimeout))
+        let token = MumboAudioPreserveToken(
+            id: tokenID,
+            fromLease: from,
+            toLease: to,
+            expiresAtUptimeNs: expiresAt
+        )
+        preserveTokens[token.id] = token
+        return token
+    }
+
+    @discardableResult
+    public mutating func cancelPreserveHandoff(
+        _ token: MumboAudioPreserveToken,
+        nowUptimeNs: UInt64
+    ) -> [MumboAudioSessionAction] {
+        var actions = sweepExpiredTokens(nowUptimeNs: nowUptimeNs)
+        preserveTokens.removeValue(forKey: token.id)
+        actions.append(contentsOf: reconcileMode())
+        return actions
+    }
+
+    @discardableResult
+    public mutating func sweepExpiredTokens(nowUptimeNs: UInt64) -> [MumboAudioSessionAction] {
+        let expiredIDs = preserveTokens.compactMap { id, token in
+            nowUptimeNs >= token.expiresAtUptimeNs ? id : nil
+        }
+        guard !expiredIDs.isEmpty else { return [] }
+        for id in expiredIDs {
+            preserveTokens.removeValue(forKey: id)
+        }
+        return reconcileMode()
+    }
+
+    private mutating func reconcileMode() -> [MumboAudioSessionAction] {
+        let target: MumboAudioSessionCategoryMode
+        if activeLeases.contains(.activeCall) {
+            target = .activeVoiceCall
+        } else if !activeLeases.isEmpty || !preserveTokens.isEmpty {
+            target = .localMonitor
+        } else {
+            target = .idleAmbient
+        }
+
+        guard target != mode else { return [] }
+        let previous = mode
+        mode = target
+
+        switch (previous, target) {
+        case (.idleAmbient, .localMonitor):
+            return [.startLocalMonitor]
+        case (.localMonitor, .idleAmbient):
+            return [.stopLocalMonitor, .deactivateToAmbient]
+        case (.localMonitor, .activeVoiceCall):
+            // Serial ownership transfer: always reclaim local monitor BEFORE LiveKit takes over.
+            return [.stopLocalMonitor, .enterActiveCall]
+        case (.idleAmbient, .activeVoiceCall):
+            return [.enterActiveCall]
+        case (.activeVoiceCall, .localMonitor):
+            return [.leaveActiveCall, .startLocalMonitor]
+        case (.activeVoiceCall, .idleAmbient):
+            return [.leaveActiveCall, .deactivateToAmbient]
+        default:
+            return []
+        }
+    }
+}
+
+/// Platform driver boundary executed serially by `MumboAudioSessionCoordinator`.
+public protocol MumboAudioSessionDriver: AnyObject, Sendable {
+    func startLocalMonitor() throws
+    func stopLocalMonitor()
+    func enterActiveCallMode() throws
+    func leaveActiveCallMode()
+    func deactivateToAmbient()
+    func currentPermissionStatus() -> MumboAudioPermissionStatus
+    func requestMicrophonePermission() async -> Bool
+}
+
+public extension MumboAudioSessionDriver {
+    func currentPermissionStatus() -> MumboAudioPermissionStatus { .granted }
+    func requestMicrophonePermission() async -> Bool { currentPermissionStatus() == .granted }
+}
+
+/// Default offline driver used by `MumboCore` tests and previews.
+public final class NoOpAudioSessionDriver: MumboAudioSessionDriver, @unchecked Sendable {
+    public init() {}
+    public func startLocalMonitor() throws {}
+    public func stopLocalMonitor() {}
+    public func enterActiveCallMode() throws {}
+    public func leaveActiveCallMode() {}
+    public func deactivateToAmbient() {}
+}
+
+/// Serial-queue arbiter enforcing the 4-whitelist microphone rule, preserve-token handoffs,
+/// automatic timeout release, and fast-fail microphone permission checks.
+public final class MumboAudioSessionCoordinator: @unchecked Sendable {
+    public static let defaultPreserveTimeoutSeconds: TimeInterval = 5.0
+
+    private let queue = DispatchQueue(label: "mumbo.audio.session.coordinator")
+    private let driver: any MumboAudioSessionDriver
+    private let clock: @Sendable () -> UInt64
+    private var state = MumboAudioOwnershipState()
+    private var expiryWorkItems: [UUID: DispatchWorkItem] = [:]
+    private var modeChangeHandler: (@Sendable (MumboAudioSessionCategoryMode) -> Void)?
+
+    public init(
+        driver: any MumboAudioSessionDriver = NoOpAudioSessionDriver(),
+        clock: @escaping @Sendable () -> UInt64 = { mumboMonotonicNowNs() }
+    ) {
+        self.driver = driver
+        self.clock = clock
+    }
+
+    public func setModeChangeHandler(_ handler: (@Sendable (MumboAudioSessionCategoryMode) -> Void)?) {
+        queue.sync {
+            modeChangeHandler = handler
+        }
+    }
+
+    public var currentMode: MumboAudioSessionCategoryMode {
+        queue.sync { state.mode }
+    }
+
+    public var activeLeases: Set<MumboAudioOwnershipLease> {
+        queue.sync { state.activeLeases }
+    }
+
+    public var isMicrophoneActive: Bool {
+        queue.sync { state.isMicrophoneActive }
+    }
+
+    /// Acquires a lease synchronously after fast-failing on denied/restricted permissions.
+    /// Set `skipPermissionCheck: true` for listen-only/deafened call joins that do not capture mic audio.
+    public func acquire(
+        _ lease: MumboAudioOwnershipLease,
+        preserveToken: MumboAudioPreserveToken? = nil,
+        skipPermissionCheck: Bool = false
+    ) throws {
+        if !skipPermissionCheck {
+            let permission = driver.currentPermissionStatus()
+            switch permission {
+            case .denied:
+                throw MumboAudioSessionError.microphonePermissionDenied
+            case .restricted:
+                throw MumboAudioSessionError.microphonePermissionRestricted
+            case .granted, .undetermined:
+                break
+            }
+        }
+
+        let notification: (mode: MumboAudioSessionCategoryMode, handler: (@Sendable (MumboAudioSessionCategoryMode) -> Void)?)? = try queue.sync {
+            let previousState = state
+            let actions = try state.acquire(lease, preserveToken: preserveToken, nowUptimeNs: clock())
+            do {
+                let changedMode = try executeActionsLocked(actions, previousMode: previousState.mode)
+                // Only cancel the preserve token's expiry timer AFTER the driver transition succeeds,
+                // so a thrown error leaves the restored token's auto-release timer intact.
+                if let token = preserveToken {
+                    cancelExpiryLocked(for: token.id)
+                }
+                guard let changedMode, let handler = modeChangeHandler else { return nil }
+                return (changedMode, handler)
+            } catch {
+                // Compensate multi-step transitions before restoring state so hardware & state stay aligned.
+                let compensatedMode = compensateFailureLocked(from: previousState.mode, failedDuring: actions)
+                if compensatedMode == previousState.mode {
+                    state = previousState
+                } else {
+                    state = MumboAudioOwnershipState()
+                }
+                throw error
+            }
+        }
+        // Always invoke modeChangeHandler strictly outside queue.sync to prevent re-entrancy deadlocks.
+        if let notification {
+            notification.handler?(notification.mode)
+        }
+    }
+
+    /// Acquires a lease after explicitly resolving microphone permission without hanging on denials.
+    public func acquireWithPermissionCheck(
+        _ lease: MumboAudioOwnershipLease,
+        preserveToken: MumboAudioPreserveToken? = nil
+    ) async throws {
+        let status = driver.currentPermissionStatus()
+        switch status {
+        case .denied:
+            throw MumboAudioSessionError.microphonePermissionDenied
+        case .restricted:
+            throw MumboAudioSessionError.microphonePermissionRestricted
+        case .undetermined:
+            let granted = await driver.requestMicrophonePermission()
+            guard granted else {
+                throw MumboAudioSessionError.microphonePermissionDenied
+            }
+        case .granted:
+            break
+        }
+        try acquire(lease, preserveToken: preserveToken)
+    }
+
+    public func release(_ lease: MumboAudioOwnershipLease) {
+        let notification: (mode: MumboAudioSessionCategoryMode, handler: (@Sendable (MumboAudioSessionCategoryMode) -> Void)?)? = queue.sync {
+            let previousMode = state.mode
+            let actions = state.release(lease, nowUptimeNs: clock())
+            guard let changedMode = try? executeActionsLocked(actions, previousMode: previousMode),
+                  let handler = modeChangeHandler else {
+                return nil
+            }
+            return (changedMode, handler)
+        }
+        if let notification {
+            notification.handler?(notification.mode)
+        }
+    }
+
+    public func beginPreserveHandoff(
+        from: MumboAudioOwnershipLease,
+        to: MumboAudioOwnershipLease,
+        timeoutSeconds: TimeInterval = defaultPreserveTimeoutSeconds
+    ) -> MumboAudioPreserveToken {
+        queue.sync {
+            let now = clock()
+            let token = state.beginPreserveHandoff(
+                from: from,
+                to: to,
+                timeoutSeconds: timeoutSeconds,
+                nowUptimeNs: now
+            )
+            let clampedDelay = timeoutSeconds.isFinite && timeoutSeconds > 0
+                ? min(timeoutSeconds, 30.0)
+                : Self.defaultPreserveTimeoutSeconds
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.expiryWorkItems.removeValue(forKey: token.id)
+                let previousMode = self.state.mode
+                let actions = self.state.sweepExpiredTokens(nowUptimeNs: self.clock())
+                guard let changedMode = try? self.executeActionsLocked(actions, previousMode: previousMode),
+                      let handler = self.modeChangeHandler else {
+                    return
+                }
+                // Dispatch off the serial queue so handler callbacks can re-enter coordinator safely.
+                DispatchQueue.global(qos: .utility).async {
+                    handler(changedMode)
+                }
+            }
+            expiryWorkItems[token.id] = item
+            queue.asyncAfter(deadline: .now() + clampedDelay, execute: item)
+            return token
+        }
+    }
+
+    public func cancelPreserveHandoff(_ token: MumboAudioPreserveToken) {
+        let notification: (mode: MumboAudioSessionCategoryMode, handler: (@Sendable (MumboAudioSessionCategoryMode) -> Void)?)? = queue.sync {
+            cancelExpiryLocked(for: token.id)
+            let previousMode = state.mode
+            let actions = state.cancelPreserveHandoff(token, nowUptimeNs: clock())
+            guard let changedMode = try? executeActionsLocked(actions, previousMode: previousMode),
+                  let handler = modeChangeHandler else {
+                return nil
+            }
+            return (changedMode, handler)
+        }
+        if let notification {
+            notification.handler?(notification.mode)
+        }
+    }
+
+    public func sweepExpiredPreserveTokens() {
+        let notification: (mode: MumboAudioSessionCategoryMode, handler: (@Sendable (MumboAudioSessionCategoryMode) -> Void)?)? = queue.sync {
+            let previousMode = state.mode
+            let actions = state.sweepExpiredTokens(nowUptimeNs: clock())
+            guard let changedMode = try? executeActionsLocked(actions, previousMode: previousMode),
+                  let handler = modeChangeHandler else {
+                return nil
+            }
+            return (changedMode, handler)
+        }
+        if let notification {
+            notification.handler?(notification.mode)
+        }
+    }
+
+    private func cancelExpiryLocked(for tokenID: UUID) {
+        expiryWorkItems.removeValue(forKey: tokenID)?.cancel()
+    }
+
+    private func executeActionsLocked(
+        _ actions: [MumboAudioSessionAction],
+        previousMode: MumboAudioSessionCategoryMode
+    ) throws -> MumboAudioSessionCategoryMode? {
+        guard !actions.isEmpty else { return nil }
+        for action in actions {
+            switch action {
+            case .startLocalMonitor:
+                try driver.startLocalMonitor()
+            case .stopLocalMonitor:
+                driver.stopLocalMonitor()
+            case .enterActiveCall:
+                try driver.enterActiveCallMode()
+            case .leaveActiveCall:
+                driver.leaveActiveCallMode()
+            case .deactivateToAmbient:
+                driver.deactivateToAmbient()
+            }
+        }
+        return state.mode != previousMode ? state.mode : nil
+    }
+
+    private func compensateFailureLocked(
+        from previousMode: MumboAudioSessionCategoryMode,
+        failedDuring actions: [MumboAudioSessionAction]
+    ) -> MumboAudioSessionCategoryMode {
+        // When transitioning localMonitor -> activeVoiceCall, stopLocalMonitor already ran
+        // before enterActiveCallMode threw. Compensate by restarting local monitor; if that
+        // also fails, degrade honestly to idleAmbient rather than claiming localMonitor.
+        if previousMode == .localMonitor, actions == [.stopLocalMonitor, .enterActiveCall] {
+            do {
+                try driver.startLocalMonitor()
+                return .localMonitor
+            } catch {
+                driver.deactivateToAmbient()
+                return .idleAmbient
+            }
+        }
+        return previousMode
+    }
+}
+
+// MARK: - 5s Bidirectional Audio Callback Health Watchdog
+
+public enum MumboAudioDirection: String, CaseIterable, Codable, Hashable, Sendable {
+    case input
+    case output
+}
+
+public struct MumboAudioCallbackHealthSnapshot: Equatable, Sendable {
+    public let isMonitoring: Bool
+    public let monitoringStartedUptimeNs: UInt64
+    public let lastInputCallbackUptimeNs: UInt64
+    public let lastOutputCallbackUptimeNs: UInt64
+
+    public init(
+        isMonitoring: Bool,
+        monitoringStartedUptimeNs: UInt64,
+        lastInputCallbackUptimeNs: UInt64,
+        lastOutputCallbackUptimeNs: UInt64
+    ) {
+        self.isMonitoring = isMonitoring
+        self.monitoringStartedUptimeNs = monitoringStartedUptimeNs
+        self.lastInputCallbackUptimeNs = lastInputCallbackUptimeNs
+        self.lastOutputCallbackUptimeNs = lastOutputCallbackUptimeNs
+    }
+}
+
+/// Lock-free, zero-allocation, zero-ObjC bidirectional audio callback timestamp tracker.
+/// Silent frames MUST still call `recordInputCallback()` / `recordOutputCallback()` so silence
+/// is never mistaken for a stalled audio callback.
+public final class MumboAudioCallbackHealthTracker: @unchecked Sendable {
+    private let isMonitoringFlag = MumboAtomicU32(0)
+    private let monitoringStartedNs = MumboAtomicU64(0)
+    private let lastInputNs = MumboAtomicU64(0)
+    private let lastOutputNs = MumboAtomicU64(0)
+
+    public init() {}
+
+    public func beginMonitoring(nowUptimeNs: UInt64 = mumboMonotonicNowNs()) {
+        monitoringStartedNs.storeRelaxed(nowUptimeNs)
+        lastInputNs.storeRelease(nowUptimeNs)
+        lastOutputNs.storeRelease(nowUptimeNs)
+        isMonitoringFlag.storeRelease(1)
+    }
+
+    public func stopMonitoring() {
+        isMonitoringFlag.storeRelease(0)
+    }
+
+    /// Real-time safe callback completion stamp for capture (`input`).
+    @inline(__always)
+    public func recordInputCallback(uptimeNs: UInt64 = mumboMonotonicNowNs()) {
+        lastInputNs.storeRelease(uptimeNs)
+    }
+
+    /// Real-time safe callback completion stamp for playout (`masterBus`).
+    @inline(__always)
+    public func recordOutputCallback(uptimeNs: UInt64 = mumboMonotonicNowNs()) {
+        lastOutputNs.storeRelease(uptimeNs)
+    }
+
+    public func snapshot() -> MumboAudioCallbackHealthSnapshot {
+        MumboAudioCallbackHealthSnapshot(
+            isMonitoring: isMonitoringFlag.loadAcquire() != 0,
+            monitoringStartedUptimeNs: monitoringStartedNs.loadRelaxed(),
+            lastInputCallbackUptimeNs: lastInputNs.loadAcquire(),
+            lastOutputCallbackUptimeNs: lastOutputNs.loadAcquire()
+        )
+    }
+}
+
+public enum MumboAudioHealthDecision: Equatable, Sendable {
+    case healthy
+    case triggerRecovery(
+        directions: Set<MumboAudioDirection>,
+        attempt: Int,
+        nextBackoffSeconds: TimeInterval,
+        notifyUser: Bool
+    )
+    case stalledWaitingBackoff(
+        directions: Set<MumboAudioDirection>,
+        remainingSeconds: TimeInterval
+    )
+}
+
+/// Deterministic watchdog state machine detecting bidirectional callback stalls (`> 5s`)
+/// with `1 / 2 / 4 / 8 / 16s` exponential backoff and per-episode alert deduplication.
+public struct MumboAudioHealthWatchdog: Equatable, Sendable {
+    public static let defaultStallThresholdSeconds: TimeInterval = 5.0
+    public static let defaultCheckIntervalSeconds: TimeInterval = 1.0
+    public static let backoffScheduleSeconds: [TimeInterval] = [1.0, 2.0, 4.0, 8.0, 16.0]
+
+    public let stallThresholdNs: UInt64
+    public private(set) var isActiveCall: Bool = false
+    public private(set) var backoffAttempt: Int = 0
+    public private(set) var nextRecoveryAllowedAtUptimeNs: UInt64 = 0
+    public private(set) var stalledDirections: Set<MumboAudioDirection> = []
+    public private(set) var didEmitAlertForCurrentEpisode: Bool = false
+
+    public init(stallThresholdSeconds: TimeInterval = defaultStallThresholdSeconds) {
+        let clamped = stallThresholdSeconds.isFinite && stallThresholdSeconds > 0
+            ? stallThresholdSeconds
+            : Self.defaultStallThresholdSeconds
+        self.stallThresholdNs = mumboSecondsToNs(clamped)
+    }
+
+    public mutating func setActiveCall(_ active: Bool) {
+        isActiveCall = active
+        if !active {
+            reset()
+        }
+    }
+
+    public mutating func reset() {
+        backoffAttempt = 0
+        nextRecoveryAllowedAtUptimeNs = 0
+        stalledDirections.removeAll()
+        didEmitAlertForCurrentEpisode = false
+    }
+
+    public mutating func evaluate(
+        snapshot: MumboAudioCallbackHealthSnapshot,
+        nowUptimeNs: UInt64,
+        monitorInput: Bool = true
+    ) -> MumboAudioHealthDecision {
+        guard isActiveCall, snapshot.isMonitoring else {
+            reset()
+            return .healthy
+        }
+
+        let inputBaseline = max(snapshot.monitoringStartedUptimeNs, snapshot.lastInputCallbackUptimeNs)
+        let outputBaseline = max(snapshot.monitoringStartedUptimeNs, snapshot.lastOutputCallbackUptimeNs)
+
+        var stalled = Set<MumboAudioDirection>()
+        if monitorInput, mumboElapsedNs(from: inputBaseline, to: nowUptimeNs) > stallThresholdNs {
+            stalled.insert(.input)
+        }
+        if mumboElapsedNs(from: outputBaseline, to: nowUptimeNs) > stallThresholdNs {
+            stalled.insert(.output)
+        }
+
+        guard !stalled.isEmpty else {
+            reset()
+            return .healthy
+        }
+
+        stalledDirections = stalled
+
+        if nowUptimeNs >= nextRecoveryAllowedAtUptimeNs {
+            let idx = min(backoffAttempt, Self.backoffScheduleSeconds.count - 1)
+            let delaySeconds = Self.backoffScheduleSeconds[idx]
+            backoffAttempt += 1
+            nextRecoveryAllowedAtUptimeNs = mumboSaturatingAddNs(nowUptimeNs, mumboSecondsToNs(delaySeconds))
+            let shouldNotify = !didEmitAlertForCurrentEpisode
+            didEmitAlertForCurrentEpisode = true
+            return .triggerRecovery(
+                directions: stalled,
+                attempt: backoffAttempt,
+                nextBackoffSeconds: delaySeconds,
+                notifyUser: shouldNotify
+            )
+        }
+
+        let remainingNs = mumboElapsedNs(from: nowUptimeNs, to: nextRecoveryAllowedAtUptimeNs)
+        return .stalledWaitingBackoff(
+            directions: stalled,
+            remainingSeconds: Double(remainingNs) / 1_000_000_000.0
+        )
+    }
+}
+
+// MARK: - iOS 1.5s Bluetooth Route-Change Mute Intent Protection Lock
+
+/// Protects the user's saved mute intent for `1.5s` after an iOS Bluetooth route change
+/// (`.newDeviceAvailable`) so handshake callbacks cannot unexpectedly unmute a muted user.
+public struct MumboBluetoothMuteIntentLock: Equatable, Sendable {
+    public static let defaultLockDurationSeconds: TimeInterval = 1.5
+
+    public let lockDurationNs: UInt64
+    public private(set) var savedMutedIntent: Bool = false
+    public private(set) var lockExpiresAtUptimeNs: UInt64 = 0
+
+    public init(lockDurationSeconds: TimeInterval = defaultLockDurationSeconds) {
+        let clamped = lockDurationSeconds.isFinite && lockDurationSeconds > 0
+            ? lockDurationSeconds
+            : Self.defaultLockDurationSeconds
+        self.lockDurationNs = mumboSecondsToNs(clamped)
+    }
+
+    public mutating func lock(savedMuted: Bool, nowUptimeNs: UInt64) {
+        savedMutedIntent = savedMuted
+        lockExpiresAtUptimeNs = mumboSaturatingAddNs(nowUptimeNs, lockDurationNs)
+    }
+
+    public func isLocked(nowUptimeNs: UInt64) -> Bool {
+        lockExpiresAtUptimeNs > 0 && nowUptimeNs < lockExpiresAtUptimeNs
+    }
+
+    /// Returns `true` if a system-initiated mute callback should be accepted.
+    /// During the `1.5s` protection window, callbacks contradicting `savedMutedIntent` are rejected.
+    public mutating func shouldAcceptSystemMuteCallback(
+        systemMuted: Bool,
+        nowUptimeNs: UInt64
+    ) -> Bool {
+        guard isLocked(nowUptimeNs: nowUptimeNs) else {
+            savedMutedIntent = systemMuted
+            return true
+        }
+        return systemMuted == savedMutedIntent
+    }
+
+    /// Updates saved mute intent immediately when the user explicitly toggles mute.
+    public mutating func userExplicitlySetMute(_ muted: Bool) {
+        savedMutedIntent = muted
+        lockExpiresAtUptimeNs = 0
+    }
+}

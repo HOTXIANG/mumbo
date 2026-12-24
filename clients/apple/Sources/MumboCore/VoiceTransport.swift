@@ -235,6 +235,9 @@ public protocol VoiceTransport: AnyObject {
     func clearE2EEKeys() async
     func setMuted(_ muted: Bool) async throws
     func setDeafened(_ deafened: Bool) async throws
+    func setPushToTalkActive(_ active: Bool) async
+    func setTransmitMode(_ mode: MumboTransmitMode)
+    func setVADConfiguration(_ configuration: MumboVADConfiguration)
     func setChannelMediaACL(_ acl: ChannelMediaACL)
     func setScreenShareEnabled(_ enabled: Bool, includeAppAudio: Bool) async throws
     func setCameraEnabled(_ enabled: Bool) async throws
@@ -276,6 +279,14 @@ public protocol VoiceTransport: AnyObject {
 }
 
 public extension VoiceTransport {
+    func setPushToTalkActive(_ active: Bool) async {
+        try? await setMuted(!active)
+    }
+
+    func setTransmitMode(_ mode: MumboTransmitMode) {}
+
+    func setVADConfiguration(_ configuration: MumboVADConfiguration) {}
+
     func setPrioritySpeakerDuckingConfig(_ config: PrioritySpeakerDuckingConfig) {}
 
     func setPrioritySpeakerOverrides(_ participantIDs: Set<String>) {}

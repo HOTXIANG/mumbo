@@ -8,6 +8,8 @@ public struct MumboVADConfiguration: Codable, Equatable, Sendable {
     public static let defaultUpperThreshold: Float = 0.25
     public static let defaultHoldDurationSeconds: TimeInterval = 0.35
     public static let defaultMinAttackSamples: Int = 2
+    public static let minimumHysteresisGap: Float = 0.05
+    public static let maximumInStreamHoldDurationSeconds: TimeInterval = 0.30
 
     public static let `default` = MumboVADConfiguration()
 
@@ -58,6 +60,39 @@ public struct MumboVADConfiguration: Codable, Equatable, Sendable {
             upperThreshold: upper,
             holdDurationSeconds: hold,
             minAttackSamples: attack
+        )
+    }
+
+    /// Returns a configuration enforcing the in-stream hysteresis contract:
+    /// minimum `0.05` gap between `lowerThreshold` and `upperThreshold` within `[0.0, 1.0]`,
+    /// and `holdDurationSeconds` clamped to `[0.0, 0.30]`.
+    public func clampedForInStreamGating(
+        minGap: Float = minimumHysteresisGap,
+        maxHoldSeconds: TimeInterval = maximumInStreamHoldDurationSeconds
+    ) -> MumboVADConfiguration {
+        let safeGap = minGap.isFinite ? min(max(0.0, minGap), 1.0) : Self.minimumHysteresisGap
+        let safeMaxHold = maxHoldSeconds.isFinite && maxHoldSeconds > 0
+            ? maxHoldSeconds
+            : Self.maximumInStreamHoldDurationSeconds
+
+        var lower = Self.clampThreshold(lowerThreshold)
+        var upper = Self.clampThreshold(upperThreshold)
+        if upper - lower < safeGap {
+            if lower + safeGap <= 1.0 {
+                upper = lower + safeGap
+            } else {
+                upper = 1.0
+                lower = max(0.0, 1.0 - safeGap)
+            }
+        }
+        let clampedHold = holdDurationSeconds.isFinite
+            ? min(max(0.0, holdDurationSeconds), safeMaxHold)
+            : 0.0
+        return MumboVADConfiguration(
+            lowerThreshold: lower,
+            upperThreshold: upper,
+            holdDurationSeconds: clampedHold,
+            minAttackSamples: max(1, minAttackSamples)
         )
     }
 

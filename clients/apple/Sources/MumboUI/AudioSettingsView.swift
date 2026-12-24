@@ -162,6 +162,12 @@ public struct AudioSettingsView: View {
                     }
                 }
             }
+            .onAppear {
+                try? store.acquireAudioLease(.inputSettings)
+            }
+            .onDisappear {
+                store.releaseAudioLease(.inputSettings)
+            }
         }
     }
 

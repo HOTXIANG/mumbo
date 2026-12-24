@@ -227,7 +227,11 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var chatMessagesByChannel: [String: [MumboChatMessage]] = [:]
     @Published public private(set) var isMuted: Bool = false
     @Published public private(set) var isDeafened: Bool = false
-    @Published public var transmitMode: MumboTransmitMode = .vad
+    @Published public var transmitMode: MumboTransmitMode = .vad {
+        didSet {
+            voiceTransport.setTransmitMode(transmitMode)
+        }
+    }
     @Published public var showPTTButton: Bool = false
     @Published public var channelFilterText: String = ""
     @Published public var toast: MumboToast?
@@ -241,6 +245,7 @@ public final class MumboSessionStore: ObservableObject {
     // MARK: - Dependencies
 
     public let voiceTransport: VoiceTransport
+    public let audioSessionCoordinator: MumboAudioSessionCoordinator
     public private(set) var preferences: MumboPreferencesStore
     private let userDefaults: UserDefaults
     private let bookmarksStorageKey: String
@@ -269,6 +274,7 @@ public final class MumboSessionStore: ObservableObject {
 
     public init(
         voiceTransport: VoiceTransport? = nil,
+        audioSessionCoordinator: MumboAudioSessionCoordinator = MumboAudioSessionCoordinator(),
         userDefaults: UserDefaults = .standard,
         preferences: MumboPreferencesStore? = nil,
         bookmarksStorageKey: String = MumboSessionStore.defaultBookmarksStorageKey,
@@ -285,6 +291,7 @@ public final class MumboSessionStore: ObservableObject {
         apiClientFactory: @escaping @Sendable (URL) -> MumboAPIClient = { MumboAPIClient(baseURL: $0) }
     ) {
         self.voiceTransport = voiceTransport ?? MockVoiceTransport()
+        self.audioSessionCoordinator = audioSessionCoordinator
         self.userDefaults = userDefaults
         self.preferences = preferences ?? MumboPreferencesStore(userDefaults: userDefaults)
         self.bookmarksStorageKey = bookmarksStorageKey
@@ -732,6 +739,7 @@ public final class MumboSessionStore: ObservableObject {
             await replayParticipantAudioToTransport()
 
             activeChannelID = channel.id
+            voiceTransport.setTransmitMode(transmitMode)
             if transmitMode == .ptt {
                 isMuted = true
             }
@@ -868,13 +876,37 @@ public final class MumboSessionStore: ObservableObject {
         if transmitting && isDeafened { return }
         let nextMuted = !transmitting
         guard nextMuted != isMuted else { return }
-        let previousMuted = isMuted
-        let previousDeafened = isDeafened
         isMuted = nextMuted
-        await applyAudioStateToTransport(
-            previousMuted: previousMuted,
-            previousDeafened: previousDeafened
+        guard case .connected = voiceTransport.connectionState else { return }
+        await voiceTransport.setPushToTalkActive(transmitting)
+        syncFromTransport()
+    }
+
+    // MARK: - 4-Whitelist Audio Ownership Leases
+
+    public func acquireAudioLease(
+        _ lease: MumboAudioOwnershipLease,
+        preserveToken: MumboAudioPreserveToken? = nil
+    ) throws {
+        try audioSessionCoordinator.acquire(lease, preserveToken: preserveToken)
+    }
+
+    public func releaseAudioLease(_ lease: MumboAudioOwnershipLease) {
+        audioSessionCoordinator.release(lease)
+    }
+
+    public func beginVADOnboardingHandoff(
+        timeoutSeconds: TimeInterval = MumboAudioSessionCoordinator.defaultPreserveTimeoutSeconds
+    ) -> MumboAudioPreserveToken {
+        audioSessionCoordinator.beginPreserveHandoff(
+            from: .inputSettings,
+            to: .vadOnboarding,
+            timeoutSeconds: timeoutSeconds
         )
+    }
+
+    public func cancelVADOnboardingHandoff(_ token: MumboAudioPreserveToken) {
+        audioSessionCoordinator.cancelPreserveHandoff(token)
     }
 
     public func selectInputDevice(id: String) async {

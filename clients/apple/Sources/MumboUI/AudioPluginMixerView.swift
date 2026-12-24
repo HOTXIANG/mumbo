@@ -136,6 +136,12 @@ public struct AudioPluginMixerView: View {
                 try? await Task.sleep(for: .milliseconds(80))
             }
         }
+        .onAppear {
+            try? store.acquireAudioLease(.audioMixer)
+        }
+        .onDisappear {
+            store.releaseAudioLease(.audioMixer)
+        }
     }
 
     // MARK: - Track Selection (IN / MON / M1 / M2)

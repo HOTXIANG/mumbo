@@ -9,7 +9,13 @@ import AppKit
 @main
 struct MumboApp: App {
     @Environment(\.scenePhase) private var scenePhase
-    @StateObject private var store = MumboSessionStore(voiceTransport: LiveKitVoiceTransport())
+    @StateObject private var store: MumboSessionStore = {
+        let transport = LiveKitVoiceTransport()
+        return MumboSessionStore(
+            voiceTransport: transport,
+            audioSessionCoordinator: transport.audioSessionCoordinator
+        )
+    }()
     @StateObject private var preferences = MumboPreferencesStore()
     @StateObject private var rackManager = AudioPluginRackManager.shared
 
