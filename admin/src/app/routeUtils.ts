@@ -2,7 +2,16 @@ import { hasRole } from "../api/client.ts";
 import type { AdminRole } from "../api/types.ts";
 import type { MessageKey } from "../i18n/messages.ts";
 
-export type AppRoute = "dashboard" | "channels" | "audit" | "diagnostics" | "config";
+export type AppRoute =
+  | "dashboard"
+  | "channels"
+  | "policy"
+  | "events"
+  | "webhooks"
+  | "audit"
+  | "mcp"
+  | "config"
+  | "ops";
 
 export interface RouteMeta {
   id: AppRoute;
@@ -14,13 +23,18 @@ export interface RouteMeta {
 export const ROUTES: ReadonlyArray<RouteMeta> = [
   { id: "dashboard", labelKey: "nav.dashboard", minRole: "viewer", implemented: true },
   { id: "channels", labelKey: "nav.channels", minRole: "moderator", implemented: false },
-  { id: "audit", labelKey: "nav.audit", minRole: "viewer", implemented: false },
-  { id: "diagnostics", labelKey: "nav.diagnostics", minRole: "viewer", implemented: false },
-  { id: "config", labelKey: "nav.config", minRole: "admin", implemented: false },
+  { id: "policy", labelKey: "nav.policy", minRole: "viewer", implemented: true },
+  { id: "events", labelKey: "nav.events", minRole: "viewer", implemented: true },
+  { id: "webhooks", labelKey: "nav.webhooks", minRole: "viewer", implemented: true },
+  { id: "audit", labelKey: "nav.audit", minRole: "viewer", implemented: true },
+  { id: "mcp", labelKey: "nav.mcp", minRole: "viewer", implemented: true },
+  { id: "config", labelKey: "nav.config", minRole: "admin", implemented: true },
+  { id: "ops", labelKey: "nav.ops", minRole: "admin", implemented: true },
 ];
 
 export function parseRoute(hash: string): AppRoute {
   const cleaned = hash.replace(/^#\/?/, "").split("?")[0].trim().toLowerCase();
+  if (cleaned === "diagnostics") return "webhooks";
   const match = ROUTES.find((r) => r.id === cleaned);
   return match ? match.id : "dashboard";
 }

@@ -157,3 +157,140 @@ export type MockScenario =
   | "security-warnings"
   | "unauthorized"
   | "forbidden";
+
+export interface AuditEntry {
+  id: string;
+  timestamp: string;
+  actor: string;
+  role: string;
+  action: string;
+  target: string;
+  reason?: string;
+  client_ip?: string;
+  outcome: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface AuditPageResponse {
+  entries: AuditEntry[];
+  next_cursor?: string;
+}
+
+export interface AuditQueryParams {
+  actor?: string;
+  action?: string;
+  target?: string;
+  since?: string;
+  until?: string;
+  cursor?: string;
+  limit?: number;
+}
+
+export interface DiagnosticEvent {
+  id: number;
+  timestamp: string;
+  type: string;
+  summary: string;
+  data?: Record<string, unknown>;
+}
+
+export interface SSELagPayload {
+  reason: "replay_gap" | "slow_consumer";
+  after_id?: number;
+  dropped?: number;
+}
+
+export type EventStreamStatus =
+  | "idle"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "paused"
+  | "error"
+  | "stopped";
+
+export interface MCPToolCallStats {
+  name: string;
+  calls: number;
+  errors: number;
+  last_call_at?: string;
+}
+
+export interface MCPDiagnosticsResponse {
+  enabled: boolean;
+  endpoint: string;
+  debug_tools: boolean;
+  auth_required: boolean;
+  registered_tools: string[];
+  registered_resources: string[];
+  registered_prompts: string[];
+  total_calls: number;
+  total_errors: number;
+  last_call_at?: string;
+  tool_stats: MCPToolCallStats[];
+}
+
+export interface AdminBan {
+  id: string;
+  identity?: string;
+  ip_cidr?: string;
+  reason: string;
+  expires_at: string | null;
+  version: number;
+  created_by?: string;
+  created_at: string;
+  updated_at: string;
+  disconnected_count?: number;
+}
+
+export interface AdminBanListResponse {
+  bans: AdminBan[];
+}
+
+export interface AdminCreateBanRequest {
+  identity?: string;
+  ip_cidr?: string;
+  reason?: string;
+  expires_at?: string | null;
+  disconnect_active?: boolean;
+}
+
+export interface AdminUpdateBanRequest {
+  identity?: string;
+  ip_cidr?: string;
+  reason?: string;
+  expires_at?: string | null;
+  version?: number;
+}
+
+export type AdminAllowlistMode = "off" | "enforce";
+
+export interface AdminAllowlistEntry {
+  identity: string;
+  note?: string;
+  version: number;
+  created_by?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminAllowlistEntryResponse extends AdminAllowlistEntry {
+  allowlist_version: number;
+}
+
+export interface AdminAllowlistState {
+  mode: AdminAllowlistMode;
+  version: number;
+  updated_at: string;
+  entries: AdminAllowlistEntry[];
+}
+
+export interface AdminSetAllowlistModeRequest {
+  mode: AdminAllowlistMode;
+  version?: number;
+}
+
+export interface AdminUpsertAllowlistEntryRequest {
+  note?: string;
+  version?: number;
+}
