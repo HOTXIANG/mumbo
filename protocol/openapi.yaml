@@ -49,6 +49,30 @@ paths:
               example:
                 status: ok
 
+  /readyz:
+    get:
+      tags: [health]
+      operationId: getReadiness
+      summary: Readiness probe
+      description: |
+        Checks persistence readability/writability, LiveKit Twirp reachability, and
+        optional Redis PING (`MUMBO_REDIS_ADDR`) with bounded per-check timeouts.
+        Exposes only status enums, booleans, and latency milliseconds (never URLs,
+        credentials, or stack traces).
+      responses:
+        "200":
+          description: All configured dependencies are ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadinessResponse"
+        "503":
+          description: One or more dependencies are degraded or not ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadinessResponse"
+
   /api/v1/server:
     get:
       tags: [server]
@@ -537,6 +561,40 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AdminConfigResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Admin endpoints disabled (fail-closed)
+
+  /api/v1/admin/overview:
+    get:
+      tags: [admin]
+      operationId: getAdminOverview
+      summary: Get runtime overview and dependency health
+      description: |
+        Requires `viewer` role or higher. Returns server identity/version, uptime,
+        Go runtime stats, channel/room/participant/event counts, dependency readiness
+        report, and MCP posture summary. Never exposes credentials or raw tokens.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      responses:
+        "200":
+          description: Runtime overview snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminOverviewResponse"
         "401":
           description: Missing or invalid authentication
           content:
@@ -1206,6 +1264,143 @@ components:
           $ref: "#/components/schemas/AdminSecretField"
         trusted_proxies:
           $ref: "#/components/schemas/AdminStringsField"
+
+    HealthStatus:
+      type: string
+      enum: [ok, degraded, not_ready, not_configured]
+
+    ComponentHealth:
+      type: object
+      additionalProperties: false
+      required: [status, ready, latency_ms]
+      properties:
+        status:
+          $ref: "#/components/schemas/HealthStatus"
+        ready:
+          type: boolean
+        latency_ms:
+          type: integer
+          minimum: 0
+
+    ReadinessResponse:
+      type: object
+      additionalProperties: false
+      required: [status, ready, checked_at, components]
+      properties:
+        status:
+          $ref: "#/components/schemas/HealthStatus"
+        ready:
+          type: boolean
+        checked_at:
+          type: string
+          format: date-time
+        components:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/ComponentHealth"
+
+    AdminOverviewServer:
+      type: object
+      additionalProperties: false
+      required: [name, version, protocol_version]
+      properties:
+        name:
+          type: string
+        version:
+          type: string
+        protocol_version:
+          type: string
+
+    AdminRuntimeStats:
+      type: object
+      additionalProperties: false
+      required: [go_version, goroutines, mem_alloc_bytes, mem_sys_bytes, gc_count]
+      properties:
+        go_version:
+          type: string
+        goroutines:
+          type: integer
+          minimum: 0
+        mem_alloc_bytes:
+          type: integer
+          minimum: 0
+        mem_sys_bytes:
+          type: integer
+          minimum: 0
+        gc_count:
+          type: integer
+          minimum: 0
+
+    AdminCounts:
+      type: object
+      additionalProperties: false
+      required:
+        - channels
+        - active_rooms
+        - active_participants
+        - events_recorded
+        - events_buffered
+      properties:
+        channels:
+          type: integer
+          minimum: 0
+        active_rooms:
+          type: integer
+          minimum: 0
+        active_participants:
+          type: integer
+          minimum: 0
+        events_recorded:
+          type: integer
+          minimum: 0
+        events_buffered:
+          type: integer
+          minimum: 0
+
+    AdminMCPSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - enabled
+        - endpoint
+        - debug_tools
+        - auth_required
+        - tool_calls
+        - tool_errors
+      properties:
+        enabled:
+          type: boolean
+        endpoint:
+          type: string
+        debug_tools:
+          type: boolean
+        auth_required:
+          type: boolean
+        tool_calls:
+          type: integer
+          minimum: 0
+        tool_errors:
+          type: integer
+          minimum: 0
+
+    AdminOverviewResponse:
+      type: object
+      additionalProperties: false
+      required: [server, uptime_seconds, runtime, counts, health, mcp]
+      properties:
+        server:
+          $ref: "#/components/schemas/AdminOverviewServer"
+        uptime_seconds:
+          type: integer
+          minimum: 0
+        runtime:
+          $ref: "#/components/schemas/AdminRuntimeStats"
+        counts:
+          $ref: "#/components/schemas/AdminCounts"
+        health:
+          $ref: "#/components/schemas/ReadinessResponse"
+        mcp:
+          $ref: "#/components/schemas/AdminMCPSummary"
 
     AuditEntry:
       type: object

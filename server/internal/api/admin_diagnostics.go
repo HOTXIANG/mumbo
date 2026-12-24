@@ -98,9 +98,15 @@ func NewAdminHandlerWithOptions(
 	if s.webhookDiag == nil {
 		s.webhookDiag = NewWebhookDiagnostics()
 	}
+	if s.startedAt.IsZero() {
+		s.startedAt = time.Now().UTC()
+	}
+	if s.metrics != nil && s.channels != nil {
+		s.metrics.SetSnapshotProvider(s.stateSnapshot)
+	}
 	mux := http.NewServeMux()
 	s.registerAdminRoutes(mux)
-	return s.loggingMiddleware(mux)
+	return s.loggingMiddleware(s.metricsMiddleware(mux))
 }
 
 func (s *Server) registerAdminDiagnosticRoutes(mux *http.ServeMux) {

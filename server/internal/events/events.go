@@ -69,12 +69,15 @@ func (s *Subscription) matches(eventType string) bool {
 
 // Log is a thread-safe fixed-capacity ring buffer of recent diagnostic events.
 type Log struct {
-	mu       sync.RWMutex
-	capacity int
-	nextID   uint64
-	items    []Event
-	subs     map[*Subscription]struct{}
-	now      func() time.Time
+	mu            sync.RWMutex
+	capacity      int
+	nextID        uint64
+	totalRecorded uint64
+	mcpToolCalls  uint64
+	mcpToolErrors uint64
+	items         []Event
+	subs          map[*Subscription]struct{}
+	now           func() time.Time
 }
 
 // NewLog creates a diagnostic event ring buffer with the given capacity.
@@ -113,6 +116,13 @@ func (l *Log) Record(eventType, summary string, data map[string]any) Event {
 		Data:      redacted,
 	}
 	l.nextID++
+	l.totalRecorded++
+	if ev.Type == "mcp_tool_call" {
+		l.mcpToolCalls++
+		if isErr, ok := redacted["is_error"].(bool); ok && isErr {
+			l.mcpToolErrors++
+		}
+	}
 
 	if len(l.items) >= l.capacity {
 		copy(l.items, l.items[1:])
@@ -284,6 +294,36 @@ func (l *Log) List(eventType string, limit int) []Event {
 	return matched
 }
 
+// TotalRecorded returns the total number of events recorded since creation or last reset.
+func (l *Log) TotalRecorded() uint64 {
+	if l == nil {
+		return 0
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.totalRecorded
+}
+
+// Len returns the current number of events retained in the ring buffer.
+func (l *Log) Len() int {
+	if l == nil {
+		return 0
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return len(l.items)
+}
+
+// MCPToolCounts returns the total MCP tool calls and errored calls recorded in this log.
+func (l *Log) MCPToolCounts() (calls, errors uint64) {
+	if l == nil {
+		return 0, 0
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.mcpToolCalls, l.mcpToolErrors
+}
+
 // Reset clears all recorded diagnostic events.
 func (l *Log) Reset() {
 	if l == nil {
@@ -293,6 +333,9 @@ func (l *Log) Reset() {
 	defer l.mu.Unlock()
 	l.items = l.items[:0]
 	l.nextID = 1
+	l.totalRecorded = 0
+	l.mcpToolCalls = 0
+	l.mcpToolErrors = 0
 }
 
 func cloneEvent(ev Event) Event {
@@ -434,6 +477,20 @@ func (p *PresenceStore) ActiveRoomCount() int {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return len(p.rooms)
+}
+
+// ParticipantCount returns the total number of active participants across all rooms.
+func (p *PresenceStore) ParticipantCount() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	total := 0
+	for _, room := range p.rooms {
+		total += len(room.Participants)
+	}
+	return total
 }
 
 // Reset clears all tracked rooms and participants.
