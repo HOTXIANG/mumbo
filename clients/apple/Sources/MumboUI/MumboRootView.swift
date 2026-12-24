@@ -169,6 +169,7 @@ public struct MumboWorkspaceView: View {
     @State private var showingE2EESettings = false
     @State private var showingStreamsPanel = false
     @State private var showingLogoutConfirmation = false
+    @State private var directMessageTarget: MessagesView.DirectMessageTarget?
     private let onWindowReopened: (() -> Void)?
 
     public init(
@@ -238,6 +239,11 @@ public struct MumboWorkspaceView: View {
         .animation(.spring(response: 0.28, dampingFraction: 0.85), value: store.toast?.id)
         .onAppear {
             store.bindPreferences(preferences)
+        }
+        .onChange(of: store.isConnectedToServer) { _, connected in
+            if !connected {
+                directMessageTarget = nil
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .mumboFocusMainWindow)) { _ in
             if selectedChannelID == nil, let activeID = store.activeChannelID {
@@ -445,6 +451,22 @@ public struct MumboWorkspaceView: View {
                     },
                     onOpenAudioMixer: { _ in
                         showingAudioMixer = true
+                    },
+                    unreadCountsByChannel: store.unreadCountsByChannel,
+                    onSendDirectMessage: { participant in
+                        directMessageTarget = MessagesView.DirectMessageTarget(
+                            identity: participant.id,
+                            displayName: participant.displayName
+                        )
+                        store.setFocusedDirectPeer(participant.id)
+                        Task { await store.loadDirectMessages(peerIdentity: participant.id) }
+                    },
+                    onToggleIgnoreParticipant: { participant in
+                        let next = !store.isParticipantIgnored(participant.id)
+                        store.setParticipantIgnored(id: participant.id, ignored: next)
+                    },
+                    isParticipantIgnored: { id in
+                        store.isParticipantIgnored(id)
                     },
                     isPriorityDuckingEnabled: preferences.prioritySpeakerDuckingEnabled,
                     serverLatencyMs: store.serverLatencyMs,
@@ -784,13 +806,60 @@ public struct MumboWorkspaceView: View {
                 Divider()
                 MessagesView(
                     channel: channel,
-                    messages: store.chatMessages(for: channel.id),
+                    messages: store.timelineMessages(for: channel.id),
                     isJoined: isJoined,
                     localIdentity: store.activeBookmark?.identity,
+                    hasMoreHistory: store.chatHistoryHasMoreByChannel[channel.id] ?? false,
+                    isLoadingHistory: store.isLoadingChatHistoryByChannel.contains(channel.id),
+                    attachmentsByID: store.attachmentsByID,
+                    directMessageTarget: directMessageTarget,
+                    onClearDirectMessageTarget: {
+                        directMessageTarget = nil
+                        store.setFocusedDirectPeer(nil)
+                    },
+                    onLoadMoreHistory: {
+                        await store.loadChannelHistory(channelID: channel.id, loadMore: true)
+                    },
                     onSendMessage: { text in
-                        await store.sendChatMessage(text)
+                        await store.sendChatMessage(text, channelID: channel.id)
+                    },
+                    onSendMessageWithAttachments: { text, attachmentIDs in
+                        await store.sendChatMessage(text, channelID: channel.id, attachmentIDs: attachmentIDs)
+                    },
+                    onSendDirectMessage: { target, text, attachmentIDs in
+                        await store.sendDirectMessage(
+                            to: target.identity,
+                            displayName: target.displayName,
+                            body: text,
+                            attachmentIDs: attachmentIDs
+                        )
+                    },
+                    onRetryMessage: { failedMessage in
+                        if failedMessage.kind == .directMessage, let peer = failedMessage.recipientID {
+                            return await store.retryDirectMessage(clientMsgID: failedMessage.clientMsgID, peerIdentity: peer)
+                        }
+                        return await store.retryChatMessage(clientMsgID: failedMessage.clientMsgID, in: failedMessage.channelID)
+                    },
+                    onUploadImage: { data, mimeType, filename, recipientIdentity in
+                        try await store.uploadImageAttachment(
+                            data: data,
+                            mimeType: mimeType,
+                            filename: filename,
+                            channelID: recipientIdentity == nil ? channel.id : nil,
+                            recipientIdentity: recipientIdentity
+                        )
+                    },
+                    onLoadAttachmentData: { id, variant in
+                        try await store.loadAttachmentData(id: id, variant: variant)
+                    },
+                    onCleanupGalleryPreviews: {
+                        store.cleanupAttachmentPreviews()
                     }
                 )
+                .task(id: channel.id) {
+                    store.setFocusedChannel(channel.id)
+                    await store.loadChannelHistory(channelID: channel.id)
+                }
             } else {
                 ContentUnavailableView(
                     "Select a Channel",
