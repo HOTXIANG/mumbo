@@ -24,7 +24,11 @@ public sealed record Channel(
     [property: JsonPropertyName("position")] int Position,
     [property: JsonPropertyName("max_users")] int MaxUsers,
     [property: JsonPropertyName("room_name")] string RoomName,
-    [property: JsonPropertyName("created_at")] string CreatedAt);
+    [property: JsonPropertyName("created_at")] string CreatedAt,
+    [property: JsonPropertyName("e2ee_enabled")] bool E2eeEnabled = false,
+    [property: JsonPropertyName("e2ee_mode")] string E2eeMode = "none",
+    [property: JsonPropertyName("allow_screen_share")] bool AllowScreenShare = false,
+    [property: JsonPropertyName("allow_video")] bool AllowVideo = false);
 
 /// <summary>Response payload from GET /api/v1/channels.</summary>
 public sealed record ChannelsResponse(
@@ -36,7 +40,11 @@ public sealed record CreateChannelRequest(
     [property: JsonPropertyName("name")] string Name,
     [property: JsonPropertyName("description")] string Description = "",
     [property: JsonPropertyName("position")] int Position = 0,
-    [property: JsonPropertyName("max_users")] int MaxUsers = 0);
+    [property: JsonPropertyName("max_users")] int MaxUsers = 0,
+    [property: JsonPropertyName("e2ee_enabled")] bool E2eeEnabled = false,
+    [property: JsonPropertyName("e2ee_mode")] string E2eeMode = "none",
+    [property: JsonPropertyName("allow_screen_share")] bool AllowScreenShare = false,
+    [property: JsonPropertyName("allow_video")] bool AllowVideo = false);
 
 /// <summary>Request payload for POST /api/v1/channels/{id}/token.</summary>
 public sealed record JoinTokenRequest(
@@ -52,7 +60,11 @@ public sealed record JoinTokenResponse(
     [property: JsonPropertyName("room_name")] string RoomName,
     [property: JsonPropertyName("identity")] string Identity,
     [property: JsonPropertyName("display_name")] string DisplayName,
-    [property: JsonPropertyName("expires_at")] string ExpiresAt);
+    [property: JsonPropertyName("expires_at")] string ExpiresAt,
+    [property: JsonPropertyName("e2ee_enabled")] bool E2eeEnabled = false,
+    [property: JsonPropertyName("e2ee_mode")] string E2eeMode = "none",
+    [property: JsonPropertyName("allow_screen_share")] bool AllowScreenShare = false,
+    [property: JsonPropertyName("allow_video")] bool AllowVideo = false);
 
 /// <summary>Error detail inside <see cref="ApiErrorEnvelope"/>.</summary>
 public sealed record ApiErrorDetail(
