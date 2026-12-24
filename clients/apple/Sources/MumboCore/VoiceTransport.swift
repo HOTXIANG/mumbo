@@ -148,6 +148,45 @@ public enum MediaPublishError: LocalizedError, Equatable, Sendable {
     }
 }
 
+/// Cross-platform microphone authorization state mirrored without importing AVFoundation in `MumboCore`.
+public enum MicrophonePermissionStatus: String, Equatable, Sendable {
+    case authorized
+    case notDetermined = "not_determined"
+    case denied
+    case restricted
+}
+
+/// Actionable errors thrown when microphone authorization prevents capturing or publishing audio.
+public enum MicrophonePermissionError: LocalizedError, Equatable, Sendable {
+    case denied
+    case restricted
+
+    public var errorDescription: String? {
+        #if os(macOS)
+        let settingsPath = "System Settings > Privacy & Security > Microphone"
+        #else
+        let settingsPath = "Settings > Privacy & Security > Microphone"
+        #endif
+        switch self {
+        case .denied:
+            return "Microphone access is denied. Enable microphone access for Mumbo in \(settingsPath) to transmit audio."
+        case .restricted:
+            return "Microphone access is restricted on this device. Check Screen Time or device management policies in \(settingsPath)."
+        }
+    }
+
+    public static func error(for status: MicrophonePermissionStatus) -> MicrophonePermissionError? {
+        switch status {
+        case .denied:
+            return .denied
+        case .restricted:
+            return .restricted
+        case .authorized, .notDetermined:
+            return nil
+        }
+    }
+}
+
 /// Abstraction boundary between Mumbo's SwiftUI client and the underlying voice transport.
 /// `LiveKitVoiceTransport` (in `MumboLiveKit`) conforms to this protocol using `livekit/client-sdk-swift`,
 /// while unit tests and SwiftUI previews use `MockVoiceTransport` offline.
@@ -389,6 +428,8 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var registeredRPCMethods: [String: MumboRPCHandler] = [:]
     public var mockRPCHandler: ((String, String, String, TimeInterval) async throws -> String)?
     public var mockRPCError: Error?
+    public var mockSetMutedError: Error?
+    public var mockSetDeafenedError: Error?
 
     public init(participants: [MumboParticipant] = []) {
         self.participants = participants
@@ -740,6 +781,9 @@ public final class MockVoiceTransport: VoiceTransport {
     }
 
     public func setMuted(_ muted: Bool) async throws {
+        if let mockSetMutedError {
+            throw mockSetMutedError
+        }
         let effectiveMuted = isDeafened ? true : muted
         isMuted = effectiveMuted
         if effectiveMuted {
@@ -748,6 +792,9 @@ public final class MockVoiceTransport: VoiceTransport {
     }
 
     public func setDeafened(_ deafened: Bool) async throws {
+        if let mockSetDeafenedError {
+            throw mockSetDeafenedError
+        }
         isDeafened = deafened
         if deafened {
             isMuted = true
