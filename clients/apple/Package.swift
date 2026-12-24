@@ -15,11 +15,18 @@ let package = Package(
         .library(
             name: "MumboUI",
             targets: ["MumboUI"]
+        ),
+        .library(
+            name: "MumboLiveKit",
+            targets: ["MumboLiveKit"]
+        ),
+        .executable(
+            name: "MumboApp",
+            targets: ["MumboApp"]
         )
     ],
     dependencies: [
-        // LiveKit Swift SDK snaps into MumboCore's VoiceTransport protocol in M2:
-        // .package(url: "https://github.com/livekit/client-sdk-swift.git", from: "2.0.0")
+        .package(url: "https://github.com/livekit/client-sdk-swift.git", from: "2.0.0")
     ],
     targets: [
         .target(
@@ -29,6 +36,17 @@ let package = Package(
         .target(
             name: "MumboUI",
             dependencies: ["MumboCore"]
+        ),
+        .target(
+            name: "MumboLiveKit",
+            dependencies: [
+                "MumboCore",
+                .product(name: "LiveKit", package: "client-sdk-swift")
+            ]
+        ),
+        .executableTarget(
+            name: "MumboApp",
+            dependencies: ["MumboCore", "MumboUI", "MumboLiveKit"]
         ),
         .testTarget(
             name: "MumboCoreTests",

@@ -27,11 +27,55 @@ private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
 }
 
 final class MumboCoreTests: XCTestCase {
-    private func makeStubClient() -> MumboAPIClient {
+    private var testDefaultsSuiteName: String!
+    private var testDefaults: UserDefaults!
+
+    override func setUp() {
+        super.setUp()
+        testDefaultsSuiteName = "com.mumbo.tests.\(UUID().uuidString)"
+        testDefaults = UserDefaults(suiteName: testDefaultsSuiteName)!
+        StubURLProtocol.handler = nil
+    }
+
+    override func tearDown() {
+        StubURLProtocol.handler = nil
+        if let name = testDefaultsSuiteName {
+            testDefaults.removePersistentDomain(forName: name)
+        }
+        testDefaults = nil
+        testDefaultsSuiteName = nil
+        super.tearDown()
+    }
+
+    private func makeStubSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubURLProtocol.self]
-        let session = URLSession(configuration: config)
-        return MumboAPIClient(baseURL: URL(string: "https://mumbo.example.com")!, session: session)
+        return URLSession(configuration: config)
+    }
+
+    private func makeStubClient(baseURL: URL = URL(string: "https://mumbo.example.com")!) -> MumboAPIClient {
+        MumboAPIClient(baseURL: baseURL, session: makeStubSession())
+    }
+
+    private func requestBodyData(from request: URLRequest) -> Data {
+        if let body = request.httpBody {
+            return body
+        }
+        guard let stream = request.httpBodyStream else {
+            return Data()
+        }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        let bufferSize = 4096
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+        defer { buffer.deallocate() }
+        while stream.hasBytesAvailable {
+            let read = stream.read(buffer, maxLength: bufferSize)
+            if read <= 0 { break }
+            data.append(buffer, count: read)
+        }
+        return data
     }
 
     private func httpResponse(for request: URLRequest, status: Int) -> HTTPURLResponse {
@@ -42,6 +86,8 @@ final class MumboCoreTests: XCTestCase {
             headerFields: ["Content-Type": "application/json"]
         )!
     }
+
+    // MARK: - DTO Decoding
 
     func testDecodeServerInfoJSON() throws {
         let json = """
@@ -83,6 +129,42 @@ final class MumboCoreTests: XCTestCase {
         XCTAssertEqual(token.displayName, "Alice")
     }
 
+    func testDecodePresenceResponseJSON() throws {
+        let json = """
+        {
+          "participants": [
+            {
+              "identity": "alice",
+              "display_name": "Alice",
+              "channel_id": "root",
+              "room_name": "mumbo-root",
+              "is_muted": false,
+              "joined_at": "2026-12-24T12:00:00Z"
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let response = try JSONDecoder().decode(PresenceResponse.self, from: json)
+        XCTAssertEqual(response.participants.count, 1)
+        let alice = response.participants[0]
+        XCTAssertEqual(alice.id, "alice")
+        XCTAssertEqual(alice.identity, "alice")
+        XCTAssertEqual(alice.displayName, "Alice")
+        XCTAssertEqual(alice.channelID, "root")
+        XCTAssertEqual(alice.roomName, "mumbo-root")
+        XCTAssertFalse(alice.isMuted)
+        XCTAssertEqual(alice.joinedAt, "2026-12-24T12:00:00Z")
+    }
+
+    func testDecodeEmptyPresenceResponseJSON() throws {
+        let json = #"{"participants":[]}"#.data(using: .utf8)!
+        let response = try JSONDecoder().decode(PresenceResponse.self, from: json)
+        XCTAssertTrue(response.participants.isEmpty)
+    }
+
+    // MARK: - Channel Tree & Filtering
+
     func testBuildChannelTreeHierarchyAndSorting() {
         let channels = [
             MumboChannel(id: "music", parentID: "root", name: "Music", position: 2, roomName: "mumbo-music", createdAt: "2026-01-01T00:00:00Z"),
@@ -102,7 +184,34 @@ final class MumboCoreTests: XCTestCase {
         XCTAssertEqual(flat.map(\.depth), [0, 1, 1, 2, 0])
     }
 
-    func testAPIClientListChannelsAndRequestToken() async throws {
+    func testFilterChannelTreePreservesAncestorsForChannelAndParticipantMatches() {
+        let channels = [
+            MumboChannel(id: "root", parentID: nil, name: "Root", position: 0, roomName: "mumbo-root", createdAt: "2026-01-01T00:00:00Z"),
+            MumboChannel(id: "music", parentID: "root", name: "Music", position: 1, roomName: "mumbo-music", createdAt: "2026-01-01T00:00:00Z"),
+            MumboChannel(id: "lofi", parentID: "music", name: "Lo-Fi", position: 0, roomName: "mumbo-lofi", createdAt: "2026-01-01T00:00:00Z"),
+            MumboChannel(id: "gaming", parentID: "root", name: "Gaming", position: 2, roomName: "mumbo-gaming", createdAt: "2026-01-01T00:00:00Z")
+        ]
+        let tree = MumboChannelNode.buildTree(from: channels)
+        let participantsByChannel = [
+            "gaming": [MumboParticipant(id: "bob", displayName: "Bob", channelID: "gaming")]
+        ]
+
+        let byChannel = MumboChannelNode.filter(tree, participantsByChannel: participantsByChannel, query: "lo-fi")
+        XCTAssertEqual(byChannel.map(\.id), ["root"])
+        XCTAssertEqual(byChannel[0].children.map(\.id), ["music"])
+        XCTAssertEqual(byChannel[0].children[0].children.map(\.id), ["lofi"])
+
+        let byParticipant = MumboChannelNode.filter(tree, participantsByChannel: participantsByChannel, query: "bob")
+        XCTAssertEqual(byParticipant.map(\.id), ["root"])
+        XCTAssertEqual(byParticipant[0].children.map(\.id), ["gaming"])
+
+        let emptyQuery = MumboChannelNode.filter(tree, participantsByChannel: participantsByChannel, query: "   ")
+        XCTAssertEqual(emptyQuery, tree)
+    }
+
+    // MARK: - API Client
+
+    func testAPIClientListChannelsFetchPresenceAndRequestToken() async throws {
         let client = makeStubClient()
 
         StubURLProtocol.handler = { request in
@@ -115,6 +224,19 @@ final class MumboCoreTests: XCTestCase {
         let channels = try await client.listChannels()
         XCTAssertEqual(channels.count, 1)
         XCTAssertEqual(channels[0].roomName, "mumbo-root")
+
+        StubURLProtocol.handler = { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.url?.path, "/api/v1/presence")
+            let body = """
+            {"participants":[{"identity":"alice","display_name":"Alice","channel_id":"root","room_name":"mumbo-root","is_muted":true,"joined_at":"2026-12-24T12:00:00Z"}]}
+            """.data(using: .utf8)!
+            return (self.httpResponse(for: request, status: 200), body)
+        }
+        let presence = try await client.fetchPresence()
+        XCTAssertEqual(presence.count, 1)
+        XCTAssertEqual(presence[0].identity, "alice")
+        XCTAssertTrue(presence[0].isMuted)
 
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.httpMethod, "POST")
@@ -152,9 +274,14 @@ final class MumboCoreTests: XCTestCase {
         }
     }
 
+    // MARK: - VoiceTransport
+
     @MainActor
     func testMockVoiceTransportLifecycle() async throws {
         let transport = MockVoiceTransport()
+        var changeCount = 0
+        transport.onStateChange = { changeCount += 1 }
+
         let join = JoinTokenResponse(
             url: "ws://localhost:7880",
             token: "jwt",
@@ -176,5 +303,197 @@ final class MumboCoreTests: XCTestCase {
         await transport.disconnect()
         XCTAssertEqual(transport.connectionState, .disconnected)
         XCTAssertNil(transport.lastJoinToken)
+        XCTAssertGreaterThanOrEqual(changeCount, 4)
+    }
+
+    // MARK: - MumboSessionStore
+
+    @MainActor
+    func testSessionStoreBookmarksPersistence() {
+        let store1 = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: testDefaults,
+            bookmarksStorageKey: "bookmarks.test"
+        )
+        XCTAssertEqual(store1.bookmarks, [.localDevDefault])
+
+        var custom = MumboServerBookmark(
+            name: "Staging",
+            baseURLString: "https://staging.mumbo.example.com",
+            identity: "alice",
+            displayName: "Alice"
+        )
+        store1.addBookmark(custom)
+        XCTAssertEqual(store1.bookmarks.count, 2)
+
+        custom.name = "Staging EU"
+        store1.updateBookmark(custom)
+        XCTAssertEqual(store1.bookmarks.last?.name, "Staging EU")
+
+        let store2 = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: testDefaults,
+            bookmarksStorageKey: "bookmarks.test"
+        )
+        XCTAssertEqual(store2.bookmarks.count, 2)
+        XCTAssertEqual(store2.bookmarks.last?.name, "Staging EU")
+
+        store2.deleteBookmark(id: custom.id)
+        XCTAssertEqual(store2.bookmarks.count, 1)
+    }
+
+    @MainActor
+    func testSessionStoreConnectJoinCreateDeleteAndAudioControls() async {
+        let session = makeStubSession()
+        let transport = MockVoiceTransport()
+        var currentChannels = [
+            MumboChannel(id: "root", parentID: nil, name: "Root", position: 0, roomName: "mumbo-root", createdAt: "2026-12-24T12:00:00Z")
+        ]
+        var currentPresence = [
+            PresenceParticipant(
+                identity: "bob",
+                displayName: "Bob",
+                channelID: "root",
+                roomName: "mumbo-root",
+                isMuted: false,
+                joinedAt: "2026-12-24T12:00:00Z"
+            )
+        ]
+
+        let encoder = JSONEncoder()
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            let method = request.httpMethod ?? "GET"
+
+            switch (method, path) {
+            case ("GET", "/healthz"):
+                return (self.httpResponse(for: request, status: 200), #"{"status":"ok"}"#.data(using: .utf8)!)
+            case ("GET", "/api/v1/server"):
+                let body = """
+                {"name":"Test Mumbo","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":\(currentChannels.count)}
+                """.data(using: .utf8)!
+                return (self.httpResponse(for: request, status: 200), body)
+            case ("GET", "/api/v1/channels"):
+                let body = try encoder.encode(ChannelsResponse(channels: currentChannels))
+                return (self.httpResponse(for: request, status: 200), body)
+            case ("GET", "/api/v1/presence"):
+                let body = try encoder.encode(PresenceResponse(participants: currentPresence))
+                return (self.httpResponse(for: request, status: 200), body)
+            case ("POST", "/api/v1/channels"):
+                let req = try JSONDecoder().decode(CreateChannelRequest.self, from: self.requestBodyData(from: request))
+                let created = MumboChannel(
+                    id: "lounge",
+                    parentID: req.parentID,
+                    name: req.name,
+                    description: req.description,
+                    position: req.position,
+                    maxUsers: req.maxUsers,
+                    roomName: "mumbo-lounge",
+                    createdAt: "2026-12-24T12:01:00Z"
+                )
+                currentChannels.append(created)
+                let body = try encoder.encode(created)
+                return (self.httpResponse(for: request, status: 201), body)
+            case ("POST", "/api/v1/channels/root/token"):
+                let body = """
+                {"url":"ws://127.0.0.1:7880","token":"tok-root","channel_id":"root","room_name":"mumbo-root","identity":"alice","display_name":"Alice","expires_at":"2026-12-25T00:00:00Z"}
+                """.data(using: .utf8)!
+                return (self.httpResponse(for: request, status: 200), body)
+            case ("POST", "/api/v1/channels/lounge/token"):
+                let body = """
+                {"url":"ws://127.0.0.1:7880","token":"tok-lounge","channel_id":"lounge","room_name":"mumbo-lounge","identity":"alice","display_name":"Alice","expires_at":"2026-12-25T00:00:00Z"}
+                """.data(using: .utf8)!
+                return (self.httpResponse(for: request, status: 200), body)
+            case ("DELETE", "/api/v1/channels/lounge"):
+                currentChannels.removeAll { $0.id == "lounge" }
+                return (self.httpResponse(for: request, status: 204), Data())
+            default:
+                return (self.httpResponse(for: request, status: 404), #"{"error":{"code":"not_found","message":"missing"}}"#.data(using: .utf8)!)
+            }
+        }
+
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: testDefaults,
+            bookmarksStorageKey: "bookmarks.lifecycle",
+            presencePollInterval: .seconds(60),
+            apiClientFactory: { MumboAPIClient(baseURL: $0, session: session) }
+        )
+
+        let bookmark = MumboServerBookmark(
+            name: "Local",
+            baseURLString: "http://127.0.0.1:8080",
+            identity: "alice",
+            displayName: "Alice"
+        )
+
+        // Connect must NOT activate VoiceTransport (Audio Lifecycle Rule).
+        await store.connect(to: bookmark)
+        XCTAssertTrue(store.isConnectedToServer)
+        XCTAssertEqual(transport.connectCallCount, 0)
+        XCTAssertEqual(store.channels.count, 1)
+        XCTAssertEqual(store.participantsByChannel["root"]?.map(\.id), ["bob"])
+
+        // Create channel
+        let created = await store.createChannel(parentID: "root", name: "Lounge", description: "Hangout")
+        XCTAssertTrue(created)
+        XCTAssertEqual(store.channels.count, 2)
+
+        // Join root channel & verify live transport participant merging overrides stale presence
+        await store.joinChannel(currentChannels[0])
+        XCTAssertEqual(store.activeChannelID, "root")
+        XCTAssertEqual(transport.connectionState, .connected(roomName: "mumbo-root"))
+        transport.participants = [
+            MumboParticipant(id: "alice", displayName: "Alice", channelID: "root", talkingState: .talking)
+        ]
+        XCTAssertEqual(store.participantsByChannel["root"]?.map(\.id), ["alice"])
+        XCTAssertEqual(store.participantsByChannel["root"]?.first?.talkingState, .talking)
+
+        // Switch channel to lounge
+        let lounge = currentChannels[1]
+        await store.joinChannel(lounge)
+        XCTAssertEqual(store.activeChannelID, "lounge")
+        XCTAssertEqual(transport.lastJoinToken?.roomName, "mumbo-lounge")
+        XCTAssertEqual(transport.connectCallCount, 2)
+        XCTAssertEqual(transport.disconnectCallCount, 1)
+
+        // Mute / Deafen / PTT controls
+        await store.toggleMute()
+        XCTAssertTrue(store.isMuted)
+        XCTAssertTrue(transport.isMuted)
+
+        await store.toggleMute()
+        XCTAssertFalse(store.isMuted)
+        XCTAssertFalse(transport.isMuted)
+
+        await store.toggleDeafen()
+        XCTAssertTrue(store.isDeafened)
+        XCTAssertTrue(store.isMuted)
+        XCTAssertTrue(transport.isDeafened)
+
+        await store.toggleDeafen()
+        XCTAssertFalse(store.isDeafened)
+
+        store.transmitMode = .ptt
+        await store.setPushToTalkTransmitting(false)
+        XCTAssertTrue(store.isMuted)
+        await store.setPushToTalkTransmitting(true)
+        XCTAssertFalse(store.isMuted)
+        await store.setPushToTalkTransmitting(false)
+        XCTAssertTrue(store.isMuted)
+
+        // Delete active channel disconnects first
+        currentPresence = []
+        let deleted = await store.deleteChannel(id: "lounge")
+        XCTAssertTrue(deleted)
+        XCTAssertNil(store.activeChannelID)
+        XCTAssertEqual(store.connectionState, .disconnected)
+        XCTAssertEqual(store.channels.count, 1)
+
+        // Disconnect from server clears state
+        await store.disconnectFromServer()
+        XCTAssertFalse(store.isConnectedToServer)
+        XCTAssertTrue(store.channels.isEmpty)
+        XCTAssertNil(store.serverInfo)
     }
 }

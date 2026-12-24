@@ -46,6 +46,11 @@ public struct MumboAPIClient: Sendable {
         return response.channels
     }
 
+    public func fetchPresence() async throws -> [PresenceParticipant] {
+        let response: PresenceResponse = try await send(method: "GET", path: "api/v1/presence")
+        return response.participants
+    }
+
     public func createChannel(_ request: CreateChannelRequest) async throws -> MumboChannel {
         try await send(method: "POST", path: "api/v1/channels", body: request)
     }

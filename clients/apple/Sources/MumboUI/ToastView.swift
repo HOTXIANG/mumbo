@@ -1,0 +1,72 @@
+import MumboCore
+import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
+
+/// Cross-platform glass banner toast migrated from NeoMumble's `ToastView.swift`.
+public struct ToastView: View {
+    public let toast: MumboToast
+
+    private let cornerRadius: CGFloat = 24
+
+    private var maxBannerWidth: CGFloat {
+        #if os(macOS)
+        return 620
+        #elseif os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad ? 620 : .infinity
+        #else
+        return .infinity
+        #endif
+    }
+
+    public init(toast: MumboToast) {
+        self.toast = toast
+    }
+
+    public var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: iconName)
+                .foregroundStyle(iconColor)
+                .font(.system(size: 18, weight: .semibold))
+
+            Text(toast.message)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.leading)
+
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 12)
+        .padding(.horizontal, 16)
+        .background(
+            .regularMaterial,
+            in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.14), radius: 12, x: 0, y: 4)
+        .frame(maxWidth: maxBannerWidth)
+        .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+    }
+
+    private var iconName: String {
+        switch toast.type {
+        case .error: return "exclamationmark.triangle.fill"
+        case .success: return "checkmark.circle.fill"
+        case .info: return "info.circle.fill"
+        }
+    }
+
+    private var iconColor: Color {
+        switch toast.type {
+        case .error: return .red
+        case .success: return .green
+        case .info: return .blue
+        }
+    }
+}
