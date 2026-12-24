@@ -49,9 +49,10 @@ type RoomSnapshot struct {
 
 // TrackSnapshot captures minimal live track state from LiveKit.
 type TrackSnapshot struct {
-	SID   string
-	Type  string
-	Muted bool
+	SID    string
+	Type   string
+	Source string
+	Muted  bool
 }
 
 // TrackStatsSnapshot captures structured per-track metadata from LiveKit
@@ -115,6 +116,7 @@ type ParticipantSnapshot struct {
 	Agent               bool
 	Recorder            bool
 	AudioTracks         []TrackSnapshot
+	Tracks              []TrackSnapshot
 	JoinedAt            time.Time
 }
 

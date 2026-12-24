@@ -1074,6 +1074,7 @@ mod tests {
             has_password: false,
             temporary: false,
             created_at: "2026-12-24T00:00:00Z".to_string(),
+            my_permissions: None,
         };
         let caps = ChannelCapabilities {
             e2ee_enabled: true,

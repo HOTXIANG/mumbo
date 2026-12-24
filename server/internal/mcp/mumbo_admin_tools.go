@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/HOTXIANG/mumbo/server/internal/acl"
 	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
@@ -1661,6 +1662,164 @@ func registerOpsTools(
 		},
 	}, func(_ context.Context, _ json.RawMessage) (CallToolResult, error) {
 		return ToolJSONResult(srv.Diagnostics())
+	})
+
+	// Channel ACL inspection and atomic replacement (admin-gated).
+	srv.RegisterTool(Tool{
+		Name:        "get_channel_acl",
+		Description: "Inspect a channel's explicit ACL rules, inherited ancestor rules, and evaluated effective permission summary.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"channel_id"},
+			"properties": map[string]any{
+				"channel_id": map[string]any{"type": "string", "minLength": 1},
+				"identity":   map[string]any{"type": "string", "maxLength": maxIdentityLength},
+			},
+		},
+	}, func(ctx context.Context, args json.RawMessage) (CallToolResult, error) {
+		var in struct {
+			ChannelID string `json:"channel_id"`
+			Identity  string `json:"identity"`
+		}
+		if err := decodeToolArgs(args, &in); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		channelID := strings.TrimSpace(in.ChannelID)
+		path, err := store.Ancestors(channelID)
+		if err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		deps := srv.dependencies()
+		allACLs := map[string]acl.ChannelACL{}
+		if deps.ACL != nil {
+			loaded, err := deps.ACL.List(ctx)
+			if err != nil {
+				return ToolErrorResult("failed to load channel ACLs"), nil
+			}
+			allACLs = loaded
+		}
+		current := acl.DefaultChannelACL(channelID)
+		if stored, ok := allACLs[channelID]; ok {
+			current = stored
+		}
+		if current.Rules == nil {
+			current.Rules = []acl.Rule{}
+		}
+		inherited := acl.CollectInheritedRules(path, allACLs)
+		subject := acl.Subject{Identity: strings.TrimSpace(in.Identity)}
+		if subject.Identity == "" {
+			subject.IsAdmin = true
+		}
+		summary := acl.Evaluate(path, allACLs, subject)
+		return ToolJSONResult(map[string]any{
+			"channel_id":         channelID,
+			"inherit_parent_acl": current.InheritParentACL,
+			"rules":              current.Rules,
+			"inherited_rules":    inherited,
+			"version":            current.Version,
+			"updated_at":         current.UpdatedAt,
+			"effective_summary":  summary,
+		})
+	})
+
+	srv.RegisterTool(Tool{
+		Name:        "set_channel_acl",
+		Description: "Atomically replace a channel's ACL rules with strict permission validation and redacted audit logging.",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"required":             []string{"channel_id", "rules"},
+			"properties": map[string]any{
+				"channel_id":         map[string]any{"type": "string", "minLength": 1},
+				"inherit_parent_acl": map[string]any{"type": "boolean"},
+				"version":            map[string]any{"type": "integer", "minimum": 0},
+				"rules": map[string]any{
+					"type": "array",
+					"items": map[string]any{
+						"type":                 "object",
+						"additionalProperties": false,
+						"required":             []string{"target_type"},
+						"properties": map[string]any{
+							"id":                  map[string]any{"type": "string"},
+							"target_type":         map[string]any{"type": "string", "enum": []string{"everyone", "role", "identity"}},
+							"target":              map[string]any{"type": "string"},
+							"inherit_to_children": map[string]any{"type": "boolean"},
+							"allow":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"deny":                map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						},
+					},
+				},
+			},
+		},
+	}, func(ctx context.Context, args json.RawMessage) (CallToolResult, error) {
+		var in struct {
+			ChannelID        string     `json:"channel_id"`
+			InheritParentACL *bool      `json:"inherit_parent_acl"`
+			Version          int64      `json:"version"`
+			Rules            []acl.Rule `json:"rules"`
+		}
+		if err := decodeToolArgs(args, &in); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		channelID := strings.TrimSpace(in.ChannelID)
+		if _, err := store.Get(channelID); err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		deps := srv.dependencies()
+		if deps.ACL == nil {
+			return ToolErrorResult("channel acl store is not configured"), nil
+		}
+		inheritParent := true
+		if in.InheritParentACL != nil {
+			inheritParent = *in.InheritParentACL
+		}
+		saved, err := deps.ACL.Put(ctx, acl.PutInput{
+			ChannelID:        channelID,
+			InheritParentACL: inheritParent,
+			Rules:            in.Rules,
+			ExpectedVersion:  in.Version,
+		})
+		if err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		affectedIDs, err := store.DescendantIDs(channelID)
+		if err != nil {
+			affectedIDs = []string{channelID}
+		}
+		eventLog.Record("channel_acl_updated", channelID, map[string]any{
+			"channel_id":         channelID,
+			"inherit_parent_acl": saved.InheritParentACL,
+			"rule_count":         len(saved.Rules),
+			"version":            saved.Version,
+			"affected_channels":  len(affectedIDs),
+			"source":             "mcp",
+		})
+		recordMCPAudit(ctx, deps.Audit, "channel_acl_updated", channelID, "", "success", map[string]any{
+			"inherit_parent_acl": saved.InheritParentACL,
+			"rule_count":         len(saved.Rules),
+			"version":            saved.Version,
+			"affected_channels":  len(affectedIDs),
+			"source":             "mcp",
+		})
+		path, err := store.Ancestors(channelID)
+		if err != nil {
+			return ToolErrorResult(err.Error()), nil
+		}
+		allACLs, _ := deps.ACL.List(ctx)
+		if saved.Rules == nil {
+			saved.Rules = []acl.Rule{}
+		}
+		return ToolJSONResult(map[string]any{
+			"channel_id":           saved.ChannelID,
+			"inherit_parent_acl":   saved.InheritParentACL,
+			"rules":                saved.Rules,
+			"inherited_rules":      acl.CollectInheritedRules(path, allACLs),
+			"version":              saved.Version,
+			"updated_at":           saved.UpdatedAt,
+			"effective_summary":    acl.Evaluate(path, allACLs, acl.Subject{IsAdmin: true}),
+			"affected_channel_ids": affectedIDs,
+		})
 	})
 }
 

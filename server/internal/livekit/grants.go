@@ -99,12 +99,23 @@ func IsValidPublishSource(s string) bool {
 // "microphone" is permitted; "screen_share" and "screen_share_audio" require
 // allowScreenShare, and "camera" requires allowVideo.
 func PublishSourcesForChannel(allowScreenShare, allowVideo bool) []string {
+	return PublishSourcesForPermissions(true, allowScreenShare, allowScreenShare, allowVideo)
+}
+
+// PublishSourcesForPermissions maps effective per-source ACL flags to LiveKit
+// VideoGrant.canPublishSources strings in deterministic order.
+func PublishSourcesForPermissions(speak, screenShare, screenShareAudio, camera bool) []string {
 	sources := make([]string, 0, 4)
-	sources = append(sources, "microphone")
-	if allowScreenShare {
-		sources = append(sources, "screen_share", "screen_share_audio")
+	if speak {
+		sources = append(sources, "microphone")
 	}
-	if allowVideo {
+	if screenShare {
+		sources = append(sources, "screen_share")
+	}
+	if screenShareAudio {
+		sources = append(sources, "screen_share_audio")
+	}
+	if camera {
 		sources = append(sources, "camera")
 	}
 	return sources

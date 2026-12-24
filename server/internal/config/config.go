@@ -31,6 +31,10 @@ const (
 	DefaultDataPath = "./data/channels.json"
 	// DefaultPolicyPath keeps policy storage in memory by default when empty.
 	DefaultPolicyPath = ""
+	// DefaultACLPath keeps channel ACL storage in memory when both MUMBO_ACL_PATH
+	// and MUMBO_DATA_PATH are empty. When MUMBO_DATA_PATH is set and MUMBO_ACL_PATH
+	// is empty, ACLs persist alongside channels as acls.json.
+	DefaultACLPath = ""
 	// DefaultAuditPath keeps audit logs in memory by default (empty path).
 	DefaultAuditPath = ""
 	// DefaultLiveKitRPCTimeout is the default HTTP timeout per LiveKit Twirp RPC call.
@@ -109,6 +113,7 @@ type Config struct {
 	LiveKitTokenRevocationTTL     time.Duration
 	DataPath                      string
 	PolicyPath                    string
+	ACLPath                       string
 	AuditPath                     string
 	ServerName                    string
 	ServerVersion                 string
@@ -211,6 +216,13 @@ func LoadFromEnv() (Config, error) {
 		sources["MUMBO_POLICY_PATH"] = "env"
 	}
 
+	aclPath := DefaultACLPath
+	sources["MUMBO_ACL_PATH"] = "default"
+	if raw, ok := os.LookupEnv("MUMBO_ACL_PATH"); ok {
+		aclPath = strings.TrimSpace(raw)
+		sources["MUMBO_ACL_PATH"] = "env"
+	}
+
 	auditPath := DefaultAuditPath
 	sources["MUMBO_AUDIT_PATH"] = "default"
 	if raw, ok := os.LookupEnv("MUMBO_AUDIT_PATH"); ok {
@@ -245,6 +257,7 @@ func LoadFromEnv() (Config, error) {
 		LiveKitTokenRevocationTTL:     DefaultLiveKitTokenRevocationTTL,
 		DataPath:                      dataPath,
 		PolicyPath:                    policyPath,
+		ACLPath:                       aclPath,
 		AuditPath:                     auditPath,
 		ServerName:                    getStr("MUMBO_SERVER_NAME", DefaultServerName),
 		ServerVersion:                 getStr("MUMBO_SERVER_VERSION", DefaultServerVersion),

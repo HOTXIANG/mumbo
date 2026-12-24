@@ -59,6 +59,7 @@ var allowedRouteTemplates = map[string]struct{}{
 	"/api/v1/admin/webhooks/diagnostics":              {},
 	"/api/v1/admin/mcp/diagnostics":                   {},
 	"/api/v1/admin/channels/{id}":                     {},
+	"/api/v1/admin/channels/{id}/acl":                 {},
 	"/api/v1/admin/channels/{id}/token":               {},
 	"/api/v1/admin/channels/{id}/agents":              {},
 	"/api/v1/admin/channels/{id}/agents/{dispatchId}": {},
@@ -94,6 +95,7 @@ var allowedModerationActions = map[string]struct{}{
 	"update_metadata":      {},
 	"update_subscriptions": {},
 	"update_channel":       {},
+	"update_channel_acl":   {},
 	"delete_room":          {},
 }
 
