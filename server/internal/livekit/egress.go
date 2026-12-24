@@ -93,12 +93,10 @@ func (m *TwirpRoomManager) StartRoomCompositeEgress(ctx context.Context, req Sta
 	}
 
 	rpcReq := &lkproto.RoomCompositeEgressRequest{
-		RoomName:  roomName,
-		Layout:    strings.TrimSpace(req.Layout),
-		AudioOnly: req.AudioOnly,
-		Output: &lkproto.RoomCompositeEgressRequest_File{
-			File: fileOutput,
-		},
+		RoomName:    roomName,
+		Layout:      strings.TrimSpace(req.Layout),
+		AudioOnly:   req.AudioOnly,
+		FileOutputs: []*lkproto.EncodedFileOutput{fileOutput},
 	}
 
 	grant := &auth.VideoGrant{RoomRecord: true}

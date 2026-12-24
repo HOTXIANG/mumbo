@@ -78,9 +78,9 @@ func TestTwirpEgressLifecycleAndRetry(t *testing.T) {
 			if req.GetRoomName() != "mumbo-room-1" || !req.GetAudioOnly() {
 				t.Fatalf("unexpected start request: %+v", &req)
 			}
-			fileOut := req.GetFile()
-			if fileOut == nil || fileOut.GetFileType() != lkproto.EncodedFileType_MP4 || fileOut.GetS3().GetBucket() != "recordings" {
-				t.Fatalf("unexpected file output: %+v", fileOut)
+			fileOutputs := req.GetFileOutputs()
+			if len(fileOutputs) != 1 || fileOutputs[0].GetFileType() != lkproto.EncodedFileType_MP4 || fileOutputs[0].GetS3().GetBucket() != "recordings" {
+				t.Fatalf("unexpected file outputs: %+v", fileOutputs)
 			}
 			writeProtoResponse(t, w, &lkproto.EgressInfo{
 				EgressId:  "EG_123",
