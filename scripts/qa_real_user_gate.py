@@ -27,6 +27,7 @@ import os
 import pathlib
 import re
 import signal
+import struct
 import subprocess
 import sys
 import tarfile
@@ -538,39 +539,198 @@ def gate_remote_audio_playback(
 
 
 def _glibc_tuple(ver: str) -> tuple[int, ...]:
-    nums = ver.removeprefix("GLIBC_").split(".")
-    return tuple(int(n) for n in nums)
+    nums = [int(n) for n in ver.removeprefix("GLIBC_").split(".")]
+    while len(nums) > 2 and nums[-1] == 0:
+        nums.pop()
+    return tuple(nums)
 
 
-def evaluate_glibc_version(max_ver: str | None, max_file: str | None) -> GateResult:
-    if max_ver is None:
+_SHARED_LIB_MAX_GLIBC = (2, 35)
+_GUI_WEAK_MAX_GLIBC = (2, 39)
+_STB_WEAK = 2
+_VER_FLG_WEAK = 0x2
+
+
+def evaluate_glibc_version(
+    max_ver: str | None,
+    max_file: str | None,
+    *,
+    weak_max_ver: str | None = None,
+    weak_max_file: str | None = None,
+    max_weak_allowed: tuple[int, ...] = _GUI_WEAK_MAX_GLIBC,
+) -> GateResult:
+    if max_ver is None and weak_max_ver is None:
         return GateResult("Linux Runtime Compat", "Tier B", "SKIP", "no GLIBC symbols detected")
-    if _glibc_tuple(max_ver) > (2, 39):
+    if max_ver is not None and _glibc_tuple(max_ver) > (2, 39):
         return GateResult(
             "Linux Runtime Compat",
             "Tier B",
             "FAIL",
             f"{max_file} requires {max_ver} (> Ubuntu 24.04 glibc 2.39 and Ubuntu 22.04 glibc 2.35)",
         )
-    if _glibc_tuple(max_ver) > (2, 35):
+    if max_ver is not None and _glibc_tuple(max_ver) > _SHARED_LIB_MAX_GLIBC:
         return GateResult(
             "Linux Runtime Compat",
             "Tier B",
             "FAIL",
             f"{max_file} requires {max_ver} (> Ubuntu 22.04 glibc 2.35)",
         )
-    return GateResult("Linux Runtime Compat", "Tier B", "PASS", f"max required glibc is {max_ver} ({max_file})")
+    if weak_max_ver is not None and _glibc_tuple(weak_max_ver) > max_weak_allowed:
+        cap = ".".join(str(p) for p in max_weak_allowed)
+        return GateResult(
+            "Linux Runtime Compat",
+            "Tier B",
+            "FAIL",
+            f"{weak_max_file} has weak ref {weak_max_ver} (> allowed weak glibc {cap})",
+        )
+    detail = f"max required glibc is {max_ver} ({max_file})"
+    if weak_max_ver is not None and _glibc_tuple(weak_max_ver) > _SHARED_LIB_MAX_GLIBC:
+        detail += f"; weak optional ref {weak_max_ver} ({weak_max_file})"
+    return GateResult("Linux Runtime Compat", "Tier B", "PASS", detail)
 
 
-def extract_glibc_versions_with_tools(path: pathlib.Path) -> list[str] | None:
-    for cmd in (["readelf", "-V", str(path)], ["objdump", "-T", str(path)]):
+def _cstr(buf: bytes, off: int) -> str:
+    end = buf.index(b"\x00", off)
+    return buf[off:end].decode("utf-8", errors="replace")
+
+
+def extract_glibc_symbol_versions_from_elf_bytes(data: bytes) -> tuple[list[str], list[str]] | None:
+    """Parse ELF64 little-endian .gnu.version_r + .dynsym/.gnu.version into (required, weak)."""
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return None
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+    if e_shoff == 0 or e_shnum == 0 or e_shentsize < 64 or e_shstrndx >= e_shnum:
+        return None
+    if e_shoff + e_shnum * e_shentsize > len(data):
+        return None
+
+    def shdr(i: int) -> tuple[int, ...]:
+        return struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * e_shentsize)
+
+    shstr = shdr(e_shstrndx)
+    shstr_data = data[shstr[4]:shstr[4] + shstr[5]]
+    secs: dict[str, tuple[int, ...]] = {}
+    for i in range(e_shnum):
+        s = shdr(i)
+        secs[_cstr(shstr_data, s[0])] = s
+
+    if ".dynstr" not in secs or ".gnu.version_r" not in secs:
+        return None
+
+    dynstr_s = secs[".dynstr"]
+    dynstr = data[dynstr_s[4]:dynstr_s[4] + dynstr_s[5]]
+    verneed_s = secs[".gnu.version_r"]
+    ver_info: dict[int, tuple[str, int]] = {}
+    pos = verneed_s[4]
+    verneed_end = verneed_s[4] + verneed_s[5]
+    for _ in range(verneed_s[7]):
+        if pos + 16 > verneed_end:
+            return None
+        _, vn_cnt, _, vn_aux, vn_next = struct.unpack_from("<HHIII", data, pos)
+        apos = pos + vn_aux
+        for _ in range(vn_cnt):
+            if apos + 16 > verneed_end:
+                return None
+            _, vna_flags, vna_other, vna_name, vna_next = struct.unpack_from("<IHHII", data, apos)
+            vname = _cstr(dynstr, vna_name)
+            if vname.startswith("GLIBC_"):
+                ver_info[vna_other] = (vname, vna_flags)
+            if vna_next == 0:
+                break
+            apos += vna_next
+        if vn_next == 0:
+            break
+        pos += vn_next
+
+    required: set[str] = {v for v, f in ver_info.values() if not (f & _VER_FLG_WEAK)}
+    weak: set[str] = {v for v, f in ver_info.values() if (f & _VER_FLG_WEAK)}
+
+    if ".dynsym" in secs and ".gnu.version" in secs:
+        dynsym_s = secs[".dynsym"]
+        ver_s = secs[".gnu.version"]
+        dynsym_data = data[dynsym_s[4]:dynsym_s[4] + dynsym_s[5]]
+        ver_data = data[ver_s[4]:ver_s[4] + ver_s[5]]
+        entsize = dynsym_s[9] or 24
+        count = min(len(dynsym_data) // entsize, len(ver_data) // 2)
+        for i in range(count):
+            _, st_info, _, st_shndx, _, _ = struct.unpack_from("<IBBHQQ", dynsym_data, i * entsize)
+            vidx = struct.unpack_from("<H", ver_data, i * 2)[0] & 0x7FFF
+            if st_shndx == 0 and vidx in ver_info:
+                vname, _ = ver_info[vidx]
+                if (st_info >> 4) != _STB_WEAK:
+                    required.add(vname)
+                    weak.discard(vname)
+
+    return sorted(required, key=_glibc_tuple), sorted(weak, key=_glibc_tuple)
+
+
+def parse_objdump_glibc_versions(stdout: str) -> tuple[list[str], list[str]]:
+    """Split objdump -T output into (required, weak) GLIBC versions."""
+    required: set[str] = set()
+    weak: set[str] = set()
+    line_re = re.compile(r"^[0-9a-fA-F]+\s(.{7})\s+.*?\((GLIBC_\d+\.\d+(?:\.\d+)?)\)\s+\S+")
+    for line in stdout.splitlines():
+        m = line_re.match(line)
+        if not m:
+            continue
+        flags, ver = m.group(1), m.group(2)
+        if "w" in flags:
+            weak.add(ver)
+        else:
+            required.add(ver)
+    # Any version referenced by at least one non-weak symbol is required.
+    weak -= required
+    return sorted(required, key=_glibc_tuple), sorted(weak, key=_glibc_tuple)
+
+
+def parse_readelf_glibc_versions(stdout: str) -> tuple[list[str], list[str]]:
+    """Split readelf -V output into (required, weak) GLIBC versions."""
+    required: set[str] = set()
+    weak: set[str] = set()
+    ver_re = re.compile(r"Name:\s+(GLIBC_\d+\.\d+(?:\.\d+)?)\s+Flags:\s+(\S+)")
+    for m in ver_re.finditer(stdout):
+        ver, flags = m.group(1), m.group(2)
+        if "WEAK" in flags:
+            weak.add(ver)
+        else:
+            required.add(ver)
+    weak -= required
+    return sorted(required, key=_glibc_tuple), sorted(weak, key=_glibc_tuple)
+
+
+def extract_glibc_symbol_versions(path: pathlib.Path) -> tuple[list[str], list[str]]:
+    """Return (required_versions, weak_versions) for an ELF binary."""
+    parsed = extract_glibc_symbol_versions_from_elf_bytes(path.read_bytes())
+    if parsed is not None:
+        return parsed
+    for cmd, parser in (
+        (["readelf", "-V", str(path)], parse_readelf_glibc_versions),
+        (["objdump", "-T", str(path)], parse_objdump_glibc_versions),
+    ):
         try:
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
         except FileNotFoundError:
             continue
         if res.returncode == 0 and res.stdout:
-            vers = sorted(set(re.findall(r"GLIBC_\d+\.\d+(?:\.\d+)?", res.stdout)), key=_glibc_tuple)
-            return vers
+            req, weak = parser(res.stdout)
+            if req or weak:
+                return req, weak
+    return extract_glibc_versions_pure_python(path), []
+
+
+def extract_glibc_versions_with_tools(path: pathlib.Path) -> list[str] | None:
+    for cmd, parser in (
+        (["readelf", "-V", str(path)], parse_readelf_glibc_versions),
+        (["objdump", "-T", str(path)], parse_objdump_glibc_versions),
+    ):
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+        except FileNotFoundError:
+            continue
+        if res.returncode == 0 and res.stdout:
+            req, _weak = parser(res.stdout)
+            return req
     return None
 
 
@@ -589,8 +749,10 @@ def gate_linux_runtime_compat(tarball_path: str | None, skip_release_binaries: b
     if not tb.exists():
         return GateResult("Linux Runtime Compat", "Tier B", "FAIL", f"tarball missing: {tb}")
 
-    max_ver = None
-    max_file = None
+    max_req_ver = None
+    max_req_file = None
+    max_weak_ver = None
+    max_weak_file = None
     with tempfile.TemporaryDirectory(prefix="mumbo-gate-linux-") as tmpdir:
         with tarfile.open(tb, "r:*") as tf:
             targets = [
@@ -600,21 +762,39 @@ def gate_linux_runtime_compat(tarball_path: str | None, skip_release_binaries: b
             if not targets:
                 return GateResult("Linux Runtime Compat", "Tier B", "FAIL", "no Linux binary or .so found in tarball")
             for m in targets:
-                out_path = pathlib.Path(tmpdir) / os.path.basename(m.name)
+                fname = os.path.basename(m.name)
+                out_path = pathlib.Path(tmpdir) / fname
                 src = tf.extractfile(m)
                 if src is None:
                     continue
                 out_path.write_bytes(src.read())
-                vers = extract_glibc_versions_with_tools(out_path)
-                if vers is None:
-                    vers = extract_glibc_versions_pure_python(out_path)
-                if vers:
-                    top = vers[-1]
-                    if max_ver is None or _glibc_tuple(top) > _glibc_tuple(max_ver):
-                        max_ver = top
-                        max_file = os.path.basename(m.name)
+                req_vers, weak_vers = extract_glibc_symbol_versions(out_path)
+                file_req_max = req_vers[-1] if req_vers else None
+                file_weak_max = weak_vers[-1] if weak_vers else None
+                # Shared libraries must remain strictly <= GLIBC_2.35 (even weak refs).
+                weak_cap = _GUI_WEAK_MAX_GLIBC if fname == "mumbo-linux" else _SHARED_LIB_MAX_GLIBC
+                per_file = evaluate_glibc_version(
+                    file_req_max,
+                    fname,
+                    weak_max_ver=file_weak_max,
+                    weak_max_file=fname,
+                    max_weak_allowed=weak_cap,
+                )
+                if per_file.status == "FAIL":
+                    return per_file
+                if file_req_max and (max_req_ver is None or _glibc_tuple(file_req_max) > _glibc_tuple(max_req_ver)):
+                    max_req_ver = file_req_max
+                    max_req_file = fname
+                if file_weak_max and (max_weak_ver is None or _glibc_tuple(file_weak_max) > _glibc_tuple(max_weak_ver)):
+                    max_weak_ver = file_weak_max
+                    max_weak_file = fname
 
-    return evaluate_glibc_version(max_ver, max_file)
+    return evaluate_glibc_version(
+        max_req_ver,
+        max_req_file,
+        weak_max_ver=max_weak_ver,
+        weak_max_file=max_weak_file,
+    )
 
 
 def compute_verdict(results: list[GateResult]) -> tuple[bool, str]:
