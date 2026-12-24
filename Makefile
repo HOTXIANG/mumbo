@@ -1,4 +1,4 @@
-.PHONY: dev-livekit dev-server dev-mcp-stdio dev-desktop-mcp dev-apple-mcp test-server test-apple test-core test-all lint
+.PHONY: dev-livekit dev-server dev-mcp-stdio dev-desktop-mcp dev-apple-mcp test-server test-apple test-core test-governance test-all lint
 
 LIVEKIT_SRC_DIR ?= /Users/hotxiang/Coding/livekit
 MUMBO_LISTEN_ADDR ?= :8080
@@ -39,10 +39,13 @@ test-apple:
 test-core:
 	cd core && cargo fmt --check && cargo clippy -- -D warnings && cargo test
 
-test-all: test-server test-apple test-core
+test-governance:
+	python3 -m unittest discover -s scripts -p 'test_*.py' -v
+	for f in scripts/*.sh; do test -x "$$f" && bash -n "$$f"; done
 
-lint:
+test-all: test-server test-apple test-core test-governance
+
+lint: test-governance
 	cd server && golangci-lint run
 	cd core && cargo fmt --check && cargo clippy -- -D warnings
-	bash -n scripts/dev-livekit.sh
-	ruby -ryaml -e 'Dir[".github/**/*.yml","deploy/*.yml","protocol/*.yaml"].each { |f| YAML.load_file(f) }; puts "YAML validation OK"'
+	ruby -ryaml -e 'Dir[".github/**/*.yml",".github/**/*.yaml","deploy/*.yml","protocol/*.yaml"].each { |f| YAML.load_file(f) }; puts "YAML validation OK"'
