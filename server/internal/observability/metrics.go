@@ -37,6 +37,8 @@ var allowedRouteTemplates = map[string]struct{}{
 	"/api/v1/direct-messages/{identity}":    {},
 	"/api/v1/loopback/session":              {},
 	"/api/v1/loopback/session/{session_id}": {},
+	"/api/v1/users/{id}/profile":            {},
+	"/api/v1/users/{id}/avatar":             {},
 	"/api/v1/presence":                      {},
 	"/api/v1/events":                        {},
 	"/api/v1/webhooks/livekit":              {},
@@ -73,6 +75,7 @@ var allowedRouteTemplates = map[string]struct{}{
 	"/api/v1/admin/egress/{egressID}/stop":            {},
 	"/api/v1/admin/ingress":                           {},
 	"/api/v1/admin/ingress/{ingressID}":               {},
+	"/api/v1/admin/users/{id}/bio":                    {},
 }
 
 var allowedWebhookEvents = map[string]struct{}{

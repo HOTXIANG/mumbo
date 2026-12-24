@@ -28,6 +28,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/observability"
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
+	"github.com/HOTXIANG/mumbo/server/internal/profile"
 )
 
 func main() {
@@ -102,6 +103,40 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	} else {
 		messageStore = message.NewMemoryStore()
 		logger.Info("message persistence disabled; using in-memory store")
+	}
+
+	var profileStore profile.ProfileStore
+	profilePath := strings.TrimSpace(cfg.ProfilePath)
+	if profilePath == "" && cfg.DataPath != "" {
+		profilePath = filepath.Join(filepath.Dir(cfg.DataPath), "profiles.json")
+	}
+	if profilePath != "" {
+		jsonProfiles, err := profile.NewJSONFileProfileStore(profilePath)
+		if err != nil {
+			return err
+		}
+		profileStore = jsonProfiles
+		logger.Info("profile persistence enabled", "profile_path", profilePath)
+	} else {
+		profileStore = profile.NewMemoryProfileStore()
+		logger.Info("profile persistence disabled; using in-memory store")
+	}
+
+	var avatarStorage profile.AvatarStorage
+	avatarDir := strings.TrimSpace(cfg.AvatarDir)
+	if avatarDir == "" && cfg.DataPath != "" {
+		avatarDir = filepath.Join(filepath.Dir(cfg.DataPath), "avatars")
+	}
+	if avatarDir != "" {
+		fileAvatars, err := profile.NewFileAvatarStorage(avatarDir, cfg.AvatarMaxBytes)
+		if err != nil {
+			return err
+		}
+		avatarStorage = fileAvatars
+		logger.Info("avatar file storage enabled", "avatar_dir", avatarDir, "max_bytes", cfg.AvatarMaxBytes)
+	} else {
+		avatarStorage = profile.NewMemoryAvatarStorage(cfg.AvatarMaxBytes)
+		logger.Info("avatar file storage disabled; using in-memory storage", "max_bytes", cfg.AvatarMaxBytes)
 	}
 
 	var policyStore policy.Store
@@ -291,6 +326,8 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	opts := []api.Option{
 		api.WithChannelStore(store),
 		api.WithMessageStore(messageStore),
+		api.WithProfileStore(profileStore),
+		api.WithAvatarStorage(avatarStorage),
 		api.WithTokenMinter(minter),
 		api.WithRoomManager(roomManager),
 		api.WithAgentDispatcher(roomManager),

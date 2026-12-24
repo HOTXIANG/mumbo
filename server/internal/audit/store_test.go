@@ -174,3 +174,29 @@ func TestMemoryStoreBoundedAndRedacted(t *testing.T) {
 		t.Fatalf("expected redacted metadata in memory store: %+v", page.Entries)
 	}
 }
+
+func TestRecordAdminBioResetRedaction(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	entry, err := RecordAdminBioReset(ctx, store, AdminBioResetRecord{
+		Actor:            "mod-1",
+		Role:             "moderator",
+		TargetUserID:     "user-42",
+		Reason:           "cleanup Bearer tok-secret-123",
+		ClientIP:         "198.51.100.7",
+		HadBio:           true,
+		PreviousBioBytes: 58,
+	})
+	if err != nil {
+		t.Fatalf("RecordAdminBioReset: %v", err)
+	}
+	if entry.Action != ActionAdminUserBioReset || entry.Target != "user-42" || entry.Actor != "mod-1" {
+		t.Fatalf("unexpected entry: %+v", entry)
+	}
+	if strings.Contains(entry.Reason, "tok-secret-123") || !strings.Contains(entry.Reason, events.RedactedValue) {
+		t.Fatalf("expected bearer token in reason to be redacted, got %q", entry.Reason)
+	}
+	if entry.Metadata["bio_redacted"] != true || entry.Metadata["had_bio"] != true {
+		t.Fatalf("unexpected metadata: %+v", entry.Metadata)
+	}
+}

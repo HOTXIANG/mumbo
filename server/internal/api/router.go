@@ -24,6 +24,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/observability"
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
+	"github.com/HOTXIANG/mumbo/server/internal/profile"
 )
 
 const (
@@ -38,6 +39,8 @@ type Server struct {
 	cfg                     config.Config
 	channels                *channel.Store
 	messages                message.MessageStore
+	profiles                profile.ProfileStore
+	avatars                 profile.AvatarStorage
 	minter                  livekit.TokenMinter
 	webhooks                livekit.WebhookVerifier
 	rooms                   livekit.RoomManager
@@ -303,6 +306,12 @@ func NewHandlerWithOptions(
 	if s.messages == nil {
 		s.messages = message.NewMemoryStore()
 	}
+	if s.profiles == nil {
+		s.profiles = profile.NewMemoryProfileStore()
+	}
+	if s.avatars == nil {
+		s.avatars = profile.NewMemoryAvatarStorage(s.effectiveAvatarMaxBytes())
+	}
 	if s.acl == nil {
 		s.acl = acl.NewMemoryStore()
 	}
@@ -368,6 +377,11 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("POST /api/v1/direct-messages/{identity}", s.rateLimitMiddleware("direct_message_send", s.messageLimiter, s.handleCreateDirectMessage))
 	mux.HandleFunc("POST /api/v1/loopback/session", s.rateLimitMiddleware("loopback_session", s.loopbackLimiter, s.handleCreateLoopbackSession))
 	mux.HandleFunc("DELETE /api/v1/loopback/session/{session_id}", s.handleDeleteLoopbackSession)
+	mux.HandleFunc("GET /api/v1/users/{id}/profile", s.handleGetUserProfile)
+	mux.HandleFunc("PATCH /api/v1/users/{id}/profile", s.handlePatchUserProfile)
+	mux.HandleFunc("GET /api/v1/users/{id}/avatar", s.handleGetUserAvatar)
+	mux.HandleFunc("PUT /api/v1/users/{id}/avatar", s.handlePutUserAvatar)
+	mux.HandleFunc("DELETE /api/v1/users/{id}/avatar", s.handleDeleteUserAvatar)
 	mux.HandleFunc("GET /api/v1/presence", s.handleListPresence)
 	mux.HandleFunc("GET /api/v1/events", s.handleEventsStream)
 	mux.HandleFunc("POST /api/v1/webhooks/livekit", s.handleLiveKitWebhook)

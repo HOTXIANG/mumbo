@@ -39,6 +39,14 @@ const (
 	DefaultAuditPath = ""
 	// DefaultMessagePath keeps message storage derived from DataPath (or memory when DataPath is empty).
 	DefaultMessagePath = ""
+	// DefaultProfilePath keeps user profile storage derived from DataPath (or memory when DataPath is empty).
+	DefaultProfilePath = ""
+	// DefaultAvatarDir keeps avatar object storage derived from DataPath (or memory when DataPath is empty).
+	DefaultAvatarDir = ""
+	// DefaultAvatarMaxBytes is the default maximum avatar upload size (2 MiB).
+	DefaultAvatarMaxBytes int64 = 2 << 20
+	// MaxAllowedAvatarMaxBytes is the upper bound for MUMBO_AVATAR_MAX_BYTES (10 MiB).
+	MaxAllowedAvatarMaxBytes int64 = 10 << 20
 	// DefaultMessageRateLimitPerMin is the default per-IP rate limit for sending messages.
 	DefaultMessageRateLimitPerMin = 60
 	// DefaultTreeBroadcastRateLimitPerMin is the default per-IP rate limit for tree broadcasts.
@@ -128,6 +136,9 @@ type Config struct {
 	ACLPath                       string
 	AuditPath                     string
 	MessagePath                   string
+	ProfilePath                   string
+	AvatarDir                     string
+	AvatarMaxBytes                int64
 	ServerName                    string
 	ServerVersion                 string
 	ProtocolVersion               string
@@ -254,6 +265,20 @@ func LoadFromEnv() (Config, error) {
 		sources["MUMBO_MESSAGE_PATH"] = "env"
 	}
 
+	profilePath := DefaultProfilePath
+	sources["MUMBO_PROFILE_PATH"] = "default"
+	if raw, ok := os.LookupEnv("MUMBO_PROFILE_PATH"); ok {
+		profilePath = strings.TrimSpace(raw)
+		sources["MUMBO_PROFILE_PATH"] = "env"
+	}
+
+	avatarDir := DefaultAvatarDir
+	sources["MUMBO_AVATAR_DIR"] = "default"
+	if raw, ok := os.LookupEnv("MUMBO_AVATAR_DIR"); ok {
+		avatarDir = strings.TrimSpace(raw)
+		sources["MUMBO_AVATAR_DIR"] = "env"
+	}
+
 	adminListenAddr := DefaultAdminListenAddr
 	sources["MUMBO_ADMIN_LISTEN_ADDR"] = "default"
 	if raw, ok := os.LookupEnv("MUMBO_ADMIN_LISTEN_ADDR"); ok {
@@ -284,6 +309,9 @@ func LoadFromEnv() (Config, error) {
 		ACLPath:                       aclPath,
 		AuditPath:                     auditPath,
 		MessagePath:                   messagePath,
+		ProfilePath:                   profilePath,
+		AvatarDir:                     avatarDir,
+		AvatarMaxBytes:                DefaultAvatarMaxBytes,
 		ServerName:                    getStr("MUMBO_SERVER_NAME", DefaultServerName),
 		ServerVersion:                 getStr("MUMBO_SERVER_VERSION", DefaultServerVersion),
 		ProtocolVersion:               DefaultProtocolVersion,
@@ -319,6 +347,19 @@ func LoadFromEnv() (Config, error) {
 	}
 	sources["MUMBO_TEMP_CHANNEL_GRACE_PERIOD"] = "default"
 	sources["MUMBO_IDENTITY_CONFLICT_POLICY"] = "default"
+	sources["MUMBO_AVATAR_MAX_BYTES"] = "default"
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_AVATAR_MAX_BYTES")); raw != "" {
+		limit, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_AVATAR_MAX_BYTES %q: %w", raw, err)
+		}
+		if limit <= 0 || limit > MaxAllowedAvatarMaxBytes {
+			return Config{}, fmt.Errorf("invalid MUMBO_AVATAR_MAX_BYTES %q: must be between 1 and %d", raw, MaxAllowedAvatarMaxBytes)
+		}
+		cfg.AvatarMaxBytes = limit
+		sources["MUMBO_AVATAR_MAX_BYTES"] = "env"
+	}
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_MCP_ENABLED")); raw != "" {
 		enabled, err := strconv.ParseBool(raw)
@@ -646,6 +687,9 @@ func (c Config) Validate() error {
 	}
 	if c.TempChannelGracePeriod < 0 {
 		return errors.New("MUMBO_TEMP_CHANNEL_GRACE_PERIOD must be non-negative")
+	}
+	if c.AvatarMaxBytes < 0 || c.AvatarMaxBytes > MaxAllowedAvatarMaxBytes {
+		return fmt.Errorf("MUMBO_AVATAR_MAX_BYTES must be between 0 and %d", MaxAllowedAvatarMaxBytes)
 	}
 	if strings.TrimSpace(c.IdentityConflictPolicy) != "" && !IsValidIdentityConflictPolicy(c.IdentityConflictPolicy) {
 		return fmt.Errorf(
