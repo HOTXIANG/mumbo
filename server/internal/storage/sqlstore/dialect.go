@@ -64,20 +64,22 @@ func RedactDSN(dsn string) string {
 		return ""
 	}
 	if strings.Contains(trimmed, "://") {
-		if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" {
-			if u.User != nil {
-				u.User = url.UserPassword("REDACTED", "REDACTED")
-			}
-			q := u.Query()
-			for k := range q {
-				lower := strings.ToLower(k)
-				if strings.Contains(lower, "pass") || strings.Contains(lower, "secret") || strings.Contains(lower, "token") {
-					q.Set(k, "REDACTED")
-				}
-			}
-			u.RawQuery = q.Encode()
-			return u.String()
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Scheme == "" {
+			return "<redacted-dsn>"
 		}
+		if u.User != nil {
+			u.User = url.UserPassword("REDACTED", "REDACTED")
+		}
+		q := u.Query()
+		for k := range q {
+			lower := strings.ToLower(k)
+			if strings.Contains(lower, "pass") || strings.Contains(lower, "secret") || strings.Contains(lower, "token") {
+				q.Set(k, "REDACTED")
+			}
+		}
+		u.RawQuery = q.Encode()
+		return u.String()
 	}
 	return kvSecretPattern.ReplaceAllString(trimmed, "$1=REDACTED")
 }

@@ -518,4 +518,9 @@ func TestDialectRebindAndRedactDSN(t *testing.T) {
 	if strings.Contains(redactedKV, "mysecret") {
 		t.Fatalf("RedactDSN leaked KV secret: %q", redactedKV)
 	}
+
+	redactedMalformed := sqlstore.RedactDSN("postgres://admin:supersecret@db.internal:badport%/mumbo")
+	if strings.Contains(redactedMalformed, "supersecret") || redactedMalformed != "<redacted-dsn>" {
+		t.Fatalf("RedactDSN leaked malformed URL secret: %q", redactedMalformed)
+	}
 }
