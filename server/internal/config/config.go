@@ -51,6 +51,8 @@ const (
 	DefaultMCPPath = "/mcp"
 	// DefaultMCPAllowDebugTools enables synthetic debug MCP tools by default for local dev.
 	DefaultMCPAllowDebugTools = true
+	// DefaultMCPAllowAdminTools enables operator/admin MCP tools by default for local dev.
+	DefaultMCPAllowAdminTools = true
 	// DefaultAdminEnabled keeps operator admin endpoints disabled by default (fail-closed).
 	DefaultAdminEnabled = false
 	// DefaultAdminListenAddr is the default loopback-only HTTP listen address for admin routes.
@@ -98,6 +100,7 @@ type Config struct {
 	MCPPath                       string
 	MCPAuthToken                  string
 	MCPAllowDebugTools            bool
+	MCPAllowAdminTools            bool
 	AdminEnabled                  bool
 	AdminListenAddr               string
 	AdminBootstrapToken           string
@@ -204,6 +207,7 @@ func LoadFromEnv() (Config, error) {
 		MCPPath:                       getStr("MUMBO_MCP_PATH", DefaultMCPPath),
 		MCPAuthToken:                  mcpAuthToken,
 		MCPAllowDebugTools:            DefaultMCPAllowDebugTools,
+		MCPAllowAdminTools:            DefaultMCPAllowAdminTools,
 		AdminEnabled:                  DefaultAdminEnabled,
 		AdminListenAddr:               adminListenAddr,
 		AdminCookieSecure:             DefaultAdminCookieSecure,
@@ -230,6 +234,15 @@ func LoadFromEnv() (Config, error) {
 		}
 		cfg.MCPAllowDebugTools = allow
 		sources["MUMBO_MCP_DEBUG_TOOLS"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_MCP_ADMIN_TOOLS")); raw != "" {
+		allow, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_MCP_ADMIN_TOOLS %q: %w", raw, err)
+		}
+		cfg.MCPAllowAdminTools = allow
+		sources["MUMBO_MCP_ADMIN_TOOLS"] = "env"
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_TOKEN_TTL")); raw != "" {

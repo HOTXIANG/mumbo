@@ -51,6 +51,7 @@ type adminConfigResponse struct {
 	MCPEnabled               adminBoolField    `json:"mcp_enabled"`
 	MCPPath                  adminStringField  `json:"mcp_path"`
 	MCPAllowDebugTools       adminBoolField    `json:"mcp_allow_debug_tools"`
+	MCPAllowAdminTools       adminBoolField    `json:"mcp_allow_admin_tools"`
 	MCPAuthToken             adminSecretField  `json:"mcp_auth_token"`
 	AdminEnabled             adminBoolField    `json:"admin_enabled"`
 	AdminListenAddr          adminStringField  `json:"admin_listen_addr"`
@@ -143,6 +144,10 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, _ *http.Request) {
 		MCPAllowDebugTools: adminBoolField{
 			Value:  cfg.MCPAllowDebugTools,
 			Source: cfg.FieldSource("MUMBO_MCP_DEBUG_TOOLS"),
+		},
+		MCPAllowAdminTools: adminBoolField{
+			Value:  cfg.MCPAllowAdminTools,
+			Source: cfg.FieldSource("MUMBO_MCP_ADMIN_TOOLS"),
 		},
 		MCPAuthToken: adminSecretField{
 			Configured: strings.TrimSpace(cfg.MCPAuthToken) != "",

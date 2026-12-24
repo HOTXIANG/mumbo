@@ -272,10 +272,24 @@ func NewHandlerWithOptions(
 		}
 		if s.mcpServer == nil {
 			s.mcpServer = mcp.NewMumboServer(cfg, channels, minter, s.eventLog, s.mcpPresence)
-			if s.agents != nil {
-				s.mcpServer.SetAgentDispatcher(s.agents)
-			}
 		}
+		var webhookDiagFn func() any
+		if s.webhookDiag != nil {
+			diag := s.webhookDiag
+			webhookDiagFn = func() any { return diag.Snapshot() }
+		}
+		s.mcpServer.SetDependencies(mcp.Dependencies{
+			Rooms:           s.rooms,
+			Egress:          s.egress,
+			Ingress:         s.ingress,
+			Agents:          s.agents,
+			Policy:          s.policy,
+			Audit:           s.auditStore,
+			Health:          s.health,
+			PresenceTracker: s.presence,
+			WebhookDiag:     webhookDiagFn,
+			StartedAt:       s.startedAt,
+		})
 		mcpHTTP := s.mcpServer.HTTPHandler(cfg.MCPAuthToken)
 		mux.Handle("POST "+mcpPath, mcpHTTP)
 		mux.Handle("DELETE "+mcpPath, mcpHTTP)
