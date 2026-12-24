@@ -43,7 +43,7 @@ func (s *Server) registerAdminRBACRoutes(mux *http.ServeMux) {
 	}
 	wrapMutate := func(minRole adminauth.Role, action string, h http.HandlerFunc) http.Handler {
 		limited := s.rateLimitMiddleware(action, s.adminMutationLimiter, h)
-		return adminSecurityHeadersMiddleware(s.admin.RequireRole(minRole, http.HandlerFunc(limited)))
+		return adminSecurityHeadersMiddleware(s.admin.RequireRole(minRole, limited))
 	}
 
 	mux.Handle("GET /api/v1/admin/roles", wrapRead(adminauth.RoleViewer, s.handleAdminListRoles))
