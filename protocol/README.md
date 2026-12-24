@@ -4,7 +4,8 @@ This directory defines the wire contract between the Mumbo Go control plane (`se
 
 ## Files
 
-- [`openapi.yaml`](./openapi.yaml) — OpenAPI 3.1.0 specification for the Mumbo HTTP Control Plane API v1.
+- [`openapi.yaml`](./openapi.yaml) — OpenAPI 3.1.0 specification for the Mumbo HTTP Control Plane API v1 (including `/mcp` Streamable HTTP endpoint).
+- [`mcp.yaml`](./mcp.yaml) — Canonical Model Context Protocol (MCP `2025-03-26`) specification for both `mumbo-server` and the unified client debug bridges.
 
 ## Architecture Split
 

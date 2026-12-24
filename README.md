@@ -46,7 +46,7 @@ flowchart TB
 | Path | Description |
 | --- | --- |
 | [`server/`](server/) | Go control plane (`github.com/HOTXIANG/mumbo/server`): health, server info, hierarchical channel tree CRUD, LiveKit JWT minting, webhook verification. |
-| [`protocol/`](protocol/) | OpenAPI 3.1 contract (`protocol/openapi.yaml`) shared by server and clients. |
+| [`protocol/`](protocol/) | OpenAPI 3.1 contract (`protocol/openapi.yaml`) and canonical MCP contract (`protocol/mcp.yaml`). |
 | [`core/`](core/) | Shared Rust workspace (`mumbo-core`) with channel tree models, protocol types, and FFI boundary for desktop clients. |
 | [`clients/apple/`](clients/apple/) | SwiftUI + LiveKit Swift SDK (iOS 17+ / macOS 14+), migrating UI from NeoMumble. |
 | [`clients/android/`](clients/android/) | Kotlin + Jetpack Compose + LiveKit Android SDK. |
@@ -85,12 +85,15 @@ See [`docs/LOCAL_DEV.md`](docs/LOCAL_DEV.md) for full setup options including Do
 
 ## Documentation / 文档导航
 
+- [Development Rules (`docs/DEVELOPMENT_RULES.md`)](docs/DEVELOPMENT_RULES.md) — Mandatory multi-agent workflow: zero-context executable Issues, worktree claiming, PR governance, and CI-gated auto-merge.
 - [Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) — Control plane vs. SFU responsibilities, channel-tree-to-room mapping, ACLs, JWT flow, audio rack plan.
 - [NeoMumble UI Migration (`docs/architecture/neomumble-ui-migration.md`)](docs/architecture/neomumble-ui-migration.md) — SwiftUI module audit and migration targets from NeoMumble.
 - [Roadmap (`docs/ROADMAP.md`)](docs/ROADMAP.md) — Milestones M0–M5 and acceptance criteria.
 - [Local Development (`docs/LOCAL_DEV.md`)](docs/LOCAL_DEV.md) — Forked LiveKit, Docker Compose, server, and clients.
+- [AI-Native & MCP Guide (`docs/AI_NATIVE.md`)](docs/AI_NATIVE.md) — Native MCP (`2025-03-26`) support across server and clients, `.mcp.json`, and AI-agent debugging playbooks.
 - [ADR 0001 — LiveKit Backend (`docs/adr/0001-livekit-backend.md`)](docs/adr/0001-livekit-backend.md)
 - [ADR 0002 — Native Client SDKs (`docs/adr/0002-native-client-sdks.md`)](docs/adr/0002-native-client-sdks.md)
+- [ADR 0003 — AI-Native MCP (`docs/adr/0003-ai-native-mcp.md`)](docs/adr/0003-ai-native-mcp.md)
 - [Contributing (`CONTRIBUTING.md`)](CONTRIBUTING.md) · [Security (`SECURITY.md`)](SECURITY.md) · [Code of Conduct (`CODE_OF_CONDUCT.md`)](CODE_OF_CONDUCT.md)
 
 ## License

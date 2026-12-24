@@ -1,0 +1,147 @@
+name: Issue Readiness
+
+on:
+  issues:
+    types: [opened, edited, reopened, closed]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-readiness:
+    name: Check Zero-Context Executability
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clean labels on closed Issue
+        if: github.event.action == 'closed'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          gh api -X DELETE "repos/${REPO}/issues/${ISSUE_NUMBER}/labels/status%3Ain-progress" >/dev/null 2>&1 || true
+          gh api -X DELETE "repos/${REPO}/issues/${ISSUE_NUMBER}/labels/status%3Aready" >/dev/null 2>&1 || true
+
+      - name: Checkout default branch
+        if: github.event.action != 'closed'
+        uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Validate Issue and sync status labels
+        if: github.event.action != 'closed'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          ISSUE_LABELS_JSON: ${{ toJson(github.event.issue.labels) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys, urllib.parse
+
+          repo = os.environ["REPO"]
+          num = os.environ["ISSUE_NUMBER"]
+          body = os.environ.get("ISSUE_BODY") or ""
+          labels = {l["name"] for l in json.loads(os.environ.get("ISSUE_LABELS_JSON") or "[]")}
+          marker = "<!-- mumbo-issue-readiness -->"
+
+          proc = subprocess.run(
+              ["python3", "scripts/validate_governance.py", "check-issue", "--stdin", "--json"],
+              input=body,
+              capture_output=True,
+              text=True,
+          )
+          result = json.loads(proc.stdout)
+          ok = bool(result.get("ok"))
+          errors = result.get("errors", [])
+
+          def add_label(name: str) -> None:
+              subprocess.run(
+                  ["gh", "api", "-X", "POST", f"repos/{repo}/issues/{num}/labels", "-f", f"labels[]={name}"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+                  check=False,
+              )
+
+          def remove_label(name: str) -> None:
+              enc = urllib.parse.quote(name, safe="")
+              subprocess.run(
+                  ["gh", "api", "-X", "DELETE", f"repos/{repo}/issues/{num}/labels/{enc}"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+                  check=False,
+              )
+
+          def find_bot_comment_id() -> str | None:
+              c_proc = subprocess.run(
+                  ["gh", "api", f"repos/{repo}/issues/{num}/comments?per_page=100"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if c_proc.returncode != 0:
+                  return None
+              for c in json.loads(c_proc.stdout):
+                  if marker in (c.get("body") or ""):
+                      return str(c["id"])
+              return None
+
+          def upsert_comment(text: str, only_if_exists: bool = False) -> None:
+              cid = find_bot_comment_id()
+              payload = json.dumps({"body": text})
+              if cid:
+                  subprocess.run(
+                      ["gh", "api", "-X", "PATCH", f"repos/{repo}/issues/comments/{cid}", "--input", "-"],
+                      input=payload,
+                      text=True,
+                      stdout=subprocess.DEVNULL,
+                      check=False,
+                  )
+              elif not only_if_exists:
+                  subprocess.run(
+                      ["gh", "api", "-X", "POST", f"repos/{repo}/issues/{num}/comments", "--input", "-"],
+                      input=payload,
+                      text=True,
+                      stdout=subprocess.DEVNULL,
+                      check=False,
+                  )
+
+          if ok:
+              remove_label("status:needs-spec")
+              if "status:in-progress" not in labels and "status:blocked" not in labels:
+                  add_label("status:ready")
+              upsert_comment(
+                  f"{marker}\n✅ Issue spec verified as cold-start executable (`status:ready`).",
+                  only_if_exists=True,
+              )
+              print(f"Issue #{num}: READY")
+          else:
+              add_label("status:needs-spec")
+              remove_label("status:ready")
+              bullet_list = "\n".join(f"- {e}" for e in errors)
+              msg = (
+                  f"{marker}\n"
+                  "### ⚠️ Issue needs more context before an agent can claim it (`status:needs-spec`)\n\n"
+                  "Missing items:\n"
+                  f"{bullet_list}\n\n"
+                  "Please edit this Issue (see `.github/ISSUE_TEMPLATE/agent_task.yml`) to include:\n\n"
+                  "````markdown\n"
+                  "## Background & Goal\n"
+                  "Describe the problem and expected behavior.\n\n"
+                  "## Scope & Code Entrypoints\n"
+                  "- `path/to/file.ext`\n\n"
+                  "## Non-Goals\n"
+                  "- Explicitly state what must not be modified.\n\n"
+                  "## Acceptance Criteria\n"
+                  "- [ ] Verifiable criterion\n\n"
+                  "## Verification Commands\n"
+                  "```bash\n"
+                  "make test-server\n"
+                  "```\n"
+                  "````\n"
+              )
+              upsert_comment(msg, only_if_exists=False)
+              print(f"Issue #{num}: NEEDS-SPEC ({len(errors)} issue(s))")
+          PY

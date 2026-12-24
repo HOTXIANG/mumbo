@@ -30,9 +30,12 @@ Desktop.ini
 *.keystore
 secrets/
 deploy/*.secret.yaml
+AGENTS.local.md
+*.local.md
 
 # Go
 server/mumbo-server
+server/mumbo-mcp
 server/bin/
 server/dist/
 dist/

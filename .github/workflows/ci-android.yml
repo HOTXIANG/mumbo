@@ -1,16 +1,7 @@
 name: CI Android
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "clients/android/**"
-      - ".github/workflows/ci-android.yml"
-  pull_request:
-    branches: [main]
-    paths:
-      - "clients/android/**"
-      - ".github/workflows/ci-android.yml"
+  workflow_call:
   workflow_dispatch:
 
 permissions:

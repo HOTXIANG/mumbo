@@ -1,0 +1,131 @@
+using System.Text.Json.Serialization;
+
+namespace Mumbo.Core.Models;
+
+/// <summary>Response payload from GET /healthz.</summary>
+public sealed record HealthResponse(
+    [property: JsonPropertyName("status")] string Status);
+
+/// <summary>Response payload from GET /api/v1/server.</summary>
+public sealed record ServerInfo(
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("version")] string Version,
+    [property: JsonPropertyName("protocol_version")] string ProtocolVersion,
+    [property: JsonPropertyName("livekit_url")] string LiveKitUrl,
+    [property: JsonPropertyName("root_channel_id")] string RootChannelId,
+    [property: JsonPropertyName("channel_count")] int ChannelCount);
+
+/// <summary>Channel model matching protocol/openapi.yaml and core/mumbo-core.</summary>
+public sealed record Channel(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("parent_id")] string? ParentId,
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("description")] string Description,
+    [property: JsonPropertyName("position")] int Position,
+    [property: JsonPropertyName("max_users")] int MaxUsers,
+    [property: JsonPropertyName("room_name")] string RoomName,
+    [property: JsonPropertyName("created_at")] string CreatedAt);
+
+/// <summary>Response payload from GET /api/v1/channels.</summary>
+public sealed record ChannelsResponse(
+    [property: JsonPropertyName("channels")] IReadOnlyList<Channel> Channels);
+
+/// <summary>Request payload for POST /api/v1/channels.</summary>
+public sealed record CreateChannelRequest(
+    [property: JsonPropertyName("parent_id")] string ParentId,
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("description")] string Description = "",
+    [property: JsonPropertyName("position")] int Position = 0,
+    [property: JsonPropertyName("max_users")] int MaxUsers = 0);
+
+/// <summary>Request payload for POST /api/v1/channels/{id}/token.</summary>
+public sealed record JoinTokenRequest(
+    [property: JsonPropertyName("identity")] string Identity,
+    [property: JsonPropertyName("display_name")] string DisplayName = "",
+    [property: JsonPropertyName("metadata")] string Metadata = "");
+
+/// <summary>Response payload from POST /api/v1/channels/{id}/token.</summary>
+public sealed record JoinTokenResponse(
+    [property: JsonPropertyName("url")] string Url,
+    [property: JsonPropertyName("token")] string Token,
+    [property: JsonPropertyName("channel_id")] string ChannelId,
+    [property: JsonPropertyName("room_name")] string RoomName,
+    [property: JsonPropertyName("identity")] string Identity,
+    [property: JsonPropertyName("display_name")] string DisplayName,
+    [property: JsonPropertyName("expires_at")] string ExpiresAt);
+
+/// <summary>Error detail inside <see cref="ApiErrorEnvelope"/>.</summary>
+public sealed record ApiErrorDetail(
+    [property: JsonPropertyName("code")] string Code,
+    [property: JsonPropertyName("message")] string Message);
+
+/// <summary>Standard control-plane error envelope.</summary>
+public sealed record ApiErrorEnvelope(
+    [property: JsonPropertyName("error")] ApiErrorDetail Error);
+
+/// <summary>Recursive channel tree node returned by mumbo_core_build_channel_tree_json.</summary>
+public sealed record ChannelNode(
+    [property: JsonPropertyName("channel")] Channel Channel,
+    [property: JsonPropertyName("children")] IReadOnlyList<ChannelNode> Children);
+
+/// <summary>Flattened channel entry paired with its tree depth (0 for root-level nodes).</summary>
+public sealed record FlatChannelEntry(
+    [property: JsonPropertyName("channel")] Channel Channel,
+    [property: JsonPropertyName("depth")] int Depth);
+
+/// <summary>Saved Mumbo server bookmark persisted locally on Windows.</summary>
+public sealed record ServerBookmark(
+    string Id,
+    string Name,
+    string BaseUrl,
+    string Identity,
+    string DisplayName)
+{
+    public static ServerBookmark CreateDefault() =>
+        new(
+            Id: "local-dev",
+            Name: "Local Dev Server",
+            BaseUrl: "http://127.0.0.1:8080",
+            Identity: Environment.UserName,
+            DisplayName: Environment.UserName);
+}
+
+/// <summary>Voice participant state surfaced by <see cref="Services.IVoiceTransport"/>.</summary>
+public sealed record ParticipantState(
+    string Identity,
+    string DisplayName,
+    bool IsSpeaking,
+    bool IsMuted,
+    bool IsDeafened,
+    bool IsLocal);
+
+/// <summary>Voice transmission mode.</summary>
+public enum TransmitMode
+{
+    VoiceActivity = 0,
+    PushToTalk = 1,
+}
+
+/// <summary>Voice transport connection lifecycle state.</summary>
+public enum VoiceConnectionState
+{
+    Disconnected = 0,
+    Connecting = 1,
+    Connected = 2,
+    Reconnecting = 3,
+}
+
+/// <summary>Severity for transient toast notifications.</summary>
+public enum ToastSeverity
+{
+    Info = 0,
+    Success = 1,
+    Warning = 2,
+    Error = 3,
+}
+
+/// <summary>Transient user-facing status message.</summary>
+public sealed record ToastMessage(
+    string Title,
+    string Message,
+    ToastSeverity Severity);

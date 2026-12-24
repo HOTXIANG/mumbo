@@ -1,0 +1,366 @@
+version: "1.0.0"
+protocol_version: "2025-03-26"
+title: Mumbo AI-Native MCP Contract
+description: |
+  Canonical Model Context Protocol (MCP) specification for Mumbo.
+  Defines both the control-plane server MCP interface (`mumbo-server`) and the
+  unified client MCP debug bridge implemented across native and web clients so
+  AI agents can inspect, control, and debug Mumbo end-to-end.
+
+transports:
+  streamable_http:
+    description: JSON-RPC 2.0 over HTTP POST/DELETE with optional Mcp-Session-Id header.
+    server_default_endpoint: /mcp
+    methods: [POST, DELETE]
+  stdio:
+    description: Newline-delimited JSON-RPC 2.0 over stdin/stdout (logs strictly on stderr).
+
+security:
+  server:
+    origin_policy: Allow absent Origin or loopback origins (localhost, 127.0.0.1, ::1) by default.
+    auth: Optional Authorization Bearer token via MUMBO_MCP_AUTH_TOKEN.
+    redaction: Never expose LIVEKIT_API_SECRET, MUMBO_MCP_AUTH_TOKEN, or raw minted JWTs in event logs.
+    debug_tools_flag: MUMBO_MCP_DEBUG_TOOLS (defaults to true in local dev; set false in production).
+  client_debug_bridge:
+    bind_policy: Strictly loopback only (127.0.0.1 / ::1 / localhost).
+    origin_policy: Allow absent Origin or loopback origins only.
+    release_policy: Debug and developer builds only; disabled in store/production release builds.
+
+server:
+  name: mumbo-server
+  instructions: |
+    Use these tools to inspect, manage, and debug the Mumbo control plane, channel tree,
+    LiveKit join tokens, webhook-driven room presence, and recent diagnostic events.
+  tools:
+    - name: server_info
+      description: Return server metadata, LiveKit URL, channel count, active rooms, uptime, and MCP capabilities.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
+    - name: list_channels
+      description: List all channels in deterministic tree order as either a flat list or nested tree.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          format:
+            type: string
+            enum: [flat, tree]
+            default: flat
+            description: Return either a flat DFS pre-order array or a nested tree structure.
+    - name: get_channel
+      description: Return channel details, direct child channels, and active room participants by channel ID.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [id]
+        properties:
+          id:
+            type: string
+            minLength: 1
+    - name: create_channel
+      description: Create a new channel under a parent channel (defaults to root).
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [name]
+        properties:
+          parent_id:
+            type: string
+          name:
+            type: string
+            minLength: 1
+            maxLength: 64
+          description:
+            type: string
+            maxLength: 512
+          position:
+            type: integer
+            minimum: 0
+          max_users:
+            type: integer
+            minimum: 0
+    - name: delete_channel
+      description: Delete a leaf channel by ID. The root channel and channels with children cannot be deleted.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [id]
+        properties:
+          id:
+            type: string
+            minLength: 1
+    - name: mint_join_token
+      description: Mint a signed LiveKit room join JWT scoped to the target channel's room.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, identity]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          identity:
+            type: string
+            minLength: 1
+            maxLength: 128
+          display_name:
+            type: string
+            maxLength: 128
+          metadata:
+            type: string
+            maxLength: 2048
+    - name: list_events
+      description: Query the recent control-plane diagnostic event ring buffer.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          type:
+            type: string
+            description: Optional exact event type filter.
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 256
+            default: 50
+    - name: list_presence
+      description: Inspect active LiveKit rooms and participants reconciled from webhooks.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
+    - name: simulate_webhook
+      debug_only: true
+      description: Inject a synthetic LiveKit webhook event into presence and event logs for offline debugging.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [event, room_name]
+        properties:
+          event:
+            type: string
+            enum: [room_started, room_finished, participant_joined, participant_left]
+          room_name:
+            type: string
+            minLength: 1
+          participant_identity:
+            type: string
+          participant_name:
+            type: string
+    - name: reset_dev_state
+      debug_only: true
+      description: Reset channels back to root and clear presence and diagnostic event logs.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
+
+  resources:
+    - uri: mumbo://server/info
+      name: Server Info
+      mime_type: application/json
+      description: Current server metadata, MCP capabilities, channel count, active room count, and uptime.
+    - uri: mumbo://server/channels
+      name: Channel Tree
+      mime_type: application/json
+      description: Deterministic channel list and nested channel tree.
+    - uri: mumbo://server/presence
+      name: Live Presence
+      mime_type: application/json
+      description: Active LiveKit rooms and participants reconciled from webhooks.
+    - uri: mumbo://server/events
+      name: Diagnostic Events
+      mime_type: application/json
+      description: Recent control-plane diagnostic events (ring buffer).
+    - uri: mumbo://protocol/endpoints
+      name: Control Plane Endpoints
+      mime_type: application/json
+      description: Summary of Mumbo HTTP control-plane endpoints and MCP interface.
+
+  prompts:
+    - name: debug_channel_join
+      description: Guided workflow for diagnosing a client failing to join a Mumbo channel or LiveKit room.
+      arguments:
+        - name: channel_id
+          description: Target channel ID to diagnose.
+          required: false
+        - name: identity
+          description: Participant identity attempting to join.
+          required: false
+    - name: audit_channel_tree
+      description: Inspect the current channel hierarchy for structural anomalies, duplicate positions, or orphaned rooms.
+      arguments: []
+    - name: e2e_voice_smoke_test
+      description: Step-by-step smoke test verifying server discovery, channel CRUD, token minting, and simulated webhooks.
+      arguments:
+        - name: room_name
+          description: Optional room name to use during simulated webhook verification.
+          required: false
+
+client:
+  name: mumbo-client-debug-bridge
+  description: Canonical debug bridge shared across Rust core (desktop FFI/CLI), Apple (Swift), Web (TypeScript), and planned Android/Linux/Windows integrations.
+  default_ports:
+    apple_debug_http: 8081
+    desktop_debug_http: 8082
+    android_debug_http: 8083
+  tools:
+    - name: client_get_state
+      description: Return a snapshot of platform, server URL, connection state, selected channel, identity, mute/deafen flags, and counts.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
+    - name: client_get_channel_tree
+      description: Return the hierarchical channel tree built from the client's cached channels.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
+    - name: client_select_channel
+      description: Select a channel in the client state by channel_id.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+    - name: client_connect
+      description: Connect the client's voice transport using explicit join token parameters.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channel_id, room_name, url, token, identity]
+        properties:
+          channel_id:
+            type: string
+            minLength: 1
+          room_name:
+            type: string
+            minLength: 1
+          url:
+            type: string
+            minLength: 1
+          token:
+            type: string
+            minLength: 1
+          identity:
+            type: string
+            minLength: 1
+          display_name:
+            type: string
+    - name: client_disconnect
+      description: Disconnect the client's active voice transport session.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
+    - name: client_set_audio_state
+      description: Update mute and/or deafen state (enforcing deafened=true implies muted=true).
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          muted:
+            type: boolean
+          deafened:
+            type: boolean
+    - name: client_list_participants
+      description: List participants currently tracked by the client, optionally filtered by channel_id.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          channel_id:
+            type: string
+    - name: client_list_events
+      description: Read recent client debug events.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 256
+            default: 50
+    - name: client_sync_channels
+      description: Replace the client's cached channel list for offline UI and tree debugging.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [channels]
+        properties:
+          channels:
+            type: array
+            items:
+              type: object
+              required: [id, name, room_name]
+              properties:
+                id: { type: string }
+                parent_id: { type: ["string", "null"] }
+                name: { type: string }
+                description: { type: string }
+                position: { type: integer }
+                max_users: { type: integer }
+                room_name: { type: string }
+                created_at: { type: string }
+    - name: client_simulate_participant
+      description: Upsert or remove a mock participant for offline UI, speaking indicator, and presence debugging.
+      input_schema:
+        type: object
+        additionalProperties: false
+        required: [action, id]
+        properties:
+          action:
+            type: string
+            enum: [upsert, remove]
+          id:
+            type: string
+            minLength: 1
+          display_name:
+            type: string
+          channel_id:
+            type: string
+          is_muted:
+            type: boolean
+          is_deafened:
+            type: boolean
+          talking_state:
+            type: string
+            enum: [passive, talking]
+
+  optional_connected_tools:
+    - name: client_refresh_from_server
+      description: Fetch server metadata and channels from the attached MumboAPIClient.
+    - name: client_join_channel
+      description: Request a LiveKit join token from MumboAPIClient and connect VoiceTransport.
+
+  resources:
+    - uri: mumbo-client://state
+      name: Client Session State
+      mime_type: application/json
+    - uri: mumbo-client://channels
+      name: Client Channel Tree
+      mime_type: application/json
+    - uri: mumbo-client://participants
+      name: Client Participants
+      mime_type: application/json
+    - uri: mumbo-client://events
+      name: Client Debug Events
+      mime_type: application/json
+
+  prompts:
+    - name: diagnose_client_session
+      description: Inspect client connection state, audio mute/deafen state, participants, and recent events.
+      arguments: []
+    - name: verify_channel_tree_ui
+      description: Validate channel tree hierarchy, sorting, and mock participant rendering offline.
+      arguments:
+        - name: channel_id
+          description: Optional channel ID to focus on.
+          required: false
