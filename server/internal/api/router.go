@@ -38,6 +38,8 @@ type Server struct {
 	minter            livekit.TokenMinter
 	webhooks          livekit.WebhookVerifier
 	rooms             livekit.RoomManager
+	egress            livekit.EgressManager
+	ingress           livekit.IngressManager
 	agents            livekit.AgentDispatcher
 	presence          *presence.Tracker
 	eventLog          *events.Log
@@ -204,6 +206,18 @@ func NewHandlerWithOptions(
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
+		}
+	}
+	if s.rooms != nil {
+		if s.egress == nil {
+			if em, ok := s.rooms.(livekit.EgressManager); ok {
+				s.egress = em
+			}
+		}
+		if s.ingress == nil {
+			if im, ok := s.rooms.(livekit.IngressManager); ok {
+				s.ingress = im
+			}
 		}
 	}
 	if s.eventLog == nil {
@@ -664,11 +678,7 @@ func (s *Server) handleLiveKitWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	s.metrics.RecordWebhookEvent(event.Event, true)
 	s.webhookDiag.recordVerified(event.Event)
-	s.eventLog.Record("webhook_received", event.Event, map[string]any{
-		"event":                event.Event,
-		"room_name":            event.Room.Name,
-		"participant_identity": event.Participant.Identity,
-	})
+	s.eventLog.Record("webhook_received", event.Event, webhookEventData(event))
 	s.logger.Info("accepted livekit webhook", "event", event.Event, "room_name", event.Room.Name)
 	writeJSON(w, http.StatusOK, webhookAckResponse{Received: true})
 }

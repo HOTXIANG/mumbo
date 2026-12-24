@@ -51,17 +51,63 @@ type WebhookTrack struct {
 	Muted  bool
 }
 
+// WebhookEgressInfo carries non-secret metadata extracted from an egress_* webhook payload.
+type WebhookEgressInfo struct {
+	EgressID string
+	RoomName string
+	Status   string
+	Error    string
+}
+
+// WebhookIngressInfo carries non-secret metadata extracted from an ingress_* webhook payload.
+// Stream keys are intentionally not parsed or retained.
+type WebhookIngressInfo struct {
+	IngressID           string
+	Name                string
+	RoomName            string
+	InputType           string
+	ParticipantIdentity string
+	Status              string
+	Error               string
+}
+
 // WebhookEvent is the normalized LiveKit webhook event consumed by Tracker.
 type WebhookEvent struct {
 	Event       string
 	Room        WebhookRoom
 	Participant WebhookParticipant
 	Track       WebhookTrack
+	Egress      *WebhookEgressInfo
+	Ingress     *WebhookIngressInfo
 }
 
 // ParseWebhookEvent decodes a raw LiveKit webhook JSON payload, accepting both
 // protojson camelCase (e.g. joinedAt) and snake_case (e.g. joined_at) field names.
 func ParseWebhookEvent(body []byte) (WebhookEvent, error) {
+	type rawEgressInfo struct {
+		EgressID   string          `json:"egress_id"`
+		EgressIDCC string          `json:"egressId"`
+		RoomName   string          `json:"room_name"`
+		RoomNameCC string          `json:"roomName"`
+		Status     json.RawMessage `json:"status"`
+		Error      string          `json:"error"`
+	}
+	type rawIngressState struct {
+		Status json.RawMessage `json:"status"`
+		Error  string          `json:"error"`
+	}
+	type rawIngressInfo struct {
+		IngressID             string           `json:"ingress_id"`
+		IngressIDCC           string           `json:"ingressId"`
+		Name                  string           `json:"name"`
+		RoomName              string           `json:"room_name"`
+		RoomNameCC            string           `json:"roomName"`
+		InputType             json.RawMessage  `json:"input_type"`
+		InputTypeCC           json.RawMessage  `json:"inputType"`
+		ParticipantIdentity   string           `json:"participant_identity"`
+		ParticipantIdentityCC string           `json:"participantIdentity"`
+		State                 *rawIngressState `json:"state"`
+	}
 	var raw struct {
 		Event string `json:"event"`
 		Room  *struct {
@@ -80,6 +126,10 @@ func ParseWebhookEvent(body []byte) (WebhookEvent, error) {
 			Source json.RawMessage `json:"source"`
 			Muted  bool            `json:"muted"`
 		} `json:"track"`
+		EgressInfo    *rawEgressInfo  `json:"egress_info"`
+		EgressInfoCC  *rawEgressInfo  `json:"egressInfo"`
+		IngressInfo   *rawIngressInfo `json:"ingress_info"`
+		IngressInfoCC *rawIngressInfo `json:"ingressInfo"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return WebhookEvent{}, err
@@ -105,6 +155,40 @@ func ParseWebhookEvent(body []byte) (WebhookEvent, error) {
 		ev.Track.Type = parseEnumToken(raw.Track.Type)
 		ev.Track.Source = parseEnumToken(raw.Track.Source)
 		ev.Track.Muted = raw.Track.Muted
+	}
+	if eg := firstNonNil(raw.EgressInfo, raw.EgressInfoCC); eg != nil {
+		roomName := firstNonEmpty(eg.RoomName, eg.RoomNameCC)
+		if ev.Room.Name == "" && roomName != "" {
+			ev.Room.Name = roomName
+		}
+		ev.Egress = &WebhookEgressInfo{
+			EgressID: firstNonEmpty(eg.EgressID, eg.EgressIDCC),
+			RoomName: roomName,
+			Status:   parseEnumToken(eg.Status),
+			Error:    strings.TrimSpace(eg.Error),
+		}
+	}
+	if ig := firstNonNil(raw.IngressInfo, raw.IngressInfoCC); ig != nil {
+		roomName := firstNonEmpty(ig.RoomName, ig.RoomNameCC)
+		if ev.Room.Name == "" && roomName != "" {
+			ev.Room.Name = roomName
+		}
+		inputType := parseEnumToken(ig.InputType)
+		if inputType == "" {
+			inputType = parseEnumToken(ig.InputTypeCC)
+		}
+		info := &WebhookIngressInfo{
+			IngressID:           firstNonEmpty(ig.IngressID, ig.IngressIDCC),
+			Name:                strings.TrimSpace(ig.Name),
+			RoomName:            roomName,
+			InputType:           inputType,
+			ParticipantIdentity: firstNonEmpty(ig.ParticipantIdentity, ig.ParticipantIdentityCC),
+		}
+		if ig.State != nil {
+			info.Status = parseEnumToken(ig.State.Status)
+			info.Error = strings.TrimSpace(ig.State.Error)
+		}
+		ev.Ingress = info
 	}
 	return ev, nil
 }
@@ -251,6 +335,10 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 		p.IsMuted = true
 		room[identity] = p
 		t.recordSourceLocked(events.PresenceSourceWebhook, now)
+	case "egress_started", "egress_updated", "egress_ended",
+		"ingress_started", "ingress_ended", "ingress_state_changed":
+		// Recognized media-extension lifecycle events do not mutate participant presence.
+		return
 	}
 }
 
@@ -646,6 +734,20 @@ func resolveChannelID(fn func(roomName string) string, roomName string) string {
 		return ""
 	}
 	return fn(roomName)
+}
+
+func firstNonNil[T any](a, b *T) *T {
+	if a != nil {
+		return a
+	}
+	return b
+}
+
+func firstNonEmpty(a, b string) string {
+	if trimmed := strings.TrimSpace(a); trimmed != "" {
+		return trimmed
+	}
+	return strings.TrimSpace(b)
 }
 
 func isAudioTrack(tr WebhookTrack) bool {

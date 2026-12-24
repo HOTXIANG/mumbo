@@ -51,16 +51,18 @@ var allowedRouteTemplates = map[string]struct{}{
 }
 
 var allowedWebhookEvents = map[string]struct{}{
-	"room_started":       {},
-	"room_finished":      {},
-	"participant_joined": {},
-	"participant_left":   {},
-	"track_published":    {},
-	"track_unpublished":  {},
-	"egress_started":     {},
-	"egress_ended":       {},
-	"ingress_started":    {},
-	"ingress_ended":      {},
+	"room_started":          {},
+	"room_finished":         {},
+	"participant_joined":    {},
+	"participant_left":      {},
+	"track_published":       {},
+	"track_unpublished":     {},
+	"egress_started":        {},
+	"egress_updated":        {},
+	"egress_ended":          {},
+	"ingress_started":       {},
+	"ingress_state_changed": {},
+	"ingress_ended":         {},
 }
 
 var allowedModerationActions = map[string]struct{}{
