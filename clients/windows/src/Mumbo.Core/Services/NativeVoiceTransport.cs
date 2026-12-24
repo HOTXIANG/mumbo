@@ -55,6 +55,11 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private bool _isMuted;
     private bool _isDeafened;
     private bool _isTransmitting;
+    private LoopbackMode _loopbackMode = LoopbackMode.Off;
+    private double _loopbackGain = LoopbackDefaults.DefaultGain;
+    private bool _loopbackUplinkPaused;
+    private float _loopbackAudioLevel;
+    private LoopbackTelemetry? _loopbackTelemetry;
 
     private NativeVoiceTransport(nint handle)
     {
@@ -241,6 +246,86 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             lock (_sync)
             {
                 return _isTransmitting;
+            }
+        }
+    }
+
+    public LoopbackMode LoopbackMode
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.LoopbackMode;
+            }
+
+            lock (_sync)
+            {
+                return _loopbackMode;
+            }
+        }
+    }
+
+    public double LoopbackGain
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.LoopbackGain;
+            }
+
+            lock (_sync)
+            {
+                return _loopbackGain;
+            }
+        }
+    }
+
+    public bool IsLoopbackUplinkPaused
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.IsLoopbackUplinkPaused;
+            }
+
+            lock (_sync)
+            {
+                return _loopbackUplinkPaused;
+            }
+        }
+    }
+
+    public float LoopbackAudioLevel
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.LoopbackAudioLevel;
+            }
+
+            lock (_sync)
+            {
+                return _isDeafened || _loopbackMode == LoopbackMode.Off ? 0f : _loopbackAudioLevel;
+            }
+        }
+    }
+
+    public LoopbackTelemetry? LoopbackTelemetry
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.LoopbackTelemetry;
+            }
+
+            lock (_sync)
+            {
+                return _loopbackTelemetry;
             }
         }
     }
@@ -587,6 +672,156 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
 
             _lastSnapshotJson = null;
             UpdateLocalParticipantLocked();
+        }
+
+        RaiseStateChanged();
+        return Task.CompletedTask;
+    }
+
+    public Task SetLoopbackLocalAsync(bool enabled, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            return _fallback.SetLoopbackLocalAsync(enabled, cancellationToken);
+        }
+
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            int code = MumboVoiceNative.SetLoopbackLocal(_handle, enabled);
+            if (code != 0)
+            {
+                throw new InvalidOperationException($"mumbo_voice_set_loopback_local failed with code {code}.");
+            }
+
+            if (enabled)
+            {
+                _loopbackMode = LoopbackMode.Local;
+                _loopbackUplinkPaused = true;
+                _isTransmitting = false;
+                _localAudioLevel = 0f;
+                _loopbackTelemetry = null;
+            }
+            else if (_loopbackMode == LoopbackMode.Local)
+            {
+                _loopbackMode = LoopbackMode.Off;
+                _loopbackUplinkPaused = false;
+                _loopbackAudioLevel = 0f;
+                _loopbackTelemetry = null;
+            }
+
+            _lastSnapshotJson = null;
+        }
+
+        RaiseStateChanged();
+        return Task.CompletedTask;
+    }
+
+    public Task StartServerLoopbackAsync(LoopbackSessionResponse session, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            return _fallback.StartServerLoopbackAsync(session, cancellationToken);
+        }
+
+        string paramsJson = JsonSerializer.Serialize(new
+        {
+            session_id = session.SessionId,
+            room_name = session.RoomName,
+            url = session.Url,
+            publisher_token = session.PublisherToken,
+            subscriber_token = session.SubscriberToken,
+            publisher_identity = session.PublisherIdentity,
+            subscriber_identity = session.SubscriberIdentity,
+            audio_profile = session.AudioProfile,
+        });
+
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            int code = MumboVoiceNative.StartServerLoopback(_handle, paramsJson);
+            if (code != 0)
+            {
+                string? detail = ExtractNativeLastErrorLocked();
+                throw new InvalidOperationException(
+                    string.IsNullOrWhiteSpace(detail)
+                        ? $"mumbo_voice_start_server_loopback failed with code {code}."
+                        : $"mumbo_voice_start_server_loopback failed (code {code}): {detail}");
+            }
+
+            _loopbackMode = LoopbackMode.Server;
+            _loopbackUplinkPaused = true;
+            _isTransmitting = false;
+            _localAudioLevel = 0f;
+            _loopbackTelemetry = new LoopbackTelemetry(
+                AudioCodec: "opus",
+                AudioProfile: session.AudioProfile);
+            _lastSnapshotJson = null;
+        }
+
+        RaiseStateChanged();
+        return Task.CompletedTask;
+    }
+
+    public Task StopLoopbackAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            return _fallback.StopLoopbackAsync(cancellationToken);
+        }
+
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            int code = MumboVoiceNative.StopLoopback(_handle);
+            if (code != 0)
+            {
+                throw new InvalidOperationException($"mumbo_voice_stop_loopback failed with code {code}.");
+            }
+
+            _loopbackMode = LoopbackMode.Off;
+            _loopbackUplinkPaused = false;
+            _loopbackAudioLevel = 0f;
+            _loopbackTelemetry = null;
+            _lastSnapshotJson = null;
+        }
+
+        RaiseStateChanged();
+        return Task.CompletedTask;
+    }
+
+    public Task SetLoopbackGainAsync(double gain, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            return _fallback.SetLoopbackGainAsync(gain, cancellationToken);
+        }
+
+        double clamped = LoopbackDefaults.ClampGain(gain);
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            int code = MumboVoiceNative.SetLoopbackGain(_handle, (float)clamped);
+            if (code != 0)
+            {
+                throw new InvalidOperationException($"mumbo_voice_set_loopback_gain failed with code {code}.");
+            }
+
+            _loopbackGain = clamped;
+            _lastSnapshotJson = null;
         }
 
         RaiseStateChanged();
@@ -954,6 +1189,27 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 .ThenBy(p => p.Identity, StringComparer.Ordinal)
                 .ToArray();
 
+            LoopbackMode loopbackMode = LoopbackDefaults.ParseWireName(ReadOptionalString(root, "loopback_mode"));
+            double loopbackGain = root.TryGetProperty("loopback_gain", out JsonElement lbGainEl)
+                && lbGainEl.TryGetDouble(out double parsedGain)
+                ? LoopbackDefaults.ClampGain(parsedGain)
+                : LoopbackDefaults.DefaultGain;
+            bool loopbackUplinkPaused = ReadOptionalBool(root, "loopback_uplink_paused");
+            float rawLoopbackLevel = ReadOptionalFloat(root, "loopback_audio_level");
+            float loopbackAudioLevel = loopbackMode == LoopbackMode.Off || deafened ? 0f : rawLoopbackLevel;
+            LoopbackTelemetry? loopbackTelemetry = null;
+            if (root.TryGetProperty("loopback_telemetry", out JsonElement lbTelEl)
+                && lbTelEl.ValueKind == JsonValueKind.Object)
+            {
+                loopbackTelemetry = new LoopbackTelemetry(
+                    RttMs: lbTelEl.TryGetProperty("rtt_ms", out JsonElement rttEl) && rttEl.TryGetUInt32(out uint rtt) ? rtt : null,
+                    JitterMs: lbTelEl.TryGetProperty("jitter_ms", out JsonElement jitEl) && jitEl.TryGetSingle(out float jit) ? jit : null,
+                    PacketLossPct: lbTelEl.TryGetProperty("packet_loss_pct", out JsonElement lossEl) && lossEl.TryGetSingle(out float loss) ? loss : null,
+                    BitrateKbps: lbTelEl.TryGetProperty("bitrate_kbps", out JsonElement brEl) && brEl.TryGetUInt32(out uint br) ? br : null,
+                    AudioCodec: ReadOptionalString(lbTelEl, "audio_codec"),
+                    AudioProfile: ReadOptionalString(lbTelEl, "audio_profile"));
+            }
+
             snapshot = new NativeVoiceStateSnapshot(
                 ConnectionState: connectionState,
                 RoomName: roomName,
@@ -963,7 +1219,12 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 Deafened: deafened,
                 Transmitting: transmitting,
                 Participants: sorted,
-                LocalAudioLevel: localAudioLevel);
+                LocalAudioLevel: localAudioLevel,
+                LoopbackMode: loopbackMode,
+                LoopbackGain: loopbackGain,
+                LoopbackUplinkPaused: loopbackUplinkPaused,
+                LoopbackAudioLevel: loopbackAudioLevel,
+                LoopbackTelemetry: loopbackTelemetry);
             return true;
         }
     }
@@ -1104,6 +1365,11 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             || _isDeafened != snapshot.Deafened
             || _isTransmitting != snapshot.Transmitting
             || !AudioLevelsEqual(_localAudioLevel, snapshot.LocalAudioLevel)
+            || _loopbackMode != snapshot.LoopbackMode
+            || Math.Abs(_loopbackGain - snapshot.LoopbackGain) > 0.001
+            || _loopbackUplinkPaused != snapshot.LoopbackUplinkPaused
+            || !AudioLevelsEqual(_loopbackAudioLevel, snapshot.LoopbackAudioLevel)
+            || _loopbackTelemetry != snapshot.LoopbackTelemetry
             || !ParticipantsEqual(_nativeParticipants, snapshot.Participants))
         {
             _connectionState = snapshot.ConnectionState;
@@ -1114,6 +1380,11 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             _isDeafened = snapshot.Deafened;
             _isTransmitting = snapshot.Transmitting;
             _localAudioLevel = snapshot.LocalAudioLevel;
+            _loopbackMode = snapshot.LoopbackMode;
+            _loopbackGain = snapshot.LoopbackGain;
+            _loopbackUplinkPaused = snapshot.LoopbackUplinkPaused;
+            _loopbackAudioLevel = snapshot.LoopbackAudioLevel;
+            _loopbackTelemetry = snapshot.LoopbackTelemetry;
             _nativeParticipants = snapshot.Participants;
             changed = true;
         }
@@ -1428,5 +1699,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         bool Deafened,
         bool Transmitting,
         IReadOnlyList<ParticipantState> Participants,
-        float LocalAudioLevel = 0f);
+        float LocalAudioLevel = 0f,
+        LoopbackMode LoopbackMode = LoopbackMode.Off,
+        double LoopbackGain = LoopbackDefaults.DefaultGain,
+        bool LoopbackUplinkPaused = false,
+        float LoopbackAudioLevel = 0f,
+        LoopbackTelemetry? LoopbackTelemetry = null);
 }

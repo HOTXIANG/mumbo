@@ -7,8 +7,9 @@ import { App } from "./App.tsx";
 
 export function mountMumboWebApp(container: HTMLElement): () => void {
   let controllerRef: MumboWebClientController | null = null;
+  const roomFactory = createBrowserLiveKitRoomFactory();
   const transport = new LiveKitWebVoiceTransport({
-    roomFactory: createBrowserLiveKitRoomFactory(),
+    roomFactory,
     qosPollIntervalMs: 3000,
     onQoSUpdate: (snapshot) => {
       controllerRef?.handleQoSUpdate(snapshot);
@@ -16,6 +17,7 @@ export function mountMumboWebApp(container: HTMLElement): () => void {
   });
   const controller = new MumboWebClientController({
     transport,
+    roomFactory,
     attachMcpBridge: true,
   });
   controllerRef = controller;
