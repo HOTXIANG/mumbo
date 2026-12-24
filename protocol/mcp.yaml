@@ -776,6 +776,39 @@ client:
           payload: { type: string }
           source_identity: { type: string }
           target_channel_id: { type: string }
+    - name: get_audio_health
+      description: |
+        Read the client's strictly redacted audio health snapshot (5s watchdog stall state,
+        recovery backoff status, and bidirectional input/output callback latency histogram
+        with P95/P99 microseconds). Read-only, loopback/debug-only, and strictly redacted:
+        never exposes raw IPs, JWTs, passwords, secrets, or audio samples.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties: {}
+    - name: query_diagnostics_logs
+      description: |
+        Query the client's bounded, strictly redacted structured diagnostics log ring buffer.
+        Supports filtering by minimum level, category, and limit (clamped 1..256, default 50).
+        Never exposes raw IPs, JWTs, passwords, secrets, Bearer tokens, or audio samples.
+      input_schema:
+        type: object
+        additionalProperties: false
+        properties:
+          level:
+            type: string
+            enum: [verbose, debug, info, warning, error]
+            description: Optional minimum severity level filter.
+          category:
+            type: string
+            enum: [session, transport, audio, rack, network, ui, mcp, security]
+            description: Optional exact category filter.
+          limit:
+            type: integer
+            minimum: 1
+            maximum: 256
+            default: 50
+            description: Maximum number of most-recent matching log entries to return (clamped to 1..256).
 
   optional_connected_tools:
     - name: client_refresh_from_server
@@ -812,6 +845,10 @@ client:
       name: Client Audio Devices & Mode
       mime_type: application/json
       description: Transmit mode, PTT transmitting flag, audio devices, selected IDs, and per-participant local audio overrides.
+    - uri: mumbo-client://audio-health
+      name: Client Audio Health
+      mime_type: application/json
+      description: Redacted 5s audio watchdog state and bidirectional P95/P99 callback latency histogram without raw IPs, JWTs, passwords, secrets, or audio samples.
 
   prompts:
     - name: diagnose_client_session

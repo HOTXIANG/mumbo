@@ -217,6 +217,40 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         let tracker = LiveKitAudioRackBridge.shared.healthTracker
         return (input: tracker.latencySnapshot(for: .input), output: tracker.latencySnapshot(for: .output))
     }
+    public var currentAudioHealth: MumboAudioHealthSnapshot? {
+        let tracker = LiveKitAudioRackBridge.shared.healthTracker
+        let snap = tracker.snapshot()
+        let inLat = tracker.latencySnapshot(for: .input)
+        let outLat = tracker.latencySnapshot(for: .output)
+        guard healthWatchdog.isActiveCall || snap.isMonitoring || inLat.sampleCount > 0 || outLat.sampleCount > 0 else {
+            return nil
+        }
+        let now = mumboMonotonicNowNs()
+        let inputBaseline = max(snap.monitoringStartedUptimeNs, snap.lastInputCallbackUptimeNs)
+        let outputBaseline = max(snap.monitoringStartedUptimeNs, snap.lastOutputCallbackUptimeNs)
+        let inputAgeMs: UInt64? = snap.isMonitoring ? ((now >= inputBaseline ? now - inputBaseline : 0) / 1_000_000) : nil
+        let outputAgeMs: UInt64? = snap.isMonitoring ? ((now >= outputBaseline ? now - outputBaseline : 0) / 1_000_000) : nil
+        let remainingRecoveryMs = healthWatchdog.nextRecoveryAllowedAtUptimeNs > now
+            ? ((healthWatchdog.nextRecoveryAllowedAtUptimeNs - now) / 1_000_000)
+            : 0
+        let watchdog = MumboAudioWatchdogSnapshot(
+            isActive: healthWatchdog.isActiveCall,
+            isMonitoring: snap.isMonitoring,
+            stallThresholdMs: healthWatchdog.stallThresholdNs / 1_000_000,
+            stalledDirections: Array(healthWatchdog.stalledDirections),
+            backoffAttempt: healthWatchdog.backoffAttempt,
+            nextRecoveryAllowedInMs: remainingRecoveryMs,
+            alertEmitted: healthWatchdog.didEmitAlertForCurrentEpisode,
+            inputMsSinceLastCallback: inputAgeMs,
+            outputMsSinceLastCallback: outputAgeMs
+        )
+        return MumboAudioHealthSnapshot(
+            watchdog: watchdog,
+            inputLatency: inLat,
+            outputLatency: outLat,
+            updatedAt: MediaQoSSnapshot.iso8601Now()
+        )
+    }
     public var chatTransportMode: MumboChatTransportMode = .textStream
     public let audioSessionCoordinator: MumboAudioSessionCoordinator
     public var inStreamAudioGatingEnabled: Bool = true

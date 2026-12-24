@@ -370,6 +370,13 @@ export {
   MumboWebClientMCPBridge,
 } from "./mcp.ts";
 export type {
+  AudioDirection,
+  AudioHealthSnapshot,
+  AudioLatencyHistogramSnapshot,
+  AudioWatchdogSnapshot,
+  DiagnosticsLogCategory,
+  DiagnosticsLogEntry,
+  DiagnosticsLogLevel,
   JsonRpcError,
   JsonRpcId,
   JsonRpcRequest,

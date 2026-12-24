@@ -73,6 +73,7 @@ public final class MumboSessionController {
     public private(set) var selectedOutputDeviceID: String? = "default-output"
     public private(set) var bookmarks: [[String: JSONValue]] = []
     public private(set) var eventLog: [MumboClientDebugEvent] = []
+    public let diagnosticsLogBuffer: MumboDiagnosticsLogBuffer
     public var audioRackAdapter: (any MumboAudioRackMCPAdapter)?
     public let reconnectPolicy: MumboReconnectPolicy
     private var recoveryMachine: MumboConnectionRecoveryMachine
@@ -101,6 +102,10 @@ public final class MumboSessionController {
         apiClient: MumboAPIClient? = nil,
         transport: any VoiceTransport,
         channels: [MumboChannel] = [],
+        diagnosticsLogBuffer: MumboDiagnosticsLogBuffer = MumboDiagnosticsLogBuffer(
+            capacity: MumboDiagnosticsLogBuffer.defaultCapacity,
+            policy: MumboLogPolicy(defaultLevel: .info)
+        ),
         reconnectPolicy: MumboReconnectPolicy = .longDisconnect,
         nowProvider: @escaping @Sendable () -> Date = { Date() },
         sleepProvider: (@Sendable (Duration) async throws -> Void)? = nil,
@@ -111,6 +116,7 @@ public final class MumboSessionController {
         self.apiClient = apiClient
         self.transport = transport
         self.channels = channels
+        self.diagnosticsLogBuffer = diagnosticsLogBuffer
         self.reconnectPolicy = reconnectPolicy
         self.recoveryMachine = MumboConnectionRecoveryMachine(policy: reconnectPolicy)
         self.nowProvider = nowProvider
@@ -137,6 +143,11 @@ public final class MumboSessionController {
         transport.onDisconnectedWithReason = { [weak self] reason in
             existingDisconnectedWithReason?(reason)
             self?.handleTransportDisconnected(reason: reason)
+        }
+        let existingAudioHealthWarning = transport.onAudioHealthWarning
+        transport.onAudioHealthWarning = { [weak self] message in
+            existingAudioHealthWarning?(message)
+            self?.recordDiagnosticsLog(level: .warning, category: .audio, message: message)
         }
         recordEvent(type: "session_initialized", summary: "MumboSessionController ready")
     }
@@ -212,8 +223,27 @@ public final class MumboSessionController {
         transport.currentMediaQoS
     }
 
+    public var currentAudioHealth: MumboAudioHealthSnapshot? {
+        transport.currentAudioHealth
+    }
+
     public func fetchMediaQoS() async -> MediaQoSSnapshot? {
         await transport.fetchMediaQoS()
+    }
+
+    @discardableResult
+    public func recordDiagnosticsLog(
+        level: MumboLogLevel,
+        category: MumboLogCategory,
+        message: String,
+        metadata: [String: String] = [:]
+    ) -> MumboLogEntry? {
+        diagnosticsLogBuffer.log(
+            level: level,
+            category: category,
+            message: MumboClientMCPServer.redactDiagnosticsTextForMCP(message),
+            metadata: MumboClientMCPServer.redactDiagnosticsMetadataForMCP(metadata)
+        )
     }
 
     /// Keeps this controller synchronized with a live `MumboSessionStore` for
@@ -1347,6 +1377,98 @@ public final class MumboSessionController {
             eventLog.removeFirst()
         }
         eventLog.append(ev)
+
+        var metadata: [String: String] = [:]
+        if let data {
+            for (key, value) in data {
+                switch value {
+                case let .string(s): metadata[key] = s
+                case let .int(i): metadata[key] = String(i)
+                case let .double(d): metadata[key] = String(d)
+                case let .bool(b): metadata[key] = String(b)
+                default: break
+                }
+            }
+        }
+        let category: MumboLogCategory
+        if type.hasPrefix("audio_")
+            || type == "transmit_mode_changed"
+            || type.hasPrefix("loopback_")
+            || type == "participant_audio_updated" {
+            category = .audio
+        } else if type == "connected" || type == "disconnected" || type == "rpc_simulated" {
+            category = .transport
+        } else if type.hasPrefix("mcp_") || type == "session_initialized" {
+            category = .mcp
+        } else {
+            category = .session
+        }
+        _ = recordDiagnosticsLog(
+            level: .info,
+            category: category,
+            message: "\(type): \(summary)",
+            metadata: metadata
+        )
+    }
+
+    public func audioHealthJSON() -> JSONValue {
+        func sanitizeNonNegative(_ value: Double) -> Double {
+            value.isFinite && value >= 0.0 ? value : 0.0
+        }
+        func encodeLatency(_ snapshot: MumboAudioLatencyHistogramSnapshot) -> JSONValue {
+            var buckets = Array(repeating: JSONValue.int(0), count: MumboAudioLatencyHistogram.bucketCount)
+            for idx in 0..<min(snapshot.buckets.count, MumboAudioLatencyHistogram.bucketCount) {
+                buckets[idx] = .int(Int(clamping: snapshot.buckets[idx]))
+            }
+            let p95 = sanitizeNonNegative(snapshot.p95Microseconds)
+            let p99 = max(p95, sanitizeNonNegative(snapshot.p99Microseconds))
+            return .object([
+                "sample_count": .int(Int(clamping: snapshot.sampleCount)),
+                "avg_us": .double(sanitizeNonNegative(snapshot.avgMicroseconds)),
+                "max_us": .double(sanitizeNonNegative(snapshot.maxMicroseconds)),
+                "p95_us": .double(p95),
+                "p99_us": .double(p99),
+                "buckets": .array(buckets)
+            ])
+        }
+        func encodeWatchdog(_ w: MumboAudioWatchdogSnapshot) -> JSONValue {
+            let dirs = w.stalledDirections.map { JSONValue.string($0.rawValue) }
+            return .object([
+                "is_active": .bool(w.isActive),
+                "is_monitoring": .bool(w.isMonitoring),
+                "stall_threshold_ms": .int(Int(clamping: w.stallThresholdMs)),
+                "stalled_directions": .array(dirs),
+                "backoff_attempt": .int(w.backoffAttempt),
+                "next_recovery_allowed_in_ms": .int(Int(clamping: w.nextRecoveryAllowedInMs)),
+                "alert_emitted": .bool(w.alertEmitted),
+                "input_ms_since_last_callback": w.inputMsSinceLastCallback.map { .int(Int(clamping: $0)) } ?? .null,
+                "output_ms_since_last_callback": w.outputMsSinceLastCallback.map { .int(Int(clamping: $0)) } ?? .null
+            ])
+        }
+
+        if let snapshot = currentAudioHealth {
+            return .object([
+                "available": .bool(true),
+                "connection_state": connectionStateJSON(),
+                "watchdog": encodeWatchdog(snapshot.watchdog),
+                "latency": .object([
+                    "input": encodeLatency(snapshot.inputLatency),
+                    "output": encodeLatency(snapshot.outputLatency)
+                ]),
+                "updated_at": .string(snapshot.updatedAt)
+            ])
+        }
+
+        return .object([
+            "available": .bool(false),
+            "connection_state": connectionStateJSON(),
+            "watchdog": encodeWatchdog(.idle),
+            "latency": .object([
+                "input": encodeLatency(.empty),
+                "output": encodeLatency(.empty)
+            ]),
+            "updated_at": .string(MediaQoSSnapshot.iso8601Now())
+        ])
     }
 
     public func connectionStateJSON() -> JSONValue {

@@ -25,6 +25,7 @@ public struct MessagesView: View {
     public let messages: [MumboChatMessage]
     public let isJoined: Bool
     public let localIdentity: String?
+    public let socialPreferences: [String: ParticipantSocialPreference]
     public let hasMoreHistory: Bool
     public let isLoadingHistory: Bool
     public let attachmentsByID: [String: MumboAttachment]
@@ -65,6 +66,7 @@ public struct MessagesView: View {
         messages: [MumboChatMessage],
         isJoined: Bool,
         localIdentity: String?,
+        socialPreferences: [String: ParticipantSocialPreference] = [:],
         hasMoreHistory: Bool = false,
         isLoadingHistory: Bool = false,
         attachmentsByID: [String: MumboAttachment] = [:],
@@ -83,6 +85,7 @@ public struct MessagesView: View {
         self.messages = messages
         self.isJoined = isJoined
         self.localIdentity = localIdentity
+        self.socialPreferences = socialPreferences
         self.hasMoreHistory = hasMoreHistory
         self.isLoadingHistory = isLoadingHistory
         self.attachmentsByID = attachmentsByID
@@ -98,8 +101,17 @@ public struct MessagesView: View {
         self.onCleanupGalleryPreviews = onCleanupGalleryPreviews
     }
 
+    private var visibleMessages: [MumboChatMessage] {
+        messages.filter { message in
+            if message.kind == .systemEvent || message.senderID == localIdentity {
+                return true
+            }
+            return !(socialPreferences[message.senderID]?.isIgnored ?? false)
+        }
+    }
+
     public var body: some View {
-        let timeline = MumboMessageGrouper.group(messages)
+        let timeline = MumboMessageGrouper.group(visibleMessages)
 
         VStack(spacing: 0) {
             ZStack(alignment: .bottom) {
@@ -170,8 +182,8 @@ public struct MessagesView: View {
                             }
                         }
                     }
-                    .onChange(of: messages.count) { _, _ in
-                        guard let last = messages.last else { return }
+                    .onChange(of: visibleMessages.count) { _, _ in
+                        guard let last = visibleMessages.last else { return }
                         let isMine = (last.senderID == localIdentity)
                         if isLockedToBottom || isMine {
                             withAnimation(.easeOut(duration: 0.2)) {
@@ -333,6 +345,9 @@ public struct MessagesView: View {
     private func stickyGroupHeader(_ group: MumboMessageGroup) -> some View {
         let isMine = (group.senderID == localIdentity)
         let isPM = (group.kind == .directMessage)
+        let social = isMine ? nil : socialPreferences[group.senderID]
+        let isFriend = social?.isFriend ?? false
+        let customNote = social?.note
         return HStack(spacing: 8) {
             if isMine && !isPM { Spacer(minLength: 48) }
 
@@ -346,9 +361,29 @@ public struct MessagesView: View {
                         .foregroundStyle(.purple)
                 } else {
                     avatarInitial(name: group.senderName, isMine: isMine)
+                    if isFriend {
+                        Image(systemName: "heart.fill")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.pink)
+                            .accessibilityLabel("Friend")
+                    }
                     Text(group.senderName)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(isMine ? Color.accentColor : .primary)
+                        .foregroundStyle(isMine ? Color.accentColor : (isFriend ? Color.pink : .primary))
+                }
+                if let customNote {
+                    HStack(spacing: 3) {
+                        Image(systemName: "note.text")
+                            .font(.system(size: 8))
+                        Text(customNote)
+                            .lineLimit(1)
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.primary.opacity(0.08), in: Capsule())
+                    .accessibilityLabel("Note: \(customNote)")
                 }
                 Text(group.startedAt, style: .time)
                     .font(.caption2.monospacedDigit())
@@ -375,6 +410,15 @@ public struct MessagesView: View {
     private func messageRow(_ message: MumboChatMessage) -> some View {
         let isMine = (message.senderID == localIdentity)
         let isPM = (message.kind == .directMessage)
+        let isFriend = !isMine && (socialPreferences[message.senderID]?.isFriend ?? false)
+        let isFailed = (message.deliveryState == .failed)
+        let resolvedBackground: Color = (isFriend && !isPM && !isFailed)
+            ? Color.pink.opacity(0.12)
+            : bubbleBackground(isMine: isMine, isPM: isPM, isFailed: isFailed)
+        let resolvedBorder: Color = (isFriend && !isPM && !isFailed)
+            ? Color.pink.opacity(0.28)
+            : bubbleBorder(isPM: isPM, isFailed: isFailed)
+        let hasBorder = isPM || isFailed || (isFriend && !isPM)
         return HStack(alignment: .bottom, spacing: 6) {
             if isMine && !isPM { Spacer(minLength: 48) }
 
@@ -386,10 +430,10 @@ public struct MessagesView: View {
                     )
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
-                    .background(bubbleBackground(isMine: isMine, isPM: isPM, isFailed: message.deliveryState == .failed), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .background(resolvedBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(bubbleBorder(isPM: isPM, isFailed: message.deliveryState == .failed), lineWidth: isPM || message.deliveryState == .failed ? 1 : 0)
+                            .strokeBorder(resolvedBorder, lineWidth: hasBorder ? 1 : 0)
                     )
                 }
 
