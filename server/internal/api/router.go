@@ -236,6 +236,7 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("GET /api/v1/server", s.handleServerInfo)
 	mux.HandleFunc("GET /api/v1/channels", s.handleListChannels)
 	mux.HandleFunc("POST /api/v1/channels", s.handleCreateChannel)
+	mux.HandleFunc("GET /api/v1/channels/{id}", s.handleGetChannel)
 	mux.HandleFunc("DELETE /api/v1/channels/{id}", s.handleDeleteChannel)
 	mux.HandleFunc("POST /api/v1/channels/{id}/token", s.handleCreateToken)
 	mux.HandleFunc("GET /api/v1/presence", s.handleListPresence)
@@ -351,13 +352,15 @@ type createTokenRequest struct {
 }
 
 type joinTokenResponse struct {
-	URL         string    `json:"url"`
-	Token       string    `json:"token"`
-	ChannelID   string    `json:"channel_id"`
-	RoomName    string    `json:"room_name"`
-	Identity    string    `json:"identity"`
-	DisplayName string    `json:"display_name"`
-	ExpiresAt   time.Time `json:"expires_at"`
+	URL         string           `json:"url"`
+	Token       string           `json:"token"`
+	ChannelID   string           `json:"channel_id"`
+	RoomName    string           `json:"room_name"`
+	Identity    string           `json:"identity"`
+	DisplayName string           `json:"display_name"`
+	E2EEEnabled bool             `json:"e2ee_enabled"`
+	E2EEMode    channel.E2EEMode `json:"e2ee_mode"`
+	ExpiresAt   time.Time        `json:"expires_at"`
 }
 
 type webhookAckResponse struct {
@@ -398,6 +401,25 @@ func (s *Server) handleServerInfo(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleListChannels(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, channelListResponse{Channels: s.channels.List()})
+}
+
+func (s *Server) handleGetChannel(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid_channel_id", "channel id is required")
+		return
+	}
+	ch, err := s.channels.Get(id)
+	if err != nil {
+		if errors.Is(err, channel.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "channel_not_found", err.Error())
+			return
+		}
+		s.logger.Error("lookup channel failed", "channel_id", id, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to look up channel")
+		return
+	}
+	writeJSON(w, http.StatusOK, ch)
 }
 
 func (s *Server) handleListPresence(w http.ResponseWriter, _ *http.Request) {
@@ -444,10 +466,12 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.eventLog.Record("channel_created", ch.ID, map[string]any{
-		"channel_id": ch.ID,
-		"name":       ch.Name,
-		"room_name":  ch.RoomName(),
-		"source":     "http",
+		"channel_id":   ch.ID,
+		"name":         ch.Name,
+		"room_name":    ch.RoomName(),
+		"e2ee_enabled": ch.E2EEEnabled,
+		"e2ee_mode":    string(ch.E2EEMode),
+		"source":       "http",
 	})
 	writeJSON(w, http.StatusCreated, ch)
 }
@@ -591,6 +615,8 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		RoomName:    res.RoomName,
 		Identity:    res.Identity,
 		DisplayName: res.DisplayName,
+		E2EEEnabled: ch.E2EEEnabled,
+		E2EEMode:    ch.E2EEMode,
 		ExpiresAt:   res.ExpiresAt,
 	})
 }

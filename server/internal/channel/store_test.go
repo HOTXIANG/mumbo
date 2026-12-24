@@ -212,3 +212,53 @@ func TestStoreReset(t *testing.T) {
 		t.Fatalf("expected room mumbo-root, got %q", root.RoomName())
 	}
 }
+
+func TestStoreE2EEPolicyNormalization(t *testing.T) {
+	store := NewStore()
+
+	root, err := store.Get(RootChannelID)
+	if err != nil {
+		t.Fatalf("Get(root): %v", err)
+	}
+	if root.E2EEEnabled || root.E2EEMode != E2EEModeNone {
+		t.Fatalf("expected root E2EE disabled/none, got enabled=%v mode=%q", root.E2EEEnabled, root.E2EEMode)
+	}
+
+	plain, err := store.Create(CreateRequest{Name: "Plain"})
+	if err != nil {
+		t.Fatalf("Create Plain: %v", err)
+	}
+	if plain.E2EEEnabled || plain.E2EEMode != E2EEModeNone {
+		t.Fatalf("expected plain channel E2EE disabled/none, got enabled=%v mode=%q", plain.E2EEEnabled, plain.E2EEMode)
+	}
+
+	shared, err := store.Create(CreateRequest{Name: "Secret", E2EEEnabled: true})
+	if err != nil {
+		t.Fatalf("Create Secret: %v", err)
+	}
+	if !shared.E2EEEnabled || shared.E2EEMode != E2EEModeSFrameSharedKey {
+		t.Fatalf("expected default E2EE mode %q, got enabled=%v mode=%q", E2EEModeSFrameSharedKey, shared.E2EEEnabled, shared.E2EEMode)
+	}
+
+	ratchet, err := store.Create(CreateRequest{Name: "Ratchet", E2EEEnabled: true, E2EEMode: E2EEModeSFrameRatchet})
+	if err != nil {
+		t.Fatalf("Create Ratchet: %v", err)
+	}
+	if !ratchet.E2EEEnabled || ratchet.E2EEMode != E2EEModeSFrameRatchet {
+		t.Fatalf("expected E2EE mode %q, got enabled=%v mode=%q", E2EEModeSFrameRatchet, ratchet.E2EEEnabled, ratchet.E2EEMode)
+	}
+
+	invalidCases := []struct {
+		name string
+		req  CreateRequest
+	}{
+		{name: "enabled with none", req: CreateRequest{Name: "Bad1", E2EEEnabled: true, E2EEMode: E2EEModeNone}},
+		{name: "disabled with shared key", req: CreateRequest{Name: "Bad2", E2EEEnabled: false, E2EEMode: E2EEModeSFrameSharedKey}},
+		{name: "unknown mode", req: CreateRequest{Name: "Bad3", E2EEEnabled: true, E2EEMode: E2EEMode("custom_cipher")}},
+	}
+	for _, tc := range invalidCases {
+		if _, err := store.Create(tc.req); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("%s: expected ErrInvalidInput, got %v", tc.name, err)
+		}
+	}
+}

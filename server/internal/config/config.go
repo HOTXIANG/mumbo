@@ -449,7 +449,7 @@ func validateAdminMountPath(mountPath string, mcpEnabled bool, mcpPath string) e
 	if !strings.HasPrefix(mountPath, "/") || mountPath == "/" {
 		return errors.New("MUMBO_ADMIN_MOUNT_PATH must start with / and must not be /")
 	}
-	if strings.ContainsAny(mountPath, " \t\r\n?#\\") || strings.Contains(mountPath, "..") {
+	if strings.ContainsAny(mountPath, " \t\r\n?#\\%") || strings.Contains(mountPath, "..") || strings.Contains(mountPath, "//") {
 		return errors.New("MUMBO_ADMIN_MOUNT_PATH contains invalid characters")
 	}
 	for _, reserved := range []string{"/api", "/mcp", "/healthz", "/readyz", "/metrics"} {
