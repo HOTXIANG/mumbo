@@ -1031,4 +1031,209 @@ final class MumboCoreTests: XCTestCase {
         let subReqData = try JSONEncoder().encode(subReq)
         XCTAssertEqual(try JSONDecoder().decode(MumboSubscriptionUpdateRequest.self, from: subReqData), subReq)
     }
+
+    // MARK: - SSE Event Stream & Auto-Sync
+
+    func testSSEEventParserHandlesCommentsMultilineDataLagAndEOF() {
+        var parser = MumboSSEEventParser()
+        let lines = [
+            ": connected",
+            "",
+            "id: 1",
+            "event: channel_created",
+            #"data: {"id":1,"timestamp":"2026-12-24T12:00:00Z","type":"channel_created","channel_id":"lounge","room_name":"mumbo-lounge","channel":{"id":"lounge","parent_id":"root","name":"Lounge","description":"","position":1,"max_users":0,"room_name":"mumbo-lounge","created_at":"2026-12-24T12:00:00Z"}}"#,
+            "",
+            ": keepalive",
+            "",
+            "id: 2\r",
+            "event: presence_updated\r",
+            #"data: {"id":2,"type":"presence_updated","#,
+            #"data: "participants":[{"identity":"bob","display_name":"Bob","channel_id":"lounge","room_name":"mumbo-lounge","is_muted":false,"joined_at":"2026-12-24T12:00:01Z"}]}"#,
+            "",
+            "event: lag",
+            #"data: {"reason":"replay_gap","after_id":2}"#,
+            "",
+            "id: 3",
+            "event: channel_deleted",
+            #"data: {"id":3,"type":"channel_deleted","channel_id":"lounge"}"#,
+        ]
+
+        var events: [MumboServerEvent] = []
+        for line in lines {
+            if let ev = parser.feedLine(line) {
+                events.append(ev)
+            }
+        }
+        if let trailing = parser.finishFrame() {
+            events.append(trailing)
+        }
+
+        XCTAssertEqual(events.count, 4)
+        XCTAssertEqual(events[0].type, "channel_created")
+        XCTAssertEqual(events[0].channel?.id, "lounge")
+        XCTAssertEqual(events[1].type, "presence_updated")
+        XCTAssertEqual(events[1].participants?.first?.identity, "bob")
+        XCTAssertEqual(events[2].type, "lag")
+        XCTAssertEqual(events[2].reason, "replay_gap")
+        XCTAssertEqual(events[3].type, "channel_deleted")
+        XCTAssertEqual(events[3].channelID, "lounge")
+    }
+
+    @MainActor
+    func testSessionStoreAutoSyncsLiveEventsReconnectsAndHandlesActiveChannelDeletion() async {
+        let session = makeStubSession()
+        let transport = MockVoiceTransport()
+        let encoder = JSONEncoder()
+
+        let rootChannel = MumboChannel(id: "root", parentID: nil, name: "Root", position: 0, roomName: "mumbo-root", createdAt: "2026-12-24T12:00:00Z")
+        let loungeChannel = MumboChannel(id: "lounge", parentID: "root", name: "Lounge", position: 1, roomName: "mumbo-lounge", createdAt: "2026-12-24T12:00:00Z")
+        let loungeUpdated = MumboChannel(id: "lounge", parentID: "root", name: "Lounge 2", position: 1, roomName: "mumbo-lounge", createdAt: "2026-12-24T12:00:00Z")
+        let bob = PresenceParticipant(identity: "bob", displayName: "Bob", channelID: "lounge", roomName: "mumbo-lounge", isMuted: false, joinedAt: "2026-12-24T12:00:01Z")
+
+        var restChannels = [rootChannel]
+        var restPresence: [PresenceParticipant] = []
+        var restFetchCount = 0
+
+        StubURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            let method = request.httpMethod ?? "GET"
+            switch (method, path) {
+            case ("GET", "/api/v1/server"):
+                let body = """
+                {"name":"Live Server","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":\(restChannels.count)}
+                """.data(using: .utf8)!
+                return (self.httpResponse(for: request, status: 200), body)
+            case ("GET", "/api/v1/channels"):
+                restFetchCount += 1
+                return (self.httpResponse(for: request, status: 200), try encoder.encode(ChannelsResponse(channels: restChannels)))
+            case ("GET", "/api/v1/presence"):
+                return (self.httpResponse(for: request, status: 200), try encoder.encode(PresenceResponse(participants: restPresence)))
+            case ("POST", "/api/v1/channels/root/token"):
+                let body = """
+                {"url":"ws://127.0.0.1:7880","token":"tok-root","channel_id":"root","room_name":"mumbo-root","identity":"alice","display_name":"Alice","expires_at":"2026-12-25T00:00:00Z"}
+                """.data(using: .utf8)!
+                return (self.httpResponse(for: request, status: 200), body)
+            case ("POST", "/api/v1/channels/lounge/token"):
+                let body = """
+                {"url":"ws://127.0.0.1:7880","token":"tok-lounge","channel_id":"lounge","room_name":"mumbo-lounge","identity":"alice","display_name":"Alice","expires_at":"2026-12-25T00:00:00Z"}
+                """.data(using: .utf8)!
+                return (self.httpResponse(for: request, status: 200), body)
+            default:
+                return (self.httpResponse(for: request, status: 404), #"{"error":{"code":"not_found","message":"missing"}}"#.data(using: .utf8)!)
+            }
+        }
+
+        final class StreamTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            private var callCount = 0
+            private var seenLastEventIDs: [String?] = []
+            private var firstContinuation: AsyncThrowingStream<MumboServerEvent, Error>.Continuation?
+            private var secondContinuation: AsyncThrowingStream<MumboServerEvent, Error>.Continuation?
+
+            func record(
+                lastID: String?,
+                continuation: AsyncThrowingStream<MumboServerEvent, Error>.Continuation
+            ) {
+                lock.withLock {
+                    callCount += 1
+                    seenLastEventIDs.append(lastID)
+                    if callCount == 1 {
+                        firstContinuation = continuation
+                    } else if callCount == 2 {
+                        secondContinuation = continuation
+                    } else {
+                        continuation.finish()
+                    }
+                }
+            }
+
+            func getFirst() -> AsyncThrowingStream<MumboServerEvent, Error>.Continuation? {
+                lock.withLock { firstContinuation }
+            }
+
+            func getSecond() -> AsyncThrowingStream<MumboServerEvent, Error>.Continuation? {
+                lock.withLock { secondContinuation }
+            }
+
+            func getSeenIDs() -> [String?] {
+                lock.withLock { seenLastEventIDs }
+            }
+        }
+        let tracker = StreamTracker()
+
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: testDefaults,
+            bookmarksStorageKey: "bookmarks.sse",
+            recentServersStorageKey: "recents.sse",
+            presencePollInterval: .seconds(60),
+            eventReconnectPolicy: MumboReconnectPolicy(baseDelaySeconds: 0.01, multiplier: 1.0, maxDelaySeconds: 0.02, maxAttempts: 5, jitterFraction: 0.0),
+            eventStreamFactory: { _, lastID in
+                AsyncThrowingStream { continuation in
+                    tracker.record(lastID: lastID, continuation: continuation)
+                }
+            },
+            apiClientFactory: { MumboAPIClient(baseURL: $0, session: session) }
+        )
+
+        let bookmark = MumboServerBookmark(name: "Live", baseURLString: "http://127.0.0.1:8080", identity: "alice", displayName: "Alice")
+        await store.connect(to: bookmark)
+
+        // Wait for first stream subscription to attach.
+        for _ in 0..<100 {
+            if tracker.getFirst() != nil { break }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+
+        let c1 = tracker.getFirst()
+        XCTAssertNotNil(c1)
+
+        // Emit channel_created, channel_updated, presence_updated.
+        c1?.yield(MumboServerEvent(id: 1, type: "channel_created", channelID: "lounge", roomName: "mumbo-lounge", channel: loungeChannel))
+        c1?.yield(MumboServerEvent(id: 2, type: "channel_updated", channelID: "lounge", roomName: "mumbo-lounge", channel: loungeUpdated))
+        c1?.yield(MumboServerEvent(id: 3, type: "presence_updated", participants: [bob]))
+
+        for _ in 0..<100 {
+            if store.channels.contains(where: { $0.id == "lounge" && $0.name == "Lounge 2" })
+                && store.serverParticipants == [bob] {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(store.channels.contains(where: { $0.id == "lounge" && $0.name == "Lounge 2" }))
+        XCTAssertEqual(store.serverParticipants, [bob])
+
+        // Join lounge, then drop stream so reconnect triggers REST fallback refresh with Last-Event-ID: 3.
+        await store.joinChannel(loungeUpdated)
+        XCTAssertEqual(store.activeChannelID, "lounge")
+        let fetchesBeforeDrop = restFetchCount
+        restChannels = [rootChannel, loungeUpdated]
+        restPresence = [bob]
+        c1?.finish()
+
+        for _ in 0..<200 {
+            if tracker.getSecond() != nil && restFetchCount > fetchesBeforeDrop { break }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+
+        let seenIDs = tracker.getSeenIDs()
+        let c2 = tracker.getSecond()
+        XCTAssertEqual(seenIDs.first ?? "missing", nil)
+        XCTAssertEqual(seenIDs.dropFirst().first ?? "missing", "3")
+        XCTAssertGreaterThan(restFetchCount, fetchesBeforeDrop)
+
+        // Delete active channel via SSE -> removes channel and disconnects voice transport.
+        c2?.yield(MumboServerEvent(id: 4, type: "channel_deleted", channelID: "lounge"))
+        for _ in 0..<100 {
+            if !store.channels.contains(where: { $0.id == "lounge" }) && store.activeChannelID == nil {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertFalse(store.channels.contains(where: { $0.id == "lounge" }))
+        XCTAssertNil(store.activeChannelID)
+
+        await store.disconnectFromServer()
+        c2?.finish()
+    }
 }

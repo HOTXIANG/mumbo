@@ -28,12 +28,14 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private readonly IVoiceTransport _transport;
     private readonly IBookmarkStore? _bookmarkStore;
     private readonly Func<string, MumboApiClient> _clientFactory;
+    private readonly ReconnectPolicy _eventReconnectPolicy;
     private readonly List<ServerBookmark> _bookmarks = [];
 
     private MumboApiClient? _apiClient;
     private ServerBookmark? _activeBookmark;
     private ServerInfo? _serverInfo;
     private IReadOnlyList<Channel> _channels = [];
+    private IReadOnlyList<PresenceParticipant> _serverParticipants = [];
     private IReadOnlyList<ChannelNode> _channelTree = [];
     private IReadOnlyList<FlatChannelEntry> _flatChannels = [];
     private string _searchQuery = string.Empty;
@@ -43,15 +45,23 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private bool _isBusy;
     private TransmitMode _transmitMode = TransmitMode.VoiceActivity;
     private ToastMessage? _latestToast;
+    private CancellationTokenSource? _eventStreamCts;
+    private Task? _eventStreamTask;
+    private string? _lastEventId;
 
     public MumboSessionStore(
         IVoiceTransport transport,
         IBookmarkStore? bookmarkStore = null,
-        Func<string, MumboApiClient>? clientFactory = null)
+        Func<string, MumboApiClient>? clientFactory = null,
+        ReconnectPolicy? eventReconnectPolicy = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _bookmarkStore = bookmarkStore;
         _clientFactory = clientFactory ?? (url => new MumboApiClient(url));
+        _eventReconnectPolicy = eventReconnectPolicy ?? new ReconnectPolicy(
+            baseDelay: TimeSpan.FromMilliseconds(250),
+            maxDelay: TimeSpan.FromSeconds(15),
+            maxAttempts: int.MaxValue);
 
         _transport.StateChanged += OnTransportStateChanged;
 
@@ -86,6 +96,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     {
         get => _channels;
         private set => SetProperty(ref _channels, value);
+    }
+
+    public IReadOnlyList<PresenceParticipant> ServerParticipants
+    {
+        get => _serverParticipants;
+        private set => SetProperty(ref _serverParticipants, value);
     }
 
     public IReadOnlyList<ChannelNode> ChannelTree
@@ -206,15 +222,22 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             ServerInfo info = await client.GetServerInfoAsync(cancellationToken).ConfigureAwait(false);
             IReadOnlyList<Channel> channels = await client.ListChannelsAsync(cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<PresenceParticipant> presence = await TryFetchPresenceAsync(client, cancellationToken)
+                .ConfigureAwait(false);
+
+            await StopEventStreamAsync().ConfigureAwait(false);
 
             _apiClient = client;
+            _lastEventId = null;
             ActiveBookmark = bookmark;
             ServerInfo = info;
             LatencyMs = stopwatch.ElapsedMilliseconds;
             IsConnected = true;
 
             ApplyChannels(channels);
+            ServerParticipants = presence;
             SelectedChannelId ??= info.RootChannelId;
+            StartEventStream(client);
             PushToast("Connected", $"Connected to {info.Name} ({LatencyMs} ms).", ToastSeverity.Success);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -231,14 +254,17 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     public async Task DisconnectAsync(CancellationToken cancellationToken = default)
     {
+        await StopEventStreamAsync().ConfigureAwait(false);
         await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
         _apiClient = null;
+        _lastEventId = null;
         ActiveBookmark = null;
         ServerInfo = null;
         LatencyMs = null;
         IsConnected = false;
         SelectedChannelId = null;
         ApplyChannels([]);
+        ServerParticipants = [];
         PushToast("Disconnected", "Disconnected from server.", ToastSeverity.Info);
     }
 
@@ -249,7 +275,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         try
         {
             IReadOnlyList<Channel> channels = await client.ListChannelsAsync(cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<PresenceParticipant> presence = await TryFetchPresenceAsync(client, cancellationToken)
+                .ConfigureAwait(false);
             ApplyChannels(channels);
+            ServerParticipants = presence;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -427,6 +456,269 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     public void Dispose()
     {
         _transport.StateChanged -= OnTransportStateChanged;
+        CancellationTokenSource? cts = Interlocked.Exchange(ref _eventStreamCts, null);
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed by StopEventStreamAsync.
+            }
+
+            cts.Dispose();
+        }
+    }
+
+    private void StartEventStream(MumboApiClient client)
+    {
+        var cts = new CancellationTokenSource();
+        CancellationTokenSource? previous = Interlocked.Exchange(ref _eventStreamCts, cts);
+        if (previous is not null)
+        {
+            previous.Cancel();
+            previous.Dispose();
+        }
+
+        SynchronizationContext? uiContext = SynchronizationContext.Current;
+        _eventStreamTask = Task.Run(() => RunEventStreamLoopAsync(client, uiContext, cts.Token));
+    }
+
+    private async Task StopEventStreamAsync()
+    {
+        CancellationTokenSource? cts = Interlocked.Exchange(ref _eventStreamCts, null);
+        Task? task = Interlocked.Exchange(ref _eventStreamTask, null);
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Ignore if already disposed.
+            }
+        }
+
+        if (task is not null)
+        {
+            try
+            {
+                await task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected on disconnect/shutdown.
+            }
+        }
+
+        cts?.Dispose();
+    }
+
+    private async Task RunEventStreamLoopAsync(
+        MumboApiClient client,
+        SynchronizationContext? uiContext,
+        CancellationToken cancellationToken)
+    {
+        int attempt = 0;
+        bool needsFallbackRefresh = false;
+
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                if (needsFallbackRefresh)
+                {
+                    await RefreshSilentlyAsync(client, uiContext, cancellationToken).ConfigureAwait(false);
+                    needsFallbackRefresh = false;
+                }
+
+                await foreach (ServerEvent ev in client.StreamEventsAsync(_lastEventId, cancellationToken)
+                    .ConfigureAwait(false))
+                {
+                    attempt = 0;
+                    if (ev.Id is { } eventId)
+                    {
+                        _lastEventId = eventId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    }
+
+                    if (string.Equals(ev.Type, "lag", StringComparison.Ordinal))
+                    {
+                        await RefreshSilentlyAsync(client, uiContext, cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    await HandleServerEventAsync(ev, uiContext, cancellationToken).ConfigureAwait(false);
+                }
+
+                needsFallbackRefresh = true;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (MumboApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                // Server does not expose /api/v1/events (older version). Stop retrying SSE cleanly.
+                return;
+            }
+            catch (Exception)
+            {
+                needsFallbackRefresh = true;
+            }
+
+            if (cancellationToken.IsCancellationRequested || !_eventReconnectPolicy.ShouldRetry(attempt))
+            {
+                return;
+            }
+
+            TimeSpan delay = _eventReconnectPolicy.GetDelay(attempt);
+            attempt++;
+            try
+            {
+                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+        }
+    }
+
+    private async Task RefreshSilentlyAsync(
+        MumboApiClient client,
+        SynchronizationContext? uiContext,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            IReadOnlyList<Channel> channels = await client.ListChannelsAsync(cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<PresenceParticipant> presence = await TryFetchPresenceAsync(client, cancellationToken)
+                .ConfigureAwait(false);
+            DispatchStateUpdate(uiContext, () =>
+            {
+                if (!ReferenceEquals(_apiClient, client))
+                {
+                    return;
+                }
+
+                ApplyChannels(channels);
+                ServerParticipants = presence;
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            // Keep existing state and retry on next loop iteration.
+        }
+    }
+
+    private async Task HandleServerEventAsync(
+        ServerEvent ev,
+        SynchronizationContext? uiContext,
+        CancellationToken cancellationToken)
+    {
+        switch (ev.Type)
+        {
+            case "channel_created":
+            case "channel_updated":
+                if (ev.Channel is { } channel)
+                {
+                    DispatchStateUpdate(uiContext, () => UpsertChannel(channel));
+                }
+
+                break;
+
+            case "channel_deleted":
+                if (!string.IsNullOrWhiteSpace(ev.ChannelId))
+                {
+                    string deletedId = ev.ChannelId;
+                    DispatchStateUpdate(uiContext, () => RemoveChannel(deletedId));
+                    if (ActiveChannelId == deletedId)
+                    {
+                        await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                }
+
+                break;
+
+            case "presence_updated":
+                if (ev.Participants is { } participants)
+                {
+                    DispatchStateUpdate(uiContext, () => ServerParticipants = participants);
+                }
+
+                break;
+        }
+    }
+
+    private void UpsertChannel(Channel updated)
+    {
+        var next = new List<Channel>(_channels.Count + 1);
+        bool replaced = false;
+        foreach (Channel existing in _channels)
+        {
+            if (existing.Id == updated.Id)
+            {
+                next.Add(updated);
+                replaced = true;
+            }
+            else
+            {
+                next.Add(existing);
+            }
+        }
+
+        if (!replaced)
+        {
+            next.Add(updated);
+        }
+
+        ApplyChannels(next);
+    }
+
+    private void RemoveChannel(string channelId)
+    {
+        var next = _channels.Where(c => c.Id != channelId).ToList();
+        if (next.Count != _channels.Count)
+        {
+            ApplyChannels(next);
+            if (SelectedChannelId == channelId)
+            {
+                SelectedChannelId = ServerInfo?.RootChannelId;
+            }
+        }
+    }
+
+    private static async Task<IReadOnlyList<PresenceParticipant>> TryFetchPresenceAsync(
+        MumboApiClient client,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await client.GetPresenceAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (MumboApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            return [];
+        }
+    }
+
+    private static void DispatchStateUpdate(SynchronizationContext? uiContext, Action action)
+    {
+        if (uiContext is not null)
+        {
+            uiContext.Post(_ => action(), null);
+        }
+        else
+        {
+            action();
+        }
     }
 
     private void ApplyChannels(IReadOnlyList<Channel> channels)

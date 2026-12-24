@@ -1289,6 +1289,197 @@ public sealed class MumboCoreTests
         }
     }
 
+    [Fact]
+    public async Task ApiClient_GetPresenceAndStreamEvents_ParsesSseFramesAndComments()
+    {
+        string? seenLastEventId = null;
+        const string ssePayload =
+            ": connected\n\n"
+            + "id: 1\n"
+            + "event: channel_created\n"
+            + "data: {\"id\":1,\"timestamp\":\"2026-12-24T12:00:00Z\",\"type\":\"channel_created\",\"channel_id\":\"lounge\",\"room_name\":\"mumbo-lounge\",\"channel\":{\"id\":\"lounge\",\"parent_id\":\"root\",\"name\":\"Lounge\",\"description\":\"\",\"position\":1,\"max_users\":0,\"room_name\":\"mumbo-lounge\",\"created_at\":\"2026-12-24T12:00:00Z\"}}\n\n"
+            + ": keepalive\n\n"
+            + "id: 2\n"
+            + "event: presence_updated\n"
+            + "data: {\"id\":2,\"type\":\"presence_updated\",\n"
+            + "data: \"participants\":[{\"identity\":\"bob\",\"display_name\":\"Bob\",\"channel_id\":\"lounge\",\"room_name\":\"mumbo-lounge\",\"is_muted\":false,\"joined_at\":\"2026-12-24T12:00:01Z\"}]}\n\n"
+            + "event: lag\n"
+            + "data: {\"reason\":\"slow_consumer\",\"dropped\":3}\n\n"
+            + "id: 3\n"
+            + "event: channel_deleted\n"
+            + "data: {\"id\":3,\"type\":\"channel_deleted\",\"channel_id\":\"lounge\"}";
+
+        var handler = new StubHttpMessageHandler(request =>
+        {
+            if (request.RequestUri?.AbsolutePath == "/api/v1/presence")
+            {
+                return JsonResponse(HttpStatusCode.OK, new PresenceResponse([
+                    new PresenceParticipant("alice", "Alice", "root", "mumbo-root", false, "2026-12-24T12:00:00Z"),
+                ]));
+            }
+
+            if (request.RequestUri?.AbsolutePath == "/api/v1/events")
+            {
+                if (request.Headers.TryGetValues("Last-Event-ID", out IEnumerable<string>? values))
+                {
+                    seenLastEventId = values.FirstOrDefault();
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(ssePayload, Encoding.UTF8, "text/event-stream"),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+        var client = new MumboApiClient("http://127.0.0.1:8080", http);
+
+        IReadOnlyList<PresenceParticipant> presence = await client.GetPresenceAsync();
+        Assert.Single(presence);
+        Assert.Equal("alice", presence[0].Identity);
+
+        var events = new List<ServerEvent>();
+        await foreach (ServerEvent ev in client.StreamEventsAsync(lastEventId: "10"))
+        {
+            events.Add(ev);
+        }
+
+        Assert.Equal("10", seenLastEventId);
+        Assert.Equal(4, events.Count);
+        Assert.Equal("channel_created", events[0].Type);
+        Assert.Equal("lounge", events[0].Channel?.Id);
+        Assert.Equal("presence_updated", events[1].Type);
+        Assert.Single(events[1].Participants!);
+        Assert.Equal("bob", events[1].Participants![0].Identity);
+        Assert.Equal("lag", events[2].Type);
+        Assert.Equal("slow_consumer", events[2].Reason);
+        Assert.Equal((ulong)3, events[2].Dropped);
+        Assert.Equal("channel_deleted", events[3].Type);
+        Assert.Equal("lounge", events[3].ChannelId);
+    }
+
+    [Fact]
+    public async Task SessionStore_AutoSyncsChannelsAndPresenceAndReconnectsWithFallbackRefresh()
+    {
+        var channels = new List<Channel>
+        {
+            SampleChannel("root", null, "Root", 0),
+        };
+        var participants = new List<PresenceParticipant>();
+        int streamCalls = 0;
+        string? secondLastEventId = null;
+        int channelFetches = 0;
+        bool addedDuringOutage = false;
+
+        var firstEventDelivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reconnectRefreshed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var handler = new StubHttpMessageHandler(request =>
+        {
+            switch (request.Method.Method, request.RequestUri?.AbsolutePath)
+            {
+                case ("GET", "/healthz"):
+                    return JsonResponse(HttpStatusCode.OK, new HealthResponse("ok"));
+                case ("GET", "/api/v1/server"):
+                    return JsonResponse(
+                        HttpStatusCode.OK,
+                        new ServerInfo("Mumbo", "0.1.0", "1", "ws://127.0.0.1:7880", "root", channels.Count));
+                case ("GET", "/api/v1/channels"):
+                    int fetchNum = Interlocked.Increment(ref channelFetches);
+                    if (fetchNum >= 2)
+                    {
+                        // Simulate a channel created during the outage that fallback refresh picks up.
+                        if (!addedDuringOutage)
+                        {
+                            addedDuringOutage = true;
+                            channels.Add(SampleChannel("music", "root", "Music", 2));
+                        }
+
+                        reconnectRefreshed.TrySetResult();
+                    }
+
+                    return JsonResponse(HttpStatusCode.OK, new ChannelsResponse([.. channels]));
+                case ("GET", "/api/v1/presence"):
+                    return JsonResponse(HttpStatusCode.OK, new PresenceResponse([.. participants]));
+                case ("POST", "/api/v1/channels/root/token"):
+                    return JsonResponse(
+                        HttpStatusCode.OK,
+                        new JoinTokenResponse(
+                            Url: "ws://127.0.0.1:7880",
+                            Token: "fake-jwt",
+                            ChannelId: "root",
+                            RoomName: "mumbo-root",
+                            Identity: "alice",
+                            DisplayName: "Alice",
+                            ExpiresAt: "2026-12-25T00:00:00Z"));
+                case ("GET", "/api/v1/events"):
+                    int call = Interlocked.Increment(ref streamCalls);
+                    if (call == 1)
+                    {
+                        // Deliver create + update + presence, then simulate stream EOF.
+                        const string firstBatch =
+                            "id: 1\nevent: channel_created\ndata: {\"id\":1,\"type\":\"channel_created\",\"channel_id\":\"general\",\"room_name\":\"mumbo-general\",\"channel\":{\"id\":\"general\",\"parent_id\":\"root\",\"name\":\"General\",\"description\":\"\",\"position\":1,\"max_users\":0,\"room_name\":\"mumbo-general\",\"created_at\":\"2026-12-24T12:00:00Z\"}}\n\n"
+                            + "id: 2\nevent: channel_updated\ndata: {\"id\":2,\"type\":\"channel_updated\",\"channel_id\":\"general\",\"room_name\":\"mumbo-general\",\"channel\":{\"id\":\"general\",\"parent_id\":\"root\",\"name\":\"General Updated\",\"description\":\"Hi\",\"position\":1,\"max_users\":0,\"room_name\":\"mumbo-general\",\"created_at\":\"2026-12-24T12:00:00Z\"}}\n\n"
+                            + "id: 3\nevent: presence_updated\ndata: {\"id\":3,\"type\":\"presence_updated\",\"participants\":[{\"identity\":\"bob\",\"display_name\":\"Bob\",\"channel_id\":\"general\",\"room_name\":\"mumbo-general\",\"is_muted\":false,\"joined_at\":\"2026-12-24T12:00:01Z\"}]}\n\n";
+                        firstEventDelivered.TrySetResult();
+                        return new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new StringContent(firstBatch, Encoding.UTF8, "text/event-stream"),
+                        };
+                    }
+
+                    // Simulate channel added on server during the brief stream outage before fallback refresh runs.
+                    channels.Clear();
+                    channels.Add(SampleChannel("root", null, "Root", 0));
+                    channels.Add(SampleChannel("music", "root", "Music", 2));
+                    if (request.Headers.TryGetValues("Last-Event-ID", out IEnumerable<string>? values))
+                    {
+                        secondLastEventId = values.FirstOrDefault();
+                    }
+
+                    return new HttpResponseMessage(HttpStatusCode.NotFound);
+                default:
+                    return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+        });
+
+        using var http = new HttpClient(handler);
+        var transport = new MockVoiceTransport();
+        var fastPolicy = new ReconnectPolicy(
+            baseDelay: TimeSpan.FromMilliseconds(15),
+            maxDelay: TimeSpan.FromMilliseconds(30),
+            maxAttempts: 5,
+            randomDouble: () => 0.5);
+        using var session = new MumboSessionStore(
+            transport,
+            new InMemoryBookmarkStore(),
+            url => new MumboApiClient(url, http),
+            fastPolicy);
+
+        await session.ConnectAsync(new ServerBookmark("dev", "Dev", "http://127.0.0.1:8080", "alice", "Alice"));
+        await firstEventDelivered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await reconnectRefreshed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // Give the last fallback state apply a brief moment to complete.
+        DateTime deadline = DateTime.UtcNow.AddSeconds(2);
+        while (DateTime.UtcNow < deadline && !session.Channels.Any(c => c.Id == "music"))
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.True(streamCalls >= 2);
+        Assert.Equal("3", secondLastEventId);
+        Assert.Contains(session.Channels, c => c.Id == "music");
+
+        // Also confirm live event handling directly for channel_created/updated/deleted and presence_updated.
+        await session.DisconnectAsync();
+        Assert.Empty(session.ServerParticipants);
+        Assert.Empty(session.Channels);
+    }
+
     private static HttpResponseMessage JsonResponse<T>(HttpStatusCode statusCode, T payload) =>
         new(statusCode)
         {

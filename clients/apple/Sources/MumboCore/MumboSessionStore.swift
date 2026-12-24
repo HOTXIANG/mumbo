@@ -47,7 +47,11 @@ public final class MumboSessionStore: ObservableObject {
     private let recentServersStorageKey: String
     private let apiClientFactory: @Sendable (URL) -> MumboAPIClient
     private let presencePollInterval: Duration
+    private let eventReconnectPolicy: MumboReconnectPolicy
+    private let eventStreamFactory: @Sendable (MumboAPIClient, String?) -> AsyncThrowingStream<MumboServerEvent, Error>
     private var apiClient: MumboAPIClient?
+    private var eventStreamTask: Task<Void, Never>?
+    private var lastEventID: String?
     private var presencePollTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
 
@@ -59,6 +63,14 @@ public final class MumboSessionStore: ObservableObject {
         bookmarksStorageKey: String = MumboSessionStore.defaultBookmarksStorageKey,
         recentServersStorageKey: String = MumboSessionStore.defaultRecentServersStorageKey,
         presencePollInterval: Duration = .seconds(5),
+        eventReconnectPolicy: MumboReconnectPolicy = MumboReconnectPolicy(
+            baseDelaySeconds: 0.25,
+            multiplier: 2.0,
+            maxDelaySeconds: 15.0,
+            maxAttempts: .max,
+            jitterFraction: 0.2
+        ),
+        eventStreamFactory: (@Sendable (MumboAPIClient, String?) -> AsyncThrowingStream<MumboServerEvent, Error>)? = nil,
         apiClientFactory: @escaping @Sendable (URL) -> MumboAPIClient = { MumboAPIClient(baseURL: $0) }
     ) {
         self.voiceTransport = voiceTransport ?? MockVoiceTransport()
@@ -66,6 +78,10 @@ public final class MumboSessionStore: ObservableObject {
         self.bookmarksStorageKey = bookmarksStorageKey
         self.recentServersStorageKey = recentServersStorageKey
         self.presencePollInterval = presencePollInterval
+        self.eventReconnectPolicy = eventReconnectPolicy
+        self.eventStreamFactory = eventStreamFactory ?? { client, lastID in
+            client.streamEvents(lastEventID: lastID)
+        }
         self.apiClientFactory = apiClientFactory
         self.bookmarks = Self.loadBookmarks(from: userDefaults, key: bookmarksStorageKey)
         self.recentServers = Self.loadRecentServers(from: userDefaults, key: recentServersStorageKey)
@@ -80,6 +96,7 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     deinit {
+        eventStreamTask?.cancel()
         presencePollTask?.cancel()
         toastDismissTask?.cancel()
     }
@@ -281,13 +298,16 @@ public final class MumboSessionStore: ObservableObject {
                 clearServerScopedState()
             }
 
+            stopEventStream()
             apiClient = client
+            lastEventID = nil
             activeBookmark = normalizedBookmark
             serverInfo = info
             channels = fetchedChannels
             serverParticipants = fetchedPresence
             channelFilterText = ""
             recordRecentServer(from: normalizedBookmark, serverName: info.name)
+            startEventStream(for: client)
             startPresencePolling()
 
             if autoJoinRoot,
@@ -302,22 +322,31 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     public func refreshChannelsAndPresence() async {
+        await refreshChannelsAndPresence(silent: false)
+    }
+
+    private func refreshChannelsAndPresence(silent: Bool) async {
         guard let apiClient else { return }
         do {
             async let channelsTask = apiClient.listChannels()
             async let presenceTask = apiClient.fetchPresence()
             let (fetchedChannels, fetchedPresence) = try await (channelsTask, presenceTask)
+            guard self.apiClient?.baseURL == apiClient.baseURL else { return }
             channels = fetchedChannels
             serverParticipants = fetchedPresence
         } catch {
-            showToast("Refresh failed: \(error.localizedDescription)", type: .error)
+            if !silent {
+                showToast("Refresh failed: \(error.localizedDescription)", type: .error)
+            }
         }
     }
 
     public func disconnectFromServer() async {
+        stopEventStream()
         stopPresencePolling()
         await voiceTransport.disconnect()
         apiClient = nil
+        lastEventID = nil
         activeBookmark = nil
         serverInfo = nil
         channels = []
@@ -670,7 +699,97 @@ public final class MumboSessionStore: ObservableObject {
         }
     }
 
-    // MARK: - Presence Polling
+    // MARK: - Real-Time Event Stream (SSE) & Presence Polling Fallback
+
+    private func startEventStream(for client: MumboAPIClient) {
+        stopEventStream()
+        let policy = eventReconnectPolicy
+        let factory = eventStreamFactory
+        eventStreamTask = Task { [weak self] in
+            var attempt = 0
+            var needsFallbackRefresh = false
+
+            while !Task.isCancelled {
+                guard let self else { break }
+                guard self.apiClient?.baseURL == client.baseURL else { break }
+
+                if needsFallbackRefresh {
+                    await self.refreshChannelsAndPresence(silent: true)
+                    needsFallbackRefresh = false
+                }
+
+                do {
+                    let stream = factory(client, self.lastEventID)
+                    for try await event in stream {
+                        guard !Task.isCancelled else { break }
+                        guard self.apiClient?.baseURL == client.baseURL else { break }
+                        attempt = 0
+                        if let eventID = event.id {
+                            self.lastEventID = String(eventID)
+                        }
+                        if event.type == "lag" {
+                            await self.refreshChannelsAndPresence(silent: true)
+                            continue
+                        }
+                        await self.applyServerEvent(event)
+                    }
+                    needsFallbackRefresh = true
+                } catch is CancellationError {
+                    break
+                } catch let MumboAPIError.httpError(statusCode, _, _) where statusCode == 404 {
+                    // Older server without GET /api/v1/events; rely on polling fallback cleanly.
+                    break
+                } catch {
+                    needsFallbackRefresh = true
+                }
+
+                guard !Task.isCancelled else { break }
+                attempt += 1
+                if policy.maxAttempts > 0, attempt > policy.maxAttempts {
+                    break
+                }
+                let delaySeconds = policy.delay(forAttempt: attempt, jitterUnit: Double.random(in: 0.0...1.0))
+                let delayMs = max(0, Int((delaySeconds * 1000.0).rounded()))
+                if delayMs > 0 {
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                }
+            }
+        }
+    }
+
+    private func stopEventStream() {
+        eventStreamTask?.cancel()
+        eventStreamTask = nil
+    }
+
+    private func applyServerEvent(_ event: MumboServerEvent) async {
+        switch event.type {
+        case "channel_created", "channel_updated":
+            if let channel = event.channel {
+                if let idx = channels.firstIndex(where: { $0.id == channel.id }) {
+                    channels[idx] = channel
+                } else {
+                    channels.append(channel)
+                }
+            }
+        case "channel_deleted":
+            let targetID = event.channelID ?? event.channel?.id
+            if let targetID, !targetID.isEmpty {
+                channels.removeAll { $0.id == targetID }
+                if activeChannelID == targetID {
+                    await voiceTransport.disconnect()
+                    activeChannelID = nil
+                    syncFromTransport()
+                }
+            }
+        case "presence_updated":
+            if let participants = event.participants {
+                serverParticipants = participants
+            }
+        default:
+            break
+        }
+    }
 
     private func startPresencePolling() {
         stopPresencePolling()

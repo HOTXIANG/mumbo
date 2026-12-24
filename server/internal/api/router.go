@@ -58,6 +58,8 @@ type Server struct {
 	startedAt            time.Time
 	sharedAdminRoutes    bool
 	sseHeartbeat         time.Duration
+	publicEvents         *PublicEventHub
+	publicEventSubBuf    int
 	tokenLimiter         *clientRateLimiter
 	channelCreateLimiter *clientRateLimiter
 	logger               *slog.Logger
@@ -118,6 +120,13 @@ func WithPresenceTracker(pt *presence.Tracker) Option {
 func WithEventLog(l *events.Log) Option {
 	return func(s *Server) {
 		s.eventLog = l
+	}
+}
+
+// WithPublicEventHub wires a shared PublicEventHub for GET /api/v1/events.
+func WithPublicEventHub(hub *PublicEventHub) Option {
+	return func(s *Server) {
+		s.publicEvents = hub
 	}
 }
 
@@ -241,6 +250,15 @@ func NewHandlerWithOptions(
 	if s.eventLog == nil {
 		s.eventLog = events.NewLog(events.DefaultLogCapacity)
 	}
+	if s.publicEvents == nil {
+		s.publicEvents = NewPublicEventHub(defaultPublicEventCapacity)
+	}
+	if s.channels != nil {
+		s.channels.AddChangeListener(s.publicEvents.PublishChannelChange)
+	}
+	if s.presence != nil {
+		s.presence.AddChangeListener(s.publicEvents.PublishPresenceChange)
+	}
 	if s.auditStore == nil {
 		s.auditStore = audit.NewMemoryStore()
 	}
@@ -284,6 +302,7 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("DELETE /api/v1/channels/{id}", s.handleDeleteChannel)
 	mux.HandleFunc("POST /api/v1/channels/{id}/token", s.rateLimitMiddleware("token_mint", s.tokenLimiter, s.handleCreateToken))
 	mux.HandleFunc("GET /api/v1/presence", s.handleListPresence)
+	mux.HandleFunc("GET /api/v1/events", s.handleEventsStream)
 	mux.HandleFunc("POST /api/v1/webhooks/livekit", s.handleLiveKitWebhook)
 
 	if cfg.MCPEnabled {
