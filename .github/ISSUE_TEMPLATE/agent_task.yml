@@ -1,0 +1,83 @@
+name: Agent-Executable Task / 可执行开发任务 (Recommended)
+description: Self-contained task spec that any cold-start AI agent or contributor can execute without chat context.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This form enforces zero-context executability (`.github/workflows/issue-readiness.yml`).
+        Do **not** include chat-only references (e.g. "as discussed earlier", "如刚才所说").
+        Never paste real secrets, tokens, or local machine addresses.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Primary Platform / Component
+      options:
+        - Go Server
+        - Apple iOS/macOS
+        - Android
+        - Windows
+        - Linux
+        - Web
+        - LiveKit Fork
+        - Protocol/Infra
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: Background & Goal
+      description: Concrete problem, motivation, and expected behavior.
+      placeholder: |
+        Explain what needs to change and why, including all context needed without reading prior chat history.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope & Code Entrypoints
+      description: Exact directories, files, APIs, or symbols in scope.
+      placeholder: |
+        - `server/internal/api/router.go`
+        - `server/internal/api/router_test.go`
+    validations:
+      required: true
+  - type: textarea
+    id: non_goals
+    attributes:
+      label: Non-Goals
+      description: Explicitly list what must NOT be modified or expanded.
+      placeholder: |
+        - Do not modify `protocol/openapi.yaml` or unrelated client modules.
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Design Constraints & Dependencies
+      description: Contract/security constraints and `Depends on #<id>` (or `None`).
+      placeholder: |
+        - Depends on: None
+        - Keep zero new dependencies.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      description: Verifiable task checkboxes (`- [ ] ...`).
+      placeholder: |
+        - [ ] Behavior matches the spec above.
+        - [ ] Unit/integration tests added and passing.
+        - [ ] Contracts/docs synced if public schemas changed.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification Commands
+      description: Copy-pasteable commands proving the acceptance criteria pass.
+      render: shell
+      placeholder: |
+        cd server && go vet ./... && go test -race ./...
+    validations:
+      required: true

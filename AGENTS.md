@@ -2,6 +2,16 @@
 
 Concise guidance for automated coding agents working in `HOTXIANG/mumbo`.
 
+## Mandatory Agent Development Workflow (Read First!)
+
+Every AI agent and human contributor **MUST** follow [`docs/DEVELOPMENT_RULES.md`](docs/DEVELOPMENT_RULES.md):
+
+1. **Pre-Read:** Read `AGENTS.md`, `docs/DEVELOPMENT_RULES.md`, and untracked `AGENTS.local.md` (if present; **never** commit `AGENTS.local.md` or `*.local.md`).
+2. **Issue-First (Zero-Context Executable):** Create a self-contained GitHub Issue before writing code or docs — include Background & Goal, Scope & exact Code Entrypoints, explicit Non-Goals, Dependencies (`Depends on #<id>` or `None`), Acceptance Criteria (`- [ ]`), and exact Verification Commands (no chat-only references).
+3. **Claim & Isolate:** Check `scripts/agent-flow.sh ready` and claim with `scripts/agent-flow.sh claim <id> --agent <name>` (`status:in-progress` + claim comment + isolated worktree from `origin/main`). **Never** commit, push, or force-push directly to `main`.
+4. **PR & CI-Gated Auto-Merge:** Submit via `scripts/agent-flow.sh pr-submit --issue <id> --title "<type>(<scope>): <summary>" --body-file <pr.md>`. Same-repo non-draft PRs automatically squash-merge once `Repo Hygiene & YAML Validation` and `CI Gate` pass (opt out with `do-not-merge` / `status:blocked`).
+5. **Contract Sync & Cleanup:** Keep `protocol/`, `server/`, `core/`, and clients synced; never commit secrets or build artifacts; run `scripts/agent-flow.sh cleanup <pr> <worktree>` after merge.
+
 ## Repository Layout
 
 - `server/` — Go control plane (`github.com/HOTXIANG/mumbo/server`). Entrypoint: `cmd/mumbo-server`.
@@ -28,9 +38,9 @@ Run only the checks relevant to your change (or `make test-all` when changing sh
   `cd core && cargo fmt --check && cargo clippy -- -D warnings && cargo test`
 - **Web (`clients/web/`)**:
   `node --test clients/web/test/mcp.test.ts` (and `cd clients/web && npx tsc --noEmit` when dependencies are installed)
-- **Repo / YAML / Shell**:
-  `ruby -ryaml -e 'Dir[".github/**/*.yml","deploy/*.yml","protocol/*.yaml"].each { |f| YAML.load_file(f) }'`
-  `bash -n scripts/dev-livekit.sh`
+- **Repo / YAML / Shell / Governance**:
+  `make test-governance` (`python3 -m unittest discover -s scripts -p 'test_*.py' -v && for f in scripts/*.sh; do test -x "$f" && bash -n "$f"; done`)
+  `ruby -ryaml -e 'Dir[".github/**/*.yml",".github/**/*.yaml","deploy/*.yml","protocol/*.yaml"].each { |f| YAML.load_file(f) }'`
 
 ## AI-Native & MCP Debugging
 

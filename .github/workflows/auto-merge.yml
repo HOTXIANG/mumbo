@@ -1,0 +1,42 @@
+name: Auto Merge
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, ready_for_review, unlabeled]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  enable-auto-merge:
+    name: Enable CI-Gated Squash Auto-Merge
+    if: >
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft &&
+      !contains(github.event.pull_request.labels.*.name, 'do-not-merge') &&
+      !contains(github.event.pull_request.labels.*.name, 'status:blocked')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enable squash auto-merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          already=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json autoMergeRequest --jq '.autoMergeRequest != null')
+          if [[ "$already" == "true" ]]; then
+            echo "Auto-merge already enabled on PR #${PR_NUMBER}."
+            exit 0
+          fi
+          if out=$(gh pr merge "$PR_NUMBER" --repo "$REPO" --auto --squash --delete-branch 2>&1); then
+            echo "$out"
+            exit 0
+          fi
+          if grep -qiE "already enabled|clean status" <<<"$out"; then
+            echo "$out"
+            exit 0
+          fi
+          echo "::error::Failed to enable auto-merge on PR #${PR_NUMBER}: $out"
+          exit 1

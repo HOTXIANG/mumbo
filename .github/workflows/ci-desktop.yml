@@ -1,20 +1,7 @@
 name: CI Desktop Core
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "core/**"
-      - "clients/linux/**"
-      - "clients/windows/**"
-      - ".github/workflows/ci-desktop.yml"
-  pull_request:
-    branches: [main]
-    paths:
-      - "core/**"
-      - "clients/linux/**"
-      - "clients/windows/**"
-      - ".github/workflows/ci-desktop.yml"
+  workflow_call:
   workflow_dispatch:
 
 permissions:

@@ -1,16 +1,16 @@
 ## Summary
 
-<!-- Describe what this PR changes and why. -->
+<!-- Describe what this PR changes and why. Title must follow Conventional Commits: `<type>(<scope>): <summary>`. -->
 
 ## Linked Issue
 
-<!-- e.g. Closes #12 or Part of #3 -->
+<!-- Required by pr-governance. Use Closes #<id>, Fixes #<id>, Resolves #<id>, or Part of #<id> pointing to a real Issue. -->
 - Closes #
 
 ## Affected Areas
 
 - [ ] `server/` (Go control plane)
-- [ ] `protocol/` (`openapi.yaml` contract)
+- [ ] `protocol/` (`openapi.yaml` / `mcp.yaml` contracts)
 - [ ] `core/` (shared Rust workspace / FFI)
 - [ ] `clients/apple/` (SwiftUI + LiveKit Swift SDK)
 - [ ] `clients/android/` (Kotlin + Jetpack Compose)
@@ -23,19 +23,20 @@
 
 ## Verification & Test Evidence
 
-<!-- Paste commands run and summarized results. -->
+<!-- Required by pr-governance. Replace with actual commands run and summarized outputs (comment-only placeholders fail CI). -->
 
 ```text
 # e.g.
 # make test-server -> PASS
-# make test-apple  -> PASS
-# make test-core   -> PASS
 ```
 
 ## Checklist
 
-- [ ] Changes stay focused on the linked Issue; no unrelated edits or stray binaries.
-- [ ] API changes are reflected in `protocol/openapi.yaml` and aligned client/core models.
+- [ ] A zero-context executable Issue was created before development and linked above.
+- [ ] PR title follows Conventional Commits (`<type>(<scope>): <summary>`).
+- [ ] Changes stay focused on the linked Issue; no unrelated edits, stray binaries, or `*.local.md` files.
+- [ ] API/MCP changes are reflected in `protocol/openapi.yaml` / `protocol/mcp.yaml` and aligned client/core models.
 - [ ] No real secrets, tokens, or private keys committed.
 - [ ] Native-first SDK boundaries are respected (no WebView wrappers for native clients).
 - [ ] Docs / ADRs updated where architecture or configuration changed.
+- [ ] CI-gated squash auto-merge is expected once `Repo Hygiene & YAML Validation` and `CI Gate` pass (add `do-not-merge` or `status:blocked` to opt out).
