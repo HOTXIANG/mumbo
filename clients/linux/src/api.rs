@@ -99,6 +99,12 @@ impl StdHttpTransport {
 
 impl HttpTransport for StdHttpTransport {
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, ApiError> {
+        if !is_valid_http_token(&request.method) {
+            return Err(ApiError::InvalidArgument(format!(
+                "invalid HTTP method '{}'",
+                request.method
+            )));
+        }
         let parsed = ParsedUrl::parse(&request.url)?;
         let addr_str = format!("{}:{}", parsed.connect_host(), parsed.port);
         let mut addrs = addr_str
@@ -310,11 +316,50 @@ fn build_http_error(resp: &HttpResponse) -> ApiError {
     }
 }
 
+fn has_ctl_or_whitespace(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_ascii_control() || c.is_ascii_whitespace())
+}
+
+fn is_valid_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
 fn normalize_base_url(base_url: &str) -> Result<String, ApiError> {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err(ApiError::InvalidBaseUrl(
             "URL must not be empty".to_string(),
+        ));
+    }
+    if has_ctl_or_whitespace(trimmed) {
+        return Err(ApiError::InvalidBaseUrl(
+            "URL must not contain whitespace or control characters".to_string(),
+        ));
+    }
+    if trimmed.contains(['?', '#']) {
+        return Err(ApiError::InvalidBaseUrl(
+            "base URL must not contain query string or fragment".to_string(),
         ));
     }
     let (scheme, _) = trimmed.split_once("://").ok_or_else(|| {
@@ -323,6 +368,14 @@ fn normalize_base_url(base_url: &str) -> Result<String, ApiError> {
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return Err(ApiError::InvalidBaseUrl(format!(
             "unsupported scheme '{scheme}'"
+        )));
+    }
+    // Validate authority syntax early (allow both http:// and https://).
+    let rest = &trimmed[scheme.len() + 3..];
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains(['\\', '@']) {
+        return Err(ApiError::InvalidBaseUrl(format!(
+            "invalid authority in '{trimmed}'"
         )));
     }
     Ok(trimmed.to_string())
@@ -362,6 +415,16 @@ struct ParsedUrl {
 
 impl ParsedUrl {
     fn parse(url: &str) -> Result<Self, ApiError> {
+        if has_ctl_or_whitespace(url) {
+            return Err(ApiError::InvalidBaseUrl(
+                "URL must not contain whitespace or control characters".to_string(),
+            ));
+        }
+        if url.contains('#') {
+            return Err(ApiError::InvalidBaseUrl(
+                "URL must not contain fragment".to_string(),
+            ));
+        }
         let (scheme, rest) = url
             .split_once("://")
             .ok_or_else(|| ApiError::InvalidBaseUrl(format!("missing scheme in '{url}'")))?;
@@ -380,8 +443,10 @@ impl ParsedUrl {
             }
             None => (rest, "/".to_string()),
         };
-        if authority.is_empty() {
-            return Err(ApiError::InvalidBaseUrl(format!("missing host in '{url}'")));
+        if authority.is_empty() || authority.contains(['\\', '@']) {
+            return Err(ApiError::InvalidBaseUrl(format!(
+                "invalid authority in '{url}'"
+            )));
         }
 
         let (host, port, is_ipv6) = if let Some(after_open) = authority.strip_prefix('[') {
@@ -451,19 +516,43 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, ApiError> {
     let status_line = lines
         .next()
         .ok_or_else(|| ApiError::Transport("missing HTTP status line".to_string()))?;
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
+    let mut parts = status_line.split_whitespace();
+    let proto = parts
+        .next()
+        .ok_or_else(|| ApiError::Transport(format!("invalid HTTP status line: {status_line}")))?;
+    if !proto.starts_with("HTTP/1.") {
+        return Err(ApiError::Transport(format!(
+            "unsupported HTTP protocol version in status line: {status_line}"
+        )));
+    }
+    let status = parts
+        .next()
         .and_then(|s| s.parse::<u16>().ok())
+        .filter(|code| (100..=599).contains(code))
         .ok_or_else(|| ApiError::Transport(format!("invalid HTTP status line: {status_line}")))?;
 
     let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
             {
                 is_chunked = true;
+            } else if key.eq_ignore_ascii_case("content-length") {
+                let parsed = val.parse::<usize>().map_err(|_| {
+                    ApiError::Transport(format!("invalid Content-Length header: '{val}'"))
+                })?;
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err(ApiError::Transport(
+                            "conflicting Content-Length headers".to_string(),
+                        ));
+                    }
+                }
+                content_length = Some(parsed);
             }
         }
     }
@@ -471,6 +560,19 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, ApiError> {
     let body_slice = &raw[header_end + 4..];
     let body = if is_chunked {
         decode_chunked_body(body_slice)?
+    } else if let Some(expected_len) = content_length {
+        if expected_len > MAX_RESPONSE_BYTES {
+            return Err(ApiError::Transport(
+                "Content-Length exceeded 4 MiB safety limit".to_string(),
+            ));
+        }
+        if body_slice.len() < expected_len {
+            return Err(ApiError::Transport(format!(
+                "truncated HTTP response body: expected {expected_len} bytes, got {}",
+                body_slice.len()
+            )));
+        }
+        body_slice[..expected_len].to_vec()
     } else {
         body_slice.to_vec()
     };
@@ -481,7 +583,12 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, ApiError> {
 fn decode_chunked_body(input: &[u8]) -> Result<Vec<u8>, ApiError> {
     let mut out = Vec::new();
     let mut pos = 0;
-    while pos < input.len() {
+    loop {
+        if pos >= input.len() {
+            return Err(ApiError::Transport(
+                "unexpected EOF before terminating zero chunk".to_string(),
+            ));
+        }
         let Some(rel_end) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
             return Err(ApiError::Transport("truncated chunk size line".to_string()));
         };
@@ -492,18 +599,28 @@ fn decode_chunked_body(input: &[u8]) -> Result<Vec<u8>, ApiError> {
             .map_err(|_| ApiError::Transport(format!("invalid chunk size '{hex}'")))?;
         pos += rel_end + 2;
         if size == 0 {
-            break;
+            let rest = &input[pos..];
+            if rest.starts_with(b"\r\n") || rest.ends_with(b"\r\n\r\n") {
+                return Ok(out);
+            }
+            return Err(ApiError::Transport(
+                "missing trailing CRLF after terminating zero chunk".to_string(),
+            ));
         }
-        if pos + size > input.len() {
+        let chunk_end = pos
+            .checked_add(size)
+            .ok_or_else(|| ApiError::Transport("chunk size overflow".to_string()))?;
+        if chunk_end + 2 > input.len() {
             return Err(ApiError::Transport("truncated chunk payload".to_string()));
         }
-        out.extend_from_slice(&input[pos..pos + size]);
-        pos += size;
-        if input.get(pos..pos + 2) == Some(b"\r\n") {
-            pos += 2;
+        out.extend_from_slice(&input[pos..chunk_end]);
+        if input.get(chunk_end..chunk_end + 2) != Some(b"\r\n") {
+            return Err(ApiError::Transport(
+                "missing trailing CRLF after chunk payload".to_string(),
+            ));
         }
+        pos = chunk_end + 2;
     }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -695,5 +812,54 @@ mod tests {
 
         assert!(MumboApiClient::new("").is_err());
         assert!(MumboApiClient::new("ftp://localhost:21").is_err());
+        assert!(MumboApiClient::new("http://127.0.0.1:8080/x\r\nX-Evil: 1").is_err());
+        assert!(MumboApiClient::new("http://127.0.0.1:8080/api?foo=1").is_err());
+        assert!(MumboApiClient::new("http://127.0.0.1:8080/#frag").is_err());
+        assert!(MumboApiClient::new("http://127.0.0.1:8080 with space").is_err());
+        assert!(ParsedUrl::parse("http://127.0.0.1:8080/a\r\nInjected: 1").is_err());
+        assert!(ParsedUrl::parse("http://127.0.0.1:8080/a#frag").is_err());
+        assert!(StdHttpTransport::default()
+            .send(&HttpRequest {
+                method: "GET\r\nX-Evil: 1".to_string(),
+                url: "http://127.0.0.1:8080/healthz".to_string(),
+                body: None,
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn validates_http_status_content_length_and_chunked_framing() {
+        // Invalid status line / protocol / code.
+        assert!(parse_http_response(b"FOO 200 OK\r\n\r\n").is_err());
+        assert!(parse_http_response(b"HTTP/1.1 999 BAD\r\n\r\n").is_err());
+
+        // Exact Content-Length succeeds; truncated body and conflicting headers fail.
+        let ok = parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}extra")
+            .expect("exact content length");
+        assert_eq!(ok.body, b"{}");
+        assert!(parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n{}").is_err());
+        assert!(parse_http_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}"
+        )
+        .is_err());
+
+        // Strict chunked framing checks.
+        let chunked_ok = parse_http_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+        )
+        .expect("valid chunked");
+        assert_eq!(chunked_ok.body, b"{}");
+        assert!(parse_http_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n"
+        )
+        .is_err());
+        assert!(parse_http_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}0\r\n\r\n"
+        )
+        .is_err());
+        assert!(parse_http_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n"
+        )
+        .is_err());
     }
 }

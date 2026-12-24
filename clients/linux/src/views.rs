@@ -14,16 +14,19 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk4 as gtk;
 use gtk4::glib;
 use libadwaita as adw;
 use mumbo_core::mcp::VoiceConnectionState;
-use mumbo_core::CreateChannelRequest;
+use mumbo_core::{CreateChannelRequest, JoinTokenRequest};
 
-use crate::state::{MumboSessionState, ServerBookmark, SessionSnapshot, ToastMessage};
+use crate::api::MumboApiClient;
+use crate::state::{
+    MumboSessionState, ServerBookmark, SessionError, SessionSnapshot, ToastMessage, ToastSeverity,
+};
 use crate::voice::MockVoiceTransport;
 
 #[derive(Debug)]
@@ -311,7 +314,7 @@ fn wire_signals(
     create_button: &gtk::Button,
     search_entry: &gtk::SearchEntry,
 ) {
-    // Connect button.
+    // Connect button: run HTTP requests completely outside the session mutex.
     let ctx_c = Rc::clone(ctx);
     connect_button.connect_clicked(move |_| {
         let base_url = ctx_c.widgets.server_url_entry.text().to_string();
@@ -328,7 +331,25 @@ fn wire_signals(
             identity: display_name.clone(),
             display_name,
         };
-        spawn_session_task(&ctx_c, move |state| state.connect(bookmark));
+        spawn_background_task(&ctx_c, move |session, tx| {
+            let result = (|| -> Result<(), SessionError> {
+                let client = MumboApiClient::new(&bookmark.base_url)?;
+                let start = Instant::now();
+                let _ = client.health()?;
+                let elapsed_ms = start.elapsed().as_millis() as u64;
+                let info = client.server_info()?;
+                let channels = client.list_channels()?;
+                let presence = client.list_presence().unwrap_or_default();
+
+                let mut guard = match session.lock() {
+                    Ok(g) => g,
+                    Err(_) => return Ok(()),
+                };
+                guard.apply_connected(client, bookmark, info, channels, presence, elapsed_ms)?;
+                Ok(())
+            })();
+            send_result(&session, &tx, result);
+        });
     });
 
     // Disconnect button.
@@ -337,13 +358,38 @@ fn wire_signals(
         spawn_session_task(&ctx_c, |state| state.disconnect());
     });
 
-    // Refresh button.
+    // Refresh button: fetch channels & presence outside the session mutex.
     let ctx_c = Rc::clone(ctx);
     ctx.widgets.refresh_button.connect_clicked(move |_| {
-        spawn_session_task(&ctx_c, |state| {
-            state.refresh_channels()?;
-            let _ = state.refresh_presence();
-            Ok(())
+        spawn_background_task(&ctx_c, move |session, tx| {
+            let (client, epoch) = match session.lock() {
+                Ok(g) => match g.api_client() {
+                    Some(c) => (c, g.connection_epoch()),
+                    None => {
+                        drop(g);
+                        send_result(&session, &tx, Err(SessionError::NotConnected));
+                        return;
+                    }
+                },
+                Err(_) => return,
+            };
+            let result = (|| -> Result<(), SessionError> {
+                let channels = client.list_channels()?;
+                let presence = client.list_presence().ok();
+                let mut guard = match session.lock() {
+                    Ok(g) => g,
+                    Err(_) => return Ok(()),
+                };
+                if guard.connection_epoch() != epoch {
+                    return Ok(());
+                }
+                guard.apply_refreshed_channels(channels);
+                if let Some(p) = presence {
+                    guard.apply_refreshed_presence(p);
+                }
+                Ok(())
+            })();
+            send_result(&session, &tx, result);
         });
     });
 
@@ -376,12 +422,48 @@ fn wire_signals(
             }
         });
 
-    // Join voice button.
+    // Join voice button: mint LiveKit token outside the session mutex.
     let ctx_c = Rc::clone(ctx);
     ctx.widgets.join_button.connect_clicked(move |_| {
         let selected = ctx_c.latest_snapshot.borrow().selected_channel_id.clone();
         if let Some(channel_id) = selected {
-            spawn_session_task(&ctx_c, move |state| state.join_channel(&channel_id));
+            spawn_background_task(&ctx_c, move |session, tx| {
+                let (client, bookmark, epoch) = match session.lock() {
+                    Ok(g) => match (g.api_client(), g.active_bookmark().cloned()) {
+                        (Some(c), Some(b)) => (c, b, g.connection_epoch()),
+                        _ => {
+                            drop(g);
+                            send_result(&session, &tx, Err(SessionError::NotConnected));
+                            return;
+                        }
+                    },
+                    Err(_) => return,
+                };
+                let display_name = if bookmark.display_name.trim().is_empty() {
+                    bookmark.identity.clone()
+                } else {
+                    bookmark.display_name.clone()
+                };
+                let result = (|| -> Result<(), SessionError> {
+                    let token = client.request_join_token(
+                        &channel_id,
+                        &JoinTokenRequest {
+                            identity: bookmark.identity,
+                            display_name,
+                            metadata: String::new(),
+                        },
+                    )?;
+                    let mut guard = match session.lock() {
+                        Ok(g) => g,
+                        Err(_) => return Ok(()),
+                    };
+                    if guard.connection_epoch() != epoch {
+                        return Ok(());
+                    }
+                    guard.apply_join_token(&channel_id, &token)
+                })();
+                send_result(&session, &tx, result);
+            });
         }
     });
 
@@ -391,7 +473,7 @@ fn wire_signals(
         spawn_session_task(&ctx_c, |state| state.leave_channel());
     });
 
-    // Create child channel button.
+    // Create child channel button: run HTTP calls outside the session mutex.
     let ctx_c = Rc::clone(ctx);
     create_button.connect_clicked(move |_| {
         let name = ctx_c.widgets.new_channel_entry.text().trim().to_string();
@@ -406,24 +488,72 @@ fn wire_signals(
                 .unwrap_or_else(|| "root".to_string())
         };
         ctx_c.widgets.new_channel_entry.set_text("");
-        spawn_session_task(&ctx_c, move |state| {
-            let _ = state.create_channel(CreateChannelRequest {
-                parent_id,
-                name,
-                description: String::new(),
-                position: 0,
-                max_users: 0,
-            })?;
-            Ok(())
+        spawn_background_task(&ctx_c, move |session, tx| {
+            let (client, epoch) = match session.lock() {
+                Ok(g) => match g.api_client() {
+                    Some(c) => (c, g.connection_epoch()),
+                    None => {
+                        drop(g);
+                        send_result(&session, &tx, Err(SessionError::NotConnected));
+                        return;
+                    }
+                },
+                Err(_) => return,
+            };
+            let result = (|| -> Result<(), SessionError> {
+                let created = client.create_channel(&CreateChannelRequest {
+                    parent_id,
+                    name,
+                    description: String::new(),
+                    position: 0,
+                    max_users: 0,
+                })?;
+                let channels = client.list_channels()?;
+                let mut guard = match session.lock() {
+                    Ok(g) => g,
+                    Err(_) => return Ok(()),
+                };
+                if guard.connection_epoch() != epoch {
+                    return Ok(());
+                }
+                guard.apply_created_channel(created, channels);
+                Ok(())
+            })();
+            send_result(&session, &tx, result);
         });
     });
 
-    // Delete channel button.
+    // Delete channel button: run HTTP calls outside the session mutex.
     let ctx_c = Rc::clone(ctx);
     ctx.widgets.delete_button.connect_clicked(move |_| {
         let selected = ctx_c.latest_snapshot.borrow().selected_channel_id.clone();
         if let Some(channel_id) = selected {
-            spawn_session_task(&ctx_c, move |state| state.delete_channel(&channel_id));
+            spawn_background_task(&ctx_c, move |session, tx| {
+                let (client, epoch) = match session.lock() {
+                    Ok(g) => match g.api_client() {
+                        Some(c) => (c, g.connection_epoch()),
+                        None => {
+                            drop(g);
+                            send_result(&session, &tx, Err(SessionError::NotConnected));
+                            return;
+                        }
+                    },
+                    Err(_) => return,
+                };
+                let result = (|| -> Result<(), SessionError> {
+                    client.delete_channel(&channel_id)?;
+                    let channels = client.list_channels()?;
+                    let mut guard = match session.lock() {
+                        Ok(g) => g,
+                        Err(_) => return Ok(()),
+                    };
+                    if guard.connection_epoch() != epoch {
+                        return Ok(());
+                    }
+                    guard.apply_deleted_channel(&channel_id, channels)
+                })();
+                send_result(&session, &tx, result);
+            });
         }
     });
 
@@ -452,31 +582,49 @@ fn wire_signals(
     });
 }
 
-fn spawn_session_task<F>(ctx: &Rc<UiContext>, op: F)
+fn spawn_background_task<F>(ctx: &Rc<UiContext>, op: F)
 where
-    F: FnOnce(&mut MumboSessionState) -> Result<(), crate::state::SessionError> + Send + 'static,
+    F: FnOnce(Arc<Mutex<MumboSessionState>>, mpsc::Sender<UiUpdate>) + Send + 'static,
 {
     let session = Arc::clone(&ctx.session);
     let tx = ctx.tx.clone();
-    std::thread::spawn(move || {
-        let (snapshot, toast) = match session.lock() {
-            Ok(mut guard) => {
-                let result = op(&mut guard);
-                let snap = guard.snapshot();
-                let toast = match result {
-                    Ok(()) => guard.take_latest_toast(),
-                    Err(err) => Some(ToastMessage {
-                        title: "Error".to_string(),
-                        message: err.to_string(),
-                        severity: crate::state::ToastSeverity::Error,
-                    }),
-                };
-                (snap, toast)
-            }
+    std::thread::spawn(move || op(session, tx));
+}
+
+fn spawn_session_task<F>(ctx: &Rc<UiContext>, op: F)
+where
+    F: FnOnce(&mut MumboSessionState) -> Result<(), SessionError> + Send + 'static,
+{
+    spawn_background_task(ctx, move |session, tx| {
+        let result = match session.lock() {
+            Ok(mut guard) => op(&mut guard),
             Err(_) => return,
         };
-        let _ = tx.send(UiUpdate { snapshot, toast });
+        send_result(&session, &tx, result);
     });
+}
+
+fn send_result(
+    session: &Arc<Mutex<MumboSessionState>>,
+    tx: &mpsc::Sender<UiUpdate>,
+    result: Result<(), SessionError>,
+) {
+    let (snapshot, toast) = match session.lock() {
+        Ok(mut guard) => {
+            let snap = guard.snapshot();
+            let toast = match result {
+                Ok(()) => guard.take_latest_toast(),
+                Err(err) => Some(ToastMessage {
+                    title: "Error".to_string(),
+                    message: err.to_string(),
+                    severity: ToastSeverity::Error,
+                }),
+            };
+            (snap, toast)
+        }
+        Err(_) => return,
+    };
+    let _ = tx.send(UiUpdate { snapshot, toast });
 }
 
 fn apply_update(ctx: &UiContext, update: UiUpdate) {
@@ -487,7 +635,8 @@ fn apply_update(ctx: &UiContext, update: UiUpdate) {
         } else {
             format!("{}: {}", toast.title, toast.message)
         };
-        ctx.widgets.toast_overlay.add_toast(adw::Toast::new(&text));
+        let widget = adw::Toast::builder().title(&text).use_markup(false).build();
+        ctx.widgets.toast_overlay.add_toast(widget);
     }
 }
 
@@ -519,6 +668,7 @@ fn apply_snapshot(ctx: &UiContext, snapshot: SessionSnapshot) {
         let row = adw::ActionRow::builder()
             .title(&entry.channel.name)
             .subtitle(&entry.channel.room_name)
+            .use_markup(false)
             .activatable(true)
             .build();
         row.set_widget_name(&entry.channel.id);
@@ -604,6 +754,7 @@ fn apply_snapshot(ctx: &UiContext, snapshot: SessionSnapshot) {
         let row = adw::ActionRow::builder()
             .title(&p.display_name)
             .subtitle(status)
+            .use_markup(false)
             .build();
         ctx.widgets.participants_list.append(&row);
         shown += 1;
@@ -626,6 +777,7 @@ fn apply_snapshot(ctx: &UiContext, snapshot: SessionSnapshot) {
             let row = adw::ActionRow::builder()
                 .title(&p.display_name)
                 .subtitle(status)
+                .use_markup(false)
                 .build();
             ctx.widgets.participants_list.append(&row);
             shown += 1;
@@ -635,6 +787,7 @@ fn apply_snapshot(ctx: &UiContext, snapshot: SessionSnapshot) {
     if shown == 0 {
         let row = adw::ActionRow::builder()
             .title("No active participants")
+            .use_markup(false)
             .build();
         ctx.widgets.participants_list.append(&row);
     }

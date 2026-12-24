@@ -129,6 +129,7 @@ pub struct MumboSessionState {
     is_connected: bool,
     transmit_mode: TransmitMode,
     latest_toast: Option<ToastMessage>,
+    connection_epoch: u64,
 }
 
 impl MumboSessionState {
@@ -159,7 +160,18 @@ impl MumboSessionState {
             is_connected: false,
             transmit_mode: TransmitMode::VoiceActivity,
             latest_toast: None,
+            connection_epoch: 0,
         }
+    }
+
+    /// Returns a cloned API client for lock-free background HTTP requests.
+    pub fn api_client(&self) -> Option<MumboApiClient> {
+        self.api_client.clone()
+    }
+
+    /// Returns the monotonic connection epoch used to discard stale async results.
+    pub fn connection_epoch(&self) -> u64 {
+        self.connection_epoch
     }
 
     pub fn bookmarks(&self) -> &[ServerBookmark] {
@@ -279,9 +291,25 @@ impl MumboSessionState {
         let channels = client.list_channels()?;
         let presence = client.list_presence().unwrap_or_default();
 
+        self.apply_connected(client, bookmark, info, channels, presence, elapsed_ms)?;
+        Ok(())
+    }
+
+    /// Commits a completed control-plane connection fetched outside the session lock.
+    pub fn apply_connected(
+        &mut self,
+        client: MumboApiClient,
+        bookmark: ServerBookmark,
+        info: ServerInfo,
+        channels: Vec<Channel>,
+        presence: Vec<PresenceParticipant>,
+        elapsed_ms: u64,
+    ) -> Result<(), SessionError> {
         let root_id = info.root_channel_id.clone();
         let server_name = info.name.clone();
 
+        self.voice.disconnect()?;
+        self.connection_epoch = self.connection_epoch.wrapping_add(1);
         self.api_client = Some(client);
         self.active_bookmark = Some(bookmark);
         self.server_info = Some(info);
@@ -289,9 +317,7 @@ impl MumboSessionState {
         self.latency_ms = Some(elapsed_ms);
         self.is_connected = true;
         self.apply_channels(channels);
-        if self.selected_channel_id.is_none() {
-            self.selected_channel_id = Some(root_id);
-        }
+        self.selected_channel_id = Some(root_id);
         self.push_toast(
             "Connected",
             format!("Connected to {server_name} ({elapsed_ms} ms)."),
@@ -300,9 +326,69 @@ impl MumboSessionState {
         Ok(())
     }
 
+    /// Commits refreshed channels fetched outside the session lock.
+    pub fn apply_refreshed_channels(&mut self, channels: Vec<Channel>) {
+        self.apply_channels(channels);
+    }
+
+    /// Commits refreshed presence fetched outside the session lock.
+    pub fn apply_refreshed_presence(&mut self, presence: Vec<PresenceParticipant>) {
+        self.presence = presence;
+    }
+
+    /// Commits a created channel and refreshed tree fetched outside the session lock.
+    pub fn apply_created_channel(&mut self, created: Channel, channels: Vec<Channel>) {
+        self.apply_channels(channels);
+        self.selected_channel_id = Some(created.id);
+        self.push_toast(
+            "Channel created",
+            format!("Created \"{}\".", created.name),
+            ToastSeverity::Success,
+        );
+    }
+
+    /// Commits a deleted channel and refreshed tree fetched outside the session lock.
+    pub fn apply_deleted_channel(
+        &mut self,
+        channel_id: &str,
+        channels: Vec<Channel>,
+    ) -> Result<(), SessionError> {
+        if self.voice.active_channel_id() == Some(channel_id) {
+            self.voice.disconnect()?;
+        }
+        if self.selected_channel_id.as_deref() == Some(channel_id) {
+            self.selected_channel_id = self.server_info.as_ref().map(|s| s.root_channel_id.clone());
+        }
+        self.apply_channels(channels);
+        self.push_toast(
+            "Channel deleted",
+            format!("Deleted channel {channel_id}."),
+            ToastSeverity::Info,
+        );
+        Ok(())
+    }
+
+    /// Commits a minted LiveKit join token fetched outside the session lock.
+    pub fn apply_join_token(
+        &mut self,
+        channel_id: &str,
+        token: &mumbo_core::JoinTokenResponse,
+    ) -> Result<(), SessionError> {
+        let room_name = token.room_name.clone();
+        self.voice.connect(token)?;
+        self.selected_channel_id = Some(channel_id.to_string());
+        self.push_toast(
+            "Joined channel",
+            format!("Joined {room_name}."),
+            ToastSeverity::Success,
+        );
+        Ok(())
+    }
+
     /// Disconnects from both the voice transport and control-plane session.
     pub fn disconnect(&mut self) -> Result<(), SessionError> {
         self.voice.disconnect()?;
+        self.connection_epoch = self.connection_epoch.wrapping_add(1);
         self.api_client = None;
         self.active_bookmark = None;
         self.server_info = None;
@@ -686,5 +772,54 @@ mod tests {
         assert!(session.remove_bookmark("prod"));
         assert!(!session.remove_bookmark("missing"));
         assert_eq!(session.bookmarks().len(), 1);
+    }
+
+    #[test]
+    fn reconnect_to_new_server_resets_selected_channel_and_bumps_epoch() {
+        let http = QueueTransport::new(vec![
+            json_resp(200, r#"{"status":"ok"}"#),
+            json_resp(
+                200,
+                r#"{"name":"Server A","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root-a","channel_count":1}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"channels":[{"id":"root-a","parent_id":null,"name":"Root A","description":"","position":0,"max_users":0,"room_name":"mumbo-root-a","created_at":"2026-12-24T00:00:00Z"}]}"#,
+            ),
+            json_resp(200, r#"{"participants":[]}"#),
+            json_resp(200, r#"{"status":"ok"}"#),
+            json_resp(
+                200,
+                r#"{"name":"Server B","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root-b","channel_count":1}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"channels":[{"id":"root-b","parent_id":null,"name":"Root B","description":"","position":0,"max_users":0,"room_name":"mumbo-root-b","created_at":"2026-12-24T00:00:00Z"}]}"#,
+            ),
+            json_resp(200, r#"{"participants":[]}"#),
+        ]);
+
+        let mut session =
+            MumboSessionState::with_http_transport(Box::new(MockVoiceTransport::new()), Some(http));
+        let epoch0 = session.connection_epoch();
+        session
+            .connect(ServerBookmark::default_local())
+            .expect("connect A");
+        assert_eq!(session.selected_channel_id(), Some("root-a"));
+        let epoch1 = session.connection_epoch();
+        assert!(epoch1 > epoch0);
+
+        session.set_selected_channel_id(Some("stale-channel".to_string()));
+        session
+            .connect(ServerBookmark {
+                id: "b".to_string(),
+                name: "B".to_string(),
+                base_url: "http://127.0.0.1:8081".to_string(),
+                identity: "alice".to_string(),
+                display_name: "Alice".to_string(),
+            })
+            .expect("connect B");
+        assert_eq!(session.selected_channel_id(), Some("root-b"));
+        assert!(session.connection_epoch() > epoch1);
     }
 }
