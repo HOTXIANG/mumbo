@@ -229,6 +229,247 @@ pub const E2EE_MAX_KEY_RING_SIZE: i32 = 256;
 pub const E2EE_KEY_SIZE_128_BYTES: usize = 16;
 /// AES-256-GCM key length in bytes.
 pub const E2EE_KEY_SIZE_256_BYTES: usize = 32;
+/// HKDF info prefix for per-epoch SFrame key ratcheting (aligned with Apple `MumboCore`).
+pub const E2EE_FS_EPOCH_INFO_PREFIX: &str = "mumbo-e2ee-epoch-";
+/// Default Forward-Secrecy epoch rotation interval in seconds (5 minutes).
+pub const E2EE_FS_DEFAULT_EPOCH_TTL_SECS: u64 = 300;
+/// Domain separation prefix for Forward-Secrecy epoch verification fingerprints.
+pub const E2EE_FS_FINGERPRINT_DOMAIN: &[u8] = b"mumbo-fs-epoch-fp-v1\0";
+
+/// Minimal pure-Rust SHA-256 (FIPS 180-4) used for cross-platform SFrame HKDF
+/// and Forward-Secrecy verification fingerprints without adding external crates.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9 + 63) & !63);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in padded.as_chunks::<64>().0 {
+        for (i, &word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    zeroize_bytes(&mut padded);
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// RFC 2104 HMAC-SHA256 with volatile zeroization of key blocks.
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha256(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut inner = Vec::with_capacity(64 + data.len());
+    for &b in &key_block {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(data);
+    let mut inner_hash = sha256(&inner);
+    zeroize_bytes(&mut inner);
+
+    let mut outer = Vec::with_capacity(64 + 32);
+    for &b in &key_block {
+        outer.push(b ^ 0x5c);
+    }
+    outer.extend_from_slice(&inner_hash);
+    zeroize_bytes(&mut inner_hash);
+    zeroize_bytes(&mut key_block);
+
+    let out = sha256(&outer);
+    zeroize_bytes(&mut outer);
+    out
+}
+
+/// RFC 5869 HKDF-SHA256 Extract + Expand, matching Apple `CryptoKit.HKDF<SHA256>`.
+pub fn hkdf_sha256(
+    ikm: &[u8],
+    salt: &[u8],
+    info: &[u8],
+    output_len: usize,
+) -> Result<Vec<u8>, VoiceError> {
+    if ikm.is_empty() {
+        return Err(VoiceError::Unsupported(
+            "HKDF input key material must not be empty".to_string(),
+        ));
+    }
+    if output_len == 0 || output_len > 255 * 32 {
+        return Err(VoiceError::Unsupported(format!(
+            "invalid HKDF output length: {output_len}"
+        )));
+    }
+    let effective_salt: &[u8] = if salt.is_empty() { &[0u8; 32] } else { salt };
+    let mut prk = hmac_sha256(effective_salt, ikm);
+    let mut okm = Vec::with_capacity(output_len);
+    let mut prev: Vec<u8> = Vec::new();
+    let mut counter: u8 = 1;
+    while okm.len() < output_len {
+        let mut msg = Vec::with_capacity(prev.len() + info.len() + 1);
+        msg.extend_from_slice(&prev);
+        msg.extend_from_slice(info);
+        msg.push(counter);
+        let mut t = hmac_sha256(&prk, &msg);
+        zeroize_bytes(&mut msg);
+        zeroize_bytes(&mut prev);
+        prev = t.to_vec();
+        let take = (output_len - okm.len()).min(t.len());
+        okm.extend_from_slice(&t[..take]);
+        zeroize_bytes(&mut t);
+        counter = counter
+            .checked_add(1)
+            .ok_or_else(|| VoiceError::Unsupported("HKDF counter overflow".to_string()))?;
+    }
+    zeroize_bytes(&mut prev);
+    zeroize_bytes(&mut prk);
+    Ok(okm)
+}
+
+/// Derives a per-epoch SFrame symmetric key via HKDF-SHA256 using the cross-platform
+/// info contract `mumbo-e2ee-epoch-<epoch>-index-<key_index>` and `ratchet_salt`
+/// (default `"LKFrameEncryptionKey"`).
+pub fn derive_sframe_epoch_key(
+    input_key: &[u8],
+    epoch: u64,
+    key_index: i32,
+    ratchet_salt: &[u8],
+    output_len: usize,
+) -> Result<Vec<u8>, VoiceError> {
+    if input_key.len() < E2EE_KEY_SIZE_128_BYTES {
+        return Err(VoiceError::Unsupported(format!(
+            "epoch input key length {} is below minimum {}",
+            input_key.len(),
+            E2EE_KEY_SIZE_128_BYTES
+        )));
+    }
+    if output_len != E2EE_KEY_SIZE_128_BYTES && output_len != E2EE_KEY_SIZE_256_BYTES {
+        return Err(VoiceError::Unsupported(format!(
+            "SFrame epoch key output_len must be {} or {}",
+            E2EE_KEY_SIZE_128_BYTES, E2EE_KEY_SIZE_256_BYTES
+        )));
+    }
+    if !(0..E2EE_MAX_KEY_RING_SIZE).contains(&key_index) {
+        return Err(VoiceError::Unsupported(
+            "E2EE key_index must be in 0..=255".to_string(),
+        ));
+    }
+    let info = format!("{E2EE_FS_EPOCH_INFO_PREFIX}{epoch}-index-{key_index}");
+    hkdf_sha256(input_key, ratchet_salt, info.as_bytes(), output_len)
+}
+
+/// Computes a deterministic, order-independent Forward-Secrecy verification fingerprint
+/// formatted as 8 uppercase 4-hex groups (`XXXX-XXXX-...`), matching Apple `MumboCore`.
+/// Never accepts or outputs raw symmetric key bytes.
+pub fn compute_fs_epoch_fingerprint(
+    room_name: &str,
+    epoch: u64,
+    key_index: i32,
+    participants: &[(&str, &[u8])],
+) -> String {
+    let mut ordered: Vec<(&str, &[u8])> = participants.to_vec();
+    ordered.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+
+    let mut material = Vec::new();
+    material.extend_from_slice(E2EE_FS_FINGERPRINT_DOMAIN);
+    let room_bytes = room_name.as_bytes();
+    material.extend_from_slice(&(room_bytes.len() as u32).to_be_bytes());
+    material.extend_from_slice(room_bytes);
+    material.extend_from_slice(&epoch.to_be_bytes());
+    material.extend_from_slice(&(key_index as u32).to_be_bytes());
+    for (identity, pubkey) in ordered {
+        let id_bytes = identity.as_bytes();
+        material.extend_from_slice(&(id_bytes.len() as u32).to_be_bytes());
+        material.extend_from_slice(id_bytes);
+        material.extend_from_slice(&(pubkey.len() as u32).to_be_bytes());
+        material.extend_from_slice(pubkey);
+    }
+
+    let digest = sha256(&material);
+    let mut groups = Vec::with_capacity(8);
+    for &[b0, b1] in digest[..16].as_chunks::<2>().0 {
+        groups.push(format!("{b0:02X}{b1:02X}"));
+    }
+    groups.join("-")
+}
+
+/// Formats an opaque non-secret epoch identifier aligned with Apple `MumboCore`.
+pub fn format_fs_epoch_id(epoch: u64, key_index: i32, fingerprint: &str) -> String {
+    let prefix: String = fingerprint.chars().filter(|c| *c != '-').take(8).collect();
+    if prefix.is_empty() {
+        format!("ep-{epoch}-k{key_index}")
+    } else {
+        format!("ep-{epoch}-k{key_index}-{prefix}")
+    }
+}
 
 /// Overwrites sensitive byte buffers using volatile writes so the compiler
 /// cannot optimize zeroization away.
@@ -3832,5 +4073,79 @@ mod tests {
         ctrl.stop();
         assert_eq!(ctrl.mode(), LoopbackMode::Off);
         assert!(!ctrl.is_uplink_paused());
+    }
+
+    #[test]
+    fn e2ee_forward_secrecy_cross_platform_golden_vectors() {
+        // Cross-platform SFrame parameter alignment with Apple `MumboE2EEConfiguration`.
+        let cfg = E2eeConfig::for_mode("sframe_ratchet").expect("sframe_ratchet config");
+        assert_eq!(cfg.ratchet_salt, "LKFrameEncryptionKey");
+        assert_eq!(cfg.ratchet_window_size, 16);
+        assert_eq!(cfg.key_ring_size, 16);
+        assert_eq!(cfg.key_size_bytes, 32);
+        assert_eq!(cfg.failure_tolerance, -1);
+        assert_eq!(cfg.key_derivation, E2eeKeyDerivation::Hkdf);
+        assert_eq!(E2EE_FS_DEFAULT_EPOCH_TTL_SECS, 300);
+
+        let to_hex = |bytes: &[u8]| -> String {
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+
+        let ikm: Vec<u8> = (0x00u8..0x20u8).collect();
+        let salt = E2EE_DEFAULT_RATCHET_SALT.as_bytes();
+
+        let mut e1_k0_32 =
+            derive_sframe_epoch_key(&ikm, 1, 0, salt, E2EE_KEY_SIZE_256_BYTES).expect("epoch 1");
+        assert_eq!(
+            to_hex(&e1_k0_32),
+            "566234adbc42097e7466b6568c1cbfa7772ea689293227ab4cc647a501c906a8"
+        );
+
+        let mut e2_k0_32 = derive_sframe_epoch_key(&e1_k0_32, 2, 0, salt, E2EE_KEY_SIZE_256_BYTES)
+            .expect("epoch 2");
+        assert_eq!(
+            to_hex(&e2_k0_32),
+            "f056de9c846589917a241e74a06d4794e0b631fc5e024c7d004fb87c7fee4ada"
+        );
+
+        let mut e3_k1_32 = derive_sframe_epoch_key(&e2_k0_32, 3, 1, salt, E2EE_KEY_SIZE_256_BYTES)
+            .expect("epoch 3");
+        assert_eq!(
+            to_hex(&e3_k1_32),
+            "3cdc2361f9d3527c99250cff924a9e5f90cfccbf3c15d6842f0488896ef25d45"
+        );
+
+        let mut e1_k0_16 = derive_sframe_epoch_key(&ikm, 1, 0, salt, E2EE_KEY_SIZE_128_BYTES)
+            .expect("epoch 1 128-bit");
+        assert_eq!(to_hex(&e1_k0_16), "566234adbc42097e7466b6568c1cbfa7");
+
+        // Order-independent Forward-Secrecy verification fingerprint vector.
+        let pub_alice = [0x11u8; 32];
+        let pub_bob = [0x22u8; 32];
+        let fp_ab = compute_fs_epoch_fingerprint(
+            "mumbo-vault",
+            1,
+            0,
+            &[("alice", &pub_alice), ("bob", &pub_bob)],
+        );
+        let fp_ba = compute_fs_epoch_fingerprint(
+            "mumbo-vault",
+            1,
+            0,
+            &[("bob", &pub_bob), ("alice", &pub_alice)],
+        );
+        assert_eq!(fp_ab, "E43C-51B6-D2FE-31D2-1EAE-19B5-F6BE-F70C");
+        assert_eq!(fp_ab, fp_ba);
+        assert_eq!(format_fs_epoch_id(1, 0, &fp_ab), "ep-1-k0-E43C51B6");
+
+        // Fail-closed validation checks.
+        assert!(derive_sframe_epoch_key(&[0u8; 15], 1, 0, salt, 32).is_err());
+        assert!(derive_sframe_epoch_key(&ikm, 1, 0, salt, 24).is_err());
+        assert!(derive_sframe_epoch_key(&ikm, 1, 256, salt, 32).is_err());
+
+        zeroize_bytes(&mut e1_k0_32);
+        zeroize_bytes(&mut e2_k0_32);
+        zeroize_bytes(&mut e3_k1_32);
+        zeroize_bytes(&mut e1_k0_16);
     }
 }

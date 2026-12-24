@@ -187,6 +187,64 @@ public enum MicrophonePermissionError: LocalizedError, Equatable, Sendable {
     }
 }
 
+/// Snapshot of the 5s bidirectional audio callback watchdog state exposed to MCP diagnostics.
+public struct MumboAudioWatchdogSnapshot: Equatable, Sendable {
+    public let isActive: Bool
+    public let isMonitoring: Bool
+    public let stallThresholdMs: UInt64
+    public let stalledDirections: [MumboAudioDirection]
+    public let backoffAttempt: Int
+    public let nextRecoveryAllowedInMs: UInt64
+    public let alertEmitted: Bool
+    public let inputMsSinceLastCallback: UInt64?
+    public let outputMsSinceLastCallback: UInt64?
+
+    public static let idle = MumboAudioWatchdogSnapshot()
+
+    public init(
+        isActive: Bool = false,
+        isMonitoring: Bool = false,
+        stallThresholdMs: UInt64 = 5_000,
+        stalledDirections: [MumboAudioDirection] = [],
+        backoffAttempt: Int = 0,
+        nextRecoveryAllowedInMs: UInt64 = 0,
+        alertEmitted: Bool = false,
+        inputMsSinceLastCallback: UInt64? = nil,
+        outputMsSinceLastCallback: UInt64? = nil
+    ) {
+        self.isActive = isActive
+        self.isMonitoring = isMonitoring
+        self.stallThresholdMs = stallThresholdMs > 0 ? stallThresholdMs : 5_000
+        self.stalledDirections = Array(Set(stalledDirections)).sorted { $0.rawValue < $1.rawValue }
+        self.backoffAttempt = max(0, backoffAttempt)
+        self.nextRecoveryAllowedInMs = nextRecoveryAllowedInMs
+        self.alertEmitted = alertEmitted
+        self.inputMsSinceLastCallback = inputMsSinceLastCallback
+        self.outputMsSinceLastCallback = outputMsSinceLastCallback
+    }
+}
+
+/// Strictly redacted audio health snapshot combining the 5s callback watchdog state
+/// and bidirectional 32-bucket P95/P99 callback latency histograms.
+public struct MumboAudioHealthSnapshot: Equatable, Sendable {
+    public let watchdog: MumboAudioWatchdogSnapshot
+    public let inputLatency: MumboAudioLatencyHistogramSnapshot
+    public let outputLatency: MumboAudioLatencyHistogramSnapshot
+    public let updatedAt: String
+
+    public init(
+        watchdog: MumboAudioWatchdogSnapshot = .idle,
+        inputLatency: MumboAudioLatencyHistogramSnapshot = .empty,
+        outputLatency: MumboAudioLatencyHistogramSnapshot = .empty,
+        updatedAt: String = MediaQoSSnapshot.iso8601Now()
+    ) {
+        self.watchdog = watchdog
+        self.inputLatency = inputLatency
+        self.outputLatency = outputLatency
+        self.updatedAt = updatedAt
+    }
+}
+
 /// Abstraction boundary between Mumbo's SwiftUI client and the underlying voice transport.
 /// `LiveKitVoiceTransport` (in `MumboLiveKit`) conforms to this protocol using `livekit/client-sdk-swift`,
 /// while unit tests and SwiftUI previews use `MockVoiceTransport` offline.
@@ -216,6 +274,7 @@ public protocol VoiceTransport: AnyObject {
     var screenShareCaptureBackend: ScreenShareCaptureBackend? { get }
     var remoteVideoTracks: [RemoteVideoTrackInfo] { get }
     var currentMediaQoS: MediaQoSSnapshot? { get }
+    var currentAudioHealth: MumboAudioHealthSnapshot? { get }
     var loopbackMode: MumboLoopbackMode { get }
     var loopbackGain: Double { get }
     var isLoopbackActive: Bool { get }
@@ -226,6 +285,10 @@ public protocol VoiceTransport: AnyObject {
     var e2eeConfiguration: MumboE2EEConfiguration { get }
     var e2eeKeyIndex: Int32 { get }
     var e2eeEpoch: UInt64 { get }
+    var e2eeEpochID: String? { get }
+    var e2eeForwardSecrecyFingerprint: String? { get }
+    var e2eePeerCount: Int { get }
+    var e2eeLastRotationReason: E2EEKeyEnvelope.RotationReason? { get }
     var onStateChange: (() -> Void)? { get set }
     var onMediaStateChange: (() -> Void)? { get set }
     var onRecordingStateChange: ((Bool) -> Void)? { get set }
@@ -249,6 +312,7 @@ public protocol VoiceTransport: AnyObject {
     func configureE2EE(_ configuration: MumboE2EEConfiguration, initialKey: MumboE2EEKeyMaterial?) async throws
     func rotateE2EEKey(keyData: Data, keyIndex: Int32?) async throws -> MumboE2EEKeyRotationEvent
     func ratchetE2EEKey(participantIdentity: String?, keyIndex: Int32?) async throws -> MumboE2EEKeyRotationEvent
+    func recoverE2EEKeyMismatch() async throws -> MumboE2EEKeyRotationEvent
     func clearE2EEKeys() async
     func setMuted(_ muted: Bool) async throws
     func setDeafened(_ deafened: Bool) async throws
@@ -372,11 +436,24 @@ public extension VoiceTransport {
         currentMediaQoS
     }
 
+    var currentAudioHealth: MumboAudioHealthSnapshot? {
+        nil
+    }
+
+    var e2eeEpochID: String? { nil }
+    var e2eeForwardSecrecyFingerprint: String? { nil }
+    var e2eePeerCount: Int { 0 }
+    var e2eeLastRotationReason: E2EEKeyEnvelope.RotationReason? { nil }
+
     func rotateE2EEKey(keyData: Data) async throws -> MumboE2EEKeyRotationEvent {
         try await rotateE2EEKey(keyData: keyData, keyIndex: nil)
     }
 
     func ratchetE2EEKey() async throws -> MumboE2EEKeyRotationEvent {
+        try await ratchetE2EEKey(participantIdentity: nil, keyIndex: nil)
+    }
+
+    func recoverE2EEKeyMismatch() async throws -> MumboE2EEKeyRotationEvent {
         try await ratchetE2EEKey(participantIdentity: nil, keyIndex: nil)
     }
 
@@ -481,6 +558,11 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var lastScreenShareIncludeAppAudio: Bool = false
     public var mockConnectionStats: MumboConnectionStats?
     public var mockMediaQoS: MediaQoSSnapshot?
+    public var mockAudioHealth: MumboAudioHealthSnapshot?
+    public var currentAudioHealth: MumboAudioHealthSnapshot? {
+        guard case .connected = connectionState else { return nil }
+        return mockAudioHealth
+    }
     public var currentMediaQoS: MediaQoSSnapshot? {
         guard case .connected = connectionState else { return nil }
         if let mockMediaQoS {
@@ -526,10 +608,16 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var e2eeConfiguration: MumboE2EEConfiguration = .disabled
     public private(set) var e2eeKeyIndex: Int32 = 0
     public private(set) var e2eeEpoch: UInt64 = 0
+    public private(set) var e2eeEpochID: String?
+    public private(set) var e2eeForwardSecrecyFingerprint: String?
+    public private(set) var e2eePeerCount: Int = 0
+    public private(set) var e2eeLastRotationReason: E2EEKeyEnvelope.RotationReason?
     public private(set) var e2eeRotationEvents: [MumboE2EEKeyRotationEvent] = []
     public private(set) var e2eeDecryptionFailures: [MumboE2EEDecryptionFailureEvent] = []
+    public private(set) var e2eeDispatchedEnvelopes: [E2EEKeyEnvelope] = []
     private var activeE2EEKeyMaterial: MumboE2EEKeyMaterial?
     private var hasStagedE2EEKey: Bool = false
+    public let e2eeEpochController = MumboE2EEEpochController()
 
     public var hasRetainedE2EEKeyMaterial: Bool {
         guard let material = activeE2EEKeyMaterial else { return false }
@@ -622,20 +710,30 @@ public final class MockVoiceTransport: VoiceTransport {
                 activeE2EEKeyMaterial?.zeroize()
                 activeE2EEKeyMaterial = nil
             }
+            e2eeEpochController.startSession(
+                roomName: joinToken.roomName,
+                localIdentity: joinToken.identity,
+                configuration: effectiveE2EE,
+                initialKey: activeE2EEKeyMaterial
+            )
             if let key = activeE2EEKeyMaterial, !key.isZeroized {
                 e2eeKeyIndex = key.keyIndex
                 e2eeEpoch = key.epoch
+                syncEpochMetadataFromController()
                 e2eeState = .active
             } else {
                 e2eeKeyIndex = 0
                 e2eeEpoch = 0
+                syncEpochMetadataFromController()
                 e2eeState = .keyMismatch
             }
         } else {
+            e2eeEpochController.reset()
             activeE2EEKeyMaterial?.zeroize()
             activeE2EEKeyMaterial = nil
             e2eeKeyIndex = 0
             e2eeEpoch = 0
+            syncEpochMetadataFromController()
             e2eeState = .disabled
         }
 
@@ -790,6 +888,19 @@ public final class MockVoiceTransport: VoiceTransport {
         e2eeConfiguration = normalized
         if case .connected = connectionState {
             hasStagedE2EEKey = false
+            if let material = activeE2EEKeyMaterial, !material.isZeroized {
+                if e2eeEpochController.localPublicKeyData == nil, let join = lastJoinToken {
+                    e2eeEpochController.startSession(
+                        roomName: join.roomName,
+                        localIdentity: join.identity,
+                        configuration: normalized,
+                        initialKey: material
+                    )
+                } else {
+                    e2eeEpochController.syncKeyMaterial(material, reason: .initial)
+                }
+            }
+            syncEpochMetadataFromController()
             e2eeState = hasRetainedE2EEKeyMaterial ? .active : .keyMismatch
         } else {
             e2eeState = .disabled
@@ -827,14 +938,21 @@ public final class MockVoiceTransport: VoiceTransport {
             e2eeEpoch = nextEpoch
         }
 
+        if let material = activeE2EEKeyMaterial {
+            e2eeEpochController.syncKeyMaterial(material, reason: .manual)
+            syncEpochMetadataFromController()
+        }
         if case .connected = connectionState {
             e2eeState = .active
         }
         let event = MumboE2EEKeyRotationEvent(
             keyIndex: e2eeKeyIndex,
             epoch: e2eeEpoch,
+            epochID: e2eeEpochID,
             mode: config.mode,
-            participantIdentity: lastJoinToken?.identity
+            reason: .manual,
+            participantIdentity: lastJoinToken?.identity,
+            forwardSecrecyFingerprint: e2eeForwardSecrecyFingerprint
         )
         e2eeRotationEvents.append(event)
         onE2EEKeyRotation?(event)
@@ -851,9 +969,11 @@ public final class MockVoiceTransport: VoiceTransport {
             throw MumboE2EEError.missingKeyMaterial
         }
         let targetIndex = MumboE2EEKeyMaterial.normalizedIndex(keyIndex ?? e2eeKeyIndex, ringSize: config.keyRingSize)
-        let nextEpoch = try material.ratchetForward()
+        let nextEpoch = try material.ratchetForward(salt: Data(config.ratchetSalt.utf8))
         e2eeKeyIndex = targetIndex
         e2eeEpoch = nextEpoch
+        e2eeEpochController.syncKeyMaterial(material, reason: .manual)
+        syncEpochMetadataFromController()
 
         if case .connected = connectionState {
             e2eeState = .active
@@ -861,22 +981,65 @@ public final class MockVoiceTransport: VoiceTransport {
         let event = MumboE2EEKeyRotationEvent(
             keyIndex: e2eeKeyIndex,
             epoch: e2eeEpoch,
+            epochID: e2eeEpochID,
             mode: config.mode,
-            participantIdentity: participantIdentity ?? lastJoinToken?.identity
+            reason: .manual,
+            participantIdentity: participantIdentity ?? lastJoinToken?.identity,
+            forwardSecrecyFingerprint: e2eeForwardSecrecyFingerprint
         )
         e2eeRotationEvents.append(event)
         onE2EEKeyRotation?(event)
         return event
     }
 
+    @discardableResult
+    public func recoverE2EEKeyMismatch() async throws -> MumboE2EEKeyRotationEvent {
+        let config = e2eeConfiguration.normalized()
+        guard config.enabled else {
+            throw MumboE2EEError.notEnabled
+        }
+        if e2eeEpochController.localPublicKeyData == nil, let join = lastJoinToken {
+            e2eeEpochController.startSession(
+                roomName: join.roomName,
+                localIdentity: join.identity,
+                configuration: config,
+                initialKey: activeE2EEKeyMaterial
+            )
+        }
+        let transition = try e2eeEpochController.recoverFromKeyMismatch()
+        activeE2EEKeyMaterial = transition.keyMaterial
+        e2eeKeyIndex = transition.event.keyIndex
+        e2eeEpoch = transition.event.epoch
+        e2eeDispatchedEnvelopes.append(contentsOf: transition.envelopes)
+        syncEpochMetadataFromController()
+        if case .connected = connectionState {
+            e2eeState = .active
+        }
+        e2eeRotationEvents.append(transition.event)
+        onE2EEKeyRotation?(transition.event)
+        return transition.event
+    }
+
     public func clearE2EEKeys() async {
+        e2eeEpochController.reset()
         activeE2EEKeyMaterial?.zeroize()
         activeE2EEKeyMaterial = nil
         hasStagedE2EEKey = false
         e2eeConfiguration = .disabled
         e2eeKeyIndex = 0
         e2eeEpoch = 0
+        e2eeEpochID = nil
+        e2eeForwardSecrecyFingerprint = nil
+        e2eePeerCount = 0
+        e2eeLastRotationReason = nil
         e2eeState = .disabled
+    }
+
+    private func syncEpochMetadataFromController() {
+        e2eeEpochID = e2eeEpochController.epochID
+        e2eeForwardSecrecyFingerprint = e2eeEpochController.forwardSecrecyFingerprint
+        e2eePeerCount = e2eeEpochController.peerCount
+        e2eeLastRotationReason = e2eeEpochController.lastRotationReason
     }
 
     /// Simulates an E2EE state transition offline with optional generation isolation.

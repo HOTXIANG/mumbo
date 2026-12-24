@@ -16,6 +16,7 @@ public struct WelcomeView: View {
 
     @State private var showingFavouriteServers = false
     @State private var showingVADOnboarding = false
+    @State private var showingLogoutConfirmation = false
 
     #if os(macOS)
     private let logoSize: CGFloat = 130
@@ -34,6 +35,9 @@ public struct WelcomeView: View {
                 headerSection
                 favouriteServersCardButton
                 vadOnboardingCardButton
+                if store.resolvedIdentity != nil || store.isCredentialStoreLocked {
+                    identitySummaryCard
+                }
                 recentConnectionsSection
                 quickConnectCard
             }
@@ -49,6 +53,72 @@ public struct WelcomeView: View {
         .sheet(isPresented: $showingVADOnboarding) {
             VADOnboardingView(store: store, preferences: preferences)
         }
+        .alert("Log Out & Clear Credentials?", isPresented: $showingLogoutConfirmation) {
+            Button("Log Out", role: .destructive) {
+                Task { await store.logoutAndClearCredentials() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This revokes your active refresh token and removes stored Keychain credentials for this server.")
+        }
+    }
+
+    private var identitySummaryCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Current Identity", systemImage: "person.crop.circle")
+                    .font(.headline)
+                Spacer()
+                if let identity = store.resolvedIdentity {
+                    Text(identity.identityTypeLabel)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            (identity.isGuest ? Color.secondary : Color.accentColor).opacity(0.14),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(identity.isGuest ? Color.secondary : Color.accentColor)
+                }
+            }
+
+            if store.isCredentialStoreLocked {
+                Label("Keychain is locked — reconnect is paused to preserve your identity.", systemImage: "lock.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            if let identity = store.resolvedIdentity {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("User ID: \(identity.userID)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                    Text("Provider: \(identity.providerLabel) · Roles: \(identity.roles.isEmpty ? "None" : identity.roles.joined(separator: ", "))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(identity.canonicalServerURL)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button(role: .destructive) {
+                    showingLogoutConfirmation = true
+                } label: {
+                    Label("Log Out & Clear Credentials", systemImage: "rectangle.portrait.and.arrow.right")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(16)
+        .modifier(GlassEffectModifier(cornerRadius: 18))
     }
 
     private var vadOnboardingCardButton: some View {

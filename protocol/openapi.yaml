@@ -5187,7 +5187,7 @@ components:
         Application-layer SFrame end-to-end encryption policy mode for a channel.
         - `none`: E2EE disabled (transport-layer TLS/SRTP/DTLS 1.3 PQ only).
         - `sframe_shared_key`: Shared-key SFrame E2EE managed exclusively by clients.
-        - `sframe_ratchet`: Reserved for future per-participant key ratcheting / MLS-aligned flows.
+        - `sframe_ratchet`: Automated Forward-Secrecy SFrame E2EE with ephemeral X25519 key agreement, per-epoch HKDF-SHA256 ratcheting on join/leave and epoch TTL, and opaque `E2EEKeyEnvelope` distribution over LiveKit Data Channels/RPC.
 
     E2EEKeyEnvelope:
       type: object
@@ -5199,11 +5199,13 @@ components:
         - sender_identity
         - ciphertext_b64
       description: |
-        Opaque client-to-client E2EE key distribution envelope contract.
+        Opaque client-to-client Forward-Secrecy E2EE key distribution envelope contract.
         The Mumbo control plane NEVER accepts, stores, inspects, or logs plaintext
-        E2EE room keys, passphrases, or safety numbers. Clients exchange envelopes
-        out-of-band or via LiveKit Data Channels using end-to-end authenticated
-        key agreement.
+        E2EE room keys, epoch symmetric keys, ephemeral private keys, passphrases, or
+        safety numbers. Clients exchange envelopes exclusively peer-to-peer over
+        LiveKit Participant RPC (`mumbo.rpc.e2ee_key_exchange`) or Byte Streams
+        (`mumbo.bytes.e2ee_envelope`) using ephemeral X25519 + HKDF-SHA256 + AES-256-GCM
+        authenticated key wrapping (zero-knowledge to both the control plane and SFU).
       properties:
         version:
           type: integer
@@ -5212,29 +5214,58 @@ components:
         key_index:
           type: integer
           minimum: 0
-          description: SFrame key index aligned across Swift, Android, Rust, and Web LiveKit SDKs
+          maximum: 255
+          description: SFrame key ring slot index aligned across Swift, Android, Rust, and Web LiveKit SDKs (`0..keyRingSize-1`)
+        epoch:
+          type: integer
+          minimum: 0
+          description: Monotonic Forward-Secrecy epoch counter for this wrapped symmetric key
+        epoch_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Non-secret opaque epoch identifier (e.g. `ep-1-k0-E43C51B6`) for UI and recovery correlation
         mode:
           $ref: "#/components/schemas/E2EEMode"
+        rotation_reason:
+          type: string
+          enum:
+            - initial
+            - participant_joined
+            - participant_left
+            - ttl_expired
+            - manual
+            - recovery
+          description: Non-secret lifecycle trigger that produced this epoch key
         sender_identity:
           type: string
           minLength: 1
           maxLength: 128
-          description: Identity of the participant that sealed this envelope
+          description: SFU-verified identity of the participant that sealed this envelope
         recipient_identity:
           type: string
           minLength: 1
           maxLength: 128
-          description: Optional target participant identity for pairwise sealed envelopes
+          description: Optional target participant identity for pairwise X25519-sealed envelopes
         sender_public_key_b64:
           type: string
-          description: Optional base64-encoded sender ephemeral/identity public key
+          description: Base64-encoded 32-byte sender ephemeral X25519 public key (never a private key)
         ciphertext_b64:
           type: string
           minLength: 1
-          description: Opaque base64-encoded encrypted key payload (never plaintext key bytes)
+          description: Opaque base64-encoded AES-256-GCM ciphertext + 16-byte authentication tag wrapping the epoch key (never plaintext key bytes)
         nonce_b64:
           type: string
-          description: Optional base64-encoded AEAD nonce used to seal `ciphertext_b64`
+          description: Base64-encoded 12-byte AES-GCM nonce used to seal `ciphertext_b64`
+        key_fingerprint:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Non-secret SHA-256 Forward-Secrecy verification fingerprint for the active epoch (never raw key bytes)
+        issued_at:
+          type: string
+          format: date-time
+          description: UTC ISO-8601 timestamp when the sender sealed this epoch envelope
 
     Channel:
       type: object
