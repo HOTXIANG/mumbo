@@ -551,4 +551,263 @@ final class MumboMCPTests: XCTestCase {
         XCTAssertEqual(sc?["bypassed"]?.boolValue, true)
         XCTAssertEqual(sc?["stage_gain"], .double(0.75))
     }
+
+    @MainActor
+    func testLiveStoreBindingSynchronizesStateAndConnectedTools() async throws {
+        let suiteName = "mumbo.mcp.live-store.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        final class StubState: @unchecked Sendable {
+            var serverName = "Live Stub"
+            var channels: [MumboChannel] = [
+                MumboChannel(id: "root", parentID: nil, name: "Root", position: 0, roomName: "mumbo-root", createdAt: "2026-01-01T00:00:00Z"),
+                MumboChannel(id: "lab", parentID: "root", name: "Lab", position: 1, roomName: "mumbo-lab", createdAt: "2026-01-01T00:00:00Z")
+            ]
+        }
+        let stubState = StubState()
+        let encoder = JSONEncoder()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MCPStubURLProtocol.self]
+        let stubSession = URLSession(configuration: config)
+
+        MCPStubURLProtocol.handler = { req in
+            let response = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            switch req.url?.path {
+            case "/api/v1/server":
+                let body = """
+                {"name":"\(stubState.serverName)","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":\(stubState.channels.count),"mcp_endpoint":"/mcp"}
+                """.data(using: .utf8)!
+                return (response, body)
+            case "/api/v1/channels":
+                let body = try encoder.encode(ChannelsResponse(channels: stubState.channels))
+                return (response, body)
+            case "/api/v1/presence":
+                return (response, #"{"participants":[]}"#.data(using: .utf8)!)
+            case "/api/v1/channels/root/token":
+                let body = """
+                {"url":"ws://127.0.0.1:7880","token":"jwt-live-secret","channel_id":"root","room_name":"mumbo-root","identity":"alice","display_name":"Alice","expires_at":"2026-12-25T00:00:00Z"}
+                """.data(using: .utf8)!
+                return (response, body)
+            case "/api/v1/channels/lab/token":
+                let body = """
+                {"url":"ws://127.0.0.1:7880","token":"jwt-lab-secret","channel_id":"lab","room_name":"mumbo-lab","identity":"guest","display_name":"Guest","expires_at":"2026-12-25T00:00:00Z"}
+                """.data(using: .utf8)!
+                return (response, body)
+            default:
+                throw URLError(.fileDoesNotExist)
+            }
+        }
+        defer { MCPStubURLProtocol.handler = nil }
+
+        let transport = MockVoiceTransport()
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults,
+            bookmarksStorageKey: "bookmarks",
+            recentServersStorageKey: "recents",
+            presencePollInterval: .seconds(60),
+            eventStreamFactory: { _, _ in
+                AsyncThrowingStream { continuation in
+                    continuation.finish()
+                }
+            },
+            apiClientFactory: { MumboAPIClient(baseURL: $0, session: stubSession) }
+        )
+        let controller = MumboSessionController(
+            platform: "apple",
+            apiClient: store.apiClient,
+            transport: store.voiceTransport,
+            channels: store.channels
+        )
+        controller.bind(to: store)
+        let server = MumboClientMCPServer(session: controller)
+
+        // Initially disconnected: connected tools are hidden and fail gracefully.
+        let initialTools = await sendRPC(server, #"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        let initialToolNames = Set(
+            (initialTools?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue ?? [])
+                .compactMap { $0.objectValue?["name"]?.stringValue }
+        )
+        XCTAssertEqual(initialToolNames.count, 19)
+        XCTAssertFalse(initialToolNames.contains("client_refresh_from_server"))
+        XCTAssertFalse(initialToolNames.contains("client_join_channel"))
+
+        let hiddenRefresh = await sendRPC(server, #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"client_refresh_from_server","arguments":{}}}"#)
+        XCTAssertEqual(hiddenRefresh?.objectValue?["error"]?.objectValue?["code"]?.intValue, MCPConstants.methodNotFoundCode)
+        let hiddenJoin = await sendRPC(server, #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"client_join_channel","arguments":{"channel_id":"root","identity":"alice"}}}"#)
+        XCTAssertEqual(hiddenJoin?.objectValue?["error"]?.objectValue?["code"]?.intValue, MCPConstants.methodNotFoundCode)
+
+        // Connect store without auto-join: controller updates live without one-shot snapshot lag.
+        let bookmark = MumboServerBookmark(
+            name: "Stub",
+            baseURLString: "http://127.0.0.1:8080",
+            identity: "alice",
+            displayName: "Alice"
+        )
+        await store.connect(to: bookmark, autoJoinRoot: false)
+        XCTAssertEqual(controller.apiClient?.baseURL.absoluteString, "http://127.0.0.1:8080")
+        XCTAssertEqual(controller.serverInfo?.name, "Live Stub")
+        XCTAssertEqual(controller.channels.map(\.id), ["root", "lab"])
+        XCTAssertEqual(controller.identity, "alice")
+        XCTAssertNil(controller.selectedChannelID)
+
+        let connectedTools = await sendRPC(server, #"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#)
+        let connectedToolNames = Set(
+            (connectedTools?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue ?? [])
+                .compactMap { $0.objectValue?["name"]?.stringValue }
+        )
+        XCTAssertEqual(connectedToolNames.count, 21)
+        XCTAssertTrue(connectedToolNames.contains("client_refresh_from_server"))
+        XCTAssertTrue(connectedToolNames.contains("client_join_channel"))
+
+        let stateResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"client_get_state","arguments":{}}}"#)
+        let stateObj = stateResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue
+        XCTAssertEqual(stateObj?["server_url"]?.stringValue, "http://127.0.0.1:8080")
+        XCTAssertEqual(stateObj?["identity"]?.stringValue, "alice")
+        XCTAssertEqual(stateObj?["channel_count"]?.intValue, 2)
+
+        // Store joinChannel propagates activeChannelID to controller.
+        await store.joinChannel(stubState.channels[0])
+        XCTAssertEqual(controller.selectedChannelID, "root")
+        XCTAssertEqual(store.activeChannelID, "root")
+
+        // Server mutation refreshed through MCP updates both controller and store.
+        stubState.serverName = "Live Stub v2"
+        stubState.channels.append(
+            MumboChannel(id: "studio", parentID: "root", name: "Studio", position: 2, roomName: "mumbo-studio", createdAt: "2026-01-01T00:00:00Z")
+        )
+        let refreshed = await sendRPC(server, #"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"client_refresh_from_server","arguments":{}}}"#)
+        XCTAssertEqual(refreshed?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["channel_count"]?.intValue, 3)
+        XCTAssertEqual(controller.serverInfo?.name, "Live Stub v2")
+        XCTAssertEqual(store.serverInfo?.name, "Live Stub v2")
+        XCTAssertEqual(store.channels.map(\.id), ["root", "lab", "studio"])
+
+        // MCP client_join_channel disconnects previous room and syncs store activeChannelID while preserving custom identity.
+        let joined = await sendRPC(server, #"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"client_join_channel","arguments":{"channel_id":"lab","identity":"guest","display_name":"Guest"}}}"#)
+        XCTAssertEqual(joined?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["room_name"]?.stringValue, "mumbo-lab")
+        XCTAssertEqual(transport.disconnectCallCount, 1)
+        XCTAssertEqual(store.activeChannelID, "lab")
+        XCTAssertEqual(controller.selectedChannelID, "lab")
+        XCTAssertEqual(controller.identity, "guest")
+
+        // Event log stays redacted (no JWTs).
+        let events = await sendRPC(server, #"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"client_list_events","arguments":{"limit":50}}}"#)
+        let eventsText = events?.prettyJSONString() ?? ""
+        XCTAssertFalse(eventsText.contains("jwt-live-secret"))
+        XCTAssertFalse(eventsText.contains("jwt-lab-secret"))
+
+        // Disconnect clears controller state and hides connected tools again.
+        await store.disconnectFromServer()
+        XCTAssertNil(controller.apiClient)
+        XCTAssertNil(controller.serverInfo)
+        XCTAssertTrue(controller.channels.isEmpty)
+        XCTAssertNil(controller.selectedChannelID)
+        XCTAssertNil(controller.identity)
+
+        let postDiscTools = await sendRPC(server, #"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#)
+        XCTAssertEqual(postDiscTools?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue?.count, 19)
+    }
+
+    @MainActor
+    func testMCPAudioStateSyncsToSessionStoreAndPreservesPreJoinAndUnmuteTransitions() async throws {
+        let suiteName = "mumbo.mcp.audio-sync.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MCPStubURLProtocol.self]
+        let stubSession = URLSession(configuration: config)
+        MCPStubURLProtocol.handler = { req in
+            let response = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            switch req.url?.path {
+            case "/api/v1/server":
+                return (response, #"{"name":"Audio Stub","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":1}"#.data(using: .utf8)!)
+            case "/api/v1/channels":
+                return (response, #"{"channels":[{"id":"root","parent_id":null,"name":"Root","description":"","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-01-01T00:00:00Z"}]}"#.data(using: .utf8)!)
+            case "/api/v1/presence":
+                return (response, #"{"participants":[]}"#.data(using: .utf8)!)
+            case "/api/v1/channels/root/token":
+                return (response, #"{"url":"ws://127.0.0.1:7880","token":"jwt-audio-secret","channel_id":"root","room_name":"mumbo-root","identity":"alice","display_name":"Alice","expires_at":"2026-12-25T00:00:00Z"}"#.data(using: .utf8)!)
+            default:
+                throw URLError(.fileDoesNotExist)
+            }
+        }
+        defer { MCPStubURLProtocol.handler = nil }
+
+        let transport = MockVoiceTransport()
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults,
+            bookmarksStorageKey: "bookmarks",
+            recentServersStorageKey: "recents",
+            presencePollInterval: .seconds(60),
+            eventStreamFactory: { _, _ in
+                AsyncThrowingStream { continuation in
+                    continuation.finish()
+                }
+            },
+            apiClientFactory: { MumboAPIClient(baseURL: $0, session: stubSession) }
+        )
+        let controller = MumboSessionController(
+            platform: "apple",
+            apiClient: store.apiClient,
+            transport: store.voiceTransport,
+            channels: store.channels
+        )
+        controller.bind(to: store)
+        let server = MumboClientMCPServer(session: controller)
+
+        // MCP client_set_audio_state propagates mute and deafen back into MumboSessionStore.
+        _ = await sendRPC(server, #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"client_set_audio_state","arguments":{"muted":true}}}"#)
+        XCTAssertTrue(store.isMuted)
+        XCTAssertFalse(store.isDeafened)
+
+        _ = await sendRPC(server, #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"client_set_audio_state","arguments":{"deafened":true,"muted":false}}}"#)
+        XCTAssertTrue(store.isDeafened)
+        XCTAssertTrue(store.isMuted)
+
+        _ = await sendRPC(server, #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"client_set_audio_state","arguments":{"deafened":false}}}"#)
+        XCTAssertFalse(store.isDeafened)
+        XCTAssertTrue(store.isMuted)
+
+        _ = await sendRPC(server, #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"client_set_audio_state","arguments":{"muted":false}}}"#)
+        XCTAssertFalse(store.isDeafened)
+        XCTAssertFalse(store.isMuted)
+
+        // Unmuting from deafened via store.toggleMute() must not get reverted by re-entrant syncFromTransport().
+        let bookmark = MumboServerBookmark(
+            name: "Audio Stub",
+            baseURLString: "http://127.0.0.1:8080",
+            identity: "alice",
+            displayName: "Alice"
+        )
+        await store.connect(to: bookmark, autoJoinRoot: false)
+        store.transmitMode = .ptt
+        await store.joinChannel(store.channels[0])
+        XCTAssertTrue(store.isMuted)
+        XCTAssertTrue(transport.isMuted)
+
+        await store.toggleDeafen()
+        XCTAssertTrue(store.isDeafened)
+        XCTAssertTrue(store.isMuted)
+        XCTAssertTrue(transport.isDeafened)
+        XCTAssertTrue(transport.isMuted)
+
+        await store.toggleMute()
+        XCTAssertFalse(store.isDeafened)
+        XCTAssertFalse(store.isMuted)
+        XCTAssertFalse(transport.isDeafened)
+        XCTAssertFalse(transport.isMuted)
+    }
 }
