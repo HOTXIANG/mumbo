@@ -54,42 +54,14 @@ func (s *Server) handleAdminPatchChannel(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	changedFields := make([]string, 0, 8)
-	if req.Name != nil {
-		changedFields = append(changedFields, "name")
-	}
-	if req.Description != nil {
-		changedFields = append(changedFields, "description")
-	}
-	if req.Position != nil {
-		changedFields = append(changedFields, "position")
-	}
-	if req.MaxUsers != nil {
-		changedFields = append(changedFields, "max_users")
-	}
-	if req.E2EEEnabled != nil {
-		changedFields = append(changedFields, "e2ee_enabled")
-	}
-	if req.ParentID != nil {
-		changedFields = append(changedFields, "parent_id")
-	}
-	if req.AudioProfile != nil {
-		changedFields = append(changedFields, "audio_profile")
-	}
-	if req.AllowScreenShare != nil {
-		changedFields = append(changedFields, "allow_screen_share")
-	}
-	if req.AllowVideo != nil {
-		changedFields = append(changedFields, "allow_video")
-	}
-
 	s.emitAudit(r.Context(), AuditEntry{
 		Action:     "channel_updated",
 		TargetType: "channel",
 		TargetID:   updated.ID,
 		RoomName:   updated.RoomName(),
 		Metadata: map[string]any{
-			"changed_fields": changedFields,
+			"changed_fields": channelChangedFields(req),
+			"has_password":   updated.HasPassword,
 			"source":         "admin",
 		},
 	})

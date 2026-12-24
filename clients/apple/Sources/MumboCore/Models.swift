@@ -64,11 +64,21 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
     public let description: String
     public let position: Int
     public let maxUsers: Int
+    public let temporary: Bool?
+    public let hasPassword: Bool?
     public let audioProfile: ChannelAudioProfile?
     public let roomName: String
     public let e2eeEnabled: Bool?
     public let e2eeMode: E2EEMode?
     public let createdAt: String
+
+    public var isTemporary: Bool {
+        temporary ?? false
+    }
+
+    public var isPasswordProtected: Bool {
+        hasPassword ?? false
+    }
 
     public var effectiveAudioProfile: ChannelAudioProfile {
         audioProfile ?? .voice
@@ -89,6 +99,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         case description
         case position
         case maxUsers = "max_users"
+        case temporary
+        case hasPassword = "has_password"
         case audioProfile = "audio_profile"
         case roomName = "room_name"
         case e2eeEnabled = "e2ee_enabled"
@@ -103,6 +115,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         description: String = "",
         position: Int = 0,
         maxUsers: Int = 0,
+        temporary: Bool? = nil,
+        hasPassword: Bool? = nil,
         audioProfile: ChannelAudioProfile? = nil,
         roomName: String,
         e2eeEnabled: Bool? = nil,
@@ -115,6 +129,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         self.description = description
         self.position = position
         self.maxUsers = maxUsers
+        self.temporary = temporary
+        self.hasPassword = hasPassword
         self.audioProfile = audioProfile
         self.roomName = roomName
         self.e2eeEnabled = e2eeEnabled
@@ -137,6 +153,8 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
     public let description: String
     public let position: Int
     public let maxUsers: Int
+    public let temporary: Bool?
+    public let password: String?
     public let audioProfile: ChannelAudioProfile?
     public let e2eeEnabled: Bool?
     public let e2eeMode: E2EEMode?
@@ -147,6 +165,8 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
         case description
         case position
         case maxUsers = "max_users"
+        case temporary
+        case password
         case audioProfile = "audio_profile"
         case e2eeEnabled = "e2ee_enabled"
         case e2eeMode = "e2ee_mode"
@@ -158,6 +178,8 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
         description: String = "",
         position: Int = 0,
         maxUsers: Int = 0,
+        temporary: Bool? = nil,
+        password: String? = nil,
         audioProfile: ChannelAudioProfile? = nil,
         e2eeEnabled: Bool? = nil,
         e2eeMode: E2EEMode? = nil
@@ -167,9 +189,69 @@ public struct CreateChannelRequest: Codable, Equatable, Sendable {
         self.description = description
         self.position = position
         self.maxUsers = maxUsers
+        self.temporary = temporary
+        self.password = password
         self.audioProfile = audioProfile
         self.e2eeEnabled = e2eeEnabled
         self.e2eeMode = e2eeMode
+    }
+}
+
+public struct UpdateChannelRequest: Codable, Equatable, Sendable {
+    public let parentID: String?
+    public let name: String?
+    public let description: String?
+    public let position: Int?
+    public let maxUsers: Int?
+    public let temporary: Bool?
+    public let password: String?
+    public let clearPassword: Bool?
+    public let audioProfile: ChannelAudioProfile?
+    public let allowScreenShare: Bool?
+    public let allowVideo: Bool?
+    public let e2eeEnabled: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case parentID = "parent_id"
+        case name
+        case description
+        case position
+        case maxUsers = "max_users"
+        case temporary
+        case password
+        case clearPassword = "clear_password"
+        case audioProfile = "audio_profile"
+        case allowScreenShare = "allow_screen_share"
+        case allowVideo = "allow_video"
+        case e2eeEnabled = "e2ee_enabled"
+    }
+
+    public init(
+        parentID: String? = nil,
+        name: String? = nil,
+        description: String? = nil,
+        position: Int? = nil,
+        maxUsers: Int? = nil,
+        temporary: Bool? = nil,
+        password: String? = nil,
+        clearPassword: Bool? = nil,
+        audioProfile: ChannelAudioProfile? = nil,
+        allowScreenShare: Bool? = nil,
+        allowVideo: Bool? = nil,
+        e2eeEnabled: Bool? = nil
+    ) {
+        self.parentID = parentID
+        self.name = name
+        self.description = description
+        self.position = position
+        self.maxUsers = maxUsers
+        self.temporary = temporary
+        self.password = password
+        self.clearPassword = clearPassword
+        self.audioProfile = audioProfile
+        self.allowScreenShare = allowScreenShare
+        self.allowVideo = allowVideo
+        self.e2eeEnabled = e2eeEnabled
     }
 }
 
@@ -177,12 +259,14 @@ public struct JoinTokenRequest: Codable, Equatable, Sendable {
     public let identity: String
     public let displayName: String
     public let metadata: String
+    public let password: String?
     public let attributes: [String: String]?
 
     enum CodingKeys: String, CodingKey {
         case identity
         case displayName = "display_name"
         case metadata
+        case password
         case attributes
     }
 
@@ -190,11 +274,13 @@ public struct JoinTokenRequest: Codable, Equatable, Sendable {
         identity: String,
         displayName: String = "",
         metadata: String = "",
+        password: String? = nil,
         attributes: [String: String]? = nil
     ) {
         self.identity = identity
         self.displayName = displayName
         self.metadata = metadata
+        self.password = password
         self.attributes = attributes
     }
 }
