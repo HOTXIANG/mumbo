@@ -89,4 +89,15 @@ See [`architecture/neomumble-ui-migration.md`](architecture/neomumble-ui-migrati
 | Android | `clients/android/` | Kotlin + Jetpack Compose | LiveKit Android SDK | Android module / shared OpenAPI models |
 | Windows | `clients/windows/` | C# WinUI 3 | Rust FFI (`core/mumbo-core`) + LiveKit | `core/mumbo-core` |
 | Linux | `clients/linux/` | Rust + GTK4 / libadwaita | LiveKit Rust SDK | `core/mumbo-core` |
-| Web (optional) | `clients/web/` | TypeScript | LiveKit JS SDK | Generated/typed OpenAPI client |
+| Web (optional) | `clients/web/` | TypeScript | LiveKit JS SDK | Generated/typed OpenAPI + MCP client |
+
+---
+
+## 7. AI-Native MCP Architecture
+
+Both the control plane (`server/`) and clients expose native **Model Context Protocol (MCP `2025-03-26`)** interfaces specified in [`../protocol/mcp.yaml`](../protocol/mcp.yaml) so AI agents can inspect, control, and debug Mumbo end-to-end:
+
+- **Control Plane (`mumbo-server`)**: Streamable HTTP endpoint at `/mcp` (`POST`/`DELETE`), `--mcp-stdio` mode, and `cmd/mumbo-mcp` proxy/standalone CLI backed by a diagnostic event ring buffer and webhook-reconciled presence store.
+- **Clients**: Unified **Client MCP Debug Bridge** implemented in `core/crates/mumbo-core` (Rust + loopback HTTP + C-ABI FFI), `clients/apple` (`MumboClientMCPServer` + `Network.framework` loopback bridge + `MumboAppleMCP`), and `clients/web` (`MumboWebClientMCPBridge` + `MumboServerMCPClient`), with architecture contracts ready for Android, Linux, and Windows.
+
+See [`AI_NATIVE.md`](AI_NATIVE.md) and [`adr/0003-ai-native-mcp.md`](adr/0003-ai-native-mcp.md).

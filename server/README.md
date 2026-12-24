@@ -16,6 +16,11 @@ Contract specification: [`../protocol/openapi.yaml`](../protocol/openapi.yaml).
 | `LIVEKIT_URL` | `ws://localhost:7880` | LiveKit SFU WebSocket URL advertised to clients |
 | `LIVEKIT_API_KEY` | `devkey` | LiveKit API key for signing tokens and verifying webhooks |
 | `LIVEKIT_API_SECRET` | `secret` | LiveKit API secret (use a strong secret in production) |
+| `MUMBO_MCP_ENABLED` | `true` | Enable native Streamable HTTP MCP endpoint |
+| `MUMBO_MCP_PATH` | `/mcp` | HTTP path for the MCP endpoint |
+| `MUMBO_MCP_AUTH_TOKEN` | _(empty)_ | Optional `Authorization: Bearer` token protecting `/mcp` |
+| `MUMBO_MCP_DEBUG_TOOLS` | `true` | Enable synthetic `simulate_webhook` and `reset_dev_state` tools (set `false` in production) |
+| `MUMBO_MCP_STDIO` | `false` | Serve MCP over stdin/stdout (logs redirected to stderr) |
 
 ## Endpoints
 
@@ -26,6 +31,10 @@ Contract specification: [`../protocol/openapi.yaml`](../protocol/openapi.yaml).
 - `DELETE /api/v1/channels/{id}` — delete a leaf channel (`root` is protected)
 - `POST /api/v1/channels/{id}/token` — mint a signed LiveKit JWT for the channel's room
 - `POST /api/v1/webhooks/livekit` — receive and verify LiveKit webhook events
+- `POST /mcp` — native MCP (`2025-03-26`) Streamable HTTP JSON-RPC 2.0 endpoint
+- `DELETE /mcp` — close an MCP Streamable HTTP session
+
+See [`../protocol/mcp.yaml`](../protocol/mcp.yaml) and [`../docs/AI_NATIVE.md`](../docs/AI_NATIVE.md) for tools, resources, prompts, `--mcp-stdio`, and the `cmd/mumbo-mcp` proxy CLI.
 
 ## Local Development
 

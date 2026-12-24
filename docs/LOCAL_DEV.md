@@ -88,6 +88,18 @@ make test-server
 make lint
 ```
 
+### AI-Native MCP Servers
+
+`mumbo-server` exposes `/mcp` (Streamable HTTP) by default. You can also launch embedded stdio MCP servers for AI agents:
+
+```bash
+make dev-mcp-stdio      # Go control plane over stdio
+make dev-desktop-mcp    # Rust desktop client debug bridge over stdio
+make dev-apple-mcp      # Apple Swift client debug bridge over stdio
+```
+
+See [`AI_NATIVE.md`](AI_NATIVE.md) and [`.mcp.json`](../.mcp.json) for full playbooks and loopback HTTP bridge options.
+
 ---
 
 ## 3. Run Client Modules

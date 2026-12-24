@@ -33,6 +33,7 @@ deploy/*.secret.yaml
 
 # Go
 server/mumbo-server
+server/mumbo-mcp
 server/bin/
 server/dist/
 dist/

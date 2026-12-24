@@ -9,6 +9,7 @@ public struct MumboRootView: View {
     public let connectionState: VoiceConnectionState
     public let isMuted: Bool
     public let isDeafened: Bool
+    public let mcpDebugEndpoint: String?
     public let onSelectChannel: (MumboChannel) -> Void
     public let onToggleMute: () -> Void
     public let onToggleDeafen: () -> Void
@@ -22,6 +23,7 @@ public struct MumboRootView: View {
         connectionState: VoiceConnectionState = .disconnected,
         isMuted: Bool = false,
         isDeafened: Bool = false,
+        mcpDebugEndpoint: String? = nil,
         onSelectChannel: @escaping (MumboChannel) -> Void = { _ in },
         onToggleMute: @escaping () -> Void = {},
         onToggleDeafen: @escaping () -> Void = {}
@@ -32,6 +34,7 @@ public struct MumboRootView: View {
         self.connectionState = connectionState
         self.isMuted = isMuted
         self.isDeafened = isDeafened
+        self.mcpDebugEndpoint = mcpDebugEndpoint
         self.onSelectChannel = onSelectChannel
         self.onToggleMute = onToggleMute
         self.onToggleDeafen = onToggleDeafen
@@ -93,6 +96,11 @@ public struct MumboRootView: View {
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                     statusBadge
+                    if let mcpDebugEndpoint, !mcpDebugEndpoint.isEmpty {
+                        Text("MCP: \(mcpDebugEndpoint)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.tertiary)
+                    }
                 }
                 .padding()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

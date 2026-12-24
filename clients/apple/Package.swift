@@ -15,6 +15,10 @@ let package = Package(
         .library(
             name: "MumboUI",
             targets: ["MumboUI"]
+        ),
+        .executable(
+            name: "MumboAppleMCP",
+            targets: ["MumboAppleMCP"]
         )
     ],
     dependencies: [
@@ -28,6 +32,10 @@ let package = Package(
         ),
         .target(
             name: "MumboUI",
+            dependencies: ["MumboCore"]
+        ),
+        .executableTarget(
+            name: "MumboAppleMCP",
             dependencies: ["MumboCore"]
         ),
         .testTarget(
