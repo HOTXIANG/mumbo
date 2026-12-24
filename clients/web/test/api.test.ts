@@ -1,0 +1,489 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import {
+  MUMBO_REALTIME_TOPICS,
+  MumboAPIClient,
+  MumboAPIError,
+  buildChannelTree,
+  filterChannelTree,
+  flattenChannelTree,
+  isValidMumboRpcMethod,
+  isValidMumboTopic,
+} from "../src/index.ts";
+import type {
+  AudioProfilePreset,
+  Channel,
+  ChannelAudioProfile,
+  FlatChannelRow,
+  PresenceParticipant,
+  PresenceResponse,
+} from "../src/index.ts";
+
+function makeChannel(overrides: Partial<Channel> & { id: string }): Channel {
+  return {
+    parent_id: null,
+    name: overrides.id,
+    description: "",
+    position: 0,
+    max_users: 0,
+    room_name: `mumbo-${overrides.id}`,
+    created_at: "2026-12-24T12:00:00Z",
+    ...overrides,
+  };
+}
+
+interface RecordedRequest {
+  url: string;
+  method: string;
+  headers: Headers;
+  body?: string;
+}
+
+function createMockFetch(
+  handler: (req: RecordedRequest) => Response,
+): { fetchImpl: typeof fetch; requests: RecordedRequest[] } {
+  const requests: RecordedRequest[] = [];
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const rec: RecordedRequest = {
+      url: String(input),
+      method: init?.method ?? "GET",
+      headers: new Headers(init?.headers),
+      body: typeof init?.body === "string" ? init.body : undefined,
+    };
+    requests.push(rec);
+    return handler(rec);
+  };
+  return { fetchImpl, requests };
+}
+
+test("MumboAPIClient healthz trims trailing slashes and returns status", async () => {
+  const { fetchImpl, requests } = createMockFetch(
+    () =>
+      new Response(JSON.stringify({ status: "ok" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+  );
+  const client = new MumboAPIClient("http://127.0.0.1:8080///", fetchImpl);
+
+  const health = await client.healthz();
+  assert.equal(health.status, "ok");
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].method, "GET");
+  assert.equal(requests[0].url, "http://127.0.0.1:8080/healthz");
+  assert.equal(requests[0].headers.get("accept"), "application/json");
+});
+
+test("MumboAPIClient getServerInfo parses server metadata including mcp_endpoint", async () => {
+  const { fetchImpl, requests } = createMockFetch(
+    () =>
+      new Response(
+        JSON.stringify({
+          name: "Mumbo",
+          version: "0.1.0",
+          protocol_version: "1",
+          livekit_url: "ws://localhost:7880",
+          root_channel_id: "root",
+          channel_count: 3,
+          mcp_endpoint: "/mcp",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+  );
+  const client = new MumboAPIClient("http://127.0.0.1:8080", fetchImpl);
+
+  const info = await client.getServerInfo();
+  assert.equal(info.name, "Mumbo");
+  assert.equal(info.livekit_url, "ws://localhost:7880");
+  assert.equal(info.root_channel_id, "root");
+  assert.equal(info.channel_count, 3);
+  assert.equal(info.mcp_endpoint, "/mcp");
+  assert.equal(requests[0].url, "http://127.0.0.1:8080/api/v1/server");
+});
+
+test("MumboAPIClient listChannels and getChannel parse optional audio and policy fields", async () => {
+  const profile: ChannelAudioProfile = "music_hifi";
+  const channels: Channel[] = [
+    makeChannel({
+      id: "root",
+      parent_id: null,
+      name: "Root",
+      e2ee_enabled: false,
+      e2ee_mode: "none",
+    }),
+    makeChannel({
+      id: "studio/1",
+      parent_id: "root",
+      name: "Studio 1",
+      position: 1,
+      max_users: 8,
+      audio_profile: profile,
+      allow_screen_share: true,
+      allow_video: false,
+      e2ee_enabled: true,
+      e2ee_mode: "sframe_shared_key",
+    }),
+  ];
+
+  const { fetchImpl, requests } = createMockFetch((req) => {
+    if (req.url.endsWith("/api/v1/channels")) {
+      return new Response(JSON.stringify({ channels }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify(channels[1]), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  });
+  const client = new MumboAPIClient("http://127.0.0.1:8080", fetchImpl);
+
+  const listed = await client.listChannels();
+  assert.equal(listed.length, 2);
+  assert.equal(listed[0].parent_id, null);
+  assert.equal(listed[1].audio_profile, "music_hifi");
+  assert.equal(listed[1].allow_screen_share, true);
+  assert.equal(listed[1].e2ee_mode, "sframe_shared_key");
+
+  const fetched = await client.getChannel("studio/1");
+  assert.equal(fetched.id, "studio/1");
+  assert.equal(fetched.audio_profile, "music_hifi");
+  assert.equal(fetched.e2ee_enabled, true);
+  assert.equal(requests[1].method, "GET");
+  assert.equal(requests[1].url, "http://127.0.0.1:8080/api/v1/channels/studio%2F1");
+});
+
+test("MumboAPIClient createChannel sends JSON payload with optional audio_profile and policy flags", async () => {
+  const created = makeChannel({
+    id: "lobby",
+    parent_id: "root",
+    name: "Lobby",
+    description: "Hangout",
+    position: 2,
+    max_users: 5,
+    audio_profile: "low_bandwidth",
+    allow_screen_share: false,
+    allow_video: false,
+    e2ee_enabled: false,
+    e2ee_mode: "none",
+  });
+  const { fetchImpl, requests } = createMockFetch(
+    () =>
+      new Response(JSON.stringify(created), {
+        status: 201,
+        headers: { "Content-Type": "application/json" },
+      }),
+  );
+  const client = new MumboAPIClient("http://127.0.0.1:8080", fetchImpl);
+
+  const res = await client.createChannel({
+    parent_id: "root",
+    name: "Lobby",
+    description: "Hangout",
+    position: 2,
+    max_users: 5,
+    audio_profile: "low_bandwidth",
+    allow_screen_share: false,
+    allow_video: false,
+    e2ee_enabled: false,
+    e2ee_mode: "none",
+  });
+  assert.equal(res.id, "lobby");
+  assert.equal(res.audio_profile, "low_bandwidth");
+  assert.equal(requests[0].method, "POST");
+  assert.equal(requests[0].url, "http://127.0.0.1:8080/api/v1/channels");
+  assert.equal(requests[0].headers.get("content-type"), "application/json");
+  const parsed = JSON.parse(requests[0].body ?? "{}") as Record<string, unknown>;
+  assert.equal(parsed.parent_id, "root");
+  assert.equal(parsed.audio_profile, "low_bandwidth");
+  assert.equal(parsed.max_users, 5);
+});
+
+test("MumboAPIClient deleteChannel URL-encodes id and handles 204", async () => {
+  const { fetchImpl, requests } = createMockFetch(
+    () => new Response(null, { status: 204 }),
+  );
+  const client = new MumboAPIClient("http://127.0.0.1:8080", fetchImpl);
+
+  await client.deleteChannel("chan/with space");
+  assert.equal(requests[0].method, "DELETE");
+  assert.equal(requests[0].url, "http://127.0.0.1:8080/api/v1/channels/chan%2Fwith%20space");
+});
+
+test("MumboAPIClient requestJoinToken parses audio_preset and policy fields", async () => {
+  const preset: AudioProfilePreset = {
+    profile: "voice",
+    max_bitrate_bps: 32_000,
+    stereo: false,
+    dtx: true,
+    red: true,
+    in_band_fec: true,
+    sample_rate_hz: 48_000,
+    recommended_aec: true,
+    recommended_ns: true,
+    recommended_agc: true,
+    noise_cancellation_mode: "webrtc_ns",
+  };
+  const fakeToken = "fake-placeholder-token-for-unit-test";
+  const { fetchImpl, requests } = createMockFetch(
+    () =>
+      new Response(
+        JSON.stringify({
+          url: "ws://localhost:7880",
+          token: fakeToken,
+          channel_id: "gen/main",
+          room_name: "mumbo-gen-main",
+          identity: "alice",
+          display_name: "Alice",
+          audio_profile: "voice",
+          audio_preset: preset,
+          e2ee_enabled: false,
+          e2ee_mode: "none",
+          expires_at: "2026-12-24T13:00:00Z",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+  );
+  const client = new MumboAPIClient("http://127.0.0.1:8080", fetchImpl);
+
+  const res = await client.requestJoinToken("gen/main", {
+    identity: "alice",
+    display_name: "Alice",
+  });
+  assert.equal(res.token, fakeToken);
+  assert.equal(res.room_name, "mumbo-gen-main");
+  assert.equal(res.audio_profile, "voice");
+  assert.deepEqual(res.audio_preset, preset);
+  assert.equal(res.audio_preset?.noise_cancellation_mode, "webrtc_ns");
+  assert.equal(requests[0].method, "POST");
+  assert.equal(requests[0].url, "http://127.0.0.1:8080/api/v1/channels/gen%2Fmain/token");
+});
+
+test("MumboAPIClient listPresence handles empty and populated responses", async () => {
+  const sample: PresenceParticipant = {
+    identity: "alice",
+    display_name: "Alice",
+    channel_id: "root",
+    room_name: "mumbo-root",
+    is_muted: false,
+    metadata: "role:host",
+    attributes: { client: "web" },
+    hidden: false,
+    agent: false,
+    recorder: false,
+    joined_at: "2026-12-24T12:00:00Z",
+  };
+  let callIndex = 0;
+  const { fetchImpl, requests } = createMockFetch(() => {
+    const payload: PresenceResponse =
+      callIndex++ === 0 ? { participants: [] } : { participants: [sample] };
+    return new Response(JSON.stringify(payload), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  });
+  const client = new MumboAPIClient("http://127.0.0.1:8080", fetchImpl);
+
+  assert.deepEqual(await client.listPresence(), []);
+  const populated = await client.listPresence();
+  assert.equal(populated.length, 1);
+  assert.deepEqual(populated[0], sample);
+  assert.equal(requests[0].method, "GET");
+  assert.equal(requests[0].url, "http://127.0.0.1:8080/api/v1/presence");
+});
+
+test("MumboAPIError parses 409 channel_full JSON envelope and plain-text 502 fallback", async () => {
+  const { fetchImpl: jsonErrorFetch } = createMockFetch(
+    () =>
+      new Response(
+        JSON.stringify({
+          error: { code: "channel_full", message: "Channel is at capacity" },
+        }),
+        { status: 409, headers: { "Content-Type": "application/json" } },
+      ),
+  );
+  const clientA = new MumboAPIClient("http://127.0.0.1:8080", jsonErrorFetch);
+
+  await assert.rejects(
+    () => clientA.requestJoinToken("general", { identity: "bob" }),
+    (err: unknown) => {
+      assert.ok(err instanceof MumboAPIError);
+      assert.equal(err.name, "MumboAPIError");
+      assert.equal(err.status, 409);
+      assert.equal(err.code, "channel_full");
+      assert.equal(err.message, "Channel is at capacity");
+      return true;
+    },
+  );
+
+  const { fetchImpl: textErrorFetch } = createMockFetch(
+    () =>
+      new Response("Bad Gateway", {
+        status: 502,
+        headers: { "Content-Type": "text/plain" },
+      }),
+  );
+  const clientB = new MumboAPIClient("http://127.0.0.1:8080", textErrorFetch);
+
+  await assert.rejects(
+    () => clientB.getServerInfo(),
+    (err: unknown) => {
+      assert.ok(err instanceof MumboAPIError);
+      assert.equal(err.status, 502);
+      assert.equal(err.code, "http_error");
+      assert.equal(err.message, "HTTP 502");
+      return true;
+    },
+  );
+});
+
+test("buildChannelTree sorts by position, case-insensitive name, and id, and promotes orphans", () => {
+  const channels: Channel[] = [
+    makeChannel({ id: "root", parent_id: null, name: "Root", position: 0 }),
+    makeChannel({ id: "z", parent_id: "root", name: "Zulu", position: 1 }),
+    makeChannel({ id: "b", parent_id: "root", name: "alpha", position: 1 }),
+    makeChannel({ id: "a", parent_id: "root", name: "Alpha", position: 1 }),
+    makeChannel({ id: "first", parent_id: "root", name: "Lobby", position: 0 }),
+    makeChannel({ id: "sub", parent_id: "first", name: "Quiet Corner", position: 0 }),
+    makeChannel({ id: "orphan", parent_id: "missing-parent", name: "Orphan", position: 1 }),
+  ];
+
+  const tree = buildChannelTree(channels);
+  assert.deepEqual(
+    tree.map((node) => node.channel.id),
+    ["root", "orphan"],
+  );
+  assert.deepEqual(
+    tree[0].children.map((node) => node.channel.id),
+    ["first", "a", "b", "z"],
+  );
+  assert.deepEqual(
+    tree[0].children[0].children.map((node) => node.channel.id),
+    ["sub"],
+  );
+});
+
+test("buildChannelTree guards against parent cycles without infinite recursion", () => {
+  const selfCycle: Channel[] = [makeChannel({ id: "self", parent_id: "self", name: "Self" })];
+  assert.deepEqual(buildChannelTree(selfCycle), []);
+
+  const pureCycle: Channel[] = [
+    makeChannel({ id: "c1", parent_id: "c2", name: "One" }),
+    makeChannel({ id: "c2", parent_id: "c1", name: "Two" }),
+  ];
+  assert.deepEqual(buildChannelTree(pureCycle), []);
+
+  const duplicateIdCycle: Channel[] = [
+    makeChannel({ id: "root", parent_id: null, name: "Root" }),
+    makeChannel({ id: "a", parent_id: "root", name: "A" }),
+    makeChannel({ id: "b", parent_id: "a", name: "B" }),
+    makeChannel({ id: "a", parent_id: "b", name: "A-dup" }),
+  ];
+  assert.deepEqual(
+    flattenChannelTree(buildChannelTree(duplicateIdCycle)).map((r) => [r.channel.id, r.depth]),
+    [
+      ["root", 0],
+      ["a", 1],
+      ["b", 2],
+    ],
+  );
+});
+
+test("filterChannelTree handles empty queries, channel/description, participant terms, and ancestors", () => {
+  const tree = buildChannelTree([
+    makeChannel({ id: "root", parent_id: null, name: "Root", position: 0 }),
+    makeChannel({
+      id: "games",
+      parent_id: "root",
+      name: "Games",
+      description: "Casual play",
+      position: 0,
+    }),
+    makeChannel({ id: "raid", parent_id: "games", name: "Raid Night", position: 0 }),
+    makeChannel({ id: "work", parent_id: "root", name: "Work", position: 1 }),
+  ]);
+
+  assert.equal(filterChannelTree(tree, ""), tree);
+  assert.equal(filterChannelTree(tree, "   \t  "), tree);
+
+  const byName = filterChannelTree(tree, "  RAID ");
+  assert.deepEqual(
+    flattenChannelTree(byName).map((r) => r.channel.id),
+    ["root", "games", "raid"],
+  );
+
+  const byDescription = filterChannelTree(tree, "casual");
+  assert.deepEqual(
+    flattenChannelTree(byDescription).map((r) => r.channel.id),
+    ["root", "games"],
+  );
+
+  const byParticipant = filterChannelTree(tree, "alice", {
+    work: ["Alice Smith", "alice"],
+  });
+  assert.deepEqual(
+    flattenChannelTree(byParticipant).map((r) => r.channel.id),
+    ["root", "work"],
+  );
+
+  assert.deepEqual(filterChannelTree(tree, "nonexistent"), []);
+});
+
+test("flattenChannelTree emits pre-order rows with expected depths", () => {
+  const tree = buildChannelTree([
+    makeChannel({ id: "root", parent_id: null, name: "Root", position: 0 }),
+    makeChannel({ id: "child", parent_id: "root", name: "Child", position: 0 }),
+    makeChannel({ id: "grandchild", parent_id: "child", name: "Grandchild", position: 0 }),
+  ]);
+
+  const rows: FlatChannelRow[] = flattenChannelTree(tree);
+  assert.deepEqual(
+    rows.map((r) => [r.channel.id, r.depth]),
+    [
+      ["root", 0],
+      ["child", 1],
+      ["grandchild", 2],
+    ],
+  );
+
+  const offsetRows = flattenChannelTree(tree, 2);
+  assert.deepEqual(
+    offsetRows.map((r) => [r.channel.id, r.depth]),
+    [
+      ["root", 2],
+      ["child", 3],
+      ["grandchild", 4],
+    ],
+  );
+});
+
+test("isValidMumboTopic and isValidMumboRpcMethod validate prefixes and reject invalid inputs", () => {
+  assert.equal(isValidMumboTopic(MUMBO_REALTIME_TOPICS.legacyChat), true);
+  assert.equal(isValidMumboTopic(MUMBO_REALTIME_TOPICS.textChat), true);
+  assert.equal(isValidMumboTopic(MUMBO_REALTIME_TOPICS.bytesAttachment), true);
+  assert.equal(isValidMumboTopic(MUMBO_REALTIME_TOPICS.telemetryAudioLevel), true);
+  assert.equal(isValidMumboTopic("  mumbo.text.chat  "), true);
+
+  assert.equal(isValidMumboTopic(""), false);
+  assert.equal(isValidMumboTopic("   "), false);
+  assert.equal(isValidMumboTopic("mumbo.text."), false);
+  assert.equal(isValidMumboTopic("mumbo.bytes."), false);
+  assert.equal(isValidMumboTopic("mumbo.telemetry."), false);
+  assert.equal(isValidMumboTopic("lk.rpc.ping"), false);
+  assert.equal(isValidMumboTopic("other.topic"), false);
+  assert.equal(isValidMumboTopic(`mumbo.text.${"a".repeat(250)}`), false);
+
+  assert.equal(isValidMumboRpcMethod(MUMBO_REALTIME_TOPICS.rpcPing), true);
+  assert.equal(isValidMumboRpcMethod(MUMBO_REALTIME_TOPICS.rpcChannelSync), true);
+  assert.equal(isValidMumboRpcMethod(MUMBO_REALTIME_TOPICS.rpcPresetRequest), true);
+  assert.equal(isValidMumboRpcMethod("  mumbo.rpc.custom  "), true);
+
+  assert.equal(isValidMumboRpcMethod(""), false);
+  assert.equal(isValidMumboRpcMethod("   "), false);
+  assert.equal(isValidMumboRpcMethod("mumbo.rpc."), false);
+  assert.equal(isValidMumboRpcMethod("lk.rpc.custom"), false);
+  assert.equal(isValidMumboRpcMethod("mumbo.text.chat"), false);
+  assert.equal(isValidMumboRpcMethod(`mumbo.rpc.${"a".repeat(250)}`), false);
+});
