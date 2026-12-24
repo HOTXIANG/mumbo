@@ -533,6 +533,386 @@ pub fn filter_channel_tree(
         .collect()
 }
 
+/// Forbidden credential parameter names rejected case-insensitively across
+/// query strings, nested `server` URLs, and fragments.
+pub const FORBIDDEN_DEEP_LINK_PARAMS: &[&str] = &[
+    "password",
+    "token",
+    "jwt",
+    "secret",
+    "api_key",
+    "api_secret",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "client_secret",
+];
+
+/// Parsed, validated dual-track Mumbo deep link containing only non-sensitive metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeepLink {
+    pub server_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
+/// Redacted validation error produced by [`parse_deep_link`] and [`normalize_server_url`].
+/// Error messages never echo raw URLs, credentials, or rejected secret values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeepLinkError {
+    InvalidUrl,
+    UnsupportedScheme,
+    MissingServerUrl,
+    InvalidPort,
+    EmbeddedUserInfo,
+    ForbiddenCredentialParameter(String),
+}
+
+impl DeepLinkError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidUrl => "invalid_url",
+            Self::UnsupportedScheme => "unsupported_scheme",
+            Self::MissingServerUrl => "missing_server_url",
+            Self::InvalidPort => "invalid_port",
+            Self::EmbeddedUserInfo => "embedded_userinfo",
+            Self::ForbiddenCredentialParameter(_) => "forbidden_credential_parameter",
+        }
+    }
+}
+
+impl std::fmt::Display for DeepLinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidUrl => f.write_str("Deep link URL is malformed"),
+            Self::UnsupportedScheme => {
+                f.write_str("Deep link must use the mumbo:// scheme or an https://.../join URL")
+            }
+            Self::MissingServerUrl => f.write_str("Deep link is missing a target server URL"),
+            Self::InvalidPort => f.write_str("Server URL contains an invalid port"),
+            Self::EmbeddedUserInfo => {
+                f.write_str("Deep link must not contain embedded URL userinfo or credentials")
+            }
+            Self::ForbiddenCredentialParameter(name) => {
+                write!(
+                    f,
+                    "Deep link must not contain credential parameter '{name}'"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for DeepLinkError {}
+
+/// JSON envelope returned by the C ABI function `mumbo_core_parse_deep_link_json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeepLinkParseResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+fn has_control_chars(s: &str) -> bool {
+    s.chars().any(|c| (c as u32) <= 0x1F || (c as u32) == 0x7F)
+}
+
+fn decode_percent_component(raw: &str, plus_as_space: bool) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' if plus_as_space => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let h1 = (bytes[i + 1] as char).to_digit(16);
+                let h2 = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(a), Some(b)) = (h1, h2) {
+                    out.push((a * 16 + b) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+fn split_url_parts(raw: &str) -> Option<(&str, &str, &str, &str, &str)> {
+    let sep = raw.find("://")?;
+    let scheme = &raw[..sep];
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    let rest = &raw[sep + 3..];
+    let (without_frag, fragment) = match rest.find('#') {
+        Some(idx) => (&rest[..idx], &rest[idx + 1..]),
+        None => (rest, ""),
+    };
+    let (without_query, query) = match without_frag.find('?') {
+        Some(idx) => (&without_frag[..idx], &without_frag[idx + 1..]),
+        None => (without_frag, ""),
+    };
+    let (authority, path) = match without_query.find('/') {
+        Some(idx) => (&without_query[..idx], &without_query[idx..]),
+        None => (without_query, ""),
+    };
+    Some((scheme, authority, path, query, fragment))
+}
+
+fn parse_authority_host_port(authority: &str) -> Result<(String, Option<u16>), DeepLinkError> {
+    if authority.contains('@') {
+        return Err(DeepLinkError::EmbeddedUserInfo);
+    }
+    if authority.is_empty() {
+        return Err(DeepLinkError::MissingServerUrl);
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open.find(']').ok_or(DeepLinkError::InvalidUrl)?;
+        let ipv6 = &after_open[..close];
+        if ipv6.is_empty() || ipv6.contains(char::is_whitespace) {
+            return Err(DeepLinkError::MissingServerUrl);
+        }
+        let remainder = &after_open[close + 1..];
+        let port = if remainder.is_empty() {
+            None
+        } else if let Some(port_str) = remainder.strip_prefix(':') {
+            Some(parse_port(port_str)?)
+        } else {
+            return Err(DeepLinkError::InvalidUrl);
+        };
+        Ok((format!("[{}]", ipv6.to_ascii_lowercase()), port))
+    } else if let Some(colon) = authority.rfind(':') {
+        let host = &authority[..colon];
+        let port_str = &authority[colon + 1..];
+        if host.is_empty() || host.contains(char::is_whitespace) || host.contains(':') {
+            return Err(DeepLinkError::InvalidUrl);
+        }
+        Ok((host.to_ascii_lowercase(), Some(parse_port(port_str)?)))
+    } else {
+        if authority.contains(char::is_whitespace) {
+            return Err(DeepLinkError::InvalidUrl);
+        }
+        Ok((authority.to_ascii_lowercase(), None))
+    }
+}
+
+fn parse_port(raw: &str) -> Result<u16, DeepLinkError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(DeepLinkError::InvalidPort);
+    }
+    let port = raw.parse::<u16>().map_err(|_| DeepLinkError::InvalidPort)?;
+    if port == 0 {
+        return Err(DeepLinkError::InvalidPort);
+    }
+    Ok(port)
+}
+
+fn trim_trailing_slashes(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn is_forbidden_param(key: &str) -> bool {
+    FORBIDDEN_DEEP_LINK_PARAMS.contains(&key)
+}
+
+fn reject_forbidden_delimited(raw: &str) -> Result<(), DeepLinkError> {
+    if raw.is_empty() {
+        return Ok(());
+    }
+    for part in raw.split(['?', '&', ';']) {
+        if part.is_empty() {
+            continue;
+        }
+        let raw_key = part.split('=').next().unwrap_or("").trim();
+        if raw_key.is_empty() {
+            continue;
+        }
+        let decoded = decode_percent_component(raw_key, true);
+        let key = decoded.trim().to_ascii_lowercase();
+        if is_forbidden_param(&key) {
+            return Err(DeepLinkError::ForbiddenCredentialParameter(key));
+        }
+    }
+    Ok(())
+}
+
+fn reject_forbidden_fragment(raw: &str) -> Result<(), DeepLinkError> {
+    if raw.is_empty() {
+        return Ok(());
+    }
+    reject_forbidden_delimited(raw)?;
+    let decoded = decode_percent_component(raw, false);
+    reject_forbidden_delimited(&decoded)
+}
+
+fn parse_query_map(query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let mut iter = pair.splitn(2, '=');
+        let raw_key = iter.next().unwrap_or("");
+        let raw_val = iter.next().unwrap_or("");
+        let key = decode_percent_component(raw_key, true)
+            .trim()
+            .to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        let val = decode_percent_component(raw_val, true);
+        map.entry(key).or_insert(val);
+    }
+    map
+}
+
+fn non_empty_trimmed(opt: Option<&String>) -> Option<String> {
+    opt.map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Validates and canonicalizes an `http`/`https` control-plane base URL.
+/// Lowercases scheme and host, removes default ports (`80`/`443`), trims trailing
+/// slashes, strips query/fragment, and rejects embedded userinfo.
+pub fn normalize_server_url(raw_url: &str) -> Result<String, DeepLinkError> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || has_control_chars(trimmed) {
+        return Err(DeepLinkError::InvalidUrl);
+    }
+    let (raw_scheme, authority, path, _query, _fragment) =
+        split_url_parts(trimmed).ok_or(DeepLinkError::UnsupportedScheme)?;
+    let scheme = raw_scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(DeepLinkError::UnsupportedScheme);
+    }
+    let (host, port) = parse_authority_host_port(authority)?;
+    let port_part = match port {
+        Some(p) if (scheme == "http" && p == 80) || (scheme == "https" && p == 443) => {
+            String::new()
+        }
+        Some(p) => format!(":{p}"),
+        None => String::new(),
+    };
+    let normalized_path = trim_trailing_slashes(path);
+    Ok(format!("{scheme}://{host}{port_part}{normalized_path}"))
+}
+
+/// Parses and validates a dual-track Mumbo deep link:
+/// - `mumbo://join?server=<url>&channel=<id>[&invite=<code>]` (also accepts `connect`/`open` and shorthand `mumbo://<host>[:<port>][/<path>]`)
+/// - `https://<host>[:<port>][/<prefix>]/join?channel=<id>[&invite=<code>]` (and `http://`)
+///
+/// Accepts `channel` with backward-compatible alias `channel_id`, and strictly
+/// rejects embedded userinfo and forbidden credential parameters without echoing secret values.
+pub fn parse_deep_link(raw_url: &str) -> Result<DeepLink, DeepLinkError> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || has_control_chars(trimmed) {
+        return Err(DeepLinkError::InvalidUrl);
+    }
+    let (raw_scheme, authority, path, query, fragment) =
+        split_url_parts(trimmed).ok_or(DeepLinkError::InvalidUrl)?;
+    let scheme = raw_scheme.to_ascii_lowercase();
+    if scheme != "mumbo" && scheme != "http" && scheme != "https" {
+        return Err(DeepLinkError::UnsupportedScheme);
+    }
+    if authority.contains('@') {
+        return Err(DeepLinkError::EmbeddedUserInfo);
+    }
+
+    reject_forbidden_delimited(query)?;
+    reject_forbidden_fragment(fragment)?;
+
+    let query_map = parse_query_map(query);
+    let explicit_server = non_empty_trimmed(query_map.get("server"));
+
+    let raw_server_candidate = if let Some(server_param) = explicit_server {
+        if has_control_chars(&server_param) {
+            return Err(DeepLinkError::InvalidUrl);
+        }
+        if let Some((_s, s_auth, _s_path, s_query, s_frag)) = split_url_parts(&server_param) {
+            if s_auth.contains('@') {
+                return Err(DeepLinkError::EmbeddedUserInfo);
+            }
+            reject_forbidden_delimited(s_query)?;
+            reject_forbidden_fragment(s_frag)?;
+        }
+        server_param
+    } else if scheme == "mumbo" {
+        let (host, port) = parse_authority_host_port(authority)?;
+        let is_action_host = matches!(host.as_str(), "connect" | "open" | "join");
+        if is_action_host && port.is_none() && (path.is_empty() || path == "/") {
+            return Err(DeepLinkError::MissingServerUrl);
+        }
+        let port_part = port.map(|p| format!(":{p}")).unwrap_or_default();
+        format!("https://{host}{port_part}{path}")
+    } else {
+        let trimmed_path = path.trim_end_matches('/');
+        let bytes = trimmed_path.as_bytes();
+        if bytes.len() < 5 || !bytes[bytes.len() - 5..].eq_ignore_ascii_case(b"/join") {
+            return Err(DeepLinkError::UnsupportedScheme);
+        }
+        let prefix = &trimmed_path[..bytes.len() - 5];
+        let (host, port) = parse_authority_host_port(authority)?;
+        let port_part = port.map(|p| format!(":{p}")).unwrap_or_default();
+        format!("{scheme}://{host}{port_part}{prefix}")
+    };
+
+    let server_url = normalize_server_url(&raw_server_candidate)?;
+    let channel_id = non_empty_trimmed(query_map.get("channel"))
+        .or_else(|| non_empty_trimmed(query_map.get("channel_id")));
+    let channel_path = non_empty_trimmed(query_map.get("channel_path"));
+    let invite = non_empty_trimmed(query_map.get("invite"));
+    let display_name = non_empty_trimmed(query_map.get("display_name"))
+        .or_else(|| non_empty_trimmed(query_map.get("name")));
+
+    Ok(DeepLink {
+        server_url,
+        channel_id,
+        channel_path,
+        invite,
+        display_name,
+    })
+}
+
 /// Flattens a channel tree in pre-order traversal with depth information.
 pub fn flatten_channel_tree(nodes: &[ChannelNode]) -> Vec<FlatChannelEntry> {
     fn walk(nodes: &[ChannelNode], depth: usize, out: &mut Vec<FlatChannelEntry>) {
@@ -918,6 +1298,56 @@ pub mod ffi {
                 }
             };
             into_raw_json(&ack)
+        }));
+        result.unwrap_or(std::ptr::null_mut())
+    }
+
+    /// Parses and validates a dual-track Mumbo deep link (`mumbo://join?...` or
+    /// `https://<host>/join?...`) and returns a heap-allocated JSON
+    /// [`DeepLinkParseResult`] string (strictly redacted; never echoes rejected
+    /// secret values or raw URLs).
+    ///
+    /// Returns null on null pointer, invalid UTF-8, or internal panic.
+    /// Free non-null results with [`mumbo_core_free_string`].
+    ///
+    /// # Safety
+    ///
+    /// `raw_url_utf8` must be either null or a valid pointer to a NUL-terminated
+    /// C string for the duration of the call.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_parse_deep_link_json(
+        raw_url_utf8: *const c_char,
+    ) -> *mut c_char {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if raw_url_utf8.is_null() {
+                return std::ptr::null_mut();
+            }
+            let Ok(raw_url) = CStr::from_ptr(raw_url_utf8).to_str() else {
+                return std::ptr::null_mut();
+            };
+            let payload = match parse_deep_link(raw_url) {
+                Ok(link) => DeepLinkParseResult {
+                    ok: true,
+                    server_url: Some(link.server_url),
+                    channel_id: link.channel_id,
+                    channel_path: link.channel_path,
+                    invite: link.invite,
+                    display_name: link.display_name,
+                    error_code: None,
+                    message: None,
+                },
+                Err(err) => DeepLinkParseResult {
+                    ok: false,
+                    server_url: None,
+                    channel_id: None,
+                    channel_path: None,
+                    invite: None,
+                    display_name: None,
+                    error_code: Some(err.code().to_string()),
+                    message: Some(err.to_string()),
+                },
+            };
+            into_raw_json(&payload)
         }));
         result.unwrap_or(std::ptr::null_mut())
     }
@@ -1834,5 +2264,174 @@ mod tests {
         let v = serde_json::to_value(&req).expect("serialize CreateMessageRequest");
         assert_eq!(v["format"], "plain");
         assert!(v.get("sender_identity").is_none());
+    }
+
+    #[test]
+    fn deep_link_golden_vectors_match_apple_and_web() {
+        let sentinel_secret = "super-secret-value-9f8e7d6c";
+        let sentinel_jwt = "eyJhbGciOiJIUzI1NiJ9.secret-payload-body.signature-xyz";
+
+        let valid_cases = [
+            (
+                "mumbo://join?server=https%3A%2F%2Fvoice.mumbo.example%3A443%2F&channel=team&invite=inv-123",
+                "https://voice.mumbo.example",
+                Some("team"),
+                Some("inv-123"),
+                None,
+            ),
+            (
+                "mumbo://join?server=https://Mumbo.Example.com:8443/proxy/&channel_id=ops&invite=alpha9",
+                "https://mumbo.example.com:8443/proxy",
+                Some("ops"),
+                Some("alpha9"),
+                None,
+            ),
+            (
+                "https://voice.mumbo.example/join?channel=general&invite=code-42",
+                "https://voice.mumbo.example",
+                Some("general"),
+                Some("code-42"),
+                None,
+            ),
+            (
+                "https://Mumbo.Example.com:443/join/?channel_id=lobby&display_name=Alice",
+                "https://mumbo.example.com",
+                Some("lobby"),
+                None,
+                Some("Alice"),
+            ),
+            (
+                "https://voice.mumbo.example:8443/team/join?channel=raid&invite=r7",
+                "https://voice.mumbo.example:8443/team",
+                Some("raid"),
+                Some("r7"),
+                None,
+            ),
+            (
+                "http://127.0.0.1:8080/join?channel=root",
+                "http://127.0.0.1:8080",
+                Some("root"),
+                None,
+                None,
+            ),
+            (
+                "https://voice.mumbo.example/join?channel=primary&channel_id=legacy",
+                "https://voice.mumbo.example",
+                Some("primary"),
+                None,
+                None,
+            ),
+            (
+                "mumbo://[::1]:8443/api/?display_name=Bob",
+                "https://[::1]:8443/api",
+                None,
+                None,
+                Some("Bob"),
+            ),
+        ];
+
+        for (raw, expected_server, expected_ch, expected_invite, expected_name) in valid_cases {
+            let parsed = parse_deep_link(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert_eq!(parsed.server_url, expected_server, "server for {raw}");
+            assert_eq!(
+                parsed.channel_id.as_deref(),
+                expected_ch,
+                "channel for {raw}"
+            );
+            assert_eq!(
+                parsed.invite.as_deref(),
+                expected_invite,
+                "invite for {raw}"
+            );
+            assert_eq!(
+                parsed.display_name.as_deref(),
+                expected_name,
+                "display_name for {raw}"
+            );
+        }
+
+        let rejected_cases = [
+            format!("mumbo://join?server=https://voice.mumbo.example&channel=team&password={sentinel_secret}"),
+            format!("mumbo://join?server=https://voice.mumbo.example&channel=team&token={sentinel_jwt}"),
+            format!("mumbo://join?server=https://voice.mumbo.example&channel=team&jwt={sentinel_jwt}"),
+            format!("mumbo://join?server=https://voice.mumbo.example&channel=team&secret={sentinel_secret}"),
+            format!("https://voice.mumbo.example/join?channel=team&password={sentinel_secret}"),
+            format!("https://voice.mumbo.example/join?channel=team&token={sentinel_jwt}"),
+            format!("https://voice.mumbo.example/join?channel=team#jwt={sentinel_jwt}"),
+            format!("https://voice.mumbo.example/join?channel=team#/join?%73ecret={sentinel_secret}"),
+            format!("https://voice.mumbo.example/join?channel=team&refresh_token={sentinel_secret}"),
+            format!("https://voice.mumbo.example/join?channel=team&api_secret={sentinel_secret}"),
+            format!("https://voice.mumbo.example/join?channel=team&id_token={sentinel_jwt}"),
+            format!("https://voice.mumbo.example/join?channel=team&client_secret={sentinel_secret}"),
+            format!("mumbo://user:{sentinel_secret}@voice.mumbo.example/join?channel=team"),
+            format!("https://user:{sentinel_secret}@voice.mumbo.example/join?channel=team"),
+            "https://@voice.mumbo.example/join?channel=team".to_string(),
+            format!("mumbo://join?server=https://user:{sentinel_secret}@voice.mumbo.example&channel=team"),
+            "mumbo://join".to_string(),
+            "https://voice.mumbo.example/other?channel=team".to_string(),
+            "https://voice.mumbo.example/频道?channel=team".to_string(),
+            "https://voice.mumbo.example/éé?channel=team".to_string(),
+        ];
+
+        for raw in rejected_cases {
+            let err = parse_deep_link(&raw).expect_err(&format!("expected rejection for {raw}"));
+            let msg = err.to_string();
+            assert!(!msg.contains(sentinel_secret), "secret leaked for {raw}");
+            assert!(!msg.contains(sentinel_jwt), "jwt leaked for {raw}");
+        }
+
+        // Multibyte non-/join path must return UnsupportedScheme without panicking.
+        assert_eq!(
+            parse_deep_link("https://voice.mumbo.example/频道"),
+            Err(DeepLinkError::UnsupportedScheme)
+        );
+    }
+
+    #[cfg(feature = "ffi")]
+    #[test]
+    fn ffi_parse_deep_link_json_roundtrip_and_redaction() {
+        use std::ffi::{CStr, CString};
+        unsafe {
+            assert!(ffi::mumbo_core_parse_deep_link_json(std::ptr::null()).is_null());
+            let bad_utf8 = CString::new(vec![0xff, 0xfe]).unwrap();
+            assert!(ffi::mumbo_core_parse_deep_link_json(bad_utf8.as_ptr()).is_null());
+
+            let valid =
+                CString::new("https://voice.mumbo.example/join?channel_id=ops&invite=inv-7")
+                    .unwrap();
+            let ptr = ffi::mumbo_core_parse_deep_link_json(valid.as_ptr());
+            assert!(!ptr.is_null());
+            let out = CStr::from_ptr(ptr).to_str().unwrap().to_owned();
+            ffi::mumbo_core_free_string(ptr);
+            let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(json["ok"], true);
+            assert_eq!(json["server_url"], "https://voice.mumbo.example");
+            assert_eq!(json["channel_id"], "ops");
+            assert_eq!(json["invite"], "inv-7");
+
+            let secret = "top-secret-ffi-value-42";
+            let bad = CString::new(format!(
+                "mumbo://join?server=https://voice.mumbo.example&channel=ops&password={secret}"
+            ))
+            .unwrap();
+            let err_ptr = ffi::mumbo_core_parse_deep_link_json(bad.as_ptr());
+            assert!(!err_ptr.is_null());
+            let err_out = CStr::from_ptr(err_ptr).to_str().unwrap().to_owned();
+            ffi::mumbo_core_free_string(err_ptr);
+            assert!(!err_out.contains(secret));
+            let err_json: serde_json::Value = serde_json::from_str(&err_out).unwrap();
+            assert_eq!(err_json["ok"], false);
+            assert_eq!(err_json["error_code"], "forbidden_credential_parameter");
+
+            // Multibyte non-/join path must return structured unsupported_scheme JSON, not NULL.
+            let mb = CString::new("https://voice.mumbo.example/频道").unwrap();
+            let mb_ptr = ffi::mumbo_core_parse_deep_link_json(mb.as_ptr());
+            assert!(!mb_ptr.is_null());
+            let mb_out = CStr::from_ptr(mb_ptr).to_str().unwrap().to_owned();
+            ffi::mumbo_core_free_string(mb_ptr);
+            let mb_json: serde_json::Value = serde_json::from_str(&mb_out).unwrap();
+            assert_eq!(mb_json["ok"], false);
+            assert_eq!(mb_json["error_code"], "unsupported_scheme");
+        }
     }
 }

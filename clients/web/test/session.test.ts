@@ -6,6 +6,7 @@ import {
   MumboWebSessionController,
   buildMumboInviteUrl,
   computeReconnectDelayMs,
+  parseInviteUrl,
   parseMumboInviteUrl,
 } from "../src/session.ts";
 import type {
@@ -663,4 +664,83 @@ test("parseMumboInviteUrl and buildMumboInviteUrl roundtrip and reject unsafe li
       channel: "   ",
     }),
   );
+});
+
+test("parseInviteUrl passes dual-track golden deep link vectors and secret rejections", () => {
+  assert.equal(parseInviteUrl, parseMumboInviteUrl);
+
+  const validVectors: Array<{
+    input: string;
+    expected: { server: string; channel: string; invite?: string; name?: string };
+  }> = [
+    {
+      input:
+        "mumbo://join?server=https%3A%2F%2Fvoice.mumbo.example%3A443%2F&channel=team&invite=inv-123",
+      expected: { server: "https://voice.mumbo.example", channel: "team", invite: "inv-123" },
+    },
+    {
+      input:
+        "mumbo://join?server=https://Mumbo.Example.com:8443/proxy/&channel_id=ops&invite=alpha9",
+      expected: {
+        server: "https://mumbo.example.com:8443/proxy",
+        channel: "ops",
+        invite: "alpha9",
+      },
+    },
+    {
+      input: "https://voice.mumbo.example/join?channel=general&invite=code-42",
+      expected: { server: "https://voice.mumbo.example", channel: "general", invite: "code-42" },
+    },
+    {
+      input: "https://Mumbo.Example.com:443/join/?channel_id=lobby&display_name=Alice",
+      expected: { server: "https://mumbo.example.com", channel: "lobby", name: "Alice" },
+    },
+    {
+      input: "https://voice.mumbo.example:8443/team/join?channel=raid&invite=r7",
+      expected: { server: "https://voice.mumbo.example:8443/team", channel: "raid", invite: "r7" },
+    },
+    {
+      input: "http://127.0.0.1:8080/join?channel=root",
+      expected: { server: "http://127.0.0.1:8080", channel: "root" },
+    },
+    {
+      input: "https://voice.mumbo.example/join?channel=primary&channel_id=legacy",
+      expected: { server: "https://voice.mumbo.example", channel: "primary" },
+    },
+  ];
+
+  for (const vector of validVectors) {
+    assert.deepEqual(
+      parseInviteUrl(vector.input),
+      vector.expected,
+      `vector mismatch for ${vector.input}`,
+    );
+  }
+
+  const sentinelSecret = "super-secret-value-9f8e7d6c";
+  const sentinelJwt = "eyJhbGciOiJIUzI1NiJ9.secret-payload-body.signature-xyz";
+  const rejectedVectors = [
+    `mumbo://join?server=https://voice.mumbo.example&channel=team&password=${sentinelSecret}`,
+    `mumbo://join?server=https://voice.mumbo.example&channel=team&token=${sentinelJwt}`,
+    `mumbo://join?server=https://voice.mumbo.example&channel=team&jwt=${sentinelJwt}`,
+    `mumbo://join?server=https://voice.mumbo.example&channel=team&secret=${sentinelSecret}`,
+    `https://voice.mumbo.example/join?channel=team&password=${sentinelSecret}`,
+    `https://voice.mumbo.example/join?channel=team&token=${sentinelJwt}`,
+    `https://voice.mumbo.example/join?channel=team#jwt=${sentinelJwt}`,
+    `https://voice.mumbo.example/join?channel=team#/join?%73ecret=${sentinelSecret}`,
+    `https://voice.mumbo.example/join?channel=team&refresh_token=${sentinelSecret}`,
+    `https://voice.mumbo.example/join?channel=team&api_secret=${sentinelSecret}`,
+    `https://voice.mumbo.example/join?channel=team&id_token=${sentinelJwt}`,
+    `https://voice.mumbo.example/join?channel=team&client_secret=${sentinelSecret}`,
+    `mumbo://user:${sentinelSecret}@voice.mumbo.example/join?channel=team`,
+    `https://user:${sentinelSecret}@voice.mumbo.example/join?channel=team`,
+    "https://@voice.mumbo.example/join?channel=team",
+    `mumbo://join?server=https://user:${sentinelSecret}@voice.mumbo.example&channel=team`,
+    "mumbo://join",
+    "https://voice.mumbo.example/other?channel=team",
+  ];
+
+  for (const raw of rejectedVectors) {
+    assert.equal(parseInviteUrl(raw), null, `expected rejection for ${raw}`);
+  }
 });

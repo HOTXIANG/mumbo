@@ -62,6 +62,7 @@ func TestPublicStatusProbeBehaviorAndRateLimit(t *testing.T) {
 		ProtocolVersion:       "1",
 		TokenTTL:              time.Hour,
 		PublicStatsEnabled:    true,
+		StatusExposeCounts:    true,
 		StatusRateLimitPerMin: 2,
 	}
 	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
@@ -147,6 +148,7 @@ func TestPublicStatusProbeBehaviorAndRateLimit(t *testing.T) {
 	_, _ = boundedStore.Create(channel.CreateRequest{ParentID: channel.RootChannelID, Name: "A", MaxUsers: 12})
 	cfgHidden := cfg
 	cfgHidden.PublicStatsEnabled = false
+	cfgHidden.StatusExposeCounts = true
 	cfgHidden.StatusRateLimitPerMin = 0
 	hHidden := NewHandlerWithOptions(cfgHidden, boundedStore, minter, minter, nil, WithPresenceTracker(tracker))
 	recHidden := httptest.NewRecorder()
@@ -161,6 +163,31 @@ func TestPublicStatusProbeBehaviorAndRateLimit(t *testing.T) {
 	}
 	if hiddenPayload["max_users"] != float64(17) {
 		t.Fatalf("expected aggregated max_users=17, got %+v", hiddenPayload)
+	}
+
+	// 5. MUMBO_STATUS_EXPOSE_COUNTS=false omits both active_users and max_users even when PublicStatsEnabled=true.
+	cfgNoCounts := cfg
+	cfgNoCounts.PublicStatsEnabled = true
+	cfgNoCounts.StatusExposeCounts = false
+	cfgNoCounts.StatusRateLimitPerMin = 0
+	hNoCounts := NewHandlerWithOptions(cfgNoCounts, boundedStore, minter, minter, nil, WithPresenceTracker(tracker))
+	recNoCounts := httptest.NewRecorder()
+	hNoCounts.ServeHTTP(recNoCounts, httptest.NewRequest(http.MethodGet, "/api/v1/status", nil))
+	if recNoCounts.Code != http.StatusOK {
+		t.Fatalf("no-counts GET /api/v1/status: want 200, got %d", recNoCounts.Code)
+	}
+	var noCountsPayload map[string]any
+	if err := json.Unmarshal(recNoCounts.Body.Bytes(), &noCountsPayload); err != nil {
+		t.Fatalf("decode no-counts json: %v", err)
+	}
+	if _, exists := noCountsPayload["active_users"]; exists {
+		t.Fatalf("expected active_users to be omitted when MUMBO_STATUS_EXPOSE_COUNTS=false, got %+v", noCountsPayload)
+	}
+	if _, exists := noCountsPayload["max_users"]; exists {
+		t.Fatalf("expected max_users to be omitted when MUMBO_STATUS_EXPOSE_COUNTS=false, got %+v", noCountsPayload)
+	}
+	if noCountsPayload["channel_count"] != float64(2) {
+		t.Fatalf("expected channel_count=2 when counts hidden, got %+v", noCountsPayload)
 	}
 }
 

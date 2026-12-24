@@ -73,8 +73,24 @@ final class StatusProbeTests: XCTestCase {
         """.data(using: .utf8)!
         let hidden = try JSONDecoder().decode(MumboPublicStatus.self, from: hiddenJSON)
         XCTAssertNil(hidden.activeUsers)
+        XCTAssertEqual(hidden.maxUsers, 0)
         XCTAssertFalse(hidden.isFull)
         XCTAssertFalse(hidden.allowAnonymous)
+
+        let noCountsJSON = """
+        {
+          "status": "ok",
+          "version": "0.1.0",
+          "channel_count": 2,
+          "allow_anonymous": true,
+          "server_time": "2026-12-24T19:30:00Z"
+        }
+        """.data(using: .utf8)!
+        let noCounts = try JSONDecoder().decode(MumboPublicStatus.self, from: noCountsJSON)
+        XCTAssertNil(noCounts.activeUsers)
+        XCTAssertNil(noCounts.maxUsers)
+        XCTAssertFalse(noCounts.isFull)
+        XCTAssertTrue(noCounts.allowAnonymous)
     }
 
     func testLatencyTierThresholdsMatchDesignTokens() {
