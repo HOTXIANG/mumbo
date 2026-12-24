@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/livekit/protocol/auth"
+	lkproto "github.com/livekit/protocol/livekit"
 
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
@@ -69,6 +70,10 @@ func (f *fakeRoomManager) UpdateRoomMetadata(_ context.Context, roomName, metada
 }
 
 func (f *fakeRoomManager) UpdateSubscriptions(_ context.Context, _, _ string, _ []string, _ bool) error {
+	return nil
+}
+
+func (f *fakeRoomManager) SendData(_ context.Context, _ string, _ []byte, _ lkproto.DataPacket_Kind, _ string, _ []string) error {
 	return nil
 }
 

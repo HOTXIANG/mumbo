@@ -19,6 +19,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
+	lkproto "github.com/livekit/protocol/livekit"
 )
 
 type mockModerationRoomManager struct {
@@ -161,6 +162,10 @@ func (m *mockModerationRoomManager) UpdateSubscriptions(_ context.Context, roomN
 		subscribe      bool
 	}{roomName, identity, append([]string(nil), trackSIDs...), subscribe})
 	return m.updateSubsErr
+}
+
+func (m *mockModerationRoomManager) SendData(_ context.Context, _ string, _ []byte, _ lkproto.DataPacket_Kind, _ string, _ []string) error {
+	return nil
 }
 
 type roleSessionStore struct {

@@ -88,6 +88,7 @@ type RoomManager interface {
 	MoveParticipant(ctx context.Context, roomName, identity, destinationRoom string) error
 	UpdateRoomMetadata(ctx context.Context, roomName, metadata string) (*RoomSnapshot, error)
 	UpdateSubscriptions(ctx context.Context, roomName, identity string, trackSIDs []string, subscribe bool) error
+	SendData(ctx context.Context, roomName string, data []byte, kind lkproto.DataPacket_Kind, topic string, destinationIdentities []string) error
 }
 
 // RoomManagerOption configures a TwirpRoomManager.
