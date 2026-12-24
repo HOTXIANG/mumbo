@@ -512,13 +512,13 @@ impl SseEventReader {
                 Ok(0) => {
                     self.eof = true;
                     if let Some(frame) = self.parser.finish()? {
-                        self.enqueue_frame(frame);
+                        self.enqueue_frame(frame, true);
                     }
                 }
                 Ok(n) => {
                     let frames = self.parser.push(&self.buf[..n])?;
                     for frame in frames {
-                        self.enqueue_frame(frame);
+                        self.enqueue_frame(frame, false);
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -529,17 +529,23 @@ impl SseEventReader {
         }
     }
 
-    fn enqueue_frame(&mut self, frame: SseFrame) {
-        if let Some(id) = frame
-            .id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| is_valid_numeric_event_id(s))
-        {
-            self.last_numeric_event_id = Some(id.to_string());
+    fn enqueue_frame(&mut self, frame: SseFrame, is_eof_partial: bool) {
+        let decoded = decode_sse_frame(&frame);
+        // Only advance the cursor for truncated EOF frames (missing terminating
+        // blank line) when the payload actually decoded cleanly, so reconnect
+        // replays any cut-off event.
+        if !is_eof_partial || decoded.is_some() {
+            if let Some(id) = frame
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| is_valid_numeric_event_id(s))
+            {
+                self.last_numeric_event_id = Some(id.to_string());
+            }
         }
-        if let Some(decoded) = decode_sse_frame(&frame) {
-            self.pending.push_back(decoded);
+        if let Some(event) = decoded {
+            self.pending.push_back(event);
         }
     }
 }
@@ -1947,5 +1953,42 @@ mod tests {
             .expect("must reject header injection");
         assert!(matches!(err, ApiError::InvalidArgument(_)));
         assert!(!err.to_string().contains("X-Evil"));
+    }
+
+    #[test]
+    fn sse_event_reader_does_not_advance_cursor_on_truncated_eof_frame() {
+        let raw_truncated = concat!(
+            "id: 10\nevent: channel_deleted\ndata: {\"type\":\"channel_deleted\",\"channel_id\":\"c1\"}\n\n",
+            "id: 99\nevent: channel_created\ndata: {\"type\":\"channel_created\",\"channel\":{\"id\":\"cut"
+        );
+        let mut reader = SseEventReader::from_reader(
+            Box::new(Cursor::new(raw_truncated.as_bytes().to_vec())),
+            None,
+        );
+        assert!(matches!(
+            reader.next_event().unwrap(),
+            Some(DecodedSseEvent::ChannelDeleted { channel_id }) if channel_id == "c1"
+        ));
+        assert_eq!(reader.last_event_id(), Some("10"));
+        assert_eq!(reader.next_event().unwrap(), None);
+        // Truncated frame at EOF without blank terminator must NOT advance cursor to 99.
+        assert_eq!(reader.last_event_id(), Some("10"));
+
+        // Complete valid JSON frame at EOF still decodes and advances cursor.
+        let raw_valid_eof = concat!(
+            "id: 10\nevent: channel_deleted\ndata: {\"type\":\"channel_deleted\",\"channel_id\":\"c1\"}\n\n",
+            "id: 11\nevent: channel_deleted\ndata: {\"type\":\"channel_deleted\",\"channel_id\":\"c2\"}"
+        );
+        let mut reader2 = SseEventReader::from_reader(
+            Box::new(Cursor::new(raw_valid_eof.as_bytes().to_vec())),
+            None,
+        );
+        assert!(reader2.next_event().unwrap().is_some());
+        assert!(matches!(
+            reader2.next_event().unwrap(),
+            Some(DecodedSseEvent::ChannelDeleted { channel_id }) if channel_id == "c2"
+        ));
+        assert_eq!(reader2.last_event_id(), Some("11"));
+        assert_eq!(reader2.next_event().unwrap(), None);
     }
 }

@@ -65,7 +65,7 @@ struct UiContext {
     widgets: Widgets,
     latest_snapshot: RefCell<SessionSnapshot>,
     syncing_audio: RefCell<bool>,
-    sse_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    sse_stop: Arc<Mutex<Option<(u64, Arc<AtomicBool>)>>>,
     #[cfg(debug_assertions)]
     _mcp_bridge: RefCell<Option<mumbo_core::mcp_http::McpHttpBridgeHandle>>,
 }
@@ -872,9 +872,9 @@ fn apply_snapshot(ctx: &UiContext, snapshot: SessionSnapshot) {
     }
 }
 
-fn stop_active_sse(slot: &Arc<Mutex<Option<Arc<AtomicBool>>>>) {
+fn stop_active_sse(slot: &Arc<Mutex<Option<(u64, Arc<AtomicBool>)>>>) {
     if let Ok(mut guard) = slot.lock() {
-        if let Some(flag) = guard.take() {
+        if let Some((_, flag)) = guard.take() {
             flag.store(true, Ordering::Release);
         }
     }
@@ -883,13 +883,21 @@ fn stop_active_sse(slot: &Arc<Mutex<Option<Arc<AtomicBool>>>>) {
 fn start_sse_loop(
     session: Arc<Mutex<MumboSessionState>>,
     tx: mpsc::Sender<UiUpdate>,
-    slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    slot: Arc<Mutex<Option<(u64, Arc<AtomicBool>)>>>,
     client: MumboApiClient,
     epoch: u64,
 ) {
+    if !epoch_is_current(&session, epoch) {
+        return;
+    }
     let stop = Arc::new(AtomicBool::new(false));
     if let Ok(mut guard) = slot.lock() {
-        if let Some(prev) = guard.replace(Arc::clone(&stop)) {
+        if let Some((prev_epoch, _)) = guard.as_ref() {
+            if *prev_epoch > epoch {
+                return;
+            }
+        }
+        if let Some((_, prev)) = guard.replace((epoch, Arc::clone(&stop))) {
             prev.store(true, Ordering::Release);
         }
     }
@@ -913,7 +921,6 @@ fn start_sse_loop(
                         }
                         match reader.next_event() {
                             Ok(Some(event)) => {
-                                last_event_id = reader.last_event_id().map(str::to_string);
                                 if matches!(event, DecodedSseEvent::Lag { .. }) {
                                     fallback_poll_sync(&session, &tx, &client, epoch);
                                 } else {

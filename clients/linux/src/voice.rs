@@ -671,9 +671,16 @@ impl VoiceTransport for DesktopVoiceAdapter {
     fn disconnect(&mut self) -> Result<(), VoiceError> {
         use mumbo_voice::VoiceTransport as _;
 
-        match self.inner.disconnect() {
-            Ok(()) | Err(mumbo_voice::VoiceError::NotConnected) => {}
-            Err(err) => return Err(VoiceError::Transport(err.to_string())),
+        // Short-circuit while idle so we never allocate a Tokio runtime just
+        // to receive `NotConnected`.
+        if !matches!(
+            self.inner.state(),
+            mumbo_voice::VoiceConnectionState::Disconnected
+        ) {
+            match self.inner.disconnect() {
+                Ok(()) | Err(mumbo_voice::VoiceError::NotConnected) => {}
+                Err(err) => return Err(VoiceError::Transport(err.to_string())),
+            }
         }
         self.is_transmitting = false;
         self.sync_from_inner();
@@ -712,7 +719,19 @@ impl VoiceTransport for DesktopVoiceAdapter {
     }
 
     fn set_transmitting(&mut self, transmitting: bool) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+
         let effective = transmitting && !self.is_muted && !self.is_deafened;
+        if matches!(
+            self.inner.state(),
+            mumbo_voice::VoiceConnectionState::Disconnected
+        ) {
+            if !effective {
+                self.is_transmitting = false;
+                return Ok(());
+            }
+            return Err(VoiceError::NotConnected);
+        }
         match self.inner.set_transmitting(effective) {
             Ok(()) => {
                 self.sync_from_inner();
