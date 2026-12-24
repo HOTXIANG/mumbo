@@ -814,12 +814,11 @@ pub fn parse_deep_link(raw_url: &str) -> Result<DeepLink, DeepLinkError> {
         format!("https://{host}{port_part}{path}")
     } else {
         let trimmed_path = path.trim_end_matches('/');
-        if trimmed_path.len() < 5
-            || !trimmed_path[trimmed_path.len() - 5..].eq_ignore_ascii_case("/join")
-        {
+        let bytes = trimmed_path.as_bytes();
+        if bytes.len() < 5 || !bytes[bytes.len() - 5..].eq_ignore_ascii_case(b"/join") {
             return Err(DeepLinkError::UnsupportedScheme);
         }
-        let prefix = &trimmed_path[..trimmed_path.len() - 5];
+        let prefix = &trimmed_path[..bytes.len() - 5];
         let (host, port) = parse_authority_host_port(authority)?;
         let port_part = port.map(|p| format!(":{p}")).unwrap_or_default();
         format!("{scheme}://{host}{port_part}{prefix}")
@@ -2233,6 +2232,8 @@ mod tests {
             format!("mumbo://join?server=https://user:{sentinel_secret}@voice.mumbo.example&channel=team"),
             "mumbo://join".to_string(),
             "https://voice.mumbo.example/other?channel=team".to_string(),
+            "https://voice.mumbo.example/频道?channel=team".to_string(),
+            "https://voice.mumbo.example/éé?channel=team".to_string(),
         ];
 
         for raw in rejected_cases {
@@ -2241,6 +2242,12 @@ mod tests {
             assert!(!msg.contains(sentinel_secret), "secret leaked for {raw}");
             assert!(!msg.contains(sentinel_jwt), "jwt leaked for {raw}");
         }
+
+        // Multibyte non-/join path must return UnsupportedScheme without panicking.
+        assert_eq!(
+            parse_deep_link("https://voice.mumbo.example/频道"),
+            Err(DeepLinkError::UnsupportedScheme)
+        );
     }
 
     #[cfg(feature = "ffi")]
@@ -2278,6 +2285,16 @@ mod tests {
             let err_json: serde_json::Value = serde_json::from_str(&err_out).unwrap();
             assert_eq!(err_json["ok"], false);
             assert_eq!(err_json["error_code"], "forbidden_credential_parameter");
+
+            // Multibyte non-/join path must return structured unsupported_scheme JSON, not NULL.
+            let mb = CString::new("https://voice.mumbo.example/频道").unwrap();
+            let mb_ptr = ffi::mumbo_core_parse_deep_link_json(mb.as_ptr());
+            assert!(!mb_ptr.is_null());
+            let mb_out = CStr::from_ptr(mb_ptr).to_str().unwrap().to_owned();
+            ffi::mumbo_core_free_string(mb_ptr);
+            let mb_json: serde_json::Value = serde_json::from_str(&mb_out).unwrap();
+            assert_eq!(mb_json["ok"], false);
+            assert_eq!(mb_json["error_code"], "unsupported_scheme");
         }
     }
 }
