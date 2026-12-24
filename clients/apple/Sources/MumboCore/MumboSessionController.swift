@@ -45,6 +45,16 @@ public final class MumboSessionController {
     public private(set) var channels: [MumboChannel]
     public private(set) var selectedChannelID: String?
     public private(set) var identity: String?
+    public private(set) var controlPlaneState: ControlPlaneState = .disconnected
+    public private(set) var mediaPlaneState: MediaPlaneState = .disconnected
+    public private(set) var generations = MumboConnectionGenerations()
+    public private(set) var isNetworkAvailable: Bool = true
+    public private(set) var lastNotice: String?
+    public private(set) var lastDesiredMuted: Bool = false
+    public private(set) var lastDesiredDeafened: Bool = false
+    public private(set) var restoreTarget: MumboSessionRestoreTarget?
+    public var toastCooldown = MumboToastCooldown(cooldownSeconds: 4.0)
+    public var onNotice: ((String, MumboToastType, Bool) -> Void)?
     public private(set) var transmitMode: String = "vad"
     public private(set) var isTransmitting: Bool = false
     public private(set) var chatMessages: [[String: JSONValue]] = []
@@ -62,6 +72,17 @@ public final class MumboSessionController {
     public private(set) var bookmarks: [[String: JSONValue]] = []
     public private(set) var eventLog: [MumboClientDebugEvent] = []
     public var audioRackAdapter: (any MumboAudioRackMCPAdapter)?
+    public let reconnectPolicy: MumboReconnectPolicy
+    private var recoveryMachine: MumboConnectionRecoveryMachine
+    private var networkPathGate = MumboNetworkPathRecoveryGate(minTriggerIntervalSeconds: 1.0)
+    private let nowProvider: @Sendable () -> Date
+    private let sleepProvider: @Sendable (Duration) async throws -> Void
+    private let jitterProvider: @Sendable () -> Double
+    private let tokenRefreshProvider: (@Sendable (MumboAPIClient, String, JoinTokenRequest) async throws -> JoinTokenResponse)?
+    private var cachedJoinToken: JoinTokenResponse?
+    private var cachedDisplayName: String = ""
+    private var reconnectTask: Task<Void, Never>?
+    private var tokenRefreshTask: Task<Void, Never>?
     private var nextChatID: UInt64 = 1
 
     private var nextEventID: UInt64 = 1
@@ -73,19 +94,70 @@ public final class MumboSessionController {
         platform: String = "apple",
         apiClient: MumboAPIClient? = nil,
         transport: any VoiceTransport,
-        channels: [MumboChannel] = []
+        channels: [MumboChannel] = [],
+        reconnectPolicy: MumboReconnectPolicy = .longDisconnect,
+        nowProvider: @escaping @Sendable () -> Date = { Date() },
+        sleepProvider: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        jitterProvider: @escaping @Sendable () -> Double = { Double.random(in: 0.0...1.0) },
+        tokenRefreshProvider: (@Sendable (MumboAPIClient, String, JoinTokenRequest) async throws -> JoinTokenResponse)? = nil
     ) {
         self.platform = platform
         self.apiClient = apiClient
         self.transport = transport
         self.channels = channels
+        self.reconnectPolicy = reconnectPolicy
+        self.recoveryMachine = MumboConnectionRecoveryMachine(policy: reconnectPolicy)
+        self.nowProvider = nowProvider
+        self.sleepProvider = sleepProvider
+        self.jitterProvider = jitterProvider
+        self.tokenRefreshProvider = tokenRefreshProvider
         self.isoFormatter = ISO8601DateFormatter()
         let existingSwitchHandler = transport.onChannelSwitchRequested
         transport.onChannelSwitchRequested = { [weak self] command in
             existingSwitchHandler?(command)
             self?.handleChannelSwitch(command)
         }
+        let existingSDKReconnecting = transport.onSDKReconnecting
+        transport.onSDKReconnecting = { [weak self] in
+            existingSDKReconnecting?()
+            self?.handleSDKReconnecting()
+        }
+        let existingSDKReconnected = transport.onSDKReconnected
+        transport.onSDKReconnected = { [weak self] in
+            existingSDKReconnected?()
+            self?.handleSDKReconnected()
+        }
+        let existingDisconnectedWithReason = transport.onDisconnectedWithReason
+        transport.onDisconnectedWithReason = { [weak self] reason in
+            existingDisconnectedWithReason?(reason)
+            self?.handleTransportDisconnected(reason: reason)
+        }
         recordEvent(type: "session_initialized", summary: "MumboSessionController ready")
+    }
+
+    deinit {
+        reconnectTask?.cancel()
+        tokenRefreshTask?.cancel()
+    }
+
+    public var isVoiceActive: Bool {
+        mediaPlaneState.isVoiceActive
+    }
+
+    public var isFullyConnected: Bool {
+        controlPlaneState == .connected && mediaPlaneState == .connected
+    }
+
+    public var connectionHealth: DualPlaneConnectionHealth {
+        DualPlaneConnectionHealth(
+            controlPlaneState: controlPlaneState,
+            mediaPlaneState: mediaPlaneState
+        )
+    }
+
+    /// Indicates whether a fresh pre-fetched join token is currently cached in memory (never exposes the raw JWT).
+    public var hasCachedJoinToken: Bool {
+        cachedJoinToken != nil
     }
 
     public var connectionState: VoiceConnectionState {
@@ -223,6 +295,7 @@ public final class MumboSessionController {
         guard let apiClient else {
             throw MumboAPIError.invalidURL("No MumboAPIClient configured")
         }
+        let requestGen = generations.nextConnectionRequest()
         let join = try await apiClient.requestJoinToken(
             channelID: id,
             request: JoinTokenRequest(
@@ -231,35 +304,665 @@ public final class MumboSessionController {
                 metadata: metadata
             )
         )
+        guard generations.matchesConnectionRequest(requestGen) else {
+            throw CancellationError()
+        }
         if boundStore != nil, transport.connectionState != .disconnected {
             await transport.disconnect()
         }
-        try await connect(using: join)
+        guard generations.matchesConnectionRequest(requestGen) else {
+            throw CancellationError()
+        }
+        try await connect(using: join, requestGeneration: requestGen)
         return join
     }
 
     public func connect(using joinToken: JoinTokenResponse) async throws {
+        let requestGen = generations.nextConnectionRequest()
+        try await connect(using: joinToken, requestGeneration: requestGen)
+    }
+
+    private func connect(
+        using joinToken: JoinTokenResponse,
+        requestGeneration: UInt64,
+        isRecovery: Bool = false
+    ) async throws {
+        if isRecovery {
+            // Do not cancel reconnectTask when executing inside it (would cancel Room.connect).
+            tokenRefreshTask?.cancel()
+            tokenRefreshTask = nil
+            reconnectTask = nil
+        } else {
+            cancelRecoveryTasks()
+        }
+        let reconnectGen = generations.nextReconnect()
+        let mediaGen = generations.nextMediaAttempt()
+
         selectedChannelID = joinToken.channelID
         identity = joinToken.identity
-        try await transport.connect(using: joinToken)
-        boundStore?.applyJoinedChannel(channelID: joinToken.channelID)
-        selectedChannelID = joinToken.channelID
-        identity = joinToken.identity
-        // Never record the raw JWT token in debug events.
-        recordEvent(
-            type: "connected",
-            summary: joinToken.roomName,
-            data: [
-                "channel_id": .string(joinToken.channelID),
-                "room_name": .string(joinToken.roomName),
-                "identity": .string(joinToken.identity)
-            ]
-        )
+        cachedDisplayName = joinToken.displayName
+        let desiredMuted = isRecovery ? lastDesiredMuted : transport.isMuted
+        let desiredDeafened = isRecovery ? lastDesiredDeafened : transport.isDeafened
+        lastDesiredMuted = desiredMuted
+        lastDesiredDeafened = desiredDeafened
+        mediaPlaneState = .connecting
+
+        if !isRecovery {
+            _ = recoveryMachine.beginConnect()
+        }
+        let machineGen = recoveryMachine.currentGeneration
+
+        do {
+            try await transport.connect(using: joinToken)
+            guard generations.matchesConnectionRequest(requestGeneration),
+                  generations.matchesMediaAttempt(mediaGen),
+                  generations.matchesReconnect(reconnectGen) else {
+                return
+            }
+
+            if isRecovery {
+                try? await restoreDesiredAudioFlags(wasMuted: desiredMuted, wasDeafened: desiredDeafened)
+                guard generations.matchesConnectionRequest(requestGeneration),
+                      generations.matchesMediaAttempt(mediaGen) else {
+                    return
+                }
+            }
+
+            _ = recoveryMachine.didConnect(
+                roomName: joinToken.roomName,
+                generation: machineGen,
+                connectedAt: nowProvider()
+            )
+            cachedJoinToken = joinToken
+            restoreTarget = MumboSessionRestoreTarget(
+                canonicalServerURL: apiClient?.baseURL.absoluteString ?? joinToken.url,
+                channelID: joinToken.channelID,
+                displayName: joinToken.displayName,
+                wasMuted: desiredMuted,
+                wasDeafened: desiredDeafened
+            )
+            mediaPlaneState = .connected
+            boundStore?.applyJoinedChannel(channelID: joinToken.channelID)
+            selectedChannelID = joinToken.channelID
+            identity = joinToken.identity
+            scheduleProactiveTokenRefresh(
+                for: joinToken,
+                requestGeneration: requestGeneration,
+                reconnectGeneration: reconnectGen
+            )
+            // Never record the raw JWT token in debug events.
+            recordEvent(
+                type: isRecovery ? "reconnected" : "connected",
+                summary: joinToken.roomName,
+                data: [
+                    "channel_id": .string(joinToken.channelID),
+                    "room_name": .string(joinToken.roomName),
+                    "identity": .string(joinToken.identity),
+                    "was_muted": .bool(desiredMuted),
+                    "was_deafened": .bool(desiredDeafened)
+                ]
+            )
+        } catch {
+            if generations.matchesConnectionRequest(requestGeneration),
+               generations.matchesMediaAttempt(mediaGen) {
+                mediaPlaneState = .disconnected
+            }
+            throw error
+        }
     }
 
     public func disconnect() async {
+        _ = generations.nextConnectionRequest()
+        _ = generations.nextMediaAttempt()
+        _ = generations.nextControlStream()
+        _ = generations.nextReconnect()
+        cancelRecoveryTasks()
+        _ = recoveryMachine.cancelByUser()
+        cachedJoinToken = nil
+        restoreTarget = nil
+        mediaPlaneState = .disconnected
         await transport.disconnect()
         recordEvent(type: "disconnected", summary: "voice transport disconnected")
+    }
+
+    // MARK: - Dual-Plane Recovery & Generation Isolation
+
+    /// Updates control-plane state without ever tearing down an active LiveKit voice session.
+    /// When `generation` is provided, stale updates that do not match `controlStreamGeneration` are ignored.
+    @discardableResult
+    public func updateControlPlaneState(_ state: ControlPlaneState, generation: UInt64? = nil) -> Bool {
+        if let generation {
+            guard generations.matchesControlStream(generation) else { return false }
+        }
+        controlPlaneState = state
+        if state != .connected && mediaPlaneState.isVoiceActive {
+            recordEvent(
+                type: "control_plane_degraded",
+                summary: "Control plane \(state.label); voice media kept active",
+                data: [
+                    "control_plane_state": state.jsonValue(formatter: isoFormatter),
+                    "media_plane_state": mediaPlaneState.jsonValue(formatter: isoFormatter),
+                    "is_voice_active": .bool(isVoiceActive)
+                ]
+            )
+            if case .reconnecting = state {
+                emitNotice("Control plane reconnecting; voice stays active.", type: .info, cooldownKey: "control_reconnecting")
+            }
+        }
+        return true
+    }
+
+    /// Advances `controlStreamGeneration` when starting a new control-plane stream and returns the new token.
+    @discardableResult
+    public func beginControlStreamGeneration() -> UInt64 {
+        generations.nextControlStream()
+    }
+
+    /// Handles `NWPathMonitor` availability updates.
+    /// Never disconnects active voice or control sessions on Wi-Fi <-> cellular transitions.
+    /// When waiting in a backoff delay and connectivity returns, triggers a rate-limited immediate retry.
+    public func handleNetworkPathChanged(isAvailable: Bool) {
+        isNetworkAvailable = isAvailable
+        recordEvent(
+            type: "network_path_changed",
+            summary: isAvailable ? "network satisfied" : "network unavailable",
+            data: ["available": .bool(isAvailable)]
+        )
+
+        let isWaiting: Bool = {
+            if case .reconnecting = mediaPlaneState { return true }
+            if case .pausedOffline = recoveryMachine.state { return true }
+            return false
+        }()
+
+        if !isAvailable {
+            if case .reconnecting = recoveryMachine.state {
+                _ = recoveryMachine.networkAvailabilityChanged(isAvailable: false, jitterUnit: jitterProvider())
+                reconnectTask?.cancel()
+                reconnectTask = nil
+                mediaPlaneState = .reconnecting(attempt: currentReconnectAttempt(), nextRetryAt: nil)
+            }
+            return
+        }
+
+        if isWaiting,
+           networkPathGate.shouldTriggerImmediateReconnect(
+               isNetworkAvailable: true,
+               isWaitingToReconnect: true,
+               now: nowProvider()
+           ) {
+            if case .pausedOffline = recoveryMachine.state {
+                _ = recoveryMachine.networkAvailabilityChanged(isAvailable: true, jitterUnit: jitterProvider())
+            }
+            if case .reconnecting = recoveryMachine.state {
+                _ = recoveryMachine.retryTimerFired(generation: recoveryMachine.currentGeneration)
+            }
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            let requestGen = generations.connectionRequestGeneration
+            let reconnectGen = generations.nextReconnect()
+            startImmediateRecoveryAttempt(requestGeneration: requestGen, reconnectGeneration: reconnectGen)
+        }
+    }
+
+    /// Called when LiveKit SDK enters its built-in ICE/signaling reconnect loop.
+    /// Never triggers concurrent app-layer `connect()` or `disconnect()`.
+    public func handleSDKReconnecting(expectedGeneration: UInt64? = nil) {
+        if let expectedGeneration, !generations.matchesConnectionRequest(expectedGeneration) {
+            return
+        }
+        guard mediaPlaneState == .connected || mediaPlaneState == .sdkReconnecting else { return }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        _ = generations.nextReconnect()
+        mediaPlaneState = .sdkReconnecting
+        recordEvent(type: "media_sdk_reconnecting", summary: "LiveKit SDK reconnecting; app-layer reconnect suppressed")
+        emitNotice("Reconnecting voice…", type: .info, cooldownKey: "media_sdk_reconnecting")
+    }
+
+    /// Called when LiveKit SDK completes its built-in reconnect loop cleanly.
+    public func handleSDKReconnected(expectedGeneration: UInt64? = nil) {
+        if let expectedGeneration, !generations.matchesConnectionRequest(expectedGeneration) {
+            return
+        }
+        guard mediaPlaneState == .sdkReconnecting || mediaPlaneState == .connected else { return }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        mediaPlaneState = .connected
+        _ = recoveryMachine.didConnect(
+            roomName: restoreTarget?.channelID ?? (selectedChannelID ?? ""),
+            generation: recoveryMachine.currentGeneration,
+            connectedAt: nowProvider()
+        )
+        recordEvent(type: "media_sdk_reconnected", summary: "LiveKit SDK reconnected")
+        emitNotice("Voice reconnected.", type: .success, cooldownKey: "media_reconnected")
+    }
+
+    /// Handles a classified disconnect from the transport after LiveKit SDK has given up.
+    public func handleTransportDisconnected(
+        reason: MumboDisconnectReason,
+        expectedGeneration: UInt64? = nil
+    ) {
+        if let expectedGeneration, !generations.matchesConnectionRequest(expectedGeneration) {
+            return
+        }
+        if mediaPlaneState == .disconnected && restoreTarget == nil {
+            return
+        }
+
+        cancelRecoveryTasks()
+        let requestGen = generations.connectionRequestGeneration
+        let reconnectGen = generations.nextReconnect()
+
+        if reason == .userInitiated {
+            _ = recoveryMachine.cancelByUser()
+            cachedJoinToken = nil
+            restoreTarget = nil
+            mediaPlaneState = .disconnected
+            recordEvent(type: "media_disconnected", summary: "user initiated")
+            return
+        }
+
+        if reason.isTerminalStop {
+            _ = recoveryMachine.didDisconnect(
+                reason: reason,
+                generation: recoveryMachine.currentGeneration,
+                isNetworkAvailable: isNetworkAvailable,
+                jitterUnit: jitterProvider(),
+                disconnectedAt: nowProvider()
+            )
+            cachedJoinToken = nil
+            restoreTarget = nil
+            mediaPlaneState = .disconnected
+            let message = reason.userFacingMessage ?? "Voice connection ended."
+            recordEvent(
+                type: "media_terminal_disconnect",
+                summary: message,
+                data: ["reason": .string(String(describing: reason))]
+            )
+            emitNotice(message, type: .error, cooldownKey: nil, bypassCooldown: true)
+            return
+        }
+
+        if reason.requiresTokenRefresh {
+            mediaPlaneState = .refreshingToken
+            recordEvent(type: "media_token_refresh_started", summary: "Refreshing expired voice token")
+            emitNotice(reason.userFacingMessage ?? "Refreshing voice credentials…", type: .info, cooldownKey: "token_refresh")
+            reconnectTask = Task { @MainActor [weak self] in
+                await self?.recoverWithTokenRefresh(
+                    requestGeneration: requestGen,
+                    reconnectGeneration: reconnectGen
+                )
+            }
+            return
+        }
+
+        let effect = recoveryMachine.didDisconnect(
+            reason: reason,
+            generation: recoveryMachine.currentGeneration,
+            isNetworkAvailable: isNetworkAvailable,
+            jitterUnit: jitterProvider(),
+            disconnectedAt: nowProvider()
+        )
+        applyRecoveryEffect(
+            effect,
+            requestGeneration: requestGen,
+            reconnectGeneration: reconnectGen
+        )
+    }
+
+    private func applyRecoveryEffect(
+        _ effect: MumboRecoveryEffect,
+        requestGeneration: UInt64,
+        reconnectGeneration: UInt64
+    ) {
+        guard generations.matchesConnectionRequest(requestGeneration),
+              generations.matchesReconnect(reconnectGeneration) else {
+            return
+        }
+        switch effect {
+        case .none:
+            break
+        case .cancelPendingRetry:
+            if case .pausedOffline = recoveryMachine.state {
+                mediaPlaneState = .reconnecting(attempt: currentReconnectAttempt(), nextRetryAt: nil)
+                recordEvent(type: "media_paused_offline", summary: "Waiting for network path recovery")
+                emitNotice("Offline — waiting for network to reconnect voice.", type: .info, cooldownKey: "media_offline")
+            }
+        case let .scheduleRetry(delaySeconds, attempt, machineGen):
+            let retryAt = nowProvider().addingTimeInterval(delaySeconds)
+            mediaPlaneState = .reconnecting(attempt: attempt, nextRetryAt: retryAt)
+            recordEvent(
+                type: "media_reconnect_scheduled",
+                summary: "Retry \(attempt) in \(String(format: "%.2f", delaySeconds))s",
+                data: [
+                    "attempt": .int(attempt),
+                    "delay_seconds": .double(delaySeconds)
+                ]
+            )
+            emitNotice("Voice connection lost; retrying…", type: .info, cooldownKey: "media_reconnecting")
+            let sleepProvider = self.sleepProvider
+            let sleepMs = max(0, Int((delaySeconds * 1000.0).rounded()))
+            reconnectTask = Task { @MainActor [weak self] in
+                if sleepMs > 0 {
+                    do {
+                        try await sleepProvider(.milliseconds(sleepMs))
+                    } catch {
+                        return
+                    }
+                }
+                guard !Task.isCancelled, let self else { return }
+                guard self.generations.matchesConnectionRequest(requestGeneration),
+                      self.generations.matchesReconnect(reconnectGeneration),
+                      self.mediaPlaneState != .sdkReconnecting else {
+                    return
+                }
+                _ = self.recoveryMachine.retryTimerFired(generation: machineGen)
+                await self.attemptRecoveryReconnect(
+                    requestGeneration: requestGeneration,
+                    reconnectGeneration: reconnectGeneration
+                )
+            }
+        case .attemptConnect:
+            startImmediateRecoveryAttempt(
+                requestGeneration: requestGeneration,
+                reconnectGeneration: reconnectGeneration
+            )
+        case let .surfaceTerminalFailure(reason):
+            cachedJoinToken = nil
+            restoreTarget = nil
+            mediaPlaneState = .disconnected
+            let message = reason.userFacingMessage ?? "Unable to reconnect to voice channel."
+            recordEvent(
+                type: "media_reconnect_exhausted",
+                summary: message,
+                data: ["reason": .string(String(describing: reason))]
+            )
+            emitNotice(message, type: .error, cooldownKey: nil, bypassCooldown: true)
+        }
+    }
+
+    private func startImmediateRecoveryAttempt(
+        requestGeneration: UInt64,
+        reconnectGeneration: UInt64
+    ) {
+        reconnectTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.attemptRecoveryReconnect(
+                requestGeneration: requestGeneration,
+                reconnectGeneration: reconnectGeneration
+            )
+        }
+    }
+
+    private func attemptRecoveryReconnect(
+        requestGeneration: UInt64,
+        reconnectGeneration: UInt64
+    ) async {
+        guard generations.matchesConnectionRequest(requestGeneration),
+              generations.matchesReconnect(reconnectGeneration),
+              mediaPlaneState != .sdkReconnecting else {
+            return
+        }
+
+        if let cached = cachedJoinToken {
+            do {
+                try await connect(using: cached, requestGeneration: requestGeneration, isRecovery: true)
+                return
+            } catch {
+                guard generations.matchesConnectionRequest(requestGeneration) else { return }
+                if let apiError = error as? MumboAPIError,
+                   case let .httpError(statusCode, code, message) = apiError {
+                    let classified = MumboDisconnectReason.classifyControlPlaneError(
+                        statusCode: statusCode,
+                        code: code,
+                        message: message
+                    )
+                    if classified.isTerminalStop {
+                        handleTransportDisconnected(reason: classified, expectedGeneration: requestGeneration)
+                        return
+                    }
+                    if classified.requiresTokenRefresh {
+                        await recoverWithTokenRefresh(
+                            requestGeneration: requestGeneration,
+                            reconnectGeneration: generations.reconnectGeneration
+                        )
+                        return
+                    }
+                }
+            }
+        }
+
+        await recoverWithTokenRefresh(
+            requestGeneration: requestGeneration,
+            reconnectGeneration: generations.reconnectGeneration
+        )
+    }
+
+    private func recoverWithTokenRefresh(
+        requestGeneration: UInt64,
+        reconnectGeneration: UInt64
+    ) async {
+        guard generations.matchesConnectionRequest(requestGeneration),
+              generations.matchesReconnect(reconnectGeneration),
+              let apiClient,
+              let targetChannelID = restoreTarget?.channelID ?? selectedChannelID,
+              let activeIdentity = identity else {
+            mediaPlaneState = .disconnected
+            return
+        }
+
+        mediaPlaneState = .refreshingToken
+        let request = JoinTokenRequest(
+            identity: activeIdentity,
+            displayName: restoreTarget?.displayName ?? cachedDisplayName
+        )
+
+        do {
+            let refreshed = try await fetchRefreshedToken(
+                client: apiClient,
+                channelID: targetChannelID,
+                request: request
+            )
+            guard generations.matchesConnectionRequest(requestGeneration),
+                  generations.matchesReconnect(reconnectGeneration) else {
+                return
+            }
+            try await connect(using: refreshed, requestGeneration: requestGeneration, isRecovery: true)
+        } catch let MumboAPIError.httpError(statusCode, code, message) {
+            guard generations.matchesConnectionRequest(requestGeneration),
+                  generations.matchesReconnect(reconnectGeneration) else {
+                return
+            }
+            if statusCode == 409 || code.lowercased().contains("identity_in_use") {
+                handleTransportDisconnected(reason: .duplicateIdentityRejected, expectedGeneration: requestGeneration)
+                return
+            }
+            let rootChannelID = serverInfo?.rootChannelID ?? "root"
+            if (statusCode == 403 || statusCode == 404) && targetChannelID != rootChannelID {
+                do {
+                    let fallback = try await fetchRefreshedToken(
+                        client: apiClient,
+                        channelID: rootChannelID,
+                        request: request
+                    )
+                    guard generations.matchesConnectionRequest(requestGeneration),
+                          generations.matchesReconnect(reconnectGeneration) else {
+                        return
+                    }
+                    try await connect(using: fallback, requestGeneration: requestGeneration, isRecovery: true)
+                    emitNotice(
+                        "Previous channel unavailable; rejoined \(rootChannelID).",
+                        type: .info,
+                        cooldownKey: nil,
+                        bypassCooldown: true
+                    )
+                    return
+                } catch {
+                    guard generations.matchesConnectionRequest(requestGeneration) else { return }
+                }
+            }
+            let classified = MumboDisconnectReason.classifyControlPlaneError(
+                statusCode: statusCode,
+                code: code,
+                message: message
+            )
+            if classified.isTerminalStop {
+                handleTransportDisconnected(reason: classified, expectedGeneration: requestGeneration)
+                return
+            }
+            let nextEffect = recoveryMachine.didDisconnect(
+                reason: classified.isRetryable ? classified : .serverUnavailable,
+                generation: recoveryMachine.currentGeneration,
+                isNetworkAvailable: isNetworkAvailable,
+                jitterUnit: jitterProvider(),
+                disconnectedAt: nowProvider()
+            )
+            applyRecoveryEffect(
+                nextEffect,
+                requestGeneration: requestGeneration,
+                reconnectGeneration: reconnectGeneration
+            )
+        } catch {
+            guard generations.matchesConnectionRequest(requestGeneration),
+                  generations.matchesReconnect(reconnectGeneration) else {
+                return
+            }
+            let nextEffect = recoveryMachine.didDisconnect(
+                reason: .networkLoss,
+                generation: recoveryMachine.currentGeneration,
+                isNetworkAvailable: isNetworkAvailable,
+                jitterUnit: jitterProvider(),
+                disconnectedAt: nowProvider()
+            )
+            applyRecoveryEffect(
+                nextEffect,
+                requestGeneration: requestGeneration,
+                reconnectGeneration: reconnectGeneration
+            )
+        }
+    }
+
+    private func fetchRefreshedToken(
+        client: MumboAPIClient,
+        channelID: String,
+        request: JoinTokenRequest
+    ) async throws -> JoinTokenResponse {
+        if let tokenRefreshProvider {
+            return try await tokenRefreshProvider(client, channelID, request)
+        }
+        return try await client.refreshJoinToken(channelID: channelID, request: request)
+    }
+
+    private func scheduleProactiveTokenRefresh(
+        for joinToken: JoinTokenResponse,
+        requestGeneration: UInt64,
+        reconnectGeneration: UInt64
+    ) {
+        tokenRefreshTask?.cancel()
+        tokenRefreshTask = nil
+        guard let apiClient,
+              let schedule = MumboTokenRefreshSchedule.compute(
+                  expiresAt: joinToken.expiresAt,
+                  serverTime: joinToken.serverTime,
+                  localNow: nowProvider()
+              ) else {
+            return
+        }
+        let sleepProvider = self.sleepProvider
+        let delayMs = max(0, Int((schedule.refreshAfterSeconds * 1000.0).rounded()))
+        let channelID = joinToken.channelID
+        let req = JoinTokenRequest(identity: joinToken.identity, displayName: joinToken.displayName)
+        tokenRefreshTask = Task { @MainActor [weak self] in
+            if delayMs > 0 {
+                do {
+                    try await sleepProvider(.milliseconds(delayMs))
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled, let self else { return }
+            guard self.generations.matchesConnectionRequest(requestGeneration),
+                  self.generations.matchesReconnect(reconnectGeneration),
+                  self.mediaPlaneState.isVoiceActive else {
+                return
+            }
+            do {
+                let refreshed = try await self.fetchRefreshedToken(
+                    client: apiClient,
+                    channelID: channelID,
+                    request: req
+                )
+                guard !Task.isCancelled,
+                      self.generations.matchesConnectionRequest(requestGeneration),
+                      self.generations.matchesReconnect(reconnectGeneration) else {
+                    return
+                }
+                self.cachedJoinToken = refreshed
+                self.recordEvent(
+                    type: "token_proactively_refreshed",
+                    summary: channelID,
+                    data: ["channel_id": .string(channelID)]
+                )
+                self.scheduleProactiveTokenRefresh(
+                    for: refreshed,
+                    requestGeneration: requestGeneration,
+                    reconnectGeneration: reconnectGeneration
+                )
+            } catch {
+                // Silent failure; reconnect flow will request a fresh token on actual disconnect.
+            }
+        }
+    }
+
+    private func restoreDesiredAudioFlags(wasMuted: Bool, wasDeafened: Bool) async throws {
+        if wasDeafened {
+            try await transport.setDeafened(true)
+        } else {
+            try await transport.setDeafened(false)
+            try await transport.setMuted(wasMuted)
+        }
+        lastDesiredMuted = transport.isMuted
+        lastDesiredDeafened = transport.isDeafened
+    }
+
+    private func cancelRecoveryTasks() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        tokenRefreshTask?.cancel()
+        tokenRefreshTask = nil
+    }
+
+    private func currentReconnectAttempt() -> Int {
+        if case let .reconnecting(attempt, _, _, _) = recoveryMachine.state {
+            return attempt
+        }
+        if case let .reconnecting(attempt, _) = mediaPlaneState {
+            return attempt
+        }
+        return 1
+    }
+
+    private func emitNotice(
+        _ message: String,
+        type: MumboToastType,
+        cooldownKey: String?,
+        bypassCooldown: Bool = false
+    ) {
+        if !bypassCooldown, let cooldownKey {
+            guard toastCooldown.shouldEmit(key: cooldownKey, now: nowProvider()) else {
+                return
+            }
+        }
+        lastNotice = message
+        onNotice?(message, type, bypassCooldown)
+        if let boundStore {
+            boundStore.showToast(
+                message,
+                type: type,
+                cooldownKey: bypassCooldown ? nil : cooldownKey
+            )
+        }
     }
 
     /// Updates active channel state and emits a redacted debug event when the
@@ -285,6 +988,17 @@ public final class MumboSessionController {
 
     public func setMuted(_ muted: Bool) async throws {
         try await transport.setMuted(muted)
+        lastDesiredMuted = transport.isMuted
+        lastDesiredDeafened = transport.isDeafened
+        if let current = restoreTarget {
+            restoreTarget = MumboSessionRestoreTarget(
+                canonicalServerURL: current.canonicalServerURL,
+                channelID: current.channelID,
+                displayName: current.displayName,
+                wasMuted: lastDesiredMuted,
+                wasDeafened: lastDesiredDeafened
+            )
+        }
         recordEvent(
             type: "audio_state_changed",
             summary: "muted=\(transport.isMuted), deafened=\(transport.isDeafened)",
@@ -297,6 +1011,17 @@ public final class MumboSessionController {
 
     public func setDeafened(_ deafened: Bool) async throws {
         try await transport.setDeafened(deafened)
+        lastDesiredMuted = transport.isMuted
+        lastDesiredDeafened = transport.isDeafened
+        if let current = restoreTarget {
+            restoreTarget = MumboSessionRestoreTarget(
+                canonicalServerURL: current.canonicalServerURL,
+                channelID: current.channelID,
+                displayName: current.displayName,
+                wasMuted: lastDesiredMuted,
+                wasDeafened: lastDesiredDeafened
+            )
+        }
         recordEvent(
             type: "audio_state_changed",
             summary: "muted=\(transport.isMuted), deafened=\(transport.isDeafened)",
@@ -496,6 +1221,11 @@ public final class MumboSessionController {
             "platform": .string(platform),
             "server_url": apiClient.map { .string($0.baseURL.absoluteString) } ?? .null,
             "connection_state": connectionStateJSON(),
+            "control_plane_state": controlPlaneState.jsonValue(formatter: isoFormatter),
+            "media_plane_state": mediaPlaneState.jsonValue(formatter: isoFormatter),
+            "is_voice_active": .bool(isVoiceActive),
+            "is_fully_connected": .bool(isFullyConnected),
+            "split_brain": .string(connectionHealth.splitBrainLabel),
             "selected_channel_id": selectedChannelID.map(JSONValue.string) ?? .null,
             "identity": identity.map(JSONValue.string) ?? .null,
             "is_muted": .bool(isMuted),

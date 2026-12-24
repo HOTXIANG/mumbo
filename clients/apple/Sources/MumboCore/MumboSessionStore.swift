@@ -17,6 +17,8 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var serverParticipants: [PresenceParticipant] = []
     @Published public private(set) var activeChannelID: String?
     @Published public private(set) var connectionState: VoiceConnectionState = .disconnected
+    @Published public private(set) var controlPlaneState: ControlPlaneState = .disconnected
+    @Published public private(set) var mediaPlaneState: MediaPlaneState = .disconnected
     @Published public private(set) var liveParticipants: [MumboParticipant] = []
     @Published public private(set) var localAudioLevel: Float = 0.0
     @Published public private(set) var inputDevices: [MumboAudioDevice] = []
@@ -39,6 +41,21 @@ public final class MumboSessionStore: ObservableObject {
         activeBookmark != nil && serverInfo != nil
     }
 
+    public var isVoiceActive: Bool {
+        mediaPlaneState.isVoiceActive
+    }
+
+    public var isFullyConnected: Bool {
+        controlPlaneState == .connected && mediaPlaneState == .connected
+    }
+
+    public var connectionHealth: DualPlaneConnectionHealth {
+        DualPlaneConnectionHealth(
+            controlPlaneState: controlPlaneState,
+            mediaPlaneState: mediaPlaneState
+        )
+    }
+
     // MARK: - Dependencies
 
     public let voiceTransport: VoiceTransport
@@ -51,9 +68,11 @@ public final class MumboSessionStore: ObservableObject {
     private let eventStreamFactory: @Sendable (MumboAPIClient, String?) -> AsyncThrowingStream<MumboServerEvent, Error>
     @Published public private(set) var apiClient: MumboAPIClient?
     private var eventStreamTask: Task<Void, Never>?
+    private var controlStreamGeneration: UInt64 = 0
     private var lastEventID: String?
     private var presencePollTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
+    private var toastCooldown = MumboToastCooldown(cooldownSeconds: 4.0)
 
     // MARK: - Initialization
 
@@ -369,6 +388,8 @@ public final class MumboSessionStore: ObservableObject {
         liveParticipants = []
         localAudioLevel = 0.0
         connectionState = .disconnected
+        controlPlaneState = .disconnected
+        mediaPlaneState = .disconnected
         channelFilterText = ""
         clearServerScopedState()
         showToast("Disconnected from server", type: .info)
@@ -623,6 +644,7 @@ public final class MumboSessionStore: ObservableObject {
 
     private func syncFromTransport() {
         connectionState = voiceTransport.connectionState
+        mediaPlaneState = voiceTransport.mediaPlaneState
         liveParticipants = voiceTransport.participants
         localAudioLevel = voiceTransport.localAudioLevel
         isMuted = voiceTransport.isMuted
@@ -631,7 +653,8 @@ public final class MumboSessionStore: ObservableObject {
         outputDevices = voiceTransport.outputDevices
         selectedInputDeviceID = voiceTransport.selectedInputDeviceID
         selectedOutputDeviceID = voiceTransport.selectedOutputDeviceID
-        if case .disconnected = voiceTransport.connectionState {
+        if case .disconnected = voiceTransport.connectionState,
+           voiceTransport.mediaPlaneState == .disconnected {
             if activeChannelID != nil {
                 activeChannelID = nil
             }
@@ -707,7 +730,10 @@ public final class MumboSessionStore: ObservableObject {
 
     // MARK: - Toast
 
-    public func showToast(_ message: String, type: MumboToastType = .info) {
+    public func showToast(_ message: String, type: MumboToastType = .info, cooldownKey: String? = nil) {
+        if let cooldownKey, !toastCooldown.shouldEmit(key: cooldownKey, now: Date()) {
+            return
+        }
         toastDismissTask?.cancel()
         let next = MumboToast(type: type, message: message)
         toast = next
@@ -724,6 +750,9 @@ public final class MumboSessionStore: ObservableObject {
 
     private func startEventStream(for client: MumboAPIClient) {
         stopEventStream()
+        controlStreamGeneration &+= 1
+        let expectedControlGen = controlStreamGeneration
+        controlPlaneState = .connecting
         let policy = eventReconnectPolicy
         let factory = eventStreamFactory
         eventStreamTask = Task { [weak self] in
@@ -732,7 +761,8 @@ public final class MumboSessionStore: ObservableObject {
 
             while !Task.isCancelled {
                 guard let self else { break }
-                guard self.apiClient?.baseURL == client.baseURL else { break }
+                guard self.controlStreamGeneration == expectedControlGen,
+                      self.apiClient?.baseURL == client.baseURL else { break }
 
                 if needsFallbackRefresh {
                     await self.refreshChannelsAndPresence(silent: true)
@@ -743,8 +773,12 @@ public final class MumboSessionStore: ObservableObject {
                     let stream = factory(client, self.lastEventID)
                     for try await event in stream {
                         guard !Task.isCancelled else { break }
-                        guard self.apiClient?.baseURL == client.baseURL else { break }
+                        guard self.controlStreamGeneration == expectedControlGen,
+                              self.apiClient?.baseURL == client.baseURL else { break }
                         attempt = 0
+                        if self.controlPlaneState != .connected {
+                            self.controlPlaneState = .connected
+                        }
                         if let eventID = event.id {
                             self.lastEventID = String(eventID)
                         }
@@ -764,12 +798,18 @@ public final class MumboSessionStore: ObservableObject {
                     needsFallbackRefresh = true
                 }
 
-                guard !Task.isCancelled else { break }
+                guard !Task.isCancelled,
+                      self.controlStreamGeneration == expectedControlGen,
+                      self.apiClient?.baseURL == client.baseURL else { break }
                 attempt += 1
                 if policy.maxAttempts > 0, attempt > policy.maxAttempts {
+                    self.controlPlaneState = .disconnected
                     break
                 }
                 let delaySeconds = policy.delay(forAttempt: attempt, jitterUnit: Double.random(in: 0.0...1.0))
+                let nextRetryAt = Date().addingTimeInterval(delaySeconds)
+                // Split-brain A safety: control-plane SSE drop NEVER disconnects LiveKit voice media.
+                self.controlPlaneState = .reconnecting(attempt: attempt, nextRetryAt: nextRetryAt)
                 let delayMs = max(0, Int((delaySeconds * 1000.0).rounded()))
                 if delayMs > 0 {
                     try? await Task.sleep(for: .milliseconds(delayMs))
@@ -779,6 +819,7 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     private func stopEventStream() {
+        controlStreamGeneration &+= 1
         eventStreamTask?.cancel()
         eventStreamTask = nil
     }

@@ -156,6 +156,24 @@ public struct MumboAPIClient: Sendable {
         )
     }
 
+    /// Requests a refreshed LiveKit join token via `POST /api/v1/channels/{id}/token/refresh`,
+    /// falling back cleanly to `POST /api/v1/channels/{id}/token` when the server returns HTTP 404.
+    public func refreshJoinToken(
+        channelID: String,
+        request: JoinTokenRequest
+    ) async throws -> JoinTokenResponse {
+        let encodedID = channelID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelID
+        do {
+            return try await send(
+                method: "POST",
+                path: "api/v1/channels/\(encodedID)/token/refresh",
+                body: request
+            )
+        } catch let MumboAPIError.httpError(statusCode, _, _) where statusCode == 404 {
+            return try await requestJoinToken(channelID: channelID, request: request)
+        }
+    }
+
     // MARK: - Private helpers
 
     private func makeURL(path: String) throws -> URL {

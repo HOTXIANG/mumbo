@@ -154,6 +154,8 @@ public enum MediaPublishError: LocalizedError, Equatable, Sendable {
 @MainActor
 public protocol VoiceTransport: AnyObject {
     var connectionState: VoiceConnectionState { get }
+    var mediaPlaneState: MediaPlaneState { get }
+    var lastDisconnectReason: MumboDisconnectReason? { get }
     var isMuted: Bool { get }
     var isDeafened: Bool { get }
     var localAudioLevel: Float { get }
@@ -178,6 +180,9 @@ public protocol VoiceTransport: AnyObject {
     var e2eeEpoch: UInt64 { get }
     var onStateChange: (() -> Void)? { get set }
     var onMediaStateChange: (() -> Void)? { get set }
+    var onSDKReconnecting: (() -> Void)? { get set }
+    var onSDKReconnected: (() -> Void)? { get set }
+    var onDisconnectedWithReason: ((MumboDisconnectReason) -> Void)? { get set }
     var onChatMessageReceived: ((MumboChatMessage) -> Void)? { get set }
     var onChannelSwitchRequested: ((ChannelSwitchCommand) -> Void)? { get set }
     var onTextStreamReceived: ((MumboTextMessage) -> Void)? { get set }
@@ -263,6 +268,10 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var connectionState: VoiceConnectionState = .disconnected {
         didSet { onStateChange?() }
     }
+    public private(set) var mediaPlaneState: MediaPlaneState = .disconnected {
+        didSet { onStateChange?() }
+    }
+    public private(set) var lastDisconnectReason: MumboDisconnectReason?
     public private(set) var isMuted: Bool = false {
         didSet { onStateChange?() }
     }
@@ -329,6 +338,9 @@ public final class MockVoiceTransport: VoiceTransport {
     }
     public var onStateChange: (() -> Void)?
     public var onMediaStateChange: (() -> Void)?
+    public var onSDKReconnecting: (() -> Void)?
+    public var onSDKReconnected: (() -> Void)?
+    public var onDisconnectedWithReason: ((MumboDisconnectReason) -> Void)?
     public var onChatMessageReceived: ((MumboChatMessage) -> Void)?
     public var onChannelSwitchRequested: ((ChannelSwitchCommand) -> Void)?
     public var onTextStreamReceived: ((MumboTextMessage) -> Void)?
@@ -405,6 +417,8 @@ public final class MockVoiceTransport: VoiceTransport {
             wasConnected = false
         }
         connectionState = .connecting(roomName: joinToken.roomName)
+        mediaPlaneState = .connecting
+        lastDisconnectReason = nil
         lastJoinToken = joinToken
 
         let effectiveE2EE: MumboE2EEConfiguration
@@ -444,6 +458,7 @@ public final class MockVoiceTransport: VoiceTransport {
         }
 
         connectionState = .connected(roomName: joinToken.roomName)
+        mediaPlaneState = .connected
         onMediaStateChange?()
     }
 
@@ -462,6 +477,8 @@ public final class MockVoiceTransport: VoiceTransport {
         participantVolumes.removeAll()
         locallyMutedParticipantIDs.removeAll()
         await clearE2EEKeys()
+        lastDisconnectReason = .userInitiated
+        mediaPlaneState = .disconnected
         connectionState = .disconnected
         onMediaStateChange?()
     }
@@ -621,12 +638,53 @@ public final class MockVoiceTransport: VoiceTransport {
     /// Returns `false` when ignored due to generation mismatch.
     @discardableResult
     public func simulateDisconnect(forGeneration generation: UInt64) -> Bool {
-        guard generation == connectionGeneration else {
+        simulateDisconnect(reason: .userInitiated, forGeneration: generation)
+    }
+
+    /// Simulates a classified disconnect callback from LiveKit SDK with generation isolation.
+    @discardableResult
+    public func simulateDisconnect(
+        reason: MumboDisconnectReason,
+        forGeneration generation: UInt64? = nil
+    ) -> Bool {
+        if let generation, generation != connectionGeneration {
             return false
         }
         lastJoinToken = nil
         localAudioLevel = 0.0
-        connectionState = .disconnected
+        lastDisconnectReason = reason
+        mediaPlaneState = .disconnected
+        if reason == .userInitiated {
+            connectionState = .disconnected
+        } else {
+            connectionState = .failed(reason.userFacingMessage ?? "Disconnected")
+        }
+        onMediaStateChange?()
+        onDisconnectedWithReason?(reason)
+        return true
+    }
+
+    /// Simulates LiveKit SDK entering its built-in ICE/signaling reconnect loop.
+    @discardableResult
+    public func simulateSDKReconnecting(forGeneration generation: UInt64? = nil) -> Bool {
+        if let generation, generation != connectionGeneration {
+            return false
+        }
+        mediaPlaneState = .sdkReconnecting
+        onSDKReconnecting?()
+        onMediaStateChange?()
+        return true
+    }
+
+    /// Simulates LiveKit SDK finishing its built-in reconnect loop cleanly.
+    @discardableResult
+    public func simulateSDKReconnected(forGeneration generation: UInt64? = nil) -> Bool {
+        if let generation, generation != connectionGeneration {
+            return false
+        }
+        mediaPlaneState = .connected
+        onSDKReconnected?()
+        onMediaStateChange?()
         return true
     }
 

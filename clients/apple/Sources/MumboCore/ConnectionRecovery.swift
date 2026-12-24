@@ -1,6 +1,10 @@
 import Foundation
+#if canImport(Network)
+import Network
+#endif
 
-/// Configuration for bounded exponential backoff with deterministic jitter.
+/// Configuration for bounded exponential backoff (or explicit long-disconnect stages)
+/// with deterministic jitter and stability-window budget reset.
 /// All parameters are sanitized on initialization so `delay(forAttempt:jitterUnit:)`
 /// always returns a finite value in `[0.0, maxDelaySeconds]`.
 public struct MumboReconnectPolicy: Equatable, Sendable {
@@ -9,6 +13,10 @@ public struct MumboReconnectPolicy: Equatable, Sendable {
     public let maxDelaySeconds: TimeInterval
     public let maxAttempts: Int
     public let jitterFraction: Double
+    /// Optional explicit per-attempt cooling stages (1-based index, clamped to last element).
+    public let stageDelaysSeconds: [TimeInterval]?
+    /// Minimum duration a connection must remain established before resetting retry failure count.
+    public let stableConnectionResetSeconds: TimeInterval
 
     public static let `default` = MumboReconnectPolicy(
         baseDelaySeconds: 0.5,
@@ -18,48 +26,76 @@ public struct MumboReconnectPolicy: Equatable, Sendable {
         jitterFraction: 0.2
     )
 
+    /// NeoMumble-aligned long-disconnect cooling ladder (`5/15/30/60/120/300s`, `±15%` jitter, `60s` stability reset).
+    public static let longDisconnect = MumboReconnectPolicy(
+        baseDelaySeconds: 5.0,
+        multiplier: 2.0,
+        maxDelaySeconds: 300.0,
+        maxAttempts: 6,
+        jitterFraction: 0.15,
+        stageDelaysSeconds: [5.0, 15.0, 30.0, 60.0, 120.0, 300.0],
+        stableConnectionResetSeconds: 60.0
+    )
+
     public init(
         baseDelaySeconds: TimeInterval = 0.5,
         multiplier: Double = 2.0,
         maxDelaySeconds: TimeInterval = 30.0,
         maxAttempts: Int = 6,
-        jitterFraction: Double = 0.2
+        jitterFraction: Double = 0.2,
+        stageDelaysSeconds: [TimeInterval]? = nil,
+        stableConnectionResetSeconds: TimeInterval = 60.0
     ) {
         let sanitizedBase = baseDelaySeconds.isFinite ? max(0.0, baseDelaySeconds) : 0.0
         let sanitizedMultiplier = multiplier.isFinite ? max(1.0, multiplier) : 1.0
         let sanitizedMax = maxDelaySeconds.isFinite ? max(0.0, maxDelaySeconds) : sanitizedBase
         let sanitizedAttempts = max(0, maxAttempts)
         let sanitizedJitter = jitterFraction.isFinite ? min(1.0, max(0.0, jitterFraction)) : 0.0
+        let sanitizedStages: [TimeInterval]? = stageDelaysSeconds.flatMap { raw in
+            let cleaned = raw.filter(\.isFinite).map { max(0.0, $0) }
+            return cleaned.isEmpty ? nil : cleaned
+        }
+        let sanitizedStableReset = stableConnectionResetSeconds.isFinite ? max(0.0, stableConnectionResetSeconds) : 0.0
 
         self.baseDelaySeconds = sanitizedBase
         self.multiplier = sanitizedMultiplier
         self.maxDelaySeconds = sanitizedMax
         self.maxAttempts = sanitizedAttempts
         self.jitterFraction = sanitizedJitter
+        self.stageDelaysSeconds = sanitizedStages
+        self.stableConnectionResetSeconds = sanitizedStableReset
     }
 
     /// Computes the delay for a 1-based retry `attempt` using an injected `jitterUnit`
     /// clamped to `[0.0, 1.0]` (`0.5` is the zero-offset midpoint; `NaN` falls back to `0.5`).
     /// Never produces negative, non-finite, or overflowing values.
     public func delay(forAttempt attempt: Int, jitterUnit: Double = 0.5) -> TimeInterval {
-        guard baseDelaySeconds > 0.0, maxDelaySeconds > 0.0 else {
+        guard maxDelaySeconds > 0.0 else {
             return 0.0
         }
 
         let capped: TimeInterval
-        if attempt <= 1 || multiplier <= 1.0 {
-            capped = min(baseDelaySeconds, maxDelaySeconds)
+        if let stages = stageDelaysSeconds, !stages.isEmpty {
+            let idx = min(stages.count - 1, max(0, attempt - 1))
+            capped = min(maxDelaySeconds, max(0.0, stages[idx]))
         } else {
-            let exponent = Double(attempt - 1)
-            let factor = pow(multiplier, exponent)
-            if !factor.isFinite {
-                capped = maxDelaySeconds
+            guard baseDelaySeconds > 0.0 else {
+                return 0.0
+            }
+            if attempt <= 1 || multiplier <= 1.0 {
+                capped = min(baseDelaySeconds, maxDelaySeconds)
             } else {
-                let scaled = baseDelaySeconds * factor
-                if !scaled.isFinite || scaled >= maxDelaySeconds {
+                let exponent = Double(attempt - 1)
+                let factor = pow(multiplier, exponent)
+                if !factor.isFinite {
                     capped = maxDelaySeconds
                 } else {
-                    capped = max(0.0, scaled)
+                    let scaled = baseDelaySeconds * factor
+                    if !scaled.isFinite || scaled >= maxDelaySeconds {
+                        capped = maxDelaySeconds
+                    } else {
+                        capped = max(0.0, scaled)
+                    }
                 }
             }
         }
@@ -81,8 +117,198 @@ public struct MumboReconnectPolicy: Equatable, Sendable {
     }
 }
 
+/// Independent lifecycle state for the Go control plane (HTTP/SSE).
+public enum ControlPlaneState: Equatable, Sendable {
+    case disconnected
+    case connecting
+    case connected
+    case reconnecting(attempt: Int, nextRetryAt: Date?)
+
+    public var label: String {
+        switch self {
+        case .disconnected: return "disconnected"
+        case .connecting: return "connecting"
+        case .connected: return "connected"
+        case .reconnecting: return "reconnecting"
+        }
+    }
+
+    public func jsonValue(formatter: ISO8601DateFormatter = ISO8601DateFormatter()) -> JSONValue {
+        switch self {
+        case .disconnected, .connecting, .connected:
+            return .object(["status": .string(label)])
+        case let .reconnecting(attempt, nextRetryAt):
+            var dict: [String: JSONValue] = [
+                "status": .string(label),
+                "attempt": .int(attempt)
+            ]
+            dict["next_retry_at"] = nextRetryAt.map { .string(formatter.string(from: $0)) } ?? .null
+            return .object(dict)
+        }
+    }
+}
+
+/// Independent lifecycle state for the LiveKit SFU media plane (WebRTC).
+public enum MediaPlaneState: Equatable, Sendable {
+    case disconnected
+    case connecting
+    case connected
+    case sdkReconnecting
+    case refreshingToken
+    case reconnecting(attempt: Int, nextRetryAt: Date?)
+
+    public var isVoiceActive: Bool {
+        switch self {
+        case .connected, .sdkReconnecting:
+            return true
+        case .disconnected, .connecting, .refreshingToken, .reconnecting:
+            return false
+        }
+    }
+
+    public var label: String {
+        switch self {
+        case .disconnected: return "disconnected"
+        case .connecting: return "connecting"
+        case .connected: return "connected"
+        case .sdkReconnecting: return "sdk_reconnecting"
+        case .refreshingToken: return "refreshing_token"
+        case .reconnecting: return "reconnecting"
+        }
+    }
+
+    public func jsonValue(formatter: ISO8601DateFormatter = ISO8601DateFormatter()) -> JSONValue {
+        switch self {
+        case .disconnected, .connecting, .connected, .sdkReconnecting, .refreshingToken:
+            return .object(["status": .string(label)])
+        case let .reconnecting(attempt, nextRetryAt):
+            var dict: [String: JSONValue] = [
+                "status": .string(label),
+                "attempt": .int(attempt)
+            ]
+            dict["next_retry_at"] = nextRetryAt.map { .string(formatter.string(from: $0)) } ?? .null
+            return .object(dict)
+        }
+    }
+}
+
+/// Explicit dual-plane health snapshot separating control plane (HTTP/SSE) from media plane (LiveKit SFU).
+public struct DualPlaneConnectionHealth: Equatable, Sendable {
+    public let controlPlaneState: ControlPlaneState
+    public let mediaPlaneState: MediaPlaneState
+
+    public init(controlPlaneState: ControlPlaneState, mediaPlaneState: MediaPlaneState) {
+        self.controlPlaneState = controlPlaneState
+        self.mediaPlaneState = mediaPlaneState
+    }
+
+    public var isVoiceActive: Bool {
+        mediaPlaneState.isVoiceActive
+    }
+
+    public var isFullyConnected: Bool {
+        controlPlaneState == .connected && mediaPlaneState == .connected
+    }
+
+    /// Split-brain A: control plane dropped/reconnecting while voice media stays healthy or SDK-reconnecting.
+    public var isControlDownMediaActive: Bool {
+        controlPlaneState != .connected && mediaPlaneState.isVoiceActive
+    }
+
+    /// Split-brain B: control plane healthy while media plane is down or recovering.
+    public var isControlUpMediaRecovering: Bool {
+        controlPlaneState == .connected && mediaPlaneState != .connected
+    }
+
+    /// Both planes are disconnected or recovering simultaneously.
+    public var areBothDown: Bool {
+        let controlDown: Bool = {
+            switch controlPlaneState {
+            case .disconnected, .reconnecting: return true
+            case .connecting, .connected: return false
+            }
+        }()
+        let mediaDown: Bool = {
+            switch mediaPlaneState {
+            case .disconnected, .reconnecting, .refreshingToken: return true
+            case .connecting, .connected, .sdkReconnecting: return false
+            }
+        }()
+        return controlDown && mediaDown
+    }
+
+    public var splitBrainLabel: String {
+        if isFullyConnected { return "none" }
+        if isControlDownMediaActive { return "control_down_media_active" }
+        if isControlUpMediaRecovering { return "control_up_media_recovering" }
+        if areBothDown { return "both_down" }
+        return "transitioning"
+    }
+}
+
+/// Four independent monotonic generation counters preventing stale async callbacks
+/// from mutating newer connections, streams, or retry schedules.
+public struct MumboConnectionGenerations: Equatable, Sendable {
+    public private(set) var connectionRequestGeneration: UInt64 = 0
+    public private(set) var mediaAttemptGeneration: UInt64 = 0
+    public private(set) var controlStreamGeneration: UInt64 = 0
+    public private(set) var reconnectGeneration: UInt64 = 0
+
+    public init(
+        connectionRequestGeneration: UInt64 = 0,
+        mediaAttemptGeneration: UInt64 = 0,
+        controlStreamGeneration: UInt64 = 0,
+        reconnectGeneration: UInt64 = 0
+    ) {
+        self.connectionRequestGeneration = connectionRequestGeneration
+        self.mediaAttemptGeneration = mediaAttemptGeneration
+        self.controlStreamGeneration = controlStreamGeneration
+        self.reconnectGeneration = reconnectGeneration
+    }
+
+    @discardableResult
+    public mutating func nextConnectionRequest() -> UInt64 {
+        connectionRequestGeneration &+= 1
+        return connectionRequestGeneration
+    }
+
+    @discardableResult
+    public mutating func nextMediaAttempt() -> UInt64 {
+        mediaAttemptGeneration &+= 1
+        return mediaAttemptGeneration
+    }
+
+    @discardableResult
+    public mutating func nextControlStream() -> UInt64 {
+        controlStreamGeneration &+= 1
+        return controlStreamGeneration
+    }
+
+    @discardableResult
+    public mutating func nextReconnect() -> UInt64 {
+        reconnectGeneration &+= 1
+        return reconnectGeneration
+    }
+
+    public func matchesConnectionRequest(_ candidate: UInt64) -> Bool {
+        candidate == connectionRequestGeneration
+    }
+
+    public func matchesMediaAttempt(_ candidate: UInt64) -> Bool {
+        candidate == mediaAttemptGeneration
+    }
+
+    public func matchesControlStream(_ candidate: UInt64) -> Bool {
+        candidate == controlStreamGeneration
+    }
+
+    public func matchesReconnect(_ candidate: UInt64) -> Bool {
+        candidate == reconnectGeneration
+    }
+}
+
 /// Reason a voice connection ended, separating transient retryable failures
-/// from terminal non-retryable terminations.
+/// from token-refreshable and terminal non-retryable terminations.
 public enum MumboDisconnectReason: Equatable, Sendable {
     // Transient retryable reasons
     case networkLoss
@@ -90,22 +316,245 @@ public enum MumboDisconnectReason: Equatable, Sendable {
     case serverUnavailable
     case unexpectedClose(message: String)
 
-    // Terminal non-retryable reasons
+    // Non-retryable via generic backoff (handled by token refresh or terminal stop)
     case userInitiated
     case kicked
     case tokenExpiredOrRevoked
     case invalidConfiguration
     case channelFull
+    case duplicateIdentityRejected
 
     public var isRetryable: Bool {
         switch self {
         case .networkLoss, .transportTimeout, .serverUnavailable, .unexpectedClose:
             return true
-        case .userInitiated, .kicked, .tokenExpiredOrRevoked, .invalidConfiguration, .channelFull:
+        case .userInitiated, .kicked, .tokenExpiredOrRevoked, .invalidConfiguration, .channelFull, .duplicateIdentityRejected:
             return false
         }
     }
+
+    /// True when the client should request a fresh JWT and rejoin the previous channel.
+    public var requiresTokenRefresh: Bool {
+        self == .tokenExpiredOrRevoked
+    }
+
+    /// True when automatic reconnection must stop immediately.
+    public var isTerminalStop: Bool {
+        !isRetryable && !requiresTokenRefresh
+    }
+
+    /// Redacted, user-facing explanation for non-user-initiated terminal stops.
+    public var userFacingMessage: String? {
+        switch self {
+        case .userInitiated:
+            return nil
+        case .kicked:
+            return "You were removed from the voice channel."
+        case .channelFull:
+            return "This voice channel is full."
+        case .invalidConfiguration:
+            return "Voice connection configuration is invalid."
+        case .duplicateIdentityRejected:
+            return "This identity is already connected from another session."
+        case .tokenExpiredOrRevoked:
+            return "Voice session expired; refreshing credentials."
+        case .networkLoss:
+            return "Network connection lost."
+        case .transportTimeout:
+            return "Voice connection timed out."
+        case .serverUnavailable:
+            return "Voice server is temporarily unavailable."
+        case .unexpectedClose:
+            return "Voice connection closed unexpectedly."
+        }
+    }
+
+    /// Classifies an HTTP/control-plane error code/status into a disconnect reason without leaking tokens.
+    public static func classifyControlPlaneError(statusCode: Int, code: String, message: String = "") -> MumboDisconnectReason {
+        let lowerCode = code.lowercased()
+        let lowerMessage = message.lowercased()
+        if statusCode == 409 || lowerCode.contains("identity_in_use") || lowerCode.contains("duplicate_identity") || lowerMessage.contains("identity in use") {
+            return .duplicateIdentityRejected
+        }
+        if statusCode == 401 || lowerCode.contains("token_expired") || lowerCode.contains("unauthorized") {
+            return .tokenExpiredOrRevoked
+        }
+        if lowerCode.contains("channel_full") || lowerMessage.contains("channel is full") || lowerMessage.contains("max users") {
+            return .channelFull
+        }
+        if statusCode == 503 || statusCode == 502 || statusCode == 504 {
+            return .serverUnavailable
+        }
+        if statusCode == 408 {
+            return .transportTimeout
+        }
+        if statusCode == 400 {
+            return .invalidConfiguration
+        }
+        return .unexpectedClose(message: "HTTP \(statusCode)")
+    }
 }
+
+/// Pure calculator for server-clock-skew-corrected proactive JWT refresh timing.
+public struct MumboTokenRefreshSchedule: Equatable, Sendable {
+    public static let maxLeadSeconds: TimeInterval = 300.0
+    public static let ttlLeadFraction: Double = 0.20
+
+    public let clockOffsetSeconds: TimeInterval
+    public let adjustedExpiryDate: Date
+    public let remainingTTLSeconds: TimeInterval
+    public let refreshAfterSeconds: TimeInterval
+
+    /// Computes proactive refresh delay using `min(remainingTTL * 20%, 5m)`.
+    /// Returns `nil` when `expiresAt` cannot be parsed.
+    public static func compute(
+        expiresAt: String,
+        serverTime: String? = nil,
+        localNow: Date
+    ) -> MumboTokenRefreshSchedule? {
+        guard let expiryDate = parseISO8601(expiresAt) else {
+            return nil
+        }
+        let parsedServerTime = serverTime.flatMap(parseISO8601)
+        return compute(expiresAt: expiryDate, serverTime: parsedServerTime, localNow: localNow)
+    }
+
+    public static func compute(
+        expiresAt: Date,
+        serverTime: Date? = nil,
+        localNow: Date
+    ) -> MumboTokenRefreshSchedule {
+        let rawOffset = serverTime.map { $0.timeIntervalSince(localNow) } ?? 0.0
+        let clockOffset = rawOffset.isFinite ? rawOffset : 0.0
+        let adjustedExpiry = expiresAt.addingTimeInterval(-clockOffset)
+        let rawRemaining = adjustedExpiry.timeIntervalSince(localNow)
+        let remaining = rawRemaining.isFinite ? max(0.0, rawRemaining) : 0.0
+        let lead = min(remaining * ttlLeadFraction, maxLeadSeconds)
+        let refreshAfter = remaining > 0.0 ? max(0.0, remaining - lead) : 0.0
+        return MumboTokenRefreshSchedule(
+            clockOffsetSeconds: clockOffset,
+            adjustedExpiryDate: adjustedExpiry,
+            remainingTTLSeconds: remaining,
+            refreshAfterSeconds: refreshAfter
+        )
+    }
+
+    private static func parseISO8601(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let withFractional = ISO8601DateFormatter()
+        withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let parsed = withFractional.date(from: trimmed) {
+            return parsed
+        }
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        return standard.date(from: trimmed)
+    }
+}
+
+/// Enforces a minimum cooldown (default `4s`) between repeated transient status toasts.
+public struct MumboToastCooldown: Equatable, Sendable {
+    public let cooldownSeconds: TimeInterval
+    private var lastEmittedByKey: [String: Date] = [:]
+
+    public init(cooldownSeconds: TimeInterval = 4.0) {
+        self.cooldownSeconds = cooldownSeconds.isFinite ? max(0.0, cooldownSeconds) : 0.0
+    }
+
+    public mutating func shouldEmit(key: String, now: Date) -> Bool {
+        if let previous = lastEmittedByKey[key] {
+            let elapsed = now.timeIntervalSince(previous)
+            if elapsed.isFinite && elapsed >= 0.0 && elapsed < cooldownSeconds {
+                return false
+            }
+        }
+        lastEmittedByKey[key] = now
+        return true
+    }
+
+    public mutating func reset() {
+        lastEmittedByKey.removeAll()
+    }
+}
+
+/// Rate-limits immediate reconnect attempts triggered by network path recovery.
+/// Never disconnects active connections on Wi-Fi/cellular interface transitions.
+public struct MumboNetworkPathRecoveryGate: Equatable, Sendable {
+    public let minTriggerIntervalSeconds: TimeInterval
+    private var lastTriggerAt: Date?
+
+    public init(minTriggerIntervalSeconds: TimeInterval = 1.0) {
+        self.minTriggerIntervalSeconds = minTriggerIntervalSeconds.isFinite ? max(0.0, minTriggerIntervalSeconds) : 0.0
+    }
+
+    /// Returns `true` if a path-restoration signal should cancel a long backoff wait and retry immediately.
+    public mutating func shouldTriggerImmediateReconnect(
+        isNetworkAvailable: Bool,
+        isWaitingToReconnect: Bool,
+        now: Date
+    ) -> Bool {
+        guard isNetworkAvailable, isWaitingToReconnect else { return false }
+        if let lastTriggerAt {
+            let elapsed = now.timeIntervalSince(lastTriggerAt)
+            if elapsed.isFinite && elapsed >= 0.0 && elapsed < minTriggerIntervalSeconds {
+                return false
+            }
+        }
+        lastTriggerAt = now
+        return true
+    }
+
+    public mutating func reset() {
+        lastTriggerAt = nil
+    }
+}
+
+#if canImport(Network)
+/// Lightweight `NWPathMonitor` wrapper emitting connectivity availability signals.
+/// Path transitions (e.g., Wi-Fi <-> cellular) never tear down existing connections.
+public final class MumboNetworkPathObserver: @unchecked Sendable {
+    private let monitor = NWPathMonitor()
+    private let queue = DispatchQueue(label: "com.mumbo.network-path-observer", qos: .utility)
+    private let onAvailabilityChange: @Sendable (Bool) -> Void
+    private var isStarted = false
+    private let lock = NSLock()
+
+    public init(onAvailabilityChange: @escaping @Sendable (Bool) -> Void) {
+        self.onAvailabilityChange = onAvailabilityChange
+    }
+
+    public func start() {
+        lock.lock()
+        guard !isStarted else {
+            lock.unlock()
+            return
+        }
+        isStarted = true
+        lock.unlock()
+
+        monitor.pathUpdateHandler = { [onAvailabilityChange] path in
+            onAvailabilityChange(path.status == .satisfied)
+        }
+        monitor.start(queue: queue)
+    }
+
+    public func stop() {
+        lock.lock()
+        guard isStarted else {
+            lock.unlock()
+            return
+        }
+        isStarted = false
+        lock.unlock()
+        monitor.cancel()
+    }
+
+    deinit {
+        stop()
+    }
+}
+#endif
 
 /// Explicit lifecycle state of a voice connection with generation tracking.
 public enum MumboConnectionLifecycleState: Equatable, Sendable {
@@ -167,6 +616,8 @@ public struct MumboConnectionRecoveryMachine: Equatable, Sendable {
 
     /// Number of retry attempts that have actually been started (incremented when a retry fires).
     private var attemptsUsed: Int = 0
+    /// Timestamp when the current connection entered `.connected` (used when `disconnectedAt` is provided).
+    private var connectedAt: Date?
     /// Last retryable disconnect reason preserved while paused offline.
     private var pendingOfflineReason: MumboDisconnectReason?
 
@@ -179,30 +630,59 @@ public struct MumboConnectionRecoveryMachine: Equatable, Sendable {
     public mutating func beginConnect() -> MumboRecoveryEffect {
         currentGeneration &+= 1
         attemptsUsed = 0
+        connectedAt = nil
         pendingOfflineReason = nil
         state = .connecting(attempt: 0, generation: currentGeneration)
         return .attemptConnect(attempt: 0, generation: currentGeneration)
     }
 
-    /// Records a successful connection for `generation`, resetting the retry budget.
+    /// Records a successful connection for `generation`.
+    /// When `connectedAt` is omitted, resets the retry budget immediately (legacy behavior).
+    /// When `connectedAt` is supplied, the retry budget is preserved until the connection
+    /// remains stable for `policy.stableConnectionResetSeconds` (or `resetBudgetIfStable(now:)` runs).
     @discardableResult
-    public mutating func didConnect(roomName: String, generation: UInt64) -> MumboRecoveryEffect {
+    public mutating func didConnect(
+        roomName: String,
+        generation: UInt64,
+        connectedAt: Date? = nil
+    ) -> MumboRecoveryEffect {
         guard generation == currentGeneration else { return .none }
 
         switch state {
         case .idle, .exhausted:
             return .none
         case .reconnecting:
-            attemptsUsed = 0
+            if let connectedAt {
+                self.connectedAt = connectedAt
+            } else {
+                self.connectedAt = nil
+                attemptsUsed = 0
+            }
             pendingOfflineReason = nil
             state = .connected(roomName: roomName, generation: currentGeneration)
             return .cancelPendingRetry
         case .connecting, .connected, .pausedOffline:
-            attemptsUsed = 0
+            if let connectedAt {
+                self.connectedAt = connectedAt
+            } else {
+                self.connectedAt = nil
+                attemptsUsed = 0
+            }
             pendingOfflineReason = nil
             state = .connected(roomName: roomName, generation: currentGeneration)
             return .none
         }
+    }
+
+    /// Resets failure count once the current connection has stayed alive for `policy.stableConnectionResetSeconds`.
+    @discardableResult
+    public mutating func resetBudgetIfStable(now: Date) -> Bool {
+        guard case .connected = state, let connectedAt else { return false }
+        let uptime = now.timeIntervalSince(connectedAt)
+        guard uptime.isFinite, uptime >= policy.stableConnectionResetSeconds else { return false }
+        let hadFailures = attemptsUsed > 0
+        attemptsUsed = 0
+        return hadFailures
     }
 
     /// Processes a disconnect event for `generation`.
@@ -215,7 +695,8 @@ public struct MumboConnectionRecoveryMachine: Equatable, Sendable {
         reason: MumboDisconnectReason,
         generation: UInt64,
         isNetworkAvailable: Bool = true,
-        jitterUnit: Double = 0.5
+        jitterUnit: Double = 0.5,
+        disconnectedAt: Date? = nil
     ) -> MumboRecoveryEffect {
         guard generation == currentGeneration else { return .none }
 
@@ -225,6 +706,14 @@ public struct MumboConnectionRecoveryMachine: Equatable, Sendable {
         case .connecting, .connected, .reconnecting, .pausedOffline:
             break
         }
+
+        if let disconnectedAt, let connectedAt, case .connected = state {
+            let uptime = disconnectedAt.timeIntervalSince(connectedAt)
+            if uptime.isFinite && uptime >= policy.stableConnectionResetSeconds {
+                attemptsUsed = 0
+            }
+        }
+        self.connectedAt = nil
 
         if reason == .userInitiated {
             currentGeneration &+= 1
@@ -289,6 +778,7 @@ public struct MumboConnectionRecoveryMachine: Equatable, Sendable {
         }
 
         attemptsUsed = attempt
+        connectedAt = nil
         pendingOfflineReason = nil
         currentGeneration &+= 1
         state = .connecting(attempt: attempt, generation: currentGeneration)
@@ -355,6 +845,7 @@ public struct MumboConnectionRecoveryMachine: Equatable, Sendable {
 
         currentGeneration &+= 1
         attemptsUsed = 0
+        connectedAt = nil
         pendingOfflineReason = nil
         state = .idle
         return shouldEmitCancel ? .cancelPendingRetry : .none
