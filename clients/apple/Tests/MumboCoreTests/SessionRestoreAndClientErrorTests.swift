@@ -392,4 +392,152 @@ final class SessionRestoreAndClientErrorTests: XCTestCase {
         XCTAssertEqual(MumboClientError.fromDisconnectReason(.kicked).code, "kicked")
         XCTAssertEqual(MumboClientError.fromDisconnectReason(.invalidConfiguration).category, .media)
     }
+
+    // MARK: - Background Task Controller (Sync Expiry, Stale Callback Isolation, Deinit Cleanup)
+
+    private final class MockBackgroundTaskDriver: MumboBackgroundTaskDriver, @unchecked Sendable {
+        private let lock = NSLock()
+        var nextID: UInt64 = 1
+        var endedIDs: [UInt64] = []
+        var handlers: [UInt64: @Sendable () -> Void] = [:]
+        var expireSynchronouslyOnNextBegin = false
+
+        func beginTask(named name: String, onExpiration: @escaping @Sendable () -> Void) -> UInt64? {
+            lock.lock()
+            let id = nextID
+            nextID += 1
+            let syncExpire = expireSynchronouslyOnNextBegin
+            expireSynchronouslyOnNextBegin = false
+            handlers[id] = onExpiration
+            lock.unlock()
+
+            if syncExpire {
+                onExpiration()
+            }
+            return id
+        }
+
+        func endTask(id: UInt64) {
+            lock.lock()
+            endedIDs.append(id)
+            lock.unlock()
+        }
+
+        func triggerExpiration(id: UInt64) {
+            lock.lock()
+            let handler = handlers[id]
+            lock.unlock()
+            handler?()
+        }
+    }
+
+    func testBackgroundTaskControllerHandlesSyncExpiryStaleCallbacksDoubleEndAndDeinit() {
+        let driver = MockBackgroundTaskDriver()
+
+        // 1. Synchronous expiration during beginTask must never retain the dead ID.
+        driver.expireSynchronouslyOnNextBegin = true
+        let ctrl = MumboReconnectBackgroundTaskController(driver: driver)
+        ctrl.begin()
+        XCTAssertFalse(ctrl.isActive)
+        XCTAssertNil(ctrl.activeTaskID)
+        XCTAssertEqual(driver.endedIDs, [1])
+
+        // 2. Stale expiration for task #2 after task #3 starts must NOT end task #3.
+        ctrl.begin()
+        XCTAssertEqual(ctrl.activeTaskID, 2)
+        ctrl.begin() // idempotent
+        XCTAssertEqual(ctrl.activeTaskID, 2)
+        ctrl.end()
+        ctrl.end() // idempotent double-end
+        XCTAssertEqual(driver.endedIDs, [1, 2])
+
+        ctrl.begin()
+        XCTAssertEqual(ctrl.activeTaskID, 3)
+        driver.triggerExpiration(id: 2) // stale callback
+        XCTAssertTrue(ctrl.isActive)
+        XCTAssertEqual(ctrl.activeTaskID, 3)
+        XCTAssertEqual(driver.endedIDs, [1, 2])
+
+        // 3. Deinit ends any active task cleanly.
+        var scoped: MumboReconnectBackgroundTaskController? = MumboReconnectBackgroundTaskController(driver: driver)
+        scoped?.begin()
+        XCTAssertEqual(scoped?.activeTaskID, 4)
+        scoped = nil
+        XCTAssertEqual(driver.endedIDs, [1, 2, 4])
+
+        // Clean up task #3.
+        ctrl.end()
+        XCTAssertEqual(driver.endedIDs, [1, 2, 4, 3])
+    }
+
+    // MARK: - Cross-Server Restore Isolation
+
+    @MainActor
+    func testSwitchingFromMutedServerAToUnsavedServerBResetsAudioIntent() async throws {
+        var currentServerID = "srv-a"
+        Issue324StubURLProtocol.handler = { [self] request in
+            let path = request.url!.path
+            if path.hasSuffix("/api/v1/server") {
+                let json = """
+                {"server_id":"\(currentServerID)","name":"Server \(currentServerID)","version":"1.0.0","protocol_version":"1","livekit_url":"wss://livekit.example.test","root_channel_id":"root","channel_count":1}
+                """
+                return (makeResponse(request, status: 200), Data(json.utf8))
+            }
+            if path.hasSuffix("/api/v1/channels") {
+                let json = """
+                {"channels":[{"id":"root","parent_id":null,"name":"Root","description":"","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-01-01T00:00:00Z"}]}
+                """
+                return (makeResponse(request, status: 200), Data(json.utf8))
+            }
+            if path.hasSuffix("/api/v1/presence") {
+                return (makeResponse(request, status: 200), Data(#"{"participants":[]}"#.utf8))
+            }
+            if path.hasSuffix("/api/v1/events") {
+                return (makeResponse(request, status: 404), Data(#"{"error":{"code":"not_found","message":"no sse"}}"#.utf8))
+            }
+            if path.contains("/token") {
+                let json = """
+                {"url":"wss://livekit.example.test","token":"tok","channel_id":"root","room_name":"mumbo-root","identity":"alice","display_name":"Alice","expires_at":"2099-01-01T00:00:00Z"}
+                """
+                return (makeResponse(request, status: 200), Data(json.utf8))
+            }
+            return (makeResponse(request, status: 404), Data(#"{}"#.utf8))
+        }
+
+        let clientFactory: @Sendable (URL) -> MumboAPIClient = { url in
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [Issue324StubURLProtocol.self]
+            return MumboAPIClient(baseURL: url, session: URLSession(configuration: config))
+        }
+
+        let transport = MockVoiceTransport()
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults,
+            apiClientFactory: clientFactory
+        )
+
+        let bookmarkA = MumboServerBookmark(id: UUID(), name: "A", baseURLString: "https://server-a.example.test", identity: "alice", displayName: "Alice")
+        await store.connect(to: bookmarkA, autoJoinRoot: true)
+        let keyA = try XCTUnwrap(store.currentServerKey)
+        await store.toggleDeafen()
+        XCTAssertTrue(store.isDeafened)
+        XCTAssertTrue(store.isMuted)
+
+        // Switch to Server B which has NO saved restore entry.
+        currentServerID = "srv-b"
+        let bookmarkB = MumboServerBookmark(id: UUID(), name: "B", baseURLString: "https://server-b.example.test", identity: "alice", displayName: "Alice")
+        await store.connect(to: bookmarkB, autoJoinRoot: true)
+        let keyB = try XCTUnwrap(store.currentServerKey)
+
+        XCTAssertFalse(store.isDeafened, "Server A deafen state must not leak to unsaved Server B")
+        XCTAssertFalse(store.isMuted, "Server A mute state must not leak to unsaved Server B")
+        XCTAssertFalse(transport.isDeafened)
+        XCTAssertFalse(transport.isMuted)
+        XCTAssertEqual(store.savedRestoreTarget(forServerKey: keyB, identity: "alice")?.wasMuted, false)
+        XCTAssertEqual(store.savedRestoreTarget(forServerKey: keyB, identity: "alice")?.wasDeafened, false)
+        // Server A intent must stay intact.
+        XCTAssertEqual(store.savedRestoreTarget(forServerKey: keyA, identity: "alice")?.wasDeafened, true)
+        XCTAssertEqual(store.savedRestoreTarget(forServerKey: keyA, identity: "alice")?.wasMuted, true)
+    }
 }

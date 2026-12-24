@@ -10,33 +10,104 @@ import MumboCore
 #if os(iOS)
 import AVFAudio
 import UIKit
-#endif
 
-/// Platform-neutral abstraction over iOS `UIBackgroundTask` retention during reconnect.
-/// Enables offline unit verification of begin/end/expiration semantics on macOS.
-@MainActor
-public protocol MumboBackgroundTaskDriver: AnyObject {
-    func beginTask(named name: String, onExpiration: @escaping @MainActor () -> Void) -> UInt64?
-    func endTask(id: UInt64)
-}
+/// Thread-safe iOS `UIBackgroundTask` driver.
+/// Ends each exact `UIBackgroundTaskIdentifier` **synchronously** inside UIKit's expiration
+/// handler (preventing iOS watchdog kills) and deduplicates repeated `endTask(id:)` calls.
+private final class IOSBackgroundTaskDriver: MumboBackgroundTaskDriver, @unchecked Sendable {
+    private final class TaskBox: @unchecked Sendable {
+        let lock = NSLock()
+        var identifier: UIBackgroundTaskIdentifier = .invalid
+        var ended = false
 
-#if os(iOS)
-@MainActor
-private final class IOSBackgroundTaskDriver: MumboBackgroundTaskDriver {
-    func beginTask(named name: String, onExpiration: @escaping @MainActor () -> Void) -> UInt64? {
-        let identifier = UIApplication.shared.beginBackgroundTask(withName: name) {
-            Task { @MainActor in
+        func takeIfNotEnded() -> UIBackgroundTaskIdentifier {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !ended, identifier != .invalid else { return .invalid }
+            let id = identifier
+            identifier = .invalid
+            ended = true
+            return id
+        }
+
+        func setIdentifier(_ id: UIBackgroundTaskIdentifier) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if ended {
+                return false
+            }
+            identifier = id
+            return true
+        }
+    }
+
+    private let registryLock = NSLock()
+    private var boxesByRawID: [UInt64: TaskBox] = [:]
+
+    func beginTask(named name: String, onExpiration: @escaping @Sendable () -> Void) -> UInt64? {
+        let box = TaskBox()
+        let beginBlock: () -> UIBackgroundTaskIdentifier = { [weak self] in
+            UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+                let id = box.takeIfNotEnded()
+                if id != .invalid {
+                    self?.removeBox(forRawID: UInt64(id.rawValue))
+                    // Must execute synchronously before the expiration handler returns.
+                    UIApplication.shared.endBackgroundTask(id)
+                }
                 onExpiration()
             }
         }
+        let identifier: UIBackgroundTaskIdentifier
+        if Thread.isMainThread {
+            identifier = MainActor.assumeIsolated { beginBlock() }
+        } else {
+            identifier = DispatchQueue.main.sync {
+                MainActor.assumeIsolated { beginBlock() }
+            }
+        }
         guard identifier != .invalid else { return nil }
-        return UInt64(identifier.rawValue)
+        let rawID = UInt64(identifier.rawValue)
+        registryLock.lock()
+        let accepted = box.setIdentifier(identifier)
+        if accepted {
+            boxesByRawID[rawID] = box
+        }
+        registryLock.unlock()
+
+        if !accepted {
+            Self.endOnMainSyncIfNeeded(identifier)
+            return nil
+        }
+        return rawID
     }
 
     func endTask(id: UInt64) {
-        let identifier = UIBackgroundTaskIdentifier(rawValue: Int(id))
+        let box = removeBox(forRawID: id)
+        guard let box else { return }
+        let identifier = box.takeIfNotEnded()
         guard identifier != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(identifier)
+        Self.endOnMainSyncIfNeeded(identifier)
+    }
+
+    @discardableResult
+    private func removeBox(forRawID rawID: UInt64) -> TaskBox? {
+        registryLock.lock()
+        defer { registryLock.unlock() }
+        return boxesByRawID.removeValue(forKey: rawID)
+    }
+
+    private static func endOnMainSyncIfNeeded(_ identifier: UIBackgroundTaskIdentifier) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                UIApplication.shared.endBackgroundTask(identifier)
+            }
+        } else {
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    UIApplication.shared.endBackgroundTask(identifier)
+                }
+            }
+        }
     }
 }
 #endif
@@ -221,10 +292,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var localDataTracksByName: [String: LocalDataTrack] = [:]
     private var remoteDataTrackTasksBySID: [String: Task<Void, Never>] = [:]
     private var pendingRPCHandlers: [String: MumboRPCHandler] = [:]
-    private let backgroundTaskDriver: (any MumboBackgroundTaskDriver)?
-    private var activeReconnectBackgroundTaskID: UInt64?
+    private let reconnectBackgroundTask: MumboReconnectBackgroundTaskController
     public var isReconnectBackgroundTaskActive: Bool {
-        activeReconnectBackgroundTaskID != nil
+        reconnectBackgroundTask.isActive
     }
     private var isChannelUplinkPaused: Bool = false
     private var isLoopbackOutputMuted: Bool = false
@@ -246,6 +316,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private let decoder = JSONDecoder()
 
     deinit {
+        reconnectBackgroundTask.end()
         #if os(macOS) || os(iOS)
         localLoopbackEngineHolder.stopAndDetach()
         #endif
@@ -259,10 +330,14 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         self.connectionOptions = connectionOptions
         #if os(iOS)
         self.audioSessionCoordinator = audioSessionCoordinator ?? MumboAudioSessionCoordinator(driver: IOSAVAudioSessionDriver())
-        self.backgroundTaskDriver = backgroundTaskDriver ?? IOSBackgroundTaskDriver()
+        self.reconnectBackgroundTask = MumboReconnectBackgroundTaskController(
+            driver: backgroundTaskDriver ?? IOSBackgroundTaskDriver()
+        )
         #else
         self.audioSessionCoordinator = audioSessionCoordinator ?? MumboAudioSessionCoordinator()
-        self.backgroundTaskDriver = backgroundTaskDriver
+        self.reconnectBackgroundTask = MumboReconnectBackgroundTaskController(
+            driver: backgroundTaskDriver
+        )
         #endif
     }
 
@@ -276,21 +351,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     /// Begins retaining an iOS `UIBackgroundTask` during reconnect (idempotent).
     public func beginReconnectBackgroundTask() {
-        guard activeReconnectBackgroundTaskID == nil,
-              let driver = backgroundTaskDriver else {
-            return
-        }
-        let id = driver.beginTask(named: "com.mumbo.voice.reconnect") { [weak self] in
-            self?.endReconnectBackgroundTask()
-        }
-        activeReconnectBackgroundTaskID = id
+        reconnectBackgroundTask.begin()
     }
 
     /// Ends any active reconnect `UIBackgroundTask` (idempotent).
     public func endReconnectBackgroundTask() {
-        guard let id = activeReconnectBackgroundTaskID else { return }
-        activeReconnectBackgroundTaskID = nil
-        backgroundTaskDriver?.endTask(id: id)
+        reconnectBackgroundTask.end()
     }
 
     public func connect(using joinToken: JoinTokenResponse) async throws {

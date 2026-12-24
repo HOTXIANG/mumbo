@@ -592,6 +592,126 @@ public enum MumboRecoveryEffect: Equatable, Sendable {
     case surfaceTerminalFailure(reason: MumboDisconnectReason)
 }
 
+/// Platform-neutral abstraction over iOS `UIBackgroundTask` retention during reconnect.
+/// Drivers MUST end the underlying OS background task **synchronously** inside the OS expiration
+/// handler before returning, deduplicate repeated `endTask(id:)` calls for the same identifier,
+/// and invoke `onExpiration` synchronously.
+public protocol MumboBackgroundTaskDriver: AnyObject, Sendable {
+    func beginTask(named name: String, onExpiration: @escaping @Sendable () -> Void) -> UInt64?
+    func endTask(id: UInt64)
+}
+
+/// Thread-safe controller managing a single retained reconnect background task with:
+/// - idempotent `begin()` / `end()`
+/// - per-attempt token isolation (prevents stale task `id1` expiration from ending newer task `id2`)
+/// - synchronous expiration-during-`beginTask` protection (never writes back an already-expired ID)
+/// - automatic cleanup of any leaked task in `deinit`
+public final class MumboReconnectBackgroundTaskController: @unchecked Sendable {
+    private struct ActiveTask {
+        let token: UInt64
+        let id: UInt64
+    }
+
+    private let driver: (any MumboBackgroundTaskDriver)?
+    private let taskName: String
+    private let lock = NSLock()
+    private var nextToken: UInt64 = 0
+    private var pendingToken: UInt64?
+    private var expiredPendingToken: UInt64?
+    private var activeTask: ActiveTask?
+
+    public init(
+        driver: (any MumboBackgroundTaskDriver)?,
+        taskName: String = "com.mumbo.voice.reconnect"
+    ) {
+        self.driver = driver
+        self.taskName = taskName
+    }
+
+    public var isActive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeTask != nil
+    }
+
+    public var activeTaskID: UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeTask?.id
+    }
+
+    public func begin() {
+        guard let driver else { return }
+
+        lock.lock()
+        if activeTask != nil || pendingToken != nil {
+            lock.unlock()
+            return
+        }
+        nextToken &+= 1
+        let token = nextToken
+        pendingToken = token
+        expiredPendingToken = nil
+        lock.unlock()
+
+        let taskID = driver.beginTask(named: taskName) { [weak self] in
+            self?.handleExpiration(forToken: token)
+        }
+
+        var idToEndImmediately: UInt64?
+        lock.lock()
+        let expiredSynchronously = (expiredPendingToken == token)
+        if pendingToken == token {
+            pendingToken = nil
+        }
+        if expiredSynchronously {
+            expiredPendingToken = nil
+            idToEndImmediately = taskID
+        } else if let taskID {
+            activeTask = ActiveTask(token: token, id: taskID)
+        }
+        lock.unlock()
+
+        if let idToEndImmediately {
+            driver.endTask(id: idToEndImmediately)
+        }
+    }
+
+    public func end() {
+        lock.lock()
+        let toEnd = activeTask
+        activeTask = nil
+        pendingToken = nil
+        expiredPendingToken = nil
+        lock.unlock()
+
+        if let toEnd {
+            driver?.endTask(id: toEnd.id)
+        }
+    }
+
+    private func handleExpiration(forToken token: UInt64) {
+        var idToEnd: UInt64?
+        lock.lock()
+        if activeTask?.token == token {
+            idToEnd = activeTask?.id
+            activeTask = nil
+        } else if pendingToken == token {
+            expiredPendingToken = token
+            pendingToken = nil
+        }
+        lock.unlock()
+
+        if let idToEnd {
+            driver?.endTask(id: idToEnd)
+        }
+    }
+
+    deinit {
+        end()
+    }
+}
+
 /// Non-sensitive snapshot describing which channel and audio flags to restore after reconnecting.
 /// Intentionally excludes raw JWTs, secrets, and credentials.
 public struct MumboSessionRestoreTarget: Codable, Equatable, Sendable {

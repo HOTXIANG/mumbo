@@ -655,6 +655,8 @@ public final class MumboSessionStore: ObservableObject {
         guard let saved = sessionRestoreStore.load(serverKey: serverKey, identity: identity) else {
             savedIntentMuted = false
             savedIntentDeafened = false
+            isDeafened = false
+            isMuted = false
             return
         }
         savedIntentDeafened = saved.wasDeafened
@@ -667,6 +669,14 @@ public final class MumboSessionStore: ObservableObject {
     /// silently falling back to `root` with a toast when the channel was deleted or forbidden.
     @discardableResult
     public func restoreLastChannel(fallbackToRoot: Bool = true) async -> Bool {
+        guard !isCredentialStoreLocked else {
+            showToast(
+                "Secure storage is locked — unlock before joining to preserve your identity.",
+                type: .info,
+                cooldownKey: "credential-store-locked"
+            )
+            return false
+        }
         guard let serverKey = currentServerKey,
               let bookmark = activeBookmark,
               let info = serverInfo else {
