@@ -23,6 +23,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private readonly Func<nint, string, int> _connectNative;
     private readonly Func<nint, int> _disconnectNative;
     private readonly Action<nint> _destroyNative;
+    private readonly Func<nint, string?> _listAudioDevicesNative;
+    private readonly Func<nint, string?, int> _setInputDeviceNative;
+    private readonly Func<nint, string?, int> _setOutputDeviceNative;
     private readonly Func<string?>? _stateJsonProvider;
     private readonly Func<JoinTokenResponse, int>? _connectHandler;
     private readonly Func<int>? _disconnectHandler;
@@ -40,6 +43,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private string? _activeChannelId;
     private string? _activeRoomName;
     private string? _localIdentity;
+    private string? _selectedInputDeviceId;
+    private string? _selectedOutputDeviceId;
     private bool _isMuted;
     private bool _isDeafened;
     private bool _isTransmitting;
@@ -50,6 +55,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _connectNative = MumboVoiceNative.Connect;
         _disconnectNative = MumboVoiceNative.Disconnect;
         _destroyNative = MumboVoiceNative.DestroyHandle;
+        _listAudioDevicesNative = MumboVoiceNative.ListAudioDevicesJson;
+        _setInputDeviceNative = MumboVoiceNative.SetInputDevice;
+        _setOutputDeviceNative = MumboVoiceNative.SetOutputDevice;
         _pollInterval = DefaultPollInterval;
     }
 
@@ -58,12 +66,18 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         Func<nint, string, int> connectNative,
         Func<nint, int> disconnectNative,
         Action<nint> destroyNative,
-        Func<string?>? stateJsonProvider = null)
+        Func<string?>? stateJsonProvider = null,
+        Func<nint, string?>? listAudioDevicesNative = null,
+        Func<nint, string?, int>? setInputDeviceNative = null,
+        Func<nint, string?, int>? setOutputDeviceNative = null)
     {
         _handle = handle;
         _connectNative = connectNative ?? throw new ArgumentNullException(nameof(connectNative));
         _disconnectNative = disconnectNative ?? throw new ArgumentNullException(nameof(disconnectNative));
         _destroyNative = destroyNative ?? throw new ArgumentNullException(nameof(destroyNative));
+        _listAudioDevicesNative = listAudioDevicesNative ?? (_ => null);
+        _setInputDeviceNative = setInputDeviceNative ?? ((_, _) => 0);
+        _setOutputDeviceNative = setOutputDeviceNative ?? ((_, _) => 0);
         _stateJsonProvider = stateJsonProvider ?? (() => null);
         _pollInterval = DefaultPollInterval;
     }
@@ -74,6 +88,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _connectNative = MumboVoiceNative.Connect;
         _disconnectNative = MumboVoiceNative.Disconnect;
         _destroyNative = MumboVoiceNative.DestroyHandle;
+        _listAudioDevicesNative = _ => null;
+        _setInputDeviceNative = (_, _) => 0;
+        _setOutputDeviceNative = (_, _) => 0;
         _pollInterval = DefaultPollInterval;
         _fallback.StateChanged += OnFallbackStateChanged;
     }
@@ -85,11 +102,17 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         Func<int>? disconnectHandler = null,
         Func<bool, int>? setMutedHandler = null,
         Func<bool, int>? setDeafenedHandler = null,
-        Func<bool, int>? setTransmittingHandler = null)
+        Func<bool, int>? setTransmittingHandler = null,
+        Func<nint, string?>? listAudioDevicesNative = null,
+        Func<nint, string?, int>? setInputDeviceNative = null,
+        Func<nint, string?, int>? setOutputDeviceNative = null)
     {
         _connectNative = MumboVoiceNative.Connect;
         _disconnectNative = MumboVoiceNative.Disconnect;
         _destroyNative = MumboVoiceNative.DestroyHandle;
+        _listAudioDevicesNative = listAudioDevicesNative ?? (_ => null);
+        _setInputDeviceNative = setInputDeviceNative ?? ((_, _) => 0);
+        _setOutputDeviceNative = setOutputDeviceNative ?? ((_, _) => 0);
         _stateJsonProvider = stateJsonProvider ?? throw new ArgumentNullException(nameof(stateJsonProvider));
         TimeSpan resolvedInterval = pollInterval ?? DefaultPollInterval;
         if (resolvedInterval <= TimeSpan.Zero)
@@ -211,6 +234,38 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             lock (_sync)
             {
                 return _isTransmitting;
+            }
+        }
+    }
+
+    public string? SelectedInputDeviceId
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.SelectedInputDeviceId;
+            }
+
+            lock (_sync)
+            {
+                return _selectedInputDeviceId;
+            }
+        }
+    }
+
+    public string? SelectedOutputDeviceId
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.SelectedOutputDeviceId;
+            }
+
+            lock (_sync)
+            {
+                return _selectedOutputDeviceId;
             }
         }
     }
@@ -493,6 +548,166 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
 
         RaiseStateChanged();
         return Task.CompletedTask;
+    }
+
+    public AudioDeviceList ListAudioDevices()
+    {
+        if (_fallback is not null)
+        {
+            return _fallback.ListAudioDevices();
+        }
+
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return AudioDeviceList.Empty;
+            }
+
+            string? json = _listAudioDevicesNative(_handle);
+            if (!TryParseAudioDeviceList(json, out AudioDeviceList list))
+            {
+                return new AudioDeviceList(
+                    Inputs: [],
+                    Outputs: [],
+                    SelectedInputId: _selectedInputDeviceId,
+                    SelectedOutputId: _selectedOutputDeviceId);
+            }
+
+            _selectedInputDeviceId = list.SelectedInputId;
+            _selectedOutputDeviceId = list.SelectedOutputId;
+            return list;
+        }
+    }
+
+    public Task SetInputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            return _fallback.SetInputDeviceAsync(deviceId, cancellationToken);
+        }
+
+        string? normalized = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId.Trim();
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            int code = _setInputDeviceNative(_handle, normalized);
+            if (code != 0)
+            {
+                throw new InvalidOperationException($"mumbo_voice_set_input_device failed with code {code}.");
+            }
+
+            _selectedInputDeviceId = normalized;
+        }
+
+        RaiseStateChanged();
+        return Task.CompletedTask;
+    }
+
+    public Task SetOutputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            return _fallback.SetOutputDeviceAsync(deviceId, cancellationToken);
+        }
+
+        string? normalized = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId.Trim();
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            int code = _setOutputDeviceNative(_handle, normalized);
+            if (code != 0)
+            {
+                throw new InvalidOperationException($"mumbo_voice_set_output_device failed with code {code}.");
+            }
+
+            _selectedOutputDeviceId = normalized;
+        }
+
+        RaiseStateChanged();
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Parses a JSON payload produced by <c>mumbo_voice_list_audio_devices_json</c>
+    /// without throwing on malformed or partial input.
+    /// </summary>
+    internal static bool TryParseAudioDeviceList(string? json, out AudioDeviceList list)
+    {
+        list = AudioDeviceList.Empty;
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return false;
+        }
+
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(json);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        using (document)
+        {
+            JsonElement root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            IReadOnlyList<AudioDeviceInfo> inputs = ReadAudioDeviceArray(root, "inputs", "input");
+            IReadOnlyList<AudioDeviceInfo> outputs = ReadAudioDeviceArray(root, "outputs", "output");
+            string? selectedInput = ReadOptionalString(root, "selected_input_id");
+            string? selectedOutput = ReadOptionalString(root, "selected_output_id");
+            list = new AudioDeviceList(inputs, outputs, selectedInput, selectedOutput);
+            return true;
+        }
+    }
+
+    private static IReadOnlyList<AudioDeviceInfo> ReadAudioDeviceArray(
+        JsonElement root,
+        string propertyName,
+        string defaultKind)
+    {
+        if (!root.TryGetProperty(propertyName, out JsonElement array) || array.ValueKind != JsonValueKind.Array)
+        {
+            return [];
+        }
+
+        var devices = new List<AudioDeviceInfo>();
+        foreach (JsonElement item in array.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            string? id = ReadOptionalString(item, "id");
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                continue;
+            }
+
+            string? rawName = ReadOptionalString(item, "name");
+            string name = string.IsNullOrWhiteSpace(rawName) ? id : rawName;
+            string kind = ReadOptionalString(item, "kind") ?? defaultKind;
+            int index = item.TryGetProperty("index", out JsonElement idxEl) && idxEl.TryGetInt32(out int parsedIdx)
+                ? parsedIdx
+                : devices.Count;
+            bool isDefault = ReadOptionalBool(item, "is_default");
+            devices.Add(new AudioDeviceInfo(id, name, kind, index, isDefault));
+        }
+
+        return devices.AsReadOnly();
     }
 
     /// <summary>

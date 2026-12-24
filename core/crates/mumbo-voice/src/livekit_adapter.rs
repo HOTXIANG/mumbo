@@ -60,10 +60,11 @@ use tokio_stream::Stream;
 
 use crate::{
     aggregate_audio_qos_sample, channel_switch_rpc_error_code, compute_audio_qos_stats,
-    zeroize_bytes, zeroize_string, AudioPublishParams, AudioQoSStats, AudioRtpStatRecord,
-    AudioTransmitGate, ChannelSwitchAck, ChannelSwitchInbox, ChannelSwitchValidator, E2eeConfig,
-    E2eeKeyDerivation, E2eeKeyInputMode, E2eeKeyStatus, E2eeSessionController, ParticipantState,
-    ReconnectPolicy, RtcStatsSample, VadConfig, VoiceConnectionState, VoiceError, VoiceJoinParams,
+    normalize_audio_device_id, zeroize_bytes, zeroize_string, AudioDeviceInfo, AudioDeviceKind,
+    AudioDeviceList, AudioPublishParams, AudioQoSStats, AudioRtpStatRecord, AudioTransmitGate,
+    ChannelSwitchAck, ChannelSwitchInbox, ChannelSwitchValidator, E2eeConfig, E2eeKeyDerivation,
+    E2eeKeyInputMode, E2eeKeyStatus, E2eeSessionController, ParticipantState, ReconnectPolicy,
+    RtcStatsSample, VadConfig, VoiceConnectionState, VoiceError, VoiceJoinParams,
     VoiceMediaOptions, VoiceTransport, CHANNEL_SWITCH_RPC_METHOD, E2EE_MAX_KEY_RING_SIZE,
     MAX_OPUS_BITRATE_BPS, MIN_OPUS_BITRATE_BPS,
 };
@@ -437,6 +438,8 @@ struct SharedRoomState {
     participants: Vec<ParticipantState>,
     qos: Option<AudioQoSStats>,
     transmitting: bool,
+    selected_input_device_id: Option<String>,
+    selected_output_device_id: Option<String>,
     input_gate: AudioTransmitGate,
     e2ee: E2eeSessionController,
     channel_switch_validator: ChannelSwitchValidator,
@@ -454,6 +457,8 @@ impl SharedRoomState {
             participants: Vec::new(),
             qos: None,
             transmitting: false,
+            selected_input_device_id: None,
+            selected_output_device_id: None,
             input_gate: AudioTransmitGate::new(VadConfig::default()),
             e2ee: E2eeSessionController::new(),
             channel_switch_validator: ChannelSwitchValidator::default(),
@@ -1475,8 +1480,23 @@ impl LiveKitVoiceAdapter {
         if self.local_audio_pub.is_some() {
             return Ok(());
         }
-        let audio =
-            get_or_init_platform_audio(&self.platform_audio, &self.session_active, Some(options))?;
+        let (preferred_input, preferred_output) = self
+            .shared
+            .lock()
+            .map(|s| {
+                (
+                    s.selected_input_device_id.clone(),
+                    s.selected_output_device_id.clone(),
+                )
+            })
+            .unwrap_or((None, None));
+        let audio = get_or_init_platform_audio(
+            &self.platform_audio,
+            &self.session_active,
+            Some(options),
+            preferred_input.as_deref(),
+            preferred_output.as_deref(),
+        )?;
         let _ = audio.configure_audio_processing(AudioProcessingOptions {
             echo_cancellation: options.echo_cancellation,
             noise_suppression: options.noise_suppression,
@@ -1658,10 +1678,77 @@ fn take_and_stop_platform_audio(slot: &Arc<Mutex<Option<PlatformAudio>>>) {
     }
 }
 
+fn enumerate_platform_audio_devices(
+    audio: &PlatformAudio,
+    selected_input_id: Option<String>,
+    selected_output_id: Option<String>,
+) -> AudioDeviceList {
+    let inputs = audio
+        .recording_devices()
+        .map(|d| {
+            let name = if d.name.trim().is_empty() {
+                format!("Input {}", d.index + 1)
+            } else {
+                d.name
+            };
+            AudioDeviceInfo {
+                id: d.id.as_str().to_string(),
+                name,
+                kind: AudioDeviceKind::Input,
+                index: d.index,
+                is_default: d.index == 0,
+            }
+        })
+        .collect();
+    let outputs = audio
+        .playout_devices()
+        .map(|d| {
+            let name = if d.name.trim().is_empty() {
+                format!("Output {}", d.index + 1)
+            } else {
+                d.name
+            };
+            AudioDeviceInfo {
+                id: d.id.as_str().to_string(),
+                name,
+                kind: AudioDeviceKind::Output,
+                index: d.index,
+                is_default: d.index == 0,
+            }
+        })
+        .collect();
+
+    AudioDeviceList {
+        inputs,
+        outputs,
+        selected_input_id,
+        selected_output_id,
+    }
+}
+
+fn apply_preferred_devices(
+    audio: &PlatformAudio,
+    preferred_input: Option<&str>,
+    preferred_output: Option<&str>,
+) {
+    if let Some(id) = preferred_input {
+        if let Some(device) = audio.recording_devices().find(|d| d.id.as_str() == id) {
+            let _ = audio.set_recording_device(&device.id);
+        }
+    }
+    if let Some(id) = preferred_output {
+        if let Some(device) = audio.playout_devices().find(|d| d.id.as_str() == id) {
+            let _ = audio.set_playout_device(&device.id);
+        }
+    }
+}
+
 fn get_or_init_platform_audio(
     slot: &Arc<Mutex<Option<PlatformAudio>>>,
     session_active: &AtomicBool,
     options: Option<&VoiceMediaOptions>,
+    preferred_input: Option<&str>,
+    preferred_output: Option<&str>,
 ) -> Result<PlatformAudio, VoiceError> {
     if !session_active.load(Ordering::Acquire) {
         return Err(VoiceError::NotConnected);
@@ -1680,6 +1767,7 @@ fn get_or_init_platform_audio(
             prefer_hardware_processing: false,
         });
     }
+    apply_preferred_devices(&created, preferred_input, preferred_output);
 
     let stored = match slot.lock() {
         Ok(mut guard) => {
@@ -1719,9 +1807,24 @@ fn subscribe_livekit_audio_track(
 
     // Lazily acquire PlatformAudio so WebRTC's AdmProxy switches from synthetic
     // mode to real OS speaker playout without enabling microphone recording.
-    let options = shared.lock().ok().map(|s| s.options.clone());
-    if let Err(_err) = get_or_init_platform_audio(platform_audio, session_active, options.as_ref())
-    {
+    let (options, preferred_input, preferred_output) = shared
+        .lock()
+        .ok()
+        .map(|s| {
+            (
+                Some(s.options.clone()),
+                s.selected_input_device_id.clone(),
+                s.selected_output_device_id.clone(),
+            )
+        })
+        .unwrap_or((None, None, None));
+    if let Err(_err) = get_or_init_platform_audio(
+        platform_audio,
+        session_active,
+        options.as_ref(),
+        preferred_input.as_deref(),
+        preferred_output.as_deref(),
+    ) {
         // Headless environments without audio hardware still keep track
         // subscription lifecycle and deafen gating intact.
     }
@@ -2010,6 +2113,127 @@ impl VoiceTransport for LiveKitVoiceAdapter {
     fn fast_switch_channel(&mut self, params: VoiceJoinParams) -> Result<(), VoiceError> {
         let handle = self.ensure_runtime_handle()?;
         handle.block_on(self.fast_switch_channel_async(params))
+    }
+
+    fn list_audio_devices(&self) -> AudioDeviceList {
+        let (selected_input, selected_output) = self
+            .shared
+            .lock()
+            .map(|s| {
+                (
+                    s.selected_input_device_id.clone(),
+                    s.selected_output_device_id.clone(),
+                )
+            })
+            .unwrap_or((None, None));
+
+        if let Some(audio) = clone_platform_audio(&self.platform_audio) {
+            return enumerate_platform_audio_devices(&audio, selected_input, selected_output);
+        }
+
+        // Acquire a temporary PlatformAudio handle for pre-call enumeration and
+        // drop it immediately so the cold-start invariant remains intact.
+        match PlatformAudio::new() {
+            Ok(temp_audio) => {
+                enumerate_platform_audio_devices(&temp_audio, selected_input, selected_output)
+            }
+            Err(_) => AudioDeviceList {
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                selected_input_id: selected_input,
+                selected_output_id: selected_output,
+            },
+        }
+    }
+
+    fn set_input_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        let normalized = normalize_audio_device_id(device_id);
+        let active_audio = clone_platform_audio(&self.platform_audio);
+        let temp_audio = if active_audio.is_none() && normalized.is_some() {
+            Some(PlatformAudio::new().map_err(|e| {
+                VoiceError::Transport(format!("input device unavailable (no audio backend): {e}"))
+            })?)
+        } else {
+            None
+        };
+        let audio_ref = active_audio.as_ref().or(temp_audio.as_ref());
+
+        match normalized.as_deref() {
+            Some(id) => {
+                let audio = audio_ref.ok_or_else(|| {
+                    VoiceError::Transport(format!("input device not found: {id}"))
+                })?;
+                let device = audio
+                    .recording_devices()
+                    .find(|d| d.id.as_str() == id)
+                    .ok_or_else(|| {
+                        VoiceError::Transport(format!("input device not found: {id}"))
+                    })?;
+                if active_audio.is_some() {
+                    audio.switch_recording_device(&device.id).map_err(|e| {
+                        VoiceError::Transport(format!("switch_recording_device failed: {e}"))
+                    })?;
+                }
+            }
+            None => {
+                if let Some(audio) = active_audio.as_ref() {
+                    if let Some(default_dev) = audio.recording_devices().next() {
+                        let _ = audio.switch_recording_device(&default_dev.id);
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.selected_input_device_id = normalized;
+        }
+        Ok(())
+    }
+
+    fn set_output_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        let normalized = normalize_audio_device_id(device_id);
+        let active_audio = clone_platform_audio(&self.platform_audio);
+        let temp_audio = if active_audio.is_none() && normalized.is_some() {
+            Some(PlatformAudio::new().map_err(|e| {
+                VoiceError::Transport(format!("output device unavailable (no audio backend): {e}"))
+            })?)
+        } else {
+            None
+        };
+        let audio_ref = active_audio.as_ref().or(temp_audio.as_ref());
+
+        match normalized.as_deref() {
+            Some(id) => {
+                let audio = audio_ref.ok_or_else(|| {
+                    VoiceError::Transport(format!("output device not found: {id}"))
+                })?;
+                // `livekit::PlatformAudio::switch_playout_device` does not check
+                // existence on desktop, so verify explicitly before switching.
+                let device = audio
+                    .playout_devices()
+                    .find(|d| d.id.as_str() == id)
+                    .ok_or_else(|| {
+                        VoiceError::Transport(format!("output device not found: {id}"))
+                    })?;
+                if active_audio.is_some() {
+                    audio.switch_playout_device(&device.id).map_err(|e| {
+                        VoiceError::Transport(format!("switch_playout_device failed: {e}"))
+                    })?;
+                }
+            }
+            None => {
+                if let Some(audio) = active_audio.as_ref() {
+                    if let Some(default_dev) = audio.playout_devices().next() {
+                        let _ = audio.switch_playout_device(&default_dev.id);
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.selected_output_device_id = normalized;
+        }
+        Ok(())
     }
 }
 

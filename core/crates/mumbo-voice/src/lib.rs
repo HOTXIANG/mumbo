@@ -1477,6 +1477,44 @@ pub struct AudioQoSStats {
     pub frames_lost: u64,
 }
 
+/// Direction of an audio device (`input` for microphone, `output` for speaker/headset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioDeviceKind {
+    Input,
+    Output,
+}
+
+/// Descriptor for an available audio input or output device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: AudioDeviceKind,
+    pub index: usize,
+    pub is_default: bool,
+}
+
+/// Snapshot of enumerated audio input/output devices and active selections.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDeviceList {
+    pub inputs: Vec<AudioDeviceInfo>,
+    pub outputs: Vec<AudioDeviceInfo>,
+    #[serde(default)]
+    pub selected_input_id: Option<String>,
+    #[serde(default)]
+    pub selected_output_id: Option<String>,
+}
+
+/// Normalizes an optional device ID: trims whitespace and treats `None` or empty
+/// strings as the OS default device (`None`).
+pub(crate) fn normalize_audio_device_id(device_id: Option<&str>) -> Option<String> {
+    device_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 /// Capped exponential backoff policy with symmetric jitter for reconnection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReconnectPolicy {
@@ -1576,6 +1614,30 @@ pub trait VoiceTransport: Send + Sync {
 
     /// Performs a fast channel switch using newly issued join parameters.
     fn fast_switch_channel(&mut self, params: VoiceJoinParams) -> Result<(), VoiceError>;
+
+    /// Enumerates available audio input and output devices along with the
+    /// currently selected device IDs.
+    fn list_audio_devices(&self) -> AudioDeviceList {
+        AudioDeviceList::default()
+    }
+
+    /// Selects the preferred audio input (microphone) device by ID.
+    /// Passing `None` or an empty string resets to the system default device.
+    fn set_input_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        let _ = device_id;
+        Err(VoiceError::Unsupported(
+            "audio input device selection is not supported by this transport".to_string(),
+        ))
+    }
+
+    /// Selects the preferred audio output (speaker/headset) device by ID.
+    /// Passing `None` or an empty string resets to the system default device.
+    fn set_output_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        let _ = device_id;
+        Err(VoiceError::Unsupported(
+            "audio output device selection is not supported by this transport".to_string(),
+        ))
+    }
 }
 
 /// Offline in-memory [`VoiceTransport`] implementation for desktop development
@@ -1587,6 +1649,10 @@ pub struct MockVoiceTransport {
     options: VoiceMediaOptions,
     participants: Vec<ParticipantState>,
     qos: Option<AudioQoSStats>,
+    available_inputs: Vec<AudioDeviceInfo>,
+    available_outputs: Vec<AudioDeviceInfo>,
+    selected_input_id: Option<String>,
+    selected_output_id: Option<String>,
     reconnect_policy: ReconnectPolicy,
 }
 
@@ -1597,7 +1663,8 @@ impl Default for MockVoiceTransport {
 }
 
 impl MockVoiceTransport {
-    /// Creates a disconnected mock transport with default media and reconnect settings.
+    /// Creates a disconnected mock transport with default media, mock audio
+    /// devices, and reconnect settings.
     pub fn new() -> Self {
         Self {
             state: VoiceConnectionState::Disconnected,
@@ -1605,8 +1672,34 @@ impl MockVoiceTransport {
             options: VoiceMediaOptions::default(),
             participants: Vec::new(),
             qos: None,
+            available_inputs: vec![AudioDeviceInfo {
+                id: "mock-input-default".to_string(),
+                name: "Default Microphone".to_string(),
+                kind: AudioDeviceKind::Input,
+                index: 0,
+                is_default: true,
+            }],
+            available_outputs: vec![AudioDeviceInfo {
+                id: "mock-output-default".to_string(),
+                name: "Default Speakers".to_string(),
+                kind: AudioDeviceKind::Output,
+                index: 0,
+                is_default: true,
+            }],
+            selected_input_id: None,
+            selected_output_id: None,
             reconnect_policy: ReconnectPolicy::default(),
         }
+    }
+
+    /// Replaces the simulated audio input and output device lists.
+    pub fn set_available_audio_devices(
+        &mut self,
+        inputs: Vec<AudioDeviceInfo>,
+        outputs: Vec<AudioDeviceInfo>,
+    ) {
+        self.available_inputs = inputs;
+        self.available_outputs = outputs;
     }
 
     /// Creates a disconnected mock transport configured with a custom [`ReconnectPolicy`].
@@ -1788,6 +1881,41 @@ impl VoiceTransport for MockVoiceTransport {
         self.participants = vec![local];
         Ok(())
     }
+
+    fn list_audio_devices(&self) -> AudioDeviceList {
+        AudioDeviceList {
+            inputs: self.available_inputs.clone(),
+            outputs: self.available_outputs.clone(),
+            selected_input_id: self.selected_input_id.clone(),
+            selected_output_id: self.selected_output_id.clone(),
+        }
+    }
+
+    fn set_input_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        let normalized = normalize_audio_device_id(device_id);
+        if let Some(ref id) = normalized {
+            if !self.available_inputs.iter().any(|d| d.id == *id) {
+                return Err(VoiceError::Transport(format!(
+                    "input device not found: {id}"
+                )));
+            }
+        }
+        self.selected_input_id = normalized;
+        Ok(())
+    }
+
+    fn set_output_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
+        let normalized = normalize_audio_device_id(device_id);
+        if let Some(ref id) = normalized {
+            if !self.available_outputs.iter().any(|d| d.id == *id) {
+                return Err(VoiceError::Transport(format!(
+                    "output device not found: {id}"
+                )));
+            }
+        }
+        self.selected_output_id = normalized;
+        Ok(())
+    }
 }
 
 pub mod ffi;
@@ -1852,6 +1980,90 @@ mod tests {
             policy.delay_for_attempt(0, 5.0),
             Some(Duration::from_millis(600))
         );
+    }
+
+    #[test]
+    fn mock_transport_audio_device_enumeration_and_switching() {
+        let mut transport = MockVoiceTransport::new();
+        let initial = transport.list_audio_devices();
+        assert_eq!(initial.inputs.len(), 1);
+        assert_eq!(initial.outputs.len(), 1);
+        assert_eq!(initial.inputs[0].kind, AudioDeviceKind::Input);
+        assert_eq!(initial.outputs[0].kind, AudioDeviceKind::Output);
+        assert!(initial.selected_input_id.is_none());
+        assert!(initial.selected_output_id.is_none());
+
+        transport.set_available_audio_devices(
+            vec![
+                AudioDeviceInfo {
+                    id: "mic-1".to_string(),
+                    name: "Built-in Mic".to_string(),
+                    kind: AudioDeviceKind::Input,
+                    index: 0,
+                    is_default: true,
+                },
+                AudioDeviceInfo {
+                    id: "mic-2".to_string(),
+                    name: "USB Mic".to_string(),
+                    kind: AudioDeviceKind::Input,
+                    index: 1,
+                    is_default: false,
+                },
+            ],
+            vec![
+                AudioDeviceInfo {
+                    id: "spk-1".to_string(),
+                    name: "Speakers".to_string(),
+                    kind: AudioDeviceKind::Output,
+                    index: 0,
+                    is_default: true,
+                },
+                AudioDeviceInfo {
+                    id: "spk-2".to_string(),
+                    name: "Headset".to_string(),
+                    kind: AudioDeviceKind::Output,
+                    index: 1,
+                    is_default: false,
+                },
+            ],
+        );
+
+        // Select valid devices before connecting.
+        assert!(transport.set_input_device(Some("mic-2")).is_ok());
+        assert!(transport.set_output_device(Some("spk-2")).is_ok());
+        let selected = transport.list_audio_devices();
+        assert_eq!(selected.selected_input_id.as_deref(), Some("mic-2"));
+        assert_eq!(selected.selected_output_id.as_deref(), Some("spk-2"));
+
+        // Reject unknown devices without clobbering active selection.
+        assert!(transport.set_input_device(Some("missing-mic")).is_err());
+        assert!(transport.set_output_device(Some("missing-spk")).is_err());
+        let unchanged = transport.list_audio_devices();
+        assert_eq!(unchanged.selected_input_id.as_deref(), Some("mic-2"));
+        assert_eq!(unchanged.selected_output_id.as_deref(), Some("spk-2"));
+
+        // Live switching while connected persists across disconnect.
+        transport
+            .connect(sample_join("gen", "room-gen"), VoiceMediaOptions::default())
+            .expect("connect");
+        assert!(transport.set_input_device(Some("mic-1")).is_ok());
+        assert!(transport.set_output_device(Some("  ")).is_ok());
+        let live = transport.list_audio_devices();
+        assert_eq!(live.selected_input_id.as_deref(), Some("mic-1"));
+        assert!(live.selected_output_id.is_none());
+
+        assert!(transport.set_input_device(None).is_ok());
+        transport.disconnect().expect("disconnect");
+        assert!(transport.list_audio_devices().selected_input_id.is_none());
+
+        // Serialization roundtrip matches expected JSON schema.
+        let json = serde_json::to_value(&live).expect("serialize");
+        assert!(json["inputs"].is_array());
+        assert!(json["outputs"].is_array());
+        assert_eq!(json["inputs"][0]["kind"], "input");
+        assert_eq!(json["outputs"][0]["kind"], "output");
+        assert_eq!(json["selected_input_id"], "mic-1");
+        assert!(json["selected_output_id"].is_null());
     }
 
     #[test]

@@ -330,6 +330,17 @@ public sealed class MumboCoreTests
                 ? NativeVoiceTransport.NativeBackendName
                 : NativeVoiceTransport.FallbackBackendName,
             transport.BackendName);
+        AudioDeviceList initialDevices = transport.ListAudioDevices();
+        Assert.NotEmpty(initialDevices.Inputs);
+        Assert.NotEmpty(initialDevices.Outputs);
+        await transport.SetInputDeviceAsync(initialDevices.Inputs[0].Id);
+        await transport.SetOutputDeviceAsync(initialDevices.Outputs[0].Id);
+        Assert.Equal(initialDevices.Inputs[0].Id, transport.SelectedInputDeviceId);
+        Assert.Equal(initialDevices.Outputs[0].Id, transport.SelectedOutputDeviceId);
+        await transport.SetInputDeviceAsync(null);
+        await transport.SetOutputDeviceAsync(null);
+        Assert.Null(transport.SelectedInputDeviceId);
+        Assert.Null(transport.SelectedOutputDeviceId);
         Assert.Equal(VoiceConnectionState.Disconnected, transport.ConnectionState);
         Assert.Null(transport.ActiveChannelId);
         Assert.Null(transport.ActiveRoomName);
@@ -1921,6 +1932,219 @@ public sealed class MumboCoreTests
         Assert.Empty(session.Channels);
     }
 
+    [Fact]
+    public async Task NativeVoiceTransport_AudioDevices_UsesInjectedDelegatesAndNeverTouchesRealNativeOnFakeHandle()
+    {
+        nint fakeHandle = new(99999);
+        string? activeInput = null;
+        string? activeOutput = null;
+        int listCalls = 0;
+        int setInputCalls = 0;
+        int setOutputCalls = 0;
+        bool failSwitch = false;
+
+        using var transport = new NativeVoiceTransport(
+            fakeHandle,
+            connectNative: (_, _) => 0,
+            disconnectNative: _ => 0,
+            destroyNative: _ => { },
+            listAudioDevicesNative: handle =>
+            {
+                Assert.Equal(fakeHandle, handle);
+                listCalls++;
+                return JsonSerializer.Serialize(new
+                {
+                    inputs = new[]
+                    {
+                        new { id = "mic-1", name = "Built-in Mic", kind = "input", index = 0, is_default = true },
+                        new { id = "mic-2", name = "USB Mic", kind = "input", index = 1, is_default = false },
+                    },
+                    outputs = new[]
+                    {
+                        new { id = "spk-1", name = "Speakers", kind = "output", index = 0, is_default = true },
+                    },
+                    selected_input_id = activeInput,
+                    selected_output_id = activeOutput,
+                });
+            },
+            setInputDeviceNative: (handle, id) =>
+            {
+                Assert.Equal(fakeHandle, handle);
+                setInputCalls++;
+                if (failSwitch)
+                {
+                    return -4;
+                }
+
+                activeInput = id;
+                return 0;
+            },
+            setOutputDeviceNative: (handle, id) =>
+            {
+                Assert.Equal(fakeHandle, handle);
+                setOutputCalls++;
+                if (failSwitch)
+                {
+                    return -4;
+                }
+
+                activeOutput = id;
+                return 0;
+            });
+
+        // Default fake-handle constructor without device delegates must also stay completely safe.
+        using var defaultFake = new NativeVoiceTransport(
+            fakeHandle,
+            connectNative: (_, _) => 0,
+            disconnectNative: _ => 0,
+            destroyNative: _ => { });
+        AudioDeviceList emptyList = defaultFake.ListAudioDevices();
+        Assert.Empty(emptyList.Inputs);
+        Assert.Empty(emptyList.Outputs);
+        await defaultFake.SetInputDeviceAsync("any-id");
+        await defaultFake.SetOutputDeviceAsync("any-id");
+        Assert.Equal("any-id", defaultFake.SelectedInputDeviceId);
+        Assert.Equal("any-id", defaultFake.SelectedOutputDeviceId);
+
+        // Injected delegate roundtrip.
+        AudioDeviceList devices = transport.ListAudioDevices();
+        Assert.Equal(1, listCalls);
+        Assert.Equal(2, devices.Inputs.Count);
+        Assert.Single(devices.Outputs);
+        Assert.Equal("mic-2", devices.Inputs[1].Id);
+
+        await transport.SetInputDeviceAsync("  mic-2  ");
+        await transport.SetOutputDeviceAsync("spk-1");
+        Assert.Equal(1, setInputCalls);
+        Assert.Equal(1, setOutputCalls);
+        Assert.Equal("mic-2", transport.SelectedInputDeviceId);
+        Assert.Equal("spk-1", transport.SelectedOutputDeviceId);
+
+        // Failure propagates cleanly without mutating tracked selection.
+        failSwitch = true;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => transport.SetInputDeviceAsync("mic-1"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => transport.SetOutputDeviceAsync(null));
+        Assert.Equal("mic-2", transport.SelectedInputDeviceId);
+        Assert.Equal("spk-1", transport.SelectedOutputDeviceId);
+
+        // Resetting to system default passes null.
+        failSwitch = false;
+        await transport.SetInputDeviceAsync("   ");
+        await transport.SetOutputDeviceAsync(null);
+        Assert.Null(transport.SelectedInputDeviceId);
+        Assert.Null(transport.SelectedOutputDeviceId);
+        Assert.Null(activeInput);
+        Assert.Null(activeOutput);
+    }
+
+    [Fact]
+    public void NativeVoiceTransport_TryParseAudioDeviceList_HandlesMalformedAndPartialJson()
+    {
+        Assert.False(NativeVoiceTransport.TryParseAudioDeviceList(null, out _));
+        Assert.False(NativeVoiceTransport.TryParseAudioDeviceList("", out _));
+        Assert.False(NativeVoiceTransport.TryParseAudioDeviceList("{bad", out _));
+        Assert.False(NativeVoiceTransport.TryParseAudioDeviceList("[]", out _));
+
+        const string partial = """
+        {
+          "inputs": [
+            { "id": "mic-1", "name": "", "kind": "input", "index": 0, "is_default": true },
+            { "name": "Missing Id" },
+            "not-an-object"
+          ],
+          "outputs": null,
+          "selected_input_id": "mic-1"
+        }
+        """;
+        Assert.True(NativeVoiceTransport.TryParseAudioDeviceList(partial, out AudioDeviceList parsed));
+        Assert.Single(parsed.Inputs);
+        Assert.Equal("mic-1", parsed.Inputs[0].Id);
+        Assert.Equal("mic-1", parsed.Inputs[0].Name);
+        Assert.True(parsed.Inputs[0].IsDefault);
+        Assert.Empty(parsed.Outputs);
+        Assert.Equal("mic-1", parsed.SelectedInputId);
+        Assert.Null(parsed.SelectedOutputId);
+    }
+
+    [Fact]
+    public async Task SessionStore_AudioDevicePersistenceLiveSwitchAndMissingFallback()
+    {
+        var transport = new MockVoiceTransport();
+        transport.SetAvailableAudioDevices(
+            inputs:
+            [
+                new AudioDeviceInfo("mic-1", "Built-in Mic", "input", 0, IsDefault: true),
+                new AudioDeviceInfo("mic-2", "USB Headset Mic", "input", 1, IsDefault: false),
+            ],
+            outputs:
+            [
+                new AudioDeviceInfo("spk-1", "Speakers", "output", 0, IsDefault: true),
+                new AudioDeviceInfo("spk-2", "USB Headset", "output", 1, IsDefault: false),
+            ]);
+
+        var prefStore = new InMemoryAudioDevicePreferenceStore();
+        using var session = new MumboSessionStore(
+            transport,
+            new InMemoryBookmarkStore(),
+            audioDevicePreferenceStore: prefStore);
+
+        session.RefreshAudioDevices();
+        Assert.Equal(2, session.InputDevices.Count);
+        Assert.Equal(2, session.OutputDevices.Count);
+
+        // Connect and switch live during an active voice call.
+        await transport.ConnectAsync(new JoinTokenResponse(
+            Url: "ws://127.0.0.1:7880",
+            Token: "jwt",
+            ChannelId: "general",
+            RoomName: "mumbo-general",
+            Identity: "alice",
+            DisplayName: "Alice",
+            ExpiresAt: "2026-12-25T00:00:00Z"));
+        await session.SetInputDeviceAsync("mic-2");
+        await session.SetOutputDeviceAsync("spk-2");
+        Assert.Equal("mic-2", session.SelectedInputDeviceId);
+        Assert.Equal("spk-2", session.SelectedOutputDeviceId);
+        Assert.Equal("mic-2", transport.SelectedInputDeviceId);
+        Assert.Equal("spk-2", transport.SelectedOutputDeviceId);
+        Assert.Equal("mic-2", prefStore.Saved?.InputDeviceId);
+        Assert.Equal("spk-2", prefStore.Saved?.OutputDeviceId);
+
+        // Restore with missing saved devices falls back to system default with a warning toast.
+        var unpluggedTransport = new MockVoiceTransport();
+        unpluggedTransport.SetAvailableAudioDevices(
+            inputs: [new AudioDeviceInfo("mic-1", "Built-in Mic", "input", 0, IsDefault: true)],
+            outputs: [new AudioDeviceInfo("spk-1", "Speakers", "output", 0, IsDefault: true)]);
+        using var restoredSession = new MumboSessionStore(
+            unpluggedTransport,
+            new InMemoryBookmarkStore(),
+            audioDevicePreferenceStore: prefStore);
+
+        await restoredSession.RestoreAudioDevicePreferencesAsync();
+        Assert.Null(restoredSession.SelectedInputDeviceId);
+        Assert.Null(restoredSession.SelectedOutputDeviceId);
+        Assert.Null(unpluggedTransport.SelectedInputDeviceId);
+        Assert.Null(unpluggedTransport.SelectedOutputDeviceId);
+        Assert.NotNull(restoredSession.LatestToast);
+        Assert.Equal(ToastSeverity.Warning, restoredSession.LatestToast!.Severity);
+        Assert.Contains("mic-2", restoredSession.LatestToast.Message);
+        Assert.Contains("spk-2", restoredSession.LatestToast.Message);
+
+        // Selecting a valid device when present persists and clears warning on next restore.
+        await restoredSession.SetInputDeviceAsync("mic-1");
+        await restoredSession.SetOutputDeviceAsync("spk-1");
+        restoredSession.DismissToast();
+        await restoredSession.RestoreAudioDevicePreferencesAsync();
+        Assert.Equal("mic-1", restoredSession.SelectedInputDeviceId);
+        Assert.Equal("spk-1", restoredSession.SelectedOutputDeviceId);
+        Assert.Null(restoredSession.LatestToast);
+
+        // Attempting to switch to a missing device falls back to default with warning toast.
+        await restoredSession.SetInputDeviceAsync("ghost-mic");
+        Assert.Null(restoredSession.SelectedInputDeviceId);
+        Assert.Equal(ToastSeverity.Warning, restoredSession.LatestToast?.Severity);
+    }
+
     private static HttpResponseMessage JsonResponse<T>(HttpStatusCode statusCode, T payload) =>
         new(statusCode)
         {
@@ -1943,5 +2167,14 @@ public sealed class MumboCoreTests
         public IReadOnlyList<ServerBookmark> Load() => _items.AsReadOnly();
 
         public void Save(IReadOnlyList<ServerBookmark> bookmarks) => _items = [.. bookmarks];
+    }
+
+    private sealed class InMemoryAudioDevicePreferenceStore : IAudioDevicePreferenceStore
+    {
+        public AudioDevicePreferences? Saved { get; private set; }
+
+        public AudioDevicePreferences Load() => Saved ?? new AudioDevicePreferences();
+
+        public void Save(AudioDevicePreferences preferences) => Saved = preferences;
     }
 }
