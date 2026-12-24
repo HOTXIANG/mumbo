@@ -1,0 +1,297 @@
+package com.mumbo.feature.channels.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+
+/**
+ * Design tokens faithfully replicated from `docs/ui-reference/neomumble/design-tokens.md`
+ * (Apple NeoMumble SwiftUI benchmark, iOS 17+ / macOS 14+, Light & Dark).
+ */
+@Immutable
+data class NeoMumblePalette(
+    val isDark: Boolean,
+    val background: Color,
+    val secondaryBackground: Color,
+    val glassSurface: Color,
+    val glassElevated: Color,
+    val glassBorder: Color,
+    val glassShadow: Color,
+    val glassShadowElevation: Dp,
+    val clearGlassSurface: Color,
+    val clearGlassBorder: Color,
+    val labelPrimary: Color,
+    val labelSecondary: Color,
+    val labelTertiary: Color,
+    val accentBlue: Color,
+    val accentPurple: Color,
+    val activeGreen: Color,
+    val activeGreenGlow: Color,
+    val warningOrange: Color,
+    val warningYellow: Color,
+    val dangerRed: Color,
+    val redGlassCapsule: Color,
+    val activeChannelTint: Color,
+    val activeChannelBorder: Color,
+    val userRowTint: Color,
+    val userRowBorder: Color,
+    val normalRowTint: Color,
+    val countBadgeBackground: Color,
+    val countBadgeContent: Color,
+    val orangeBadgeBackground: Color,
+    val chatBubbleOutgoing: Color,
+    val chatBubbleIncoming: Color,
+    val systemGray2: Color,
+    val systemGray3: Color,
+    val systemGray4: Color,
+    val systemGray5: Color,
+    val vadRed: Color,
+    val vadYellow: Color,
+    val vadGreen: Color,
+    val logoGlowPrimary: Color,
+    val logoGlowInner: Color,
+    val logoOuterShadow: Color,
+    val pttStandby: Color,
+    val pttActive: Color,
+)
+
+/**
+ * Responsive layout metrics aligned with `docs/ui-reference/neomumble/design-tokens.md` §§4–5.
+ */
+@Immutable
+data class NeoMumbleMetrics(
+    val isWideLayout: Boolean,
+    val paneHorizontalPadding: Dp,
+    val rowSpacing: Dp,
+    val rowPaddingVertical: Dp,
+    val rowPaddingHorizontal: Dp,
+    val rowCornerRadius: Dp,
+    val rowMinHeight: Dp,
+    val indentUnit: Dp,
+    val favouriteRowCornerRadius: Dp,
+    val favouriteRowPaddingH: Dp,
+    val favouriteRowPaddingV: Dp,
+    val favouriteRowSpacing: Dp,
+    val toastMaxWidth: Dp,
+)
+
+object NeoMumbleTokens {
+    // Responsive breakpoints (`design-tokens.md` §5)
+    const val WELCOME_SIDE_BY_SIDE_WIDTH_DP = 600
+    const val SPLIT_DEACTIVATE_WIDTH_DP = 602
+    const val SPLIT_ACTIVATE_WIDTH_DP = 626
+
+    // Fixed radii & sizes (`design-tokens.md` §§1, 3, 4)
+    val WelcomeCardCornerRadius: Dp = 27.dp
+    val ToastCornerRadius: Dp = 24.dp
+    val VadSplashCornerRadius: Dp = 32.dp
+    val VadMeterHeight: Dp = 24.dp
+    val VadMeterCornerRadius: Dp = 4.dp
+    val PttButtonSize: Dp = 80.dp
+    val PttPressedScale: Float = 1.1f
+    val CountBadgeMinHeight: Dp = 20.dp
+    val MinTouchTarget: Dp = 44.dp
+
+    // Latency thresholds (`design-tokens.md` §3.2)
+    const val PING_GOOD_MAX_MS = 125.0
+    const val PING_FAIR_MAX_MS = 250.0
+
+    // VAD meter & audio sliders (`design-tokens.md` §§3.3, 5)
+    const val VAD_MIN_THRESHOLD_GAP = 0.05f
+    const val VAD_MAX_SILENCE_HOLD_MS = 300
+    const val USER_VOLUME_MIN = 0f
+    const val USER_VOLUME_MAX = 3f
+    const val USER_VOLUME_DEFAULT = 1f
+    const val USER_VOLUME_SNAP_TOLERANCE = 0.025f
+
+    val DarkPalette = NeoMumblePalette(
+        isDark = true,
+        background = Color(0xFF000000),
+        secondaryBackground = Color(0xFF1C1C1E),
+        glassSurface = Color(0xFF1C1C1E).copy(alpha = 0.88f),
+        glassElevated = Color(0xFF2C2C2E).copy(alpha = 0.92f),
+        glassBorder = Color.White.copy(alpha = 0.14f),
+        glassShadow = Color.Transparent,
+        glassShadowElevation = 0.dp,
+        clearGlassSurface = Color(0xFF161618).copy(alpha = 0.92f),
+        clearGlassBorder = Color.White.copy(alpha = 0.10f),
+        labelPrimary = Color(0xFFFFFFFF),
+        labelSecondary = Color(0xFFAEAEB2),
+        labelTertiary = Color(0xFF6E6E73),
+        accentBlue = Color(0xFF0A84FF),
+        accentPurple = Color(0xFF7D7AFF),
+        activeGreen = Color(0xFF30D158),
+        activeGreenGlow = Color(0xFF30D158).copy(alpha = 0.35f),
+        warningOrange = Color(0xFFFF9F0A),
+        warningYellow = Color(0xFFFFD60A),
+        dangerRed = Color(0xFFFF453A),
+        redGlassCapsule = Color(0xFFFF453A).copy(alpha = 0.24f),
+        activeChannelTint = Color(0xFF0A84FF).copy(alpha = 0.30f),
+        activeChannelBorder = Color(0xFF64D2FF).copy(alpha = 0.32f),
+        userRowTint = Color(0xFF5E5CE6).copy(alpha = 0.42f),
+        userRowBorder = Color(0xFFBF5AF2).copy(alpha = 0.32f),
+        normalRowTint = Color(0xFF1C1C1E).copy(alpha = 0.92f),
+        countBadgeBackground = Color.White.copy(alpha = 0.14f),
+        countBadgeContent = Color(0xFFE5E5EA),
+        orangeBadgeBackground = Color(0xFFFF9F0A).copy(alpha = 0.22f),
+        chatBubbleOutgoing = Color(0xFF0A84FF),
+        chatBubbleIncoming = Color(0xFF2C2C2E),
+        systemGray2 = Color(0xFF8E8E93).copy(alpha = 0.65f),
+        systemGray3 = Color(0xFF8E8E93).copy(alpha = 0.50f),
+        systemGray4 = Color(0xFF8E8E93).copy(alpha = 0.35f),
+        systemGray5 = Color(0xFF8E8E93).copy(alpha = 0.20f),
+        vadRed = Color(0xFFFF453A),
+        vadYellow = Color(0xFFFFD60A),
+        vadGreen = Color(0xFF30D158),
+        logoGlowPrimary = Color.White.copy(alpha = 0.18f),
+        logoGlowInner = Color.White.copy(alpha = 0.30f),
+        logoOuterShadow = Color.Black.copy(alpha = 0.22f),
+        pttStandby = Color(0xFF0A84FF),
+        pttActive = Color(0xFFFF453A),
+    )
+
+    val LightPalette = NeoMumblePalette(
+        isDark = false,
+        background = Color(0xFFF2F2F7),
+        secondaryBackground = Color(0xFFFFFFFF),
+        glassSurface = Color.White.copy(alpha = 0.90f),
+        glassElevated = Color.White.copy(alpha = 0.96f),
+        glassBorder = Color.Black.copy(alpha = 0.08f),
+        glassShadow = Color.Black.copy(alpha = 0.10f),
+        glassShadowElevation = 4.dp,
+        clearGlassSurface = Color.White.copy(alpha = 0.88f),
+        clearGlassBorder = Color.Black.copy(alpha = 0.06f),
+        labelPrimary = Color(0xFF000000),
+        labelSecondary = Color(0xFF6C6C70),
+        labelTertiary = Color(0xFF8E8E93),
+        accentBlue = Color(0xFF007AFF),
+        accentPurple = Color(0xFF5856D6),
+        activeGreen = Color(0xFF28CD41),
+        activeGreenGlow = Color(0xFF34C759).copy(alpha = 0.35f),
+        warningOrange = Color(0xFFFF9500),
+        warningYellow = Color(0xFFFFCC00),
+        dangerRed = Color(0xFFFF3B30),
+        redGlassCapsule = Color(0xFFFF3B30).copy(alpha = 0.16f),
+        activeChannelTint = Color(0xFF007AFF).copy(alpha = 0.22f),
+        activeChannelBorder = Color(0xFF007AFF).copy(alpha = 0.28f),
+        userRowTint = Color(0xFF5856D6).copy(alpha = 0.24f),
+        userRowBorder = Color(0xFF5856D6).copy(alpha = 0.24f),
+        normalRowTint = Color.White.copy(alpha = 0.95f),
+        countBadgeBackground = Color.Black.copy(alpha = 0.09f),
+        countBadgeContent = Color(0xFF3C3C43),
+        orangeBadgeBackground = Color(0xFFFF9500).copy(alpha = 0.18f),
+        chatBubbleOutgoing = Color(0xFF007AFF),
+        chatBubbleIncoming = Color(0xFFE9E9EB),
+        systemGray2 = Color(0xFF8E8E93).copy(alpha = 0.65f),
+        systemGray3 = Color(0xFF8E8E93).copy(alpha = 0.50f),
+        systemGray4 = Color(0xFF8E8E93).copy(alpha = 0.35f),
+        systemGray5 = Color(0xFF8E8E93).copy(alpha = 0.20f),
+        vadRed = Color(0xFFFF3B30),
+        vadYellow = Color(0xFFFFCC00),
+        vadGreen = Color(0xFF34C759),
+        logoGlowPrimary = Color(0xFF8C80FF).copy(alpha = 0.16f),
+        logoGlowInner = Color(0xFF8C80FF).copy(alpha = 0.30f),
+        logoOuterShadow = Color.Black.copy(alpha = 0.18f),
+        pttStandby = Color(0xFF007AFF),
+        pttActive = Color(0xFFFF3B30),
+    )
+
+    val CompactMetrics = NeoMumbleMetrics(
+        isWideLayout = false,
+        paneHorizontalPadding = 16.dp,
+        rowSpacing = 7.dp,
+        rowPaddingVertical = 6.dp,
+        rowPaddingHorizontal = 12.dp,
+        rowCornerRadius = 13.dp,
+        rowMinHeight = 36.dp,
+        indentUnit = 16.dp,
+        favouriteRowCornerRadius = 27.dp,
+        favouriteRowPaddingH = 20.dp,
+        favouriteRowPaddingV = 16.dp,
+        favouriteRowSpacing = 12.dp,
+        toastMaxWidth = Dp.Unspecified,
+    )
+
+    val WideMetrics = NeoMumbleMetrics(
+        isWideLayout = true,
+        paneHorizontalPadding = 16.dp,
+        rowSpacing = 6.dp,
+        rowPaddingVertical = 4.dp,
+        rowPaddingHorizontal = 10.dp,
+        rowCornerRadius = 12.dp,
+        rowMinHeight = 30.dp,
+        indentUnit = 12.dp,
+        favouriteRowCornerRadius = 18.dp,
+        favouriteRowPaddingH = 16.dp,
+        favouriteRowPaddingV = 12.dp,
+        favouriteRowSpacing = 10.dp,
+        toastMaxWidth = 620.dp,
+    )
+
+    fun paletteFor(darkTheme: Boolean): NeoMumblePalette =
+        if (darkTheme) DarkPalette else LightPalette
+
+    fun metricsFor(isWideLayout: Boolean): NeoMumbleMetrics =
+        if (isWideLayout) WideMetrics else CompactMetrics
+
+    /**
+     * Hysteresis split-view calculation matching `ChannelView.swift` (`design-tokens.md` §5):
+     * - Deactivates when width `< 602dp`
+     * - Activates when width `> 626dp`
+     * - Preserves previous state in `[602, 626]` to prevent jitter.
+     */
+    fun resolveSplitLayout(widthDp: Float, currentlySplit: Boolean): Boolean = when {
+        widthDp < SPLIT_DEACTIVATE_WIDTH_DP -> false
+        widthDp > SPLIT_ACTIVATE_WIDTH_DP -> true
+        else -> currentlySplit
+    }
+
+    /**
+     * Color grade for WebRTC / server ping RTT matching `ServerPingModel.swift` (`design-tokens.md` §3.2):
+     * - `<= 125ms`: green
+     * - `126..250ms`: yellow
+     * - `> 250ms`: red
+     */
+    fun latencyColor(rttMs: Double, palette: NeoMumblePalette): Color = when {
+        rttMs <= PING_GOOD_MAX_MS -> palette.activeGreen
+        rttMs <= PING_FAIR_MAX_MS -> palette.warningYellow
+        else -> palette.dangerRed
+    }
+}
+
+val LocalNeoMumblePalette = staticCompositionLocalOf<NeoMumblePalette> {
+    NeoMumbleTokens.DarkPalette
+}
+
+@Composable
+fun rememberNeoMumblePalette(): NeoMumblePalette = LocalNeoMumblePalette.current
+
+fun NeoMumblePalette.glassBorderStroke(highlight: Color? = null): BorderStroke =
+    BorderStroke(width = 1.dp, color = highlight ?: glassBorder)
+
+fun Modifier.neoGlassShadow(
+    palette: NeoMumblePalette,
+    shape: Shape,
+    elevation: Dp = palette.glassShadowElevation,
+): Modifier = if (!palette.isDark && elevation > 0.dp) {
+    this.shadow(
+        elevation = elevation,
+        shape = shape,
+        ambientColor = palette.glassShadow,
+        spotColor = palette.glassShadow,
+    )
+} else {
+    this
+}
+
+fun glassCapsuleShape(): Shape = CircleShape
+fun glassRoundedShape(radius: Dp): Shape = RoundedCornerShape(radius)

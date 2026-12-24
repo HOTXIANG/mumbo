@@ -1121,3 +1121,675 @@ public final class MumboSafeModeRecoveryStore: @unchecked Sendable {
         return MumboAudioPluginStartupRecoveryContext(shouldOfferSafeMode: true, pendingTrackKeys: pending)
     }
 }
+
+// MARK: - Cross-Platform Preset v2 Schema & Read-Only v1 Importer
+
+/// Runtime availability status for Preset v2 nodes and send routes per ADR 0005 Section 5.
+public enum MumboPresetV2PipelineStatus: String, Codable, Equatable, Hashable, Sendable {
+    case active
+    case inactiveUnsupportedPipeline = "inactive_unsupported_pipeline"
+}
+
+/// Platform identifier for platform-native plugin slots in Preset v2.
+public enum MumboPresetV2NativePlatform: String, Codable, Equatable, Hashable, Sendable {
+    case apple
+    case windows
+    case linux
+}
+
+/// Native plugin binary format identifier in Preset v2.
+public enum MumboPresetV2NativeSource: String, Codable, Equatable, Hashable, Sendable {
+    case audioUnit
+    case vst3
+    case clap
+}
+
+/// Validation or import error for Preset v2 documents.
+public struct MumboPresetV2Error: Error, Equatable, Sendable {
+    public let field: String
+    public let message: String
+
+    public init(field: String, message: String) {
+        self.field = field
+        self.message = message
+    }
+}
+
+/// Decoupled send route matching `protocol/preset-v2.schema.json`.
+public struct MumboPresetV2Route: Codable, Equatable, Hashable, Sendable {
+    public var sourceKey: String
+    public var destinationKey: String
+    public var mode: TrackSendMode
+    public var gain: Float
+
+    enum CodingKeys: String, CodingKey {
+        case sourceKey = "source_key"
+        case destinationKey = "destination_key"
+        case mode
+        case gain
+    }
+
+    public init(sourceKey: String, destinationKey: String, mode: TrackSendMode, gain: Float = 1.0) {
+        self.sourceKey = sourceKey
+        self.destinationKey = destinationKey
+        self.mode = mode
+        self.gain = gain
+    }
+
+    public func pipelineStatus(supportsRemoteTracks: Bool) -> MumboPresetV2PipelineStatus {
+        let involvesRemote = sourceKey.hasPrefix("remote:") || destinationKey.hasPrefix("remote:")
+        if !supportsRemoteTracks && involvesRemote {
+            return .inactiveUnsupportedPipeline
+        }
+        return .active
+    }
+}
+
+public struct MumboBuiltinEqParams: Codable, Equatable, Hashable, Sendable {
+    public var hpfHz: Float
+    public var midFreqHz: Float
+    public var midGainDb: Float
+    public var midQ: Float
+    public var highShelfHz: Float
+    public var highShelfGainDb: Float
+
+    enum CodingKeys: String, CodingKey {
+        case hpfHz = "hpf_hz"
+        case midFreqHz = "mid_freq_hz"
+        case midGainDb = "mid_gain_db"
+        case midQ = "mid_q"
+        case highShelfHz = "high_shelf_hz"
+        case highShelfGainDb = "high_shelf_gain_db"
+    }
+
+    public init(
+        hpfHz: Float = 80.0,
+        midFreqHz: Float = 2500.0,
+        midGainDb: Float = 0.0,
+        midQ: Float = 1.0,
+        highShelfHz: Float = 8000.0,
+        highShelfGainDb: Float = 0.0
+    ) {
+        self.hpfHz = hpfHz
+        self.midFreqHz = midFreqHz
+        self.midGainDb = midGainDb
+        self.midQ = midQ
+        self.highShelfHz = highShelfHz
+        self.highShelfGainDb = highShelfGainDb
+    }
+}
+
+public struct MumboBuiltinGateParams: Codable, Equatable, Hashable, Sendable {
+    public var thresholdDb: Float
+    public var hysteresisDb: Float
+    public var rangeDb: Float
+    public var attackMs: Float
+    public var holdMs: Float
+    public var releaseMs: Float
+
+    enum CodingKeys: String, CodingKey {
+        case thresholdDb = "threshold_db"
+        case hysteresisDb = "hysteresis_db"
+        case rangeDb = "range_db"
+        case attackMs = "attack_ms"
+        case holdMs = "hold_ms"
+        case releaseMs = "release_ms"
+    }
+
+    public init(
+        thresholdDb: Float = -45.0,
+        hysteresisDb: Float = 4.0,
+        rangeDb: Float = -40.0,
+        attackMs: Float = 2.0,
+        holdMs: Float = 50.0,
+        releaseMs: Float = 120.0
+    ) {
+        self.thresholdDb = thresholdDb
+        self.hysteresisDb = hysteresisDb
+        self.rangeDb = rangeDb
+        self.attackMs = attackMs
+        self.holdMs = holdMs
+        self.releaseMs = releaseMs
+    }
+}
+
+public struct MumboBuiltinCompressorParams: Codable, Equatable, Hashable, Sendable {
+    public var thresholdDb: Float
+    public var ratio: Float
+    public var attackMs: Float
+    public var releaseMs: Float
+    public var makeupGainDb: Float
+
+    enum CodingKeys: String, CodingKey {
+        case thresholdDb = "threshold_db"
+        case ratio
+        case attackMs = "attack_ms"
+        case releaseMs = "release_ms"
+        case makeupGainDb = "makeup_gain_db"
+    }
+
+    public init(
+        thresholdDb: Float = -18.0,
+        ratio: Float = 4.0,
+        attackMs: Float = 5.0,
+        releaseMs: Float = 80.0,
+        makeupGainDb: Float = 0.0
+    ) {
+        self.thresholdDb = thresholdDb
+        self.ratio = ratio
+        self.attackMs = attackMs
+        self.releaseMs = releaseMs
+        self.makeupGainDb = makeupGainDb
+    }
+}
+
+public struct MumboBuiltinDuckerParams: Codable, Equatable, Hashable, Sendable {
+    public var thresholdDb: Float
+    public var depthDb: Float
+    public var ratio: Float
+    public var attackMs: Float
+    public var holdMs: Float
+    public var releaseMs: Float
+
+    enum CodingKeys: String, CodingKey {
+        case thresholdDb = "threshold_db"
+        case depthDb = "depth_db"
+        case ratio
+        case attackMs = "attack_ms"
+        case holdMs = "hold_ms"
+        case releaseMs = "release_ms"
+    }
+
+    public init(
+        thresholdDb: Float = -24.0,
+        depthDb: Float = -12.0,
+        ratio: Float = 6.0,
+        attackMs: Float = 5.0,
+        holdMs: Float = 120.0,
+        releaseMs: Float = 250.0
+    ) {
+        self.thresholdDb = thresholdDb
+        self.depthDb = depthDb
+        self.ratio = ratio
+        self.attackMs = attackMs
+        self.holdMs = holdMs
+        self.releaseMs = releaseMs
+    }
+}
+
+public struct MumboBuiltinLimiterParams: Codable, Equatable, Hashable, Sendable {
+    public var ceilingDb: Float
+    public var releaseMs: Float
+    public var inputGainDb: Float
+
+    enum CodingKeys: String, CodingKey {
+        case ceilingDb = "ceiling_db"
+        case releaseMs = "release_ms"
+        case inputGainDb = "input_gain_db"
+    }
+
+    public init(
+        ceilingDb: Float = -1.0,
+        releaseMs: Float = 50.0,
+        inputGainDb: Float = 0.0
+    ) {
+        self.ceilingDb = ceilingDb
+        self.releaseMs = releaseMs
+        self.inputGainDb = inputGainDb
+    }
+}
+
+public enum MumboBuiltinNodeSpec: Equatable, Hashable, Sendable {
+    case eq(MumboBuiltinEqParams)
+    case gate(MumboBuiltinGateParams)
+    case compressor(MumboBuiltinCompressorParams)
+    case ducker(MumboBuiltinDuckerParams)
+    case limiter(MumboBuiltinLimiterParams)
+
+    public var typeID: String {
+        switch self {
+        case .eq: return "builtin.eq"
+        case .gate: return "builtin.gate"
+        case .compressor: return "builtin.compressor"
+        case .ducker: return "builtin.ducker"
+        case .limiter: return "builtin.limiter"
+        }
+    }
+}
+
+public enum MumboPresetV2Node: Codable, Equatable, Hashable, Sendable {
+    case builtin(
+        spec: MumboBuiltinNodeSpec,
+        name: String,
+        bypassed: Bool,
+        stageGain: Float,
+        mix: Float,
+        autoLoad: Bool
+    )
+    case platformNative(
+        platform: MumboPresetV2NativePlatform,
+        source: MumboPresetV2NativeSource,
+        identifier: String,
+        name: String,
+        subtitle: String,
+        bypassed: Bool,
+        stageGain: Float,
+        mix: Float,
+        autoLoad: Bool,
+        savedParameterValues: [String: Float]
+    )
+
+    private enum CodingKeys: String, CodingKey {
+        case kind
+        case typeID = "type_id"
+        case parameters
+        case platform
+        case source
+        case identifier
+        case name
+        case subtitle
+        case bypassed
+        case stageGain = "stage_gain"
+        case mix
+        case autoLoad = "auto_load"
+        case savedParameterValues = "saved_parameter_values"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try container.decode(String.self, forKey: .kind)
+        switch kind {
+        case "builtin":
+            let typeID = try container.decode(String.self, forKey: .typeID)
+            let name = try container.decode(String.self, forKey: .name)
+            let bypassed = try container.decodeIfPresent(Bool.self, forKey: .bypassed) ?? false
+            let stageGain = try container.decodeIfPresent(Float.self, forKey: .stageGain) ?? 1.0
+            let mix = try container.decodeIfPresent(Float.self, forKey: .mix) ?? 1.0
+            let autoLoad = try container.decodeIfPresent(Bool.self, forKey: .autoLoad) ?? true
+            let spec: MumboBuiltinNodeSpec
+            switch typeID {
+            case "builtin.eq":
+                spec = .eq(try container.decode(MumboBuiltinEqParams.self, forKey: .parameters))
+            case "builtin.gate":
+                spec = .gate(try container.decode(MumboBuiltinGateParams.self, forKey: .parameters))
+            case "builtin.compressor":
+                spec = .compressor(try container.decode(MumboBuiltinCompressorParams.self, forKey: .parameters))
+            case "builtin.ducker":
+                spec = .ducker(try container.decode(MumboBuiltinDuckerParams.self, forKey: .parameters))
+            case "builtin.limiter":
+                spec = .limiter(try container.decode(MumboBuiltinLimiterParams.self, forKey: .parameters))
+            default:
+                throw DecodingError.dataCorruptedError(
+                    forKey: .typeID,
+                    in: container,
+                    debugDescription: "Unsupported builtin DSP node type_id: \(typeID)"
+                )
+            }
+            self = .builtin(
+                spec: spec,
+                name: name,
+                bypassed: bypassed,
+                stageGain: stageGain,
+                mix: mix,
+                autoLoad: autoLoad
+            )
+        case "platform_native":
+            let platform = try container.decode(MumboPresetV2NativePlatform.self, forKey: .platform)
+            let source = try container.decode(MumboPresetV2NativeSource.self, forKey: .source)
+            let identifier = try container.decode(String.self, forKey: .identifier)
+            let name = try container.decode(String.self, forKey: .name)
+            let subtitle = try container.decodeIfPresent(String.self, forKey: .subtitle) ?? ""
+            let bypassed = try container.decodeIfPresent(Bool.self, forKey: .bypassed) ?? false
+            let stageGain = try container.decodeIfPresent(Float.self, forKey: .stageGain) ?? 1.0
+            let mix = try container.decodeIfPresent(Float.self, forKey: .mix) ?? 1.0
+            let autoLoad = try container.decodeIfPresent(Bool.self, forKey: .autoLoad) ?? true
+            let saved = try container.decodeIfPresent([String: Float].self, forKey: .savedParameterValues) ?? [:]
+            self = .platformNative(
+                platform: platform,
+                source: source,
+                identifier: identifier,
+                name: name,
+                subtitle: subtitle,
+                bypassed: bypassed,
+                stageGain: stageGain,
+                mix: mix,
+                autoLoad: autoLoad,
+                savedParameterValues: saved
+            )
+        default:
+            throw DecodingError.dataCorruptedError(
+                forKey: .kind,
+                in: container,
+                debugDescription: "Unsupported Preset v2 node kind: \(kind)"
+            )
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case let .builtin(spec, name, bypassed, stageGain, mix, autoLoad):
+            try container.encode("builtin", forKey: .kind)
+            try container.encode(spec.typeID, forKey: .typeID)
+            try container.encode(name, forKey: .name)
+            try container.encode(bypassed, forKey: .bypassed)
+            try container.encode(stageGain, forKey: .stageGain)
+            try container.encode(mix, forKey: .mix)
+            try container.encode(autoLoad, forKey: .autoLoad)
+            switch spec {
+            case let .eq(params): try container.encode(params, forKey: .parameters)
+            case let .gate(params): try container.encode(params, forKey: .parameters)
+            case let .compressor(params): try container.encode(params, forKey: .parameters)
+            case let .ducker(params): try container.encode(params, forKey: .parameters)
+            case let .limiter(params): try container.encode(params, forKey: .parameters)
+            }
+        case let .platformNative(platform, source, identifier, name, subtitle, bypassed, stageGain, mix, autoLoad, saved):
+            try container.encode("platform_native", forKey: .kind)
+            try container.encode(platform, forKey: .platform)
+            try container.encode(source, forKey: .source)
+            try container.encode(identifier, forKey: .identifier)
+            try container.encode(name, forKey: .name)
+            try container.encode(subtitle, forKey: .subtitle)
+            try container.encode(bypassed, forKey: .bypassed)
+            try container.encode(stageGain, forKey: .stageGain)
+            try container.encode(mix, forKey: .mix)
+            try container.encode(autoLoad, forKey: .autoLoad)
+            try container.encode(saved, forKey: .savedParameterValues)
+        }
+    }
+
+    public func pipelineStatus(
+        sourceTrackKey: String,
+        currentPlatform: MumboPresetV2NativePlatform = .apple,
+        supportsRemoteTracks: Bool = false
+    ) -> MumboPresetV2PipelineStatus {
+        if !supportsRemoteTracks && sourceTrackKey.hasPrefix("remote:") {
+            return .inactiveUnsupportedPipeline
+        }
+        switch self {
+        case .builtin:
+            return .active
+        case let .platformNative(platform, _, _, _, _, _, _, _, _, _):
+            return platform == currentPlatform ? .active : .inactiveUnsupportedPipeline
+        }
+    }
+}
+
+/// Platform-agnostic Preset v2 document aligned with `protocol/preset-v2.schema.json`.
+public struct MumboPresetV2: Codable, Equatable, Hashable, Sendable {
+    public static let canonicalSchemaVersion = 2
+
+    public var schemaVersion: Int
+    public var name: String
+    public var exportedAt: String
+    public var sourceTrackKey: String
+    public var sourceTrackTitle: String
+    public var slotCount: Int
+    public var migratedFromVersion: Int?
+    public var legacySourceTrackKey: String?
+    public var legacySourceTrackTitle: String?
+    public var nodes: [MumboPresetV2Node]
+    public var routes: [MumboPresetV2Route]
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case name
+        case exportedAt = "exported_at"
+        case sourceTrackKey = "source_track_key"
+        case sourceTrackTitle = "source_track_title"
+        case slotCount = "slot_count"
+        case migratedFromVersion = "migrated_from_version"
+        case legacySourceTrackKey = "legacy_source_track_key"
+        case legacySourceTrackTitle = "legacy_source_track_title"
+        case nodes
+        case routes
+    }
+
+    public init(
+        schemaVersion: Int = MumboPresetV2.canonicalSchemaVersion,
+        name: String,
+        exportedAt: String,
+        sourceTrackKey: String,
+        sourceTrackTitle: String,
+        slotCount: Int,
+        migratedFromVersion: Int? = nil,
+        legacySourceTrackKey: String? = nil,
+        legacySourceTrackTitle: String? = nil,
+        nodes: [MumboPresetV2Node],
+        routes: [MumboPresetV2Route] = []
+    ) {
+        self.schemaVersion = schemaVersion
+        self.name = name
+        self.exportedAt = exportedAt
+        self.sourceTrackKey = sourceTrackKey
+        self.sourceTrackTitle = sourceTrackTitle
+        self.slotCount = slotCount
+        self.migratedFromVersion = migratedFromVersion
+        self.legacySourceTrackKey = legacySourceTrackKey
+        self.legacySourceTrackTitle = legacySourceTrackTitle
+        self.nodes = nodes
+        self.routes = routes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        name = try container.decode(String.self, forKey: .name)
+        exportedAt = try container.decode(String.self, forKey: .exportedAt)
+        sourceTrackKey = try container.decode(String.self, forKey: .sourceTrackKey)
+        sourceTrackTitle = try container.decode(String.self, forKey: .sourceTrackTitle)
+        slotCount = try container.decode(Int.self, forKey: .slotCount)
+        migratedFromVersion = try container.decodeIfPresent(Int.self, forKey: .migratedFromVersion)
+        legacySourceTrackKey = try container.decodeIfPresent(String.self, forKey: .legacySourceTrackKey)
+        legacySourceTrackTitle = try container.decodeIfPresent(String.self, forKey: .legacySourceTrackTitle)
+        nodes = try container.decode([MumboPresetV2Node].self, forKey: .nodes)
+        routes = try container.decodeIfPresent([MumboPresetV2Route].self, forKey: .routes) ?? []
+    }
+
+    public func validate() throws {
+        guard schemaVersion == Self.canonicalSchemaVersion else {
+            throw MumboPresetV2Error(field: "schema_version", message: "Expected 2, got \(schemaVersion)")
+        }
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, name.utf8.count <= 128 else {
+            throw MumboPresetV2Error(field: "name", message: "Must be 1..128 bytes")
+        }
+        guard !exportedAt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw MumboPresetV2Error(field: "exported_at", message: "Must not be empty")
+        }
+        guard Self.isValidTrackKey(sourceTrackKey) else {
+            throw MumboPresetV2Error(field: "source_track_key", message: "Invalid track key: \(sourceTrackKey)")
+        }
+        guard !sourceTrackTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, sourceTrackTitle.utf8.count <= 128 else {
+            throw MumboPresetV2Error(field: "source_track_title", message: "Must be 1..128 bytes")
+        }
+        guard (1...MumboAudioRackConfig.maxInsertSlots).contains(slotCount) else {
+            throw MumboPresetV2Error(field: "slot_count", message: "Must be in 1...\(MumboAudioRackConfig.maxInsertSlots)")
+        }
+        guard nodes.count <= MumboAudioRackConfig.maxInsertSlots else {
+            throw MumboPresetV2Error(field: "nodes", message: "Exceeds max node count")
+        }
+        guard routes.count <= 256 else {
+            throw MumboPresetV2Error(field: "routes", message: "Exceeds max route count")
+        }
+        if let migrated = migratedFromVersion, migrated != 1 {
+            throw MumboPresetV2Error(field: "migrated_from_version", message: "Expected 1 when present")
+        }
+
+        for (index, node) in nodes.enumerated() {
+            let prefix = "nodes[\(index)]"
+            switch node {
+            case let .builtin(spec, nodeName, _, stageGain, mix, _):
+                guard !nodeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, nodeName.utf8.count <= 128 else {
+                    throw MumboPresetV2Error(field: "\(prefix).name", message: "Must be 1..128 bytes")
+                }
+                try Self.checkRange(stageGain, min: 0.0, max: 4.0, field: "\(prefix).stage_gain")
+                try Self.checkRange(mix, min: 0.0, max: 1.0, field: "\(prefix).mix")
+                try Self.validateBuiltinSpec(spec, prefix: "\(prefix).parameters")
+            case let .platformNative(_, _, identifier, nodeName, subtitle, _, stageGain, mix, _, saved):
+                guard !identifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, identifier.utf8.count <= 256 else {
+                    throw MumboPresetV2Error(field: "\(prefix).identifier", message: "Must be 1..256 bytes")
+                }
+                guard !nodeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, nodeName.utf8.count <= 128 else {
+                    throw MumboPresetV2Error(field: "\(prefix).name", message: "Must be 1..128 bytes")
+                }
+                guard subtitle.utf8.count <= 256 else {
+                    throw MumboPresetV2Error(field: "\(prefix).subtitle", message: "Exceeds max length 256")
+                }
+                try Self.checkRange(stageGain, min: 0.0, max: 4.0, field: "\(prefix).stage_gain")
+                try Self.checkRange(mix, min: 0.0, max: 1.0, field: "\(prefix).mix")
+                for (key, value) in saved where !value.isFinite {
+                    throw MumboPresetV2Error(field: "\(prefix).saved_parameter_values.\(key)", message: "Must be finite")
+                }
+            }
+        }
+
+        var acceptedRoutes: [TrackSendRoute] = []
+        for (index, route) in routes.enumerated() {
+            let prefix = "routes[\(index)]"
+            guard Self.isValidTrackKey(route.sourceKey) else {
+                throw MumboPresetV2Error(field: "\(prefix).source_key", message: "Invalid track key: \(route.sourceKey)")
+            }
+            guard Self.isValidTrackKey(route.destinationKey) else {
+                throw MumboPresetV2Error(field: "\(prefix).destination_key", message: "Invalid track key: \(route.destinationKey)")
+            }
+            try Self.checkRange(route.gain, min: 0.0, max: 2.0, field: "\(prefix).gain")
+            let candidate = TrackSendRoute(
+                sourceKey: route.sourceKey,
+                destinationKey: route.destinationKey,
+                mode: route.mode,
+                gain: route.gain
+            )
+            switch MumboTrackSendRouter.validateRoute(candidate, existingRoutes: acceptedRoutes) {
+            case let .success(valid):
+                acceptedRoutes.append(valid)
+            case let .failure(err):
+                throw MumboPresetV2Error(field: prefix, message: err.message)
+            }
+        }
+    }
+
+    private static func isValidTrackKey(_ key: String) -> Bool {
+        if key == "input" || key == "sidetone" || key == "masterBus1" || key == "masterBus2" {
+            return true
+        }
+        guard key.hasPrefix("remote:") else { return false }
+        let identity = String(key.dropFirst("remote:".count))
+        return !identity.isEmpty && !identity.contains(where: \.isWhitespace)
+    }
+
+    private static func checkRange(_ value: Float, min: Float, max: Float, field: String) throws {
+        guard value.isFinite else {
+            throw MumboPresetV2Error(field: field, message: "Must be finite")
+        }
+        guard value >= min && value <= max else {
+            throw MumboPresetV2Error(field: field, message: "Must be in [\(min), \(max)], got \(value)")
+        }
+    }
+
+    private static func validateBuiltinSpec(_ spec: MumboBuiltinNodeSpec, prefix: String) throws {
+        switch spec {
+        case let .eq(p):
+            try checkRange(p.hpfHz, min: 20.0, max: 500.0, field: "\(prefix).hpf_hz")
+            try checkRange(p.midFreqHz, min: 200.0, max: 8000.0, field: "\(prefix).mid_freq_hz")
+            try checkRange(p.midGainDb, min: -18.0, max: 18.0, field: "\(prefix).mid_gain_db")
+            try checkRange(p.midQ, min: 0.3, max: 10.0, field: "\(prefix).mid_q")
+            try checkRange(p.highShelfHz, min: 2000.0, max: 16000.0, field: "\(prefix).high_shelf_hz")
+            try checkRange(p.highShelfGainDb, min: -18.0, max: 18.0, field: "\(prefix).high_shelf_gain_db")
+        case let .gate(p):
+            try checkRange(p.thresholdDb, min: -80.0, max: 0.0, field: "\(prefix).threshold_db")
+            try checkRange(p.hysteresisDb, min: 0.0, max: 24.0, field: "\(prefix).hysteresis_db")
+            try checkRange(p.rangeDb, min: -80.0, max: 0.0, field: "\(prefix).range_db")
+            try checkRange(p.attackMs, min: 0.1, max: 100.0, field: "\(prefix).attack_ms")
+            try checkRange(p.holdMs, min: 0.0, max: 1000.0, field: "\(prefix).hold_ms")
+            try checkRange(p.releaseMs, min: 5.0, max: 2000.0, field: "\(prefix).release_ms")
+        case let .compressor(p):
+            try checkRange(p.thresholdDb, min: -60.0, max: 0.0, field: "\(prefix).threshold_db")
+            try checkRange(p.ratio, min: 1.0, max: 20.0, field: "\(prefix).ratio")
+            try checkRange(p.attackMs, min: 0.1, max: 200.0, field: "\(prefix).attack_ms")
+            try checkRange(p.releaseMs, min: 5.0, max: 2000.0, field: "\(prefix).release_ms")
+            try checkRange(p.makeupGainDb, min: 0.0, max: 24.0, field: "\(prefix).makeup_gain_db")
+        case let .ducker(p):
+            try checkRange(p.thresholdDb, min: -60.0, max: 0.0, field: "\(prefix).threshold_db")
+            try checkRange(p.depthDb, min: -48.0, max: 0.0, field: "\(prefix).depth_db")
+            try checkRange(p.ratio, min: 1.0, max: 20.0, field: "\(prefix).ratio")
+            try checkRange(p.attackMs, min: 0.1, max: 200.0, field: "\(prefix).attack_ms")
+            try checkRange(p.holdMs, min: 0.0, max: 2000.0, field: "\(prefix).hold_ms")
+            try checkRange(p.releaseMs, min: 10.0, max: 3000.0, field: "\(prefix).release_ms")
+        case let .limiter(p):
+            try checkRange(p.ceilingDb, min: -24.0, max: 0.0, field: "\(prefix).ceiling_db")
+            try checkRange(p.releaseMs, min: 5.0, max: 1000.0, field: "\(prefix).release_ms")
+            try checkRange(p.inputGainDb, min: 0.0, max: 24.0, field: "\(prefix).input_gain_db")
+        }
+    }
+
+    /// Read-only lossless importer for legacy v1 `.mumbletrackpreset` JSON data.
+    /// Does not mutate input data; preserves original source track key/title and all plugin fields.
+    public static func importReadOnlyFromV1JSON(_ data: Data) throws -> MumboPresetV2 {
+        struct RawV1Plugin: Decodable {
+            let name: String
+            let subtitle: String
+            let source: String?
+            let identifier: String
+            let bypassed: Bool?
+            let stageGain: Float?
+            let mix: Float?
+            let autoLoad: Bool?
+            let savedParameterValues: [String: Float]?
+        }
+        struct RawV1File: Decodable {
+            let version: Int?
+            let exportedAt: String?
+            let name: String
+            let sourceTrackKey: String
+            let sourceTrackTitle: String
+            let slotCount: Int?
+            let plugins: [RawV1Plugin]
+        }
+
+        let raw = try JSONDecoder().decode(RawV1File.self, from: data)
+        let migratedKey = MumboTrackKey.migrateRawKey(raw.sourceTrackKey)
+        let migratedTitle = raw.sourceTrackKey == "masterBus" ? MumboTrackKey.masterBus1.displayTitle : raw.sourceTrackTitle
+        let exportedAt = (raw.exportedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? raw.exportedAt!
+            : "1970-01-01T00:00:00Z"
+
+        let nodes: [MumboPresetV2Node] = try raw.plugins.enumerated().map { idx, plugin in
+            let rawSource = plugin.source ?? "audioUnit"
+            guard let source = MumboPresetV2NativeSource(rawValue: rawSource) else {
+                throw MumboPresetV2Error(
+                    field: "plugins[\(idx)].source",
+                    message: "Unsupported legacy plugin source: \(rawSource)"
+                )
+            }
+            return .platformNative(
+                platform: .apple,
+                source: source,
+                identifier: plugin.identifier,
+                name: plugin.name,
+                subtitle: plugin.subtitle,
+                bypassed: plugin.bypassed ?? false,
+                stageGain: MumboAudioRackConfig.sanitizeGain(plugin.stageGain ?? 1.0),
+                mix: MumboAudioRackConfig.sanitizeMix(plugin.mix ?? 1.0),
+                autoLoad: plugin.autoLoad ?? true,
+                savedParameterValues: plugin.savedParameterValues ?? [:]
+            )
+        }
+
+        let rawSlotCount = max(raw.slotCount ?? MumboAudioRackConfig.defaultInsertSlots, nodes.count)
+        let preset = MumboPresetV2(
+            schemaVersion: canonicalSchemaVersion,
+            name: raw.name,
+            exportedAt: exportedAt,
+            sourceTrackKey: migratedKey,
+            sourceTrackTitle: migratedTitle,
+            slotCount: MumboAudioRackConfig.clampSlotCount(rawSlotCount),
+            migratedFromVersion: 1,
+            legacySourceTrackKey: raw.sourceTrackKey,
+            legacySourceTrackTitle: raw.sourceTrackTitle,
+            nodes: nodes,
+            routes: []
+        )
+        try preset.validate()
+        return preset
+    }
+}

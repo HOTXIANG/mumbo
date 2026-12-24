@@ -61,15 +61,20 @@
 | PTT 浮动按钮 | 待机 `.blue` (`mic.slash.fill`) / 按下 `.red` (`mic.fill`) | 80×80pt 圆形，按下 `scaleEffect(1.1)`，阴影 `black@0.3 r=5 y=3` | `PTTButton.swift` |
 | 频道行辅助徽标 | 数量胶囊 `primary@0.12`（minHeight `20pt`）；橙色圈提示 `orange@0.18` | 临时/锁定/链接/置顶徽标 | `ChannelView.swift` |
 
-### 3.3 VAD 3-Zone Audio Meter（`AudioBarView.swift`）
+### 3.3 VAD 3-Zone Audio Meter & Input Gain (`AudioBarView.swift` / `VADOnboardingView.swift`)
 
-- 高度固定 `24pt`，圆角 `4pt`，外框 `secondary@0.2` 1pt 描边。
+- 高度固定 `24pt`（`PreferencesView` `20pt` / `AudioSettingsView` `22pt`），圆角 `4pt`，外框 `secondary@0.2` 1pt 描边。
 - 三个分区（背景 `opacity(0.2)`，前景实色）：
   1. 静音区 `[0, lower]`：`.red`
   2. 迟滞过渡区 `[lower, upper]`：`.yellow`
   3. 说话区 `[upper, 1.0]`：`.green`
 - 阈值标线：两条 `2pt` 宽 `.primary.opacity(0.5)` 竖线。
 - 刷新频率：`TimelineView(.animation(minimumInterval: AudioMeterModel.refreshInterval))`（最高约 60Hz 快照读取）。
+- `Silence Hold`：`0–300 ms`，步进 `10 ms`（默认 `100 ms`），`monospacedDigit()` 右对齐读数。
+- `Input Mic Gain`：`0–200%`，步进 `5%`（默认 `100%`，`≠100%` 时显示 `100%` 重置按钮），软限幅膝点 `0.9`（C1 连续代数饱和，严格钳制 `[-1.0, 1.0]`）。
+- `Transmit Mode` 分段选择器：`Voice Activity` / `Push to Talk` / `Continuous`。
+- `Sidetone`：开关（默认关）+ 音量 `0–100%`（默认 `50%`，步进 `5%`；仅持久化偏好，AU 侧音总线路由在 `#298` 外另行排期）。
+- `VADOnboardingView` 卡片容器：`cornerRadius: 20pt`，`primary@0.05` 填充 + `primary@0.09` 1pt 描边（确保 macOS 14–27 / iOS 17–27 浅深色离屏与实机均具高对比度）；底部 `Skip` + `Continue` 胶囊按钮。
 
 ---
 

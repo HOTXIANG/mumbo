@@ -18,10 +18,10 @@
 
 ## 2. First-Run VAD Onboarding Splash
 
-- **源码**：`Source/Classes/SwiftUI/WelcomeView.swift`（`VADOnboardingSplashView`）
-- **布局要点**：全屏/大圆角玻璃卡片（`cornerRadius: 32`），含 Amplitude / SNR 检测模式选择、三色实时电平条（`AudioBarView`）、静音/说话阈值滑块（最小间距 `0.05`）、静音保持 `0–300ms`；macOS 附加输入设备选择。
-- **Preserve**：直观的三区红/黄/绿引导体验、从 Input Setting 重开时保留本地音频测试不闪断。
-- **Adapt（`#27`）**：底层 VAD/NS/AEC 与 LiveKit WebRTC APM 的协同方案待 `#27` 决策。
+- **源码**：`Source/Classes/SwiftUI/WelcomeView.swift`（`VADOnboardingSplashView`）；Mumbo 基准实现：`clients/apple/Sources/MumboUI/VADOnboardingView.swift`
+- **布局要点**：圆角卡片（`cornerRadius: 20pt`、`primary@0.05` 填充 + `primary@0.09` 1pt 描边）、`waveform.badge.mic` 靛蓝标题图标、三色实时电平条（`AudioBarView`）、`Silence Below` / `Speech Above` 阈值滑块、`Silence Hold`（`0–300 ms`，`10 ms` 步进）、`Input Mic Gain`（`0–200%`，`5%` 步进，`>100%` 提示 `90%` 峰值软限幅保护）、底部 `Skip` / `Continue` 胶囊按钮。
+- **Preserve**：直观的三区红/黄/绿引导体验、从 `AudioSettingsView` / `PreferencesView` 点击 `Show VAD Tutorial Again` 时经 `MumboAudioSessionCoordinator` 的 `5s` preserve token 交接本地麦克风监听不闪断；冷启动 `WelcomeView` 绝不主动开麦，仅用户显式点击 `Set Up Microphone` 后申请 `.vadOnboarding` 租约，退出或超时自动释放至 `.idleAmbient`。
+- **Adapt（`#27` / `#298`）**：`#27-D1=B`、`#27-D3=B`、`#27-D4=A`；三模式（`VAD` / `PTT` / `Continuous`）、`Silence Hold`、`0–200%` 软限幅增益与 `Sidetone`（仅偏好持久化）均已落地 Apple 端（参考图：`screenshots/macos-vad-onboarding-{light,dark}.png`、`screenshots/macos-preferences-audio-{light,dark}.png`）。
 
 ## 3. Favourite Servers & Server Editor
 
