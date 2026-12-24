@@ -141,14 +141,7 @@ func (m *TwirpRoomManager) ListDispatch(ctx context.Context, roomName string) ([
 // when a room does not exist yet: twirp.NotFound, or LiveKit v1.14.1's psrpc
 // ErrNoResponse (HTTP 503 / twirp.Unavailable with msg "no response from servers").
 func isUncreatedRoomDispatchError(err error) bool {
-	if isTwirpCode(err, twirp.NotFound) {
-		return true
-	}
-	var twErr twirp.Error
-	if !errors.As(err, &twErr) || twErr.Code() != twirp.Unavailable {
-		return false
-	}
-	return strings.EqualFold(strings.TrimSpace(twErr.Msg()), "no response from servers")
+	return IsUncreatedRoomError(err)
 }
 
 // DeleteDispatch cancels and deletes an explicit agent dispatch from a LiveKit room.

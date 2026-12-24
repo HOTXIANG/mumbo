@@ -1,6 +1,7 @@
 package presence
 
 import (
+	"context"
 	"encoding/json"
 	"sort"
 	"strconv"
@@ -11,6 +12,25 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 )
+
+// DefaultReconcileGraceWindow protects recently joined participants (within
+// this window of their participant_joined webhook) from being swept by a
+// lagging LiveKit room snapshot.
+const DefaultReconcileGraceWindow = 5 * time.Second
+
+// ReconcileSummary reports structured outcome counts for a reconciliation pass.
+type ReconcileSummary struct {
+	Added        int
+	Removed      int
+	Updated      int
+	RoomsChecked int
+	Errors       int
+}
+
+// Changed reports whether reconciliation mutated any tracked participant state.
+func (s ReconcileSummary) Changed() bool {
+	return s.Added > 0 || s.Removed > 0 || s.Updated > 0
+}
 
 // ModerationState tracks server-side mute/deafen moderation intent for a participant.
 // Deafen invariant: Deafened == true always implies Muted == true, while
@@ -211,16 +231,47 @@ type changeListener struct {
 // and participant identity. It also satisfies events.PresenceBackend so MCP and
 // HTTP/admin APIs share a single canonical source of truth.
 type Tracker struct {
-	mu             sync.RWMutex
-	rooms          map[string]map[string]Participant
-	roomStartedAt  map[string]time.Time
-	moderation     map[string]map[string]ModerationState
-	lastSource     string
-	lastUpdatedAt  time.Time
-	staleAfter     time.Duration
-	now            func() time.Time
-	nextListenerID uint64
-	listeners      []changeListener
+	mu              sync.RWMutex
+	rooms           map[string]map[string]Participant
+	roomStartedAt   map[string]time.Time
+	moderation      map[string]map[string]ModerationState
+	webhookJoinedAt map[string]map[string]time.Time
+	graceWindow     time.Duration
+	lastSource      string
+	lastUpdatedAt   time.Time
+	staleAfter      time.Duration
+	now             func() time.Time
+	nextListenerID  uint64
+	listeners       []changeListener
+}
+
+// SetClock overrides the clock used by Tracker for timestamps, freshness, and
+// reconciliation grace windows. Passing nil restores time.Now().UTC().
+func (t *Tracker) SetClock(now func() time.Time) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if now == nil {
+		t.now = func() time.Time { return time.Now().UTC() }
+		return
+	}
+	t.now = now
+}
+
+// SetGraceWindow overrides the reconciliation grace window for newly joined
+// participants. Negative values are clamped to 0 (disabling the grace window).
+func (t *Tracker) SetGraceWindow(d time.Duration) {
+	if t == nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.graceWindow = d
 }
 
 // AddChangeListener registers a callback invoked after participant presence
@@ -277,44 +328,19 @@ func emitPresenceChange(fns []func(ChangeEvent), ev ChangeEvent) {
 	}
 }
 
-func participantsEqualLocked(a, b map[string]map[string]Participant) bool {
-	totalA := 0
-	for _, room := range a {
-		totalA += len(room)
-	}
-	totalB := 0
-	for _, room := range b {
-		totalB += len(room)
-	}
-	if totalA != totalB {
-		return false
-	}
-	for roomName, roomA := range a {
-		if len(roomA) == 0 {
-			continue
-		}
-		roomB := b[roomName]
-		for identity, pA := range roomA {
-			pB, ok := roomB[identity]
-			if !ok || pA != pB {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 var _ events.PresenceBackend = (*Tracker)(nil)
 
 // NewTracker creates an empty presence Tracker.
 func NewTracker() *Tracker {
 	return &Tracker{
-		rooms:         make(map[string]map[string]Participant),
-		roomStartedAt: make(map[string]time.Time),
-		moderation:    make(map[string]map[string]ModerationState),
-		lastSource:    events.PresenceSourceNone,
-		staleAfter:    events.DefaultPresenceStaleAfter,
-		now:           func() time.Time { return time.Now().UTC() },
+		rooms:           make(map[string]map[string]Participant),
+		roomStartedAt:   make(map[string]time.Time),
+		moderation:      make(map[string]map[string]ModerationState),
+		webhookJoinedAt: make(map[string]map[string]time.Time),
+		graceWindow:     DefaultReconcileGraceWindow,
+		lastSource:      events.PresenceSourceNone,
+		staleAfter:      events.DefaultPresenceStaleAfter,
+		now:             func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -342,6 +368,7 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 		delete(t.rooms, roomName)
 		delete(t.roomStartedAt, roomName)
 		delete(t.moderation, roomName)
+		delete(t.webhookJoinedAt, roomName)
 		t.recordSourceLocked(events.PresenceSourceWebhook, now)
 		if hadParticipants {
 			listeners, changeEv = t.prepareChangeLocked("room_finished", roomName, channelID, "")
@@ -378,6 +405,7 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 			JoinedAt:    joinedAt,
 		}
 		room[identity] = updated
+		t.setWebhookJoinedAtLocked(roomName, identity, now)
 		t.recordSourceLocked(events.PresenceSourceWebhook, now)
 		if !existed || existing != updated {
 			listeners, changeEv = t.prepareChangeLocked("participant_joined", roomName, channelID, identity)
@@ -399,6 +427,7 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 			}
 		}
 		t.deleteModerationLocked(roomName, identity)
+		t.deleteWebhookJoinedAtLocked(roomName, identity)
 		t.recordSourceLocked(events.PresenceSourceWebhook, now)
 		if removed {
 			listeners, changeEv = t.prepareChangeLocked(strings.TrimSpace(ev.Event), roomName, channelID, identity)
@@ -486,102 +515,335 @@ func (t *Tracker) ApplyWebhookEvent(event, roomName, participantIdentity, partic
 	}, nil)
 }
 
-// Reconcile replaces tracker state with a fresh snapshot from LiveKit.
+// Reconcile replaces tracker state immediately with a fresh snapshot from LiveKit
+// (without applying the webhook grace window). Existing ModerationState entries
+// for retained or re-added participants are preserved, and change listeners are
+// notified strictly for rooms whose participant list actually changed.
 func (t *Tracker) Reconcile(
 	rooms []livekit.RoomSnapshot,
 	participantsByRoom map[string][]livekit.ParticipantSnapshot,
 	resolveChannel func(roomName string) string,
 ) {
-	now := t.now().UTC()
-	next := make(map[string]map[string]Participant, len(rooms))
-	nextStartedAt := make(map[string]time.Time, len(rooms))
-	for _, r := range rooms {
-		roomName := strings.TrimSpace(r.Name)
-		if roomName == "" {
-			continue
-		}
-		if _, ok := next[roomName]; !ok {
-			next[roomName] = make(map[string]Participant)
-			nextStartedAt[roomName] = now
-		}
-	}
+	t.reconcileSnapshotWithGrace(rooms, participantsByRoom, nil, resolveChannel, 0)
+}
 
-	for roomName, participants := range participantsByRoom {
-		trimmedRoom := strings.TrimSpace(roomName)
-		if trimmedRoom == "" {
-			continue
-		}
-		roomMap, ok := next[trimmedRoom]
-		if !ok {
-			roomMap = make(map[string]Participant, len(participants))
-			next[trimmedRoom] = roomMap
-			nextStartedAt[trimmedRoom] = now
-		}
-		channelID := resolveChannelID(resolveChannel, trimmedRoom)
-		for _, p := range participants {
-			identity := strings.TrimSpace(p.Identity)
-			if identity == "" {
-				continue
-			}
-			displayName := strings.TrimSpace(p.Name)
-			if displayName == "" {
-				displayName = identity
-			}
-			joinedAt := p.JoinedAt.UTC()
-			if p.JoinedAt.IsZero() {
-				joinedAt = now
-			}
-			roomMap[identity] = Participant{
-				Identity:    identity,
-				DisplayName: displayName,
-				ChannelID:   channelID,
-				RoomName:    trimmedRoom,
-				IsMuted:     p.IsMuted,
-				JoinedAt:    joinedAt,
-			}
-		}
-		if len(roomMap) == 0 {
-			delete(next, trimmedRoom)
-			delete(nextStartedAt, trimmedRoom)
-		}
-	}
+// ReconcileSnapshot reconciles tracker state against a LiveKit snapshot using
+// the configured grace window. Any room present in failedRooms is left
+// untouched. Rooms tracked in memory but absent from both rooms and
+// participantsByRoom are treated as empty and swept once past the grace window.
+func (t *Tracker) ReconcileSnapshot(
+	rooms []livekit.RoomSnapshot,
+	participantsByRoom map[string][]livekit.ParticipantSnapshot,
+	failedRooms map[string]struct{},
+	resolveChannel func(roomName string) string,
+) ReconcileSummary {
+	t.mu.RLock()
+	grace := t.graceWindow
+	t.mu.RUnlock()
+	return t.reconcileSnapshotWithGrace(rooms, participantsByRoom, failedRooms, resolveChannel, grace)
+}
 
+// ReconcileRoom reconciles a single room against its LiveKit participant
+// snapshot using the configured grace window. ModerationState is preserved for
+// participants present in the snapshot (including Deafen => Mute invariant).
+func (t *Tracker) ReconcileRoom(
+	roomName string,
+	participants []livekit.ParticipantSnapshot,
+	resolveChannel func(roomName string) string,
+) ReconcileSummary {
+	roomName = strings.TrimSpace(roomName)
+	if roomName == "" {
+		return ReconcileSummary{}
+	}
 	t.mu.Lock()
-	changed := !participantsEqualLocked(t.rooms, next)
-	// Preserve previously known room start timestamps and active moderation state.
-	for roomName := range nextStartedAt {
-		if prev, ok := t.roomStartedAt[roomName]; ok && !prev.IsZero() {
-			nextStartedAt[roomName] = prev
-		}
-	}
-	nextMod := make(map[string]map[string]ModerationState)
-	for roomName, roomMap := range next {
-		prevMod, ok := t.moderation[roomName]
-		if !ok {
-			continue
-		}
-		for identity := range roomMap {
-			if st, exists := prevMod[identity]; exists {
-				if nextMod[roomName] == nil {
-					nextMod[roomName] = make(map[string]ModerationState)
-				}
-				nextMod[roomName][identity] = st
-			}
-		}
-	}
-	t.rooms = next
-	t.roomStartedAt = nextStartedAt
-	t.moderation = nextMod
+	now := t.now().UTC()
+	added, removed, updated, channelID, changed := t.reconcileRoomLocked(roomName, participants, resolveChannel, now, t.graceWindow)
 	t.recordSourceLocked(events.PresenceSourceLiveKitPoll, now)
 	var (
 		listeners []func(ChangeEvent)
 		changeEv  ChangeEvent
 	)
 	if changed {
-		listeners, changeEv = t.prepareChangeLocked("reconciled", "", "", "")
+		listeners, changeEv = t.prepareChangeLocked("reconciled", roomName, channelID, "")
 	}
 	t.mu.Unlock()
 	emitPresenceChange(listeners, changeEv)
+	return ReconcileSummary{
+		Added:        added,
+		Removed:      removed,
+		Updated:      updated,
+		RoomsChecked: 1,
+	}
+}
+
+// ReconcileAll fetches active rooms and participants from roomMgr and
+// reconciles tracker state using the configured grace window. When roomMgr is
+// nil, reconciliation is safely skipped. Non-channel rooms (where resolveChannel
+// returns "") are skipped, and LiveKit uncreated-room errors are treated as 0
+// participants without incrementing Errors.
+func (t *Tracker) ReconcileAll(
+	ctx context.Context,
+	roomMgr livekit.RoomManager,
+	resolveChannel func(roomName string) string,
+) ReconcileSummary {
+	if t == nil || roomMgr == nil {
+		return ReconcileSummary{}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ReconcileSummary{Errors: 1}
+	}
+
+	liveRooms, err := roomMgr.ListRooms(ctx)
+	if err != nil {
+		return ReconcileSummary{Errors: 1}
+	}
+
+	seen := make(map[string]struct{}, len(liveRooms))
+	filteredRooms := make([]livekit.RoomSnapshot, 0, len(liveRooms))
+	participantsByRoom := make(map[string][]livekit.ParticipantSnapshot, len(liveRooms))
+	failedRooms := make(map[string]struct{})
+	errCount := 0
+
+	for _, r := range liveRooms {
+		roomName := strings.TrimSpace(r.Name)
+		if roomName == "" {
+			continue
+		}
+		if _, dup := seen[roomName]; dup {
+			continue
+		}
+		if resolveChannel != nil && resolveChannel(roomName) == "" {
+			continue
+		}
+		seen[roomName] = struct{}{}
+		filteredRooms = append(filteredRooms, r)
+	}
+
+	for _, r := range filteredRooms {
+		roomName := strings.TrimSpace(r.Name)
+		if ctx.Err() != nil {
+			failedRooms[roomName] = struct{}{}
+			errCount++
+			continue
+		}
+		participants, listErr := roomMgr.ListParticipants(ctx, roomName)
+		if listErr != nil {
+			if livekit.IsUncreatedRoomError(listErr) {
+				participantsByRoom[roomName] = nil
+				continue
+			}
+			failedRooms[roomName] = struct{}{}
+			errCount++
+			continue
+		}
+		participantsByRoom[roomName] = participants
+	}
+
+	// If context was canceled mid-pass, do not sweep rooms absent from ListRooms.
+	if ctx.Err() != nil {
+		t.mu.RLock()
+		for roomName := range t.rooms {
+			if _, ok := seen[roomName]; !ok {
+				failedRooms[roomName] = struct{}{}
+			}
+		}
+		t.mu.RUnlock()
+	}
+
+	summary := t.ReconcileSnapshot(filteredRooms, participantsByRoom, failedRooms, resolveChannel)
+	summary.Errors = errCount
+	return summary
+}
+
+func (t *Tracker) reconcileSnapshotWithGrace(
+	rooms []livekit.RoomSnapshot,
+	participantsByRoom map[string][]livekit.ParticipantSnapshot,
+	failedRooms map[string]struct{},
+	resolveChannel func(roomName string) string,
+	grace time.Duration,
+) ReconcileSummary {
+	roomSet := make(map[string]struct{}, len(rooms)+len(participantsByRoom))
+	trimmedSnapshots := make(map[string][]livekit.ParticipantSnapshot, len(participantsByRoom))
+	for _, r := range rooms {
+		roomName := strings.TrimSpace(r.Name)
+		if roomName == "" {
+			continue
+		}
+		if _, skip := failedRooms[roomName]; skip {
+			continue
+		}
+		roomSet[roomName] = struct{}{}
+	}
+	for roomName, participants := range participantsByRoom {
+		trimmed := strings.TrimSpace(roomName)
+		if trimmed == "" {
+			continue
+		}
+		if _, skip := failedRooms[trimmed]; skip {
+			continue
+		}
+		roomSet[trimmed] = struct{}{}
+		trimmedSnapshots[trimmed] = participants
+	}
+
+	t.mu.Lock()
+	now := t.now().UTC()
+	for roomName := range t.rooms {
+		if _, skip := failedRooms[roomName]; skip {
+			continue
+		}
+		roomSet[roomName] = struct{}{}
+	}
+
+	roomNames := make([]string, 0, len(roomSet))
+	for roomName := range roomSet {
+		roomNames = append(roomNames, roomName)
+	}
+	sort.Strings(roomNames)
+
+	type pendingEvent struct {
+		fns []func(ChangeEvent)
+		ev  ChangeEvent
+	}
+	var (
+		summary       ReconcileSummary
+		pendingEvents []pendingEvent
+	)
+	for _, roomName := range roomNames {
+		added, removed, updated, channelID, changed := t.reconcileRoomLocked(
+			roomName,
+			trimmedSnapshots[roomName],
+			resolveChannel,
+			now,
+			grace,
+		)
+		summary.Added += added
+		summary.Removed += removed
+		summary.Updated += updated
+		summary.RoomsChecked++
+		if changed {
+			fns, ev := t.prepareChangeLocked("reconciled", roomName, channelID, "")
+			if len(fns) > 0 {
+				pendingEvents = append(pendingEvents, pendingEvent{fns: fns, ev: ev})
+			}
+		}
+	}
+	if summary.RoomsChecked > 0 || len(failedRooms) == 0 {
+		t.recordSourceLocked(events.PresenceSourceLiveKitPoll, now)
+	}
+	t.mu.Unlock()
+
+	for _, pe := range pendingEvents {
+		emitPresenceChange(pe.fns, pe.ev)
+	}
+	return summary
+}
+
+func (t *Tracker) reconcileRoomLocked(
+	roomName string,
+	snapshots []livekit.ParticipantSnapshot,
+	resolveChannel func(roomName string) string,
+	now time.Time,
+	grace time.Duration,
+) (added, removed, updated int, channelID string, changed bool) {
+	existingRoom := t.rooms[roomName]
+	channelID = resolveChannelID(resolveChannel, roomName)
+	if channelID == "" {
+		for _, p := range existingRoom {
+			if p.ChannelID != "" {
+				channelID = p.ChannelID
+				break
+			}
+		}
+	}
+
+	liveSet := make(map[string]Participant, len(snapshots))
+	for _, snap := range snapshots {
+		identity := strings.TrimSpace(snap.Identity)
+		if identity == "" {
+			continue
+		}
+		existing, existed := existingRoom[identity]
+		displayName := strings.TrimSpace(snap.Name)
+		if displayName == "" {
+			if existed && existing.DisplayName != "" {
+				displayName = existing.DisplayName
+			} else {
+				displayName = identity
+			}
+		}
+		joinedAt := snap.JoinedAt.UTC()
+		if snap.JoinedAt.IsZero() {
+			if existed && !existing.JoinedAt.IsZero() {
+				joinedAt = existing.JoinedAt
+			} else {
+				joinedAt = now
+			}
+		}
+		pChannelID := channelID
+		if pChannelID == "" && existed {
+			pChannelID = existing.ChannelID
+		}
+		isMuted := snap.IsMuted
+		if roomMod, ok := t.moderation[roomName]; ok {
+			if st, hasMod := roomMod[identity]; hasMod && (st.Muted || st.Deafened) {
+				isMuted = true
+			}
+		}
+		liveSet[identity] = Participant{
+			Identity:    identity,
+			DisplayName: displayName,
+			ChannelID:   pChannelID,
+			RoomName:    roomName,
+			IsMuted:     isMuted,
+			JoinedAt:    joinedAt,
+		}
+	}
+
+	nextRoom := make(map[string]Participant, len(liveSet))
+	for identity, nextP := range liveSet {
+		nextRoom[identity] = nextP
+		prevP, existed := existingRoom[identity]
+		if !existed {
+			added++
+		} else if prevP != nextP {
+			updated++
+		}
+		if !t.inGraceWindowLocked(roomName, identity, now, grace) {
+			t.deleteWebhookJoinedAtLocked(roomName, identity)
+		}
+	}
+
+	for identity, prevP := range existingRoom {
+		if _, stillLive := liveSet[identity]; stillLive {
+			continue
+		}
+		if t.inGraceWindowLocked(roomName, identity, now, grace) {
+			nextRoom[identity] = prevP
+			continue
+		}
+		removed++
+		t.deleteModerationLocked(roomName, identity)
+		t.deleteWebhookJoinedAtLocked(roomName, identity)
+		if channelID == "" && prevP.ChannelID != "" {
+			channelID = prevP.ChannelID
+		}
+	}
+
+	if len(nextRoom) == 0 {
+		delete(t.rooms, roomName)
+		delete(t.roomStartedAt, roomName)
+	} else {
+		t.rooms[roomName] = nextRoom
+		if _, hasStart := t.roomStartedAt[roomName]; !hasStart {
+			t.roomStartedAt[roomName] = now
+		}
+	}
+
+	return added, removed, updated, channelID, added > 0 || removed > 0 || updated > 0
 }
 
 // RecordPollRefresh marks the tracker as refreshed by a live LiveKit poll.
@@ -602,6 +864,7 @@ func (t *Tracker) RemoveRoom(roomName string) {
 	delete(t.rooms, roomName)
 	delete(t.roomStartedAt, roomName)
 	delete(t.moderation, roomName)
+	delete(t.webhookJoinedAt, roomName)
 	var (
 		listeners []func(ChangeEvent)
 		changeEv  ChangeEvent
@@ -639,6 +902,7 @@ func (t *Tracker) RemoveParticipant(roomName, identity string) {
 		}
 	}
 	t.deleteModerationLocked(roomName, identity)
+	t.deleteWebhookJoinedAtLocked(roomName, identity)
 	if removed {
 		listeners, changeEv = t.prepareChangeLocked("participant_removed", roomName, channelID, identity)
 	}
@@ -688,6 +952,12 @@ func (t *Tracker) MoveParticipant(fromRoom, identity, toRoom, toChannelID string
 			}
 			t.moderation[toRoom][identity] = st
 			t.deleteModerationLocked(fromRoom, identity)
+		}
+	}
+	if joinedRoom, ok := t.webhookJoinedAt[fromRoom]; ok {
+		if ts, exists := joinedRoom[identity]; exists {
+			t.setWebhookJoinedAtLocked(toRoom, identity, ts)
+			t.deleteWebhookJoinedAtLocked(fromRoom, identity)
 		}
 	}
 	listeners, changeEv := t.prepareChangeLocked("participant_moved", toRoom, moved.ChannelID, identity)
@@ -816,6 +1086,7 @@ func (t *Tracker) Reset() {
 	clear(t.rooms)
 	clear(t.roomStartedAt)
 	clear(t.moderation)
+	clear(t.webhookJoinedAt)
 	t.lastSource = events.PresenceSourceNone
 	t.lastUpdatedAt = time.Time{}
 	var (
@@ -899,6 +1170,39 @@ func (t *Tracker) deleteModerationLocked(roomName, identity string) {
 	if len(roomMod) == 0 {
 		delete(t.moderation, roomName)
 	}
+}
+
+func (t *Tracker) setWebhookJoinedAtLocked(roomName, identity string, ts time.Time) {
+	if t.webhookJoinedAt[roomName] == nil {
+		t.webhookJoinedAt[roomName] = make(map[string]time.Time)
+	}
+	t.webhookJoinedAt[roomName][identity] = ts
+}
+
+func (t *Tracker) deleteWebhookJoinedAtLocked(roomName, identity string) {
+	roomJoined, ok := t.webhookJoinedAt[roomName]
+	if !ok {
+		return
+	}
+	delete(roomJoined, identity)
+	if len(roomJoined) == 0 {
+		delete(t.webhookJoinedAt, roomName)
+	}
+}
+
+func (t *Tracker) inGraceWindowLocked(roomName, identity string, now time.Time, grace time.Duration) bool {
+	if grace <= 0 {
+		return false
+	}
+	roomJoined, ok := t.webhookJoinedAt[roomName]
+	if !ok {
+		return false
+	}
+	ts, ok := roomJoined[identity]
+	if !ok || ts.IsZero() {
+		return false
+	}
+	return now.Sub(ts) < grace
 }
 
 func (t *Tracker) recordSourceLocked(source string, now time.Time) {
