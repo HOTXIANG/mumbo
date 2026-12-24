@@ -68,6 +68,12 @@ const (
 	// DefaultRedisAddr keeps the optional Redis readiness probe disabled by default.
 	// When set, expects a host:port TCP address without a redis:// scheme prefix.
 	DefaultRedisAddr = ""
+	// DefaultTokenRateLimitPerMin is the default per-IP rate limit for token minting.
+	// Set to 0 to disable rate limiting on POST /api/v1/channels/{id}/token.
+	DefaultTokenRateLimitPerMin = 60
+	// DefaultChannelCreateRateLimitPerMin is the default per-IP rate limit for channel creation.
+	// Set to 0 to disable rate limiting on POST /api/v1/channels.
+	DefaultChannelCreateRateLimitPerMin = 30
 )
 
 // Config holds runtime configuration for mumbo-server.
@@ -108,6 +114,8 @@ type Config struct {
 	MetricsAddr                   string
 	RedisAddr                     string
 	TrustedProxies                []netip.Prefix
+	TokenRateLimitPerMin          int
+	ChannelCreateRateLimitPerMin  int
 	sources                       map[string]string
 }
 
@@ -211,6 +219,8 @@ func LoadFromEnv() (Config, error) {
 		AdminUIDir:                    getStr("MUMBO_ADMIN_UI_DIR", DefaultAdminUIDir),
 		MetricsAddr:                   getStr("MUMBO_METRICS_ADDR", DefaultMetricsAddr),
 		RedisAddr:                     getStr("MUMBO_REDIS_ADDR", DefaultRedisAddr),
+		TokenRateLimitPerMin:          DefaultTokenRateLimitPerMin,
+		ChannelCreateRateLimitPerMin:  DefaultChannelCreateRateLimitPerMin,
 		sources:                       sources,
 	}
 
@@ -353,6 +363,24 @@ func LoadFromEnv() (Config, error) {
 		sources["MUMBO_TRUSTED_PROXIES"] = "env"
 	}
 
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_TOKEN_RATE_LIMIT_PER_MIN")); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_TOKEN_RATE_LIMIT_PER_MIN %q: %w", raw, err)
+		}
+		cfg.TokenRateLimitPerMin = limit
+		sources["MUMBO_TOKEN_RATE_LIMIT_PER_MIN"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_CHANNEL_CREATE_RATE_LIMIT_PER_MIN")); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_CHANNEL_CREATE_RATE_LIMIT_PER_MIN %q: %w", raw, err)
+		}
+		cfg.ChannelCreateRateLimitPerMin = limit
+		sources["MUMBO_CHANNEL_CREATE_RATE_LIMIT_PER_MIN"] = "env"
+	}
+
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -413,6 +441,12 @@ func (c Config) Validate() error {
 		if !p.IsValid() {
 			return errors.New("MUMBO_TRUSTED_PROXIES contains an invalid CIDR prefix")
 		}
+	}
+	if c.TokenRateLimitPerMin < 0 {
+		return errors.New("MUMBO_TOKEN_RATE_LIMIT_PER_MIN must be non-negative")
+	}
+	if c.ChannelCreateRateLimitPerMin < 0 {
+		return errors.New("MUMBO_CHANNEL_CREATE_RATE_LIMIT_PER_MIN must be non-negative")
 	}
 	return nil
 }

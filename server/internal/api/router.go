@@ -33,32 +33,34 @@ const (
 
 // Server wires HTTP routes for the Mumbo control plane API.
 type Server struct {
-	cfg               config.Config
-	channels          *channel.Store
-	minter            livekit.TokenMinter
-	webhooks          livekit.WebhookVerifier
-	rooms             livekit.RoomManager
-	egress            livekit.EgressManager
-	ingress           livekit.IngressManager
-	agents            livekit.AgentDispatcher
-	presence          *presence.Tracker
-	eventLog          *events.Log
-	auditStore        audit.Store
-	webhookDiag       *WebhookDiagnostics
-	mcpPresence       *events.PresenceStore
-	mcpServer         *mcp.Server
-	admin             *adminauth.Service
-	adminUI           http.Handler
-	policy            policy.Store
-	disconnectHook    DisconnectHook
-	policyAuditHook   PolicyAuditHook
-	auditHook         AuditHook
-	health            observability.HealthChecker
-	metrics           *observability.Metrics
-	startedAt         time.Time
-	sharedAdminRoutes bool
-	sseHeartbeat      time.Duration
-	logger            *slog.Logger
+	cfg                  config.Config
+	channels             *channel.Store
+	minter               livekit.TokenMinter
+	webhooks             livekit.WebhookVerifier
+	rooms                livekit.RoomManager
+	egress               livekit.EgressManager
+	ingress              livekit.IngressManager
+	agents               livekit.AgentDispatcher
+	presence             *presence.Tracker
+	eventLog             *events.Log
+	auditStore           audit.Store
+	webhookDiag          *WebhookDiagnostics
+	mcpPresence          *events.PresenceStore
+	mcpServer            *mcp.Server
+	admin                *adminauth.Service
+	adminUI              http.Handler
+	policy               policy.Store
+	disconnectHook       DisconnectHook
+	policyAuditHook      PolicyAuditHook
+	auditHook            AuditHook
+	health               observability.HealthChecker
+	metrics              *observability.Metrics
+	startedAt            time.Time
+	sharedAdminRoutes    bool
+	sseHeartbeat         time.Duration
+	tokenLimiter         *clientRateLimiter
+	channelCreateLimiter *clientRateLimiter
+	logger               *slog.Logger
 }
 
 // Option configures optional dependencies on Server.
@@ -144,6 +146,22 @@ func WithMetrics(m *observability.Metrics) Option {
 func WithStartedAt(t time.Time) Option {
 	return func(s *Server) {
 		s.startedAt = t.UTC()
+	}
+}
+
+// WithTokenRateLimiter overrides the per-IP sliding-window limiter for
+// POST /api/v1/channels/{id}/token. A non-positive limitPerMin disables limiting.
+func WithTokenRateLimiter(limitPerMin int, now func() time.Time) Option {
+	return func(s *Server) {
+		s.tokenLimiter = newClientRateLimiter(limitPerMin, defaultRateLimitWindow, now)
+	}
+}
+
+// WithChannelCreateRateLimiter overrides the per-IP sliding-window limiter for
+// POST /api/v1/channels. A non-positive limitPerMin disables limiting.
+func WithChannelCreateRateLimiter(limitPerMin int, now func() time.Time) Option {
+	return func(s *Server) {
+		s.channelCreateLimiter = newClientRateLimiter(limitPerMin, defaultRateLimitWindow, now)
 	}
 }
 
@@ -249,16 +267,22 @@ func NewHandlerWithOptions(
 	if s.metrics != nil {
 		s.metrics.SetSnapshotProvider(s.stateSnapshot)
 	}
+	if s.tokenLimiter == nil && cfg.TokenRateLimitPerMin > 0 {
+		s.tokenLimiter = newClientRateLimiter(cfg.TokenRateLimitPerMin, defaultRateLimitWindow, nil)
+	}
+	if s.channelCreateLimiter == nil && cfg.ChannelCreateRateLimitPerMin > 0 {
+		s.channelCreateLimiter = newClientRateLimiter(cfg.ChannelCreateRateLimitPerMin, defaultRateLimitWindow, nil)
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /readyz", s.handleReady)
 	mux.HandleFunc("GET /api/v1/server", s.handleServerInfo)
 	mux.HandleFunc("GET /api/v1/channels", s.handleListChannels)
-	mux.HandleFunc("POST /api/v1/channels", s.handleCreateChannel)
+	mux.HandleFunc("POST /api/v1/channels", s.rateLimitMiddleware("channel_create", s.channelCreateLimiter, s.handleCreateChannel))
 	mux.HandleFunc("GET /api/v1/channels/{id}", s.handleGetChannel)
 	mux.HandleFunc("DELETE /api/v1/channels/{id}", s.handleDeleteChannel)
-	mux.HandleFunc("POST /api/v1/channels/{id}/token", s.handleCreateToken)
+	mux.HandleFunc("POST /api/v1/channels/{id}/token", s.rateLimitMiddleware("token_mint", s.tokenLimiter, s.handleCreateToken))
 	mux.HandleFunc("GET /api/v1/presence", s.handleListPresence)
 	mux.HandleFunc("POST /api/v1/webhooks/livekit", s.handleLiveKitWebhook)
 

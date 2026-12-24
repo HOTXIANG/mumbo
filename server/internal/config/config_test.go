@@ -319,3 +319,75 @@ func TestLoadFromEnvLiveKitTokenRevocation(t *testing.T) {
 		t.Fatal("expected error for invalid LIVEKIT_TOKEN_REVOCATION_TTL")
 	}
 }
+
+func TestLoadFromEnvRateLimits(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+	t.Setenv("MUMBO_TOKEN_RATE_LIMIT_PER_MIN", "")
+	t.Setenv("MUMBO_CHANNEL_CREATE_RATE_LIMIT_PER_MIN", "")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv defaults: %v", err)
+	}
+	if cfg.TokenRateLimitPerMin != DefaultTokenRateLimitPerMin {
+		t.Fatalf("expected default TokenRateLimitPerMin %d, got %d", DefaultTokenRateLimitPerMin, cfg.TokenRateLimitPerMin)
+	}
+	if cfg.ChannelCreateRateLimitPerMin != DefaultChannelCreateRateLimitPerMin {
+		t.Fatalf("expected default ChannelCreateRateLimitPerMin %d, got %d", DefaultChannelCreateRateLimitPerMin, cfg.ChannelCreateRateLimitPerMin)
+	}
+	if cfg.FieldSource("MUMBO_TOKEN_RATE_LIMIT_PER_MIN") != "default" || cfg.FieldSource("MUMBO_CHANNEL_CREATE_RATE_LIMIT_PER_MIN") != "default" {
+		t.Fatalf("expected default sources for rate limits")
+	}
+
+	t.Setenv("MUMBO_TOKEN_RATE_LIMIT_PER_MIN", "120")
+	t.Setenv("MUMBO_CHANNEL_CREATE_RATE_LIMIT_PER_MIN", "15")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv positive overrides: %v", err)
+	}
+	if cfg.TokenRateLimitPerMin != 120 || cfg.ChannelCreateRateLimitPerMin != 15 {
+		t.Fatalf("unexpected rate limit overrides: token=%d channel=%d", cfg.TokenRateLimitPerMin, cfg.ChannelCreateRateLimitPerMin)
+	}
+	if cfg.FieldSource("MUMBO_TOKEN_RATE_LIMIT_PER_MIN") != "env" || cfg.FieldSource("MUMBO_CHANNEL_CREATE_RATE_LIMIT_PER_MIN") != "env" {
+		t.Fatalf("expected env sources for rate limits")
+	}
+
+	// Zero disables limiting for each endpoint.
+	t.Setenv("MUMBO_TOKEN_RATE_LIMIT_PER_MIN", "0")
+	t.Setenv("MUMBO_CHANNEL_CREATE_RATE_LIMIT_PER_MIN", "0")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv zero overrides: %v", err)
+	}
+	if cfg.TokenRateLimitPerMin != 0 || cfg.ChannelCreateRateLimitPerMin != 0 {
+		t.Fatalf("expected disabled (0) rate limits, got token=%d channel=%d", cfg.TokenRateLimitPerMin, cfg.ChannelCreateRateLimitPerMin)
+	}
+
+	for _, bad := range []string{"-1", "-100", "abc", "12.5"} {
+		t.Setenv("MUMBO_TOKEN_RATE_LIMIT_PER_MIN", bad)
+		t.Setenv("MUMBO_CHANNEL_CREATE_RATE_LIMIT_PER_MIN", "10")
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected error for invalid MUMBO_TOKEN_RATE_LIMIT_PER_MIN=%q", bad)
+		}
+
+		t.Setenv("MUMBO_TOKEN_RATE_LIMIT_PER_MIN", "10")
+		t.Setenv("MUMBO_CHANNEL_CREATE_RATE_LIMIT_PER_MIN", bad)
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected error for invalid MUMBO_CHANNEL_CREATE_RATE_LIMIT_PER_MIN=%q", bad)
+		}
+	}
+
+	// Direct Validate rejects negative values.
+	badCfg := cfg
+	badCfg.TokenRateLimitPerMin = -1
+	if err := badCfg.Validate(); err == nil {
+		t.Fatal("expected Validate error for negative TokenRateLimitPerMin")
+	}
+	badCfg = cfg
+	badCfg.ChannelCreateRateLimitPerMin = -1
+	if err := badCfg.Validate(); err == nil {
+		t.Fatal("expected Validate error for negative ChannelCreateRateLimitPerMin")
+	}
+}
