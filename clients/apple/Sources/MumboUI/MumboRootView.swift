@@ -134,6 +134,8 @@ public struct MumboWorkspaceView: View {
 
     @State private var selectedChannelID: String?
     @State private var parentForNewChannel: MumboChannel?
+    @State private var channelToEdit: MumboChannel?
+    @State private var channelForInfo: MumboChannel?
     @State private var channelPendingDelete: MumboChannel?
     @State private var showingAudioSettings = false
     @State private var showingAudioMixer = false
@@ -250,15 +252,66 @@ public struct MumboWorkspaceView: View {
             }
         }
         .sheet(item: $parentForNewChannel) { parent in
-            ChannelEditSheet(parentChannel: parent) { parentID, name, description, position, maxUsers in
+            ChannelEditSheet(parentChannel: parent) { parentID, name, description, position, maxUsers, temporary, password in
                 await store.createChannel(
                     parentID: parentID,
                     name: name,
                     description: description,
                     position: position,
-                    maxUsers: maxUsers
+                    maxUsers: maxUsers,
+                    temporary: temporary,
+                    password: password
                 )
             }
+        }
+        .sheet(item: $channelToEdit) { channel in
+            ChannelEditSheet(
+                channel: channel,
+                allChannels: store.channels,
+                rootChannelID: rootChannelID
+            ) { id, request in
+                await store.updateChannel(id: id, request: request)
+            }
+        }
+        .sheet(item: $channelForInfo) { channel in
+            ChannelInfoSheet(
+                channel: channel,
+                channelPath: MumboChannelNode.channelPath(for: channel.id, in: store.channels),
+                participantCount: (store.participantsByChannel[channel.id] ?? []).count,
+                isActive: store.activeChannelID == channel.id,
+                isRoot: channel.id == rootChannelID,
+                isPinned: store.isChannelPinned(channel.id),
+                isHidden: store.isChannelHidden(channel.id),
+                onJoin: {
+                    selectedChannelID = channel.id
+                    Task { await store.joinChannel(channel, isUserInitiated: true) }
+                },
+                onEdit: {
+                    channelToEdit = channel
+                },
+                onTogglePin: {
+                    store.togglePinChannel(channel.id)
+                },
+                onToggleHide: {
+                    store.toggleHideChannel(channel.id)
+                }
+            )
+        }
+        .sheet(
+            item: Binding(
+                get: { store.pendingPasswordPrompt },
+                set: { if $0 == nil { store.cancelPendingChannelPassword() } }
+            )
+        ) { prompt in
+            ChannelPasswordPromptSheet(
+                prompt: prompt,
+                onSubmit: { password in
+                    await store.submitPendingChannelPassword(password)
+                },
+                onCancel: {
+                    store.cancelPendingChannelPassword()
+                }
+            )
         }
         .alert(
             "Delete Channel?",
@@ -281,12 +334,19 @@ public struct MumboWorkspaceView: View {
     }
 
     private var connectedSplitView: some View {
-        NavigationSplitView {
+        let sections = store.filteredOrderedChannelSections
+        return NavigationSplitView {
             VStack(spacing: 0) {
                 searchBar
+                if store.hiddenChannelCount > 0 || store.showHiddenChannels {
+                    hiddenChannelsBar
+                }
                 Divider()
                 ChannelTreeView(
-                    nodes: store.filteredChannelTree,
+                    nodes: sections.tree,
+                    pinnedChannels: sections.pinned,
+                    pinnedChannelIDs: store.pinnedChannelIDs,
+                    hiddenChannelIDs: store.hiddenChannelIDs,
                     activeChannelID: store.activeChannelID,
                     selectedChannelID: selectedChannelID,
                     rootChannelID: rootChannelID,
@@ -296,10 +356,22 @@ public struct MumboWorkspaceView: View {
                     },
                     onJoinChannel: { channel in
                         selectedChannelID = channel.id
-                        Task { await store.joinChannel(channel) }
+                        Task { await store.joinChannel(channel, isUserInitiated: true) }
                     },
                     onCreateSubchannel: { parent in
                         parentForNewChannel = parent
+                    },
+                    onEditChannel: { channel in
+                        channelToEdit = channel
+                    },
+                    onShowChannelInfo: { channel in
+                        channelForInfo = channel
+                    },
+                    onTogglePinChannel: { channel in
+                        store.togglePinChannel(channel.id)
+                    },
+                    onToggleHideChannel: { channel in
+                        store.toggleHideChannel(channel.id)
                     },
                     onDeleteChannel: { channel in
                         channelPendingDelete = channel
@@ -359,6 +431,14 @@ public struct MumboWorkspaceView: View {
                         Image(systemName: "slider.horizontal.3")
                     }
                     .help("Audio Settings")
+
+                    Button {
+                        store.toggleShowHiddenChannels()
+                    } label: {
+                        Image(systemName: store.showHiddenChannels ? "eye" : "eye.slash")
+                    }
+                    .help(store.showHiddenChannels ? "Hide hidden channels" : "Show hidden channels")
+                    .accessibilityLabel(store.showHiddenChannels ? "Hide hidden channels" : "Show hidden channels")
 
                     Button {
                         if let root = store.channels.first(where: { $0.id == rootChannelID }) ?? store.channels.first {
@@ -491,6 +571,34 @@ public struct MumboWorkspaceView: View {
         .padding(.vertical, 6)
         .background(Color.systemGray5, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .padding(8)
+    }
+
+    private var hiddenChannelsBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: store.showHiddenChannels ? "eye" : "eye.slash")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(
+                store.showHiddenChannels
+                    ? "Showing \(store.hiddenChannelCount) hidden channel\(store.hiddenChannelCount == 1 ? "" : "s")"
+                    : "\(store.hiddenChannelCount) hidden channel\(store.hiddenChannelCount == 1 ? "" : "s")"
+            )
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            Spacer()
+            Toggle(
+                "Show Hidden Channels",
+                isOn: Binding(
+                    get: { store.showHiddenChannels },
+                    set: { store.setShowHiddenChannels($0) }
+                )
+            )
+            .labelsHidden()
+            .controlSize(.mini)
+            .accessibilityLabel("Show Hidden Channels")
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 6)
     }
 
     private var sidebarFooter: some View {
@@ -666,6 +774,40 @@ public struct MumboWorkspaceView: View {
                 }
 
                 Spacer()
+
+                Button {
+                    channelForInfo = channel
+                } label: {
+                    Image(systemName: "info.circle")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Channel Info & Description")
+                .accessibilityLabel("Channel Info")
+
+                Button {
+                    channelToEdit = channel
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Edit Channel")
+                .accessibilityLabel("Edit Channel")
+
+                Button {
+                    store.togglePinChannel(channel.id)
+                } label: {
+                    Image(systemName: store.isChannelPinned(channel.id) ? "pin.fill" : "pin")
+                        .font(.caption)
+                        .foregroundStyle(store.isChannelPinned(channel.id) ? Color.accentColor : .primary)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help(store.isChannelPinned(channel.id) ? "Unpin Channel" : "Pin Channel")
+                .accessibilityLabel(store.isChannelPinned(channel.id) ? "Unpin Channel" : "Pin Channel")
 
                 Button {
                     showingE2EESettings = true
