@@ -1880,7 +1880,7 @@ public sealed partial class MainWindow : Window
 
     private void ChatInputBox_KeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key == Windows.System.VirtualKey.Enter)
+        if (e.Key == global::Windows.System.VirtualKey.Enter)
         {
             SubmitChatMessage();
             e.Handled = true;
