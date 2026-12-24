@@ -1,0 +1,1043 @@
+//! Canonical Mumbo Client MCP Debug Bridge (MCP `2025-03-26`, JSON-RPC 2.0).
+//!
+//! Shared across Rust desktop clients (Linux GTK4/libadwaita natively, Windows WinUI 3
+//! over C-ABI FFI) and the `mumbo-client-mcp` standalone debugging binary.
+
+use std::io::{self, BufRead, Write};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::{build_channel_tree, Channel};
+
+/// Supported Model Context Protocol specification version.
+pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+/// JSON-RPC protocol version required by MCP.
+pub const JSONRPC_VERSION: &str = "2.0";
+
+const MAX_EVENT_LOG_CAPACITY: usize = 256;
+const DEFAULT_EVENT_LIMIT: usize = 50;
+
+// JSON-RPC 2.0 error codes.
+pub const ERR_PARSE_ERROR: i32 = -32700;
+pub const ERR_INVALID_REQUEST: i32 = -32600;
+pub const ERR_METHOD_NOT_FOUND: i32 = -32601;
+pub const ERR_INVALID_PARAMS: i32 = -32602;
+pub const ERR_INTERNAL_ERROR: i32 = -32603;
+
+/// Speaking state matching Apple `MumboTalkingState` and `protocol/mcp.yaml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TalkingState {
+    #[default]
+    Passive,
+    Talking,
+}
+
+/// Participant model tracked in client debug state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Participant {
+    pub id: String,
+    pub display_name: String,
+    pub channel_id: String,
+    #[serde(default)]
+    pub is_muted: bool,
+    #[serde(default)]
+    pub is_deafened: bool,
+    #[serde(default)]
+    pub talking_state: TalkingState,
+}
+
+/// Voice transport connection state matching `clients/apple` `VoiceConnectionState`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum VoiceConnectionState {
+    #[default]
+    Disconnected,
+    Connecting {
+        room_name: String,
+    },
+    Connected {
+        room_name: String,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+/// Structured client debug event stored in the ring buffer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientDebugEvent {
+    pub id: u64,
+    pub timestamp_ms: u64,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+/// Snapshot of client session state exposed through `client_get_state` and `mumbo-client://state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientDebugState {
+    pub platform: String,
+    pub server_url: Option<String>,
+    pub connection_state: VoiceConnectionState,
+    pub selected_channel_id: Option<String>,
+    pub identity: Option<String>,
+    pub is_muted: bool,
+    pub is_deafened: bool,
+    pub channel_count: usize,
+    pub participant_count: usize,
+    pub event_count: usize,
+}
+
+/// Join parameters passed to [`ClientActionHandler::on_connect`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectParams {
+    pub channel_id: String,
+    pub room_name: String,
+    pub url: String,
+    pub token: String,
+    pub identity: String,
+    #[serde(default)]
+    pub display_name: String,
+}
+
+/// Optional host hook allowing native UI shells (Linux GTK4 / Windows WinUI 3)
+/// to observe or react to MCP-triggered debug actions.
+pub trait ClientActionHandler: Send {
+    fn on_select_channel(&mut self, _channel_id: &str) {}
+    fn on_connect(&mut self, _params: &ConnectParams) {}
+    fn on_disconnect(&mut self) {}
+    fn on_audio_state(&mut self, _muted: bool, _deafened: bool) {}
+}
+
+/// Default no-op [`ClientActionHandler`] for headless CLI and offline tests.
+#[derive(Debug, Default)]
+pub struct NoopActionHandler;
+
+impl ClientActionHandler for NoopActionHandler {}
+
+/// Stateful MCP `2025-03-26` server implementing the canonical Mumbo client debug bridge.
+pub struct ClientMcpServer {
+    platform: String,
+    server_url: Option<String>,
+    connection_state: VoiceConnectionState,
+    selected_channel_id: Option<String>,
+    identity: Option<String>,
+    is_muted: bool,
+    is_deafened: bool,
+    channels: Vec<Channel>,
+    participants: Vec<Participant>,
+    events: Vec<ClientDebugEvent>,
+    next_event_id: u64,
+    handler: Box<dyn ClientActionHandler>,
+}
+
+impl ClientMcpServer {
+    /// Creates a new client MCP server for the given platform label (e.g., `"desktop"`, `"linux"`, `"windows"`).
+    pub fn new(platform: impl Into<String>) -> Self {
+        Self::with_handler(platform, Box::new(NoopActionHandler))
+    }
+
+    /// Creates a new client MCP server with a custom action observer hook.
+    pub fn with_handler(
+        platform: impl Into<String>,
+        handler: Box<dyn ClientActionHandler>,
+    ) -> Self {
+        let mut s = Self {
+            platform: platform.into(),
+            server_url: None,
+            connection_state: VoiceConnectionState::Disconnected,
+            selected_channel_id: None,
+            identity: None,
+            is_muted: false,
+            is_deafened: false,
+            channels: Vec::new(),
+            participants: Vec::new(),
+            events: Vec::new(),
+            next_event_id: 1,
+            handler,
+        };
+        s.record_event("mcp_initialized", "client MCP debug bridge created", None);
+        s
+    }
+
+    /// Sets the advertised control-plane server URL for diagnostic state snapshots.
+    pub fn set_server_url(&mut self, url: Option<String>) {
+        self.server_url = url;
+    }
+
+    /// Returns a serializable snapshot of the current client debug state.
+    pub fn state_snapshot(&self) -> ClientDebugState {
+        ClientDebugState {
+            platform: self.platform.clone(),
+            server_url: self.server_url.clone(),
+            connection_state: self.connection_state.clone(),
+            selected_channel_id: self.selected_channel_id.clone(),
+            identity: self.identity.clone(),
+            is_muted: self.is_muted,
+            is_deafened: self.is_deafened,
+            channel_count: self.channels.len(),
+            participant_count: self.participants.len(),
+            event_count: self.events.len(),
+        }
+    }
+
+    /// Appends a diagnostic event to the bounded ring buffer.
+    pub fn record_event(&mut self, event_type: &str, summary: &str, data: Option<Value>) {
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let ev = ClientDebugEvent {
+            id: self.next_event_id,
+            timestamp_ms,
+            event_type: event_type.to_string(),
+            summary: summary.to_string(),
+            data,
+        };
+        self.next_event_id += 1;
+        if self.events.len() >= MAX_EVENT_LOG_CAPACITY {
+            self.events.remove(0);
+        }
+        self.events.push(ev);
+    }
+
+    /// Processes a single JSON-RPC 2.0 request, notification, or batch JSON string.
+    /// Returns `None` when the message is a notification that requires no response.
+    pub fn handle_json(&mut self, raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Some(error_response_json(
+                Value::Null,
+                ERR_PARSE_ERROR,
+                "empty JSON-RPC payload",
+            ));
+        }
+
+        let parsed: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                return Some(error_response_json(
+                    Value::Null,
+                    ERR_PARSE_ERROR,
+                    &format!("parse error: {err}"),
+                ));
+            }
+        };
+
+        if let Value::Array(batch) = parsed {
+            if batch.is_empty() {
+                return Some(error_response_json(
+                    Value::Null,
+                    ERR_INVALID_REQUEST,
+                    "empty JSON-RPC batch",
+                ));
+            }
+            let responses: Vec<Value> = batch
+                .into_iter()
+                .filter_map(|item| self.handle_value(item))
+                .collect();
+            if responses.is_empty() {
+                return None;
+            }
+            return serde_json::to_string(&Value::Array(responses)).ok();
+        }
+
+        self.handle_value(parsed)
+            .and_then(|v| serde_json::to_string(&v).ok())
+    }
+
+    /// Serves newline-delimited JSON-RPC 2.0 messages over stdio streams.
+    pub fn serve_stdio<R: BufRead, W: Write>(
+        &mut self,
+        reader: R,
+        mut writer: W,
+    ) -> io::Result<()> {
+        for line in reader.lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Some(response) = self.handle_json(&line) {
+                writer.write_all(response.as_bytes())?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_value(&mut self, value: Value) -> Option<Value> {
+        let Some(obj) = value.as_object() else {
+            return Some(error_response_value(
+                Value::Null,
+                ERR_INVALID_REQUEST,
+                "JSON-RPC request must be an object",
+            ));
+        };
+
+        let id = obj.get("id").cloned();
+        let is_notification = id.is_none();
+        let reply_id = id.unwrap_or(Value::Null);
+
+        let jsonrpc = obj.get("jsonrpc").and_then(Value::as_str).unwrap_or("");
+        let method = obj.get("method").and_then(Value::as_str).unwrap_or("");
+        if jsonrpc != JSONRPC_VERSION || method.is_empty() {
+            if is_notification {
+                return None;
+            }
+            return Some(error_response_value(
+                reply_id,
+                ERR_INVALID_REQUEST,
+                "invalid JSON-RPC 2.0 request",
+            ));
+        }
+
+        if method.starts_with("notifications/") || is_notification {
+            return None;
+        }
+
+        let params = obj.get("params").cloned().unwrap_or(Value::Null);
+        match self.dispatch(method, params) {
+            Ok(result) => Some(json!({
+                "jsonrpc": JSONRPC_VERSION,
+                "id": reply_id,
+                "result": result,
+            })),
+            Err((code, message)) => Some(error_response_value(reply_id, code, &message)),
+        }
+    }
+
+    fn dispatch(&mut self, method: &str, params: Value) -> Result<Value, (i32, String)> {
+        match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": {},
+                    "resources": {},
+                    "prompts": {}
+                },
+                "serverInfo": {
+                    "name": "mumbo-client-debug-bridge",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "instructions": "Use these tools to inspect and debug the Mumbo client session, channel tree, mock participants, audio mute/deafen state, and diagnostic events."
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+            "tools/call" => {
+                let name = params.get("name").and_then(Value::as_str).ok_or_else(|| {
+                    (ERR_INVALID_PARAMS, "tools/call requires 'name'".to_string())
+                })?;
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                self.call_tool(name, args)
+            }
+            "resources/list" => Ok(json!({ "resources": resource_definitions() })),
+            "resources/read" => {
+                let uri = params.get("uri").and_then(Value::as_str).ok_or_else(|| {
+                    (
+                        ERR_INVALID_PARAMS,
+                        "resources/read requires 'uri'".to_string(),
+                    )
+                })?;
+                let text = self.read_resource(uri)?;
+                Ok(json!({
+                    "contents": [{
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": text
+                    }]
+                }))
+            }
+            "prompts/list" => Ok(json!({ "prompts": prompt_definitions() })),
+            "prompts/get" => {
+                let name = params.get("name").and_then(Value::as_str).ok_or_else(|| {
+                    (
+                        ERR_INVALID_PARAMS,
+                        "prompts/get requires 'name'".to_string(),
+                    )
+                })?;
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                get_prompt(name, &args)
+            }
+            _ => Err((ERR_METHOD_NOT_FOUND, format!("method not found: {method}"))),
+        }
+    }
+
+    fn call_tool(&mut self, name: &str, args: Value) -> Result<Value, (i32, String)> {
+        let outcome: Result<Value, String> = match name {
+            "client_get_state" => {
+                Ok(serde_json::to_value(self.state_snapshot()).unwrap_or(Value::Null))
+            }
+
+            "client_get_channel_tree" => {
+                let tree = build_channel_tree(&self.channels);
+                Ok(json!({
+                    "channel_count": self.channels.len(),
+                    "tree": tree
+                }))
+            }
+
+            "client_select_channel" => {
+                let channel_id = args
+                    .get("channel_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let Some(channel_id) = channel_id else {
+                    return Ok(tool_error("channel_id is required"));
+                };
+                self.selected_channel_id = Some(channel_id.to_string());
+                self.handler.on_select_channel(channel_id);
+                self.record_event(
+                    "channel_selected",
+                    channel_id,
+                    Some(json!({ "channel_id": channel_id })),
+                );
+                Ok(json!({
+                    "selected_channel_id": channel_id
+                }))
+            }
+
+            "client_connect" => {
+                let params: ConnectParams = match serde_json::from_value(args) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return Ok(tool_error(&format!("invalid client_connect params: {err}")))
+                    }
+                };
+                if params.channel_id.trim().is_empty()
+                    || params.room_name.trim().is_empty()
+                    || params.url.trim().is_empty()
+                    || params.token.trim().is_empty()
+                    || params.identity.trim().is_empty()
+                {
+                    return Ok(tool_error(
+                        "channel_id, room_name, url, token, and identity must be non-empty",
+                    ));
+                }
+                self.selected_channel_id = Some(params.channel_id.clone());
+                self.identity = Some(params.identity.clone());
+                self.connection_state = VoiceConnectionState::Connected {
+                    room_name: params.room_name.clone(),
+                };
+                self.handler.on_connect(&params);
+                // Never log raw JWT token in event logs.
+                self.record_event(
+                    "connected",
+                    &params.room_name,
+                    Some(json!({
+                        "channel_id": params.channel_id,
+                        "room_name": params.room_name,
+                        "identity": params.identity,
+                    })),
+                );
+                Ok(serde_json::to_value(self.state_snapshot()).unwrap_or(Value::Null))
+            }
+
+            "client_disconnect" => {
+                self.connection_state = VoiceConnectionState::Disconnected;
+                self.handler.on_disconnect();
+                self.record_event("disconnected", "voice transport disconnected", None);
+                Ok(serde_json::to_value(self.state_snapshot()).unwrap_or(Value::Null))
+            }
+
+            "client_set_audio_state" => {
+                if let Some(muted) = args.get("muted").and_then(Value::as_bool) {
+                    self.is_muted = muted;
+                }
+                if let Some(deafened) = args.get("deafened").and_then(Value::as_bool) {
+                    self.is_deafened = deafened;
+                    if deafened {
+                        self.is_muted = true;
+                    }
+                }
+                self.handler.on_audio_state(self.is_muted, self.is_deafened);
+                self.record_event(
+                    "audio_state_changed",
+                    "updated mute/deafen state",
+                    Some(json!({
+                        "is_muted": self.is_muted,
+                        "is_deafened": self.is_deafened,
+                    })),
+                );
+                Ok(json!({
+                    "is_muted": self.is_muted,
+                    "is_deafened": self.is_deafened,
+                }))
+            }
+
+            "client_list_participants" => {
+                let filter = args.get("channel_id").and_then(Value::as_str);
+                let items: Vec<&Participant> = match filter {
+                    Some(cid) if !cid.trim().is_empty() => self
+                        .participants
+                        .iter()
+                        .filter(|p| p.channel_id == cid)
+                        .collect(),
+                    _ => self.participants.iter().collect(),
+                };
+                Ok(json!({
+                    "count": items.len(),
+                    "participants": items,
+                }))
+            }
+
+            "client_list_events" => {
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(DEFAULT_EVENT_LIMIT)
+                    .clamp(1, MAX_EVENT_LOG_CAPACITY);
+                let start = self.events.len().saturating_sub(limit);
+                let slice = &self.events[start..];
+                Ok(json!({
+                    "count": slice.len(),
+                    "events": slice,
+                }))
+            }
+
+            "client_sync_channels" => {
+                let Some(raw_channels) = args.get("channels") else {
+                    return Ok(tool_error("channels array is required"));
+                };
+                let parsed_channels: Vec<Channel> =
+                    match serde_json::from_value(raw_channels.clone()) {
+                        Ok(list) => list,
+                        Err(err) => {
+                            return Ok(tool_error(&format!("invalid channels payload: {err}")));
+                        }
+                    };
+                let count = parsed_channels.len();
+                self.channels = parsed_channels;
+                self.record_event(
+                    "channels_synced",
+                    &format!("synced {count} channels"),
+                    Some(json!({ "channel_count": count })),
+                );
+                Ok(json!({
+                    "synced": true,
+                    "channel_count": count,
+                    "tree": build_channel_tree(&self.channels),
+                }))
+            }
+
+            "client_simulate_participant" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let id = args.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                if id.is_empty() {
+                    return Ok(tool_error("id is required"));
+                }
+                match action {
+                    "remove" => {
+                        let before = self.participants.len();
+                        self.participants.retain(|p| p.id != id);
+                        let removed = before != self.participants.len();
+                        self.record_event(
+                            "participant_removed",
+                            id,
+                            Some(json!({ "id": id, "removed": removed })),
+                        );
+                        Ok(json!({
+                            "action": "remove",
+                            "id": id,
+                            "removed": removed,
+                            "participant_count": self.participants.len(),
+                        }))
+                    }
+                    "upsert" => {
+                        let display_name = args
+                            .get("display_name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(id)
+                            .to_string();
+                        let channel_id = args
+                            .get("channel_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                            .or_else(|| self.selected_channel_id.clone())
+                            .unwrap_or_else(|| "root".to_string());
+                        let is_muted = args
+                            .get("is_muted")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let is_deafened = args
+                            .get("is_deafened")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let talking_state = match args.get("talking_state").and_then(Value::as_str)
+                        {
+                            Some("talking") => TalkingState::Talking,
+                            _ => TalkingState::Passive,
+                        };
+                        let participant = Participant {
+                            id: id.to_string(),
+                            display_name,
+                            channel_id,
+                            is_muted: is_muted || is_deafened,
+                            is_deafened,
+                            talking_state,
+                        };
+                        if let Some(existing) = self.participants.iter_mut().find(|p| p.id == id) {
+                            *existing = participant.clone();
+                        } else {
+                            self.participants.push(participant.clone());
+                        }
+                        self.record_event(
+                            "participant_upserted",
+                            id,
+                            Some(json!({ "id": id, "channel_id": participant.channel_id })),
+                        );
+                        Ok(json!({
+                            "action": "upsert",
+                            "participant": participant,
+                            "participant_count": self.participants.len(),
+                        }))
+                    }
+                    _ => return Ok(tool_error("action must be 'upsert' or 'remove'")),
+                }
+            }
+
+            _ => return Err((ERR_METHOD_NOT_FOUND, format!("unknown tool: {name}"))),
+        };
+
+        Ok(match outcome {
+            Ok(payload) => tool_json_result(payload),
+            Err(msg) => tool_error(&msg),
+        })
+    }
+
+    fn read_resource(&self, uri: &str) -> Result<String, (i32, String)> {
+        let value = match uri {
+            "mumbo-client://state" => {
+                serde_json::to_value(self.state_snapshot()).unwrap_or(Value::Null)
+            }
+            "mumbo-client://channels" => json!({
+                "channels": self.channels,
+                "tree": build_channel_tree(&self.channels),
+            }),
+            "mumbo-client://participants" => json!({
+                "count": self.participants.len(),
+                "participants": self.participants,
+            }),
+            "mumbo-client://events" => json!({
+                "count": self.events.len(),
+                "events": self.events,
+            }),
+            _ => return Err((ERR_INVALID_PARAMS, format!("unknown resource: {uri}"))),
+        };
+        serde_json::to_string_pretty(&value)
+            .map_err(|err| (ERR_INTERNAL_ERROR, format!("serialize resource: {err}")))
+    }
+}
+
+fn tool_json_result(payload: Value) -> Value {
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": payload
+    })
+}
+
+fn tool_error(message: &str) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": message }],
+        "isError": true
+    })
+}
+
+fn error_response_value(id: Value, code: i32, message: &str) -> Value {
+    json!({
+        "jsonrpc": JSONRPC_VERSION,
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message
+        }
+    })
+}
+
+fn error_response_json(id: Value, code: i32, message: &str) -> String {
+    serde_json::to_string(&error_response_value(id, code, message)).unwrap_or_else(|_| {
+        r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"internal error"}}"#
+            .to_string()
+    })
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "client_get_state",
+            "description": "Return a snapshot of platform, server URL, connection state, selected channel, identity, mute/deafen flags, and counts.",
+            "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+        },
+        {
+            "name": "client_get_channel_tree",
+            "description": "Return the hierarchical channel tree built from the client's cached channels.",
+            "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+        },
+        {
+            "name": "client_select_channel",
+            "description": "Select a channel in the client state by channel_id.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["channel_id"],
+                "properties": { "channel_id": { "type": "string", "minLength": 1 } }
+            }
+        },
+        {
+            "name": "client_connect",
+            "description": "Connect the client's voice transport using explicit join token parameters.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["channel_id", "room_name", "url", "token", "identity"],
+                "properties": {
+                    "channel_id": { "type": "string" },
+                    "room_name": { "type": "string" },
+                    "url": { "type": "string" },
+                    "token": { "type": "string" },
+                    "identity": { "type": "string" },
+                    "display_name": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "client_disconnect",
+            "description": "Disconnect the client's active voice transport session.",
+            "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+        },
+        {
+            "name": "client_set_audio_state",
+            "description": "Update mute and/or deafen state (enforcing deafened=true implies muted=true).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "muted": { "type": "boolean" },
+                    "deafened": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "client_list_participants",
+            "description": "List participants currently tracked by the client, optionally filtered by channel_id.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": { "channel_id": { "type": "string" } }
+            }
+        },
+        {
+            "name": "client_list_events",
+            "description": "Read recent client debug events.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 256, "default": 50 }
+                }
+            }
+        },
+        {
+            "name": "client_sync_channels",
+            "description": "Replace the client's cached channel list for offline UI and tree debugging.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["channels"],
+                "properties": {
+                    "channels": { "type": "array" }
+                }
+            }
+        },
+        {
+            "name": "client_simulate_participant",
+            "description": "Upsert or remove a mock participant for offline UI, speaking indicator, and presence debugging.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["action", "id"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["upsert", "remove"] },
+                    "id": { "type": "string", "minLength": 1 },
+                    "display_name": { "type": "string" },
+                    "channel_id": { "type": "string" },
+                    "is_muted": { "type": "boolean" },
+                    "is_deafened": { "type": "boolean" },
+                    "talking_state": { "type": "string", "enum": ["passive", "talking"] }
+                }
+            }
+        }
+    ])
+}
+
+fn resource_definitions() -> Value {
+    json!([
+        { "uri": "mumbo-client://state", "name": "Client Session State", "mimeType": "application/json" },
+        { "uri": "mumbo-client://channels", "name": "Client Channel Tree", "mimeType": "application/json" },
+        { "uri": "mumbo-client://participants", "name": "Client Participants", "mimeType": "application/json" },
+        { "uri": "mumbo-client://events", "name": "Client Debug Events", "mimeType": "application/json" }
+    ])
+}
+
+fn prompt_definitions() -> Value {
+    json!([
+        {
+            "name": "diagnose_client_session",
+            "description": "Inspect client connection state, audio mute/deafen state, participants, and recent events.",
+            "arguments": []
+        },
+        {
+            "name": "verify_channel_tree_ui",
+            "description": "Validate channel tree hierarchy, sorting, and mock participant rendering offline.",
+            "arguments": [
+                { "name": "channel_id", "description": "Optional channel ID to focus on.", "required": false }
+            ]
+        }
+    ])
+}
+
+fn get_prompt(name: &str, args: &Value) -> Result<Value, (i32, String)> {
+    match name {
+        "diagnose_client_session" => Ok(json!({
+            "description": "Diagnose the current Mumbo client session.",
+            "messages": [{
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": "Call client_get_state, client_list_participants, and client_list_events. Summarize connection health, mute/deafen state, active channel, and any unexpected transitions."
+                }
+            }]
+        })),
+        "verify_channel_tree_ui" => {
+            let channel_id = args
+                .get("channel_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("root");
+            Ok(json!({
+                "description": "Verify channel tree hierarchy and participant UI offline.",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": format!("Call client_get_channel_tree, client_select_channel(channel_id=\"{channel_id}\"), client_simulate_participant to add a talking mock user in \"{channel_id}\", and verify client_list_participants reflects the update cleanly.")
+                    }
+                }]
+            }))
+        }
+        _ => Err((ERR_INVALID_PARAMS, format!("unknown prompt: {name}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rpc(server: &mut ClientMcpServer, body: Value) -> Option<Value> {
+        let out = server.handle_json(&body.to_string())?;
+        Some(serde_json::from_str(&out).expect("valid JSON-RPC response"))
+    }
+
+    #[test]
+    fn handles_full_client_mcp_lifecycle() {
+        let mut srv = ClientMcpServer::new("desktop");
+
+        let init = rpc(
+            &mut srv,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        )
+        .expect("initialize response");
+        assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+
+        // Notifications return no response.
+        assert!(rpc(
+            &mut srv,
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+        )
+        .is_none());
+
+        let tools = rpc(
+            &mut srv,
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        )
+        .expect("tools/list");
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 10);
+
+        // Sync channels and check tree.
+        let sync = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "client_sync_channels",
+                    "arguments": {
+                        "channels": [
+                            { "id": "root", "parent_id": null, "name": "Root", "room_name": "mumbo-root", "created_at": "2026-01-01T00:00:00Z" },
+                            { "id": "gen", "parent_id": "root", "name": "General", "position": 1, "room_name": "mumbo-gen", "created_at": "2026-01-01T00:00:00Z" }
+                        ]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(sync["result"]["structuredContent"]["channel_count"], 2);
+
+        // Select, connect, deafen (must enforce muted=true), simulate participant, disconnect.
+        let _ = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "client_select_channel", "arguments": { "channel_id": "gen" } }
+            }),
+        );
+        let conn = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "client_connect",
+                    "arguments": {
+                        "channel_id": "gen",
+                        "room_name": "mumbo-gen",
+                        "url": "ws://127.0.0.1:7880",
+                        "token": "secret-jwt-should-not-log",
+                        "identity": "alice"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            conn["result"]["structuredContent"]["connection_state"]["status"],
+            "connected"
+        );
+
+        let audio = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "client_set_audio_state", "arguments": { "muted": false, "deafened": true } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(audio["result"]["structuredContent"]["is_deafened"], true);
+        assert_eq!(audio["result"]["structuredContent"]["is_muted"], true);
+
+        let _ = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {
+                    "name": "client_simulate_participant",
+                    "arguments": {
+                        "action": "upsert",
+                        "id": "bob",
+                        "display_name": "Bob",
+                        "channel_id": "gen",
+                        "talking_state": "talking"
+                    }
+                }
+            }),
+        );
+        let parts = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": { "name": "client_list_participants", "arguments": { "channel_id": "gen" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(parts["result"]["structuredContent"]["count"], 1);
+
+        let _ = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": { "name": "client_simulate_participant", "arguments": { "action": "remove", "id": "bob" } }
+            }),
+        );
+        let events = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": { "name": "client_list_events", "arguments": { "limit": 20 } }
+            }),
+        )
+        .unwrap();
+        assert!(!events.to_string().contains("secret-jwt-should-not-log"));
+
+        let disc = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": { "name": "client_disconnect", "arguments": {} }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            disc["result"]["structuredContent"]["connection_state"]["status"],
+            "disconnected"
+        );
+
+        // Resources & prompts.
+        let res_list = rpc(
+            &mut srv,
+            json!({ "jsonrpc": "2.0", "id": 12, "method": "resources/list" }),
+        )
+        .unwrap();
+        assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 4);
+        for uri in [
+            "mumbo-client://state",
+            "mumbo-client://channels",
+            "mumbo-client://participants",
+            "mumbo-client://events",
+        ] {
+            let rr = rpc(
+                &mut srv,
+                json!({ "jsonrpc": "2.0", "id": 13, "method": "resources/read", "params": { "uri": uri } }),
+            )
+            .unwrap();
+            assert!(rr.get("error").is_none());
+        }
+
+        let prompt_list = rpc(
+            &mut srv,
+            json!({ "jsonrpc": "2.0", "id": 14, "method": "prompts/list" }),
+        )
+        .unwrap();
+        assert_eq!(
+            prompt_list["result"]["prompts"].as_array().unwrap().len(),
+            2
+        );
+        for name in ["diagnose_client_session", "verify_channel_tree_ui"] {
+            let pr = rpc(
+                &mut srv,
+                json!({ "jsonrpc": "2.0", "id": 15, "method": "prompts/get", "params": { "name": name } }),
+            )
+            .unwrap();
+            assert!(pr.get("error").is_none());
+        }
+    }
+}

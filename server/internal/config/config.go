@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -27,24 +28,34 @@ const (
 	DefaultTokenTTL = 2 * time.Hour
 	// DefaultDataPath is the default JSON file path for durable channel storage.
 	DefaultDataPath = "./data/channels.json"
+	// DefaultMCPEnabled enables the native Streamable HTTP MCP endpoint by default.
+	DefaultMCPEnabled = true
+	// DefaultMCPPath is the default HTTP path for the Streamable HTTP MCP endpoint.
+	DefaultMCPPath = "/mcp"
+	// DefaultMCPAllowDebugTools enables synthetic debug MCP tools by default for local dev.
+	DefaultMCPAllowDebugTools = true
 )
 
 // Config holds runtime configuration for mumbo-server.
 type Config struct {
-	ListenAddr        string
-	LiveKitURL        string
-	LiveKitAPIKey     string
-	LiveKitAPISecret  string
-	DataPath          string
-	ServerName        string
-	ServerVersion     string
-	ProtocolVersion   string
-	ReadHeaderTimeout time.Duration
-	ReadTimeout       time.Duration
-	WriteTimeout      time.Duration
-	IdleTimeout       time.Duration
-	ShutdownTimeout   time.Duration
-	TokenTTL          time.Duration
+	ListenAddr         string
+	LiveKitURL         string
+	LiveKitAPIKey      string
+	LiveKitAPISecret   string
+	DataPath           string
+	ServerName         string
+	ServerVersion      string
+	ProtocolVersion    string
+	ReadHeaderTimeout  time.Duration
+	ReadTimeout        time.Duration
+	WriteTimeout       time.Duration
+	IdleTimeout        time.Duration
+	ShutdownTimeout    time.Duration
+	TokenTTL           time.Duration
+	MCPEnabled         bool
+	MCPPath            string
+	MCPAuthToken       string
+	MCPAllowDebugTools bool
 }
 
 // LoadFromEnv returns a Config populated from environment variables with safe
@@ -56,20 +67,40 @@ func LoadFromEnv() (Config, error) {
 	}
 
 	cfg := Config{
-		ListenAddr:        envOrDefault("MUMBO_LISTEN_ADDR", DefaultListenAddr),
-		LiveKitURL:        envOrDefault("LIVEKIT_URL", DefaultLiveKitURL),
-		LiveKitAPIKey:     envOrDefault("LIVEKIT_API_KEY", DefaultLiveKitAPIKey),
-		LiveKitAPISecret:  envOrDefault("LIVEKIT_API_SECRET", DefaultLiveKitAPISecret),
-		DataPath:          dataPath,
-		ServerName:        envOrDefault("MUMBO_SERVER_NAME", DefaultServerName),
-		ServerVersion:     envOrDefault("MUMBO_SERVER_VERSION", DefaultServerVersion),
-		ProtocolVersion:   DefaultProtocolVersion,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		ShutdownTimeout:   10 * time.Second,
-		TokenTTL:          DefaultTokenTTL,
+		ListenAddr:         envOrDefault("MUMBO_LISTEN_ADDR", DefaultListenAddr),
+		LiveKitURL:         envOrDefault("LIVEKIT_URL", DefaultLiveKitURL),
+		LiveKitAPIKey:      envOrDefault("LIVEKIT_API_KEY", DefaultLiveKitAPIKey),
+		LiveKitAPISecret:   envOrDefault("LIVEKIT_API_SECRET", DefaultLiveKitAPISecret),
+		DataPath:           dataPath,
+		ServerName:         envOrDefault("MUMBO_SERVER_NAME", DefaultServerName),
+		ServerVersion:      envOrDefault("MUMBO_SERVER_VERSION", DefaultServerVersion),
+		ProtocolVersion:    DefaultProtocolVersion,
+		ReadHeaderTimeout:  5 * time.Second,
+		ReadTimeout:        15 * time.Second,
+		WriteTimeout:       15 * time.Second,
+		IdleTimeout:        60 * time.Second,
+		ShutdownTimeout:    10 * time.Second,
+		TokenTTL:           DefaultTokenTTL,
+		MCPEnabled:         DefaultMCPEnabled,
+		MCPPath:            envOrDefault("MUMBO_MCP_PATH", DefaultMCPPath),
+		MCPAuthToken:       strings.TrimSpace(os.Getenv("MUMBO_MCP_AUTH_TOKEN")),
+		MCPAllowDebugTools: DefaultMCPAllowDebugTools,
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_MCP_ENABLED")); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_MCP_ENABLED %q: %w", raw, err)
+		}
+		cfg.MCPEnabled = enabled
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_MCP_DEBUG_TOOLS")); raw != "" {
+		allow, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_MCP_DEBUG_TOOLS %q: %w", raw, err)
+		}
+		cfg.MCPAllowDebugTools = allow
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_TOKEN_TTL")); raw != "" {
@@ -113,6 +144,12 @@ func (c Config) Validate() error {
 	}
 	if c.ShutdownTimeout <= 0 {
 		return errors.New("shutdown timeout must be positive")
+	}
+	if c.MCPEnabled {
+		path := strings.TrimSpace(c.MCPPath)
+		if path == "" || !strings.HasPrefix(path, "/") {
+			return errors.New("MUMBO_MCP_PATH must be non-empty and start with /")
+		}
 	}
 	return nil
 }

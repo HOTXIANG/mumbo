@@ -3,34 +3,53 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/HOTXIANG/mumbo/server/internal/api"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
+	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+	"github.com/HOTXIANG/mumbo/server/internal/mcp"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
 )
 
 const reconcileTimeout = 5 * time.Second
 
 func main() {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
+	mcpStdio := flag.Bool("mcp-stdio", false, "Serve the Mumbo control-plane MCP server over stdin/stdout (logs go to stderr)")
+	flag.Parse()
+
+	if envRaw := strings.TrimSpace(os.Getenv("MUMBO_MCP_STDIO")); envRaw != "" {
+		if parsed, err := strconv.ParseBool(envRaw); err == nil && parsed {
+			*mcpStdio = true
+		}
+	}
+
+	logOutput := os.Stdout
+	if *mcpStdio {
+		// Stdout carries framed JSON-RPC messages in stdio MCP mode.
+		logOutput = os.Stderr
+	}
+	logger := slog.New(slog.NewTextHandler(logOutput, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 	}))
 
-	if err := run(logger); err != nil {
+	if err := run(logger, *mcpStdio); err != nil {
 		logger.Error("server exited with error", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(logger *slog.Logger) error {
+func run(logger *slog.Logger, mcpStdio bool) error {
 	cfg, err := config.LoadFromEnv()
 	if err != nil {
 		return err
@@ -57,6 +76,18 @@ func run(logger *slog.Logger) error {
 		logger.Info("channel persistence disabled; using in-memory store")
 	}
 
+	eventLog := events.NewLog(events.DefaultLogCapacity)
+	mcpPresence := events.NewPresenceStore()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if mcpStdio {
+		mcpServer := mcp.NewMumboServer(cfg, store, minter, eventLog, mcpPresence)
+		logger.Info("mumbo-server MCP stdio mode started", "version", cfg.ServerVersion)
+		return mcpServer.ServeStdio(ctx, os.Stdin, os.Stdout)
+	}
+
 	roomManager, err := livekit.NewTwirpRoomManager(cfg.LiveKitURL, cfg.LiveKitAPIKey, cfg.LiveKitAPISecret)
 	if err != nil {
 		return err
@@ -76,6 +107,8 @@ func run(logger *slog.Logger) error {
 		logger,
 		api.WithRoomManager(roomManager),
 		api.WithPresenceTracker(tracker),
+		api.WithEventLog(eventLog),
+		api.WithPresenceStore(mcpPresence),
 	)
 
 	srv := &http.Server{
@@ -87,15 +120,14 @@ func run(logger *slog.Logger) error {
 		IdleTimeout:       cfg.IdleTimeout,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
 	errCh := make(chan error, 1)
 	go func() {
 		logger.Info("mumbo-server listening",
 			"addr", cfg.ListenAddr,
 			"livekit_url", cfg.LiveKitURL,
 			"version", cfg.ServerVersion,
+			"mcp_enabled", cfg.MCPEnabled,
+			"mcp_path", cfg.MCPPath,
 		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
