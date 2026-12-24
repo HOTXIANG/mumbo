@@ -221,6 +221,30 @@
                             Content="Push to Talk"
                             PointerPressed="PttButton_PointerPressed"
                             PointerReleased="PttButton_PointerReleased" />
+                    <Button x:Name="AudioSettingsButton"
+                            Content="Audio Settings">
+                        <Button.Flyout>
+                            <Flyout Placement="Top"
+                                    Opening="AudioSettingsFlyout_Opening">
+                                <StackPanel Width="280" Spacing="10">
+                                    <TextBlock Text="Audio Settings"
+                                               Style="{ThemeResource SubtitleTextBlockStyle}" />
+                                    <ComboBox x:Name="InputDeviceComboBox"
+                                              Header="Input Device"
+                                              HorizontalAlignment="Stretch"
+                                              SelectionChanged="InputDeviceComboBox_SelectionChanged" />
+                                    <ComboBox x:Name="OutputDeviceComboBox"
+                                              Header="Output Device"
+                                              HorizontalAlignment="Stretch"
+                                              SelectionChanged="OutputDeviceComboBox_SelectionChanged" />
+                                    <Button x:Name="RefreshAudioDevicesButton"
+                                            Content="Refresh Devices"
+                                            HorizontalAlignment="Right"
+                                            Click="RefreshAudioDevicesButton_Click" />
+                                </StackPanel>
+                            </Flyout>
+                        </Button.Flyout>
+                    </Button>
                 </StackPanel>
 
                 <StackPanel Grid.Column="1"

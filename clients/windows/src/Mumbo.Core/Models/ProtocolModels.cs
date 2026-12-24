@@ -173,3 +173,33 @@ public sealed record ToastMessage(
     string Title,
     string Message,
     ToastSeverity Severity);
+
+/// <summary>Direction of an audio device matching <c>mumbo-voice</c> <c>AudioDeviceKind</c>.</summary>
+public enum AudioDeviceKind
+{
+    Input = 0,
+    Output = 1,
+}
+
+/// <summary>Descriptor for an available audio input or output device.</summary>
+public sealed record AudioDeviceInfo(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("kind")] string Kind,
+    [property: JsonPropertyName("index")] int Index = 0,
+    [property: JsonPropertyName("is_default")] bool IsDefault = false);
+
+/// <summary>Enumerated audio input/output devices and active selections from <c>mumbo-voice</c>.</summary>
+public sealed record AudioDeviceList(
+    [property: JsonPropertyName("inputs")] IReadOnlyList<AudioDeviceInfo> Inputs,
+    [property: JsonPropertyName("outputs")] IReadOnlyList<AudioDeviceInfo> Outputs,
+    [property: JsonPropertyName("selected_input_id")] string? SelectedInputId = null,
+    [property: JsonPropertyName("selected_output_id")] string? SelectedOutputId = null)
+{
+    public static AudioDeviceList Empty { get; } = new([], []);
+}
+
+/// <summary>Persisted user preferences for audio input/output devices.</summary>
+public sealed record AudioDevicePreferences(
+    [property: JsonPropertyName("input_device_id")] string? InputDeviceId = null,
+    [property: JsonPropertyName("output_device_id")] string? OutputDeviceId = null);
