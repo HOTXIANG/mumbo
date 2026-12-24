@@ -22,6 +22,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public private(set) var outputDevices: [MumboAudioDevice] = []
     public private(set) var selectedInputDeviceID: String?
     public private(set) var selectedOutputDeviceID: String?
+    public var rackMeterSnapshot: MumboAudioRackMeterSnapshot {
+        LiveKitAudioRackBridge.shared.meterSnapshot()
+    }
     public var onStateChange: (() -> Void)?
     public var onChatMessageReceived: ((MumboChatMessage) -> Void)?
 
@@ -58,6 +61,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
         do {
             try await newRoom.connect(url: joinToken.url, token: joinToken.token)
+            LiveKitAudioRackBridge.shared.attachProcessors()
             applyAllRemoteAudioPlayoutVolumes(in: newRoom)
 
             let shouldEnableMic = !isMuted && !isDeafened
@@ -68,6 +72,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             startMeteringLoop()
             rebuildParticipants()
         } catch {
+            LiveKitAudioRackBridge.shared.detachProcessors()
             stopMeteringLoop()
             stopObservingAudioDevices()
             newRoom.remove(delegate: proxy)
@@ -84,6 +89,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     public func disconnect() async {
+        LiveKitAudioRackBridge.shared.detachProcessors()
         stopMeteringLoop()
         stopObservingAudioDevices()
 
@@ -198,6 +204,74 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         onChatMessageReceived?(message)
     }
 
+    public func fetchConnectionStats() async -> MumboConnectionStats? {
+        guard let room, case .connected = connectionState else { return nil }
+
+        let meter = LiveKitAudioRackBridge.shared.meterSnapshot()
+        let quality: String = {
+            switch room.localParticipant.connectionQuality {
+            case .excellent: return "excellent"
+            case .good: return "good"
+            case .poor: return "poor"
+            case .lost: return "lost"
+            case .unknown: return "unknown"
+            @unknown default: return "unknown"
+            }
+        }()
+
+        var outboundBps: UInt64 = 0
+        var inboundBps: UInt64 = 0
+        var totalLost: Int64 = 0
+        var rttMs: Double?
+        var jitterMs: Double?
+        var codecName = "opus"
+
+        for publication in room.localParticipant.audioTracks {
+            guard let stats = publication.track?.statistics else { continue }
+            for out in stats.outboundRtpStream {
+                outboundBps += out.bps
+            }
+            if rttMs == nil, let pairRTT = stats.iceCandidatePair.first?.currentRoundTripTime {
+                rttMs = pairRTT * 1000.0
+            }
+            if let codec = stats.codec.first?.mimeType, !codec.isEmpty {
+                codecName = codec
+            }
+        }
+
+        for remote in room.remoteParticipants.values {
+            for publication in remote.audioTracks {
+                guard let stats = publication.track?.statistics else { continue }
+                for inbound in stats.inboundRtpStream {
+                    inboundBps += inbound.bps
+                    totalLost += inbound.packetsLost ?? 0
+                    if jitterMs == nil, let jitter = inbound.jitter {
+                        jitterMs = jitter * 1000.0
+                    }
+                }
+                if rttMs == nil, let pairRTT = stats.iceCandidatePair.first?.currentRoundTripTime {
+                    rttMs = pairRTT * 1000.0
+                }
+            }
+        }
+
+        return MumboConnectionStats(
+            serverName: room.name ?? activeRoomName,
+            roomName: activeRoomName,
+            channelName: activeChannelID,
+            connectionQuality: quality,
+            rttMs: rttMs,
+            inboundBitrateKbps: Double(inboundBps) / 1000.0,
+            outboundBitrateKbps: Double(outboundBps) / 1000.0,
+            packetsLost: totalLost,
+            jitterMs: jitterMs,
+            audioCodec: codecName,
+            sampleRateHz: meter.sampleRateHz,
+            activeInputPluginCount: meter.activeInputPlugins,
+            activeMasterPluginCount: meter.activeMasterPlugins
+        )
+    }
+
     // MARK: - Audio Devices
 
     private func startObservingAudioDevices() {
@@ -307,6 +381,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     fileprivate func handleRoomDidDisconnect(error: LiveKitError?) {
         guard room != nil else { return }
+        LiveKitAudioRackBridge.shared.detachProcessors()
         stopMeteringLoop()
         stopObservingAudioDevices()
         room = nil

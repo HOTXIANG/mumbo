@@ -21,6 +21,7 @@ public protocol VoiceTransport: AnyObject {
     var outputDevices: [MumboAudioDevice] { get }
     var selectedInputDeviceID: String? { get }
     var selectedOutputDeviceID: String? { get }
+    var rackMeterSnapshot: MumboAudioRackMeterSnapshot { get }
     var onStateChange: (() -> Void)? { get set }
     var onChatMessageReceived: ((MumboChatMessage) -> Void)? { get set }
 
@@ -33,6 +34,7 @@ public protocol VoiceTransport: AnyObject {
     func setParticipantVolume(id: String, volume: Double) async
     func setParticipantLocalMuted(id: String, muted: Bool) async
     func sendChatMessage(_ text: String) async throws
+    func fetchConnectionStats() async -> MumboConnectionStats?
 }
 
 /// In-memory `VoiceTransport` implementation for offline tests and previews.
@@ -65,6 +67,8 @@ public final class MockVoiceTransport: VoiceTransport {
     }
     public private(set) var selectedInputDeviceID: String? = "default-in"
     public private(set) var selectedOutputDeviceID: String? = "default-out"
+    public var rackMeterSnapshot: MumboAudioRackMeterSnapshot = .empty
+    public var mockConnectionStats: MumboConnectionStats?
     public var onStateChange: (() -> Void)?
     public var onChatMessageReceived: ((MumboChatMessage) -> Void)?
 
@@ -148,6 +152,28 @@ public final class MockVoiceTransport: VoiceTransport {
             body: text
         )
         onChatMessageReceived?(message)
+    }
+
+    public func fetchConnectionStats() async -> MumboConnectionStats? {
+        if let mockConnectionStats {
+            return mockConnectionStats
+        }
+        guard case let .connected(roomName) = connectionState else { return nil }
+        return MumboConnectionStats(
+            serverName: "Mock Server",
+            roomName: roomName,
+            channelName: lastJoinToken?.channelID ?? "root",
+            connectionQuality: "excellent",
+            rttMs: 12.0,
+            inboundBitrateKbps: 32.0,
+            outboundBitrateKbps: 32.0,
+            packetsLost: 0,
+            jitterMs: 1.5,
+            audioCodec: "opus",
+            sampleRateHz: rackMeterSnapshot.sampleRateHz,
+            activeInputPluginCount: rackMeterSnapshot.activeInputPlugins,
+            activeMasterPluginCount: rackMeterSnapshot.activeMasterPlugins
+        )
     }
 
     /// Simulates a real-time transport state change (e.g., speaking indicator update).

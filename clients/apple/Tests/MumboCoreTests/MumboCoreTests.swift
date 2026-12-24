@@ -620,4 +620,140 @@ final class MumboCoreTests: XCTestCase {
         XCTAssertEqual(store.chatMessages(for: "root").count, 2)
         XCTAssertEqual(store.chatMessages(for: "root").last?.senderName, "Bob")
     }
+
+    // MARK: - Audio Plugin Rack Presets, Recovery, Preferences & Stats
+
+    func testAudioPluginChainPresetCodableUniqueNameMatchesAndAvailability() throws {
+        let pluginA = MumboTrackPlugin(
+            id: "id-1",
+            name: "Compressor",
+            subtitle: "Apple · Effect",
+            source: .audioUnit,
+            identifier: "au:1635083896:1668247664:1634758764",
+            bypassed: false,
+            stageGain: 1.25,
+            autoLoad: true,
+            savedParameterValues: ["0": 0.5, "1": -12.0]
+        )
+        let existing = [
+            MumboAudioPluginChainPreset(id: "p1", name: "Voice Chain", slotCount: 1, plugins: [pluginA]),
+            MumboAudioPluginChainPreset(id: "p2", name: "Voice Chain 2", slotCount: 1, plugins: [pluginA])
+        ]
+
+        XCTAssertEqual(MumboAudioPluginChainPreset.uniqueName("Voice Chain", existing: existing), "Voice Chain 3")
+        XCTAssertEqual(MumboAudioPluginChainPreset.uniqueName("   ", existing: existing), "Untitled Preset")
+
+        let preset = existing[0]
+        let clones = preset.makePlugins()
+        XCTAssertEqual(clones.count, 1)
+        XCTAssertNotEqual(clones[0].id, pluginA.id)
+        XCTAssertTrue(preset.matches(clones))
+
+        var modified = clones
+        modified[0].stageGain = 0.8
+        XCTAssertFalse(preset.matches(modified))
+
+        XCTAssertTrue(preset.isAvailable(in: ["au:1635083896:1668247664:1634758764"]))
+        XCTAssertFalse(preset.isAvailable(in: ["au:1635083896:9999999:1634758764"]))
+
+        let file = preset.makeFile(sourceTrackKey: MumboTrackKey.input.rawKey, sourceTrackTitle: "Input Track")
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(file)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decodedFile = try decoder.decode(MumboTrackChainPresetFile.self, from: data)
+        let reimported = MumboAudioPluginChainPreset(file: decodedFile)
+        XCTAssertEqual(reimported.name, "Voice Chain")
+        XCTAssertTrue(preset.matches(reimported.plugins))
+
+        XCTAssertEqual(MumboTrackKey(rawKey: "input"), .input)
+        XCTAssertEqual(MumboTrackKey(rawKey: "masterBus"), .masterBus)
+        XCTAssertEqual(MumboTrackKey(rawKey: "remote:alice"), .remoteUser(identity: "alice"))
+        XCTAssertNil(MumboTrackKey(rawKey: "invalid"))
+    }
+
+    func testSafeModeRecoveryStoreLifecycle() {
+        let store = MumboSafeModeRecoveryStore(
+            userDefaults: testDefaults,
+            pendingKey: "test.pending",
+            lifecycleKey: "test.lifecycle"
+        )
+        XCTAssertFalse(store.evaluateStartupRecovery().shouldOfferSafeMode)
+
+        store.beginVerification(for: ["input", "masterBus"])
+        let crashCtx = store.evaluateStartupRecovery()
+        XCTAssertTrue(crashCtx.shouldOfferSafeMode)
+        XCTAssertEqual(crashCtx.pendingTrackKeys, ["input", "masterBus"])
+
+        // Non-crash lifecycle (background / terminating) clears stale marker.
+        store.recordLifecycleState(.terminating)
+        let cleanCtx = store.evaluateStartupRecovery()
+        XCTAssertFalse(cleanCtx.shouldOfferSafeMode)
+        XCTAssertTrue(cleanCtx.pendingTrackKeys.isEmpty)
+
+        // Marking success clears pending keys immediately.
+        store.beginVerification(for: ["input"])
+        store.markVerificationSucceeded()
+        XCTAssertFalse(store.evaluateStartupRecovery().shouldOfferSafeMode)
+    }
+
+    @MainActor
+    func testPreferencesStorePersistenceAndClamping() {
+        let prefs1 = MumboPreferencesStore(userDefaults: testDefaults)
+        prefs1.colorSchemeOption = .dark
+        prefs1.pttHotkeyCode = MumboPTTHotkeyOption.leftShift.rawValue
+        prefs1.vadLowerThreshold = 0.2
+        prefs1.vadUpperThreshold = 0.1 // clamped up to >= lower
+        prefs1.pluginHostBufferFrames = 50 // clamped up to >= 128
+        prefs1.voiceProcessingEnabled = false
+        prefs1.showPTTButton = true
+        prefs1.transmitMode = .ptt
+
+        let prefs2 = MumboPreferencesStore(userDefaults: testDefaults)
+        XCTAssertEqual(prefs2.colorSchemeOption, .dark)
+        XCTAssertEqual(prefs2.pttHotkeyCode, MumboPTTHotkeyOption.leftShift.rawValue)
+        XCTAssertEqual(prefs2.vadLowerThreshold, 0.2, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(prefs2.vadUpperThreshold, prefs2.vadLowerThreshold)
+        XCTAssertEqual(prefs2.pluginHostBufferFrames, 128)
+        XCTAssertFalse(prefs2.voiceProcessingEnabled)
+        XCTAssertTrue(prefs2.showPTTButton)
+        XCTAssertEqual(prefs2.transmitMode, .ptt)
+    }
+
+    @MainActor
+    func testMockVoiceTransportStatsAndRackMeter() async throws {
+        let transport = MockVoiceTransport()
+        let disconnectedStats = await transport.fetchConnectionStats()
+        XCTAssertNil(disconnectedStats)
+
+        transport.rackMeterSnapshot = MumboAudioRackMeterSnapshot(
+            inputRMS: 0.12,
+            inputPeak: 0.45,
+            outputRMS: 0.08,
+            outputPeak: 0.30,
+            activeInputPlugins: 2,
+            activeMasterPlugins: 1,
+            sampleRateHz: 48_000,
+            bufferFrames: 480
+        )
+
+        let join = JoinTokenResponse(
+            url: "ws://localhost:7880",
+            token: "jwt",
+            channelID: "root",
+            roomName: "mumbo-root",
+            identity: "alice",
+            displayName: "Alice",
+            expiresAt: "2026-12-25T00:00:00Z"
+        )
+        try await transport.connect(using: join)
+
+        let stats = await transport.fetchConnectionStats()
+        XCTAssertNotNil(stats)
+        XCTAssertEqual(stats?.roomName, "mumbo-root")
+        XCTAssertEqual(stats?.activeInputPluginCount, 2)
+        XCTAssertEqual(stats?.activeMasterPluginCount, 1)
+        XCTAssertEqual(stats?.sampleRateHz, 48_000)
+    }
 }

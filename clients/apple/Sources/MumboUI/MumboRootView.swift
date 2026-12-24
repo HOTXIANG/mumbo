@@ -113,14 +113,25 @@ public struct MumboRootView: View {
 /// NeoMumble-styled workspace switching between `WelcomeView` and the connected `NavigationSplitView`.
 public struct MumboWorkspaceView: View {
     @ObservedObject var store: MumboSessionStore
+    @ObservedObject var preferences: MumboPreferencesStore
+    @ObservedObject var rackManager: AudioPluginRackManager
 
     @State private var selectedChannelID: String?
     @State private var parentForNewChannel: MumboChannel?
     @State private var channelPendingDelete: MumboChannel?
     @State private var showingAudioSettings = false
+    @State private var showingAudioMixer = false
+    @State private var showingConnectionStats = false
+    @State private var showingPreferences = false
 
-    public init(store: MumboSessionStore) {
+    public init(
+        store: MumboSessionStore,
+        preferences: MumboPreferencesStore? = nil,
+        rackManager: AudioPluginRackManager? = nil
+    ) {
         self.store = store
+        self.preferences = preferences ?? MumboPreferencesStore()
+        self.rackManager = rackManager ?? .shared
     }
 
     private var rootChannelID: String {
@@ -157,7 +168,10 @@ public struct MumboWorkspaceView: View {
 
             #if os(macOS)
             if store.isConnectedToServer && isPTTActive {
-                PTTKeyboardMonitor(isEnabled: true) { transmitting in
+                PTTKeyboardMonitor(
+                    isEnabled: true,
+                    hotkeyCode: UInt16(preferences.pttHotkeyCode)
+                ) { transmitting in
                     Task { await store.setPushToTalkTransmitting(transmitting) }
                 }
             }
@@ -175,6 +189,15 @@ public struct MumboWorkspaceView: View {
         .animation(.spring(response: 0.28, dampingFraction: 0.85), value: store.toast?.id)
         .sheet(isPresented: $showingAudioSettings) {
             AudioSettingsView(store: store)
+        }
+        .sheet(isPresented: $showingAudioMixer) {
+            AudioPluginMixerView(rackManager: rackManager, store: store)
+        }
+        .sheet(isPresented: $showingConnectionStats) {
+            UserStatsView(store: store)
+        }
+        .sheet(isPresented: $showingPreferences) {
+            PreferencesView(store: store, preferences: preferences, rackManager: rackManager)
         }
         .sheet(item: $parentForNewChannel) { parent in
             ChannelEditSheet(parentChannel: parent) { parentID, name, description, position, maxUsers in
@@ -249,6 +272,27 @@ public struct MumboWorkspaceView: View {
                 ToolbarItemGroup(placement: .automatic) {
                     macAudioToolbarButton(control: .deafen)
                     macAudioToolbarButton(control: .mute)
+
+                    Button {
+                        showingAudioMixer = true
+                    } label: {
+                        Image(systemName: "waveform.path.ecg")
+                    }
+                    .help("Audio Plugin Mixer")
+
+                    Button {
+                        showingConnectionStats = true
+                    } label: {
+                        Image(systemName: "chart.bar.xaxis")
+                    }
+                    .help("Connection Stats & Server Info")
+
+                    Button {
+                        showingPreferences = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .help("Preferences")
 
                     Button {
                         showingAudioSettings = true
