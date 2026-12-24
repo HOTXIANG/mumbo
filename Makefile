@@ -1,4 +1,4 @@
-.PHONY: dev-livekit dev-server dev-admin dev-admin-mock dev-mcp-stdio dev-desktop-mcp dev-apple-mcp dev-dashboard test-server test-admin test-apple test-core test-governance test-mcp-agent test-all build-admin-embedded lint
+.PHONY: dev-livekit dev-server dev-admin dev-admin-mock dev-mcp-stdio dev-desktop-mcp dev-apple-mcp dev-dashboard test-server test-admin test-apple test-core test-governance test-mcp-agent test-real-user-gate test-all build-admin-embedded lint
 
 LIVEKIT_SRC_DIR ?= /Users/hotxiang/Coding/livekit
 MUMBO_LISTEN_ADDR ?= :8080
@@ -69,6 +69,9 @@ test-governance:
 
 test-mcp-agent:
 	python3 -B scripts/mcp_agent_e2e.py
+
+test-real-user-gate:
+	python3 -B -m unittest scripts/test_qa_real_user_gate.py -v
 
 test-all: test-server test-admin test-apple test-core test-governance test-mcp-agent
 
