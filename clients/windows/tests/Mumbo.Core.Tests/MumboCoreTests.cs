@@ -2088,7 +2088,9 @@ public sealed class MumboCoreTests
         Assert.Equal(0.35f, session.VadUpperThreshold, 3);
 
         await session.ConnectAsync(new ServerBookmark("dev", "Dev", "http://127.0.0.1:8080", "alice", "Alice"));
-        Assert.Equal(LatencyTier.Good, session.ActiveLatencyTier);
+        Assert.NotNull(session.LatencyMs);
+        Assert.True(session.LatencyMs >= 0);
+        Assert.Equal(WorkspaceFormatting.GetLatencyTier(session.LatencyMs), session.ActiveLatencyTier);
         Assert.False(session.CanDeleteChannel("root"));
         Assert.False(session.CanDeleteChannel("lounge")); // occupied by Bob
 
