@@ -68,6 +68,29 @@ int32_t mumbo_voice_set_deafened(MumboVoiceHandle *handle, bool deafened);
 int32_t mumbo_voice_set_transmitting(MumboVoiceHandle *handle, bool transmitting);
 
 /**
+ * Updates the dual-threshold VAD hysteresis configuration on handle.
+ * Out-of-range and non-finite (NaN / Inf) parameters are safely clamped:
+ * - lower_threshold / upper_threshold clamped to [0.0, 1.0] with upper >= lower
+ * - hold_duration_ms finite and positive, otherwise 0.0
+ * - min_attack_frames clamped to >= 1
+ * Returns 0 on success, non-zero on error.
+ */
+int32_t mumbo_voice_set_vad_config(
+    MumboVoiceHandle *handle,
+    float lower_threshold,
+    float upper_threshold,
+    double hold_duration_ms,
+    uint32_t min_attack_frames
+);
+
+/**
+ * Updates Push-to-Talk active state on handle, enforcing deafened => muted and
+ * blocking transmission while disconnected or muted.
+ * Returns 0 on success, non-zero on error.
+ */
+int32_t mumbo_voice_set_ptt_active(MumboVoiceHandle *handle, bool active);
+
+/**
  * Returns a heap-allocated NUL-terminated JSON snapshot of the session state.
  * Caller must release the returned pointer with mumbo_voice_free_string.
  * Returns NULL if handle is NULL or serialization fails.
