@@ -271,6 +271,50 @@ public enum MumboColorSchemeOption: String, CaseIterable, Identifiable, Codable,
     }
 }
 
+public struct MumboNotificationPreferences: Codable, Equatable, Sendable {
+    public static let defaults = MumboNotificationPreferences()
+
+    public var userJoinedChannel: Bool
+    public var userLeftChannel: Bool
+    public var userJoinedServer: Bool
+    public var userLeftServer: Bool
+    public var channelMessage: Bool
+    public var directMessage: Bool
+    public var serverDisconnected: Bool
+    public var mutedOrDeafenedByAdmin: Bool
+
+    public init(
+        userJoinedChannel: Bool = true,
+        userLeftChannel: Bool = true,
+        userJoinedServer: Bool = false,
+        userLeftServer: Bool = false,
+        channelMessage: Bool = true,
+        directMessage: Bool = true,
+        serverDisconnected: Bool = true,
+        mutedOrDeafenedByAdmin: Bool = true
+    ) {
+        self.userJoinedChannel = userJoinedChannel
+        self.userLeftChannel = userLeftChannel
+        self.userJoinedServer = userJoinedServer
+        self.userLeftServer = userLeftServer
+        self.channelMessage = channelMessage
+        self.directMessage = directMessage
+        self.serverDisconnected = serverDisconnected
+        self.mutedOrDeafenedByAdmin = mutedOrDeafenedByAdmin
+    }
+
+    public var hasAnyEnabled: Bool {
+        userJoinedChannel
+            || userLeftChannel
+            || userJoinedServer
+            || userLeftServer
+            || channelMessage
+            || directMessage
+            || serverDisconnected
+            || mutedOrDeafenedByAdmin
+    }
+}
+
 @MainActor
 public final class MumboPreferencesStore: ObservableObject {
     nonisolated public static let defaultParticipantAudioStorageKey = "mumbo.prefs.participantAudio.v1"
@@ -291,6 +335,7 @@ public final class MumboPreferencesStore: ObservableObject {
         static let vadUpperThreshold = "mumbo.prefs.vadUpperThreshold"
         static let vadSilenceHoldMs = "mumbo.prefs.vadSilenceHoldMs"
         static let inputMicGainPercent = "mumbo.prefs.inputMicGainPercent"
+        static let inputChannelMapping = "mumbo.prefs.inputChannelMapping.v1"
         static let sidetoneEnabled = "mumbo.prefs.sidetoneEnabled"
         static let sidetoneVolumePercent = "mumbo.prefs.sidetoneVolumePercent"
         static let hasCompletedVADOnboarding = "mumbo.prefs.hasCompletedVADOnboarding"
@@ -303,6 +348,10 @@ public final class MumboPreferencesStore: ObservableObject {
         static let globalOutputVolume = "mumbo.prefs.globalOutputVolume"
         static let speakerOutputPreferred = "mumbo.prefs.speakerOutputPreferred"
         static let showHiddenChannels = "mumbo.prefs.showHiddenChannels"
+        static let notificationsEnabled = "mumbo.prefs.notificationsEnabled"
+        static let notificationPreferences = "mumbo.prefs.notificationPreferences.v1"
+        static let defaultLogLevel = "mumbo.prefs.logging.defaultLevel"
+        static let logCategoryOverrides = "mumbo.prefs.logging.categoryOverrides.v1"
     }
 
     private let userDefaults: UserDefaults
@@ -388,6 +437,29 @@ public final class MumboPreferencesStore: ObservableObject {
         MumboMicGainLimiter.sanitizeGain(Float(inputMicGainPercent / 100.0))
     }
 
+    /// Multichannel soundcard input mapping (Mono `1..N` or Stereo Pair `L,R`), clamped safely on device changes.
+    @Published public var inputChannelMapping: MumboInputChannelMapping {
+        didSet {
+            let clamped = inputChannelMapping.clamped(forDeviceChannelCount: MumboInputChannelMapping.maxAllowedChannelIndex)
+            if clamped != inputChannelMapping {
+                inputChannelMapping = clamped
+                return
+            }
+            if let data = try? JSONEncoder().encode(clamped) {
+                userDefaults.set(data, forKey: Keys.inputChannelMapping)
+            }
+        }
+    }
+
+    /// Clamps persisted input channel mapping indices safely when an input device drops channel count.
+    public func clampInputChannelMapping(forDeviceChannelCount channelCount: Int) {
+        guard channelCount > 0 else { return }
+        let clamped = inputChannelMapping.clamped(forDeviceChannelCount: channelCount)
+        if clamped != inputChannelMapping {
+            inputChannelMapping = clamped
+        }
+    }
+
     /// Whether sidetone preference is enabled (audible AU sidetone DSP bus routing is out of scope here).
     @Published public var sidetoneEnabled: Bool {
         didSet { userDefaults.set(sidetoneEnabled, forKey: Keys.sidetoneEnabled) }
@@ -460,6 +532,22 @@ public final class MumboPreferencesStore: ObservableObject {
         }
     }
 
+    @Published public var notificationsEnabled: Bool {
+        didSet { userDefaults.set(notificationsEnabled, forKey: Keys.notificationsEnabled) }
+    }
+
+    @Published public var notificationPreferences: MumboNotificationPreferences {
+        didSet { persistNotificationPreferences() }
+    }
+
+    @Published public var defaultLogLevel: MumboLogLevel {
+        didSet { userDefaults.set(defaultLogLevel.label, forKey: Keys.defaultLogLevel) }
+    }
+
+    @Published public var logCategoryOverrides: [MumboLogCategory: MumboLogLevel] {
+        didSet { persistLogCategoryOverrides() }
+    }
+
     /// Persisted per-user audio overrides grouped by canonical `serverKey` -> `identity`.
     /// Default entries (`volume == 1.0 && !isLocallyMuted`) and empty server maps are pruned automatically.
     @Published public private(set) var participantAudioPreferencesByServer: [String: [String: ParticipantAudioPreference]]
@@ -521,6 +609,8 @@ public final class MumboPreferencesStore: ObservableObject {
         }()
         self.inputMicGainPercent = MumboMicGainLimiter.sanitizePercent(savedMicGainPercent)
 
+        self.inputChannelMapping = Self.loadInputChannelMapping(from: userDefaults, key: Keys.inputChannelMapping)
+
         self.sidetoneEnabled = userDefaults.object(forKey: Keys.sidetoneEnabled) as? Bool ?? false
         let savedSidetoneVolume: Double = {
             if let num = userDefaults.object(forKey: Keys.sidetoneVolumePercent) as? NSNumber,
@@ -562,6 +652,12 @@ public final class MumboPreferencesStore: ObservableObject {
             return 0.25
         }()
         self.prioritySpeakerDuckFactor = Self.clampDuckFactor(savedDuckFactor)
+
+        self.notificationsEnabled = userDefaults.object(forKey: Keys.notificationsEnabled) as? Bool ?? false
+        self.notificationPreferences = Self.loadNotificationPreferences(from: userDefaults)
+        self.defaultLogLevel = userDefaults.string(forKey: Keys.defaultLogLevel)
+            .flatMap(MumboLogLevel.init(parsing:)) ?? .info
+        self.logCategoryOverrides = Self.loadLogCategoryOverrides(from: userDefaults)
 
         self.participantAudioPreferencesByServer = Self.loadParticipantAudioPreferences(
             from: userDefaults,
@@ -673,6 +769,92 @@ public final class MumboPreferencesStore: ObservableObject {
             }
         }
         return sanitized
+    }
+
+    // MARK: - Notifications & Diagnostics Logging Preferences (Local-Only)
+
+    public func resetNotificationPreferences() {
+        notificationPreferences = .defaults
+    }
+
+    public func setLogCategoryOverride(_ level: MumboLogLevel?, for category: MumboLogCategory) {
+        var next = logCategoryOverrides
+        if let level {
+            next[category] = level
+        } else {
+            next.removeValue(forKey: category)
+        }
+        logCategoryOverrides = next
+    }
+
+    public func resetLoggingPreferences() {
+        defaultLogLevel = .info
+        logCategoryOverrides = [:]
+    }
+
+    public func makeLogPolicy(environment: [String: String] = [:]) -> MumboLogPolicy {
+        MumboLogPolicy(
+            defaultLevel: .info,
+            localDefaultLevel: defaultLogLevel,
+            localCategoryOverrides: logCategoryOverrides,
+            environment: environment
+        )
+    }
+
+    public func effectiveLogLevel(
+        for category: MumboLogCategory,
+        environment: [String: String] = [:]
+    ) -> MumboLogLevel {
+        makeLogPolicy(environment: environment).effectiveLevel(for: category)
+    }
+
+    private func persistNotificationPreferences() {
+        if let data = try? JSONEncoder().encode(notificationPreferences) {
+            userDefaults.set(data, forKey: Keys.notificationPreferences)
+        }
+    }
+
+    private func persistLogCategoryOverrides() {
+        if logCategoryOverrides.isEmpty {
+            userDefaults.removeObject(forKey: Keys.logCategoryOverrides)
+            return
+        }
+        var rawMap: [String: String] = [:]
+        rawMap.reserveCapacity(logCategoryOverrides.count)
+        for (category, level) in logCategoryOverrides {
+            rawMap[category.rawValue] = level.label
+        }
+        if let data = try? JSONEncoder().encode(rawMap) {
+            userDefaults.set(data, forKey: Keys.logCategoryOverrides)
+        }
+    }
+
+    private static func loadNotificationPreferences(
+        from userDefaults: UserDefaults
+    ) -> MumboNotificationPreferences {
+        guard let data = userDefaults.data(forKey: Keys.notificationPreferences),
+              let decoded = try? JSONDecoder().decode(MumboNotificationPreferences.self, from: data) else {
+            return .defaults
+        }
+        return decoded
+    }
+
+    private static func loadLogCategoryOverrides(
+        from userDefaults: UserDefaults
+    ) -> [MumboLogCategory: MumboLogLevel] {
+        guard let data = userDefaults.data(forKey: Keys.logCategoryOverrides),
+              let rawMap = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return [:]
+        }
+        var parsed: [MumboLogCategory: MumboLogLevel] = [:]
+        for (rawCategory, rawLevel) in rawMap {
+            guard let category = MumboLogCategory(parsing: rawCategory),
+                  let level = MumboLogLevel(parsing: rawLevel) else {
+                continue
+            }
+            parsed[category] = level
+        }
+        return parsed
     }
 
     // MARK: - Canonical Per-User Audio Persistence
@@ -853,6 +1035,14 @@ public final class MumboPreferencesStore: ObservableObject {
             return 50.0
         }
         return min(100.0, max(0.0, raw))
+    }
+
+    private static func loadInputChannelMapping(from userDefaults: UserDefaults, key: String) -> MumboInputChannelMapping {
+        guard let data = userDefaults.data(forKey: key),
+              let decoded = try? JSONDecoder().decode(MumboInputChannelMapping.self, from: data) else {
+            return .default
+        }
+        return decoded.clamped(forDeviceChannelCount: MumboInputChannelMapping.maxAllowedChannelIndex)
     }
 
     /// Tolerantly loads persisted per-user audio preferences.

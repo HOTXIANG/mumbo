@@ -672,10 +672,13 @@ public struct MumboResolvedIdentityCache: Equatable, Sendable {
 
     public init() {}
 
-    public mutating func store(_ summary: MumboResolvedIdentitySummary) {
-        let key = (try? MumboServerURLNormalizer.canonicalKey(summary.canonicalServerURL))
-            ?? summary.canonicalServerURL
+    @discardableResult
+    public mutating func store(_ summary: MumboResolvedIdentitySummary) -> Bool {
+        guard let key = try? MumboServerURLNormalizer.canonicalKey(summary.canonicalServerURL) else {
+            return false
+        }
         entries[key] = summary
+        return true
     }
 
     public func summary(forServerURL serverURL: String) -> MumboResolvedIdentitySummary? {

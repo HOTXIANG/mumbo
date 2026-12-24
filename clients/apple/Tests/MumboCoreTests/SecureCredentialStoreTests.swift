@@ -469,4 +469,110 @@ final class SecureCredentialStoreTests: XCTestCase {
             "mbr_beta_keep"
         )
     }
+
+    @MainActor
+    func testJoinChannelBlockedWhenCredentialStoreLockedNeverSendsAnonymousRequest() async throws {
+        final class TokenRequestSpy: @unchecked Sendable {
+            private let lock = NSLock()
+            var tokenRequestCount = 0
+
+            func record(path: String) {
+                lock.lock()
+                defer { lock.unlock() }
+                if path.contains("/token") {
+                    tokenRequestCount += 1
+                }
+            }
+        }
+
+        let spy = TokenRequestSpy()
+        let urlSession = makeMockURLSession { req in
+            let path = req.url?.path ?? ""
+            spy.record(path: path)
+            let payload: Data
+            if path.hasSuffix("/api/v1/server") {
+                payload = """
+                {"name":"Test","version":"0.1.0","protocol_version":"1","livekit_url":"ws://localhost:7880","root_channel_id":"root","channel_count":1}
+                """.data(using: .utf8)!
+            } else if path.hasSuffix("/api/v1/channels") {
+                payload = """
+                {"channels":[{"id":"root","parent_id":null,"name":"Root","description":"","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-25T00:00:00Z"}]}
+                """.data(using: .utf8)!
+            } else if path.hasSuffix("/api/v1/presence") {
+                payload = #"{"participants":[]}"#.data(using: .utf8)!
+            } else {
+                payload = #"{}"#.data(using: .utf8)!
+            }
+            let response = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (response, payload)
+        }
+
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let credStore = MumboInMemoryCredentialStore()
+        let store = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: defaults,
+            credentialStore: credStore,
+            apiClientFactory: { MumboAPIClient(baseURL: $0, session: urlSession) }
+        )
+
+        let bookmark = MumboServerBookmark(
+            name: "Alpha",
+            baseURLString: "https://voice.example.com:8443/alpha",
+            identity: "alice",
+            displayName: "Alice"
+        )
+        credStore.simulatedReadError = .interactionNotAllowed
+        await store.connect(to: bookmark, autoJoinRoot: false)
+        XCTAssertTrue(store.isConnectedToServer)
+        XCTAssertTrue(store.isCredentialStoreLocked)
+
+        let rootChannel = try XCTUnwrap(store.channels.first)
+        await store.joinChannel(rootChannel)
+        XCTAssertEqual(spy.tokenRequestCount, 0)
+        XCTAssertNil(store.activeChannelID)
+    }
+
+    @MainActor
+    func testLogoutWhileCredentialStoreLockedReportsPendingLocalWipe() async throws {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let credStore = MumboInMemoryCredentialStore()
+        let store = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: defaults,
+            credentialStore: credStore
+        )
+
+        let url = "https://voice.example.com:8443/locked"
+        try store.saveAuthenticatedSession(
+            makeSessionResponse(userID: "usr_locked", refreshToken: "mbr_locked"),
+            forServerURL: url
+        )
+        credStore.simulatedDeleteError = .interactionNotAllowed
+        await store.logoutAndClearCredentials(forServerURL: url)
+
+        XCTAssertTrue(store.isCredentialStoreLocked)
+        XCTAssertNil(store.resolvedIdentity)
+        XCTAssertTrue(store.toast?.message.contains("pending unlock") == true)
+    }
+
+    func testIdentityCacheRejectsUnnormalizableURL() {
+        var cache = MumboResolvedIdentityCache()
+        let bad = MumboResolvedIdentitySummary(
+            canonicalServerURL: "https://user:secret@voice.example.com",
+            userID: "usr_bad",
+            displayName: "Bad",
+            provider: .local,
+            authMethod: "local_login"
+        )
+        XCTAssertFalse(cache.store(bad))
+        XCTAssertTrue(cache.allSummaries.isEmpty)
+    }
 }

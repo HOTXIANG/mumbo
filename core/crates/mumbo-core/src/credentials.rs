@@ -415,12 +415,16 @@ impl ResolvedIdentityCache {
         Self::default()
     }
 
-    pub fn store(&mut self, summary: ResolvedIdentitySummary) {
-        let key = normalize_server_url(&summary.canonical_server_url)
-            .unwrap_or_else(|_| summary.canonical_server_url.clone());
+    /// Stores a secret-free summary keyed by canonical server URL.
+    /// Returns `false` and discards the entry if the URL fails canonicalization.
+    pub fn store(&mut self, summary: ResolvedIdentitySummary) -> bool {
+        let Ok(key) = normalize_server_url(&summary.canonical_server_url) else {
+            return false;
+        };
         let mut stored = summary;
         stored.canonical_server_url = key.clone();
         self.entries.insert(key, stored);
+        true
     }
 
     pub fn get(&self, server_url: &str) -> Option<&ResolvedIdentitySummary> {

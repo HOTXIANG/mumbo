@@ -1394,9 +1394,12 @@ pub mod ffi {
     /// Free with [`mumbo_core_identity_cache_destroy`].
     #[no_mangle]
     pub extern "C" fn mumbo_core_identity_cache_create() -> *mut ResolvedIdentityCacheHandle {
-        Box::into_raw(Box::new(ResolvedIdentityCacheHandle(Mutex::new(
-            credentials::ResolvedIdentityCache::new(),
-        ))))
+        std::panic::catch_unwind(|| {
+            Box::into_raw(Box::new(ResolvedIdentityCacheHandle(Mutex::new(
+                credentials::ResolvedIdentityCache::new(),
+            ))))
+        })
+        .unwrap_or(std::ptr::null_mut())
     }
 
     /// Stores a secret-free JSON [`credentials::ResolvedIdentitySummary`] inside `handle`.
@@ -1424,8 +1427,11 @@ pub mod ffi {
             let Ok(mut guard) = (*handle).0.lock() else {
                 return MUMBO_CORE_ERR_INTERNAL;
             };
-            guard.store(summary);
-            MUMBO_CORE_OK
+            if guard.store(summary) {
+                MUMBO_CORE_OK
+            } else {
+                MUMBO_CORE_ERR_EXHAUSTED
+            }
         }));
         result.unwrap_or(MUMBO_CORE_ERR_INTERNAL)
     }

@@ -558,6 +558,16 @@ public final class MumboSessionStore: ObservableObject {
             }
             .store(in: &preferencesCancellables)
 
+        preferences.$inputChannelMapping
+            .sink { [weak self] mapping in
+                guard let self else { return }
+                let clamped = self.selectedInputDeviceChannelCount > 0
+                    ? mapping.clamped(forDeviceChannelCount: self.selectedInputDeviceChannelCount)
+                    : mapping
+                self.voiceTransport.setInputChannelMapping(clamped)
+            }
+            .store(in: &preferencesCancellables)
+
         preferences.$transmitMode
             .sink { [weak self] mode in
                 guard let self, self.transmitMode != mode else { return }
@@ -570,6 +580,7 @@ public final class MumboSessionStore: ObservableObject {
         syncDuckingConfigToTransport()
         voiceTransport.setVADConfiguration(preferences.vadConfiguration)
         voiceTransport.setInputMicGain(preferences.inputMicGain)
+        voiceTransport.setInputChannelMapping(preferences.inputChannelMapping)
         if transmitMode != preferences.transmitMode {
             transmitMode = preferences.transmitMode
         } else {
@@ -1238,6 +1249,15 @@ public final class MumboSessionStore: ObservableObject {
             return false
         }
 
+        if isCredentialStoreLocked {
+            showToast(
+                "Secure storage is locked — unlock before joining to preserve your identity.",
+                type: .info,
+                cooldownKey: "credential-store-locked"
+            )
+            return false
+        }
+
         let previousLoading = isLoading
         isLoading = true
         defer { isLoading = previousLoading }
@@ -1821,6 +1841,14 @@ public final class MumboSessionStore: ObservableObject {
 
     public func exitVADOnboarding(unconsumedToken: MumboAudioPreserveToken? = nil) {
         audioSessionCoordinator.exitVADOnboarding(unconsumedToken: unconsumedToken)
+    }
+
+    public var selectedInputDeviceChannelCount: Int {
+        guard let selectedID = selectedInputDeviceID,
+              let device = inputDevices.first(where: { $0.id == selectedID }) else {
+            return inputDevices.first(where: \.isDefault)?.channelCount ?? 0
+        }
+        return device.channelCount
     }
 
     public func selectInputDevice(id: String) async {
@@ -2553,6 +2581,9 @@ public final class MumboSessionStore: ObservableObject {
         outputDevices = voiceTransport.outputDevices
         selectedInputDeviceID = voiceTransport.selectedInputDeviceID
         selectedOutputDeviceID = voiceTransport.selectedOutputDeviceID
+        if selectedInputDeviceChannelCount > 0 {
+            preferences.clampInputChannelMapping(forDeviceChannelCount: selectedInputDeviceChannelCount)
+        }
         isRecording = voiceTransport.isRecording
         syncMediaFromTransport()
         syncE2EEFromTransport()
@@ -2777,7 +2808,11 @@ public final class MumboSessionStore: ObservableObject {
            canonicalTarget == nil || activeCanonical == canonicalTarget {
             await disconnectFromServer()
         }
-        showToast("Signed out and cleared stored credentials", type: .info)
+        if wipedLocked {
+            showToast("Signed out on server; local credential wipe pending unlock", type: .info)
+        } else {
+            showToast("Signed out and cleared stored credentials", type: .info)
+        }
     }
 
     private func syncIdentityForConnectedServer(_ bookmark: MumboServerBookmark) {
