@@ -355,4 +355,100 @@ final class AudioTransmitControllerTests: XCTestCase {
             .unmappedKeyCode(action: .pushToTalk, keyCode: 999)
         ])
     }
+
+    // MARK: - Continuous Mode, Silence Hold & 0–200% Soft-Limiter
+
+    func testPTTStateContinuousModeSafetyInvariants() {
+        var state = MumboPTTState(transmitMode: .continuous, isMuted: false, isDeafened: false, isConnected: false)
+        XCTAssertFalse(state.shouldTransmit)
+
+        state.handleConnected()
+        XCTAssertTrue(state.shouldTransmit)
+
+        state.setMuted(true)
+        XCTAssertFalse(state.shouldTransmit)
+
+        state.setMuted(false)
+        XCTAssertTrue(state.shouldTransmit)
+
+        state.setDeafened(true)
+        XCTAssertFalse(state.shouldTransmit)
+        XCTAssertTrue(state.isMuted)
+
+        state.setDeafened(false)
+        XCTAssertFalse(state.shouldTransmit) // preserves mute on undeafen
+
+        // Switching from PTT with active trigger to Continuous clears PTT triggers
+        state.setTransmitMode(.ptt)
+        state.pressTrigger(.hotkey)
+        XCTAssertTrue(state.shouldTransmit)
+        state.setTransmitMode(.continuous)
+        XCTAssertTrue(state.activeTriggers.isEmpty)
+        XCTAssertTrue(state.shouldTransmit)
+    }
+
+    func testSilenceHoldBoundsAnd10msSnap() {
+        XCTAssertEqual(MumboVADConfiguration.clampSilenceHoldMs(-50), 0)
+        XCTAssertEqual(MumboVADConfiguration.clampSilenceHoldMs(0), 0)
+        XCTAssertEqual(MumboVADConfiguration.clampSilenceHoldMs(125), 125)
+        XCTAssertEqual(MumboVADConfiguration.clampSilenceHoldMs(300), 300)
+        XCTAssertEqual(MumboVADConfiguration.clampSilenceHoldMs(900), 300)
+
+        XCTAssertEqual(MumboVADConfiguration.snapSilenceHoldMs(-10), 0)
+        XCTAssertEqual(MumboVADConfiguration.snapSilenceHoldMs(4), 0)
+        XCTAssertEqual(MumboVADConfiguration.snapSilenceHoldMs(5), 10)
+        XCTAssertEqual(MumboVADConfiguration.snapSilenceHoldMs(104), 100)
+        XCTAssertEqual(MumboVADConfiguration.snapSilenceHoldMs(296), 300)
+        XCTAssertEqual(MumboVADConfiguration.snapSilenceHoldMs(500), 300)
+    }
+
+    func testMicGainSoftLimiterBoundsSymmetryAndMonotonicity() {
+        // Control-plane sanitization
+        XCTAssertEqual(MumboMicGainLimiter.sanitizeGain(-0.5), 0.0)
+        XCTAssertEqual(MumboMicGainLimiter.sanitizeGain(0.0), 0.0)
+        XCTAssertEqual(MumboMicGainLimiter.sanitizeGain(1.0), 1.0)
+        XCTAssertEqual(MumboMicGainLimiter.sanitizeGain(2.0), 2.0)
+        XCTAssertEqual(MumboMicGainLimiter.sanitizeGain(5.0), 2.0)
+        XCTAssertEqual(MumboMicGainLimiter.sanitizeGain(.nan), 1.0)
+        XCTAssertEqual(MumboMicGainLimiter.sanitizeGain(.infinity), 2.0)
+        XCTAssertEqual(MumboMicGainLimiter.sanitizeGain(-.infinity), 0.0)
+
+        XCTAssertEqual(MumboMicGainLimiter.sanitizePercent(-20), 0.0)
+        XCTAssertEqual(MumboMicGainLimiter.sanitizePercent(250), 200.0)
+        XCTAssertEqual(MumboMicGainLimiter.sanitizePercent(.nan), 100.0)
+
+        // Non-finite samples and gains fail safe to 0.0 on the real-time path
+        XCTAssertEqual(MumboMicGainLimiter.apply(normalizedSample: .nan, gain: 1.5), 0.0)
+        XCTAssertEqual(MumboMicGainLimiter.apply(normalizedSample: .infinity, gain: 1.5), 0.0)
+        XCTAssertEqual(MumboMicGainLimiter.apply(normalizedSample: -.infinity, gain: 1.5), 0.0)
+        XCTAssertEqual(MumboMicGainLimiter.apply(normalizedSample: 0.5, gain: .nan), 0.0)
+        XCTAssertEqual(MumboMicGainLimiter.apply(normalizedSample: 0.5, gain: .infinity), 0.0)
+
+        // 0% gain produces silence
+        XCTAssertEqual(MumboMicGainLimiter.apply(normalizedSample: 0.8, gain: 0.0), 0.0)
+
+        // Linear pass-through within knee (<= 0.9)
+        XCTAssertEqual(MumboMicGainLimiter.apply(normalizedSample: 0.3, gain: 2.0), 0.6, accuracy: 1e-6)
+        XCTAssertEqual(MumboMicGainLimiter.apply(normalizedSample: 0.9, gain: 1.0), 0.9, accuracy: 1e-6)
+        XCTAssertEqual(MumboMicGainLimiter.apply(normalizedSample: -0.9, gain: 1.0), -0.9, accuracy: 1e-6)
+
+        // Smooth soft limiting above knee at 200% gain: strictly bounded in [-1, 1], monotonic, odd-symmetric
+        var previous: Float = -1.0
+        for step in -200...200 {
+            let sample = Float(step) / 100.0 // -2.0 ... +2.0
+            let out = MumboMicGainLimiter.apply(normalizedSample: sample, gain: 2.0)
+            let neg = MumboMicGainLimiter.apply(normalizedSample: -sample, gain: 2.0)
+            XCTAssertTrue(out.isFinite)
+            XCTAssertGreaterThanOrEqual(out, -1.0)
+            XCTAssertLessThanOrEqual(out, 1.0)
+            XCTAssertGreaterThanOrEqual(out, previous)
+            XCTAssertEqual(out, -neg, accuracy: 1e-6)
+            previous = out
+        }
+
+        // Extreme finite input never produces NaN/Inf or exceeds 1.0
+        let huge = MumboMicGainLimiter.apply(normalizedSample: Float.greatestFiniteMagnitude, gain: 2.0)
+        XCTAssertTrue(huge.isFinite)
+        XCTAssertLessThanOrEqual(huge, 1.0)
+    }
 }
