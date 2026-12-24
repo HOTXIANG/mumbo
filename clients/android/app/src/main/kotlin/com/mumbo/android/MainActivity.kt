@@ -1,0 +1,135 @@
+package com.mumbo.android
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mumbo.android.ui.MumboTheme
+import com.mumbo.core.network.Channel
+import com.mumbo.core.voice.VoiceConnectionState
+import com.mumbo.core.voice.VoiceForegroundService
+import com.mumbo.core.voice.VoiceNotificationActionListener
+import com.mumbo.feature.channels.ChannelSessionViewModel
+import com.mumbo.feature.channels.ui.ChannelTreeScreen
+import com.mumbo.feature.channels.ui.ServerListScreen
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: ChannelSessionViewModel by viewModels {
+        val app = application as MumboApplication
+        ChannelSessionViewModel.factory(voiceTransport = app.voiceTransport)
+    }
+
+    private var pendingJoinChannel: Channel? = null
+
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        val micGranted = grants[Manifest.permission.RECORD_AUDIO] == true
+        val target = pendingJoinChannel
+        pendingJoinChannel = null
+        if (micGranted && target != null) {
+            viewModel.joinChannel(target)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+
+        VoiceForegroundService.actionListener = object : VoiceNotificationActionListener {
+            override fun onToggleMute() = viewModel.toggleMute()
+            override fun onToggleDeafen() = viewModel.toggleDeafen()
+            override fun onDisconnect() = viewModel.leaveChannel()
+        }
+
+        setContent {
+            MumboTheme {
+                val state by viewModel.uiState.collectAsStateWithLifecycle()
+
+                LaunchedEffect(state.connectionState, state.isMuted, state.isDeafened) {
+                    when (val conn = state.connectionState) {
+                        is VoiceConnectionState.Connected -> {
+                            VoiceForegroundService.startOrUpdate(
+                                context = this@MainActivity,
+                                roomName = conn.roomName,
+                                isMuted = state.isMuted,
+                                isDeafened = state.isDeafened,
+                            )
+                        }
+
+                        is VoiceConnectionState.Disconnected,
+                        is VoiceConnectionState.Failed,
+                        -> VoiceForegroundService.stop(this@MainActivity)
+
+                        is VoiceConnectionState.Connecting -> Unit
+                    }
+                }
+
+                if (state.activeBookmark == null) {
+                    ServerListScreen(
+                        state = state,
+                        onConnectServer = viewModel::connectToServer,
+                        onAddServer = viewModel::addBookmark,
+                        onRemoveServer = viewModel::removeBookmark,
+                    )
+                } else {
+                    ChannelTreeScreen(
+                        state = state,
+                        onBack = viewModel::disconnectFromServer,
+                        onRefresh = viewModel::refreshChannels,
+                        onSearchQueryChange = viewModel::updateSearchQuery,
+                        onRequestJoinChannel = ::requestJoinChannelWithPermission,
+                        onLeaveChannel = viewModel::leaveChannel,
+                        onCreateChannel = { parentId, name, description ->
+                            viewModel.createChannel(
+                                parentId = parentId,
+                                name = name,
+                                description = description,
+                            )
+                        },
+                        onDeleteChannel = viewModel::deleteChannel,
+                        onToggleMute = viewModel::toggleMute,
+                        onToggleDeafen = viewModel::toggleDeafen,
+                        onTransmitModeChange = viewModel::setTransmitMode,
+                        onPttPressedChange = viewModel::setPttPressed,
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        VoiceForegroundService.actionListener = null
+        super.onDestroy()
+    }
+
+    private fun requestJoinChannelWithPermission(channel: Channel) {
+        val hasMic = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasMic) {
+            viewModel.joinChannel(channel)
+            return
+        }
+
+        val requested = buildList {
+            add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        pendingJoinChannel = channel
+        permissionLauncher.launch(requested.toTypedArray())
+    }
+}

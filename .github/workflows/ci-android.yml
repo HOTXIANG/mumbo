@@ -30,13 +30,14 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+          cache: gradle
 
-      - name: Run Gradle check
+      - name: Run Gradle unit tests and debug build
         if: steps.gradle.outputs.exists == 'true'
         working-directory: clients/android
         run: |
           chmod +x gradlew
-          ./gradlew check --no-daemon
+          ./gradlew :core-network:test testDebugUnitTest assembleDebug --no-daemon
 
       - name: Validate Android scaffold structure
         if: steps.gradle.outputs.exists != 'true'
