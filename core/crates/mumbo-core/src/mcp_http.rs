@@ -423,4 +423,28 @@ mod tests {
 
         handle.shutdown();
     }
+
+    #[test]
+    fn http_bridge_sync_channels_without_created_at() {
+        let server = Arc::new(Mutex::new(ClientMcpServer::new("desktop")));
+        let handle = spawn_loopback_http_bridge("127.0.0.1:0", server).expect("spawn bridge");
+        let addr = handle.addr();
+
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"client_sync_channels","arguments":{"channels":[{"id":"min","parent_id":null,"name":"Min","room_name":"mumbo-min"}]}}}"#;
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = send_raw(addr, &req);
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "got: {resp}");
+        let json_body = resp.split("\r\n\r\n").nth(1).expect("HTTP response body");
+        let parsed: serde_json::Value = serde_json::from_str(json_body).expect("valid JSON");
+        assert!(parsed["result"]["isError"].is_null(), "got: {parsed}");
+        let sc = &parsed["result"]["structuredContent"];
+        assert_eq!(sc["synced"], true);
+        assert_eq!(sc["channel_count"], 1);
+        assert_eq!(sc["tree"][0]["channel"]["created_at"], "");
+
+        handle.shutdown();
+    }
 }

@@ -1881,4 +1881,55 @@ mod tests {
             assert!(pr.get("error").is_none());
         }
     }
+
+    #[test]
+    fn sync_channels_defaults_missing_created_at_over_stdio() {
+        let mut srv = ClientMcpServer::new("desktop");
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "client_sync_channels",
+                "arguments": {
+                    "channels": [
+                        { "id": "min", "name": "Min", "room_name": "mumbo-min" },
+                        { "id": "null-parent", "parent_id": null, "name": "Null Parent", "room_name": "mumbo-null-parent" },
+                        { "id": "full", "parent_id": "min", "name": "Full", "room_name": "mumbo-full", "created_at": "2026-01-01T00:00:00Z" }
+                    ]
+                }
+            }
+        });
+        let input = format!("{req}\n");
+        let mut output = Vec::new();
+        srv.serve_stdio(input.as_bytes(), &mut output)
+            .expect("serve_stdio");
+
+        let resp: Value =
+            serde_json::from_slice(&output).expect("valid JSON-RPC response from stdio");
+        assert!(resp["result"]["isError"].is_null(), "got: {resp}");
+        let sc = &resp["result"]["structuredContent"];
+        assert_eq!(sc["synced"], true);
+        assert_eq!(sc["channel_count"], 3);
+
+        let tree = sc["tree"].as_array().expect("tree array");
+        let min_node = tree
+            .iter()
+            .find(|n| n["channel"]["id"] == "min")
+            .expect("min node");
+        assert_eq!(min_node["channel"]["parent_id"], Value::Null);
+        assert_eq!(min_node["channel"]["created_at"], "");
+        assert_eq!(min_node["children"][0]["channel"]["id"], "full");
+        assert_eq!(
+            min_node["children"][0]["channel"]["created_at"],
+            "2026-01-01T00:00:00Z"
+        );
+
+        let null_parent_node = tree
+            .iter()
+            .find(|n| n["channel"]["id"] == "null-parent")
+            .expect("null-parent node");
+        assert_eq!(null_parent_node["channel"]["parent_id"], Value::Null);
+        assert_eq!(null_parent_node["channel"]["created_at"], "");
+    }
 }
