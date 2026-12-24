@@ -380,7 +380,7 @@ func (m *TwirpRoomManager) computeRetryDelay(attempt int) time.Duration {
 	if m.retryBaseDelay <= 0 || attempt < 0 {
 		return 0
 	}
-	capDelay := m.retryBaseDelay
+	var capDelay time.Duration
 	if attempt >= 62 || m.retryBaseDelay > time.Duration(math.MaxInt64>>attempt) {
 		capDelay = time.Duration(math.MaxInt64)
 	} else {

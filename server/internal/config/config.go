@@ -46,7 +46,7 @@ const (
 
 // Config holds runtime configuration for mumbo-server.
 type Config struct {
-	ListenAddr         string
+	ListenAddr               string
 	LiveKitURL               string
 	LiveKitAPIKey            string
 	LiveKitAPISecret         string
@@ -55,19 +55,19 @@ type Config struct {
 	LiveKitRPCRetryBaseDelay time.Duration
 	LiveKitRPCRetryMaxDelay  time.Duration
 	DataPath                 string
-	ServerName         string
-	ServerVersion      string
-	ProtocolVersion    string
-	ReadHeaderTimeout  time.Duration
-	ReadTimeout        time.Duration
-	WriteTimeout       time.Duration
-	IdleTimeout        time.Duration
-	ShutdownTimeout    time.Duration
-	TokenTTL           time.Duration
-	MCPEnabled         bool
-	MCPPath            string
-	MCPAuthToken       string
-	MCPAllowDebugTools bool
+	ServerName               string
+	ServerVersion            string
+	ProtocolVersion          string
+	ReadHeaderTimeout        time.Duration
+	ReadTimeout              time.Duration
+	WriteTimeout             time.Duration
+	IdleTimeout              time.Duration
+	ShutdownTimeout          time.Duration
+	TokenTTL                 time.Duration
+	MCPEnabled               bool
+	MCPPath                  string
+	MCPAuthToken             string
+	MCPAllowDebugTools       bool
 }
 
 // LoadFromEnv returns a Config populated from environment variables with safe
@@ -79,7 +79,7 @@ func LoadFromEnv() (Config, error) {
 	}
 
 	cfg := Config{
-		ListenAddr:         envOrDefault("MUMBO_LISTEN_ADDR", DefaultListenAddr),
+		ListenAddr:               envOrDefault("MUMBO_LISTEN_ADDR", DefaultListenAddr),
 		LiveKitURL:               envOrDefault("LIVEKIT_URL", DefaultLiveKitURL),
 		LiveKitAPIKey:            envOrDefault("LIVEKIT_API_KEY", DefaultLiveKitAPIKey),
 		LiveKitAPISecret:         envOrDefault("LIVEKIT_API_SECRET", DefaultLiveKitAPISecret),
@@ -88,19 +88,19 @@ func LoadFromEnv() (Config, error) {
 		LiveKitRPCRetryBaseDelay: DefaultLiveKitRPCRetryBaseDelay,
 		LiveKitRPCRetryMaxDelay:  DefaultLiveKitRPCRetryMaxDelay,
 		DataPath:                 dataPath,
-		ServerName:         envOrDefault("MUMBO_SERVER_NAME", DefaultServerName),
-		ServerVersion:      envOrDefault("MUMBO_SERVER_VERSION", DefaultServerVersion),
-		ProtocolVersion:    DefaultProtocolVersion,
-		ReadHeaderTimeout:  5 * time.Second,
-		ReadTimeout:        15 * time.Second,
-		WriteTimeout:       15 * time.Second,
-		IdleTimeout:        60 * time.Second,
-		ShutdownTimeout:    10 * time.Second,
-		TokenTTL:           DefaultTokenTTL,
-		MCPEnabled:         DefaultMCPEnabled,
-		MCPPath:            envOrDefault("MUMBO_MCP_PATH", DefaultMCPPath),
-		MCPAuthToken:       strings.TrimSpace(os.Getenv("MUMBO_MCP_AUTH_TOKEN")),
-		MCPAllowDebugTools: DefaultMCPAllowDebugTools,
+		ServerName:               envOrDefault("MUMBO_SERVER_NAME", DefaultServerName),
+		ServerVersion:            envOrDefault("MUMBO_SERVER_VERSION", DefaultServerVersion),
+		ProtocolVersion:          DefaultProtocolVersion,
+		ReadHeaderTimeout:        5 * time.Second,
+		ReadTimeout:              15 * time.Second,
+		WriteTimeout:             15 * time.Second,
+		IdleTimeout:              60 * time.Second,
+		ShutdownTimeout:          10 * time.Second,
+		TokenTTL:                 DefaultTokenTTL,
+		MCPEnabled:               DefaultMCPEnabled,
+		MCPPath:                  envOrDefault("MUMBO_MCP_PATH", DefaultMCPPath),
+		MCPAuthToken:             strings.TrimSpace(os.Getenv("MUMBO_MCP_AUTH_TOKEN")),
+		MCPAllowDebugTools:       DefaultMCPAllowDebugTools,
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_MCP_ENABLED")); raw != "" {
