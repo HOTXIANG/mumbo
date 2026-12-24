@@ -1,5 +1,18 @@
+import {
+  buildEventsStreamPath,
+  runFetchEventStream,
+} from "../features/events/sse.ts";
 import type {
+  EventStreamCallbacks,
+  EventStreamSubscription,
+} from "../features/events/sse.ts";
+import type {
+  AdminAllowlistEntryResponse,
+  AdminAllowlistState,
+  AdminBan,
+  AdminBanListResponse,
   AdminConfigResponse,
+  AdminCreateBanRequest,
   AdminDeafenRequest,
   AdminKickRequest,
   AdminModerationResponse,
@@ -10,10 +23,16 @@ import type {
   AdminRoomParticipantsResponse,
   AdminRoomsResponse,
   AdminSessionResponse,
+  AdminSetAllowlistModeRequest,
+  AdminUpdateBanRequest,
+  AdminUpsertAllowlistEntryRequest,
+  AuditPageResponse,
+  AuditQueryParams,
   AuthState,
   Channel,
   ChannelListResponse,
   ErrorResponse,
+  MCPDiagnosticsResponse,
   ReadinessResponse,
   UpdateChannelRequest,
   WebhookDiagnosticsResponse,
@@ -54,6 +73,22 @@ export interface OpsAPIClient {
   getConfig(): Promise<AdminConfigResponse>;
   getReadiness(): Promise<ReadinessResponse>;
   getWebhookDiagnostics(): Promise<WebhookDiagnosticsResponse>;
+  getMCPDiagnostics(): Promise<MCPDiagnosticsResponse>;
+  listAudit(query?: AuditQueryParams): Promise<AuditPageResponse>;
+  subscribeEvents(options: EventStreamCallbacks): EventStreamSubscription;
+  listBans(options?: { includeExpired?: boolean }): Promise<AdminBanListResponse>;
+  getBan(id: string): Promise<AdminBan>;
+  createBan(req: AdminCreateBanRequest): Promise<AdminBan>;
+  updateBan(id: string, req: AdminUpdateBanRequest, expectedVersion?: number): Promise<AdminBan>;
+  deleteBan(id: string, expectedVersion?: number): Promise<void>;
+  getAllowlist(): Promise<AdminAllowlistState>;
+  setAllowlistMode(req: AdminSetAllowlistModeRequest, expectedVersion?: number): Promise<AdminAllowlistState>;
+  upsertAllowlistEntry(
+    identity: string,
+    req: AdminUpsertAllowlistEntryRequest,
+    expectedVersion?: number,
+  ): Promise<AdminAllowlistEntryResponse>;
+  deleteAllowlistEntry(identity: string, expectedVersion?: number): Promise<void>;
   listChannels(): Promise<ChannelListResponse>;
   updateChannel(channelId: string, req: UpdateChannelRequest): Promise<Channel>;
   listRooms(): Promise<AdminRoomsResponse>;
@@ -214,6 +249,117 @@ export class HttpOpsAPIClient implements OpsAPIClient {
     return this.#request<WebhookDiagnosticsResponse>("GET", "/api/v1/admin/webhooks/diagnostics");
   }
 
+  getMCPDiagnostics(): Promise<MCPDiagnosticsResponse> {
+    return this.#request<MCPDiagnosticsResponse>("GET", "/api/v1/admin/mcp/diagnostics");
+  }
+
+  listAudit(query: AuditQueryParams = {}): Promise<AuditPageResponse> {
+    const params = new URLSearchParams();
+    if (query.actor?.trim()) params.set("actor", query.actor.trim());
+    if (query.action?.trim()) params.set("action", query.action.trim());
+    if (query.target?.trim()) params.set("target", query.target.trim());
+    if (query.since?.trim()) params.set("since", query.since.trim());
+    if (query.until?.trim()) params.set("until", query.until.trim());
+    if (query.cursor?.trim()) params.set("cursor", query.cursor.trim());
+    if (query.limit !== undefined && Number.isFinite(query.limit) && query.limit > 0) {
+      params.set("limit", String(Math.min(200, Math.floor(query.limit))));
+    }
+    return this.#request<AuditPageResponse>("GET", "/api/v1/admin/audit", { query: params });
+  }
+
+  subscribeEvents(options: EventStreamCallbacks): EventStreamSubscription {
+    const streamPath = buildEventsStreamPath(options.types);
+    return runFetchEventStream({
+      ...options,
+      url: `${this.#baseUrl}${streamPath}`,
+      fetchImpl: this.#fetchImpl,
+      bearerToken: this.#bearerToken,
+      onUnauthorized: () => {
+        this.#csrfToken = null;
+        this.#bearerToken = null;
+        this.#unauthorizedListener?.();
+      },
+    });
+  }
+
+  listBans(options: { includeExpired?: boolean } = {}): Promise<AdminBanListResponse> {
+    const params = new URLSearchParams();
+    if (options.includeExpired) params.set("include_expired", "true");
+    return this.#request<AdminBanListResponse>("GET", "/api/v1/admin/bans", { query: params });
+  }
+
+  getBan(id: string): Promise<AdminBan> {
+    return this.#request<AdminBan>("GET", `/api/v1/admin/bans/${encodeURIComponent(id)}`);
+  }
+
+  createBan(req: AdminCreateBanRequest): Promise<AdminBan> {
+    return this.#request<AdminBan>("POST", "/api/v1/admin/bans", { body: req });
+  }
+
+  updateBan(id: string, req: AdminUpdateBanRequest, expectedVersion?: number): Promise<AdminBan> {
+    return this.#request<AdminBan>("PATCH", `/api/v1/admin/bans/${encodeURIComponent(id)}`, {
+      body: req,
+      ifMatchVersion: expectedVersion ?? req.version,
+    });
+  }
+
+  deleteBan(id: string, expectedVersion?: number): Promise<void> {
+    const params = new URLSearchParams();
+    if (expectedVersion !== undefined && expectedVersion > 0) {
+      params.set("version", String(expectedVersion));
+    }
+    return this.#request<void>("DELETE", `/api/v1/admin/bans/${encodeURIComponent(id)}`, {
+      allowNoContent: true,
+      ifMatchVersion: expectedVersion,
+      query: params,
+    });
+  }
+
+  getAllowlist(): Promise<AdminAllowlistState> {
+    return this.#request<AdminAllowlistState>("GET", "/api/v1/admin/allowlist");
+  }
+
+  setAllowlistMode(
+    req: AdminSetAllowlistModeRequest,
+    expectedVersion?: number,
+  ): Promise<AdminAllowlistState> {
+    return this.#request<AdminAllowlistState>("PUT", "/api/v1/admin/allowlist", {
+      body: req,
+      ifMatchVersion: expectedVersion ?? req.version,
+    });
+  }
+
+  upsertAllowlistEntry(
+    identity: string,
+    req: AdminUpsertAllowlistEntryRequest,
+    expectedVersion?: number,
+  ): Promise<AdminAllowlistEntryResponse> {
+    return this.#request<AdminAllowlistEntryResponse>(
+      "POST",
+      `/api/v1/admin/allowlist/${encodeURIComponent(identity)}`,
+      {
+        body: req,
+        ifMatchVersion: expectedVersion ?? req.version,
+      },
+    );
+  }
+
+  deleteAllowlistEntry(identity: string, expectedVersion?: number): Promise<void> {
+    const params = new URLSearchParams();
+    if (expectedVersion !== undefined && expectedVersion > 0) {
+      params.set("version", String(expectedVersion));
+    }
+    return this.#request<void>(
+      "DELETE",
+      `/api/v1/admin/allowlist/${encodeURIComponent(identity)}`,
+      {
+        allowNoContent: true,
+        ifMatchVersion: expectedVersion,
+        query: params,
+      },
+    );
+  }
+
   listChannels(): Promise<ChannelListResponse> {
     return this.#request<ChannelListResponse>("GET", "/api/v1/channels");
   }
@@ -300,6 +446,8 @@ export class HttpOpsAPIClient implements OpsAPIClient {
       allowStatuses?: number[];
       notifyOnUnauthorized?: boolean;
       skipCsrf?: boolean;
+      query?: URLSearchParams;
+      ifMatchVersion?: number;
     } = {},
   ): Promise<T> {
     if (path.includes("?") || path.includes("#")) {
@@ -308,6 +456,10 @@ export class HttpOpsAPIClient implements OpsAPIClient {
 
     const headers = new Headers();
     headers.set("Accept", "application/json");
+
+    if (options.ifMatchVersion !== undefined && options.ifMatchVersion > 0) {
+      headers.set("If-Match", `"${Math.floor(options.ifMatchVersion)}"`);
+    }
 
     if (this.#bearerToken) {
       headers.set("Authorization", `Bearer ${this.#bearerToken}`);
@@ -327,7 +479,18 @@ export class HttpOpsAPIClient implements OpsAPIClient {
       init.body = JSON.stringify(options.body);
     }
 
-    const response = await this.#fetchImpl(`${this.#baseUrl}${path}`, init);
+    let requestUrl = `${this.#baseUrl}${path}`;
+    if (options.query) {
+      for (const key of options.query.keys()) {
+        if (/^(token|auth|authorization|jwt|secret|csrf)$/i.test(key)) {
+          throw new Error(`forbidden query parameter: ${key}`);
+        }
+      }
+      const qs = options.query.toString();
+      if (qs) requestUrl += `?${qs}`;
+    }
+
+    const response = await this.#fetchImpl(requestUrl, init);
 
     const isAllowedStatus =
       response.ok || (options.allowStatuses?.includes(response.status) ?? false);

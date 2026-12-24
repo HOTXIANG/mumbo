@@ -334,9 +334,9 @@ export function App() {
     >
       <RouteContent
         route={route}
+        client={client}
         role={session.role}
         locale={locale}
-        client={client}
         overview={overview}
         config={config}
         webhooks={webhooks}
