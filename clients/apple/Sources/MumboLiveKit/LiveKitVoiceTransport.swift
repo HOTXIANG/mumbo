@@ -3490,6 +3490,27 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         resetMeteringState()
     }
 
+    private func resolveLocalTalkingState(
+        in room: Room,
+        inputSnap: MumboAudioLevelSnapshot,
+        isProcessorActive: Bool
+    ) -> MumboTalkingState {
+        MumboLocalTalkingStateResolver.resolve(
+            mediaPlaneState: mediaPlaneState,
+            isMicrophoneEnabled: room.localParticipant.isMicrophoneEnabled(),
+            isChannelUplinkPaused: isChannelUplinkPaused,
+            loopbackMode: loopbackMode,
+            isLocallyMuted: isMuted,
+            isLocallyDeafened: isDeafened,
+            isServerMuted: isServerMuted,
+            isServerDeafened: isServerDeafened,
+            transmitMode: currentTransmitMode,
+            isPTTActive: isPTTActive,
+            isProcessorActive: isProcessorActive,
+            isGateOpen: inputSnap.isGateOpen
+        )
+    }
+
     private func pollAudioLevels(in room: Room) {
         let nowNs = mumboMonotonicNowNs()
         let deltaTime: TimeInterval
@@ -3505,28 +3526,30 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         let inputSnap = bridge.inputLevelSnapshot()
         let useProcessorInput = !bridge.isSafeModeEnabled && inputSnap.hasProcessedFrames
         let rawLocal: Float
-        let localGateOpen: Bool
         if localHardMuted {
             rawLocal = 0.0
-            localGateOpen = false
         } else if useProcessorInput {
             rawLocal = MumboAudioDSPHelpers.displayMeterLevel(rms: inputSnap.rms, peak: inputSnap.peak)
-            localGateOpen = (currentTransmitMode == .vad) && inputSnap.isGateOpen
         } else {
             rawLocal = max(0.0, min(1.0, room.localParticipant.audioLevel))
-            localGateOpen = false
         }
 
+        // Preserve pre-VAD live input meter level for calibration UIs; gate talkingState strictly post-VAD.
         let localResult = localLevelSmoother.update(
             rawLevel: rawLocal,
             deltaTimeSeconds: deltaTime,
             isHardMuted: localHardMuted,
-            externalSpeaking: localHardMuted ? false : room.localParticipant.isSpeaking,
-            gateOpen: localGateOpen
+            externalSpeaking: false,
+            gateOpen: false
+        )
+        let localTalkingState = resolveLocalTalkingState(
+            in: room,
+            inputSnap: inputSnap,
+            isProcessorActive: useProcessorInput
         )
 
         var changed = false
-        var talkingChanged = localResult.talkingChanged
+        var talkingChanged = false
         if localResult.levelChanged || (localHardMuted && localAudioLevel != 0.0) {
             localAudioLevel = localHardMuted ? 0.0 : localResult.level
             changed = true
@@ -3568,7 +3591,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         var updated = participants
         for idx in updated.indices {
             if updated[idx].id == localID {
-                let nextState: MumboTalkingState = localHardMuted ? .passive : (localResult.isTalking ? .talking : .passive)
+                let nextState: MumboTalkingState = localTalkingState
                 let nextLevel: Float = localHardMuted ? 0.0 : localResult.level
                 if updated[idx].talkingState != nextState
                     || abs(updated[idx].audioLevel - nextLevel) >= MumboAudioLevelBallistics.local.publishEpsilon
@@ -4400,26 +4423,26 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 ? room.localParticipant.name!
                 : localID
             let localHardMuted = isLocalInputSuppressed
-            let inputSnap = LiveKitAudioRackBridge.shared.inputLevelSnapshot()
+            let bridge = LiveKitAudioRackBridge.shared
+            let inputSnap = bridge.inputLevelSnapshot()
+            let useProcessorInput = !bridge.isSafeModeEnabled && inputSnap.hasProcessedFrames
             let fallbackLocal = max(0.0, min(1.0, room.localParticipant.audioLevel))
             let rawLocal: Float
-            let localTalking: Bool
             if localHardMuted {
                 localLevelSmoother.reset()
                 rawLocal = 0.0
-                localTalking = false
-            } else if !LiveKitAudioRackBridge.shared.isSafeModeEnabled && inputSnap.hasProcessedFrames {
+            } else if useProcessorInput {
                 rawLocal = localLevelSmoother.level > 0.0
                     ? localLevelSmoother.level
                     : MumboAudioDSPHelpers.displayMeterLevel(rms: inputSnap.rms, peak: inputSnap.peak)
-                localTalking = localLevelSmoother.isTalking
-                    || (currentTransmitMode == .vad && inputSnap.isGateOpen)
-                    || room.localParticipant.isSpeaking
-                    || rawLocal >= MumboAudioLevelBallistics.local.talkingOnThreshold
             } else {
                 rawLocal = localLevelSmoother.level > 0.0 ? localLevelSmoother.level : fallbackLocal
-                localTalking = localLevelSmoother.isTalking || room.localParticipant.isSpeaking || rawLocal >= MumboAudioLevelBallistics.local.talkingOnThreshold
             }
+            let localTalkingState = resolveLocalTalkingState(
+                in: room,
+                inputSnap: inputSnap,
+                isProcessorActive: useProcessorInput
+            )
             let localAttrs = room.localParticipant.attributes
             let localPriority = prioritySpeakerOverrides.contains(localID)
                 || MumboPrioritySpeakerAttribute.parse(localAttrs[MumboPrioritySpeakerAttribute.attributeKey])
@@ -4432,7 +4455,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     isDeafened: isDeafened || isServerDeafened,
                     isServerMuted: isServerMuted || isServerDeafened,
                     isServerDeafened: isServerDeafened,
-                    talkingState: localHardMuted ? .passive : (localTalking ? .talking : .passive),
+                    talkingState: localTalkingState,
                     isSelf: true,
                     isLocalMuted: false,
                     localVolume: 1.0,

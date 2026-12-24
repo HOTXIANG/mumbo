@@ -1749,3 +1749,58 @@ public struct MumboAudioRouteChangeDebouncer: Equatable, Sendable {
         return .rebuildRequired(reason: .formatChanged)
     }
 }
+
+// MARK: - Post-VAD Local Talking Indicator Resolver
+
+/// Pure deterministic resolver for the local participant's avatar `talkingState`.
+///
+/// Decoupled from pre-VAD `localAudioLevel` so input calibration meters remain live below
+/// threshold while the talking ring lights up strictly when post-gate audio is eligible
+/// for upstream transmission to the active server channel.
+public enum MumboLocalTalkingStateResolver {
+    public static func resolve(
+        mediaPlaneState: MediaPlaneState,
+        isMicrophoneEnabled: Bool,
+        isChannelUplinkPaused: Bool,
+        loopbackMode: MumboLoopbackMode,
+        isLocallyMuted: Bool,
+        isLocallyDeafened: Bool,
+        isServerMuted: Bool,
+        isServerDeafened: Bool,
+        transmitMode: MumboTransmitMode,
+        isPTTActive: Bool,
+        isProcessorActive: Bool,
+        isGateOpen: Bool
+    ) -> MumboTalkingState {
+        // 1. Active voice room, published & enabled mic track, uplink unpaused, loopback inactive.
+        guard mediaPlaneState == .connected,
+              isMicrophoneEnabled,
+              !isChannelUplinkPaused,
+              !loopbackMode.isActive else {
+            return .passive
+        }
+
+        // 2. No local or server mute/deafen suppression.
+        guard !isLocallyMuted,
+              !isLocallyDeafened,
+              !isServerMuted,
+              !isServerDeafened else {
+            return .passive
+        }
+
+        // 3. Real-time capture gate must actually be open for upstream transmission.
+        switch transmitMode {
+        case .vad:
+            return (isProcessorActive && isGateOpen) ? .talking : .passive
+        case .ptt:
+            return (isPTTActive && isProcessorActive && isGateOpen) ? .talking : .passive
+        case .continuous:
+            if isProcessorActive {
+                return isGateOpen ? .talking : .passive
+            }
+            // Only when the audio processor is bypassed/inactive in continuous mode, fall back
+            // to unmuted & enabled microphone state (already verified by guards 1 and 2).
+            return .talking
+        }
+    }
+}
