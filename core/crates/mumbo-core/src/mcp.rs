@@ -410,46 +410,6 @@ fn is_jwt_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=')
 }
 
-fn is_ipv4_token(tok: &str) -> bool {
-    let parts: Vec<&str> = tok.split('.').collect();
-    if parts.len() != 4 {
-        return false;
-    }
-    parts.iter().all(|p| {
-        !p.is_empty()
-            && p.len() <= 3
-            && p.bytes().all(|b| b.is_ascii_digit())
-            && p.parse::<u16>().map(|n| n <= 255).unwrap_or(false)
-    })
-}
-
-fn is_ipv6_token(tok: &str) -> bool {
-    if !tok.contains(':') || tok.contains('T') || tok.contains('t') {
-        return false;
-    }
-    let clean = tok
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(tok);
-    if !clean.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
-        return false;
-    }
-    let colon_count = clean.bytes().filter(|&b| b == b':').count();
-    if colon_count < 2 {
-        return false;
-    }
-    if clean.contains("::") {
-        clean.matches("::").count() == 1
-            && clean
-                .split(':')
-                .filter(|g| !g.is_empty())
-                .all(|g| g.len() <= 4)
-    } else {
-        let groups: Vec<&str> = clean.split(':').collect();
-        groups.len() == 8 && groups.iter().all(|g| !g.is_empty() && g.len() <= 4)
-    }
-}
-
 fn redact_bearer_and_kv(input: &str) -> String {
     const KV_KEYS: &[&str] = &[
         "livekit_api_secret",
@@ -462,6 +422,10 @@ fn redact_bearer_and_kv(input: &str) -> String {
         "refresh-token",
         "turn_credential",
         "turn-credential",
+        "audio_samples",
+        "audio-samples",
+        "raw_audio",
+        "raw-audio",
         "api_key",
         "api-key",
         "apikey",
@@ -469,6 +433,7 @@ fn redact_bearer_and_kv(input: &str) -> String {
         "secret",
         "token",
         "jwt",
+        "pcm",
     ];
 
     let bytes = input.as_bytes();
@@ -498,7 +463,7 @@ fn redact_bearer_and_kv(input: &str) -> String {
             }
         }
 
-        // key=value or key: value (optionally quoted key).
+        // key=value or key: value (optionally quoted key; supports bracketed array values like audio_samples=[...]).
         let mut matched_kv = false;
         if !prev_is_word {
             let (quote_offset, key_quote) = if bytes[i] == b'"' || bytes[i] == b'\'' {
@@ -546,6 +511,16 @@ fn redact_bearer_and_kv(input: &str) -> String {
                         out.push_str(REDACTED_VALUE);
                         out.push(q as char);
                         i = end;
+                    } else if bytes[p] == b'[' {
+                        let mut end = p + 1;
+                        while end < bytes.len() && bytes[end] != b']' {
+                            end += 1;
+                        }
+                        if end < bytes.len() {
+                            end += 1;
+                        }
+                        out.push_str(REDACTED_VALUE);
+                        i = end;
                     } else {
                         let mut end = p;
                         while end < bytes.len() && !is_secret_delim(bytes[end]) {
@@ -572,88 +547,216 @@ fn redact_bearer_and_kv(input: &str) -> String {
     out
 }
 
-fn redact_jwts_and_ips(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let chars: Vec<(usize, char)> = input.char_indices().collect();
-    let mut idx = 0;
-
-    while idx < chars.len() {
-        let (byte_pos, ch) = chars[idx];
-        if ch.is_ascii_whitespace()
-            || matches!(
-                ch,
-                '"' | '\'' | '(' | ')' | ',' | ';' | '=' | '{' | '}' | '<' | '>'
-            )
-        {
-            out.push(ch);
-            idx += 1;
-            continue;
+fn match_ipv4_prefix(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut pos = 0;
+    for part in 0..4 {
+        let start = pos;
+        let mut val: u16 = 0;
+        let mut digits = 0;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() && digits < 3 {
+            val = val * 10 + (bytes[pos] - b'0') as u16;
+            pos += 1;
+            digits += 1;
         }
-
-        let start = byte_pos;
-        while idx < chars.len() {
-            let c = chars[idx].1;
-            if c.is_ascii_whitespace()
-                || matches!(
-                    c,
-                    '"' | '\'' | '(' | ')' | ',' | ';' | '=' | '{' | '}' | '<' | '>'
-                )
-            {
-                break;
+        if digits == 0 || val > 255 {
+            return None;
+        }
+        // Disallow leading zeros like "01" (except "0").
+        if digits > 1 && bytes[start] == b'0' {
+            return None;
+        }
+        if part < 3 {
+            if pos >= bytes.len() || bytes[pos] != b'.' {
+                return None;
             }
-            idx += 1;
+            pos += 1;
         }
-        let end = if idx < chars.len() {
-            chars[idx].0
-        } else {
-            input.len()
-        };
-        let tok = &input[start..end];
+    }
+    if pos < bytes.len() && (bytes[pos].is_ascii_digit() || bytes[pos] == b'.') {
+        return None;
+    }
+    Some(pos)
+}
 
-        // JWT check: eyJ<seg>.<seg>.<seg>
-        if tok.starts_with("eyJ") {
-            let segs: Vec<&str> = tok.split('.').collect();
-            if segs.len() == 3
-                && segs
+fn match_jwt_prefix(s: &str) -> Option<usize> {
+    if !s.starts_with("eyJ") {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut pos = 0;
+    for seg in 0..3 {
+        let start = pos;
+        while pos < bytes.len() && is_jwt_char(bytes[pos]) {
+            pos += 1;
+        }
+        if pos == start {
+            return None;
+        }
+        if seg < 2 {
+            if pos >= bytes.len() || bytes[pos] != b'.' {
+                return None;
+            }
+            pos += 1;
+        }
+    }
+    if pos < bytes.len() && is_jwt_char(bytes[pos]) {
+        return None;
+    }
+    Some(pos)
+}
+
+fn is_valid_ipv6_core(core: &str) -> bool {
+    if core.is_empty()
+        || core
+            .bytes()
+            .any(|b| !(b.is_ascii_hexdigit() || b == b':' || b == b'.'))
+    {
+        return false;
+    }
+    if core.matches("::").count() > 1 {
+        return false;
+    }
+    let has_double_colon = core.contains("::");
+    let has_embedded_ipv4 = core.contains('.');
+    if has_embedded_ipv4 {
+        let Some((prefix, ipv4_part)) = core.rsplit_once(':') else {
+            return false;
+        };
+        if match_ipv4_prefix(ipv4_part) != Some(ipv4_part.len()) {
+            return false;
+        }
+        let prefix = prefix.strip_suffix(':').unwrap_or(prefix);
+        if has_double_colon {
+            let trimmed = prefix.trim_matches(':');
+            if trimmed.is_empty() {
+                return true;
+            }
+            let groups: Vec<&str> = prefix.split(':').filter(|g| !g.is_empty()).collect();
+            groups.len() <= 5
+                && groups
                     .iter()
-                    .all(|s| !s.is_empty() && s.bytes().all(is_jwt_char))
-            {
+                    .all(|g| g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+        } else {
+            let groups: Vec<&str> = prefix.split(':').collect();
+            groups.len() == 6
+                && groups.iter().all(|g| {
+                    !g.is_empty() && g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+        }
+    } else if has_double_colon {
+        // Require at least one hex digit so bare "::" is never redacted.
+        if !core.bytes().any(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let parts: Vec<&str> = core.split("::").collect();
+        let left: Vec<&str> = if parts[0].is_empty() {
+            Vec::new()
+        } else {
+            parts[0].split(':').collect()
+        };
+        let right: Vec<&str> = if parts[1].is_empty() {
+            Vec::new()
+        } else {
+            parts[1].split(':').collect()
+        };
+        left.len() + right.len() <= 7
+            && left
+                .iter()
+                .chain(right.iter())
+                .all(|g| !g.is_empty() && g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+    } else {
+        let groups: Vec<&str> = core.split(':').collect();
+        groups.len() == 8
+            && groups
+                .iter()
+                .all(|g| !g.is_empty() && g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+}
+
+fn match_ipv6_prefix(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut end = 0;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_hexdigit() || bytes[end] == b':' || bytes[end] == b'.')
+    {
+        end += 1;
+    }
+    if end < 3 {
+        return None;
+    }
+    let mut core_end = end;
+    while core_end > 0 && bytes[core_end - 1] == b'.' {
+        core_end -= 1;
+    }
+    let core = &s[..core_end];
+    if !is_valid_ipv6_core(core) {
+        return None;
+    }
+    // Check optional RFC 6874/4007 zone ID like `%en0` or `%eth0.1`.
+    let mut final_end = core_end;
+    if final_end < bytes.len() && bytes[final_end] == b'%' {
+        let z_start = final_end + 1;
+        let mut z_end = z_start;
+        while z_end < bytes.len()
+            && (bytes[z_end].is_ascii_alphanumeric() || matches!(bytes[z_end], b'_' | b'-' | b'.'))
+        {
+            z_end += 1;
+        }
+        if z_end > z_start {
+            final_end = z_end;
+        }
+    }
+    if final_end < bytes.len()
+        && (bytes[final_end].is_ascii_alphanumeric() || bytes[final_end] == b':')
+    {
+        return None;
+    }
+    Some(final_end)
+}
+
+fn redact_jwts_and_ips(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let rest = &input[i..];
+
+        // 1. JWT substring scan (word boundary on left).
+        let prev_is_jwt = i > 0 && is_jwt_char(bytes[i - 1]);
+        if !prev_is_jwt {
+            if let Some(len) = match_jwt_prefix(rest) {
                 out.push_str(REDACTED_VALUE);
+                i += len;
                 continue;
             }
         }
 
-        // Strip trailing port/colon/bracket for IP detection while preserving punctuation.
-        let core = tok.trim_end_matches(&['.', ','][..]);
-        let suffix = &tok[core.len()..];
-        let ip_candidate = core.split_once(':').and_then(|(h, port)| {
-            if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && is_ipv4_token(h) {
-                Some((h, port.len() + 1))
-            } else {
-                None
-            }
-        });
-
-        if is_ipv4_token(core) {
-            out.push_str(REDACTED_IP);
-            out.push_str(suffix);
-        } else if let Some((_host, _)) = ip_candidate {
-            out.push_str(REDACTED_IP);
-            out.push_str(suffix);
-        } else if is_ipv6_token(core) {
-            out.push_str(REDACTED_IP);
-            out.push_str(suffix);
-        } else if let Some(bracket_end) = core.find("]:") {
-            let inner = &core[1..bracket_end];
-            if core.starts_with('[') && is_ipv6_token(inner) {
+        // 2. IPv6 / IPv4-mapped IPv6 / zone-qualified IPv6 scan (run before IPv4).
+        let prev_is_ipv6_char =
+            i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b':');
+        if !prev_is_ipv6_char && (bytes[i].is_ascii_hexdigit() || bytes[i] == b':') {
+            if let Some(len) = match_ipv6_prefix(rest) {
                 out.push_str(REDACTED_IP);
-                out.push_str(suffix);
-            } else {
-                out.push_str(tok);
+                i += len;
+                continue;
             }
-        } else {
-            out.push_str(tok);
         }
+
+        // 3. IPv4 substring scan (handles URLs, ports, brackets, CIDRs, key:ip).
+        let prev_is_ipv4_char = i > 0 && (bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b'.');
+        if !prev_is_ipv4_char && bytes[i].is_ascii_digit() {
+            if let Some(len) = match_ipv4_prefix(rest) {
+                out.push_str(REDACTED_IP);
+                i += len;
+                continue;
+            }
+        }
+
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
 
     out
@@ -2926,7 +3029,7 @@ mod tests {
         srv.record_diagnostics_log(
             DiagnosticsLogLevel::Warning,
             DiagnosticsLogCategory::Audio,
-            &format!("stall from 192.168.42.99 and fe80::1 Bearer my-bearer-secret password=\"my-pass\" secret=top-secret jwt={fake_jwt}"),
+            &format!("stall from ws://192.168.42.99:7880 http://203.0.113.7:8080/rtc ws://[2001:db8::1]:7880 192.168.42.99/32 peer:192.168.42.98 [192.168.42.97] fe80::1%en0 ::ffff:192.0.2.1 Bearer my-bearer-secret password=\"my-pass\" secret=top-secret turn_credential=turn-secret-1 audio_samples=[0.1, -0.2, 0.3] jwt={fake_jwt}"),
             meta,
         );
         srv.record_diagnostics_log(
@@ -2935,6 +3038,15 @@ mod tests {
             "auth failed from 10.20.30.40",
             std::collections::BTreeMap::new(),
         );
+        // Ensure non-IP tokens remain intact (timestamps, semver, Rust paths).
+        let benign = redact_diagnostics_text(
+            "at 2026-12-24T22:50:00.123Z v1.2.3 std::vec::Vec foo::bar 12:34:56",
+        );
+        assert_eq!(
+            benign,
+            "at 2026-12-24T22:50:00.123Z v1.2.3 std::vec::Vec foo::bar 12:34:56"
+        );
+        assert!(!redact_diagnostics_text("::ffff:192.0.2.1").contains("::ffff:"));
 
         let logs = rpc(
             &mut srv,
@@ -2947,12 +3059,21 @@ mod tests {
         let raw_text = logs.to_string();
         for leaked in [
             "192.168.42.99",
+            "192.168.42.98",
+            "192.168.42.97",
+            "2001:db8::1",
             "fe80::1",
+            "%en0",
+            "::ffff:",
+            "192.0.2.1",
             "203.0.113.9",
+            "203.0.113.7",
             "10.20.30.40",
             "my-bearer-secret",
             "my-pass",
             "top-secret",
+            "turn-secret-1",
+            "0.1, -0.2, 0.3",
             fake_jwt,
             "raw-tok-123",
             "raw-pw-456",

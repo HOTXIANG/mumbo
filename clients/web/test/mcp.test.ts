@@ -530,12 +530,12 @@ test("get_audio_health, query_diagnostics_logs, and mumbo-client://audio-health 
   assert.ok(resText.includes("\"stalled_directions\""));
   assert.ok(resText.includes("\"p95_us\": 512"));
 
-  // Record sensitive diagnostics entries — must redact JWT, Bearer, password, secret, audio samples, and raw IPs.
+  // Record sensitive diagnostics entries — must redact JWT, Bearer, password, secret, turn_credential, audio samples, and raw IPv4/IPv6.
   const fakeJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.secretSignatureXYZ";
   bridge.recordDiagnosticsLog(
     "warning",
     "audio",
-    `stall from 192.168.42.99 and fe80::1 Bearer my-bearer-secret password="my-super-password" secret=top-secret-val jwt=${fakeJwt}`,
+    `stall from ws://192.168.42.99:7880 ws://[2001:db8::1]:7880 fe80::1%en0 ::ffff:192.0.2.1 Bearer my-bearer-secret password="my-super-password" secret=top-secret-val turn_credential=turn-secret-1 audio_samples=[0.1, -0.2, 0.3] jwt=${fakeJwt}`,
     {
       token: "raw-tok-123",
       password: "raw-pw-456",
@@ -558,12 +558,18 @@ test("get_audio_health, query_diagnostics_logs, and mumbo-client://audio-health 
   const audioWarnText = JSON.stringify(audioWarn);
   for (const leaked of [
     "192.168.42.99",
+    "2001:db8::1",
     "fe80::1",
+    "%en0",
+    "::ffff:",
+    "192.0.2.1",
     "203.0.113.7",
     "10.20.30.40",
     "my-bearer-secret",
     "my-super-password",
     "top-secret-val",
+    "turn-secret-1",
+    "0.1, -0.2, 0.3",
     fakeJwt,
     "raw-tok-123",
     "raw-pw-456",

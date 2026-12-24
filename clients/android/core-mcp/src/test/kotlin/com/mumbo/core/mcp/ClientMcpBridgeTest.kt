@@ -484,7 +484,7 @@ class ClientMcpBridgeTest {
         bridge.recordDiagnosticsLog(
             DiagnosticsLogLevel.WARNING,
             DiagnosticsLogCategory.AUDIO,
-            "stall from 192.168.42.99 and fe80::1 Bearer my-bearer-secret password=\"my-pass\" secret=top-secret jwt=$fakeJwt",
+            "stall from ws://192.168.42.99:7880 ws://[2001:db8::1]:7880 fe80::1%en0 ::ffff:192.0.2.1 Bearer my-bearer-secret password=\"my-pass\" secret=top-secret turn_credential=turn-secret-1 audio_samples=[0.1, -0.2, 0.3] jwt=$fakeJwt",
             mapOf(
                 "token" to "raw-tok-123",
                 "password" to "raw-pw-456",
@@ -508,12 +508,18 @@ class ClientMcpBridgeTest {
         val rawLogs = logs.toString()
         for (leaked in listOf(
             "192.168.42.99",
+            "2001:db8::1",
             "fe80::1",
+            "%en0",
+            "::ffff:",
+            "192.0.2.1",
             "203.0.113.7",
             "10.20.30.40",
             "my-bearer-secret",
             "my-pass",
             "top-secret",
+            "turn-secret-1",
+            "0.1, -0.2, 0.3",
             fakeJwt,
             "raw-tok-123",
             "raw-pw-456",

@@ -1045,6 +1045,20 @@ public final class MumboClientMCPServer {
         "turn_credential"
     ]
 
+    private static let extraKVSecretRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: #"(?i)(?<![A-Za-z0-9_])(turn[_-]credential|audio[_-]samples|raw[_-]audio|pcm)(\s*=\s*)("[^"]*"|'[^']*'|\[[^\]]*\]|[^\s&,;"'<>\]\)]+)"#,
+            options: []
+        )
+    }()
+
+    private static let extraColonSecretRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: #"(?i)(?<![A-Za-z0-9_])(["']?(?:turn[_-]credential|audio[_-]samples|raw[_-]audio|pcm)["']?)(\s*:\s*)("[^"]*"|'[^']*'|\[[^\]]*\]|[^\s&,;"'<>\]\)]+)"#,
+            options: []
+        )
+    }()
+
     private static let ipv4Regex: NSRegularExpression = {
         try! NSRegularExpression(
             pattern: #"(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\d.])"#,
@@ -1054,20 +1068,46 @@ public final class MumboClientMCPServer {
 
     private static let ipv6Regex: NSRegularExpression = {
         try! NSRegularExpression(
-            pattern: #"(?<![A-Za-z0-9:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|:(?::[0-9a-fA-F]{1,4}){1,7}|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?:(?::[0-9a-fA-F]{1,4}){1,6})|::)(?![A-Za-z0-9:])"#,
+            pattern: #"(?<![A-Za-z0-9:])(?:(?:(?:[0-9a-fA-F]{1,4}:){6}|::(?:[0-9a-fA-F]{1,4}:){0,5}|(?:[0-9a-fA-F]{1,4}:){1,4}:(?:[0-9a-fA-F]{1,4}:){0,4})(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?!\d)|(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|:(?::[0-9a-fA-F]{1,4}){1,7}|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?:(?::[0-9a-fA-F]{1,4}){1,6}))(?:%[A-Za-z0-9_.-]+)?(?![A-Za-z0-9:])"#,
             options: []
         )
     }()
 
-    private static func scrubIPs(_ text: String) -> String {
+    private static func replaceKVSecrets(in text: String, regex: NSRegularExpression) -> String {
+        let nsText = text as NSString
+        let matches = regex.matches(in: text, options: [], range: NSRange(location: 0, length: nsText.length))
+        guard !matches.isEmpty else { return text }
+        let mutable = NSMutableString(string: text)
+        for match in matches.reversed() {
+            guard match.numberOfRanges >= 4 else { continue }
+            let valueRange = match.range(at: 3)
+            let rawValue = nsText.substring(with: valueRange)
+            let replacement: String
+            if rawValue.count >= 2, rawValue.hasPrefix("\""), rawValue.hasSuffix("\"") {
+                replacement = "\"\(MumboLogRedactor.redactedValue)\""
+            } else if rawValue.count >= 2, rawValue.hasPrefix("'"), rawValue.hasSuffix("'") {
+                replacement = "'\(MumboLogRedactor.redactedValue)'"
+            } else {
+                replacement = MumboLogRedactor.redactedValue
+            }
+            mutable.replaceCharacters(in: valueRange, with: replacement)
+        }
+        return mutable as String
+    }
+
+    public static func redactDiagnosticsTextForMCP(_ text: String) -> String {
         guard !text.isEmpty else { return text }
-        var out = ipv4Regex.stringByReplacingMatches(
-            in: text,
+        var out = MumboLogRedactor.redactMessage(text)
+        out = replaceKVSecrets(in: out, regex: extraKVSecretRegex)
+        out = replaceKVSecrets(in: out, regex: extraColonSecretRegex)
+        // Run IPv6 (incl. IPv4-mapped ::ffff:x.x.x.x and %zone) before IPv4.
+        out = ipv6Regex.stringByReplacingMatches(
+            in: out,
             options: [],
-            range: NSRange(location: 0, length: (text as NSString).length),
+            range: NSRange(location: 0, length: (out as NSString).length),
             withTemplate: "<redacted-ip>"
         )
-        out = ipv6Regex.stringByReplacingMatches(
+        out = ipv4Regex.stringByReplacingMatches(
             in: out,
             options: [],
             range: NSRange(location: 0, length: (out as NSString).length),
@@ -1076,28 +1116,31 @@ public final class MumboClientMCPServer {
         return out
     }
 
-    private static func redactDiagnosticsEntryForMCP(_ entry: MumboLogEntry) -> MumboLogEntry {
-        let base = MumboLogRedactor.redact(entry)
-        let safeMessage = scrubIPs(base.message)
+    public static func redactDiagnosticsMetadataForMCP(_ metadata: [String: String]) -> [String: String] {
+        guard !metadata.isEmpty else { return [:] }
         var safeMeta: [String: String] = [:]
-        safeMeta.reserveCapacity(base.metadata.count)
-        for (key, value) in base.metadata {
+        safeMeta.reserveCapacity(metadata.count)
+        for (key, value) in metadata {
             let norm = key.trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
                 .replacingOccurrences(of: "-", with: "_")
-            if extraSensitiveKeys.contains(norm) {
+            if MumboLogRedactor.isSensitiveKey(key) || extraSensitiveKeys.contains(norm) {
                 safeMeta[key] = MumboLogRedactor.redactedValue
             } else {
-                safeMeta[key] = scrubIPs(value)
+                safeMeta[key] = redactDiagnosticsTextForMCP(value)
             }
         }
-        return MumboLogEntry(
-            sequenceID: base.sequenceID,
-            timestampISO8601: base.timestampISO8601,
-            level: base.level,
-            category: base.category,
-            message: safeMessage,
-            metadata: safeMeta
+        return safeMeta
+    }
+
+    private static func redactDiagnosticsEntryForMCP(_ entry: MumboLogEntry) -> MumboLogEntry {
+        MumboLogEntry(
+            sequenceID: entry.sequenceID,
+            timestampISO8601: entry.timestampISO8601,
+            level: entry.level,
+            category: entry.category,
+            message: redactDiagnosticsTextForMCP(entry.message),
+            metadata: redactDiagnosticsMetadataForMCP(entry.metadata)
         )
     }
 }

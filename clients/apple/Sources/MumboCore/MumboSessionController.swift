@@ -211,8 +211,8 @@ public final class MumboSessionController {
         diagnosticsLogBuffer.log(
             level: level,
             category: category,
-            message: message,
-            metadata: metadata
+            message: MumboClientMCPServer.redactDiagnosticsTextForMCP(message),
+            metadata: MumboClientMCPServer.redactDiagnosticsMetadataForMCP(metadata)
         )
     }
 
@@ -1298,7 +1298,7 @@ public final class MumboSessionController {
         } else {
             category = .session
         }
-        _ = diagnosticsLogBuffer.log(
+        _ = recordDiagnosticsLog(
             level: .info,
             category: category,
             message: "\(type): \(summary)",

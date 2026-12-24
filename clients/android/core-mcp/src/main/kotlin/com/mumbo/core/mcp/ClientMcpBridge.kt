@@ -862,16 +862,16 @@ class ClientMcpBridge(
             "(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+={0,2}\\.[A-Za-z0-9_-]+={0,2}\\.[A-Za-z0-9_-]+={0,2}(?![A-Za-z0-9_=-])",
         )
         private val KV_SECRET_PATTERN: Pattern = Pattern.compile(
-            "(?i)(?<![A-Za-z0-9_])(livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|access[_-]token|refresh[_-]token|turn[_-]credential|api[_-]?key|password|secret|token|jwt)(\\s*=\\s*)(\"[^\"]*\"|'[^']*'|[^\\s&,;\"'<>\\])]+)",
+            "(?i)(?<![A-Za-z0-9_])(livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|access[_-]token|refresh[_-]token|turn[_-]credential|audio[_-]samples|raw[_-]audio|api[_-]?key|password|secret|token|jwt|pcm)(\\s*=\\s*)(\"[^\"]*\"|'[^']*'|\\[[^\\]]*\\]|[^\\s&,;\"'<>\\])]+)",
         )
         private val COLON_SECRET_PATTERN: Pattern = Pattern.compile(
-            "(?i)(?<![A-Za-z0-9_])([\"']?(?:livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|access[_-]token|refresh[_-]token|turn[_-]credential|api[_-]?key|password|secret|token|jwt)[\"']?)(\\s*:\\s*)(\"[^\"]*\"|'[^']*'|[^\\s&,;\"'<>\\])]+)",
+            "(?i)(?<![A-Za-z0-9_])([\"']?(?:livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|access[_-]token|refresh[_-]token|turn[_-]credential|audio[_-]samples|raw[_-]audio|api[_-]?key|password|secret|token|jwt|pcm)[\"']?)(\\s*:\\s*)(\"[^\"]*\"|'[^']*'|\\[[^\\]]*\\]|[^\\s&,;\"'<>\\])]+)",
         )
         private val IPV4_PATTERN: Pattern = Pattern.compile(
             "(?<![\\d.])(?:(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(?![\\d.])",
         )
         private val IPV6_PATTERN: Pattern = Pattern.compile(
-            "(?<![A-Za-z0-9:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|:(?::[0-9a-fA-F]{1,4}){1,7}|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?:(?::[0-9a-fA-F]{1,4}){1,6})|::)(?![A-Za-z0-9:])",
+            "(?<![A-Za-z0-9:])(?:(?:(?:[0-9a-fA-F]{1,4}:){6}|::(?:[0-9a-fA-F]{1,4}:){0,5}|(?:[0-9a-fA-F]{1,4}:){1,4}:(?:[0-9a-fA-F]{1,4}:){0,4})(?:(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(?!\\d)|(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|:(?::[0-9a-fA-F]{1,4}){1,7}|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?:(?::[0-9a-fA-F]{1,4}){1,6}))(?:%[A-Za-z0-9_.-]+)?(?![A-Za-z0-9:])",
         )
 
         private fun sanitizeNonNegativeDouble(value: Double): Double =
@@ -955,8 +955,8 @@ class ClientMcpBridge(
             out = replaceKvSecrets(out, KV_SECRET_PATTERN)
             out = replaceKvSecrets(out, COLON_SECRET_PATTERN)
             out = JWT_PATTERN.matcher(out).replaceAll(REDACTED_VALUE)
-            out = IPV4_PATTERN.matcher(out).replaceAll(REDACTED_IP)
             out = IPV6_PATTERN.matcher(out).replaceAll(REDACTED_IP)
+            out = IPV4_PATTERN.matcher(out).replaceAll(REDACTED_IP)
             return out
         }
 

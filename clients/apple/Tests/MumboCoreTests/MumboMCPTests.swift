@@ -509,12 +509,12 @@ final class MumboMCPTests: XCTestCase {
         let resourceText = try XCTUnwrap(resourceResp?.objectValue?["result"]?.objectValue?["contents"]?.arrayValue?.first?.objectValue?["text"]?.stringValue)
         XCTAssertTrue(resourceText.contains("\"stalled_directions\""))
 
-        // Diagnostics log filtering & strict redaction (JWT, Bearer, password, secret, audio samples, raw IPs).
+        // Diagnostics log filtering & strict redaction (JWT, Bearer, password, secret, turn_credential, audio samples, raw IPv4/IPv6).
         let fakeJWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.secretSignatureXYZ"
         session.recordDiagnosticsLog(
             level: .warning,
             category: .audio,
-            message: "stall from 192.168.42.99 and fe80::1 Bearer my-bearer-secret password=\"my-pass\" secret=top-secret jwt=\(fakeJWT)",
+            message: "stall from ws://192.168.42.99:7880 ws://[2001:db8::1]:7880 fe80::1%en0 ::ffff:192.0.2.1 Bearer my-bearer-secret password=\"my-pass\" secret=top-secret turn_credential=turn-secret-1 turn_credential: \"turn-secret-2\" audio_samples=[0.1, -0.2, 0.3] jwt=\(fakeJWT)",
             metadata: [
                 "token": "raw-tok-123",
                 "password": "raw-pw-456",
@@ -523,6 +523,13 @@ final class MumboMCPTests: XCTestCase {
                 "room": "mumbo-lab"
             ]
         )
+        // Verify buffer does NOT retain raw IPs, turn_credential, or audio_samples in memory.
+        let bufferedText = session.diagnosticsLogBuffer.entries().map(\.message).joined(separator: "\n")
+        XCTAssertFalse(bufferedText.contains("192.168.42.99"))
+        XCTAssertFalse(bufferedText.contains("turn-secret-1"))
+        XCTAssertFalse(bufferedText.contains("turn-secret-2"))
+        XCTAssertFalse(bufferedText.contains("0.1, -0.2, 0.3"))
+        XCTAssertFalse(bufferedText.contains("::ffff:"))
         session.recordDiagnosticsLog(
             level: .error,
             category: .security,
@@ -532,8 +539,10 @@ final class MumboMCPTests: XCTestCase {
         let logsResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"query_diagnostics_logs","arguments":{"level":"warning","category":"audio","limit":9999}}}"#)
         let rawLogs = logsResp?.prettyJSONString() ?? ""
         for leaked in [
-            "192.168.42.99", "fe80::1", "203.0.113.7", "10.20.30.40",
-            "my-bearer-secret", "my-pass", "top-secret", fakeJWT,
+            "192.168.42.99", "2001:db8::1", "fe80::1", "%en0", "::ffff:", "192.0.2.1",
+            "203.0.113.7", "10.20.30.40",
+            "my-bearer-secret", "my-pass", "top-secret",
+            "turn-secret-1", "turn-secret-2", "0.1, -0.2, 0.3", fakeJWT,
             "raw-tok-123", "raw-pw-456", "[0.1, -0.2]", "fake-join-jwt"
         ] {
             XCTAssertFalse(rawLogs.contains(leaked), "Secret/IP leaked: \(leaked)")
