@@ -102,6 +102,11 @@ public final class MumboPreferencesStore: ObservableObject {
         static let pttHotkeyCode = "mumbo.prefs.pttHotkeyCode"
         static let vadLowerThreshold = "mumbo.prefs.vadLowerThreshold"
         static let vadUpperThreshold = "mumbo.prefs.vadUpperThreshold"
+        static let vadSilenceHoldMs = "mumbo.prefs.vadSilenceHoldMs"
+        static let inputMicGainPercent = "mumbo.prefs.inputMicGainPercent"
+        static let sidetoneEnabled = "mumbo.prefs.sidetoneEnabled"
+        static let sidetoneVolumePercent = "mumbo.prefs.sidetoneVolumePercent"
+        static let hasCompletedVADOnboarding = "mumbo.prefs.hasCompletedVADOnboarding"
         static let voiceProcessingEnabled = "mumbo.prefs.voiceProcessingEnabled"
         static let pluginHostBufferFrames = "mumbo.prefs.pluginHostBufferFrames"
         static let showPTTButton = "mumbo.prefs.showPTTButton"
@@ -141,6 +146,57 @@ public final class MumboPreferencesStore: ObservableObject {
             if clamped != vadUpperThreshold { vadUpperThreshold = clamped; return }
             userDefaults.set(clamped, forKey: Keys.vadUpperThreshold)
         }
+    }
+
+    /// VAD silence hold / hangover duration in milliseconds (`0...300`, step `10`).
+    @Published public var vadSilenceHoldMs: Int {
+        didSet {
+            let clamped = MumboVADConfiguration.clampSilenceHoldMs(vadSilenceHoldMs)
+            if clamped != vadSilenceHoldMs { vadSilenceHoldMs = clamped; return }
+            userDefaults.set(clamped, forKey: Keys.vadSilenceHoldMs)
+        }
+    }
+
+    /// Software input microphone gain percentage (`0...200`, default `100%`) with soft-knee limiting.
+    @Published public var inputMicGainPercent: Double {
+        didSet {
+            let clamped = MumboMicGainLimiter.sanitizePercent(inputMicGainPercent)
+            if clamped != inputMicGainPercent { inputMicGainPercent = clamped; return }
+            userDefaults.set(clamped, forKey: Keys.inputMicGainPercent)
+        }
+    }
+
+    /// Normalized input microphone gain multiplier (`0.0...2.0`).
+    public var inputMicGain: Float {
+        MumboMicGainLimiter.sanitizeGain(Float(inputMicGainPercent / 100.0))
+    }
+
+    /// Whether sidetone preference is enabled (audible AU sidetone DSP bus routing is out of scope here).
+    @Published public var sidetoneEnabled: Bool {
+        didSet { userDefaults.set(sidetoneEnabled, forKey: Keys.sidetoneEnabled) }
+    }
+
+    /// Persisted sidetone monitor volume percentage (`0...100`, default `50%`).
+    @Published public var sidetoneVolumePercent: Double {
+        didSet {
+            let clamped = Self.clampSidetoneVolumePercent(sidetoneVolumePercent)
+            if clamped != sidetoneVolumePercent { sidetoneVolumePercent = clamped; return }
+            userDefaults.set(clamped, forKey: Keys.sidetoneVolumePercent)
+        }
+    }
+
+    /// Persisted flag recording whether the user completed or dismissed the first-run VAD onboarding wizard.
+    @Published public var hasCompletedVADOnboarding: Bool {
+        didSet { userDefaults.set(hasCompletedVADOnboarding, forKey: Keys.hasCompletedVADOnboarding) }
+    }
+
+    /// Current VAD configuration derived from persisted thresholds and silence hold duration.
+    public var vadConfiguration: MumboVADConfiguration {
+        MumboVADConfiguration(
+            lowerThreshold: vadLowerThreshold,
+            upperThreshold: vadUpperThreshold,
+            holdDurationSeconds: Double(vadSilenceHoldMs) / 1_000.0
+        )
     }
 
     @Published public var voiceProcessingEnabled: Bool {
@@ -217,6 +273,31 @@ public final class MumboPreferencesStore: ObservableObject {
         let clampedLower = min(max(0.0, savedLower), 0.95)
         self.vadLowerThreshold = clampedLower
         self.vadUpperThreshold = min(max(clampedLower, savedUpper), 1.0)
+
+        let savedHoldMs = userDefaults.object(forKey: Keys.vadSilenceHoldMs) as? Int
+            ?? MumboVADConfiguration.defaultSilenceHoldMs
+        self.vadSilenceHoldMs = MumboVADConfiguration.clampSilenceHoldMs(savedHoldMs)
+
+        let savedMicGainPercent: Double = {
+            if let num = userDefaults.object(forKey: Keys.inputMicGainPercent) as? NSNumber,
+               CFGetTypeID(num) != CFBooleanGetTypeID() {
+                return num.doubleValue
+            }
+            return MumboMicGainLimiter.defaultPercent
+        }()
+        self.inputMicGainPercent = MumboMicGainLimiter.sanitizePercent(savedMicGainPercent)
+
+        self.sidetoneEnabled = userDefaults.object(forKey: Keys.sidetoneEnabled) as? Bool ?? false
+        let savedSidetoneVolume: Double = {
+            if let num = userDefaults.object(forKey: Keys.sidetoneVolumePercent) as? NSNumber,
+               CFGetTypeID(num) != CFBooleanGetTypeID() {
+                return num.doubleValue
+            }
+            return 50.0
+        }()
+        self.sidetoneVolumePercent = Self.clampSidetoneVolumePercent(savedSidetoneVolume)
+
+        self.hasCompletedVADOnboarding = userDefaults.object(forKey: Keys.hasCompletedVADOnboarding) as? Bool ?? false
 
         self.voiceProcessingEnabled = userDefaults.object(forKey: Keys.voiceProcessingEnabled) as? Bool ?? true
 
@@ -438,6 +519,15 @@ public final class MumboPreferencesStore: ObservableObject {
     private static func clampDuckFactor(_ raw: Double) -> Double {
         if raw.isNaN { return 0.25 }
         return min(1.0, max(0.0, raw))
+    }
+
+    private static func clampSidetoneVolumePercent(_ raw: Double) -> Double {
+        guard raw.isFinite else {
+            if raw == .infinity { return 100.0 }
+            if raw == -.infinity { return 0.0 }
+            return 50.0
+        }
+        return min(100.0, max(0.0, raw))
     }
 
     /// Tolerantly loads persisted per-user audio preferences.

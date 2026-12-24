@@ -82,22 +82,121 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  build-macos-dmg:
+    name: Build macOS Universal Notarized DMG
+    runs-on: macos-latest
+    outputs:
+      dmg_built: ${{ steps.secrets_check.outputs.signing_ready }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Resolve release version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="0.0.0-${GITHUB_SHA::7}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Preflight macOS packaging script
+        run: |
+          bash -n scripts/package-macos-dmg.sh
+          ./scripts/package-macos-dmg.sh \
+            --dry-run \
+            --mode release \
+            --universal \
+            --version "${{ steps.ver.outputs.version }}" \
+            --bundle-id cn.hotxiang.mumbo \
+            --output-dir dist
+
+      - name: Check macOS signing & notarization secrets
+        id: secrets_check
+        env:
+          APPLE_DEVELOPER_ID_CERT_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          missing=()
+          for var in \
+            APPLE_DEVELOPER_ID_CERT_P12_BASE64 \
+            APPLE_DEVELOPER_ID_CERT_PASSWORD \
+            APPLE_SIGNING_IDENTITY \
+            APPLE_NOTARY_KEY_BASE64 \
+            APPLE_NOTARY_KEY_ID \
+            APPLE_NOTARY_ISSUER_ID; do
+            if [[ -z "${!var:-}" ]]; then
+              missing+=("${var}")
+            fi
+          done
+          if [[ "${#missing[@]}" -gt 0 ]]; then
+            echo "::notice::macOS signing/notarization secrets not configured (${missing[*]}); skipping notarized DMG build."
+            echo "signing_ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "signing_ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build, sign, notarize, and package macOS universal DMG
+        if: steps.secrets_check.outputs.signing_ready == 'true'
+        env:
+          APPLE_DEVELOPER_ID_CERT_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          ./scripts/package-macos-dmg.sh \
+            --mode release \
+            --universal \
+            --version "${{ steps.ver.outputs.version }}" \
+            --build-number "${GITHUB_RUN_NUMBER}" \
+            --bundle-id cn.hotxiang.mumbo \
+            --output-dir dist \
+            --require-signing \
+            --notarize
+
+      - name: Upload macOS DMG release artifacts
+        if: steps.secrets_check.outputs.signing_ready == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: mumbo-macos-universal-dmg
+          path: |
+            dist/*.dmg
+            dist/SHA256SUMS.macos
+          if-no-files-found: error
+
   publish-release:
     name: Checksums & GitHub Release
-    needs: build-binaries
+    needs: [build-binaries, build-macos-dmg]
     runs-on: ubuntu-latest
     steps:
-      - name: Download all artifacts
+      - name: Download all server artifacts
         uses: actions/download-artifact@v8
         with:
           pattern: mumbo-server-*
           path: dist
           merge-multiple: true
 
+      - name: Download macOS notarized DMG artifact
+        if: needs.build-macos-dmg.outputs.dmg_built == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: mumbo-macos-universal-dmg
+          path: dist
+
       - name: Generate SHA256SUMS
         working-directory: dist
         run: |
-          sha256sum mumbo-server-* > SHA256SUMS
+          rm -f SHA256SUMS.macos
+          shopt -s nullglob
+          files=(mumbo-server-* *.dmg)
+          sha256sum "${files[@]}" > SHA256SUMS
           cat SHA256SUMS
 
       - name: Upload combined release bundle

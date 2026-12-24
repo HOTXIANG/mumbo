@@ -1,5 +1,6 @@
 package com.mumbo.feature.channels
 
+import com.mumbo.core.mcp.MediaQoSSnapshot
 import com.mumbo.core.network.Channel
 import com.mumbo.core.network.ChannelNode
 import com.mumbo.core.network.FlatChannelRow
@@ -12,10 +13,21 @@ import com.mumbo.core.network.flattenChannelTree
 import com.mumbo.core.voice.VoiceAudioDevice
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceParticipant
+import kotlin.math.abs
 
 enum class TransmitMode {
     VAD,
     PTT,
+}
+
+enum class VadDetectionMode {
+    AMPLITUDE,
+    SIGNAL_TO_NOISE,
+}
+
+enum class ChannelTab {
+    CHANNELS,
+    MESSAGES,
 }
 
 enum class FeedbackType {
@@ -29,6 +41,75 @@ data class FeedbackMessage(
     val message: String,
 )
 
+/**
+ * Audio / VAD settings state replicated from `docs/ui-reference/neomumble/design-tokens.md` §3.3
+ * and `screens-catalog.md` §§2, 9.
+ */
+data class AudioSettingsState(
+    val detectionMode: VadDetectionMode = VadDetectionMode.AMPLITUDE,
+    val lowerThreshold: Float = 0.30f,
+    val upperThreshold: Float = 0.60f,
+    val silenceHoldMs: Int = 100,
+    val micVolume: Float = 1.0f,
+    val stereoInput: Boolean = false,
+) {
+    fun withClampedThresholds(lower: Float, upper: Float): AudioSettingsState {
+        val safeLower = lower.coerceIn(0f, 1f - MIN_THRESHOLD_GAP)
+        val safeUpper = upper.coerceIn(safeLower + MIN_THRESHOLD_GAP, 1f)
+        return copy(lowerThreshold = safeLower, upperThreshold = safeUpper)
+    }
+
+    companion object {
+        const val MIN_THRESHOLD_GAP = 0.05f
+        const val MIN_SILENCE_HOLD_MS = 0
+        const val MAX_SILENCE_HOLD_MS = 300
+        const val MIN_MIC_VOLUME = 0f
+        const val MAX_MIC_VOLUME = 2f
+    }
+}
+
+/**
+ * Per-user local audio override (`design-tokens.md` §5: `0.0..3.0`, magnetic snap at `1.0 ± 0.025`).
+ */
+data class UserAudioOverride(
+    val volume: Float = DEFAULT_VOLUME,
+    val isLocallyMuted: Boolean = false,
+) {
+    val isDefault: Boolean
+        get() = abs(volume - DEFAULT_VOLUME) <= 0.001f && !isLocallyMuted
+
+    companion object {
+        const val MIN_VOLUME = 0f
+        const val MAX_VOLUME = 3f
+        const val DEFAULT_VOLUME = 1f
+        const val SNAP_TOLERANCE = 0.025f
+
+        /** Applies range clamping and magnetic snap to `100%` within `±0.025`. */
+        fun snapVolume(raw: Float): Float {
+            val clamped = raw.coerceIn(MIN_VOLUME, MAX_VOLUME)
+            return if (abs(clamped - DEFAULT_VOLUME) <= SNAP_TOLERANCE) {
+                DEFAULT_VOLUME
+            } else {
+                clamped
+            }
+        }
+    }
+}
+
+/**
+ * Local in-channel chat message model for the replicated NeoMumble Messages pane.
+ */
+data class ChannelChatMessage(
+    val id: String,
+    val channelId: String,
+    val senderId: String,
+    val senderName: String,
+    val body: String,
+    val timestampLabel: String,
+    val isLocal: Boolean = false,
+    val isSystem: Boolean = false,
+)
+
 data class ChannelSessionUiState(
     val bookmarks: List<ServerBookmark> = listOf(ServerBookmark.LOCAL_DEV_DEFAULT),
     val activeBookmark: ServerBookmark? = null,
@@ -40,6 +121,7 @@ data class ChannelSessionUiState(
     val activeChannelId: String? = null,
     val searchQuery: String = "",
     val connectionState: VoiceConnectionState = VoiceConnectionState.Disconnected,
+    val mediaQoS: MediaQoSSnapshot? = null,
     val isMuted: Boolean = false,
     val isDeafened: Boolean = false,
     val isScreenSharing: Boolean = false,
@@ -48,6 +130,10 @@ data class ChannelSessionUiState(
     val allowScreenShare: Boolean = true,
     val availableAudioDevices: List<VoiceAudioDevice> = emptyList(),
     val selectedAudioDeviceId: String? = null,
+    val audioSettings: AudioSettingsState = AudioSettingsState(),
+    val userAudioOverrides: Map<String, UserAudioOverride> = emptyMap(),
+    val chatMessagesByChannel: Map<String, List<ChannelChatMessage>> = emptyMap(),
+    val activeTab: ChannelTab = ChannelTab.CHANNELS,
     val transmitMode: TransmitMode = TransmitMode.VAD,
     val isPttPressed: Boolean = false,
     val isLoading: Boolean = false,
@@ -103,4 +189,13 @@ data class ChannelSessionUiState(
 
     val selectedChannel: Channel?
         get() = channels.firstOrNull { it.id == selectedChannelId }
+
+    val currentChatChannelId: String?
+        get() = activeChannelId ?: selectedChannelId ?: serverInfo?.rootChannelId
+
+    val currentChatMessages: List<ChannelChatMessage>
+        get() = currentChatChannelId?.let { chatMessagesByChannel[it] }.orEmpty()
+
+    fun userAudioOverride(userId: String): UserAudioOverride =
+        userAudioOverrides[userId] ?: UserAudioOverride()
 }
