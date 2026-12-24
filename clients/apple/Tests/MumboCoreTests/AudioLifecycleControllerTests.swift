@@ -968,4 +968,66 @@ final class AudioLifecycleControllerTests: XCTestCase {
             "Audio devices disconnected. Switched to System Default."
         )
     }
+
+    func testDetectDisconnectedRoutePortsForIOSOldDeviceUnavailable() {
+        let btIn = MumboAudioRoutePortDescriptor(id: "bt-hfp-in", name: "AirPods Pro")
+        let btOut = MumboAudioRoutePortDescriptor(id: "bt-hfp-out", name: "AirPods Pro")
+        let wiredOut = MumboAudioRoutePortDescriptor(id: "wired-out", name: "Headphones")
+        let builtInIn = MumboAudioRoutePortDescriptor(id: "builtin-in", name: "iPhone Microphone")
+        let builtInOut = MumboAudioRoutePortDescriptor(id: "builtin-out", name: "Speaker")
+
+        // Simultaneous Bluetooth headset unplug: currentRoute already switched to built-in mic/speaker.
+        let bothDelta = MumboAudioRouteChangeDebouncer.detectDisconnectedRoutePorts(
+            previousInputs: [btIn],
+            currentInputs: [builtInIn],
+            previousOutputs: [btOut],
+            currentOutputs: [builtInOut]
+        )
+        XCTAssertEqual(bothDelta.directions, [.input, .output])
+        XCTAssertEqual(bothDelta.disconnectedDeviceNames[.input], "AirPods Pro")
+        XCTAssertEqual(bothDelta.disconnectedDeviceNames[.output], "AirPods Pro")
+        XCTAssertEqual(
+            MumboAudioRouteChangeDebouncer.fallbackToastMessage(
+                directions: bothDelta.directions,
+                deviceNames: bothDelta.disconnectedDeviceNames
+            ),
+            "Audio devices disconnected. Switched to System Default."
+        )
+
+        // Output-only wired headphone unplug.
+        let outputDelta = MumboAudioRouteChangeDebouncer.detectDisconnectedRoutePorts(
+            previousInputs: [builtInIn],
+            currentInputs: [builtInIn],
+            previousOutputs: [wiredOut],
+            currentOutputs: [builtInOut]
+        )
+        XCTAssertEqual(outputDelta.directions, [.output])
+        XCTAssertEqual(outputDelta.disconnectedDeviceNames, [.output: "Headphones"])
+        XCTAssertEqual(
+            MumboAudioRouteChangeDebouncer.fallbackToastMessage(
+                directions: outputDelta.directions,
+                deviceNames: outputDelta.disconnectedDeviceNames
+            ),
+            "Speaker \"Headphones\" disconnected. Switched to System Default."
+        )
+
+        // Input-only unplug.
+        let inputDelta = MumboAudioRouteChangeDebouncer.detectDisconnectedRoutePorts(
+            previousInputs: [btIn],
+            currentInputs: [builtInIn],
+            previousOutputs: [builtInOut],
+            currentOutputs: [builtInOut]
+        )
+        XCTAssertEqual(inputDelta.directions, [.input])
+        XCTAssertEqual(inputDelta.disconnectedDeviceNames, [.input: "AirPods Pro"])
+
+        // Unchanged / reordered routes produce empty delta (no spurious fallback toast).
+        let unchanged = MumboAudioRouteChangeDebouncer.detectDisconnectedRoutePorts(
+            previousInputs: [builtInIn, btIn],
+            currentInputs: [btIn, builtInIn],
+            previousOutputs: [builtInOut],
+            currentOutputs: [builtInOut]
+        )
+        XCTAssertTrue(unchanged.isEmpty)
+    }
 }

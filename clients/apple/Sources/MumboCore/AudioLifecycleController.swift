@@ -113,12 +113,6 @@ final class MumboAtomicU64: @unchecked Sendable {
     func fetchMaxRelaxed(_ candidate: UInt64) {
         mumbo_atomic_u64_fetch_max_relaxed(storage, candidate)
     }
-
-    @inline(__always)
-    @discardableResult
-    func exchangeRelaxed(_ value: UInt64) -> UInt64 {
-        mumbo_atomic_u64_exchange_relaxed(storage, value)
-    }
 }
 
 // MARK: - In-Stream VAD / PTT Audio Gating
@@ -1487,6 +1481,34 @@ public struct MumboAudioRouteFingerprint: Equatable, Sendable {
     }
 }
 
+/// Pure descriptor for an audio route port used to detect disconnected routes on iOS
+/// `.oldDeviceUnavailable` notifications (where `currentRoute` has already switched away).
+public struct MumboAudioRoutePortDescriptor: Equatable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+
+    public init(id: String, name: String) {
+        self.id = id
+        self.name = name
+    }
+}
+
+/// Result of comparing previous vs. current route ports when a route becomes unavailable.
+public struct MumboAudioRouteDisconnectDelta: Equatable, Sendable {
+    public let directions: Set<MumboAudioDirection>
+    public let disconnectedDeviceNames: [MumboAudioDirection: String]
+
+    public var isEmpty: Bool { directions.isEmpty }
+
+    public init(
+        directions: Set<MumboAudioDirection>,
+        disconnectedDeviceNames: [MumboAudioDirection: String] = [:]
+    ) {
+        self.directions = directions
+        self.disconnectedDeviceNames = disconnectedDeviceNames
+    }
+}
+
 public enum MumboAudioRouteChangeReason: String, Equatable, Sendable {
     case deviceUnplugged = "device_unplugged"
     case deviceChanged = "device_changed"
@@ -1585,6 +1607,40 @@ public struct MumboAudioRouteChangeDebouncer: Equatable, Sendable {
         baseline = next
         clearPending()
         return Self.classifyDecision(from: previous, to: next)
+    }
+
+    /// Compares previous vs. current route ports to detect disconnected directions on iOS
+    /// `.oldDeviceUnavailable` notifications, where `session.currentRoute` has already
+    /// switched to the fallback built-in route before the callback executes.
+    public static func detectDisconnectedRoutePorts(
+        previousInputs: [MumboAudioRoutePortDescriptor],
+        currentInputs: [MumboAudioRoutePortDescriptor],
+        previousOutputs: [MumboAudioRoutePortDescriptor],
+        currentOutputs: [MumboAudioRoutePortDescriptor]
+    ) -> MumboAudioRouteDisconnectDelta {
+        var directions = Set<MumboAudioDirection>()
+        var names: [MumboAudioDirection: String] = [:]
+
+        let currentInputIDs = Set(currentInputs.map(\.id))
+        if let lostInput = previousInputs.first(where: { !currentInputIDs.contains($0.id) }) {
+            directions.insert(.input)
+            if !lostInput.name.isEmpty {
+                names[.input] = lostInput.name
+            }
+        }
+
+        let currentOutputIDs = Set(currentOutputs.map(\.id))
+        if let lostOutput = previousOutputs.first(where: { !currentOutputIDs.contains($0.id) }) {
+            directions.insert(.output)
+            if !lostOutput.name.isEmpty {
+                names[.output] = lostOutput.name
+            }
+        }
+
+        return MumboAudioRouteDisconnectDelta(
+            directions: directions,
+            disconnectedDeviceNames: names
+        )
     }
 
     /// Formats a non-blocking toast message for automatic System Default fallback.

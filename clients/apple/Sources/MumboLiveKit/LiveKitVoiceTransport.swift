@@ -1134,6 +1134,17 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             else {
                 return
             }
+            var previousInputs: [MumboAudioRoutePortDescriptor] = []
+            var previousOutputs: [MumboAudioRoutePortDescriptor] = []
+            if reason == .oldDeviceUnavailable,
+               let previousRoute = notification.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription {
+                previousInputs = previousRoute.inputs.map {
+                    MumboAudioRoutePortDescriptor(id: $0.uid, name: $0.portName)
+                }
+                previousOutputs = previousRoute.outputs.map {
+                    MumboAudioRoutePortDescriptor(id: $0.uid, name: $0.portName)
+                }
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if reason == .newDeviceAvailable {
@@ -1142,7 +1153,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                         nowUptimeNs: mumboMonotonicNowNs()
                     )
                 }
-                if reason == .oldDeviceUnavailable || reason == .newDeviceAvailable || reason == .categoryChange {
+                if reason == .oldDeviceUnavailable {
+                    self.handleIOSOldDeviceUnavailable(
+                        previousInputs: previousInputs,
+                        previousOutputs: previousOutputs
+                    )
+                } else if reason == .newDeviceAvailable || reason == .categoryChange {
                     self.handleAudioDeviceUpdate()
                 }
             }
@@ -2072,13 +2088,55 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
     }
 
-    private func performRouteFallbackToSystemDefault(directions: Set<MumboAudioDirection>) {
-        var names: [MumboAudioDirection: String] = [:]
-        if directions.contains(.input), let name = lastKnownSelectedInputName, !name.isEmpty {
-            names[.input] = name
+    #if os(iOS)
+    private func handleIOSOldDeviceUnavailable(
+        previousInputs: [MumboAudioRoutePortDescriptor],
+        previousOutputs: [MumboAudioRoutePortDescriptor]
+    ) {
+        let currentRoute = AVAudioSession.sharedInstance().currentRoute
+        let currentInputs = currentRoute.inputs.map {
+            MumboAudioRoutePortDescriptor(id: $0.uid, name: $0.portName)
         }
-        if directions.contains(.output), let name = lastKnownSelectedOutputName, !name.isEmpty {
-            names[.output] = name
+        let currentOutputs = currentRoute.outputs.map {
+            MumboAudioRoutePortDescriptor(id: $0.uid, name: $0.portName)
+        }
+        let delta = MumboAudioRouteChangeDebouncer.detectDisconnectedRoutePorts(
+            previousInputs: previousInputs,
+            currentInputs: currentInputs,
+            previousOutputs: previousOutputs,
+            currentOutputs: currentOutputs
+        )
+        guard !delta.isEmpty else {
+            handleAudioDeviceUpdate()
+            return
+        }
+        routeDebounceTask?.cancel()
+        routeDebounceTask = nil
+        performRouteFallbackToSystemDefault(
+            directions: delta.directions,
+            deviceNameOverrides: delta.disconnectedDeviceNames
+        )
+    }
+    #endif
+
+    private func performRouteFallbackToSystemDefault(
+        directions: Set<MumboAudioDirection>,
+        deviceNameOverrides: [MumboAudioDirection: String] = [:]
+    ) {
+        var names: [MumboAudioDirection: String] = [:]
+        if directions.contains(.input) {
+            if let override = deviceNameOverrides[.input], !override.isEmpty {
+                names[.input] = override
+            } else if let name = lastKnownSelectedInputName, !name.isEmpty {
+                names[.input] = name
+            }
+        }
+        if directions.contains(.output) {
+            if let override = deviceNameOverrides[.output], !override.isEmpty {
+                names[.output] = override
+            } else if let name = lastKnownSelectedOutputName, !name.isEmpty {
+                names[.output] = name
+            }
         }
 
         let manager = AudioManager.shared

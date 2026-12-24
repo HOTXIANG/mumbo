@@ -61,10 +61,6 @@ static inline uint64_t mumbo_atomic_u64_fetch_add_relaxed(mumbo_atomic_u64_t *a,
     return atomic_fetch_add_explicit(&a->value, delta, memory_order_relaxed);
 }
 
-static inline uint64_t mumbo_atomic_u64_exchange_relaxed(mumbo_atomic_u64_t *a, uint64_t v) {
-    return atomic_exchange_explicit(&a->value, v, memory_order_relaxed);
-}
-
 static inline void mumbo_atomic_u64_fetch_max_relaxed(mumbo_atomic_u64_t *a, uint64_t candidate) {
     uint64_t current = atomic_load_explicit(&a->value, memory_order_relaxed);
     while (candidate > current) {
