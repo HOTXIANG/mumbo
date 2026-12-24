@@ -27,7 +27,7 @@ LiveKit rooms are flat identifiers. Mumbo maintains an explicit tree of channels
 - Every server starts with a root channel (`id: "root"`).
 - Each channel carries `id`, `parent_id`, `name`, `description`, `position`, `max_users`, `room_name`, and `created_at` (matching `protocol/openapi.yaml`).
 - Deleting a channel rejects deleting `"root"` (`400 Bad Request`), returns `404 Not Found` if missing, and rejects deleting channels that still have children (`409 Conflict`).
-- Sub-channel browsing shows the full tree without joining every WebRTC room; audio media connects only to the single active channel room at a time (future whisper/channel-link features will use targeted subscriptions or LiveKit server APIs).
+- Sub-channel browsing shows the full tree without joining every WebRTC room; audio media connects only to the single active channel room by default. Cross-channel listening, channel linking, and whisper follow the OSS-compatible boundaries decided in [`adr/0004-cross-channel-audio.md`](adr/0004-cross-channel-audio.md) (no SFU fork and no Cloud-only LiveKit APIs).
 
 ---
 
@@ -109,12 +109,13 @@ In OSS `livekit-server` `v1.14.1` (`pkg/service/roommanager.go:949-955`), both `
   4. Configurable **`singlePeerConnection`** (`RoomOptions.singlePeerConnection`, default `true`) for low-latency reconnects on LiveKit OSS `>= 1.9.2`.
 - Presence reconciliation for `rpc_switch` is driven by LiveKit webhooks (`participant_left` / `participant_joined`) after the client switches rooms.
 
-### Cross-Channel Listening, Whisper & Channel Links (Boundary for #23)
+### Cross-Channel Listening, Whisper & Channel Links (Boundary for `#23` & `#217`)
 
-Because `ForwardParticipant` is Cloud-only in OSS `v1.14.1`, future cross-channel listening, whisper, and channel-link features (`#23`) must **not** depend on `ForwardParticipant`. Instead, they will be built on OSS-compatible mechanisms:
+Because `ForwardParticipant` and `MoveParticipant` are Cloud-only in OSS `v1.14.1`, cross-channel listening, channel linking, and whisper (`#23`, `#217`) must **not** depend on them and must **not** fork `HOTXIANG/livekit` SFU routing. See [`adr/0004-cross-channel-audio.md`](adr/0004-cross-channel-audio.md) for the full architectural evaluation, quantitative resource model, and phasing:
 
-- **Client-assisted multi-`Room` connections**: subscribing to secondary linked/whisper rooms via additional LiveKit `Room` instances using scoped, read-only or targeted-publish join tokens minted by `server/`.
-- **Control-plane orchestration**: ACL validation, whisper target resolution, and per-room token lifecycle managed inside `server/`, keeping `HOTXIANG/livekit` close to upstream.
+- **Single-`Room` preference**: where possible (e.g., M4+ logical channel-link clusters and intra-room whisper), prefer a single LiveKit `Room` combined with `UpdateSubscriptions`, `SubscriptionPermission`, `MutePublishedTrack`, and `PerformRpc("mumbo.channel.switch")`.
+- **Multi-Channel Listening (M3)**: client-side $N+1$ subscribe-only secondary `Room` connections (`singlePeerConnection: true`) minted with mandatory least-privilege JWT grants (`canPublish: false`, `canPublishData: false`, `RoomAdmin: false`), platform concurrency caps (mobile ≤ 2 secondary rooms; desktop 4 soft / 8 hard), strict single-owner OS audio-session rules (Swift `isAutomaticConfigurationEnabled = false` on secondary rooms; Android `NoAudioHandler`; single mic publisher), local `ListenerRow` speaking rendering, and `(server_id, channel_id)` reconnect recovery.
+- **Channel Linking & Whisper (M4+)**: deferred from M2–M3; control-plane ACLs (`listen`, `link_channel`, `whisper`) and token lifecycle remain exclusively in `server/`, keeping `HOTXIANG/livekit` close to upstream.
 
 ---
 
