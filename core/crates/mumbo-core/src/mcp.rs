@@ -17,7 +17,10 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const JSONRPC_VERSION: &str = "2.0";
 
 const MAX_EVENT_LOG_CAPACITY: usize = 256;
+const MAX_CHAT_HISTORY: usize = 256;
 const DEFAULT_EVENT_LIMIT: usize = 50;
+const MUMBO_RPC_PREFIX: &str = "mumbo.rpc.";
+const RESERVED_LK_RPC_PREFIX: &str = "lk.rpc";
 
 // JSON-RPC 2.0 error codes.
 pub const ERR_PARSE_ERROR: i32 = -32700;
@@ -148,9 +151,60 @@ pub struct ClientDebugState {
     pub identity: Option<String>,
     pub is_muted: bool,
     pub is_deafened: bool,
+    pub transmit_mode: String,
+    pub is_transmitting: bool,
     pub channel_count: usize,
     pub participant_count: usize,
+    pub chat_count: usize,
+    pub bookmark_count: usize,
     pub event_count: usize,
+}
+
+/// Cached chat message exposed through `client_send_chat`, `client_list_chat`, and `mumbo-client://chat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientChatMessage {
+    pub id: u64,
+    pub channel_id: String,
+    pub sender: String,
+    pub text: String,
+    pub transport_mode: String,
+    pub timestamp_ms: u64,
+}
+
+/// Per-participant local audio override (local mute & volume 0.0..=2.0).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParticipantAudioOverride {
+    pub local_muted: bool,
+    pub local_volume: f64,
+}
+
+/// Audio device descriptor for debug bridge enumeration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+/// Saved server bookmark descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientBookmark {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub identity: String,
+    pub display_name: String,
+}
+
+/// Recorded participant RPC simulation entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimulatedRpcEvent {
+    pub method: String,
+    pub payload: String,
+    pub source_identity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_channel_id: Option<String>,
+    pub timestamp_ms: u64,
 }
 
 /// Join parameters passed to [`ClientActionHandler::on_connect`].
@@ -172,6 +226,11 @@ pub trait ClientActionHandler: Send {
     fn on_connect(&mut self, _params: &ConnectParams) {}
     fn on_disconnect(&mut self) {}
     fn on_audio_state(&mut self, _muted: bool, _deafened: bool) {}
+    fn on_transmit_mode(&mut self, _mode: &str, _transmitting: bool) {}
+    fn on_send_chat(&mut self, _msg: &ClientChatMessage) {}
+    fn on_participant_audio(&mut self, _participant_id: &str, _muted: bool, _volume: f64) {}
+    fn on_select_audio_device(&mut self, _kind: &str, _device_id: &str) {}
+    fn on_rpc(&mut self, _rpc: &SimulatedRpcEvent) {}
 }
 
 /// Default no-op [`ClientActionHandler`] for headless CLI and offline tests.
@@ -189,11 +248,22 @@ pub struct ClientMcpServer {
     identity: Option<String>,
     is_muted: bool,
     is_deafened: bool,
+    transmit_mode: String,
+    is_transmitting: bool,
     channels: Vec<Channel>,
     participants: Vec<Participant>,
+    chat_messages: Vec<ClientChatMessage>,
+    participant_audio: std::collections::BTreeMap<String, ParticipantAudioOverride>,
+    input_devices: Vec<AudioDeviceInfo>,
+    output_devices: Vec<AudioDeviceInfo>,
+    selected_input_device_id: Option<String>,
+    selected_output_device_id: Option<String>,
+    bookmarks: Vec<ClientBookmark>,
+    rpc_history: Vec<SimulatedRpcEvent>,
     events: Vec<ClientDebugEvent>,
     media_qos: Option<MediaQoSSnapshot>,
     next_event_id: u64,
+    next_chat_id: u64,
     handler: Box<dyn ClientActionHandler>,
 }
 
@@ -216,11 +286,44 @@ impl ClientMcpServer {
             identity: None,
             is_muted: false,
             is_deafened: false,
+            transmit_mode: "vad".to_string(),
+            is_transmitting: false,
             channels: Vec::new(),
             participants: Vec::new(),
+            chat_messages: Vec::new(),
+            participant_audio: std::collections::BTreeMap::new(),
+            input_devices: vec![
+                AudioDeviceInfo {
+                    id: "default-input".to_string(),
+                    name: "System Default Microphone".to_string(),
+                    kind: "input".to_string(),
+                },
+                AudioDeviceInfo {
+                    id: "loopback-input".to_string(),
+                    name: "Loopback Virtual Mic".to_string(),
+                    kind: "input".to_string(),
+                },
+            ],
+            output_devices: vec![
+                AudioDeviceInfo {
+                    id: "default-output".to_string(),
+                    name: "System Default Speaker".to_string(),
+                    kind: "output".to_string(),
+                },
+                AudioDeviceInfo {
+                    id: "loopback-output".to_string(),
+                    name: "Loopback Virtual Output".to_string(),
+                    kind: "output".to_string(),
+                },
+            ],
+            selected_input_device_id: Some("default-input".to_string()),
+            selected_output_device_id: Some("default-output".to_string()),
+            bookmarks: Vec::new(),
+            rpc_history: Vec::new(),
             events: Vec::new(),
             media_qos: None,
             next_event_id: 1,
+            next_chat_id: 1,
             handler,
         };
         s.record_event("mcp_initialized", "client MCP debug bridge created", None);
@@ -253,8 +356,12 @@ impl ClientMcpServer {
             identity: self.identity.clone(),
             is_muted: self.is_muted,
             is_deafened: self.is_deafened,
+            transmit_mode: self.transmit_mode.clone(),
+            is_transmitting: self.is_transmitting,
             channel_count: self.channels.len(),
             participant_count: self.participants.len(),
+            chat_count: self.chat_messages.len(),
+            bookmark_count: self.bookmarks.len(),
             event_count: self.events.len(),
         }
     }
@@ -695,6 +802,366 @@ impl ClientMcpServer {
                 "qos": self.media_qos,
             })),
 
+            "client_set_transmit_mode" => {
+                let mode = args
+                    .get("transmit_mode")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if mode != "vad" && mode != "ptt" {
+                    return Ok(tool_error("transmit_mode must be 'vad' or 'ptt'"));
+                }
+                self.transmit_mode = mode.to_string();
+                if let Some(tx) = args.get("transmitting").and_then(Value::as_bool) {
+                    self.is_transmitting = tx;
+                } else if mode == "vad" {
+                    self.is_transmitting = false;
+                }
+                self.handler
+                    .on_transmit_mode(&self.transmit_mode, self.is_transmitting);
+                self.record_event(
+                    "transmit_mode_changed",
+                    &self.transmit_mode.clone(),
+                    Some(json!({
+                        "transmit_mode": self.transmit_mode,
+                        "is_transmitting": self.is_transmitting,
+                    })),
+                );
+                Ok(json!({
+                    "transmit_mode": self.transmit_mode,
+                    "is_transmitting": self.is_transmitting,
+                }))
+            }
+
+            "client_send_chat" => {
+                let text = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if text.is_empty() {
+                    return Ok(tool_error("text is required"));
+                }
+                let channel_id = args
+                    .get("channel_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| self.selected_channel_id.clone())
+                    .unwrap_or_else(|| "root".to_string());
+                let sender = args
+                    .get("sender")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| self.identity.clone())
+                    .unwrap_or_else(|| "local-user".to_string());
+                let transport_mode = args
+                    .get("transport_mode")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("text_stream");
+                if transport_mode != "text_stream" && transport_mode != "legacy" {
+                    return Ok(tool_error(
+                        "transport_mode must be 'text_stream' or 'legacy'",
+                    ));
+                }
+                let timestamp_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let msg = ClientChatMessage {
+                    id: self.next_chat_id,
+                    channel_id,
+                    sender,
+                    text: text.to_string(),
+                    transport_mode: transport_mode.to_string(),
+                    timestamp_ms,
+                };
+                self.next_chat_id += 1;
+                if self.chat_messages.len() >= MAX_CHAT_HISTORY {
+                    self.chat_messages.remove(0);
+                }
+                self.chat_messages.push(msg.clone());
+                self.handler.on_send_chat(&msg);
+                self.record_event(
+                    "chat_sent",
+                    &msg.channel_id.clone(),
+                    Some(json!({
+                        "channel_id": msg.channel_id,
+                        "transport_mode": msg.transport_mode,
+                        "message_id": msg.id,
+                    })),
+                );
+                Ok(serde_json::to_value(msg).unwrap_or(Value::Null))
+            }
+
+            "client_list_chat" => {
+                let channel_filter = args
+                    .get("channel_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(DEFAULT_EVENT_LIMIT)
+                    .clamp(1, MAX_CHAT_HISTORY);
+                let filtered: Vec<&ClientChatMessage> = match channel_filter {
+                    Some(cid) => self
+                        .chat_messages
+                        .iter()
+                        .filter(|m| m.channel_id == cid)
+                        .collect(),
+                    None => self.chat_messages.iter().collect(),
+                };
+                let start = filtered.len().saturating_sub(limit);
+                let items = &filtered[start..];
+                Ok(json!({
+                    "count": items.len(),
+                    "messages": items,
+                }))
+            }
+
+            "client_set_participant_audio" => {
+                let participant_id = args
+                    .get("participant_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if participant_id.is_empty() {
+                    return Ok(tool_error("participant_id is required"));
+                }
+                let entry = self
+                    .participant_audio
+                    .entry(participant_id.to_string())
+                    .or_insert(ParticipantAudioOverride {
+                        local_muted: false,
+                        local_volume: 1.0,
+                    });
+                if let Some(m) = args.get("local_muted").and_then(Value::as_bool) {
+                    entry.local_muted = m;
+                }
+                if let Some(v) = args.get("local_volume").and_then(Value::as_f64) {
+                    entry.local_volume = v.clamp(0.0, 2.0);
+                }
+                let updated = entry.clone();
+                self.handler.on_participant_audio(
+                    participant_id,
+                    updated.local_muted,
+                    updated.local_volume,
+                );
+                self.record_event(
+                    "participant_audio_updated",
+                    participant_id,
+                    Some(json!({
+                        "participant_id": participant_id,
+                        "local_muted": updated.local_muted,
+                        "local_volume": updated.local_volume,
+                    })),
+                );
+                Ok(json!({
+                    "participant_id": participant_id,
+                    "local_muted": updated.local_muted,
+                    "local_volume": updated.local_volume,
+                }))
+            }
+
+            "client_list_audio_devices" => Ok(json!({
+                "input_devices": self.input_devices,
+                "output_devices": self.output_devices,
+                "selected_input_device_id": self.selected_input_device_id,
+                "selected_output_device_id": self.selected_output_device_id,
+            })),
+
+            "client_select_audio_device" => {
+                let kind = args
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let device_id = args
+                    .get("device_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if device_id.is_empty() {
+                    return Ok(tool_error("device_id is required"));
+                }
+                match kind {
+                    "input" => {
+                        if !self.input_devices.iter().any(|d| d.id == device_id) {
+                            return Ok(tool_error("unknown input device_id"));
+                        }
+                        self.selected_input_device_id = Some(device_id.to_string());
+                    }
+                    "output" => {
+                        if !self.output_devices.iter().any(|d| d.id == device_id) {
+                            return Ok(tool_error("unknown output device_id"));
+                        }
+                        self.selected_output_device_id = Some(device_id.to_string());
+                    }
+                    _ => return Ok(tool_error("kind must be 'input' or 'output'")),
+                }
+                self.handler.on_select_audio_device(kind, device_id);
+                self.record_event(
+                    "audio_device_selected",
+                    device_id,
+                    Some(json!({ "kind": kind, "device_id": device_id })),
+                );
+                Ok(json!({
+                    "kind": kind,
+                    "selected_device_id": device_id,
+                }))
+            }
+
+            "client_manage_bookmarks" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                match action {
+                    "list" => Ok(json!({
+                        "count": self.bookmarks.len(),
+                        "bookmarks": self.bookmarks,
+                    })),
+                    "add" => {
+                        let base_url = args
+                            .get("base_url")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let identity = args
+                            .get("identity")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if base_url.is_empty() || identity.is_empty() {
+                            return Ok(tool_error(
+                                "base_url and identity are required for action='add'",
+                            ));
+                        }
+                        let id = args
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("bm-{}", self.bookmarks.len() + 1));
+                        let name = args
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(base_url)
+                            .to_string();
+                        let display_name = args
+                            .get("display_name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(identity)
+                            .to_string();
+                        let bm = ClientBookmark {
+                            id: id.clone(),
+                            name,
+                            base_url: base_url.to_string(),
+                            identity: identity.to_string(),
+                            display_name,
+                        };
+                        if let Some(existing) = self.bookmarks.iter_mut().find(|b| b.id == id) {
+                            *existing = bm.clone();
+                        } else {
+                            self.bookmarks.push(bm.clone());
+                        }
+                        Ok(json!({
+                            "bookmark": bm,
+                            "count": self.bookmarks.len(),
+                        }))
+                    }
+                    "remove" => {
+                        let id = args
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if id.is_empty() {
+                            return Ok(tool_error("id is required for action='remove'"));
+                        }
+                        let before = self.bookmarks.len();
+                        self.bookmarks.retain(|b| b.id != id);
+                        Ok(json!({
+                            "removed": self.bookmarks.len() != before,
+                            "id": id,
+                            "count": self.bookmarks.len(),
+                        }))
+                    }
+                    _ => return Ok(tool_error("action must be 'list', 'add', or 'remove'")),
+                }
+            }
+
+            "client_simulate_rpc" => {
+                let method = args
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let payload = args.get("payload").and_then(Value::as_str).unwrap_or("");
+                if method.starts_with(RESERVED_LK_RPC_PREFIX) {
+                    return Ok(tool_error("reserved lk.rpc prefix is forbidden"));
+                }
+                if !method.starts_with(MUMBO_RPC_PREFIX) || method.len() <= MUMBO_RPC_PREFIX.len() {
+                    return Ok(tool_error("method must start with 'mumbo.rpc.'"));
+                }
+                let source_identity = args
+                    .get("source_identity")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("server")
+                    .to_string();
+                let target_channel_id = args
+                    .get("target_channel_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if let Some(ref target) = target_channel_id {
+                    self.selected_channel_id = Some(target.clone());
+                }
+                let timestamp_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let rpc = SimulatedRpcEvent {
+                    method: method.to_string(),
+                    payload: payload.to_string(),
+                    source_identity,
+                    target_channel_id,
+                    timestamp_ms,
+                };
+                if self.rpc_history.len() >= MAX_EVENT_LOG_CAPACITY {
+                    self.rpc_history.remove(0);
+                }
+                self.rpc_history.push(rpc.clone());
+                self.handler.on_rpc(&rpc);
+                self.record_event(
+                    "rpc_simulated",
+                    method,
+                    Some(json!({ "method": method, "source_identity": rpc.source_identity })),
+                );
+                Ok(json!({
+                    "accepted": true,
+                    "method": rpc.method,
+                    "selected_channel_id": self.selected_channel_id,
+                }))
+            }
+
             _ => return Err((ERR_METHOD_NOT_FOUND, format!("unknown tool: {name}"))),
         };
 
@@ -725,6 +1192,19 @@ impl ClientMcpServer {
                 "available": self.media_qos.is_some(),
                 "connection_state": self.connection_state,
                 "qos": self.media_qos,
+            }),
+            "mumbo-client://chat" => json!({
+                "count": self.chat_messages.len(),
+                "messages": self.chat_messages,
+            }),
+            "mumbo-client://audio" => json!({
+                "transmit_mode": self.transmit_mode,
+                "is_transmitting": self.is_transmitting,
+                "input_devices": self.input_devices,
+                "output_devices": self.output_devices,
+                "selected_input_device_id": self.selected_input_device_id,
+                "selected_output_device_id": self.selected_output_device_id,
+                "participant_audio": self.participant_audio,
             }),
             _ => return Err((ERR_INVALID_PARAMS, format!("unknown resource: {uri}"))),
         };
@@ -876,6 +1356,110 @@ fn tool_definitions() -> Value {
             "name": "get_media_qos",
             "description": "Read the client's standardized MediaQoSSnapshot (connection quality, RTT, jitter, packet loss ratio, bitrate, audio codec, transport type, ICE state, updated_at). Read-only, loopback/debug-only, and strictly redacted: never exposes candidate IPs, TURN credentials, or room JWTs.",
             "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+        },
+        {
+            "name": "client_set_transmit_mode",
+            "description": "Set transmit mode ('vad' or 'ptt') and optional PTT transmitting state.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["transmit_mode"],
+                "properties": {
+                    "transmit_mode": { "type": "string", "enum": ["vad", "ptt"] },
+                    "transmitting": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "client_send_chat",
+            "description": "Send a text chat message over mumbo.text.chat or legacy transport mode.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["text"],
+                "properties": {
+                    "channel_id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "sender": { "type": "string" },
+                    "transport_mode": { "type": "string", "enum": ["text_stream", "legacy"] }
+                }
+            }
+        },
+        {
+            "name": "client_list_chat",
+            "description": "List cached chat messages optionally filtered by channel_id and limit.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "channel_id": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 256 }
+                }
+            }
+        },
+        {
+            "name": "client_set_participant_audio",
+            "description": "Configure local mute and/or local volume (clamped 0.0..2.0) for a participant.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["participant_id"],
+                "properties": {
+                    "participant_id": { "type": "string" },
+                    "local_muted": { "type": "boolean" },
+                    "local_volume": { "type": "number", "minimum": 0.0, "maximum": 2.0 }
+                }
+            }
+        },
+        {
+            "name": "client_list_audio_devices",
+            "description": "List available audio input/output devices and currently selected device IDs.",
+            "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+        },
+        {
+            "name": "client_select_audio_device",
+            "description": "Select active input or output audio device by device_id.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "device_id"],
+                "properties": {
+                    "kind": { "type": "string", "enum": ["input", "output"] },
+                    "device_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "client_manage_bookmarks",
+            "description": "List, add, or remove saved server bookmarks.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "add", "remove"] },
+                    "id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "base_url": { "type": "string" },
+                    "identity": { "type": "string" },
+                    "display_name": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "client_simulate_rpc",
+            "description": "Simulate a participant RPC call (requires mumbo.rpc.* prefix; rejects reserved lk.rpc* prefix).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["method", "payload"],
+                "properties": {
+                    "method": { "type": "string" },
+                    "payload": { "type": "string" },
+                    "source_identity": { "type": "string" },
+                    "target_channel_id": { "type": "string" }
+                }
+            }
         }
     ])
 }
@@ -886,7 +1470,9 @@ fn resource_definitions() -> Value {
         { "uri": "mumbo-client://channels", "name": "Client Channel Tree", "mimeType": "application/json" },
         { "uri": "mumbo-client://participants", "name": "Client Participants", "mimeType": "application/json" },
         { "uri": "mumbo-client://events", "name": "Client Debug Events", "mimeType": "application/json" },
-        { "uri": "mumbo-client://media-qos", "name": "Client Media QoS", "mimeType": "application/json" }
+        { "uri": "mumbo-client://media-qos", "name": "Client Media QoS", "mimeType": "application/json" },
+        { "uri": "mumbo-client://chat", "name": "Client Chat Messages", "mimeType": "application/json" },
+        { "uri": "mumbo-client://audio", "name": "Client Audio Devices & Mode", "mimeType": "application/json" }
     ])
 }
 
@@ -972,7 +1558,7 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
         )
         .expect("tools/list");
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 19);
 
         // Disconnected get_media_qos reports unavailable with null payload.
         let qos_empty = rpc(
@@ -1150,19 +1736,124 @@ mod tests {
             false
         );
 
+        // Exercise new canonical client tools: PTT, chat, local audio, devices, bookmarks, RPC.
+        let ptt = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 30, "method": "tools/call",
+                "params": { "name": "client_set_transmit_mode", "arguments": { "transmit_mode": "ptt", "transmitting": true } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(ptt["result"]["structuredContent"]["transmit_mode"], "ptt");
+        assert_eq!(ptt["result"]["structuredContent"]["is_transmitting"], true);
+
+        let sent = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 31, "method": "tools/call",
+                "params": { "name": "client_send_chat", "arguments": { "channel_id": "gen", "text": "hello mcp", "transport_mode": "text_stream" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(sent["result"]["structuredContent"]["text"], "hello mcp");
+        let chat_list = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 32, "method": "tools/call",
+                "params": { "name": "client_list_chat", "arguments": { "channel_id": "gen" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(chat_list["result"]["structuredContent"]["count"], 1);
+
+        let pa = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 33, "method": "tools/call",
+                "params": { "name": "client_set_participant_audio", "arguments": { "participant_id": "bob", "local_muted": true, "local_volume": 3.5 } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(pa["result"]["structuredContent"]["local_volume"], 2.0);
+        assert_eq!(pa["result"]["structuredContent"]["local_muted"], true);
+
+        let devs = rpc(
+            &mut srv,
+            json!({ "jsonrpc": "2.0", "id": 34, "method": "tools/call", "params": { "name": "client_list_audio_devices", "arguments": {} } }),
+        )
+        .unwrap();
+        assert!(!devs["result"]["structuredContent"]["input_devices"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        let sel_dev = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 35, "method": "tools/call",
+                "params": { "name": "client_select_audio_device", "arguments": { "kind": "input", "device_id": "loopback-input" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            sel_dev["result"]["structuredContent"]["selected_device_id"],
+            "loopback-input"
+        );
+
+        let bm_add = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 36, "method": "tools/call",
+                "params": { "name": "client_manage_bookmarks", "arguments": { "action": "add", "id": "b1", "name": "Dev", "base_url": "http://127.0.0.1:8080", "identity": "alice" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bm_add["result"]["structuredContent"]["count"], 1);
+        let bm_rm = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 37, "method": "tools/call",
+                "params": { "name": "client_manage_bookmarks", "arguments": { "action": "remove", "id": "b1" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bm_rm["result"]["structuredContent"]["removed"], true);
+
+        let bad_rpc = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 38, "method": "tools/call",
+                "params": { "name": "client_simulate_rpc", "arguments": { "method": "lk.rpc.reserved", "payload": "{}" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_rpc["result"]["isError"], true);
+        let ok_rpc = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 39, "method": "tools/call",
+                "params": { "name": "client_simulate_rpc", "arguments": { "method": "mumbo.rpc.ping", "payload": "{}", "target_channel_id": "root" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok_rpc["result"]["structuredContent"]["accepted"], true);
+
         // Resources & prompts.
         let res_list = rpc(
             &mut srv,
             json!({ "jsonrpc": "2.0", "id": 12, "method": "resources/list" }),
         )
         .unwrap();
-        assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 5);
+        assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 7);
         for uri in [
             "mumbo-client://state",
             "mumbo-client://channels",
             "mumbo-client://participants",
             "mumbo-client://events",
             "mumbo-client://media-qos",
+            "mumbo-client://chat",
+            "mumbo-client://audio",
         ] {
             let rr = rpc(
                 &mut srv,
