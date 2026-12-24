@@ -88,6 +88,8 @@ func TestLoadFromEnvAdminAndTrustedProxies(t *testing.T) {
 	t.Setenv("MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE", "")
 	t.Setenv("MUMBO_ADMIN_COOKIE_SECURE", "")
 	t.Setenv("MUMBO_TRUSTED_PROXIES", "")
+	t.Setenv("MUMBO_METRICS_ADDR", "")
+	t.Setenv("MUMBO_REDIS_ADDR", "")
 
 	// Fail-closed defaults.
 	cfg, err := LoadFromEnv()
@@ -96,6 +98,9 @@ func TestLoadFromEnvAdminAndTrustedProxies(t *testing.T) {
 	}
 	if cfg.AdminEnabled || cfg.AdminReady() {
 		t.Fatal("expected admin disabled by default")
+	}
+	if cfg.MetricsAddr != "" || cfg.RedisAddr != "" {
+		t.Fatalf("expected empty default metrics/redis addr, got metrics=%q redis=%q", cfg.MetricsAddr, cfg.RedisAddr)
 	}
 	if cfg.AdminListenAddr != DefaultAdminListenAddr {
 		t.Fatalf("expected default AdminListenAddr %q, got %q", DefaultAdminListenAddr, cfg.AdminListenAddr)

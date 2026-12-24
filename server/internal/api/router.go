@@ -17,6 +17,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/mcp"
+	"github.com/HOTXIANG/mumbo/server/internal/observability"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
 )
 
@@ -40,6 +41,9 @@ type Server struct {
 	mcpPresence       *events.PresenceStore
 	mcpServer         *mcp.Server
 	admin             *adminauth.Service
+	health            observability.HealthChecker
+	metrics           *observability.Metrics
+	startedAt         time.Time
 	sharedAdminRoutes bool
 	logger            *slog.Logger
 }
@@ -90,6 +94,27 @@ func WithEventLog(l *events.Log) Option {
 func WithPresenceStore(ps *events.PresenceStore) Option {
 	return func(s *Server) {
 		s.mcpPresence = ps
+	}
+}
+
+// WithHealthChecker wires a custom dependency HealthChecker for /readyz and admin overview.
+func WithHealthChecker(hc observability.HealthChecker) Option {
+	return func(s *Server) {
+		s.health = hc
+	}
+}
+
+// WithMetrics wires a Prometheus Metrics registry for HTTP/domain instrumentation and /metrics.
+func WithMetrics(m *observability.Metrics) Option {
+	return func(s *Server) {
+		s.metrics = m
+	}
+}
+
+// WithStartedAt records the server startup timestamp used for uptime_seconds reporting.
+func WithStartedAt(t time.Time) Option {
+	return func(s *Server) {
+		s.startedAt = t.UTC()
 	}
 }
 
@@ -160,9 +185,16 @@ func NewHandlerWithOptions(
 	if s.mcpPresence == nil {
 		s.mcpPresence = events.NewPresenceStore()
 	}
+	if s.startedAt.IsZero() {
+		s.startedAt = time.Now().UTC()
+	}
+	if s.metrics != nil {
+		s.metrics.SetSnapshotProvider(s.stateSnapshot)
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /readyz", s.handleReady)
 	mux.HandleFunc("GET /api/v1/server", s.handleServerInfo)
 	mux.HandleFunc("GET /api/v1/channels", s.handleListChannels)
 	mux.HandleFunc("POST /api/v1/channels", s.handleCreateChannel)
@@ -175,6 +207,9 @@ func NewHandlerWithOptions(
 		mcpPath := strings.TrimSpace(cfg.MCPPath)
 		if mcpPath == "" {
 			mcpPath = config.DefaultMCPPath
+		}
+		if s.metrics != nil {
+			s.metrics.RegisterRouteTemplate(mcpPath)
 		}
 		s.mcpServer = mcp.NewMumboServer(cfg, channels, minter, s.eventLog, s.mcpPresence)
 		mcpHTTP := s.mcpServer.HTTPHandler(cfg.MCPAuthToken)
@@ -199,13 +234,19 @@ func NewHandlerWithOptions(
 		s.registerAdminRoutes(mux)
 	}
 
-	return s.loggingMiddleware(mux)
+	return s.loggingMiddleware(s.metricsMiddleware(mux))
 }
 
 // NewAdminHandler constructs a dedicated HTTP handler serving only /api/v1/admin/*
 // routes (intended for MUMBO_ADMIN_LISTEN_ADDR). It returns nil when admin is not
 // explicitly enabled with a non-empty bootstrap token.
 func NewAdminHandler(cfg config.Config, svc *adminauth.Service, logger *slog.Logger) http.Handler {
+	return NewAdminHandlerWithOptions(cfg, svc, logger)
+}
+
+// NewAdminHandlerWithOptions constructs a dedicated HTTP handler serving admin routes
+// with shared operational dependencies (channels, presence, health, metrics).
+func NewAdminHandlerWithOptions(cfg config.Config, svc *adminauth.Service, logger *slog.Logger, opts ...Option) http.Handler {
 	if !cfg.AdminReady() {
 		return nil
 	}
@@ -230,9 +271,20 @@ func NewAdminHandler(cfg config.Config, svc *adminauth.Service, logger *slog.Log
 		admin:  svc,
 		logger: logger,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	if s.startedAt.IsZero() {
+		s.startedAt = time.Now().UTC()
+	}
+	if s.metrics != nil {
+		s.metrics.SetSnapshotProvider(s.stateSnapshot)
+	}
 	mux := http.NewServeMux()
 	s.registerAdminRoutes(mux)
-	return s.loggingMiddleware(mux)
+	return s.loggingMiddleware(s.metricsMiddleware(mux))
 }
 
 type healthResponse struct {
@@ -465,11 +517,13 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		Metadata:    req.Metadata,
 	})
 	if err != nil {
+		s.metrics.RecordTokenMint(false)
 		s.logger.Error("mint livekit token failed", "channel_id", ch.ID, "error", err)
 		writeError(w, http.StatusInternalServerError, "token_mint_failed", "failed to issue join token")
 		return
 	}
 
+	s.metrics.RecordTokenMint(true)
 	s.eventLog.Record("token_minted", ch.ID, map[string]any{
 		"channel_id": ch.ID,
 		"room_name":  res.RoomName,
@@ -495,6 +549,7 @@ func (s *Server) handleLiveKitWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.webhooks.Verify(r.Header.Get("Authorization"), body); err != nil {
+		s.metrics.RecordWebhookEvent("", false)
 		writeError(w, http.StatusUnauthorized, "invalid_webhook_signature", "webhook signature verification failed")
 		return
 	}
@@ -513,6 +568,7 @@ func (s *Server) handleLiveKitWebhook(w http.ResponseWriter, r *http.Request) {
 		s.presence.HandleWebhookEvent(event, s.resolveChannelID)
 	}
 	s.mcpPresence.ApplyWebhook(event.Event, event.Room.Name, event.Participant.Identity, event.Participant.Name)
+	s.metrics.RecordWebhookEvent(event.Event, true)
 	s.eventLog.Record("webhook_received", event.Event, map[string]any{
 		"event":                event.Event,
 		"room_name":            event.Room.Name,
@@ -569,6 +625,22 @@ type statusRecorder struct {
 func (r *statusRecorder) WriteHeader(code int) {
 	r.status = code
 	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
+func (s *Server) metricsMiddleware(next http.Handler) http.Handler {
+	if s.metrics == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		s.metrics.ObserveHTTP(r.Method, r.Pattern, rec.status, time.Since(start))
+	})
 }
 
 func (s *Server) loggingMiddleware(next http.Handler) http.Handler {

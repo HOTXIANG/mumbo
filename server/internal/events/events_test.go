@@ -18,6 +18,9 @@ func TestLogRingBufferWrapAndFilter(t *testing.T) {
 	if len(all) != 4 {
 		t.Fatalf("expected 4 events after wrap, got %d", len(all))
 	}
+	if log.Len() != 4 || log.TotalRecorded() != 5 {
+		t.Fatalf("expected len=4 total=5, got len=%d total=%d", log.Len(), log.TotalRecorded())
+	}
 	if all[0].Summary != "two" || all[3].Summary != "five" {
 		t.Fatalf("unexpected ring order: %+v", all)
 	}
@@ -27,9 +30,18 @@ func TestLogRingBufferWrapAndFilter(t *testing.T) {
 		t.Fatalf("unexpected filtered events: %+v", filtered)
 	}
 
+	log.Record("mcp_tool_call", "list_channels", map[string]any{"is_error": false})
+	log.Record("mcp_tool_call", "broken", map[string]any{"is_error": true})
+	if calls, errs := log.MCPToolCounts(); calls != 2 || errs != 1 {
+		t.Fatalf("expected mcp calls=2 errors=1, got calls=%d errors=%d", calls, errs)
+	}
+
 	log.Reset()
-	if got := log.List("", 10); len(got) != 0 {
-		t.Fatalf("expected empty log after reset, got %d", len(got))
+	if got := log.List("", 10); len(got) != 0 || log.TotalRecorded() != 0 || log.Len() != 0 {
+		t.Fatalf("expected empty log after reset, got len=%d total=%d", len(got), log.TotalRecorded())
+	}
+	if calls, errs := log.MCPToolCounts(); calls != 0 || errs != 0 {
+		t.Fatalf("expected zero mcp counts after reset, got calls=%d errors=%d", calls, errs)
 	}
 }
 
@@ -78,6 +90,9 @@ func TestPresenceLifecycle(t *testing.T) {
 	room, _ = p.Room("mumbo-general")
 	if len(room.Participants) != 1 || room.Participants["bob"].DisplayName != "Bob" {
 		t.Fatalf("unexpected participants after leave: %+v", room.Participants)
+	}
+	if p.ParticipantCount() != 1 {
+		t.Fatalf("expected 1 total participant, got %d", p.ParticipantCount())
 	}
 
 	p.ApplyWebhook("room_finished", "mumbo-general", "", "")

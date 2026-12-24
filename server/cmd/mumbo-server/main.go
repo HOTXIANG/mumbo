@@ -20,6 +20,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/mcp"
+	"github.com/HOTXIANG/mumbo/server/internal/observability"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
 )
 
@@ -79,6 +80,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 
 	eventLog := events.NewLog(events.DefaultLogCapacity)
 	mcpPresence := events.NewPresenceStore()
+	startedAt := time.Now().UTC()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -126,11 +128,21 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		}
 	}
 
+	healthChecker := observability.NewChecker(observability.CheckerOptions{
+		DataPath:  cfg.DataPath,
+		LiveKit:   roomManager,
+		RedisAddr: cfg.RedisAddr,
+	})
+	metrics := observability.NewMetrics(startedAt)
+
 	opts := []api.Option{
 		api.WithRoomManager(roomManager),
 		api.WithPresenceTracker(tracker),
 		api.WithEventLog(eventLog),
 		api.WithPresenceStore(mcpPresence),
+		api.WithHealthChecker(healthChecker),
+		api.WithMetrics(metrics),
+		api.WithStartedAt(startedAt),
 		api.WithSharedAdminRoutes(!useDedicatedAdmin),
 	}
 	if adminSvc != nil {
@@ -156,7 +168,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 
 	var adminSrv *http.Server
 	if useDedicatedAdmin {
-		adminHandler := api.NewAdminHandler(cfg, adminSvc, logger)
+		adminHandler := api.NewAdminHandlerWithOptions(cfg, adminSvc, logger, opts...)
 		if adminHandler != nil {
 			adminSrv = &http.Server{
 				Addr:              cfg.AdminListenAddr,
@@ -169,13 +181,27 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		}
 	}
 
-	return serveHTTPServers(ctx, cfg, srv, adminSrv, logger)
+	var extraSrvs []*http.Server
+	if cfg.MetricsAddr != "" {
+		metricsMux := http.NewServeMux()
+		metricsMux.Handle("GET /metrics", metrics.Handler())
+		extraSrvs = append(extraSrvs, &http.Server{
+			Addr:              cfg.MetricsAddr,
+			Handler:           metricsMux,
+			ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+			ReadTimeout:       cfg.ReadTimeout,
+			WriteTimeout:      cfg.WriteTimeout,
+			IdleTimeout:       cfg.IdleTimeout,
+		})
+	}
+
+	return serveHTTPServers(ctx, cfg, srv, adminSrv, logger, extraSrvs...)
 }
 
-func serveHTTPServers(ctx context.Context, cfg config.Config, srv, adminSrv *http.Server, logger *slog.Logger) error {
-	servers := 1
+func serveHTTPServers(ctx context.Context, cfg config.Config, srv, adminSrv *http.Server, logger *slog.Logger, extra ...*http.Server) error {
+	servers := 1 + len(extra)
 	if adminSrv != nil {
-		servers = 2
+		servers++
 	}
 	errCh := make(chan error, servers)
 
@@ -187,6 +213,7 @@ func serveHTTPServers(ctx context.Context, cfg config.Config, srv, adminSrv *htt
 			"mcp_enabled", cfg.MCPEnabled,
 			"mcp_path", cfg.MCPPath,
 			"admin_enabled", cfg.AdminReady(),
+			"metrics_addr", cfg.MetricsAddr,
 		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
@@ -203,6 +230,18 @@ func serveHTTPServers(ctx context.Context, cfg config.Config, srv, adminSrv *htt
 				errCh <- err
 			}
 		}()
+	}
+
+	for _, extraSrv := range extra {
+		if extraSrv == nil {
+			continue
+		}
+		go func(s *http.Server) {
+			logger.Info("mumbo-server auxiliary listener listening", "addr", s.Addr)
+			if err := s.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}(extraSrv)
 	}
 
 	var firstErr error
@@ -224,6 +263,14 @@ func serveHTTPServers(ctx context.Context, cfg config.Config, srv, adminSrv *htt
 	}
 	if adminSrv != nil {
 		if err := adminSrv.Shutdown(shutdownCtx); err != nil {
+			shutdownErrs = append(shutdownErrs, err)
+		}
+	}
+	for _, extraSrv := range extra {
+		if extraSrv == nil {
+			continue
+		}
+		if err := extraSrv.Shutdown(shutdownCtx); err != nil {
 			shutdownErrs = append(shutdownErrs, err)
 		}
 	}

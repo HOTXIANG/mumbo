@@ -42,5 +42,8 @@ services:
       LIVEKIT_URL: "ws://livekit:7880"
       LIVEKIT_API_KEY: "devkey"
       LIVEKIT_API_SECRET: "secret"
+      # Optional readiness & Prometheus metrics settings (disabled by default):
+      # MUMBO_REDIS_ADDR: "redis:6379"
+      # MUMBO_METRICS_ADDR: "127.0.0.1:9090"
     ports:
       - "127.0.0.1:8080:8080"
