@@ -193,14 +193,14 @@ public final class AudioPluginRackManager: ObservableObject {
 
     public func removePlugin(id: String, from trackKey: String) {
         pluginChainByTrack[trackKey]?.removeAll { $0.id == id }
-        if let unit = loadedAudioUnits.removeValue(forKey: id) {
-            unit.auAudioUnit.deallocateRenderResources()
-        }
+        let removedUnit = loadedAudioUnits.removeValue(forKey: id)
         parameterStateByPlugin.removeValue(forKey: id)
         lastLoadErrorByPlugin.removeValue(forKey: id)
         autoBypassedPluginIDs.remove(id)
         saveChains()
         syncTrack(trackKey)
+        // Detach from the live DSP chain before deallocating render resources.
+        removedUnit?.auAudioUnit.deallocateRenderResources()
     }
 
     public func movePlugin(in trackKey: String, from source: IndexSet, to destination: Int) {
@@ -285,16 +285,21 @@ public final class AudioPluginRackManager: ObservableObject {
     }
 
     public func applyPreset(_ preset: MumboAudioPluginChainPreset, to trackKey: String) async {
-        // Deallocate existing units on this track first.
+        // Detach existing units from the live DSP chain before deallocating render resources.
+        var removedUnits: [AVAudioUnit] = []
         for old in plugins(for: trackKey) {
             if let unit = loadedAudioUnits.removeValue(forKey: old.id) {
-                unit.auAudioUnit.deallocateRenderResources()
+                removedUnits.append(unit)
             }
             parameterStateByPlugin.removeValue(forKey: old.id)
         }
         let fresh = preset.makePlugins()
         pluginChainByTrack[trackKey] = fresh
         saveChains()
+        syncTrack(trackKey)
+        for unit in removedUnits {
+            unit.auAudioUnit.deallocateRenderResources()
+        }
         if !isSafeModeActive {
             for plugin in fresh where plugin.autoLoad && !plugin.bypassed {
                 await instantiatePlugin(plugin, on: trackKey)

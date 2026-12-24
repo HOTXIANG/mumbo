@@ -237,8 +237,10 @@ public final class MumboAudioUnitDSPChain: @unchecked Sendable {
                     for ch in 0..<count {
                         let byteCount = Int(frameCount) * MemoryLayout<Float>.size
                         if let dst = dstList[ch].mData, let src = srcList[ch].mData {
-                            memcpy(dst, src, min(byteCount, Int(srcList[ch].mDataByteSize)))
-                            dstList[ch].mDataByteSize = UInt32(byteCount)
+                            let dstCap = dstList[ch].mDataByteSize > 0 ? Int(dstList[ch].mDataByteSize) : byteCount
+                            let copyBytes = min(byteCount, Int(srcList[ch].mDataByteSize), dstCap)
+                            memcpy(dst, src, copyBytes)
+                            dstList[ch].mDataByteSize = UInt32(copyBytes)
                         }
                     }
                     return noErr
