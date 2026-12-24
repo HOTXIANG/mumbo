@@ -59,13 +59,15 @@ struct Widgets {
     refresh_button: gtk::Button,
 }
 
+type SseStopSlot = Arc<Mutex<Option<(u64, Arc<AtomicBool>)>>>;
+
 struct UiContext {
     session: Arc<Mutex<MumboSessionState>>,
     tx: mpsc::Sender<UiUpdate>,
     widgets: Widgets,
     latest_snapshot: RefCell<SessionSnapshot>,
     syncing_audio: RefCell<bool>,
-    sse_stop: Arc<Mutex<Option<(u64, Arc<AtomicBool>)>>>,
+    sse_stop: SseStopSlot,
     #[cfg(debug_assertions)]
     _mcp_bridge: RefCell<Option<mumbo_core::mcp_http::McpHttpBridgeHandle>>,
 }
@@ -875,7 +877,7 @@ fn apply_snapshot(ctx: &UiContext, snapshot: SessionSnapshot) {
     }
 }
 
-fn stop_active_sse(slot: &Arc<Mutex<Option<(u64, Arc<AtomicBool>)>>>) {
+fn stop_active_sse(slot: &SseStopSlot) {
     if let Ok(mut guard) = slot.lock() {
         if let Some((_, flag)) = guard.take() {
             flag.store(true, Ordering::Release);
@@ -886,7 +888,7 @@ fn stop_active_sse(slot: &Arc<Mutex<Option<(u64, Arc<AtomicBool>)>>>) {
 fn start_sse_loop(
     session: Arc<Mutex<MumboSessionState>>,
     tx: mpsc::Sender<UiUpdate>,
-    slot: Arc<Mutex<Option<(u64, Arc<AtomicBool>)>>>,
+    slot: SseStopSlot,
     client: MumboApiClient,
     epoch: u64,
 ) {
