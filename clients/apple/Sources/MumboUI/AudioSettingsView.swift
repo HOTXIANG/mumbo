@@ -129,6 +129,10 @@ public struct AudioSettingsView: View {
                     }
                 }
 
+                Section("Audio Loopback Test") {
+                    AudioLoopbackSectionView(store: store, preferences: preferences)
+                }
+
                 Section("Priority Speaker Ducking") {
                     Toggle("Duck Others When Priority Speaker Talks", isOn: $preferences.prioritySpeakerDuckingEnabled)
 

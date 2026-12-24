@@ -537,3 +537,12 @@ export type {
   WebAudioNodeLike,
   WebAudioPannerNodeLike,
 } from "./livekit-transport.ts";
+
+/**
+ * Lazily mounts the Vite + Preact web client UI into `container` without
+ * introducing runtime Preact or LiveKit imports into zero-dependency Node entrypoints.
+ */
+export async function mountMumboWebApp(container: HTMLElement): Promise<() => void> {
+  const mod = await import("./app/mount.tsx");
+  return mod.mountMumboWebApp(container);
+}

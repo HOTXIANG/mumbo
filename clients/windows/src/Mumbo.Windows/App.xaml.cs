@@ -9,22 +9,40 @@ namespace Mumbo.Windows;
 /// </summary>
 public partial class App : Application
 {
+    private readonly WindowsAudioDeviceService _audioDeviceService;
     private Window? _mainWindow;
 
     public App()
     {
         InitializeComponent();
+        _audioDeviceService = CreateAudioDeviceService();
         Session = new MumboSessionStore(
             transport: NativeVoiceTransport.CreateDefault(),
             bookmarkStore: new JsonBookmarkStore(),
-            audioDevicePreferenceStore: new JsonAudioDevicePreferenceStore());
+            audioDevicePreferenceStore: new JsonAudioDevicePreferenceStore(),
+            audioDeviceEnumerator: _audioDeviceService);
     }
 
     public MumboSessionStore Session { get; }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
-        _mainWindow = new MainWindow(Session);
+        _mainWindow = new MainWindow(Session, _audioDeviceService);
         _mainWindow.Activate();
+    }
+
+    private static WindowsAudioDeviceService CreateAudioDeviceService()
+    {
+        var service = new WindowsAudioDeviceService(autoStartWatching: false);
+        try
+        {
+            service.StartWatching();
+        }
+        catch
+        {
+            // Headless hosts or disabled Windows Audio service may not support DeviceWatcher.
+        }
+
+        return service;
     }
 }
