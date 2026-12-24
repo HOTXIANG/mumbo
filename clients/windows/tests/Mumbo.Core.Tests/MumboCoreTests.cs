@@ -321,6 +321,80 @@ public sealed class MumboCoreTests
         Assert.Equal(TimeSpan.Zero, zeroJitter.GetDelay(5));
     }
 
+    [Fact]
+    public async Task NativeVoiceTransport_FallsBackTransitionsStateAndDisposesIdempotently()
+    {
+        using var transport = NativeVoiceTransport.CreateDefault();
+        Assert.Equal(
+            transport.IsUsingNativeBackend
+                ? NativeVoiceTransport.NativeBackendName
+                : NativeVoiceTransport.FallbackBackendName,
+            transport.BackendName);
+        Assert.Equal(VoiceConnectionState.Disconnected, transport.ConnectionState);
+        Assert.Null(transport.ActiveChannelId);
+        Assert.Null(transport.ActiveRoomName);
+        Assert.Empty(transport.Participants);
+
+        int stateChangedCount = 0;
+        transport.StateChanged += (_, _) => stateChangedCount++;
+
+        var token = new JoinTokenResponse(
+            Url: "ws://127.0.0.1:7880",
+            Token: "fake-jwt",
+            ChannelId: "general",
+            RoomName: "mumbo-general",
+            Identity: "alice",
+            DisplayName: "Alice",
+            ExpiresAt: "2026-12-25T00:00:00Z");
+
+        await transport.ConnectAsync(token);
+        Assert.Equal(VoiceConnectionState.Connected, transport.ConnectionState);
+        Assert.Equal("general", transport.ActiveChannelId);
+        Assert.Equal("mumbo-general", transport.ActiveRoomName);
+        Assert.Single(transport.Participants);
+        Assert.Equal("alice", transport.Participants[0].Identity);
+
+        await transport.SetTransmittingAsync(true);
+        Assert.True(transport.IsTransmitting);
+        Assert.True(transport.Participants[0].IsSpeaking);
+
+        await transport.SetMutedAsync(true);
+        Assert.True(transport.IsMuted);
+        Assert.False(transport.IsTransmitting);
+        Assert.True(transport.Participants[0].IsMuted);
+        Assert.False(transport.Participants[0].IsSpeaking);
+
+        await transport.SetTransmittingAsync(true);
+        Assert.False(transport.IsTransmitting);
+
+        await transport.SetDeafenedAsync(true);
+        Assert.True(transport.IsDeafened);
+        Assert.True(transport.IsMuted);
+        Assert.False(transport.IsTransmitting);
+
+        await transport.SetDeafenedAsync(false);
+        await transport.SetMutedAsync(false);
+        Assert.False(transport.IsDeafened);
+        Assert.False(transport.IsMuted);
+
+        await transport.DisconnectAsync();
+        Assert.Equal(VoiceConnectionState.Disconnected, transport.ConnectionState);
+        Assert.Null(transport.ActiveChannelId);
+        Assert.Null(transport.ActiveRoomName);
+        Assert.Empty(transport.Participants);
+        Assert.True(stateChangedCount >= 8);
+
+        transport.Dispose();
+        transport.Dispose();
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => transport.ConnectAsync(token));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => transport.DisconnectAsync());
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => transport.SetMutedAsync(true));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => transport.SetDeafenedAsync(true));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => transport.SetTransmittingAsync(true));
+        Assert.Null(transport.GetNativeStateJson());
+    }
+
     private static HttpResponseMessage JsonResponse<T>(HttpStatusCode statusCode, T payload) =>
         new(statusCode)
         {
