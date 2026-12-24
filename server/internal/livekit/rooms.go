@@ -1,0 +1,391 @@
+package livekit
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/livekit/protocol/auth"
+	lkproto "github.com/livekit/protocol/livekit"
+	"github.com/twitchtv/twirp"
+)
+
+const (
+	defaultRoomMaxAttempts    = 3
+	defaultRoomRetryBaseDelay = 100 * time.Millisecond
+	defaultRoomTokenTTL       = time.Minute
+	defaultRoomHTTPTimeout    = 5 * time.Second
+)
+
+// RoomSnapshot captures minimal live room state from LiveKit.
+type RoomSnapshot struct {
+	Name            string
+	NumParticipants uint32
+	MaxParticipants uint32
+}
+
+// ParticipantSnapshot captures minimal live participant state from LiveKit.
+type ParticipantSnapshot struct {
+	Identity string
+	Name     string
+	RoomName string
+	IsMuted  bool
+	JoinedAt time.Time
+}
+
+// RoomManager manages LiveKit room lifecycle and queries live room state.
+type RoomManager interface {
+	EnsureRoom(ctx context.Context, roomName string, maxUsers int) error
+	DeleteRoom(ctx context.Context, roomName string) error
+	ListRooms(ctx context.Context) ([]RoomSnapshot, error)
+	ListParticipants(ctx context.Context, roomName string) ([]ParticipantSnapshot, error)
+}
+
+// RoomManagerOption configures a TwirpRoomManager.
+type RoomManagerOption func(*TwirpRoomManager)
+
+// WithHTTPClient overrides the underlying HTTP client used for Twirp requests.
+func WithHTTPClient(client lkproto.HTTPClient) RoomManagerOption {
+	return func(m *TwirpRoomManager) {
+		if client != nil {
+			m.httpClient = client
+		}
+	}
+}
+
+// WithMaxAttempts overrides the maximum number of attempts per RPC call.
+func WithMaxAttempts(attempts int) RoomManagerOption {
+	return func(m *TwirpRoomManager) {
+		if attempts > 0 {
+			m.maxAttempts = attempts
+		}
+	}
+}
+
+// WithRetryBaseDelay overrides the initial exponential backoff delay between retries.
+func WithRetryBaseDelay(delay time.Duration) RoomManagerOption {
+	return func(m *TwirpRoomManager) {
+		if delay >= 0 {
+			m.retryBaseDelay = delay
+		}
+	}
+}
+
+// WithAdminTokenTTL overrides the validity duration of signed Twirp admin JWTs.
+func WithAdminTokenTTL(ttl time.Duration) RoomManagerOption {
+	return func(m *TwirpRoomManager) {
+		if ttl > 0 {
+			m.tokenTTL = ttl
+		}
+	}
+}
+
+// TwirpRoomManager implements RoomManager via LiveKit's Twirp RoomService API.
+type TwirpRoomManager struct {
+	baseURL        string
+	apiKey         string
+	apiSecret      string
+	tokenTTL       time.Duration
+	maxAttempts    int
+	retryBaseDelay time.Duration
+	httpClient     lkproto.HTTPClient
+	client         lkproto.RoomService
+}
+
+// NormalizeHTTPBaseURL converts ws:// and wss:// URLs into http:// and https://
+// base URLs suitable for LiveKit Twirp RPC calls.
+func NormalizeHTTPBaseURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("livekit URL must not be empty")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid livekit URL %q: %w", raw, err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "ws":
+		u.Scheme = "http"
+	case "wss":
+		u.Scheme = "https"
+	case "http", "https":
+		u.Scheme = strings.ToLower(u.Scheme)
+	default:
+		return "", fmt.Errorf("unsupported livekit URL scheme %q", u.Scheme)
+	}
+	if u.Host == "" {
+		return "", fmt.Errorf("livekit URL %q must include a host", raw)
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+// NewTwirpRoomManager constructs a TwirpRoomManager targeting the given LiveKit URL.
+func NewTwirpRoomManager(livekitURL, apiKey, apiSecret string, opts ...RoomManagerOption) (*TwirpRoomManager, error) {
+	baseURL, err := NormalizeHTTPBaseURL(livekitURL)
+	if err != nil {
+		return nil, err
+	}
+	apiKey = strings.TrimSpace(apiKey)
+	apiSecret = strings.TrimSpace(apiSecret)
+	if apiKey == "" || apiSecret == "" {
+		return nil, ErrInvalidCredentials
+	}
+
+	m := &TwirpRoomManager{
+		baseURL:        baseURL,
+		apiKey:         apiKey,
+		apiSecret:      apiSecret,
+		tokenTTL:       defaultRoomTokenTTL,
+		maxAttempts:    defaultRoomMaxAttempts,
+		retryBaseDelay: defaultRoomRetryBaseDelay,
+		httpClient:     &http.Client{Timeout: defaultRoomHTTPTimeout},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(m)
+		}
+	}
+	m.client = lkproto.NewRoomServiceProtobufClient(m.baseURL, m.httpClient)
+	return m, nil
+}
+
+// BaseURL returns the normalized HTTP(S) base URL used for Twirp RPC calls.
+func (m *TwirpRoomManager) BaseURL() string {
+	return m.baseURL
+}
+
+// EnsureRoom creates a LiveKit room with the given capacity, treating an
+// already-existing room as success.
+func (m *TwirpRoomManager) EnsureRoom(ctx context.Context, roomName string, maxUsers int) error {
+	roomName = strings.TrimSpace(roomName)
+	if roomName == "" {
+		return errors.New("room name must not be empty")
+	}
+	if maxUsers < 0 {
+		return errors.New("max users must be non-negative")
+	}
+	var maxParticipants uint32
+	if maxUsers > 0 {
+		if uint64(maxUsers) > math.MaxUint32 {
+			maxParticipants = math.MaxUint32
+		} else {
+			maxParticipants = uint32(maxUsers)
+		}
+	}
+
+	grant := &auth.VideoGrant{RoomCreate: true}
+	return m.doWithRetry(ctx, grant, func(callCtx context.Context) error {
+		_, err := m.client.CreateRoom(callCtx, &lkproto.CreateRoomRequest{
+			Name:            roomName,
+			MaxParticipants: maxParticipants,
+		})
+		if isTwirpCode(err, twirp.AlreadyExists) {
+			return nil
+		}
+		return err
+	})
+}
+
+// DeleteRoom removes a LiveKit room, treating a missing room as success.
+func (m *TwirpRoomManager) DeleteRoom(ctx context.Context, roomName string) error {
+	roomName = strings.TrimSpace(roomName)
+	if roomName == "" {
+		return errors.New("room name must not be empty")
+	}
+
+	grant := &auth.VideoGrant{RoomCreate: true}
+	return m.doWithRetry(ctx, grant, func(callCtx context.Context) error {
+		_, err := m.client.DeleteRoom(callCtx, &lkproto.DeleteRoomRequest{
+			Room: roomName,
+		})
+		if isTwirpCode(err, twirp.NotFound) {
+			return nil
+		}
+		return err
+	})
+}
+
+// ListRooms returns all active LiveKit rooms.
+func (m *TwirpRoomManager) ListRooms(ctx context.Context) ([]RoomSnapshot, error) {
+	var snapshots []RoomSnapshot
+	grant := &auth.VideoGrant{RoomList: true}
+	err := m.doWithRetry(ctx, grant, func(callCtx context.Context) error {
+		resp, err := m.client.ListRooms(callCtx, &lkproto.ListRoomsRequest{})
+		if err != nil {
+			return err
+		}
+		rooms := resp.GetRooms()
+		snapshots = make([]RoomSnapshot, 0, len(rooms))
+		for _, r := range rooms {
+			if r == nil {
+				continue
+			}
+			snapshots = append(snapshots, RoomSnapshot{
+				Name:            r.GetName(),
+				NumParticipants: r.GetNumParticipants(),
+				MaxParticipants: r.GetMaxParticipants(),
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return snapshots, nil
+}
+
+// ListParticipants returns all active participants in a LiveKit room.
+func (m *TwirpRoomManager) ListParticipants(ctx context.Context, roomName string) ([]ParticipantSnapshot, error) {
+	roomName = strings.TrimSpace(roomName)
+	if roomName == "" {
+		return nil, errors.New("room name must not be empty")
+	}
+
+	snapshots := []ParticipantSnapshot{}
+	grant := &auth.VideoGrant{
+		RoomAdmin: true,
+		Room:      roomName,
+	}
+	err := m.doWithRetry(ctx, grant, func(callCtx context.Context) error {
+		resp, err := m.client.ListParticipants(callCtx, &lkproto.ListParticipantsRequest{
+			Room: roomName,
+		})
+		if err != nil {
+			if isTwirpCode(err, twirp.NotFound) {
+				snapshots = []ParticipantSnapshot{}
+				return nil
+			}
+			return err
+		}
+		participants := resp.GetParticipants()
+		snapshots = make([]ParticipantSnapshot, 0, len(participants))
+		for _, p := range participants {
+			if p == nil || strings.TrimSpace(p.GetIdentity()) == "" {
+				continue
+			}
+			displayName := strings.TrimSpace(p.GetName())
+			if displayName == "" {
+				displayName = p.GetIdentity()
+			}
+			snapshots = append(snapshots, ParticipantSnapshot{
+				Identity: p.GetIdentity(),
+				Name:     displayName,
+				RoomName: roomName,
+				IsMuted:  participantAudioMuted(p),
+				JoinedAt: participantJoinedAt(p),
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return snapshots, nil
+}
+
+func (m *TwirpRoomManager) doWithRetry(ctx context.Context, grant *auth.VideoGrant, fn func(context.Context) error) error {
+	var lastErr error
+	for attempt := range m.maxAttempts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		callCtx, err := m.withAuthHeader(ctx, grant)
+		if err != nil {
+			return err
+		}
+		err = fn(callCtx)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !isRetryableError(err) || attempt == m.maxAttempts-1 {
+			return err
+		}
+		delay := m.retryBaseDelay << attempt
+		if delay <= 0 {
+			continue
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return lastErr
+}
+
+func (m *TwirpRoomManager) withAuthHeader(ctx context.Context, grant *auth.VideoGrant) (context.Context, error) {
+	token, err := auth.NewAccessToken(m.apiKey, m.apiSecret).
+		SetValidFor(m.tokenTTL).
+		SetVideoGrant(grant).
+		ToJWT()
+	if err != nil {
+		return nil, fmt.Errorf("sign livekit room service token: %w", err)
+	}
+	headers := make(http.Header)
+	headers.Set("Authorization", "Bearer "+token)
+	return twirp.WithHTTPRequestHeaders(ctx, headers)
+}
+
+func isTwirpCode(err error, code twirp.ErrorCode) bool {
+	if err == nil {
+		return false
+	}
+	var twErr twirp.Error
+	return errors.As(err, &twErr) && twErr.Code() == code
+}
+
+func isRetryableError(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var twErr twirp.Error
+	if errors.As(err, &twErr) {
+		switch twErr.Code() {
+		case twirp.InvalidArgument,
+			twirp.Unauthenticated,
+			twirp.PermissionDenied,
+			twirp.FailedPrecondition,
+			twirp.Unimplemented,
+			twirp.AlreadyExists,
+			twirp.NotFound:
+			return false
+		}
+	}
+	return true
+}
+
+func participantAudioMuted(p *lkproto.ParticipantInfo) bool {
+	hasAudio := false
+	for _, t := range p.GetTracks() {
+		if t == nil {
+			continue
+		}
+		if t.GetType() == lkproto.TrackType_AUDIO {
+			hasAudio = true
+			if !t.GetMuted() {
+				return false
+			}
+		}
+	}
+	return hasAudio
+}
+
+func participantJoinedAt(p *lkproto.ParticipantInfo) time.Time {
+	if ms := p.GetJoinedAtMs(); ms > 0 {
+		return time.UnixMilli(ms).UTC()
+	}
+	if sec := p.GetJoinedAt(); sec > 0 {
+		return time.Unix(sec, 0).UTC()
+	}
+	return time.Now().UTC()
+}

@@ -26,6 +26,8 @@ const (
 	DefaultProtocolVersion = "1"
 	// DefaultTokenTTL is the default validity window for minted LiveKit join tokens.
 	DefaultTokenTTL = 2 * time.Hour
+	// DefaultDataPath is the default JSON file path for durable channel storage.
+	DefaultDataPath = "./data/channels.json"
 	// DefaultMCPEnabled enables the native Streamable HTTP MCP endpoint by default.
 	DefaultMCPEnabled = true
 	// DefaultMCPPath is the default HTTP path for the Streamable HTTP MCP endpoint.
@@ -40,6 +42,7 @@ type Config struct {
 	LiveKitURL         string
 	LiveKitAPIKey      string
 	LiveKitAPISecret   string
+	DataPath           string
 	ServerName         string
 	ServerVersion      string
 	ProtocolVersion    string
@@ -58,11 +61,17 @@ type Config struct {
 // LoadFromEnv returns a Config populated from environment variables with safe
 // local development defaults.
 func LoadFromEnv() (Config, error) {
+	dataPath := DefaultDataPath
+	if raw, ok := os.LookupEnv("MUMBO_DATA_PATH"); ok {
+		dataPath = strings.TrimSpace(raw)
+	}
+
 	cfg := Config{
 		ListenAddr:         envOrDefault("MUMBO_LISTEN_ADDR", DefaultListenAddr),
 		LiveKitURL:         envOrDefault("LIVEKIT_URL", DefaultLiveKitURL),
 		LiveKitAPIKey:      envOrDefault("LIVEKIT_API_KEY", DefaultLiveKitAPIKey),
 		LiveKitAPISecret:   envOrDefault("LIVEKIT_API_SECRET", DefaultLiveKitAPISecret),
+		DataPath:           dataPath,
 		ServerName:         envOrDefault("MUMBO_SERVER_NAME", DefaultServerName),
 		ServerVersion:      envOrDefault("MUMBO_SERVER_VERSION", DefaultServerVersion),
 		ProtocolVersion:    DefaultProtocolVersion,

@@ -2,11 +2,14 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,7 +18,57 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+	"github.com/HOTXIANG/mumbo/server/internal/presence"
 )
+
+type fakeRoomManager struct {
+	ensured   []string
+	deleted   []string
+	ensureErr error
+	deleteErr error
+}
+
+func (f *fakeRoomManager) EnsureRoom(_ context.Context, roomName string, _ int) error {
+	f.ensured = append(f.ensured, roomName)
+	return f.ensureErr
+}
+
+func (f *fakeRoomManager) DeleteRoom(_ context.Context, roomName string) error {
+	f.deleted = append(f.deleted, roomName)
+	return f.deleteErr
+}
+
+func (f *fakeRoomManager) ListRooms(_ context.Context) ([]livekit.RoomSnapshot, error) {
+	return nil, nil
+}
+
+func (f *fakeRoomManager) ListParticipants(_ context.Context, _ string) ([]livekit.ParticipantSnapshot, error) {
+	return nil, nil
+}
+
+func signWebhook(t *testing.T, body []byte) string {
+	t.Helper()
+	sum := sha256.Sum256(body)
+	digest := base64.StdEncoding.EncodeToString(sum[:])
+	token, err := auth.NewAccessToken(testAPIKey, testAPISecret).
+		SetValidFor(5 * time.Minute).
+		SetSha256(digest).
+		ToJWT()
+	if err != nil {
+		t.Fatalf("sign webhook token: %v", err)
+	}
+	return token
+}
+
+func postWebhook(t *testing.T, h http.Handler, body []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/livekit", bytes.NewReader(body))
+	req.Header.Set("Authorization", signWebhook(t, body))
+	req.Header.Set("Content-Type", "application/webhook+json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
 
 const (
 	testAPIKey    = "devkey"
@@ -289,6 +342,173 @@ func TestLiveKitWebhook(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("tampered webhook: want 401, got %d", rec.Code)
+	}
+}
+
+func TestPresenceWebhookRoundtripAndEmptyArray(t *testing.T) {
+	cfg := config.Config{
+		ListenAddr:       ":0",
+		LiveKitURL:       "ws://localhost:7880",
+		LiveKitAPIKey:    testAPIKey,
+		LiveKitAPISecret: testAPISecret,
+		ServerName:       "Mumbo Test",
+		ServerVersion:    "0.1.0",
+		ProtocolVersion:  "1",
+		TokenTTL:         time.Hour,
+		ShutdownTimeout:  5 * time.Second,
+	}
+	store := channel.NewStore()
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatalf("NewMinter: %v", err)
+	}
+	tracker := presence.NewTracker()
+	rooms := &fakeRoomManager{}
+	h := NewHandlerWithOptions(cfg, store, minter, minter, nil,
+		WithRoomManager(rooms),
+		WithPresenceTracker(tracker),
+	)
+
+	// Empty presence must serialize as [] (never null).
+	rec := doJSON(t, h, http.MethodGet, "/api/v1/presence", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/presence empty: want 200, got %d", rec.Code)
+	}
+	if strings.TrimSpace(rec.Body.String()) != `{"participants":[]}` {
+		t.Fatalf("expected exact empty array JSON, got %q", rec.Body.String())
+	}
+
+	// Join webhook.
+	joinBody := []byte(`{"event":"participant_joined","room":{"name":"mumbo-root"},"participant":{"identity":"alice","name":"Alice","joined_at":"2026-12-24T12:00:00Z"}}`)
+	if rec := postWebhook(t, h, joinBody); rec.Code != http.StatusOK {
+		t.Fatalf("join webhook: want 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Track published (muted audio).
+	muteBody := []byte(`{"event":"track_published","room":{"name":"mumbo-root"},"participant":{"identity":"alice"},"track":{"type":"AUDIO","muted":true}}`)
+	if rec := postWebhook(t, h, muteBody); rec.Code != http.StatusOK {
+		t.Fatalf("track_published webhook: want 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	rec = doJSON(t, h, http.MethodGet, "/api/v1/presence", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/presence populated: want 200, got %d", rec.Code)
+	}
+	var resp presenceResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode presence: %v", err)
+	}
+	if len(resp.Participants) != 1 {
+		t.Fatalf("expected 1 participant, got %d", len(resp.Participants))
+	}
+	p := resp.Participants[0]
+	if p.Identity != "alice" || p.DisplayName != "Alice" || p.ChannelID != "root" || p.RoomName != "mumbo-root" || !p.IsMuted {
+		t.Fatalf("unexpected participant: %+v", p)
+	}
+	if p.JoinedAt.UTC().Format(time.RFC3339) != "2026-12-24T12:00:00Z" {
+		t.Fatalf("unexpected joined_at: %v", p.JoinedAt)
+	}
+
+	// Leave webhook returns empty [].
+	leaveBody := []byte(`{"event":"participant_left","room":{"name":"mumbo-root"},"participant":{"identity":"alice"}}`)
+	if rec := postWebhook(t, h, leaveBody); rec.Code != http.StatusOK {
+		t.Fatalf("leave webhook: want 200, got %d", rec.Code)
+	}
+	rec = doJSON(t, h, http.MethodGet, "/api/v1/presence", nil)
+	if strings.TrimSpace(rec.Body.String()) != `{"participants":[]}` {
+		t.Fatalf("expected empty array after leave, got %q", rec.Body.String())
+	}
+}
+
+func TestChannelCRUDRoomManagerAndMaxUsers(t *testing.T) {
+	cfg := config.Config{
+		ListenAddr:       ":0",
+		LiveKitURL:       "ws://localhost:7880",
+		LiveKitAPIKey:    testAPIKey,
+		LiveKitAPISecret: testAPISecret,
+		ServerName:       "Mumbo Test",
+		ServerVersion:    "0.1.0",
+		ProtocolVersion:  "1",
+		TokenTTL:         time.Hour,
+		ShutdownTimeout:  5 * time.Second,
+	}
+	store := channel.NewStore()
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatalf("NewMinter: %v", err)
+	}
+	tracker := presence.NewTracker()
+	rooms := &fakeRoomManager{}
+	h := NewHandlerWithOptions(cfg, store, minter, minter, nil,
+		WithRoomManager(rooms),
+		WithPresenceTracker(tracker),
+	)
+
+	// Create channel with max_users=1 triggers EnsureRoom.
+	rec := doJSON(t, h, http.MethodPost, "/api/v1/channels", map[string]any{
+		"name":      "Duo",
+		"max_users": 1,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create channel: want 201, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var ch channel.Channel
+	if err := json.Unmarshal(rec.Body.Bytes(), &ch); err != nil {
+		t.Fatalf("decode channel: %v", err)
+	}
+	if len(rooms.ensured) != 1 || rooms.ensured[0] != ch.RoomName() {
+		t.Fatalf("expected EnsureRoom(%q), got %v", ch.RoomName(), rooms.ensured)
+	}
+
+	// Best-effort: even if EnsureRoom fails, channel creation still succeeds.
+	rooms.ensureErr = errors.New("livekit down")
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/channels", map[string]any{
+		"name": "OfflineRoom",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create channel when livekit down: want 201, got %d", rec.Code)
+	}
+
+	// Mark alice joined in Duo.
+	joinBody := []byte(`{"event":"participant_joined","room":{"name":"` + ch.RoomName() + `"},"participant":{"identity":"alice","name":"Alice"}}`)
+	if rec := postWebhook(t, h, joinBody); rec.Code != http.StatusOK {
+		t.Fatalf("join Duo: want 200, got %d", rec.Code)
+	}
+
+	// Existing participant alice may still request a token (reconnect/refresh).
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/channels/"+ch.ID+"/token", map[string]any{
+		"identity": "alice",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("existing participant token: want 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// New participant bob rejected with 409 channel_full.
+	rec = doJSON(t, h, http.MethodPost, "/api/v1/channels/"+ch.ID+"/token", map[string]any{
+		"identity": "bob",
+	})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("full channel token: want 409, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var errResp errorEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode error envelope: %v", err)
+	}
+	if errResp.Error.Code != "channel_full" {
+		t.Fatalf("expected error code channel_full, got %q", errResp.Error.Code)
+	}
+
+	// Deleting Duo clears presence and calls DeleteRoom (even if DeleteRoom fails).
+	rooms.deleteErr = errors.New("livekit down")
+	rec = doJSON(t, h, http.MethodDelete, "/api/v1/channels/"+ch.ID, nil)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete Duo: want 204, got %d", rec.Code)
+	}
+	if len(rooms.deleted) != 1 || rooms.deleted[0] != ch.RoomName() {
+		t.Fatalf("expected DeleteRoom(%q), got %v", ch.RoomName(), rooms.deleted)
+	}
+	if tracker.RoomParticipantCount(ch.RoomName()) != 0 {
+		t.Fatalf("expected presence cleared on channel delete")
 	}
 }
 

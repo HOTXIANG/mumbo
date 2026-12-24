@@ -87,6 +87,23 @@ pub struct JoinTokenResponse {
     pub expires_at: String,
 }
 
+/// Active participant entry from `GET /api/v1/presence`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceParticipant {
+    pub identity: String,
+    pub display_name: String,
+    pub channel_id: String,
+    pub room_name: String,
+    pub is_muted: bool,
+    pub joined_at: String,
+}
+
+/// Response payload from `GET /api/v1/presence`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceResponse {
+    pub participants: Vec<PresenceParticipant>,
+}
+
 /// Error detail inside [`ApiErrorEnvelope`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiErrorDetail {
@@ -384,6 +401,32 @@ mod tests {
             serde_json::from_str(token_json).expect("valid JoinTokenResponse");
         assert_eq!(token.room_name, "mumbo-root");
         assert_eq!(token.identity, "alice");
+
+        let presence_json = r#"{
+            "participants": [
+                {
+                    "identity": "alice",
+                    "display_name": "Alice",
+                    "channel_id": "root",
+                    "room_name": "mumbo-root",
+                    "is_muted": false,
+                    "joined_at": "2026-12-24T12:00:00Z"
+                }
+            ]
+        }"#;
+        let presence: PresenceResponse =
+            serde_json::from_str(presence_json).expect("valid PresenceResponse");
+        assert_eq!(presence.participants.len(), 1);
+        assert_eq!(presence.participants[0].identity, "alice");
+        assert_eq!(presence.participants[0].display_name, "Alice");
+        assert_eq!(presence.participants[0].channel_id, "root");
+        assert_eq!(presence.participants[0].room_name, "mumbo-root");
+        assert!(!presence.participants[0].is_muted);
+        assert_eq!(presence.participants[0].joined_at, "2026-12-24T12:00:00Z");
+
+        let empty_presence: PresenceResponse =
+            serde_json::from_str(r#"{"participants":[]}"#).expect("valid empty PresenceResponse");
+        assert!(empty_presence.participants.is_empty());
     }
 
     #[test]

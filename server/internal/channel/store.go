@@ -64,17 +64,65 @@ type CreateRequest struct {
 	MaxUsers    int    `json:"max_users"`
 }
 
-// Store is a thread-safe in-memory hierarchical channel tree.
+// Store is a thread-safe hierarchical channel tree with optional persistence.
 type Store struct {
-	mu       sync.RWMutex
-	channels map[string]Channel
-	now      func() time.Time
+	mu          sync.RWMutex
+	channels    map[string]Channel
+	now         func() time.Time
+	persistence Persistence
 }
 
-// NewStore creates a new Store initialized with the protected root channel.
+// NewStore creates a new in-memory Store initialized with the protected root channel.
 func NewStore() *Store {
 	nowFn := func() time.Time { return time.Now().UTC() }
-	root := Channel{
+	return &Store{
+		channels: map[string]Channel{
+			RootChannelID: defaultRootChannel(nowFn()),
+		},
+		now: nowFn,
+	}
+}
+
+// NewPersistentStore creates a Store backed by the provided Persistence layer.
+// Persisted channels are loaded on startup and the protected root channel is
+// always ensured to exist. Every Create and Delete persists atomically.
+func NewPersistentStore(p Persistence) (*Store, error) {
+	if p == nil {
+		return nil, errors.New("persistence backend must not be nil")
+	}
+	loaded, err := p.Load()
+	if err != nil {
+		return nil, err
+	}
+
+	nowFn := func() time.Time { return time.Now().UTC() }
+	channels := make(map[string]Channel, len(loaded)+1)
+	for _, ch := range loaded {
+		id := strings.TrimSpace(ch.ID)
+		if id == "" {
+			return nil, fmt.Errorf("%w: persisted channel has empty id", ErrInvalidInput)
+		}
+		cloned := cloneChannel(ch)
+		cloned.ID = id
+		if strings.TrimSpace(cloned.Room) == "" {
+			cloned.Room = DefaultRoomPrefix + id
+		}
+		channels[id] = cloned
+	}
+
+	if _, ok := channels[RootChannelID]; !ok {
+		channels[RootChannelID] = defaultRootChannel(nowFn())
+	}
+
+	return &Store{
+		channels:    channels,
+		now:         nowFn,
+		persistence: p,
+	}, nil
+}
+
+func defaultRootChannel(createdAt time.Time) Channel {
+	return Channel{
 		ID:          RootChannelID,
 		ParentID:    nil,
 		Name:        "Root",
@@ -82,13 +130,7 @@ func NewStore() *Store {
 		Position:    0,
 		MaxUsers:    0,
 		Room:        DefaultRoomPrefix + RootChannelID,
-		CreatedAt:   nowFn(),
-	}
-	return &Store{
-		channels: map[string]Channel{
-			RootChannelID: root,
-		},
-		now: nowFn,
+		CreatedAt:   createdAt,
 	}
 }
 
@@ -114,12 +156,31 @@ func (s *Store) Get(id string) (Channel, error) {
 	return cloneChannel(ch), nil
 }
 
+// GetByRoomName returns a copy of the channel mapped to the given LiveKit room name.
+func (s *Store) GetByRoomName(roomName string) (Channel, bool) {
+	roomName = strings.TrimSpace(roomName)
+	if roomName == "" {
+		return Channel{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, ch := range s.channels {
+		if ch.Room == roomName {
+			return cloneChannel(ch), true
+		}
+	}
+	return Channel{}, false
+}
+
 // List returns all channels in deterministic DFS pre-order (siblings ordered by
 // position, then case-insensitive name, then ID).
 func (s *Store) List() []Channel {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.listLocked()
+}
 
+func (s *Store) listLocked() []Channel {
 	childrenByParent := make(map[string][]Channel, len(s.channels))
 	for _, ch := range s.channels {
 		if ch.ParentID != nil {
@@ -199,6 +260,12 @@ func (s *Store) Create(req CreateRequest) (Channel, error) {
 		CreatedAt:   s.now(),
 	}
 	s.channels[id] = ch
+	if s.persistence != nil {
+		if err := s.persistence.Save(s.listLocked()); err != nil {
+			delete(s.channels, id)
+			return Channel{}, fmt.Errorf("persist channel creation: %w", err)
+		}
+	}
 	return cloneChannel(ch), nil
 }
 
@@ -216,7 +283,8 @@ func (s *Store) Delete(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, ok := s.channels[id]; !ok {
+	prev, ok := s.channels[id]
+	if !ok {
 		return ErrNotFound
 	}
 	for _, ch := range s.channels {
@@ -225,6 +293,12 @@ func (s *Store) Delete(id string) error {
 		}
 	}
 	delete(s.channels, id)
+	if s.persistence != nil {
+		if err := s.persistence.Save(s.listLocked()); err != nil {
+			s.channels[id] = prev
+			return fmt.Errorf("persist channel deletion: %w", err)
+		}
+	}
 	return nil
 }
 

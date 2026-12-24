@@ -104,3 +104,5 @@ pnpm-debug.log*
 *.pid
 tmp/
 .cache/
+data/
+server/data/
