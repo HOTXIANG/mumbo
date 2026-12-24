@@ -7,7 +7,10 @@
     "mumbo-server-stdio": {
       "command": "go",
       "args": ["run", "./cmd/mumbo-server", "--mcp-stdio"],
-      "cwd": "server"
+      "cwd": "server",
+      "env": {
+        "MUMBO_MCP_ADMIN_TOOLS": "true"
+      }
     },
     "mumbo-client-desktop": {
       "command": "cargo",

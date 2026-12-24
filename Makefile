@@ -7,6 +7,7 @@ MUMBO_DASHBOARD_PORT ?= 8788
 LIVEKIT_URL ?= ws://127.0.0.1:7880
 LIVEKIT_API_KEY ?= devkey
 LIVEKIT_API_SECRET ?= secret
+MUMBO_MCP_ADMIN_TOOLS ?= true
 
 dev-livekit:
 	LIVEKIT_SRC_DIR="$(LIVEKIT_SRC_DIR)" ./scripts/dev-livekit.sh
@@ -17,6 +18,7 @@ dev-server:
 		LIVEKIT_URL="$(LIVEKIT_URL)" \
 		LIVEKIT_API_KEY="$(LIVEKIT_API_KEY)" \
 		LIVEKIT_API_SECRET="$(LIVEKIT_API_SECRET)" \
+		MUMBO_MCP_ADMIN_TOOLS="$(MUMBO_MCP_ADMIN_TOOLS)" \
 		go run ./cmd/mumbo-server
 
 dev-admin:
@@ -31,6 +33,7 @@ dev-mcp-stdio:
 		LIVEKIT_URL="$(LIVEKIT_URL)" \
 		LIVEKIT_API_KEY="$(LIVEKIT_API_KEY)" \
 		LIVEKIT_API_SECRET="$(LIVEKIT_API_SECRET)" \
+		MUMBO_MCP_ADMIN_TOOLS="$(MUMBO_MCP_ADMIN_TOOLS)" \
 		go run ./cmd/mumbo-server --mcp-stdio
 
 dev-desktop-mcp:
