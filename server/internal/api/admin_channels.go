@@ -54,7 +54,7 @@ func (s *Server) handleAdminPatchChannel(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	changedFields := make([]string, 0, 5)
+	changedFields := make([]string, 0, 6)
 	if req.Name != nil {
 		changedFields = append(changedFields, "name")
 	}
@@ -66,6 +66,9 @@ func (s *Server) handleAdminPatchChannel(w http.ResponseWriter, r *http.Request)
 	}
 	if req.MaxUsers != nil {
 		changedFields = append(changedFields, "max_users")
+	}
+	if req.E2EEEnabled != nil {
+		changedFields = append(changedFields, "e2ee_enabled")
 	}
 	if req.ParentID != nil {
 		changedFields = append(changedFields, "parent_id")

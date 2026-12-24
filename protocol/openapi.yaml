@@ -2030,6 +2030,18 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Agent token requested for an E2EE-enabled channel (`error.code=e2ee_agent_forbidden`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                e2ee_agent_forbidden:
+                  value:
+                    error:
+                      code: e2ee_agent_forbidden
+                      message: agent tokens are forbidden on E2EE-enabled channels
         "500":
           description: Token minting failed
           content:
@@ -2038,6 +2050,205 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "503":
           description: LiveKit token minter unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/channels/{id}/agents:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Channel identifier
+        schema:
+          type: string
+          minLength: 1
+    get:
+      tags: [admin]
+      operationId: adminListChannelAgentDispatches
+      summary: List LiveKit Agent dispatches for a channel
+      description: |
+        Requires `viewer` role or higher. Returns explicit LiveKit `AgentDispatchService`
+        dispatches bound to the channel's room. Never exposes tokens, API keys, or secrets.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      responses:
+        "200":
+          description: Agent dispatch list for the channel
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentDispatchListResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found or admin disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: LiveKit AgentDispatchService call failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: LiveKit agent dispatcher unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      tags: [admin]
+      operationId: adminCreateChannelAgentDispatch
+      summary: Dispatch an external LiveKit Agent worker to a channel
+      description: |
+        Requires `admin` role. Explicitly dispatches a self-hosted external Agent worker
+        (`EXT`) via LiveKit `AgentDispatchService`. Fails closed with `409 Conflict`
+        (`error.code=e2ee_agent_forbidden`) when the target channel has `e2ee_enabled=true`.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAgentDispatchRequest"
+      responses:
+        "201":
+          description: Agent dispatch created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentDispatch"
+        "400":
+          description: Invalid agent name, metadata, or attributes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden Origin, CSRF failure, or insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found or admin disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Agent dispatch is forbidden on E2EE-enabled channels (`error.code=e2ee_agent_forbidden`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                e2ee_agent_forbidden:
+                  value:
+                    error:
+                      code: e2ee_agent_forbidden
+                      message: agent dispatch is forbidden on E2EE-enabled channels
+        "502":
+          description: LiveKit AgentDispatchService call failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: LiveKit agent dispatcher unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/admin/channels/{id}/agents/{dispatchId}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Channel identifier
+        schema:
+          type: string
+          minLength: 1
+      - name: dispatchId
+        in: path
+        required: true
+        description: LiveKit agent dispatch identifier
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+    delete:
+      tags: [admin]
+      operationId: adminDeleteChannelAgentDispatch
+      summary: Cancel and delete an explicit LiveKit Agent dispatch
+      description: |
+        Requires `admin` role. Deletes an explicit LiveKit Agent dispatch from the channel's room.
+      security:
+        - adminSessionCookie: []
+        - adminBearerAuth: []
+      responses:
+        "200":
+          description: Agent dispatch deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteAgentDispatchResponse"
+        "400":
+          description: Invalid channel or dispatch identifier
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid authentication
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Forbidden Origin, CSRF failure, or insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel or agent dispatch not found, or admin disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: LiveKit AgentDispatchService call failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: LiveKit agent dispatcher unavailable
           content:
             application/json:
               schema:
@@ -2126,6 +2337,10 @@ components:
         room_name:
           type: string
           description: Deterministic LiveKit room name mapped from this channel
+        e2ee_enabled:
+          type: boolean
+          default: false
+          description: When true, end-to-end encryption is enabled and Agent dispatches/tokens are rejected with 409 Conflict
         created_at:
           type: string
           format: date-time
@@ -2161,6 +2376,10 @@ components:
         max_users:
           type: integer
           minimum: 0
+        e2ee_enabled:
+          type: boolean
+          default: false
+          description: When true, forbids dispatching external LiveKit Agent workers into this channel
 
     CreateTokenRequest:
       type: object
@@ -2253,6 +2472,78 @@ components:
         agent:
           type: boolean
         recorder:
+          type: boolean
+
+    AgentDispatch:
+      type: object
+      additionalProperties: false
+      required: [id, agent_name, room_name]
+      properties:
+        id:
+          type: string
+        agent_name:
+          type: string
+        room_name:
+          type: string
+        metadata:
+          type: string
+        attributes:
+          type: object
+          additionalProperties:
+            type: string
+        created_at:
+          type: string
+          format: date-time
+        deleted_at:
+          type: string
+          format: date-time
+
+    AgentDispatchListResponse:
+      type: object
+      additionalProperties: false
+      required: [channel_id, room_name, dispatches]
+      properties:
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        dispatches:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentDispatch"
+
+    CreateAgentDispatchRequest:
+      type: object
+      additionalProperties: false
+      required: [agent_name]
+      properties:
+        agent_name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        metadata:
+          type: string
+          maxLength: 2048
+          description: Optional job metadata passed to the external Agent worker (max 2048 UTF-8 bytes)
+        attributes:
+          type: object
+          maxProperties: 64
+          additionalProperties:
+            type: string
+          description: Optional custom attributes (`lk.` prefix rejected; max 2048 total UTF-8 bytes)
+
+    DeleteAgentDispatchResponse:
+      type: object
+      additionalProperties: false
+      required: [channel_id, room_name, dispatch_id, deleted]
+      properties:
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        dispatch_id:
+          type: string
+        deleted:
           type: boolean
         joined_at:
           type: string
@@ -2895,6 +3186,9 @@ components:
         max_users:
           type: integer
           minimum: 0
+        e2ee_enabled:
+          type: boolean
+          description: When true, forbids dispatching external LiveKit Agent workers into this channel
 
     AdminRoomSummary:
       type: object
@@ -3002,6 +3296,78 @@ components:
         agent:
           type: boolean
         recorder:
+          type: boolean
+
+    AgentDispatch:
+      type: object
+      additionalProperties: false
+      required: [id, agent_name, room_name]
+      properties:
+        id:
+          type: string
+        agent_name:
+          type: string
+        room_name:
+          type: string
+        metadata:
+          type: string
+        attributes:
+          type: object
+          additionalProperties:
+            type: string
+        created_at:
+          type: string
+          format: date-time
+        deleted_at:
+          type: string
+          format: date-time
+
+    AgentDispatchListResponse:
+      type: object
+      additionalProperties: false
+      required: [channel_id, room_name, dispatches]
+      properties:
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        dispatches:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentDispatch"
+
+    CreateAgentDispatchRequest:
+      type: object
+      additionalProperties: false
+      required: [agent_name]
+      properties:
+        agent_name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        metadata:
+          type: string
+          maxLength: 2048
+          description: Optional job metadata passed to the external Agent worker (max 2048 UTF-8 bytes)
+        attributes:
+          type: object
+          maxProperties: 64
+          additionalProperties:
+            type: string
+          description: Optional custom attributes (`lk.` prefix rejected; max 2048 total UTF-8 bytes)
+
+    DeleteAgentDispatchResponse:
+      type: object
+      additionalProperties: false
+      required: [channel_id, room_name, dispatch_id, deleted]
+      properties:
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        dispatch_id:
+          type: string
+        deleted:
           type: boolean
         metadata:
           type: string
@@ -3402,4 +3768,76 @@ components:
         agent:
           type: boolean
         recorder:
+          type: boolean
+
+    AgentDispatch:
+      type: object
+      additionalProperties: false
+      required: [id, agent_name, room_name]
+      properties:
+        id:
+          type: string
+        agent_name:
+          type: string
+        room_name:
+          type: string
+        metadata:
+          type: string
+        attributes:
+          type: object
+          additionalProperties:
+            type: string
+        created_at:
+          type: string
+          format: date-time
+        deleted_at:
+          type: string
+          format: date-time
+
+    AgentDispatchListResponse:
+      type: object
+      additionalProperties: false
+      required: [channel_id, room_name, dispatches]
+      properties:
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        dispatches:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentDispatch"
+
+    CreateAgentDispatchRequest:
+      type: object
+      additionalProperties: false
+      required: [agent_name]
+      properties:
+        agent_name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        metadata:
+          type: string
+          maxLength: 2048
+          description: Optional job metadata passed to the external Agent worker (max 2048 UTF-8 bytes)
+        attributes:
+          type: object
+          maxProperties: 64
+          additionalProperties:
+            type: string
+          description: Optional custom attributes (`lk.` prefix rejected; max 2048 total UTF-8 bytes)
+
+    DeleteAgentDispatchResponse:
+      type: object
+      additionalProperties: false
+      required: [channel_id, room_name, dispatch_id, deleted]
+      properties:
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        dispatch_id:
+          type: string
+        deleted:
           type: boolean

@@ -31,6 +31,15 @@ LiveKit `v1.14.1` supports optional JWT token revocation (disabled by default):
 - On `RoomService.RemoveParticipant`, passing `revoke_token_ts` (Unix seconds, within `±60s` of LiveKit server time) rejects tokens whose `nbf` (or `iat` if `nbf` is absent) is strictly earlier than `revoke_token_ts` with no leeway. Leaving `revoke_token_ts` unset (`0`) falls back to `now` minus a 1-minute leeway.
 - On `mumbo-server`, `LIVEKIT_TOKEN_REVOCATION_ENABLED` (default `false`) and `LIVEKIT_TOKEN_REVOCATION_TTL` (default `0`, meaning LiveKit's built-in default) expose the opt-in configuration, and `server/internal/livekit` provides the `TokenRevoker` interface backed by `TwirpRoomManager.RevokeParticipantTokens`.
 
+## Self-Hosted Agents (`EXT`) & LiveKit Inference Boundary
+
+LiveKit `v1.14.1` OSS supports explicit room-level worker dispatching via `AgentDispatchService` (`CreateDispatch`, `ListDispatch`, `DeleteDispatch`), exposed on Mumbo's admin API (`/api/v1/admin/channels/{id}/agents`) and controlled MCP server tools (`list_agent_dispatches`, `create_agent_dispatch`, `delete_agent_dispatch`).
+
+- **External companion service (`EXT`):** Run Python or Node LiveKit Agent workers as standalone processes alongside `livekit-server` and `mumbo-server` — never embedded inside the `mumbo-server` or `livekit-server` binaries. Point each worker at your LiveKit URL (`LIVEKIT_URL`) with matching `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` (or a dedicated server-minted `agent` token) and register an explicit `agent_name` matching the dispatch request.
+- **Cloud-only boundary:** **LiveKit Inference** (LiveKit's managed STT/LLM/TTS gateway) is **Cloud-only** and is not available in self-hosted LiveKit OSS. Self-hosted Agent workers must connect directly to your own local or third-party STT/LLM/TTS endpoints.
+- **E2EE fail-closed policy:** Channels with `e2ee_enabled: true` strictly reject both Agent dispatches and `agent` token minting with `409 Conflict` (`error.code: e2ee_agent_forbidden`).
+- **Secret hygiene:** `LIVEKIT_API_SECRET`, `MUMBO_MCP_AUTH_TOKEN`, job tokens, and raw JWTs are never returned by dispatch endpoints, MCP tools, audit entries, or diagnostic event logs.
+
 ## Weak-Network Tuning (Production)
 
 | Knob | Value | Purpose |

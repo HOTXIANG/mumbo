@@ -241,6 +241,10 @@ func (s *Server) handleAdminCreateToken(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	if req.Agent && ch.E2EEEnabled {
+		writeError(w, http.StatusConflict, "e2ee_agent_forbidden", "agent tokens are forbidden on E2EE-enabled channels")
+		return
+	}
 
 	identity := strings.TrimSpace(req.Identity)
 	if identity == "" || utf8.RuneCountInString(identity) > maxIdentityLength {

@@ -49,6 +49,7 @@ type Channel struct {
 	Position    int       `json:"position"`
 	MaxUsers    int       `json:"max_users"`
 	Room        string    `json:"room_name"`
+	E2EEEnabled bool      `json:"e2ee_enabled"`
 	CreatedAt   time.Time `json:"created_at"`
 }
 
@@ -64,6 +65,7 @@ type CreateRequest struct {
 	Description string `json:"description"`
 	Position    int    `json:"position"`
 	MaxUsers    int    `json:"max_users"`
+	E2EEEnabled bool   `json:"e2ee_enabled,omitempty"`
 }
 
 // UpdateRequest describes an atomic partial update to an existing channel.
@@ -74,6 +76,7 @@ type UpdateRequest struct {
 	Description *string `json:"description,omitempty"`
 	Position    *int    `json:"position,omitempty"`
 	MaxUsers    *int    `json:"max_users,omitempty"`
+	E2EEEnabled *bool   `json:"e2ee_enabled,omitempty"`
 }
 
 // Store is a thread-safe hierarchical channel tree with optional persistence.
@@ -269,6 +272,7 @@ func (s *Store) Create(req CreateRequest) (Channel, error) {
 		Position:    req.Position,
 		MaxUsers:    req.MaxUsers,
 		Room:        DefaultRoomPrefix + id,
+		E2EEEnabled: req.E2EEEnabled,
 		CreatedAt:   s.now(),
 	}
 	s.channels[id] = ch
@@ -347,6 +351,11 @@ func (s *Store) Update(id string, req UpdateRequest) (Channel, error) {
 			next.MaxUsers = *req.MaxUsers
 			changed = true
 		}
+	}
+
+	if req.E2EEEnabled != nil && *req.E2EEEnabled != prev.E2EEEnabled {
+		next.E2EEEnabled = *req.E2EEEnabled
+		changed = true
 	}
 
 	if req.ParentID != nil {
