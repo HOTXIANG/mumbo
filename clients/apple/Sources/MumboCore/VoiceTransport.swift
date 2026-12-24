@@ -25,6 +25,10 @@ public protocol VoiceTransport: AnyObject {
     var currentMediaQoS: MediaQoSSnapshot? { get }
     var onStateChange: (() -> Void)? { get set }
     var onChatMessageReceived: ((MumboChatMessage) -> Void)? { get set }
+    var onTextStreamReceived: ((MumboTextMessage) -> Void)? { get set }
+    var onByteStreamReceived: ((MumboByteStreamMessage) -> Void)? { get set }
+    var onTelemetryFrameReceived: ((MumboTelemetryFrame) -> Void)? { get set }
+    var chatTransportMode: MumboChatTransportMode { get set }
 
     func connect(using joinToken: JoinTokenResponse) async throws
     func disconnect() async
@@ -35,6 +39,29 @@ public protocol VoiceTransport: AnyObject {
     func setParticipantVolume(id: String, volume: Double) async
     func setParticipantLocalMuted(id: String, muted: Bool) async
     func sendChatMessage(_ text: String) async throws
+    func sendTextStream(
+        _ text: String,
+        topic: String,
+        operation: MumboTextMessage.Operation,
+        generated: Bool,
+        destinationIdentities: [String]
+    ) async throws
+    func sendByteStream(
+        _ data: Data,
+        topic: String,
+        name: String?,
+        mimeType: String,
+        destinationIdentities: [String]
+    ) async throws
+    func publishTelemetryFrame(_ payload: Data, trackName: String, timestampMs: UInt64?) async throws
+    func registerRPCHandler(method: String, handler: @escaping MumboRPCHandler) async throws
+    func unregisterRPCHandler(method: String) async
+    func performRPC(
+        destinationIdentity: String,
+        method: String,
+        payload: String,
+        responseTimeout: TimeInterval
+    ) async throws -> String
     func fetchConnectionStats() async -> MumboConnectionStats?
     func fetchMediaQoS() async -> MediaQoSSnapshot?
 }
@@ -96,6 +123,10 @@ public final class MockVoiceTransport: VoiceTransport {
     }
     public var onStateChange: (() -> Void)?
     public var onChatMessageReceived: ((MumboChatMessage) -> Void)?
+    public var onTextStreamReceived: ((MumboTextMessage) -> Void)?
+    public var onByteStreamReceived: ((MumboByteStreamMessage) -> Void)?
+    public var onTelemetryFrameReceived: ((MumboTelemetryFrame) -> Void)?
+    public var chatTransportMode: MumboChatTransportMode = .textStream
 
     public private(set) var lastJoinToken: JoinTokenResponse?
     public private(set) var connectCallCount: Int = 0
@@ -105,6 +136,12 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var participantVolumesAtLastConnect: [String: Double] = [:]
     public private(set) var locallyMutedParticipantIDsAtLastConnect: Set<String> = []
     public private(set) var sentChatMessages: [String] = []
+    public private(set) var sentTextStreams: [MumboTextMessage] = []
+    public private(set) var sentByteStreams: [MumboByteStreamMessage] = []
+    public private(set) var publishedTelemetryFrames: [MumboTelemetryFrame] = []
+    public private(set) var registeredRPCMethods: [String: MumboRPCHandler] = [:]
+    public var mockRPCHandler: ((String, String, String, TimeInterval) async throws -> String)?
+    public var mockRPCError: Error?
 
     public init(participants: [MumboParticipant] = []) {
         self.participants = participants
@@ -176,13 +213,159 @@ public final class MockVoiceTransport: VoiceTransport {
 
     public func sendChatMessage(_ text: String) async throws {
         sentChatMessages.append(text)
+        let senderID = lastJoinToken?.identity ?? "local"
+        let senderName = lastJoinToken?.displayName ?? "Local User"
+        let channelID = lastJoinToken?.channelID ?? "root"
+        if chatTransportMode == .textStream {
+            let textMsg = MumboTextMessage(
+                topic: MumboRealtimeTopics.textChat,
+                senderID: senderID,
+                senderName: senderName,
+                channelID: channelID,
+                body: text
+            )
+            sentTextStreams.append(textMsg)
+            onTextStreamReceived?(textMsg)
+            onChatMessageReceived?(textMsg.asChatMessage())
+            return
+        }
         let message = MumboChatMessage(
-            senderID: lastJoinToken?.identity ?? "local",
-            senderName: lastJoinToken?.displayName ?? "Local User",
-            channelID: lastJoinToken?.channelID ?? "root",
+            senderID: senderID,
+            senderName: senderName,
+            channelID: channelID,
             body: text
         )
         onChatMessageReceived?(message)
+    }
+
+    public func sendTextStream(
+        _ text: String,
+        topic: String = MumboRealtimeTopics.textChat,
+        operation: MumboTextMessage.Operation = .create,
+        generated: Bool = false,
+        destinationIdentities: [String] = []
+    ) async throws {
+        guard MumboRealtimeTopics.isValidTextTopic(topic) else {
+            throw MumboStreamError.invalidTopic(topic)
+        }
+        let senderID = lastJoinToken?.identity ?? "local"
+        let senderName = lastJoinToken?.displayName ?? "Local User"
+        let channelID = lastJoinToken?.channelID ?? "root"
+        let message = MumboTextMessage(
+            topic: topic,
+            senderID: senderID,
+            senderName: senderName,
+            channelID: channelID,
+            body: text,
+            operation: operation,
+            generated: generated
+        )
+        _ = try message.encodedPayload()
+        sentTextStreams.append(message)
+        onTextStreamReceived?(message)
+        if topic == MumboRealtimeTopics.textChat {
+            onChatMessageReceived?(message.asChatMessage())
+        }
+    }
+
+    public func sendByteStream(
+        _ data: Data,
+        topic: String = MumboRealtimeTopics.bytesPreset,
+        name: String? = nil,
+        mimeType: String = "application/octet-stream",
+        destinationIdentities: [String] = []
+    ) async throws {
+        guard MumboRealtimeTopics.isValidByteTopic(topic) else {
+            throw MumboStreamError.invalidTopic(topic)
+        }
+        guard data.count <= MumboStreamLimits.maxByteStreamBytes else {
+            throw MumboStreamError.payloadTooLarge(limit: MumboStreamLimits.maxByteStreamBytes, actual: data.count)
+        }
+        let message = MumboByteStreamMessage(
+            id: UUID().uuidString,
+            topic: topic,
+            senderID: lastJoinToken?.identity ?? "local",
+            senderName: lastJoinToken?.displayName ?? "Local User",
+            channelID: lastJoinToken?.channelID ?? "root",
+            name: name,
+            mimeType: mimeType,
+            data: data
+        )
+        sentByteStreams.append(message)
+        onByteStreamReceived?(message)
+    }
+
+    public func publishTelemetryFrame(
+        _ payload: Data,
+        trackName: String = MumboRealtimeTopics.telemetryAudioLevel,
+        timestampMs: UInt64? = nil
+    ) async throws {
+        guard MumboRealtimeTopics.isValidTelemetryTopic(trackName) else {
+            throw MumboStreamError.invalidTopic(trackName)
+        }
+        guard payload.count <= MumboStreamLimits.maxDataTrackFrameBytes else {
+            throw MumboStreamError.payloadTooLarge(limit: MumboStreamLimits.maxDataTrackFrameBytes, actual: payload.count)
+        }
+        let ts = timestampMs ?? UInt64(max(0, Date().timeIntervalSince1970 * 1000))
+        let frame = MumboTelemetryFrame(
+            topic: trackName,
+            senderID: lastJoinToken?.identity ?? "local",
+            channelID: lastJoinToken?.channelID ?? "root",
+            timestampMs: ts,
+            payload: payload
+        )
+        publishedTelemetryFrames.append(frame)
+        onTelemetryFrameReceived?(frame)
+    }
+
+    public func registerRPCHandler(method: String, handler: @escaping MumboRPCHandler) async throws {
+        guard MumboRealtimeTopics.isValidRPCMethod(method) else {
+            throw MumboStreamError.invalidTopic(method)
+        }
+        registeredRPCMethods[method] = handler
+    }
+
+    public func unregisterRPCHandler(method: String) async {
+        registeredRPCMethods.removeValue(forKey: method)
+    }
+
+    public func performRPC(
+        destinationIdentity: String,
+        method: String,
+        payload: String,
+        responseTimeout: TimeInterval = MumboStreamLimits.defaultRPCTimeoutSeconds
+    ) async throws -> String {
+        let dest = destinationIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !dest.isEmpty else {
+            throw MumboStreamError.emptyDestination
+        }
+        guard MumboRealtimeTopics.isValidRPCMethod(method) else {
+            throw MumboStreamError.invalidTopic(method)
+        }
+        let payloadBytes = payload.utf8.count
+        guard payloadBytes <= MumboStreamLimits.maxRPCPayloadBytes else {
+            throw MumboStreamError.payloadTooLarge(limit: MumboStreamLimits.maxRPCPayloadBytes, actual: payloadBytes)
+        }
+        guard case .connected = connectionState else {
+            throw MumboStreamError.notConnected
+        }
+        if let mockRPCError {
+            throw mockRPCError
+        }
+        if let mockRPCHandler {
+            return try await mockRPCHandler(dest, method, payload, responseTimeout)
+        }
+        guard let handler = registeredRPCMethods[method] else {
+            throw MumboStreamError.rpcUnsupportedMethod(method: method)
+        }
+        let invocation = MumboRPCInvocation(
+            requestID: UUID().uuidString,
+            method: method,
+            callerIdentity: lastJoinToken?.identity ?? "local",
+            payload: payload,
+            responseTimeout: responseTimeout
+        )
+        return try await handler(invocation)
     }
 
     public func fetchConnectionStats() async -> MumboConnectionStats? {
@@ -215,5 +398,74 @@ public final class MockVoiceTransport: VoiceTransport {
     /// Simulates an incoming chat message from a remote participant.
     public func emitChatMessage(_ message: MumboChatMessage) {
         onChatMessageReceived?(message)
+    }
+
+    /// Simulates an incoming Text Stream message after applying SFU-verified decoding.
+    public func emitTextStream(_ text: String, topic: String, senderIdentity: String?, senderName: String?) -> Result<MumboTextMessage, MumboStreamError> {
+        let result = MumboTextMessage.decodeRemote(
+            text: text,
+            topic: topic,
+            senderIdentity: senderIdentity,
+            senderName: senderName,
+            activeChannelID: lastJoinToken?.channelID ?? "root",
+            localIdentity: lastJoinToken?.identity
+        )
+        if case let .success(msg) = result {
+            onTextStreamReceived?(msg)
+            if msg.topic == MumboRealtimeTopics.textChat {
+                onChatMessageReceived?(msg.asChatMessage())
+            }
+        }
+        return result
+    }
+
+    /// Simulates an incoming Byte Stream message after applying SFU-verified validation.
+    public func emitByteStream(
+        id: String = UUID().uuidString,
+        topic: String,
+        senderIdentity: String?,
+        senderName: String?,
+        name: String? = nil,
+        mimeType: String = "application/octet-stream",
+        data: Data,
+        attributes: [String: String] = [:]
+    ) -> Result<MumboByteStreamMessage, MumboStreamError> {
+        let result = MumboByteStreamMessage.buildVerified(
+            id: id,
+            topic: topic,
+            senderIdentity: senderIdentity,
+            senderName: senderName,
+            activeChannelID: lastJoinToken?.channelID ?? "root",
+            localIdentity: lastJoinToken?.identity,
+            name: name,
+            mimeType: mimeType,
+            data: data,
+            attributes: attributes
+        )
+        if case let .success(msg) = result {
+            onByteStreamReceived?(msg)
+        }
+        return result
+    }
+
+    /// Simulates an incoming Data Track frame after applying SFU-verified validation.
+    public func emitTelemetryFrame(
+        payload: Data,
+        trackName: String,
+        publisherIdentity: String?,
+        timestampMs: UInt64? = nil
+    ) -> Result<MumboTelemetryFrame, MumboStreamError> {
+        let result = MumboTelemetryFrame.decodeRemote(
+            payload: payload,
+            trackName: trackName,
+            publisherIdentity: publisherIdentity,
+            activeChannelID: lastJoinToken?.channelID ?? "root",
+            localIdentity: lastJoinToken?.identity,
+            timestampMs: timestampMs
+        )
+        if case let .success(frame) = result {
+            onTelemetryFrameReceived?(frame)
+        }
+        return result
     }
 }

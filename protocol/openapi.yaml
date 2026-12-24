@@ -3934,3 +3934,195 @@ components:
           oneOf:
             - $ref: "#/components/schemas/MediaQoSSnapshot"
             - type: "null"
+
+    RealtimeTopicLimits:
+      type: object
+      additionalProperties: false
+      description: |
+        Standardized LiveKit Text/Byte Streams, Data Tracks, Participant RPC,
+        and server SendData limits shared across protocol, server, Apple, and Web.
+        Legacy raw data topic `mumbo.chat` remains read-compatible during migration.
+        Receivers MUST ignore self-reported sender fields in payloads and trust
+        only the SFU-verified participant identity.
+      required:
+        - payload_version
+        - max_text_bytes
+        - max_byte_stream_bytes
+        - max_data_track_frame_bytes
+        - max_rpc_payload_bytes
+        - max_concurrent_streams
+        - default_rpc_timeout_seconds
+        - data_nonce_bytes
+      properties:
+        payload_version:
+          type: integer
+          const: 1
+        max_text_bytes:
+          type: integer
+          const: 65536
+        max_byte_stream_bytes:
+          type: integer
+          const: 10485760
+        max_data_track_frame_bytes:
+          type: integer
+          const: 16384
+        max_rpc_payload_bytes:
+          type: integer
+          const: 65536
+        max_concurrent_streams:
+          type: integer
+          const: 16
+        default_rpc_timeout_seconds:
+          type: integer
+          const: 15
+        data_nonce_bytes:
+          type: integer
+          const: 16
+
+    RealtimeTextMessage:
+      type: object
+      additionalProperties: false
+      description: |
+        Envelope carried on LiveKit Text Stream topics under `mumbo.text.*`
+        (`mumbo.text.chat`, `mumbo.text.typing`, `mumbo.text.caption`).
+        Receivers MUST overwrite sender_id/sender_name/channel_id using the
+        SFU-verified participant identity and local active channel context.
+      required: [version, id, topic, body, operation, generated, sent_at]
+      properties:
+        version:
+          type: integer
+          const: 1
+        id:
+          type: string
+          format: uuid
+        topic:
+          type: string
+          enum:
+            - mumbo.text.chat
+            - mumbo.text.typing
+            - mumbo.text.caption
+        sender_id:
+          type: string
+          description: Informational only; receivers MUST replace with SFU-verified identity.
+        sender_name:
+          type: string
+          description: Informational only; receivers MUST replace with SFU-verified name.
+        channel_id:
+          type: string
+          description: Informational only; receivers MUST replace with local active channel ID.
+        body:
+          type: string
+          maxLength: 65536
+        operation:
+          type: string
+          enum: [create, update, delete, reaction]
+        generated:
+          type: boolean
+        sent_at:
+          type: string
+          format: date-time
+
+    RealtimeByteStreamMetadata:
+      type: object
+      additionalProperties: false
+      description: |
+        Metadata describing a chunked LiveKit Byte Stream transfer under
+        `mumbo.bytes.*` (`mumbo.bytes.attachment`, `mumbo.bytes.preset`).
+        Total payload size MUST NOT exceed 10485760 bytes (10 MiB).
+      required: [version, topic, mime_type]
+      properties:
+        version:
+          type: integer
+          const: 1
+        topic:
+          type: string
+          enum:
+            - mumbo.bytes.attachment
+            - mumbo.bytes.preset
+        name:
+          type: string
+          maxLength: 255
+        mime_type:
+          type: string
+          maxLength: 128
+        total_bytes:
+          type: integer
+          minimum: 0
+          maximum: 10485760
+
+    RealtimeTelemetryFrame:
+      type: object
+      additionalProperties: false
+      description: |
+        Low-latency, lossy telemetry frame metadata published on LiveKit Data Tracks
+        under `mumbo.telemetry.*` (`mumbo.telemetry.audio_level`,
+        `mumbo.telemetry.spatial`, `mumbo.telemetry.state`).
+        Frame payloads MUST NOT exceed 16384 bytes (16 KiB) and MUST NOT carry
+        reliable control commands.
+      required: [version, topic, timestamp_ms]
+      properties:
+        version:
+          type: integer
+          const: 1
+        topic:
+          type: string
+          enum:
+            - mumbo.telemetry.audio_level
+            - mumbo.telemetry.spatial
+            - mumbo.telemetry.state
+        timestamp_ms:
+          type: integer
+          minimum: 0
+
+    RealtimeRpcEnvelope:
+      type: object
+      additionalProperties: false
+      description: |
+        Participant-to-Participant RPC contract under `mumbo.rpc.*`
+        (`mumbo.rpc.ping`, `mumbo.rpc.channel_sync`, `mumbo.rpc.preset_request`).
+        Method names MUST NOT use the SDK-reserved `lk.rpc` prefix.
+      required: [version, method, payload]
+      properties:
+        version:
+          type: integer
+          const: 1
+        method:
+          type: string
+          enum:
+            - mumbo.rpc.ping
+            - mumbo.rpc.channel_sync
+            - mumbo.rpc.preset_request
+        payload:
+          type: string
+          maxLength: 65536
+
+x-mumbo-realtime-transport:
+  payload_version: 1
+  legacy_topics:
+    chat: mumbo.chat
+  topics:
+    text_prefix: mumbo.text.
+    text_chat: mumbo.text.chat
+    text_typing: mumbo.text.typing
+    text_caption: mumbo.text.caption
+    bytes_prefix: mumbo.bytes.
+    bytes_attachment: mumbo.bytes.attachment
+    bytes_preset: mumbo.bytes.preset
+    telemetry_prefix: mumbo.telemetry.
+    telemetry_audio_level: mumbo.telemetry.audio_level
+    telemetry_spatial: mumbo.telemetry.spatial
+    telemetry_state: mumbo.telemetry.state
+    rpc_prefix: mumbo.rpc.
+    rpc_ping: mumbo.rpc.ping
+    rpc_channel_sync: mumbo.rpc.channel_sync
+    rpc_preset_request: mumbo.rpc.preset_request
+  reserved_prefixes:
+    livekit_rpc: lk.rpc
+  limits:
+    max_text_bytes: 65536
+    max_byte_stream_bytes: 10485760
+    max_data_track_frame_bytes: 16384
+    max_rpc_payload_bytes: 65536
+    max_concurrent_streams: 16
+    default_rpc_timeout_seconds: 15
+    data_nonce_bytes: 16
