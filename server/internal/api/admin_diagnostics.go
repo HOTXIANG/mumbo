@@ -112,6 +112,9 @@ func NewAdminHandlerWithOptions(
 	}
 	mux := http.NewServeMux()
 	s.registerAdminRoutes(mux)
+	if ui := s.resolvedAdminUIHandler(); ui != nil {
+		mux.Handle("/", ui)
+	}
 	return s.loggingMiddleware(s.metricsMiddleware(mux))
 }
 

@@ -1,0 +1,94 @@
+name: CI Admin
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  admin-check:
+    name: Admin UI Check, Lint, Test & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: admin/package-lock.json
+
+      - name: Install dependencies
+        working-directory: admin
+        run: npm ci
+
+      - name: Type check
+        working-directory: admin
+        run: npm run check
+
+      - name: Lint
+        working-directory: admin
+        run: npm run lint
+
+      - name: Unit tests
+        working-directory: admin
+        run: npm run test
+
+      - name: Production build
+        working-directory: admin
+        run: npm run build
+
+      - name: Verify zero-CDN HTML output
+        working-directory: admin
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const html = fs.readFileSync("dist/index.html", "utf8");
+            if (/https?:\/\//i.test(html)) {
+              console.error("dist/index.html must not contain external http:// or https:// references");
+              process.exit(1);
+            }
+            console.log("zero-CDN HTML check OK");
+          '
+
+      - name: Upload admin dist artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: admin-dist
+          path: admin/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  embed-smoke:
+    name: Go -tags adminui Embed Smoke Test
+    needs: admin-check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Download admin dist artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: admin-dist
+          path: server/internal/adminui/dist
+
+      - name: Test adminui package with -tags adminui
+        working-directory: server
+        run: go test -race -tags adminui ./internal/adminui/...
+
+      - name: Build mumbo-server with -tags adminui
+        working-directory: server
+        env:
+          CGO_ENABLED: "0"
+        run: go build -tags adminui -o /tmp/mumbo-server-adminui ./cmd/mumbo-server && rm -f /tmp/mumbo-server-adminui

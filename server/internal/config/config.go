@@ -52,6 +52,11 @@ const (
 	DefaultAdminListenAddr = "127.0.0.1:8090"
 	// DefaultAdminCookieSecure controls the Secure attribute on admin cookies when not over TLS.
 	DefaultAdminCookieSecure = false
+	// DefaultAdminMountPath disables mounting the admin UI under a sub-path on the main listener by default.
+	// Set to e.g. "/admin" to opt in to same-listener mounting.
+	DefaultAdminMountPath = ""
+	// DefaultAdminUIDir keeps embedded assets (when built with -tags adminui) active with no disk override.
+	DefaultAdminUIDir = ""
 	// DefaultMetricsAddr keeps the dedicated Prometheus metrics listener disabled by default.
 	DefaultMetricsAddr = ""
 	// DefaultRedisAddr keeps the optional Redis readiness probe disabled by default.
@@ -89,6 +94,8 @@ type Config struct {
 	AdminBootstrapToken      string
 	AdminBootstrapTokenFile  string
 	AdminCookieSecure        bool
+	AdminMountPath           string
+	AdminUIDir               string
 	MetricsAddr              string
 	RedisAddr                string
 	TrustedProxies           []netip.Prefix
@@ -181,6 +188,8 @@ func LoadFromEnv() (Config, error) {
 		AdminEnabled:             DefaultAdminEnabled,
 		AdminListenAddr:          adminListenAddr,
 		AdminCookieSecure:        DefaultAdminCookieSecure,
+		AdminMountPath:           normalizeMountPath(getStr("MUMBO_ADMIN_MOUNT_PATH", DefaultAdminMountPath)),
+		AdminUIDir:               getStr("MUMBO_ADMIN_UI_DIR", DefaultAdminUIDir),
 		MetricsAddr:              getStr("MUMBO_METRICS_ADDR", DefaultMetricsAddr),
 		RedisAddr:                getStr("MUMBO_REDIS_ADDR", DefaultRedisAddr),
 		sources:                  sources,
@@ -357,6 +366,9 @@ func (c Config) Validate() error {
 	if c.AdminEnabled && strings.TrimSpace(c.AdminBootstrapToken) == "" {
 		return errors.New("MUMBO_ADMIN_BOOTSTRAP_TOKEN or MUMBO_ADMIN_BOOTSTRAP_TOKEN_FILE must be set when MUMBO_ADMIN_ENABLED=true")
 	}
+	if err := validateAdminMountPath(c.AdminMountPath, c.MCPEnabled, c.MCPPath); err != nil {
+		return err
+	}
 	for _, p := range c.TrustedProxies {
 		if !p.IsValid() {
 			return errors.New("MUMBO_TRUSTED_PROXIES contains an invalid CIDR prefix")
@@ -380,4 +392,36 @@ func parseTrustedProxies(raw string) ([]netip.Prefix, error) {
 		proxies = append(proxies, prefix.Masked())
 	}
 	return proxies, nil
+}
+
+func normalizeMountPath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" || p == "/" {
+		return p
+	}
+	return strings.TrimRight(p, "/")
+}
+
+func validateAdminMountPath(mountPath string, mcpEnabled bool, mcpPath string) error {
+	if mountPath == "" {
+		return nil
+	}
+	if !strings.HasPrefix(mountPath, "/") || mountPath == "/" {
+		return errors.New("MUMBO_ADMIN_MOUNT_PATH must start with / and must not be /")
+	}
+	if strings.ContainsAny(mountPath, " \t\r\n?#\\") || strings.Contains(mountPath, "..") {
+		return errors.New("MUMBO_ADMIN_MOUNT_PATH contains invalid characters")
+	}
+	for _, reserved := range []string{"/api", "/mcp", "/healthz", "/readyz", "/metrics"} {
+		if mountPath == reserved || strings.HasPrefix(mountPath, reserved+"/") {
+			return fmt.Errorf("MUMBO_ADMIN_MOUNT_PATH %q conflicts with reserved prefix %q", mountPath, reserved)
+		}
+	}
+	if mcpEnabled {
+		mcp := strings.TrimRight(strings.TrimSpace(mcpPath), "/")
+		if mcp != "" && (mountPath == mcp || strings.HasPrefix(mountPath, mcp+"/") || strings.HasPrefix(mcp, mountPath+"/")) {
+			return fmt.Errorf("MUMBO_ADMIN_MOUNT_PATH %q conflicts with MUMBO_MCP_PATH %q", mountPath, mcpPath)
+		}
+	}
+	return nil
 }
