@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/HOTXIANG/mumbo/server/internal/acl"
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
 	"github.com/HOTXIANG/mumbo/server/internal/adminui"
 	"github.com/HOTXIANG/mumbo/server/internal/audit"
@@ -19,6 +20,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/mcp"
+	"github.com/HOTXIANG/mumbo/server/internal/message"
 	"github.com/HOTXIANG/mumbo/server/internal/observability"
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
@@ -35,6 +37,7 @@ const (
 type Server struct {
 	cfg                     config.Config
 	channels                *channel.Store
+	messages                message.MessageStore
 	minter                  livekit.TokenMinter
 	webhooks                livekit.WebhookVerifier
 	rooms                   livekit.RoomManager
@@ -51,6 +54,7 @@ type Server struct {
 	admin                   *adminauth.Service
 	adminUI                 http.Handler
 	policy                  policy.Store
+	acl                     acl.Store
 	disconnectHook          DisconnectHook
 	policyAuditHook         PolicyAuditHook
 	auditHook               AuditHook
@@ -63,6 +67,8 @@ type Server struct {
 	publicEventSubBuf       int
 	tokenLimiter            *clientRateLimiter
 	channelCreateLimiter    *clientRateLimiter
+	messageLimiter          *clientRateLimiter
+	treeBroadcastLimiter    *clientRateLimiter
 	statusLimiter           *clientRateLimiter
 	loopbackLimiter         *clientRateLimiter
 	loopbackIdentityLimiter *clientRateLimiter
@@ -294,6 +300,12 @@ func NewHandlerWithOptions(
 	if s.policy == nil {
 		s.policy = policy.NewMemoryStore()
 	}
+	if s.messages == nil {
+		s.messages = message.NewMemoryStore()
+	}
+	if s.acl == nil {
+		s.acl = acl.NewMemoryStore()
+	}
 	if s.agents == nil && s.rooms != nil {
 		if ad, ok := s.rooms.(livekit.AgentDispatcher); ok {
 			s.agents = ad
@@ -310,6 +322,12 @@ func NewHandlerWithOptions(
 	}
 	if s.channelCreateLimiter == nil && cfg.ChannelCreateRateLimitPerMin > 0 {
 		s.channelCreateLimiter = newClientRateLimiter(cfg.ChannelCreateRateLimitPerMin, defaultRateLimitWindow, nil)
+	}
+	if s.messageLimiter == nil && cfg.MessageRateLimitPerMin > 0 {
+		s.messageLimiter = newClientRateLimiter(cfg.MessageRateLimitPerMin, defaultRateLimitWindow, nil)
+	}
+	if s.treeBroadcastLimiter == nil && cfg.TreeBroadcastRateLimitPerMin > 0 {
+		s.treeBroadcastLimiter = newClientRateLimiter(cfg.TreeBroadcastRateLimitPerMin, defaultRateLimitWindow, nil)
 	}
 	if s.statusLimiter == nil && cfg.StatusRateLimitPerMin > 0 {
 		s.statusLimiter = newClientRateLimiter(cfg.StatusRateLimitPerMin, defaultRateLimitWindow, nil)
@@ -341,6 +359,13 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("DELETE /api/v1/channels/{id}", s.handleDeleteChannel)
 	mux.HandleFunc("POST /api/v1/channels/{id}/token", s.rateLimitMiddleware("token_mint", s.tokenLimiter, s.handleCreateToken))
 	mux.HandleFunc("POST /api/v1/channels/{id}/token/refresh", s.rateLimitMiddleware("token_refresh", s.tokenLimiter, s.handleRefreshToken))
+	mux.HandleFunc("GET /api/v1/channels/{id}/messages", s.handleListChannelMessages)
+	mux.HandleFunc("POST /api/v1/channels/{id}/messages", s.rateLimitMiddleware("message_send", s.messageLimiter, s.handleCreateChannelMessage))
+	mux.HandleFunc("POST /api/v1/channels/{id}/messages/tree", s.rateLimitMiddleware("message_tree_broadcast", s.treeBroadcastLimiter, s.handleCreateTreeBroadcastMessage))
+	mux.HandleFunc("GET /api/v1/channels/{id}/read-cursor", s.handleGetReadCursor)
+	mux.HandleFunc("PUT /api/v1/channels/{id}/read-cursor", s.handleSetReadCursor)
+	mux.HandleFunc("GET /api/v1/direct-messages/{identity}", s.handleListDirectMessages)
+	mux.HandleFunc("POST /api/v1/direct-messages/{identity}", s.rateLimitMiddleware("direct_message_send", s.messageLimiter, s.handleCreateDirectMessage))
 	mux.HandleFunc("POST /api/v1/loopback/session", s.rateLimitMiddleware("loopback_session", s.loopbackLimiter, s.handleCreateLoopbackSession))
 	mux.HandleFunc("DELETE /api/v1/loopback/session/{session_id}", s.handleDeleteLoopbackSession)
 	mux.HandleFunc("GET /api/v1/presence", s.handleListPresence)
@@ -369,11 +394,18 @@ func NewHandlerWithOptions(
 			Ingress:         s.ingress,
 			Agents:          s.agents,
 			Policy:          s.policy,
+			ACL:             s.acl,
 			Audit:           s.auditStore,
 			Health:          s.health,
 			PresenceTracker: s.presence,
-			WebhookDiag:     webhookDiagFn,
-			StartedAt:       s.startedAt,
+			Messages:        s.messages,
+			OnMessageCreated: func(msg message.Message) {
+				if ch, err := s.channels.Get(msg.ChannelID); err == nil {
+					s.publicEvents.PublishMessageCreated(msg, ch.RoomName())
+				}
+			},
+			WebhookDiag: webhookDiagFn,
+			StartedAt:   s.startedAt,
 		})
 		mcpHTTP := s.mcpServer.HTTPHandler(cfg.MCPAuthToken)
 		mux.Handle("POST "+mcpPath, mcpHTTP)
@@ -396,6 +428,7 @@ func NewHandlerWithOptions(
 		}
 		s.registerAdminRoutes(mux)
 		s.registerAdminPolicyRoutes(mux)
+		s.registerAdminACLRoutes(mux)
 		if cfg.AdminMountPath != "" {
 			s.mountAdminUI(mux, cfg.AdminMountPath)
 		}
@@ -471,7 +504,7 @@ type publicStatusResponse struct {
 }
 
 type channelListResponse struct {
-	Channels []channel.Channel `json:"channels"`
+	Channels []channelWithPermissions `json:"channels"`
 }
 
 type presenceResponse struct {
@@ -606,8 +639,29 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleListChannels(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, channelListResponse{Channels: s.channels.List()})
+func (s *Server) handleListChannels(w http.ResponseWriter, r *http.Request) {
+	list := s.channels.List()
+	out := make([]channelWithPermissions, len(list))
+	subject := acl.Subject{Identity: callerIdentityFromPublicRequest(r)}
+	var allACLs map[string]acl.ChannelACL
+	if s.acl != nil {
+		if loaded, err := s.acl.List(r.Context()); err == nil {
+			allACLs = loaded
+		} else {
+			s.logger.Warn("failed to load channel ACLs for list response", "error", err)
+		}
+	}
+	for i, ch := range list {
+		item := channelWithPermissions{Channel: ch}
+		path, err := s.channels.Ancestors(ch.ID)
+		if err != nil {
+			path = []channel.Channel{ch}
+		}
+		perms := acl.Evaluate(path, allACLs, subject)
+		item.MyPermissions = &perms
+		out[i] = item
+	}
+	writeJSON(w, http.StatusOK, channelListResponse{Channels: out})
 }
 
 func (s *Server) handleGetChannel(w http.ResponseWriter, r *http.Request) {
@@ -626,7 +680,15 @@ func (s *Server) handleGetChannel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to look up channel")
 		return
 	}
-	writeJSON(w, http.StatusOK, ch)
+	perms, permErr := s.evaluateChannelPermissions(r.Context(), ch.ID, acl.Subject{Identity: callerIdentityFromPublicRequest(r)})
+	if permErr != nil {
+		writeJSON(w, http.StatusOK, ch)
+		return
+	}
+	writeJSON(w, http.StatusOK, channelWithPermissions{
+		Channel:       ch,
+		MyPermissions: &perms,
+	})
 }
 
 func (s *Server) handleListPresence(w http.ResponseWriter, _ *http.Request) {
@@ -796,6 +858,9 @@ func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if lookupErr == nil {
+		if s.acl != nil {
+			_ = s.acl.Delete(r.Context(), id)
+		}
 		if s.presence != nil {
 			s.presence.RemoveRoom(existing.RoomName())
 		}
@@ -866,6 +931,11 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	perms, ok := s.enforceChannelEnterACL(w, r, ch.ID, identity)
+	if !ok {
+		return
+	}
+
 	if err := ch.VerifyPassword(req.Password); err != nil {
 		if errors.Is(err, channel.ErrPasswordRequired) {
 			writeError(w, http.StatusForbidden, "channel_password_required", "channel password is required")
@@ -887,7 +957,7 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	res, ok := s.mintChannelJoinToken(w, ch, identity, displayName, req.Metadata, attrs)
+	res, ok := s.mintChannelJoinToken(w, ch, identity, displayName, req.Metadata, attrs, perms)
 	if !ok {
 		return
 	}
@@ -958,6 +1028,11 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	perms, ok := s.enforceChannelEnterACL(w, r, ch.ID, identity)
+	if !ok {
+		return
+	}
+
 	if err := ch.VerifyPassword(req.Password); err != nil {
 		if errors.Is(err, channel.ErrPasswordRequired) {
 			writeError(w, http.StatusForbidden, "channel_password_required", "channel password is required")
@@ -975,7 +1050,7 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	res, ok := s.mintChannelJoinToken(w, ch, identity, displayName, req.Metadata, attrs)
+	res, ok := s.mintChannelJoinToken(w, ch, identity, displayName, req.Metadata, attrs, perms)
 	if !ok {
 		return
 	}
@@ -990,38 +1065,59 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.buildJoinTokenResponse(ch, res))
 }
 
+func (s *Server) enforceChannelEnterACL(w http.ResponseWriter, r *http.Request, channelID, identity string) (acl.EffectivePermissions, bool) {
+	perms, err := s.evaluateChannelPermissions(r.Context(), channelID, acl.Subject{Identity: identity})
+	if err != nil {
+		s.logger.Error("channel ACL evaluation failed", "channel_id", channelID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to evaluate channel ACL")
+		return acl.EffectivePermissions{}, false
+	}
+	if !perms.Enter {
+		if s.eventLog != nil {
+			s.eventLog.Record("token_denied", channelID, map[string]any{
+				"channel_id": channelID,
+				"identity":   identity,
+				"code":       "permission_denied",
+			})
+		}
+		writeError(w, http.StatusForbidden, "permission_denied", "channel enter permission denied by ACL")
+		return acl.EffectivePermissions{}, false
+	}
+	return perms, true
+}
+
 func (s *Server) mintChannelJoinToken(
 	w http.ResponseWriter,
 	ch channel.Channel,
 	identity, displayName, metadata string,
 	attrs map[string]string,
+	perms acl.EffectivePermissions,
 ) (livekit.TokenResult, bool) {
-	var (
-		canPublish   *bool
-		canSubscribe *bool
-	)
+	canPublishSources := perms.PublishSources()
+	canPublishVal := perms.CanPublish()
+	canPublishDataVal := perms.CanPublishData()
+	var canSubscribe *bool
 	if s.presence != nil {
 		if mod, ok := s.presence.GetModerationState(ch.RoomName(), identity); ok {
 			if mod.Deafened {
-				pub, sub := false, false
-				canPublish = &pub
+				sub := false
+				canPublishVal = false
 				canSubscribe = &sub
 			} else if mod.Muted {
-				pub := false
-				canPublish = &pub
+				canPublishVal = false
 			}
 		}
 	}
 
-	canPublishSources := livekit.PublishSourcesForChannel(ch.AllowScreenShare, ch.AllowVideo)
 	res, err := s.minter.MintJoinToken(livekit.TokenRequest{
 		Identity:          identity,
 		DisplayName:       displayName,
 		RoomName:          ch.RoomName(),
 		Metadata:          metadata,
 		Attributes:        attrs,
-		CanPublish:        canPublish,
+		CanPublish:        &canPublishVal,
 		CanSubscribe:      canSubscribe,
+		CanPublishData:    &canPublishDataVal,
 		CanPublishSources: canPublishSources,
 	})
 	if err != nil {

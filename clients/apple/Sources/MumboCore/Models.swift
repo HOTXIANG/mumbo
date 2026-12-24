@@ -143,6 +143,49 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
     }
 }
 
+/// Evaluated per-channel ACL permissions summary returned in `my_permissions`.
+public struct EffectivePermissions: Codable, Equatable, Hashable, Sendable {
+    public let traverse: Bool
+    public let enter: Bool
+    public let speak: Bool
+    public let textMessage: Bool
+    public let screenShare: Bool
+    public let screenShareAudio: Bool
+    public let camera: Bool
+    public let writeACL: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case traverse
+        case enter
+        case speak
+        case textMessage = "text_message"
+        case screenShare = "screen_share"
+        case screenShareAudio = "screen_share_audio"
+        case camera
+        case writeACL = "write_acl"
+    }
+
+    public init(
+        traverse: Bool = true,
+        enter: Bool = true,
+        speak: Bool = true,
+        textMessage: Bool = true,
+        screenShare: Bool = false,
+        screenShareAudio: Bool = false,
+        camera: Bool = false,
+        writeACL: Bool = false
+    ) {
+        self.traverse = traverse
+        self.enter = enter
+        self.speak = speak
+        self.textMessage = textMessage
+        self.screenShare = screenShare
+        self.screenShareAudio = screenShareAudio
+        self.camera = camera
+        self.writeACL = writeACL
+    }
+}
+
 public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable {
     public let id: String
     public let parentID: String?
@@ -159,6 +202,7 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
     public let e2eeEnabled: Bool?
     public let e2eeMode: E2EEMode?
     public let createdAt: String
+    public let myPermissions: EffectivePermissions?
 
     public var isTemporary: Bool {
         temporary ?? false
@@ -211,6 +255,7 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         case e2eeEnabled = "e2ee_enabled"
         case e2eeMode = "e2ee_mode"
         case createdAt = "created_at"
+        case myPermissions = "my_permissions"
     }
 
     public init(
@@ -228,7 +273,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         allowVideo: Bool? = nil,
         e2eeEnabled: Bool? = nil,
         e2eeMode: E2EEMode? = nil,
-        createdAt: String
+        createdAt: String,
+        myPermissions: EffectivePermissions? = nil
     ) {
         self.id = id
         self.parentID = parentID
@@ -245,6 +291,7 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         self.e2eeEnabled = e2eeEnabled
         self.e2eeMode = e2eeMode
         self.createdAt = createdAt
+        self.myPermissions = myPermissions
     }
 }
 
@@ -693,6 +740,224 @@ public struct PresenceResponse: Codable, Equatable, Sendable {
     }
 }
 
+public enum MumboMessageScope: String, Codable, Equatable, Sendable {
+    case channel
+    case direct
+    case tree
+}
+
+public enum MumboMessageFormat: String, Codable, Equatable, Sendable {
+    case plain
+    case markdown
+}
+
+public struct MumboMessage: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let seq: UInt64
+    public let clientMsgID: String
+    public let scope: MumboMessageScope
+    public let channelID: String?
+    public let senderIdentity: String
+    public let senderDisplayName: String?
+    public let recipientIdentity: String?
+    public let body: String
+    public let format: MumboMessageFormat
+    public let replyToID: String?
+    public let treeRootID: String?
+    public let createdAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case seq
+        case clientMsgID = "client_msg_id"
+        case scope
+        case channelID = "channel_id"
+        case senderIdentity = "sender_identity"
+        case senderDisplayName = "sender_display_name"
+        case recipientIdentity = "recipient_identity"
+        case body
+        case format
+        case replyToID = "reply_to_id"
+        case treeRootID = "tree_root_id"
+        case createdAt = "created_at"
+    }
+
+    public init(
+        id: String,
+        seq: UInt64,
+        clientMsgID: String,
+        scope: MumboMessageScope,
+        channelID: String? = nil,
+        senderIdentity: String,
+        senderDisplayName: String? = nil,
+        recipientIdentity: String? = nil,
+        body: String,
+        format: MumboMessageFormat = .plain,
+        replyToID: String? = nil,
+        treeRootID: String? = nil,
+        createdAt: String
+    ) {
+        self.id = id
+        self.seq = seq
+        self.clientMsgID = clientMsgID
+        self.scope = scope
+        self.channelID = channelID
+        self.senderIdentity = senderIdentity
+        self.senderDisplayName = senderDisplayName
+        self.recipientIdentity = recipientIdentity
+        self.body = body
+        self.format = format
+        self.replyToID = replyToID
+        self.treeRootID = treeRootID
+        self.createdAt = createdAt
+    }
+}
+
+public struct CreateMessageRequest: Codable, Equatable, Sendable {
+    public let clientMsgID: String
+    public let senderIdentity: String?
+    public let senderDisplayName: String?
+    public let body: String
+    public let format: MumboMessageFormat
+    public let replyToID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case clientMsgID = "client_msg_id"
+        case senderIdentity = "sender_identity"
+        case senderDisplayName = "sender_display_name"
+        case body
+        case format
+        case replyToID = "reply_to_id"
+    }
+
+    public init(
+        clientMsgID: String = UUID().uuidString.lowercased(),
+        senderIdentity: String? = nil,
+        senderDisplayName: String? = nil,
+        body: String,
+        format: MumboMessageFormat = .plain,
+        replyToID: String? = nil
+    ) {
+        self.clientMsgID = clientMsgID
+        self.senderIdentity = senderIdentity
+        self.senderDisplayName = senderDisplayName
+        self.body = body
+        self.format = format
+        self.replyToID = replyToID
+    }
+}
+
+public struct MessageMutationResponse: Codable, Equatable, Sendable {
+    public let message: MumboMessage
+    public let deduplicated: Bool
+
+    public init(message: MumboMessage, deduplicated: Bool) {
+        self.message = message
+        self.deduplicated = deduplicated
+    }
+}
+
+public struct TreeBroadcastResponse: Codable, Equatable, Sendable {
+    public let rootChannelID: String
+    public let channelIDs: [String]
+    public let messages: [MumboMessage]
+    public let count: Int
+    public let deduplicated: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case rootChannelID = "root_channel_id"
+        case channelIDs = "channel_ids"
+        case messages
+        case count
+        case deduplicated
+    }
+
+    public init(
+        rootChannelID: String,
+        channelIDs: [String],
+        messages: [MumboMessage],
+        count: Int,
+        deduplicated: Bool
+    ) {
+        self.rootChannelID = rootChannelID
+        self.channelIDs = channelIDs
+        self.messages = messages
+        self.count = count
+        self.deduplicated = deduplicated
+    }
+}
+
+public struct MumboReadCursor: Codable, Equatable, Sendable {
+    public let identity: String
+    public let channelID: String
+    public let lastReadMessageID: String
+    public let unreadCount: Int
+    public let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case identity
+        case channelID = "channel_id"
+        case lastReadMessageID = "last_read_message_id"
+        case unreadCount = "unread_count"
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        identity: String,
+        channelID: String,
+        lastReadMessageID: String,
+        unreadCount: Int,
+        updatedAt: String
+    ) {
+        self.identity = identity
+        self.channelID = channelID
+        self.lastReadMessageID = lastReadMessageID
+        self.unreadCount = unreadCount
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct SetReadCursorRequest: Codable, Equatable, Sendable {
+    public let identity: String?
+    public let lastReadMessageID: String
+
+    enum CodingKeys: String, CodingKey {
+        case identity
+        case lastReadMessageID = "last_read_message_id"
+    }
+
+    public init(identity: String? = nil, lastReadMessageID: String) {
+        self.identity = identity
+        self.lastReadMessageID = lastReadMessageID
+    }
+}
+
+public struct MessageListResponse: Codable, Equatable, Sendable {
+    public let messages: [MumboMessage]
+    public let nextCursor: String?
+    public let hasMore: Bool
+    public let readCursor: MumboReadCursor?
+
+    enum CodingKeys: String, CodingKey {
+        case messages
+        case nextCursor = "next_cursor"
+        case hasMore = "has_more"
+        case readCursor = "read_cursor"
+    }
+
+    public init(
+        messages: [MumboMessage],
+        nextCursor: String? = nil,
+        hasMore: Bool,
+        readCursor: MumboReadCursor? = nil
+    ) {
+        self.messages = messages
+        self.nextCursor = nextCursor
+        self.hasMore = hasMore
+        self.readCursor = readCursor
+    }
+}
+
 public struct MumboServerEvent: Codable, Equatable, Sendable {
     public let id: UInt64?
     public let timestamp: String?
@@ -703,6 +968,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
     public let action: String?
     public let channel: MumboChannel?
     public let participants: [PresenceParticipant]?
+    public let message: MumboMessage?
     public let reason: String?
     public let dropped: UInt64?
 
@@ -716,6 +982,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
         case action
         case channel
         case participants
+        case message
         case reason
         case dropped
     }
@@ -730,6 +997,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
         action: String? = nil,
         channel: MumboChannel? = nil,
         participants: [PresenceParticipant]? = nil,
+        message: MumboMessage? = nil,
         reason: String? = nil,
         dropped: UInt64? = nil
     ) {
@@ -742,6 +1010,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
         self.action = action
         self.channel = channel
         self.participants = participants
+        self.message = message
         self.reason = reason
         self.dropped = dropped
     }
@@ -821,6 +1090,7 @@ public struct MumboSSEEventParser: Sendable {
             action: decoded.action,
             channel: decoded.channel,
             participants: decoded.participants,
+            message: decoded.message,
             reason: decoded.reason,
             dropped: decoded.dropped
         )
@@ -2299,6 +2569,13 @@ public enum MumboLoopbackMode: String, Codable, CaseIterable, Identifiable, Equa
 
     public var isActive: Bool {
         self != .off
+    }
+
+    /// Only `.local` mode zeroes the shared capture post-processing delegate in place.
+    /// `.server` mode releases the normal channel microphone and publishes from its own
+    /// dedicated `Room`, so global capture zeroing would silence `pubRoom` itself.
+    public var pausesGlobalCaptureUplink: Bool {
+        self == .local
     }
 }
 

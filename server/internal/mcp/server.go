@@ -11,8 +11,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/HOTXIANG/mumbo/server/internal/acl"
 	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+	"github.com/HOTXIANG/mumbo/server/internal/message"
 	"github.com/HOTXIANG/mumbo/server/internal/observability"
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
@@ -21,16 +23,19 @@ import (
 // Dependencies wires optional live control-plane backends into mcp.Server
 // without introducing import cycles with server/internal/api.
 type Dependencies struct {
-	Rooms           livekit.RoomManager
-	Egress          livekit.EgressManager
-	Ingress         livekit.IngressManager
-	Agents          livekit.AgentDispatcher
-	Policy          policy.Store
-	Audit           audit.Store
-	Health          observability.HealthChecker
-	PresenceTracker *presence.Tracker
-	WebhookDiag     func() any
-	StartedAt       time.Time
+	Rooms            livekit.RoomManager
+	Egress           livekit.EgressManager
+	Ingress          livekit.IngressManager
+	Agents           livekit.AgentDispatcher
+	Policy           policy.Store
+	ACL              acl.Store
+	Audit            audit.Store
+	Health           observability.HealthChecker
+	PresenceTracker  *presence.Tracker
+	Messages         message.MessageStore
+	OnMessageCreated func(msg message.Message)
+	WebhookDiag      func() any
+	StartedAt        time.Time
 }
 
 // ToolHandler executes a registered MCP tool.

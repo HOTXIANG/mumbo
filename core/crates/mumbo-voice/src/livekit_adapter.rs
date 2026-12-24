@@ -60,6 +60,7 @@ use tokio_stream::Stream;
 
 use crate::{
     aggregate_audio_qos_sample, channel_switch_rpc_error_code, compute_audio_qos_stats,
+    format_audio_device_error, format_audio_device_not_found_error, match_audio_device_index,
     normalize_audio_device_id, sanitize_audio_level, zeroize_bytes, zeroize_string,
     AtomicAudioMeter, AudioDeviceInfo, AudioDeviceKind, AudioDeviceList, AudioPublishParams,
     AudioQoSStats, AudioRtpStatRecord, AudioTransmitGate, ChannelSwitchAck, ChannelSwitchInbox,
@@ -446,6 +447,7 @@ struct SharedRoomState {
     transmitting: bool,
     selected_input_device_id: Option<String>,
     selected_output_device_id: Option<String>,
+    last_audio_error: Option<String>,
     input_gate: AudioTransmitGate,
     e2ee: E2eeSessionController,
     channel_switch_validator: ChannelSwitchValidator,
@@ -467,6 +469,7 @@ impl SharedRoomState {
             transmitting: false,
             selected_input_device_id: None,
             selected_output_device_id: None,
+            last_audio_error: None,
             input_gate: AudioTransmitGate::new(VadConfig::default()),
             e2ee: E2eeSessionController::new(),
             channel_switch_validator: ChannelSwitchValidator::default(),
@@ -958,6 +961,14 @@ impl LiveKitVoiceAdapter {
     /// Returns whether the local client is currently transmitting audio.
     pub fn is_transmitting(&self) -> bool {
         self.shared.lock().map(|s| s.transmitting).unwrap_or(false)
+    }
+
+    /// Returns the most recent audio backend or device diagnostic error, if any.
+    pub fn last_audio_error(&self) -> Option<String> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|s| s.last_audio_error.clone())
     }
 
     /// Returns the real-time normalized local microphone level in `[0.0, 1.0]`,
@@ -1587,9 +1598,11 @@ impl LiveKitVoiceAdapter {
                 pub_track.unmute();
             }
             if let Some(audio) = clone_platform_audio(&self.platform_audio) {
-                audio
-                    .start_recording()
-                    .map_err(|e| VoiceError::Transport(format!("start_recording failed: {e}")))?;
+                run_on_mta_audio_thread("start_recording", move || {
+                    audio
+                        .start_recording()
+                        .map_err(|e| VoiceError::Transport(format!("start_recording failed: {e}")))
+                })?;
             }
         } else {
             if let Some(pub_track) = &self.local_audio_pub {
@@ -1826,21 +1839,107 @@ async fn run_qos_stats_poll_loop(
     }
 }
 
+#[cfg(windows)]
+mod com_mta {
+    use std::ffi::c_void;
+
+    const COINIT_MULTITHREADED: u32 = 0x0;
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    /// RAII guard that initializes COM in the multi-threaded apartment (MTA) on
+    /// a dedicated worker thread and balances `CoInitializeEx` with
+    /// `CoUninitialize` on thread exit.
+    pub(super) struct ComMtaGuard {
+        should_uninitialize: bool,
+    }
+
+    impl ComMtaGuard {
+        pub(super) fn enter() -> Self {
+            // SAFETY: `pv_reserved` must be NULL and `COINIT_MULTITHREADED`
+            // initializes COM as MTA on this fresh worker thread. `hr >= 0`
+            // (`S_OK` / `S_FALSE`) requires a matching `CoUninitialize` call.
+            let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED) };
+            Self {
+                should_uninitialize: hr >= 0,
+            }
+        }
+    }
+
+    impl Drop for ComMtaGuard {
+        fn drop(&mut self) {
+            if self.should_uninitialize {
+                // SAFETY: Paired with a successful `CoInitializeEx` on this thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+}
+
+/// Runs a `PlatformAudio` / WASAPI operation on a fresh background OS thread.
+///
+/// On Windows, WinUI 3 calls FFI entrypoints from its COM STA UI thread, which
+/// collides with WebRTC's WASAPI `AudioDeviceModule` (which expects COM MTA).
+/// Spawning a clean worker thread that initializes COM as MTA (`COINIT_MULTITHREADED`)
+/// ensures `PlatformAudio::new`, device enumeration, and device switching run
+/// safely without altering the caller thread's apartment.
+fn run_on_mta_audio_thread<T, F>(op_name: &'static str, f: F) -> Result<T, VoiceError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, VoiceError> + Send + 'static,
+{
+    let handle = std::thread::Builder::new()
+        .name("mumbo-audio-mta".to_string())
+        .spawn(move || {
+            #[cfg(windows)]
+            let _com_guard = com_mta::ComMtaGuard::enter();
+            f()
+        })
+        .map_err(|e| {
+            VoiceError::Transport(format!(
+                "{op_name}: failed to spawn MTA audio worker thread: {e}"
+            ))
+        })?;
+
+    handle.join().map_err(|_| {
+        VoiceError::Transport(format!(
+            "{op_name}: MTA audio worker thread panicked unexpectedly"
+        ))
+    })?
+}
+
 fn clone_platform_audio(slot: &Arc<Mutex<Option<PlatformAudio>>>) -> Option<PlatformAudio> {
     slot.lock().ok().and_then(|guard| guard.clone())
 }
 
 fn stop_platform_audio_recording(slot: &Arc<Mutex<Option<PlatformAudio>>>) {
     if let Some(audio) = clone_platform_audio(slot) {
-        let _ = audio.stop_recording();
+        if let Err(err) = run_on_mta_audio_thread("stop_recording", move || {
+            audio
+                .stop_recording()
+                .map_err(|e| VoiceError::Transport(format!("stop_recording failed: {e}")))
+        }) {
+            eprintln!("[mumbo-voice] {err}");
+        }
     }
 }
 
 fn take_and_stop_platform_audio(slot: &Arc<Mutex<Option<PlatformAudio>>>) {
     let taken = slot.lock().ok().and_then(|mut guard| guard.take());
     if let Some(audio) = taken {
-        let _ = audio.stop_recording();
-        drop(audio);
+        if let Err(err) = run_on_mta_audio_thread("take_and_stop_platform_audio", move || {
+            let result = audio
+                .stop_recording()
+                .map_err(|e| VoiceError::Transport(format!("stop_recording failed: {e}")));
+            drop(audio);
+            result
+        }) {
+            eprintln!("[mumbo-voice] {err}");
+        }
     }
 }
 
@@ -1889,6 +1988,7 @@ fn enumerate_platform_audio_devices(
         outputs,
         selected_input_id,
         selected_output_id,
+        error: None,
     }
 }
 
@@ -1898,13 +1998,49 @@ fn apply_preferred_devices(
     preferred_output: Option<&str>,
 ) {
     if let Some(id) = preferred_input {
-        if let Some(device) = audio.recording_devices().find(|d| d.id.as_str() == id) {
-            let _ = audio.set_recording_device(&device.id);
+        let devices: Vec<_> = audio.recording_devices().collect();
+        if let Some(idx) =
+            match_audio_device_index(&devices, id, |d| d.id.as_str(), |d| d.name.as_str())
+        {
+            if let Err(err) = audio.set_recording_device(&devices[idx].id) {
+                eprintln!(
+                    "[mumbo-voice] {}",
+                    format_audio_device_error(
+                        AudioDeviceKind::Input,
+                        "preferred selection",
+                        Some(id),
+                        err,
+                    )
+                );
+            }
+        } else {
+            eprintln!(
+                "[mumbo-voice] {}",
+                format_audio_device_not_found_error(AudioDeviceKind::Input, id, devices.len())
+            );
         }
     }
     if let Some(id) = preferred_output {
-        if let Some(device) = audio.playout_devices().find(|d| d.id.as_str() == id) {
-            let _ = audio.set_playout_device(&device.id);
+        let devices: Vec<_> = audio.playout_devices().collect();
+        if let Some(idx) =
+            match_audio_device_index(&devices, id, |d| d.id.as_str(), |d| d.name.as_str())
+        {
+            if let Err(err) = audio.set_playout_device(&devices[idx].id) {
+                eprintln!(
+                    "[mumbo-voice] {}",
+                    format_audio_device_error(
+                        AudioDeviceKind::Output,
+                        "preferred selection",
+                        Some(id),
+                        err,
+                    )
+                );
+            }
+        } else {
+            eprintln!(
+                "[mumbo-voice] {}",
+                format_audio_device_not_found_error(AudioDeviceKind::Output, id, devices.len())
+            );
         }
     }
 }
@@ -1923,17 +2059,23 @@ fn get_or_init_platform_audio(
         return Ok(existing);
     }
 
-    let created = PlatformAudio::new()
-        .map_err(|e| VoiceError::Transport(format!("PlatformAudio::new failed: {e}")))?;
-    if let Some(opts) = options {
-        let _ = created.configure_audio_processing(AudioProcessingOptions {
-            echo_cancellation: opts.echo_cancellation,
-            noise_suppression: opts.noise_suppression,
-            auto_gain_control: opts.auto_gain_control,
-            prefer_hardware_processing: false,
-        });
-    }
-    apply_preferred_devices(&created, preferred_input, preferred_output);
+    let owned_options = options.cloned();
+    let owned_input = preferred_input.map(ToOwned::to_owned);
+    let owned_output = preferred_output.map(ToOwned::to_owned);
+    let created = run_on_mta_audio_thread("PlatformAudio::new", move || {
+        let created = PlatformAudio::new()
+            .map_err(|e| VoiceError::Transport(format!("PlatformAudio::new failed: {e}")))?;
+        if let Some(opts) = owned_options.as_ref() {
+            let _ = created.configure_audio_processing(AudioProcessingOptions {
+                echo_cancellation: opts.echo_cancellation,
+                noise_suppression: opts.noise_suppression,
+                auto_gain_control: opts.auto_gain_control,
+                prefer_hardware_processing: false,
+            });
+        }
+        apply_preferred_devices(&created, owned_input.as_deref(), owned_output.as_deref());
+        Ok(created)
+    })?;
 
     let stored = match slot.lock() {
         Ok(mut guard) => {
@@ -1952,7 +2094,10 @@ fn get_or_init_platform_audio(
     match stored {
         Some(audio) => Ok(audio),
         None => {
-            drop(created);
+            let _ = run_on_mta_audio_thread("drop_platform_audio", move || {
+                drop(created);
+                Ok(())
+            });
             Err(VoiceError::NotConnected)
         }
     }
@@ -1985,7 +2130,7 @@ fn subscribe_livekit_audio_track(
             )
         })
         .unwrap_or_else(|| (None, Instant::now(), None, None));
-    if let Err(_err) = get_or_init_platform_audio(
+    if let Err(err) = get_or_init_platform_audio(
         platform_audio,
         session_active,
         options.as_ref(),
@@ -1994,6 +2139,9 @@ fn subscribe_livekit_audio_track(
     ) {
         // Headless environments without audio hardware still keep track
         // subscription lifecycle and deafen gating intact.
+        eprintln!(
+            "[mumbo-voice] lazy PlatformAudio initialization on remote track subscribe failed: {err}"
+        );
     }
 
     let track_for_stream = audio_track.clone();
@@ -2395,113 +2543,245 @@ impl VoiceTransport for LiveKitVoiceAdapter {
             })
             .unwrap_or((None, None));
 
-        if let Some(audio) = clone_platform_audio(&self.platform_audio) {
-            return enumerate_platform_audio_devices(&audio, selected_input, selected_output);
-        }
+        let active_audio = clone_platform_audio(&self.platform_audio);
+        let selected_input_fallback = selected_input.clone();
+        let selected_output_fallback = selected_output.clone();
 
-        // Acquire a temporary PlatformAudio handle for pre-call enumeration and
-        // drop it immediately so the cold-start invariant remains intact.
-        match PlatformAudio::new() {
-            Ok(temp_audio) => {
-                enumerate_platform_audio_devices(&temp_audio, selected_input, selected_output)
+        // Always run PlatformAudio creation and WASAPI enumeration on a clean
+        // MTA worker thread; when idle/disconnected, drop the temporary handle
+        // before returning so the cold-start invariant remains intact.
+        let result = run_on_mta_audio_thread("list_audio_devices", move || {
+            if let Some(audio) = active_audio {
+                return Ok(enumerate_platform_audio_devices(
+                    &audio,
+                    selected_input,
+                    selected_output,
+                ));
             }
-            Err(_) => AudioDeviceList {
-                inputs: Vec::new(),
-                outputs: Vec::new(),
-                selected_input_id: selected_input,
-                selected_output_id: selected_output,
-            },
+            let temp_audio = PlatformAudio::new().map_err(|e| {
+                VoiceError::Transport(format!(
+                    "PlatformAudio::new failed during audio device enumeration: {e}"
+                ))
+            })?;
+            let list =
+                enumerate_platform_audio_devices(&temp_audio, selected_input, selected_output);
+            drop(temp_audio);
+            Ok(list)
+        });
+
+        match result {
+            Ok(list) => {
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared.last_audio_error = None;
+                }
+                list
+            }
+            Err(err) => {
+                let diagnostic = err.to_string();
+                eprintln!("[mumbo-voice] list_audio_devices failed: {diagnostic}");
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared.last_audio_error = Some(diagnostic.clone());
+                }
+                AudioDeviceList {
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    selected_input_id: selected_input_fallback,
+                    selected_output_id: selected_output_fallback,
+                    error: Some(diagnostic),
+                }
+            }
         }
     }
 
     fn set_input_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
         let normalized = normalize_audio_device_id(device_id);
         let active_audio = clone_platform_audio(&self.platform_audio);
-        let temp_audio = if active_audio.is_none() && normalized.is_some() {
-            Some(PlatformAudio::new().map_err(|e| {
-                VoiceError::Transport(format!("input device unavailable (no audio backend): {e}"))
-            })?)
-        } else {
-            None
-        };
-        let audio_ref = active_audio.as_ref().or(temp_audio.as_ref());
+        let is_transmitting = self.shared.lock().map(|s| s.transmitting).unwrap_or(false);
 
-        match normalized.as_deref() {
-            Some(id) => {
-                let audio = audio_ref.ok_or_else(|| {
-                    VoiceError::Transport(format!("input device not found: {id}"))
+        let result = run_on_mta_audio_thread("set_input_device", move || match normalized {
+            Some(requested_id) => {
+                let has_active_audio = active_audio.is_some();
+                let audio = match active_audio {
+                    Some(audio) => audio,
+                    None => PlatformAudio::new().map_err(|e| {
+                        format_audio_device_error(
+                            AudioDeviceKind::Input,
+                            "backend initialization",
+                            Some(&requested_id),
+                            e,
+                        )
+                    })?,
+                };
+                let devices: Vec<_> = audio.recording_devices().collect();
+                let idx = match_audio_device_index(
+                    &devices,
+                    &requested_id,
+                    |d| d.id.as_str(),
+                    |d| d.name.as_str(),
+                )
+                .ok_or_else(|| {
+                    format_audio_device_not_found_error(
+                        AudioDeviceKind::Input,
+                        &requested_id,
+                        devices.len(),
+                    )
                 })?;
-                let device = audio
-                    .recording_devices()
-                    .find(|d| d.id.as_str() == id)
-                    .ok_or_else(|| {
-                        VoiceError::Transport(format!("input device not found: {id}"))
-                    })?;
-                if active_audio.is_some() {
-                    audio.switch_recording_device(&device.id).map_err(|e| {
-                        VoiceError::Transport(format!("switch_recording_device failed: {e}"))
-                    })?;
-                }
-            }
-            None => {
-                if let Some(audio) = active_audio.as_ref() {
-                    if let Some(default_dev) = audio.recording_devices().next() {
-                        let _ = audio.switch_recording_device(&default_dev.id);
+                let matched = &devices[idx];
+                let canonical_id = matched.id.as_str().to_string();
+                if has_active_audio {
+                    // Only call `switch_recording_device` while actively
+                    // transmitting so muted/idle state never restarts capture.
+                    if is_transmitting {
+                        audio.switch_recording_device(&matched.id).map_err(|e| {
+                            format_audio_device_error(
+                                AudioDeviceKind::Input,
+                                "live switch",
+                                Some(&canonical_id),
+                                e,
+                            )
+                        })?;
+                    } else {
+                        audio.set_recording_device(&matched.id).map_err(|e| {
+                            format_audio_device_error(
+                                AudioDeviceKind::Input,
+                                "selection",
+                                Some(&canonical_id),
+                                e,
+                            )
+                        })?;
                     }
                 }
+                Ok(Some(canonical_id))
+            }
+            None => {
+                if let Some(audio) = active_audio {
+                    if let Some(default_dev) = audio.recording_devices().next() {
+                        if is_transmitting {
+                            audio
+                                .switch_recording_device(&default_dev.id)
+                                .map_err(|e| {
+                                    format_audio_device_error(
+                                        AudioDeviceKind::Input,
+                                        "reset to default",
+                                        None,
+                                        e,
+                                    )
+                                })?;
+                        } else {
+                            audio.set_recording_device(&default_dev.id).map_err(|e| {
+                                format_audio_device_error(
+                                    AudioDeviceKind::Input,
+                                    "reset to default",
+                                    None,
+                                    e,
+                                )
+                            })?;
+                        }
+                    }
+                }
+                Ok(None)
+            }
+        });
+
+        match result {
+            Ok(selected_id) => {
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared.selected_input_device_id = selected_id;
+                    shared.last_audio_error = None;
+                }
+                Ok(())
+            }
+            Err(err) => {
+                eprintln!("[mumbo-voice] {err}");
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared.last_audio_error = Some(err.to_string());
+                }
+                Err(err)
             }
         }
-
-        if let Ok(mut shared) = self.shared.lock() {
-            shared.selected_input_device_id = normalized;
-        }
-        Ok(())
     }
 
     fn set_output_device(&mut self, device_id: Option<&str>) -> Result<(), VoiceError> {
         let normalized = normalize_audio_device_id(device_id);
         let active_audio = clone_platform_audio(&self.platform_audio);
-        let temp_audio = if active_audio.is_none() && normalized.is_some() {
-            Some(PlatformAudio::new().map_err(|e| {
-                VoiceError::Transport(format!("output device unavailable (no audio backend): {e}"))
-            })?)
-        } else {
-            None
-        };
-        let audio_ref = active_audio.as_ref().or(temp_audio.as_ref());
 
-        match normalized.as_deref() {
-            Some(id) => {
-                let audio = audio_ref.ok_or_else(|| {
-                    VoiceError::Transport(format!("output device not found: {id}"))
-                })?;
+        let result = run_on_mta_audio_thread("set_output_device", move || match normalized {
+            Some(requested_id) => {
+                let has_active_audio = active_audio.is_some();
+                let audio = match active_audio {
+                    Some(audio) => audio,
+                    None => PlatformAudio::new().map_err(|e| {
+                        format_audio_device_error(
+                            AudioDeviceKind::Output,
+                            "backend initialization",
+                            Some(&requested_id),
+                            e,
+                        )
+                    })?,
+                };
                 // `livekit::PlatformAudio::switch_playout_device` does not check
                 // existence on desktop, so verify explicitly before switching.
-                let device = audio
-                    .playout_devices()
-                    .find(|d| d.id.as_str() == id)
-                    .ok_or_else(|| {
-                        VoiceError::Transport(format!("output device not found: {id}"))
-                    })?;
-                if active_audio.is_some() {
-                    audio.switch_playout_device(&device.id).map_err(|e| {
-                        VoiceError::Transport(format!("switch_playout_device failed: {e}"))
+                let devices: Vec<_> = audio.playout_devices().collect();
+                let idx = match_audio_device_index(
+                    &devices,
+                    &requested_id,
+                    |d| d.id.as_str(),
+                    |d| d.name.as_str(),
+                )
+                .ok_or_else(|| {
+                    format_audio_device_not_found_error(
+                        AudioDeviceKind::Output,
+                        &requested_id,
+                        devices.len(),
+                    )
+                })?;
+                let matched = &devices[idx];
+                let canonical_id = matched.id.as_str().to_string();
+                if has_active_audio {
+                    audio.switch_playout_device(&matched.id).map_err(|e| {
+                        format_audio_device_error(
+                            AudioDeviceKind::Output,
+                            "live switch",
+                            Some(&canonical_id),
+                            e,
+                        )
                     })?;
                 }
+                Ok(Some(canonical_id))
             }
             None => {
-                if let Some(audio) = active_audio.as_ref() {
+                if let Some(audio) = active_audio {
                     if let Some(default_dev) = audio.playout_devices().next() {
-                        let _ = audio.switch_playout_device(&default_dev.id);
+                        audio.switch_playout_device(&default_dev.id).map_err(|e| {
+                            format_audio_device_error(
+                                AudioDeviceKind::Output,
+                                "reset to default",
+                                None,
+                                e,
+                            )
+                        })?;
                     }
                 }
+                Ok(None)
+            }
+        });
+
+        match result {
+            Ok(selected_id) => {
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared.selected_output_device_id = selected_id;
+                    shared.last_audio_error = None;
+                }
+                Ok(())
+            }
+            Err(err) => {
+                eprintln!("[mumbo-voice] {err}");
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared.last_audio_error = Some(err.to_string());
+                }
+                Err(err)
             }
         }
-
-        if let Ok(mut shared) = self.shared.lock() {
-            shared.selected_output_device_id = normalized;
-        }
-        Ok(())
     }
 }
 

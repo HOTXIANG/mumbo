@@ -8,7 +8,7 @@ Canonical specification: [`../protocol/mcp.yaml`](../protocol/mcp.yaml) · Archi
 
 | Surface | Tools | Resources | Prompts | Feature Gate |
 | --- | --- | --- | --- | --- |
-| Control plane (`mumbo-server`) | **44** (11 core + 31 admin + 2 debug) | **9** (5 base + 4 admin) | **5** | `MUMBO_MCP_ADMIN_TOOLS` (default `false`, fail-closed), `MUMBO_MCP_DEBUG_TOOLS` (default `true` in dev; set `false` in production) |
+| Control plane (`mumbo-server`) | **48** (13 core + 33 admin + 2 debug) | **9** (5 base + 4 admin) | **5** | `MUMBO_MCP_ADMIN_TOOLS` (default `false`, fail-closed), `MUMBO_MCP_DEBUG_TOOLS` (default `true` in dev; set `false` in production) |
 | Client debug bridge (`core`, `apple`, `web`, `linux`, `windows`, `android`) | **19** canonical (+4 optional connected / Apple DAW rack tools) | **7** | **2** | Debug builds only, loopback-only (`127.0.0.1` / `localhost` / `::1`) |
 
 ---

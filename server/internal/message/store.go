@@ -1,0 +1,971 @@
+package message
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	// MaxBodyBytes is the maximum permitted UTF-8 byte length of a message body.
+	MaxBodyBytes = 4096
+	// DefaultListLimit is the default page size for message history queries.
+	DefaultListLimit = 50
+	// MaxListLimit is the maximum page size for message history queries.
+	MaxListLimit = 100
+	// MaxIdentityLength is the maximum rune length of sender/recipient identities.
+	MaxIdentityLength = 128
+	// MaxDisplayNameLength is the maximum rune length of sender display names.
+	MaxDisplayNameLength = 128
+	// MaxReplyToIDLength is the maximum rune length of reply_to_id.
+	MaxReplyToIDLength = 128
+	// MaxTreeBroadcastChannels bounds tree broadcast fan-out to prevent amplification attacks.
+	MaxTreeBroadcastChannels = 64
+
+	snapshotSchemaVersion = 1
+)
+
+// Scope identifies the delivery and visibility scope of a message.
+type Scope string
+
+const (
+	// ScopeChannel is a public message posted to a single channel.
+	ScopeChannel Scope = "channel"
+	// ScopeDirect is a private message visible strictly to sender and recipient.
+	ScopeDirect Scope = "direct"
+	// ScopeTree is a message broadcast to a root channel and its descendants.
+	ScopeTree Scope = "tree"
+)
+
+// Valid reports whether s is a supported message scope.
+func (s Scope) Valid() bool {
+	return s == ScopeChannel || s == ScopeDirect || s == ScopeTree
+}
+
+// Format identifies the safe text rendering format of a message body.
+type Format string
+
+const (
+	// FormatPlain renders the message as plain text (with optional client link detection).
+	FormatPlain Format = "plain"
+	// FormatMarkdown renders the message as sanitized markdown without raw HTML.
+	FormatMarkdown Format = "markdown"
+)
+
+// Valid reports whether f is a supported message format.
+func (f Format) Valid() bool {
+	return f == FormatPlain || f == FormatMarkdown
+}
+
+var (
+	// ErrInvalidInput indicates malformed or disallowed message fields.
+	ErrInvalidInput = errors.New("invalid message input")
+	// ErrBodyTooLarge indicates the message body exceeds MaxBodyBytes.
+	ErrBodyTooLarge = errors.New("message body exceeds maximum length")
+	// ErrInvalidCursor indicates an unknown or malformed pagination cursor.
+	ErrInvalidCursor = errors.New("invalid pagination cursor")
+	// ErrNotFound indicates the requested message or read cursor target was not found.
+	ErrNotFound = errors.New("message not found")
+	// ErrIdempotencyConflict indicates client_msg_id was reused with a different sender, scope, or target.
+	ErrIdempotencyConflict = errors.New("client_msg_id already used for a different message")
+)
+
+var (
+	uuidPattern          = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	rawHTMLTagPattern    = regexp.MustCompile(`(?i)</?[a-z][a-z0-9-]*(?:\s[^>]*)?/?>|<!--|<!doctype\b`)
+	dangerousSchemeRegex = regexp.MustCompile(`(?i)\b(?:javascript|vbscript)\s*:|\bdata\s*:\s*text/html\b`)
+)
+
+// Message represents a persisted control-plane text message.
+type Message struct {
+	ID                string    `json:"id"`
+	Seq               uint64    `json:"seq"`
+	ClientMsgID       string    `json:"client_msg_id"`
+	Scope             Scope     `json:"scope"`
+	ChannelID         string    `json:"channel_id,omitempty"`
+	SenderIdentity    string    `json:"sender_identity"`
+	SenderDisplayName string    `json:"sender_display_name,omitempty"`
+	RecipientIdentity string    `json:"recipient_identity,omitempty"`
+	Body              string    `json:"body"`
+	Format            Format    `json:"format"`
+	ReplyToID         string    `json:"reply_to_id,omitempty"`
+	TreeRootID        string    `json:"tree_root_id,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
+}
+
+// CreateInput describes parameters for creating a channel or direct message.
+type CreateInput struct {
+	ClientMsgID       string
+	Scope             Scope
+	ChannelID         string
+	SenderIdentity    string
+	SenderDisplayName string
+	RecipientIdentity string
+	Body              string
+	Format            Format
+	ReplyToID         string
+	TreeRootID        string
+}
+
+// TreeBroadcastInput describes parameters for broadcasting a message to a channel
+// and all of its descendants.
+type TreeBroadcastInput struct {
+	ClientMsgID       string
+	RootChannelID     string
+	TargetChannelIDs  []string
+	SenderIdentity    string
+	SenderDisplayName string
+	Body              string
+	Format            Format
+	ReplyToID         string
+}
+
+// ListOptions configures cursor-based message history pagination.
+// Results are returned newest-first (descending Seq).
+type ListOptions struct {
+	Before string
+	Limit  int
+}
+
+// ListResult holds a page of message history and pagination metadata.
+type ListResult struct {
+	Messages   []Message `json:"messages"`
+	NextCursor string    `json:"next_cursor,omitempty"`
+	HasMore    bool      `json:"has_more"`
+}
+
+// ReadCursor tracks the last read message for (identity, channel_id) and its unread count.
+type ReadCursor struct {
+	Identity          string    `json:"identity"`
+	ChannelID         string    `json:"channel_id"`
+	LastReadMessageID string    `json:"last_read_message_id"`
+	UnreadCount       int       `json:"unread_count"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+// MessageStore defines the pluggable persistence contract for control-plane messaging.
+// Alternative backends (e.g., SQLite or PostgreSQL) can implement this interface
+// without changing HTTP handlers or MCP tooling.
+type MessageStore interface {
+	// Create persists a single channel or direct message idempotently by client_msg_id.
+	// Returns deduplicated=true when an identical prior submission is matched.
+	Create(in CreateInput) (msg Message, deduplicated bool, err error)
+
+	// CreateTreeBroadcast atomically persists a broadcast across TargetChannelIDs,
+	// idempotently keyed by (sender_identity, root_channel_id, client_msg_id).
+	CreateTreeBroadcast(in TreeBroadcastInput) (msgs []Message, deduplicated bool, err error)
+
+	// ListChannelMessages returns newest-first paginated history for channelID
+	// (including both ScopeChannel and ScopeTree messages targeting channelID).
+	ListChannelMessages(channelID string, opts ListOptions) (ListResult, error)
+
+	// ListDirectMessages returns newest-first paginated history for the symmetric
+	// conversation between identityA and identityB.
+	ListDirectMessages(identityA, identityB string, opts ListOptions) (ListResult, error)
+
+	// SetReadCursor persists (identity, channelID) -> lastReadMessageID and returns
+	// the updated cursor with recomputed UnreadCount.
+	SetReadCursor(identity, channelID, lastReadMessageID string) (ReadCursor, error)
+
+	// GetReadCursor returns the persisted cursor (or empty LastReadMessageID when unset)
+	// along with the current UnreadCount for (identity, channelID).
+	GetReadCursor(identity, channelID string) (ReadCursor, error)
+}
+
+// ValidateClientMsgID validates that id is a UUID and returns its lowercase canonical form.
+func ValidateClientMsgID(id string) (string, error) {
+	trimmed := strings.TrimSpace(id)
+	if !uuidPattern.MatchString(trimmed) {
+		return "", fmt.Errorf("%w: client_msg_id must be a valid UUID", ErrInvalidInput)
+	}
+	return strings.ToLower(trimmed), nil
+}
+
+// NormalizeFormat validates format (defaulting empty to FormatPlain).
+func NormalizeFormat(raw Format) (Format, error) {
+	cleaned := Format(strings.ToLower(strings.TrimSpace(string(raw))))
+	if cleaned == "" {
+		return FormatPlain, nil
+	}
+	if !cleaned.Valid() {
+		return "", fmt.Errorf("%w: format must be %q or %q", ErrInvalidInput, FormatPlain, FormatMarkdown)
+	}
+	return cleaned, nil
+}
+
+// SanitizeAndValidateBody strips NUL and non-whitespace control characters,
+// enforces valid UTF-8 and MaxBodyBytes, rejects empty bodies, and rejects raw
+// HTML tags or dangerous script URI schemes.
+func SanitizeAndValidateBody(raw string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", fmt.Errorf("%w: body must be valid UTF-8", ErrInvalidInput)
+	}
+	if len(raw) > MaxBodyBytes {
+		return "", fmt.Errorf("%w: limit is %d bytes", ErrBodyTooLarge, MaxBodyBytes)
+	}
+
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if r == 0 || r == '\r' {
+			continue
+		}
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if cleaned == "" {
+		return "", fmt.Errorf("%w: body must not be empty", ErrInvalidInput)
+	}
+	if len(cleaned) > MaxBodyBytes {
+		return "", fmt.Errorf("%w: limit is %d bytes", ErrBodyTooLarge, MaxBodyBytes)
+	}
+	if rawHTMLTagPattern.MatchString(cleaned) {
+		return "", fmt.Errorf("%w: raw HTML is not permitted in message body", ErrInvalidInput)
+	}
+	if dangerousSchemeRegex.MatchString(cleaned) {
+		return "", fmt.Errorf("%w: unsafe URI scheme is not permitted in message body", ErrInvalidInput)
+	}
+	return cleaned, nil
+}
+
+func validateIdentityField(name, raw string, required bool) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		if required {
+			return "", fmt.Errorf("%w: %s is required", ErrInvalidInput, name)
+		}
+		return "", nil
+	}
+	if !utf8.ValidString(trimmed) || containsControl(trimmed) {
+		return "", fmt.Errorf("%w: %s contains invalid control characters", ErrInvalidInput, name)
+	}
+	if utf8.RuneCountInString(trimmed) > MaxIdentityLength {
+		return "", fmt.Errorf("%w: %s exceeds maximum length of %d", ErrInvalidInput, name, MaxIdentityLength)
+	}
+	return trimmed, nil
+}
+
+func sanitizeDisplayName(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if !utf8.ValidString(raw) {
+		return "", fmt.Errorf("%w: sender_display_name must be valid UTF-8", ErrInvalidInput)
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if utf8.RuneCountInString(cleaned) > MaxDisplayNameLength {
+		return "", fmt.Errorf("%w: sender_display_name exceeds maximum length of %d", ErrInvalidInput, MaxDisplayNameLength)
+	}
+	return cleaned, nil
+}
+
+func validateOptionalID(name, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if !utf8.ValidString(trimmed) || containsControl(trimmed) {
+		return "", fmt.Errorf("%w: %s contains invalid characters", ErrInvalidInput, name)
+	}
+	if utf8.RuneCountInString(trimmed) > MaxReplyToIDLength {
+		return "", fmt.Errorf("%w: %s exceeds maximum length of %d", ErrInvalidInput, name, MaxReplyToIDLength)
+	}
+	return trimmed, nil
+}
+
+func containsControl(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func directConversationKey(a, b string) string {
+	if a > b {
+		a, b = b, a
+	}
+	return a + "\x00" + b
+}
+
+func readCursorKey(identity, channelID string) string {
+	return identity + "\x00" + channelID
+}
+
+func makeMessageID(seq uint64) string {
+	var buf [4]byte
+	_, _ = rand.Read(buf[:])
+	return fmt.Sprintf("msg-%012d-%s", seq, hex.EncodeToString(buf[:]))
+}
+
+func normalizeListLimit(limit int) (int, error) {
+	if limit == 0 {
+		return DefaultListLimit, nil
+	}
+	if limit < 0 || limit > MaxListLimit {
+		return 0, fmt.Errorf("%w: limit must be between 1 and %d", ErrInvalidInput, MaxListLimit)
+	}
+	return limit, nil
+}
+
+type persistedReadCursor struct {
+	Identity          string    `json:"identity"`
+	ChannelID         string    `json:"channel_id"`
+	LastReadMessageID string    `json:"last_read_message_id"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+type snapshot struct {
+	SchemaVersion int                   `json:"schema_version"`
+	NextSeq       uint64                `json:"next_seq"`
+	Messages      []Message             `json:"messages"`
+	ReadCursors   []persistedReadCursor `json:"read_cursors,omitempty"`
+}
+
+type treeDedupKey struct {
+	senderIdentity string
+	rootChannelID  string
+	clientMsgID    string
+}
+
+// MemoryStore is a thread-safe in-memory MessageStore implementation.
+// When filePath is non-empty (via NewJSONFileStore), every mutation persists
+// atomically using 0600 temp file -> Sync -> Close -> Rename.
+type MemoryStore struct {
+	mu          sync.RWMutex
+	filePath    string
+	now         func() time.Time
+	nextSeq     uint64
+	messages    []Message
+	byID        map[string]Message
+	byClientID  map[string]Message
+	byTreeDedup map[treeDedupKey][]string
+	readCursors map[string]persistedReadCursor
+}
+
+// NewMemoryStore creates an empty in-memory MessageStore.
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		now:         func() time.Time { return time.Now().UTC() },
+		nextSeq:     1,
+		byID:        make(map[string]Message),
+		byClientID:  make(map[string]Message),
+		byTreeDedup: make(map[treeDedupKey][]string),
+		readCursors: make(map[string]persistedReadCursor),
+	}
+}
+
+// NewJSONFileStore creates a MessageStore backed by an atomic 0600 JSON file.
+// If path does not yet exist, it initializes empty and creates the file on first write.
+func NewJSONFileStore(path string) (*MemoryStore, error) {
+	cleaned := strings.TrimSpace(path)
+	if cleaned == "" {
+		return nil, errors.New("message store file path must not be empty")
+	}
+	s := NewMemoryStore()
+	s.filePath = cleaned
+	if err := s.loadLocked(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// FilePath returns the configured JSON persistence path (empty for pure memory).
+func (s *MemoryStore) FilePath() string {
+	return s.filePath
+}
+
+func (s *MemoryStore) loadLocked() error {
+	data, err := os.ReadFile(s.filePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read messages file %q: %w", s.filePath, err)
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return nil
+	}
+	var snap snapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return fmt.Errorf("decode messages file %q: %w", s.filePath, err)
+	}
+	if snap.SchemaVersion != 0 && snap.SchemaVersion != snapshotSchemaVersion {
+		return fmt.Errorf("unsupported messages snapshot schema_version %d", snap.SchemaVersion)
+	}
+
+	sort.Slice(snap.Messages, func(i, j int) bool {
+		return snap.Messages[i].Seq < snap.Messages[j].Seq
+	})
+
+	maxSeq := uint64(0)
+	s.messages = make([]Message, 0, len(snap.Messages))
+	for _, m := range snap.Messages {
+		if m.Seq > maxSeq {
+			maxSeq = m.Seq
+		}
+		s.messages = append(s.messages, m)
+		s.byID[m.ID] = m
+		if m.Scope == ScopeTree && m.TreeRootID != "" {
+			tk := treeDedupKey{
+				senderIdentity: m.SenderIdentity,
+				rootChannelID:  m.TreeRootID,
+				clientMsgID:    m.ClientMsgID,
+			}
+			s.byTreeDedup[tk] = append(s.byTreeDedup[tk], m.ID)
+		} else {
+			s.byClientID[m.ClientMsgID] = m
+		}
+	}
+	if snap.NextSeq > maxSeq {
+		s.nextSeq = snap.NextSeq
+	} else {
+		s.nextSeq = maxSeq + 1
+	}
+	if s.nextSeq == 0 {
+		s.nextSeq = 1
+	}
+	for _, rc := range snap.ReadCursors {
+		if rc.Identity == "" || rc.ChannelID == "" {
+			continue
+		}
+		s.readCursors[readCursorKey(rc.Identity, rc.ChannelID)] = rc
+	}
+	return nil
+}
+
+func (s *MemoryStore) persistLocked() error {
+	if s.filePath == "" {
+		return nil
+	}
+	cursors := make([]persistedReadCursor, 0, len(s.readCursors))
+	for _, rc := range s.readCursors {
+		cursors = append(cursors, rc)
+	}
+	sort.Slice(cursors, func(i, j int) bool {
+		if cursors[i].Identity != cursors[j].Identity {
+			return cursors[i].Identity < cursors[j].Identity
+		}
+		return cursors[i].ChannelID < cursors[j].ChannelID
+	})
+
+	snap := snapshot{
+		SchemaVersion: snapshotSchemaVersion,
+		NextSeq:       s.nextSeq,
+		Messages:      s.messages,
+		ReadCursors:   cursors,
+	}
+	if snap.Messages == nil {
+		snap.Messages = []Message{}
+	}
+	payload, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode messages snapshot: %w", err)
+	}
+	payload = append(payload, '\n')
+
+	dir := filepath.Dir(s.filePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create messages directory %q: %w", dir, err)
+	}
+
+	tmp, err := os.CreateTemp(dir, ".messages-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp messages file: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp messages file: %w", err)
+	}
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp messages file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp messages file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp messages file: %w", err)
+	}
+	if err := os.Rename(tmpName, s.filePath); err != nil {
+		return fmt.Errorf("rename temp messages file to %q: %w", s.filePath, err)
+	}
+	cleanup = false
+	return nil
+}
+
+// Create persists a single channel or direct message idempotently by client_msg_id.
+func (s *MemoryStore) Create(in CreateInput) (Message, bool, error) {
+	clientMsgID, err := ValidateClientMsgID(in.ClientMsgID)
+	if err != nil {
+		return Message{}, false, err
+	}
+	if in.Scope != ScopeChannel && in.Scope != ScopeDirect {
+		return Message{}, false, fmt.Errorf("%w: scope must be %q or %q", ErrInvalidInput, ScopeChannel, ScopeDirect)
+	}
+	senderID, err := validateIdentityField("sender_identity", in.SenderIdentity, true)
+	if err != nil {
+		return Message{}, false, err
+	}
+	displayName, err := sanitizeDisplayName(in.SenderDisplayName)
+	if err != nil {
+		return Message{}, false, err
+	}
+	format, err := NormalizeFormat(in.Format)
+	if err != nil {
+		return Message{}, false, err
+	}
+	body, err := SanitizeAndValidateBody(in.Body)
+	if err != nil {
+		return Message{}, false, err
+	}
+	replyToID, err := validateOptionalID("reply_to_id", in.ReplyToID)
+	if err != nil {
+		return Message{}, false, err
+	}
+
+	var channelID, recipientID string
+	if in.Scope == ScopeChannel {
+		channelID, err = validateIdentityField("channel_id", in.ChannelID, true)
+		if err != nil {
+			return Message{}, false, err
+		}
+		if strings.TrimSpace(in.RecipientIdentity) != "" {
+			return Message{}, false, fmt.Errorf("%w: recipient_identity must be empty for channel messages", ErrInvalidInput)
+		}
+	} else {
+		recipientID, err = validateIdentityField("recipient_identity", in.RecipientIdentity, true)
+		if err != nil {
+			return Message{}, false, err
+		}
+		if strings.TrimSpace(in.ChannelID) != "" {
+			return Message{}, false, fmt.Errorf("%w: channel_id must be empty for direct messages", ErrInvalidInput)
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if existing, ok := s.byClientID[clientMsgID]; ok {
+		if existing.Scope != in.Scope ||
+			existing.SenderIdentity != senderID ||
+			existing.ChannelID != channelID ||
+			existing.RecipientIdentity != recipientID {
+			return Message{}, false, ErrIdempotencyConflict
+		}
+		return existing, true, nil
+	}
+
+	seq := s.nextSeq
+	msg := Message{
+		ID:                makeMessageID(seq),
+		Seq:               seq,
+		ClientMsgID:       clientMsgID,
+		Scope:             in.Scope,
+		ChannelID:         channelID,
+		SenderIdentity:    senderID,
+		SenderDisplayName: displayName,
+		RecipientIdentity: recipientID,
+		Body:              body,
+		Format:            format,
+		ReplyToID:         replyToID,
+		CreatedAt:         s.now(),
+	}
+
+	prevNext := s.nextSeq
+	s.nextSeq++
+	s.messages = append(s.messages, msg)
+	s.byID[msg.ID] = msg
+	s.byClientID[clientMsgID] = msg
+
+	if err := s.persistLocked(); err != nil {
+		// Roll back in-memory state so memory and disk never diverge.
+		s.messages = s.messages[:len(s.messages)-1]
+		delete(s.byID, msg.ID)
+		delete(s.byClientID, clientMsgID)
+		s.nextSeq = prevNext
+		return Message{}, false, err
+	}
+	return msg, false, nil
+}
+
+// CreateTreeBroadcast atomically persists a tree broadcast across TargetChannelIDs.
+func (s *MemoryStore) CreateTreeBroadcast(in TreeBroadcastInput) ([]Message, bool, error) {
+	clientMsgID, err := ValidateClientMsgID(in.ClientMsgID)
+	if err != nil {
+		return nil, false, err
+	}
+	rootID, err := validateIdentityField("root_channel_id", in.RootChannelID, true)
+	if err != nil {
+		return nil, false, err
+	}
+	senderID, err := validateIdentityField("sender_identity", in.SenderIdentity, true)
+	if err != nil {
+		return nil, false, err
+	}
+	displayName, err := sanitizeDisplayName(in.SenderDisplayName)
+	if err != nil {
+		return nil, false, err
+	}
+	format, err := NormalizeFormat(in.Format)
+	if err != nil {
+		return nil, false, err
+	}
+	body, err := SanitizeAndValidateBody(in.Body)
+	if err != nil {
+		return nil, false, err
+	}
+	replyToID, err := validateOptionalID("reply_to_id", in.ReplyToID)
+	if err != nil {
+		return nil, false, err
+	}
+
+	if len(in.TargetChannelIDs) == 0 {
+		return nil, false, fmt.Errorf("%w: at least one target channel is required", ErrInvalidInput)
+	}
+	seenTargets := make(map[string]struct{}, len(in.TargetChannelIDs))
+	targets := make([]string, 0, len(in.TargetChannelIDs))
+	for _, raw := range in.TargetChannelIDs {
+		tid, err := validateIdentityField("target_channel_id", raw, true)
+		if err != nil {
+			return nil, false, err
+		}
+		if _, dup := seenTargets[tid]; dup {
+			continue
+		}
+		seenTargets[tid] = struct{}{}
+		targets = append(targets, tid)
+	}
+	if len(targets) > MaxTreeBroadcastChannels {
+		return nil, false, fmt.Errorf("%w: tree broadcast target count %d exceeds limit %d", ErrBodyTooLarge, len(targets), MaxTreeBroadcastChannels)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tk := treeDedupKey{
+		senderIdentity: senderID,
+		rootChannelID:  rootID,
+		clientMsgID:    clientMsgID,
+	}
+	if existingIDs, ok := s.byTreeDedup[tk]; ok && len(existingIDs) > 0 {
+		out := make([]Message, 0, len(existingIDs))
+		for _, id := range existingIDs {
+			if m, found := s.byID[id]; found {
+				out = append(out, m)
+			}
+		}
+		return out, true, nil
+	}
+
+	if _, conflict := s.byClientID[clientMsgID]; conflict {
+		return nil, false, ErrIdempotencyConflict
+	}
+
+	prevNext := s.nextSeq
+	prevLen := len(s.messages)
+	now := s.now()
+	created := make([]Message, 0, len(targets))
+	ids := make([]string, 0, len(targets))
+
+	for _, tid := range targets {
+		seq := s.nextSeq
+		s.nextSeq++
+		msg := Message{
+			ID:                makeMessageID(seq),
+			Seq:               seq,
+			ClientMsgID:       clientMsgID,
+			Scope:             ScopeTree,
+			ChannelID:         tid,
+			SenderIdentity:    senderID,
+			SenderDisplayName: displayName,
+			Body:              body,
+			Format:            format,
+			ReplyToID:         replyToID,
+			TreeRootID:        rootID,
+			CreatedAt:         now,
+		}
+		s.messages = append(s.messages, msg)
+		s.byID[msg.ID] = msg
+		created = append(created, msg)
+		ids = append(ids, msg.ID)
+	}
+	s.byTreeDedup[tk] = ids
+
+	if err := s.persistLocked(); err != nil {
+		s.messages = s.messages[:prevLen]
+		for _, id := range ids {
+			delete(s.byID, id)
+		}
+		delete(s.byTreeDedup, tk)
+		s.nextSeq = prevNext
+		return nil, false, err
+	}
+	return created, false, nil
+}
+
+// ListChannelMessages returns newest-first paginated history for channelID.
+func (s *MemoryStore) ListChannelMessages(channelID string, opts ListOptions) (ListResult, error) {
+	cid, err := validateIdentityField("channel_id", channelID, true)
+	if err != nil {
+		return ListResult{}, err
+	}
+	limit, err := normalizeListLimit(opts.Limit)
+	if err != nil {
+		return ListResult{}, err
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	beforeSeq, hasBefore, err := s.resolveBeforeSeqLocked(opts.Before, func(m Message) bool {
+		return (m.Scope == ScopeChannel || m.Scope == ScopeTree) && m.ChannelID == cid
+	})
+	if err != nil {
+		return ListResult{}, err
+	}
+
+	matched := make([]Message, 0, limit+1)
+	for i := len(s.messages) - 1; i >= 0; i-- {
+		m := s.messages[i]
+		if m.Scope != ScopeChannel && m.Scope != ScopeTree {
+			continue
+		}
+		if m.ChannelID != cid {
+			continue
+		}
+		if hasBefore && m.Seq >= beforeSeq {
+			continue
+		}
+		matched = append(matched, m)
+		if len(matched) == limit+1 {
+			break
+		}
+	}
+
+	return buildListResult(matched, limit), nil
+}
+
+// ListDirectMessages returns newest-first paginated history for the symmetric
+// conversation between identityA and identityB.
+func (s *MemoryStore) ListDirectMessages(identityA, identityB string, opts ListOptions) (ListResult, error) {
+	a, err := validateIdentityField("identity", identityA, true)
+	if err != nil {
+		return ListResult{}, err
+	}
+	b, err := validateIdentityField("peer_identity", identityB, true)
+	if err != nil {
+		return ListResult{}, err
+	}
+	limit, err := normalizeListLimit(opts.Limit)
+	if err != nil {
+		return ListResult{}, err
+	}
+
+	pairKey := directConversationKey(a, b)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	beforeSeq, hasBefore, err := s.resolveBeforeSeqLocked(opts.Before, func(m Message) bool {
+		return m.Scope == ScopeDirect && directConversationKey(m.SenderIdentity, m.RecipientIdentity) == pairKey
+	})
+	if err != nil {
+		return ListResult{}, err
+	}
+
+	matched := make([]Message, 0, limit+1)
+	for i := len(s.messages) - 1; i >= 0; i-- {
+		m := s.messages[i]
+		if m.Scope != ScopeDirect {
+			continue
+		}
+		if directConversationKey(m.SenderIdentity, m.RecipientIdentity) != pairKey {
+			continue
+		}
+		if hasBefore && m.Seq >= beforeSeq {
+			continue
+		}
+		matched = append(matched, m)
+		if len(matched) == limit+1 {
+			break
+		}
+	}
+
+	return buildListResult(matched, limit), nil
+}
+
+func (s *MemoryStore) resolveBeforeSeqLocked(raw string, matches func(Message) bool) (uint64, bool, error) {
+	cursor := strings.TrimSpace(raw)
+	if cursor == "" {
+		return 0, false, nil
+	}
+	if m, ok := s.byID[cursor]; ok {
+		if matches != nil && !matches(m) {
+			return 0, false, fmt.Errorf("%w: unknown cursor %q", ErrInvalidCursor, cursor)
+		}
+		return m.Seq, true, nil
+	}
+	if seq, err := strconv.ParseUint(cursor, 10, 64); err == nil && seq > 0 {
+		return seq, true, nil
+	}
+	return 0, false, fmt.Errorf("%w: unknown cursor %q", ErrInvalidCursor, cursor)
+}
+
+func buildListResult(matched []Message, limit int) ListResult {
+	hasMore := len(matched) > limit
+	if hasMore {
+		matched = matched[:limit]
+	}
+	if matched == nil {
+		matched = []Message{}
+	}
+	nextCursor := ""
+	if hasMore && len(matched) > 0 {
+		nextCursor = matched[len(matched)-1].ID
+	}
+	return ListResult{
+		Messages:   matched,
+		NextCursor: nextCursor,
+		HasMore:    hasMore,
+	}
+}
+
+// SetReadCursor persists (identity, channelID) -> lastReadMessageID and returns
+// the cursor with recomputed UnreadCount.
+func (s *MemoryStore) SetReadCursor(identity, channelID, lastReadMessageID string) (ReadCursor, error) {
+	id, err := validateIdentityField("identity", identity, true)
+	if err != nil {
+		return ReadCursor{}, err
+	}
+	cid, err := validateIdentityField("channel_id", channelID, true)
+	if err != nil {
+		return ReadCursor{}, err
+	}
+	msgID, err := validateOptionalID("last_read_message_id", lastReadMessageID)
+	if err != nil {
+		return ReadCursor{}, err
+	}
+	if msgID == "" {
+		return ReadCursor{}, fmt.Errorf("%w: last_read_message_id is required", ErrInvalidInput)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	msg, ok := s.byID[msgID]
+	if !ok || (msg.Scope != ScopeChannel && msg.Scope != ScopeTree) || msg.ChannelID != cid {
+		return ReadCursor{}, fmt.Errorf("%w: message %q not found in channel %q", ErrNotFound, msgID, cid)
+	}
+
+	key := readCursorKey(id, cid)
+	prev, hadPrev := s.readCursors[key]
+	rc := persistedReadCursor{
+		Identity:          id,
+		ChannelID:         cid,
+		LastReadMessageID: msgID,
+		UpdatedAt:         s.now(),
+	}
+	s.readCursors[key] = rc
+
+	if err := s.persistLocked(); err != nil {
+		if hadPrev {
+			s.readCursors[key] = prev
+		} else {
+			delete(s.readCursors, key)
+		}
+		return ReadCursor{}, err
+	}
+
+	unread := s.countUnreadLocked(cid, msg.Seq)
+	return ReadCursor{
+		Identity:          rc.Identity,
+		ChannelID:         rc.ChannelID,
+		LastReadMessageID: rc.LastReadMessageID,
+		UnreadCount:       unread,
+		UpdatedAt:         rc.UpdatedAt,
+	}, nil
+}
+
+// GetReadCursor returns the read cursor and current unread count for (identity, channelID).
+func (s *MemoryStore) GetReadCursor(identity, channelID string) (ReadCursor, error) {
+	id, err := validateIdentityField("identity", identity, true)
+	if err != nil {
+		return ReadCursor{}, err
+	}
+	cid, err := validateIdentityField("channel_id", channelID, true)
+	if err != nil {
+		return ReadCursor{}, err
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	rc, ok := s.readCursors[readCursorKey(id, cid)]
+	if !ok {
+		return ReadCursor{
+			Identity:    id,
+			ChannelID:   cid,
+			UnreadCount: s.countUnreadLocked(cid, 0),
+		}, nil
+	}
+
+	afterSeq := uint64(0)
+	if m, found := s.byID[rc.LastReadMessageID]; found && (m.Scope == ScopeChannel || m.Scope == ScopeTree) && m.ChannelID == cid {
+		afterSeq = m.Seq
+	}
+	return ReadCursor{
+		Identity:          rc.Identity,
+		ChannelID:         rc.ChannelID,
+		LastReadMessageID: rc.LastReadMessageID,
+		UnreadCount:       s.countUnreadLocked(cid, afterSeq),
+		UpdatedAt:         rc.UpdatedAt,
+	}, nil
+}
+
+func (s *MemoryStore) countUnreadLocked(channelID string, afterSeq uint64) int {
+	unread := 0
+	for i := len(s.messages) - 1; i >= 0; i-- {
+		m := s.messages[i]
+		if m.Seq <= afterSeq {
+			break
+		}
+		if (m.Scope == ScopeChannel || m.Scope == ScopeTree) && m.ChannelID == channelID {
+			unread++
+		}
+	}
+	return unread
+}

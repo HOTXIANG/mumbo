@@ -1,0 +1,254 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Mumbo.Windows.Views.AudioMixerView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    MinWidth="680"
+    MinHeight="460">
+
+    <UserControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Default">
+                    <SolidColorBrush x:Key="MixerRootBgBrush" Color="#FF161618" />
+                    <SolidColorBrush x:Key="MixerHeaderBgBrush" Color="#E61C1C1E" />
+                    <SolidColorBrush x:Key="MixerCardBgBrush" Color="#B31E1E22" />
+                    <SolidColorBrush x:Key="MixerSelectedCardBgBrush" Color="#330A84FF" />
+                    <SolidColorBrush x:Key="MixerCardBorderBrush" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="MixerSelectedBorderBrush" Color="#880A84FF" />
+                    <SolidColorBrush x:Key="MixerDividerBrush" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="MixerPrimaryTextBrush" Color="#FFF5F5F7" />
+                    <SolidColorBrush x:Key="MixerMutedTextBrush" Color="#FF8E8E93" />
+                    <SolidColorBrush x:Key="MixerPillBgBrush" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="MixerMeterTrackBrush" Color="#26FFFFFF" />
+                    <SolidColorBrush x:Key="MixerAccentBrush" Color="#FF0A84FF" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="MixerRootBgBrush" Color="#FF161618" />
+                    <SolidColorBrush x:Key="MixerHeaderBgBrush" Color="#E61C1C1E" />
+                    <SolidColorBrush x:Key="MixerCardBgBrush" Color="#B31E1E22" />
+                    <SolidColorBrush x:Key="MixerSelectedCardBgBrush" Color="#330A84FF" />
+                    <SolidColorBrush x:Key="MixerCardBorderBrush" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="MixerSelectedBorderBrush" Color="#880A84FF" />
+                    <SolidColorBrush x:Key="MixerDividerBrush" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="MixerPrimaryTextBrush" Color="#FFF5F5F7" />
+                    <SolidColorBrush x:Key="MixerMutedTextBrush" Color="#FF8E8E93" />
+                    <SolidColorBrush x:Key="MixerPillBgBrush" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="MixerMeterTrackBrush" Color="#26FFFFFF" />
+                    <SolidColorBrush x:Key="MixerAccentBrush" Color="#FF0A84FF" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="MixerRootBgBrush" Color="#FFF5F5F7" />
+                    <SolidColorBrush x:Key="MixerHeaderBgBrush" Color="#E6FFFFFF" />
+                    <SolidColorBrush x:Key="MixerCardBgBrush" Color="#CCFFFFFF" />
+                    <SolidColorBrush x:Key="MixerSelectedCardBgBrush" Color="#29007AFF" />
+                    <SolidColorBrush x:Key="MixerCardBorderBrush" Color="#1A000000" />
+                    <SolidColorBrush x:Key="MixerSelectedBorderBrush" Color="#80007AFF" />
+                    <SolidColorBrush x:Key="MixerDividerBrush" Color="#1A000000" />
+                    <SolidColorBrush x:Key="MixerPrimaryTextBrush" Color="#FF1C1C1E" />
+                    <SolidColorBrush x:Key="MixerMutedTextBrush" Color="#FF6E6E73" />
+                    <SolidColorBrush x:Key="MixerPillBgBrush" Color="#14000000" />
+                    <SolidColorBrush x:Key="MixerMeterTrackBrush" Color="#1A000000" />
+                    <SolidColorBrush x:Key="MixerAccentBrush" Color="#FF007AFF" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+    </UserControl.Resources>
+
+    <Grid Background="{ThemeResource MixerRootBgBrush}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Top Control Bar: Title, Buffer Size, Preset Shell, Undo/Reset -->
+        <Border Grid.Row="0"
+                Background="{ThemeResource MixerHeaderBgBrush}"
+                BorderBrush="{ThemeResource MixerDividerBrush}"
+                BorderThickness="0,0,0,1"
+                Padding="16,12">
+            <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                        <FontIcon Glyph="&#xE9E9;"
+                                  FontSize="16"
+                                  Foreground="{ThemeResource MixerAccentBrush}"
+                                  VerticalAlignment="Center" />
+                        <TextBlock Text="Audio Mixer"
+                                   FontSize="16"
+                                   FontWeight="SemiBold"
+                                   Foreground="{ThemeResource MixerPrimaryTextBrush}"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+                    <TextBlock x:Name="SubtitleText"
+                               Text="4 fixed buses · 0 remote tracks · 48 kHz"
+                               FontSize="11"
+                               Foreground="{ThemeResource MixerMutedTextBrush}" />
+                </StackPanel>
+
+                <StackPanel Grid.Column="1"
+                            Orientation="Horizontal"
+                            Spacing="10"
+                            VerticalAlignment="Center">
+                    <!-- Buffer Size Selector Placeholder -->
+                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <TextBlock Text="Buffer"
+                                   FontSize="12"
+                                   Foreground="{ThemeResource MixerMutedTextBrush}"
+                                   VerticalAlignment="Center" />
+                        <ComboBox x:Name="BufferSizeComboBox"
+                                  MinWidth="96"
+                                  SelectedIndex="1"
+                                  ToolTipService.ToolTip="Audio processing buffer size (frames)"
+                                  SelectionChanged="BufferSizeComboBox_SelectionChanged">
+                            <ComboBoxItem Content="128 f" Tag="128" />
+                            <ComboBoxItem Content="256 f" Tag="256" />
+                            <ComboBoxItem Content="512 f" Tag="512" />
+                        </ComboBox>
+                    </StackPanel>
+
+                    <!-- Preset Selector Shell -->
+                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <TextBlock Text="Preset"
+                                   FontSize="12"
+                                   Foreground="{ThemeResource MixerMutedTextBrush}"
+                                   VerticalAlignment="Center" />
+                        <ComboBox x:Name="PresetComboBox"
+                                  MinWidth="156"
+                                  SelectedIndex="0"
+                                  ToolTipService.ToolTip="Select mixer chain preset"
+                                  SelectionChanged="PresetComboBox_SelectionChanged">
+                            <ComboBoxItem Content="Default Flat" Tag="Default Flat" />
+                            <ComboBoxItem Content="Voice Clarity" Tag="Voice Clarity" />
+                            <ComboBoxItem Content="Broadcast Warm" Tag="Broadcast Warm" />
+                            <ComboBoxItem Content="Low Latency Monitor" Tag="Low Latency Monitor" />
+                        </ComboBox>
+                    </StackPanel>
+
+                    <!-- Undo / Reset Button -->
+                    <Button x:Name="UndoResetButton"
+                            Padding="10,6"
+                            CornerRadius="8"
+                            ToolTipService.ToolTip="Undo last mixer change or reset all tracks to 100%"
+                            Click="UndoResetButton_Click">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon Glyph="&#xE7A7;" FontSize="13" VerticalAlignment="Center" />
+                            <TextBlock x:Name="UndoResetLabel"
+                                       Text="Reset"
+                                       FontSize="12"
+                                       FontWeight="Medium"
+                                       VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Main Scrollable Mixer Strip Area -->
+        <ScrollViewer Grid.Row="1"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled"
+                      Padding="16">
+            <StackPanel Spacing="16">
+                <!-- Fixed Track Strips Section -->
+                <StackPanel Spacing="8">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0"
+                                   Text="FIXED BUSES"
+                                   FontSize="11"
+                                   FontWeight="SemiBold"
+                                   CharacterSpacing="60"
+                                   Foreground="{ThemeResource MixerMutedTextBrush}" />
+                        <TextBlock Grid.Column="1"
+                                   Text="IN · MON · M1 · M2"
+                                   FontSize="11"
+                                   FontFamily="Cascadia Mono, Consolas"
+                                   Foreground="{ThemeResource MixerMutedTextBrush}" />
+                    </Grid>
+
+                    <StackPanel x:Name="FixedTracksPanel" Spacing="8" />
+                </StackPanel>
+
+                <!-- Dynamic Remote User Track Strips Section -->
+                <StackPanel Spacing="8">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0"
+                                   Text="REMOTE USER TRACKS"
+                                   FontSize="11"
+                                   FontWeight="SemiBold"
+                                   CharacterSpacing="60"
+                                   Foreground="{ThemeResource MixerMutedTextBrush}" />
+                        <TextBlock x:Name="RemoteCountText"
+                                   Grid.Column="1"
+                                   Text="0 connected"
+                                   FontSize="11"
+                                   Foreground="{ThemeResource MixerMutedTextBrush}" />
+                    </Grid>
+
+                    <Border x:Name="EmptyRemoteTracksCard"
+                            Background="{ThemeResource MixerCardBgBrush}"
+                            BorderBrush="{ThemeResource MixerCardBorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="12"
+                            Padding="16,14">
+                        <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                            <FontIcon Glyph="&#xE716;"
+                                      FontSize="16"
+                                      Foreground="{ThemeResource MixerMutedTextBrush}"
+                                      VerticalAlignment="Center" />
+                            <TextBlock Text="No remote participants in the active voice channel. Remote user strips appear here automatically."
+                                       FontSize="12"
+                                       TextWrapping="Wrap"
+                                       Foreground="{ThemeResource MixerMutedTextBrush}"
+                                       VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Border>
+
+                    <StackPanel x:Name="RemoteTracksPanel" Spacing="8" />
+                </StackPanel>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- Bottom Status & Routing Summary Footer -->
+        <Border Grid.Row="2"
+                Background="{ThemeResource MixerHeaderBgBrush}"
+                BorderBrush="{ThemeResource MixerDividerBrush}"
+                BorderThickness="0,1,0,0"
+                Padding="16,8">
+            <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="StatusFooterText"
+                           Grid.Column="0"
+                           Text="Ready · Click a send pill on Input or Remote strips to adjust routing."
+                           FontSize="11"
+                           Foreground="{ThemeResource MixerMutedTextBrush}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <TextBlock x:Name="BufferFooterText"
+                           Grid.Column="1"
+                           Text="48 kHz · 256 f"
+                           FontSize="11"
+                           FontFamily="Cascadia Mono, Consolas"
+                           Foreground="{ThemeResource MixerMutedTextBrush}"
+                           VerticalAlignment="Center" />
+            </Grid>
+        </Border>
+    </Grid>
+</UserControl>

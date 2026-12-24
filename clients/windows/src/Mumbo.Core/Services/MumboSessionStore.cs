@@ -30,6 +30,20 @@ public interface IAudioDevicePreferenceStore
 }
 
 /// <summary>
+/// Platform-specific audio device enumeration fallback (for example, WinRT
+/// <c>Windows.Devices.Enumeration</c>) used when native voice transport enumeration
+/// returns empty lists or fails.
+/// </summary>
+public interface IAudioDeviceEnumerator
+{
+    /// <summary>Raised when OS audio capture or render endpoints change.</summary>
+    event EventHandler? DevicesChanged;
+
+    /// <summary>Asynchronously enumerates available OS audio input and output devices.</summary>
+    Task<AudioDeviceList> EnumerateDevicesAsync(CancellationToken cancellationToken = default);
+}
+
+/// <summary>
 /// Stateful session coordinator shared by WinUI 3 views and unit tests.
 /// Uses <see cref="MumboCoreNative"/> for deterministic channel tree building/flattening
 /// and <see cref="IVoiceTransport"/> for decoupled voice session control.
@@ -45,6 +59,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private readonly IVoiceTransport _transport;
     private readonly IBookmarkStore? _bookmarkStore;
     private readonly IAudioDevicePreferenceStore? _audioDevicePreferenceStore;
+    private readonly IAudioDeviceEnumerator? _audioDeviceEnumerator;
     private readonly Func<string, MumboApiClient> _clientFactory;
     private readonly TimeSpan _presencePollInterval;
     private readonly ReconnectPolicy _eventReconnectPolicy;
@@ -71,6 +86,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private string? _selectedInputDeviceId;
     private string? _selectedOutputDeviceId;
     private bool _audioPreferencesRestored;
+    private bool _isRefreshingAudioDevices;
+    private string? _audioDeviceStatusMessage;
+    private string? _lastAudioDeviceError;
     private string _searchQuery = string.Empty;
     private string? _selectedChannelId;
     private long? _latencyMs;
@@ -94,11 +112,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         Func<string, MumboApiClient>? clientFactory = null,
         ReconnectPolicy? eventReconnectPolicy = null,
         TimeSpan? presencePollInterval = null,
-        IAudioDevicePreferenceStore? audioDevicePreferenceStore = null)
+        IAudioDevicePreferenceStore? audioDevicePreferenceStore = null,
+        IAudioDeviceEnumerator? audioDeviceEnumerator = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _bookmarkStore = bookmarkStore;
         _audioDevicePreferenceStore = audioDevicePreferenceStore;
+        _audioDeviceEnumerator = audioDeviceEnumerator;
         _clientFactory = clientFactory ?? (url => new MumboApiClient(url));
         TimeSpan resolvedInterval = presencePollInterval ?? DefaultPresencePollInterval;
         if (resolvedInterval <= TimeSpan.Zero)
@@ -113,6 +133,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
         _presencePollInterval = resolvedInterval;
         _transport.StateChanged += OnTransportStateChanged;
+        if (_audioDeviceEnumerator is not null)
+        {
+            _audioDeviceEnumerator.DevicesChanged += OnAudioDevicesChanged;
+        }
 
         IReadOnlyList<ServerBookmark>? loaded = _bookmarkStore?.Load();
         if (loaded is { Count: > 0 })
@@ -311,22 +335,128 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         private set => SetProperty(ref _selectedOutputDeviceId, value);
     }
 
+    public bool IsRefreshingAudioDevices
+    {
+        get => _isRefreshingAudioDevices;
+        private set => SetProperty(ref _isRefreshingAudioDevices, value);
+    }
+
+    public string? AudioDeviceStatusMessage
+    {
+        get => _audioDeviceStatusMessage;
+        private set => SetProperty(ref _audioDeviceStatusMessage, value);
+    }
+
+    public string? LastAudioDeviceError
+    {
+        get => _lastAudioDeviceError;
+        private set => SetProperty(ref _lastAudioDeviceError, value);
+    }
+
     /// <summary>
-    /// Refreshes available audio input and output devices from the active transport.
+    /// Synchronously refreshes available audio input and output devices from the active transport.
+    /// Prefer <see cref="RefreshAudioDevicesAsync"/> on UI threads to avoid blocking STA threads.
     /// </summary>
     public void RefreshAudioDevices()
     {
-        AudioDeviceList devices = _transport.ListAudioDevices();
-        InputDevices = devices.Inputs;
-        OutputDevices = devices.Outputs;
-        if (_selectedInputDeviceId is null && devices.SelectedInputId is not null)
+        try
         {
-            SelectedInputDeviceId = devices.SelectedInputId;
+            AudioDeviceList devices = _transport.ListAudioDevices();
+            ApplyAudioDeviceList(devices, nativeError: null, usedFallback: false, fallbackError: null);
+        }
+        catch (Exception ex)
+        {
+            LastAudioDeviceError = ex.Message;
+            AudioDeviceStatusMessage = $"Audio device enumeration failed: {ex.Message}";
+        }
+    }
+
+    /// <summary>
+    /// Asynchronously refreshes available audio input and output devices off the caller thread,
+    /// falling back to the optional <see cref="IAudioDeviceEnumerator"/> when the native transport
+    /// returns empty lists or throws.
+    /// </summary>
+    public async Task RefreshAudioDevicesAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (IsDisposed())
+        {
+            return;
         }
 
-        if (_selectedOutputDeviceId is null && devices.SelectedOutputId is not null)
+        IsRefreshingAudioDevices = true;
+        try
         {
-            SelectedOutputDeviceId = devices.SelectedOutputId;
+            AudioDeviceList nativeList = AudioDeviceList.Empty;
+            string? nativeError = null;
+            try
+            {
+                nativeList = _transport is NativeVoiceTransport nativeTransport
+                    ? await nativeTransport.ListAudioDevicesAsync(cancellationToken).ConfigureAwait(false)
+                    : await Task.Run(_transport.ListAudioDevices, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                nativeError = ex.Message;
+            }
+
+            AudioDeviceList effective = nativeList;
+            bool usedFallback = false;
+            string? fallbackError = null;
+            bool needsInputFallback = effective.Inputs.Count == 0;
+            bool needsOutputFallback = effective.Outputs.Count == 0;
+
+            if ((needsInputFallback || needsOutputFallback) && _audioDeviceEnumerator is not null)
+            {
+                try
+                {
+                    AudioDeviceList fallbackList = await Task.Run(
+                        () => _audioDeviceEnumerator.EnumerateDevicesAsync(cancellationToken),
+                        cancellationToken).ConfigureAwait(false);
+
+                    IReadOnlyList<AudioDeviceInfo> mergedInputs = needsInputFallback && fallbackList.Inputs.Count > 0
+                        ? fallbackList.Inputs
+                        : effective.Inputs;
+                    IReadOnlyList<AudioDeviceInfo> mergedOutputs = needsOutputFallback && fallbackList.Outputs.Count > 0
+                        ? fallbackList.Outputs
+                        : effective.Outputs;
+
+                    if ((needsInputFallback && fallbackList.Inputs.Count > 0)
+                        || (needsOutputFallback && fallbackList.Outputs.Count > 0))
+                    {
+                        usedFallback = true;
+                    }
+
+                    effective = new AudioDeviceList(
+                        Inputs: mergedInputs,
+                        Outputs: mergedOutputs,
+                        SelectedInputId: effective.SelectedInputId ?? fallbackList.SelectedInputId,
+                        SelectedOutputId: effective.SelectedOutputId ?? fallbackList.SelectedOutputId);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    fallbackError = ex.Message;
+                }
+            }
+
+            if (IsDisposed())
+            {
+                return;
+            }
+
+            ApplyAudioDeviceList(effective, nativeError, usedFallback, fallbackError);
+        }
+        finally
+        {
+            IsRefreshingAudioDevices = false;
         }
     }
 
@@ -338,7 +468,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     public async Task RestoreAudioDevicePreferencesAsync(CancellationToken cancellationToken = default)
     {
         _audioPreferencesRestored = true;
-        RefreshAudioDevices();
+        await RefreshAudioDevicesAsync(cancellationToken).ConfigureAwait(false);
 
         AudioDevicePreferences? prefs = _audioDevicePreferenceStore?.Load();
         if (prefs is null)
@@ -350,32 +480,54 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         string? savedInput = NormalizeDeviceId(prefs.InputDeviceId);
         if (savedInput is not null)
         {
-            bool exists = _inputDevices.Any(d => string.Equals(d.Id, savedInput, StringComparison.Ordinal));
-            if (!exists || !await TryApplyInputDeviceAsync(savedInput, cancellationToken).ConfigureAwait(false))
+            if (_inputDevices.Count == 0)
             {
-                await TryApplyInputDeviceAsync(null, cancellationToken).ConfigureAwait(false);
-                SelectedInputDeviceId = null;
-                missingWarnings.Add($"microphone \"{savedInput}\"");
+                // Transient empty enumeration: preserve saved preference without spurious fallback toast.
+                SelectedInputDeviceId = savedInput;
             }
             else
             {
-                SelectedInputDeviceId = savedInput;
+                bool exists = _inputDevices.Any(d => string.Equals(d.Id, savedInput, StringComparison.Ordinal));
+                (bool applied, _) = exists
+                    ? await TryApplyInputDeviceAsync(savedInput, cancellationToken).ConfigureAwait(false)
+                    : (false, (string?)null);
+                if (!applied)
+                {
+                    await TryApplyInputDeviceAsync(null, cancellationToken).ConfigureAwait(false);
+                    SelectedInputDeviceId = null;
+                    missingWarnings.Add($"microphone \"{savedInput}\"");
+                }
+                else
+                {
+                    SelectedInputDeviceId = savedInput;
+                }
             }
         }
 
         string? savedOutput = NormalizeDeviceId(prefs.OutputDeviceId);
         if (savedOutput is not null)
         {
-            bool exists = _outputDevices.Any(d => string.Equals(d.Id, savedOutput, StringComparison.Ordinal));
-            if (!exists || !await TryApplyOutputDeviceAsync(savedOutput, cancellationToken).ConfigureAwait(false))
+            if (_outputDevices.Count == 0)
             {
-                await TryApplyOutputDeviceAsync(null, cancellationToken).ConfigureAwait(false);
-                SelectedOutputDeviceId = null;
-                missingWarnings.Add($"output device \"{savedOutput}\"");
+                // Transient empty enumeration: preserve saved preference without spurious fallback toast.
+                SelectedOutputDeviceId = savedOutput;
             }
             else
             {
-                SelectedOutputDeviceId = savedOutput;
+                bool exists = _outputDevices.Any(d => string.Equals(d.Id, savedOutput, StringComparison.Ordinal));
+                (bool applied, _) = exists
+                    ? await TryApplyOutputDeviceAsync(savedOutput, cancellationToken).ConfigureAwait(false)
+                    : (false, (string?)null);
+                if (!applied)
+                {
+                    await TryApplyOutputDeviceAsync(null, cancellationToken).ConfigureAwait(false);
+                    SelectedOutputDeviceId = null;
+                    missingWarnings.Add($"output device \"{savedOutput}\"");
+                }
+                else
+                {
+                    SelectedOutputDeviceId = savedOutput;
+                }
             }
         }
 
@@ -389,8 +541,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     }
 
     /// <summary>
-    /// Switches the active audio input (microphone) device and persists the selection.
-    /// Falls back to system default with a warning toast if the device is unavailable.
+    /// Switches the active audio input (microphone) device off the caller thread and persists
+    /// the selection. Falls back to system default with a warning toast if unavailable.
     /// </summary>
     public async Task SetInputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default)
     {
@@ -401,14 +553,19 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         {
             await TryApplyInputDeviceAsync(null, cancellationToken).ConfigureAwait(false);
             SelectedInputDeviceId = null;
+            string unavailableMessage = $"Input device \"{normalized}\" is unavailable. Using system default.";
+            LastAudioDeviceError = unavailableMessage;
+            AudioDeviceStatusMessage = unavailableMessage;
             PushToast(
                 "Audio device unavailable",
-                $"Input device \"{normalized}\" is unavailable. Using system default.",
+                unavailableMessage,
                 ToastSeverity.Warning);
             return;
         }
 
-        if (!await TryApplyInputDeviceAsync(normalized, cancellationToken).ConfigureAwait(false))
+        (bool applied, string? error) = await TryApplyInputDeviceAsync(normalized, cancellationToken)
+            .ConfigureAwait(false);
+        if (!applied)
         {
             if (normalized is not null)
             {
@@ -416,22 +573,28 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             SelectedInputDeviceId = null;
+            string failureMessage = normalized is not null
+                ? $"Failed to switch input device to \"{normalized}\". Using system default."
+                : "Failed to reset input device to system default.";
+            LastAudioDeviceError = string.IsNullOrWhiteSpace(error) ? failureMessage : error;
+            AudioDeviceStatusMessage = string.IsNullOrWhiteSpace(error)
+                ? failureMessage
+                : $"{failureMessage} ({error})";
             PushToast(
                 "Audio device unavailable",
-                normalized is not null
-                    ? $"Failed to switch input device to \"{normalized}\". Using system default."
-                    : "Failed to reset input device to system default.",
+                failureMessage,
                 ToastSeverity.Warning);
             return;
         }
 
         SelectedInputDeviceId = normalized;
+        LastAudioDeviceError = null;
         SaveAudioDevicePreferences();
     }
 
     /// <summary>
-    /// Switches the active audio output (speaker/headset) device and persists the selection.
-    /// Falls back to system default with a warning toast if the device is unavailable.
+    /// Switches the active audio output (speaker/headset) device off the caller thread and persists
+    /// the selection. Falls back to system default with a warning toast if unavailable.
     /// </summary>
     public async Task SetOutputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default)
     {
@@ -442,14 +605,19 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         {
             await TryApplyOutputDeviceAsync(null, cancellationToken).ConfigureAwait(false);
             SelectedOutputDeviceId = null;
+            string unavailableMessage = $"Output device \"{normalized}\" is unavailable. Using system default.";
+            LastAudioDeviceError = unavailableMessage;
+            AudioDeviceStatusMessage = unavailableMessage;
             PushToast(
                 "Audio device unavailable",
-                $"Output device \"{normalized}\" is unavailable. Using system default.",
+                unavailableMessage,
                 ToastSeverity.Warning);
             return;
         }
 
-        if (!await TryApplyOutputDeviceAsync(normalized, cancellationToken).ConfigureAwait(false))
+        (bool applied, string? error) = await TryApplyOutputDeviceAsync(normalized, cancellationToken)
+            .ConfigureAwait(false);
+        if (!applied)
         {
             if (normalized is not null)
             {
@@ -457,17 +625,108 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             SelectedOutputDeviceId = null;
+            string failureMessage = normalized is not null
+                ? $"Failed to switch output device to \"{normalized}\". Using system default."
+                : "Failed to reset output device to system default.";
+            LastAudioDeviceError = string.IsNullOrWhiteSpace(error) ? failureMessage : error;
+            AudioDeviceStatusMessage = string.IsNullOrWhiteSpace(error)
+                ? failureMessage
+                : $"{failureMessage} ({error})";
             PushToast(
                 "Audio device unavailable",
-                normalized is not null
-                    ? $"Failed to switch output device to \"{normalized}\". Using system default."
-                    : "Failed to reset output device to system default.",
+                failureMessage,
                 ToastSeverity.Warning);
             return;
         }
 
         SelectedOutputDeviceId = normalized;
+        LastAudioDeviceError = null;
         SaveAudioDevicePreferences();
+    }
+
+    private void ApplyAudioDeviceList(
+        AudioDeviceList devices,
+        string? nativeError,
+        bool usedFallback,
+        string? fallbackError)
+    {
+        InputDevices = devices.Inputs;
+        OutputDevices = devices.Outputs;
+        if (_selectedInputDeviceId is null && devices.SelectedInputId is not null)
+        {
+            SelectedInputDeviceId = devices.SelectedInputId;
+        }
+
+        if (_selectedOutputDeviceId is null && devices.SelectedOutputId is not null)
+        {
+            SelectedOutputDeviceId = devices.SelectedOutputId;
+        }
+
+        if (nativeError is not null && fallbackError is not null)
+        {
+            string combined = $"Native: {nativeError}; Fallback: {fallbackError}";
+            LastAudioDeviceError = combined;
+            AudioDeviceStatusMessage = $"Audio device enumeration failed ({combined}).";
+        }
+        else if (nativeError is not null && usedFallback)
+        {
+            LastAudioDeviceError = nativeError;
+            AudioDeviceStatusMessage =
+                $"Native audio enumeration failed ({nativeError}); using Windows device fallback ({devices.Inputs.Count} input, {devices.Outputs.Count} output).";
+        }
+        else if (nativeError is not null)
+        {
+            LastAudioDeviceError = nativeError;
+            AudioDeviceStatusMessage = $"Native audio enumeration failed: {nativeError}";
+        }
+        else if (fallbackError is not null)
+        {
+            LastAudioDeviceError = fallbackError;
+            AudioDeviceStatusMessage = $"Fallback audio enumeration failed: {fallbackError}";
+        }
+        else if (usedFallback)
+        {
+            LastAudioDeviceError = null;
+            AudioDeviceStatusMessage =
+                $"Using Windows audio device fallback ({devices.Inputs.Count} input, {devices.Outputs.Count} output).";
+        }
+        else if (devices.Inputs.Count == 0 && devices.Outputs.Count == 0)
+        {
+            LastAudioDeviceError = null;
+            AudioDeviceStatusMessage = "No audio input or output devices were detected.";
+        }
+        else
+        {
+            LastAudioDeviceError = null;
+            AudioDeviceStatusMessage =
+                $"Loaded {devices.Inputs.Count} input and {devices.Outputs.Count} output device(s).";
+        }
+    }
+
+    private void OnAudioDevicesChanged(object? sender, EventArgs e)
+    {
+        if (IsDisposed())
+        {
+            return;
+        }
+
+        _ = RefreshAudioDevicesSafeAsync();
+    }
+
+    private async Task RefreshAudioDevicesSafeAsync()
+    {
+        try
+        {
+            await RefreshAudioDevicesAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            if (!IsDisposed())
+            {
+                LastAudioDeviceError = ex.Message;
+                AudioDeviceStatusMessage = $"Audio device refresh failed: {ex.Message}";
+            }
+        }
     }
 
     private static string? NormalizeDeviceId(string? deviceId) =>
@@ -478,29 +737,37 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             InputDeviceId: _selectedInputDeviceId,
             OutputDeviceId: _selectedOutputDeviceId));
 
-    private async Task<bool> TryApplyInputDeviceAsync(string? deviceId, CancellationToken cancellationToken)
+    private async Task<(bool Success, string? ErrorMessage)> TryApplyInputDeviceAsync(
+        string? deviceId,
+        CancellationToken cancellationToken)
     {
         try
         {
-            await _transport.SetInputDeviceAsync(deviceId, cancellationToken).ConfigureAwait(false);
-            return true;
+            await Task.Run(
+                () => _transport.SetInputDeviceAsync(deviceId, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+            return (true, null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return false;
+            return (false, ex.Message);
         }
     }
 
-    private async Task<bool> TryApplyOutputDeviceAsync(string? deviceId, CancellationToken cancellationToken)
+    private async Task<(bool Success, string? ErrorMessage)> TryApplyOutputDeviceAsync(
+        string? deviceId,
+        CancellationToken cancellationToken)
     {
         try
         {
-            await _transport.SetOutputDeviceAsync(deviceId, cancellationToken).ConfigureAwait(false);
-            return true;
+            await Task.Run(
+                () => _transport.SetOutputDeviceAsync(deviceId, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+            return (true, null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return false;
+            return (false, ex.Message);
         }
     }
 
@@ -1125,6 +1392,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
         CancelAndDisposeWhenDone(pollCts, pollTask);
         _transport.StateChanged -= OnTransportStateChanged;
+        if (_audioDeviceEnumerator is not null)
+        {
+            _audioDeviceEnumerator.DevicesChanged -= OnAudioDevicesChanged;
+        }
         CancellationTokenSource? cts = Interlocked.Exchange(ref _eventStreamCts, null);
         if (cts is not null)
         {

@@ -8,11 +8,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/HOTXIANG/mumbo/server/internal/acl"
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
 	"github.com/HOTXIANG/mumbo/server/internal/adminui"
 	"github.com/HOTXIANG/mumbo/server/internal/api"
@@ -22,6 +24,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/mcp"
+	"github.com/HOTXIANG/mumbo/server/internal/message"
 	"github.com/HOTXIANG/mumbo/server/internal/observability"
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
@@ -84,6 +87,23 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	mcpPresence := events.NewPresenceStoreWithBackend(tracker)
 	startedAt := time.Now().UTC()
 
+	var messageStore message.MessageStore
+	messagePath := strings.TrimSpace(cfg.MessagePath)
+	if messagePath == "" && cfg.DataPath != "" {
+		messagePath = filepath.Join(filepath.Dir(cfg.DataPath), "messages.json")
+	}
+	if messagePath != "" {
+		jsonMessages, err := message.NewJSONFileStore(messagePath)
+		if err != nil {
+			return err
+		}
+		messageStore = jsonMessages
+		logger.Info("message persistence enabled", "message_path", messagePath)
+	} else {
+		messageStore = message.NewMemoryStore()
+		logger.Info("message persistence disabled; using in-memory store")
+	}
+
 	var policyStore policy.Store
 	if cfg.PolicyPath != "" {
 		policyStore, err = policy.NewFileStore(cfg.PolicyPath)
@@ -94,6 +114,22 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	} else {
 		policyStore = policy.NewMemoryStore()
 		logger.Info("policy persistence disabled; using in-memory store")
+	}
+
+	var aclStore acl.Store
+	aclPath := cfg.ACLPath
+	if aclPath == "" && cfg.DataPath != "" {
+		aclPath = filepath.Join(filepath.Dir(cfg.DataPath), "acls.json")
+	}
+	if aclPath != "" {
+		aclStore, err = acl.NewFileStore(aclPath)
+		if err != nil {
+			return err
+		}
+		logger.Info("channel ACL persistence enabled", "acl_path", aclPath)
+	} else {
+		aclStore = acl.NewMemoryStore()
+		logger.Info("channel ACL persistence disabled; using in-memory store")
 	}
 
 	var auditStore audit.Store
@@ -122,9 +158,11 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		mcpServer := mcp.NewMumboServer(cfg, store, minter, eventLog, mcpPresence)
 		mcpServer.SetDependencies(mcp.Dependencies{
 			Policy:          policyStore,
+			ACL:             aclStore,
 			Audit:           auditStore,
 			Health:          healthChecker,
 			PresenceTracker: tracker,
+			Messages:        messageStore,
 			WebhookDiag:     func() any { return webhookDiag.Snapshot() },
 			StartedAt:       startedAt,
 		})
@@ -212,9 +250,11 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 			Ingress:         roomManager,
 			Agents:          roomManager,
 			Policy:          policyStore,
+			ACL:             aclStore,
 			Audit:           auditStore,
 			Health:          healthChecker,
 			PresenceTracker: tracker,
+			Messages:        messageStore,
 			WebhookDiag:     func() any { return webhookDiag.Snapshot() },
 			StartedAt:       startedAt,
 		})
@@ -222,6 +262,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 
 	opts := []api.Option{
 		api.WithChannelStore(store),
+		api.WithMessageStore(messageStore),
 		api.WithTokenMinter(minter),
 		api.WithRoomManager(roomManager),
 		api.WithAgentDispatcher(roomManager),
@@ -235,6 +276,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		api.WithMetrics(metrics),
 		api.WithStartedAt(startedAt),
 		api.WithPolicyStore(policyStore),
+		api.WithACLStore(aclStore),
 		api.WithAuditHook(newAuditHook(auditStore, logger)),
 		api.WithPolicyAuditHook(newPolicyAuditHook(auditStore, logger)),
 		api.WithDisconnectHook(newBanDisconnectHook(roomManager, tracker, logger)),

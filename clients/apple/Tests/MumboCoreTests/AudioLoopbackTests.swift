@@ -221,6 +221,47 @@ final class AudioLoopbackTests: XCTestCase {
 
     // MARK: - DTO & Defaults Tests
 
+    func testLoopbackModeGlobalUplinkPausePolicy() {
+        XCTAssertFalse(MumboLoopbackMode.off.pausesGlobalCaptureUplink)
+        XCTAssertTrue(MumboLoopbackMode.local.pausesGlobalCaptureUplink)
+        XCTAssertFalse(MumboLoopbackMode.server.pausesGlobalCaptureUplink)
+    }
+
+    @MainActor
+    func testJoinChannelStopsLoopbackEvenWhenNotPreviouslyInRoom() async {
+        // 1) Local loopback active before joining any channel
+        let (localStore, localTransport, _) = makeIsolatedStore(serverLoopbackEnabled: true)
+        await localStore.connect(to: makeBookmark(), autoJoinRoot: false)
+        XCTAssertNil(localStore.activeChannelID)
+        await localStore.setLoopbackMode(.local)
+        XCTAssertEqual(localStore.loopbackMode, .local)
+        XCTAssertTrue(localStore.isLoopbackActive)
+
+        let rootChannel = localStore.channels.first(where: { $0.id == "root" })!
+        await localStore.joinChannel(rootChannel)
+        XCTAssertEqual(localStore.loopbackMode, .off)
+        XCTAssertFalse(localStore.isLoopbackActive)
+        XCTAssertFalse(localStore.isChannelUplinkPausedForLoopback)
+        XCTAssertFalse(localTransport.isChannelUplinkPaused)
+        XCTAssertEqual(localStore.activeChannelID, "root")
+
+        // 2) Server loopback active before joining any channel
+        let (srvStore, srvTransport, srvRec) = makeIsolatedStore(serverLoopbackEnabled: true)
+        await srvStore.connect(to: makeBookmark(), autoJoinRoot: false)
+        XCTAssertNil(srvStore.activeChannelID)
+        await srvStore.setLoopbackMode(.server)
+        XCTAssertEqual(srvStore.loopbackMode, .server)
+        XCTAssertEqual(srvStore.activeLoopbackSessionID, "lb-0123456789abcdef")
+
+        let srvRoot = srvStore.channels.first(where: { $0.id == "root" })!
+        await srvStore.joinChannel(srvRoot)
+        XCTAssertEqual(srvStore.loopbackMode, .off)
+        XCTAssertNil(srvStore.activeLoopbackSessionID)
+        XCTAssertFalse(srvTransport.isChannelUplinkPaused)
+        XCTAssertEqual(srvRec.snapshotDeleted(), ["lb-0123456789abcdef"])
+        XCTAssertEqual(srvStore.activeChannelID, "root")
+    }
+
     func testLoopbackGainDefaultsAndClamping() {
         XCTAssertEqual(MumboLoopbackDefaults.defaultGain, 0.8, accuracy: 0.0001)
         XCTAssertEqual(MumboLoopbackDefaults.clampGain(-0.5), 0.0, accuracy: 0.0001)

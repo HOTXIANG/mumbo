@@ -296,3 +296,27 @@ func TestVerifyPreviousJoinToken(t *testing.T) {
 		t.Fatalf("wrong key: expected ErrInvalidPreviousToken, got %v", err)
 	}
 }
+
+func TestVerifyActiveJoinToken(t *testing.T) {
+	now := time.Now().UTC()
+	minter, err := NewMinter("devkey", "super-secret-signing-key-32bytes", 10*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	minter.now = func() time.Time { return now }
+
+	res, err := minter.MintJoinToken(TokenRequest{Identity: "alice", RoomName: "mumbo-root"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, room, err := minter.VerifyActiveJoinToken("Bearer " + res.Token)
+	if err != nil || id != "alice" || room != "mumbo-root" {
+		t.Fatalf("expected valid active token, got id=%q room=%q err=%v", id, room, err)
+	}
+
+	// Strictly rejects expired token (no grace window for active auth).
+	now = now.Add(11 * time.Minute)
+	if _, _, err := minter.VerifyActiveJoinToken(res.Token); !errors.Is(err, ErrInvalidPreviousToken) {
+		t.Fatalf("expected ErrInvalidPreviousToken for expired token, got %v", err)
+	}
+}

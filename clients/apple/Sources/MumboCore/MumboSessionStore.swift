@@ -1010,8 +1010,14 @@ public final class MumboSessionStore: ObservableObject {
             let targetDeafened = isDeafened
             let targetMuted = transmitMode == .ptt ? true : (targetDeafened ? true : isMuted)
 
-            if activeChannelID != nil || connectionState != .disconnected {
+            // Always tear down active or in-flight loopback BEFORE joining a voice channel
+            // to prevent dual-producer SPSC ring-buffer races (offline local tap + LiveKit tap)
+            // or concurrent public-channel + server-loopback Rooms.
+            if loopbackMode.isActive || isLoopbackStarting || activeLoopbackSessionID != nil {
                 await stopLoopback(silent: true)
+            }
+
+            if activeChannelID != nil || connectionState != .disconnected {
                 await voiceTransport.disconnect()
             }
 

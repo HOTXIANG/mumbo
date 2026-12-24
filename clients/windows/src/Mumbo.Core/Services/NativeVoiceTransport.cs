@@ -623,58 +623,88 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         }
     }
 
-    public Task SetInputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Asynchronously enumerates available audio input and output devices off the caller thread
+    /// so WinUI 3 STA UI threads are never blocked by native COM/WASAPI calls.
+    /// </summary>
+    public Task<AudioDeviceList> ListAudioDevicesAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        ThrowIfDisposed();
-
-        if (_fallback is not null)
-        {
-            return _fallback.SetInputDeviceAsync(deviceId, cancellationToken);
-        }
-
-        string? normalized = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId.Trim();
-        lock (_sync)
-        {
-            ThrowIfDisposed();
-            int code = _setInputDeviceNative(_handle, normalized);
-            if (code != 0)
-            {
-                throw new InvalidOperationException($"mumbo_voice_set_input_device failed with code {code}.");
-            }
-
-            _selectedInputDeviceId = normalized;
-        }
-
-        RaiseStateChanged();
-        return Task.CompletedTask;
+        return Task.Run(ListAudioDevices, cancellationToken);
     }
 
-    public Task SetOutputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default)
+    public async Task SetInputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ThrowIfDisposed();
 
         if (_fallback is not null)
         {
-            return _fallback.SetOutputDeviceAsync(deviceId, cancellationToken);
+            await Task.Run(
+                () => _fallback.SetInputDeviceAsync(deviceId, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+            return;
         }
 
         string? normalized = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId.Trim();
-        lock (_sync)
+        await Task.Run(() =>
         {
-            ThrowIfDisposed();
-            int code = _setOutputDeviceNative(_handle, normalized);
-            if (code != 0)
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
             {
-                throw new InvalidOperationException($"mumbo_voice_set_output_device failed with code {code}.");
-            }
+                ThrowIfDisposed();
+                int code = _setInputDeviceNative(_handle, normalized);
+                if (code != 0)
+                {
+                    string? detail = ExtractNativeLastErrorLocked();
+                    string message = string.IsNullOrWhiteSpace(detail)
+                        ? $"mumbo_voice_set_input_device failed with code {code}."
+                        : $"mumbo_voice_set_input_device failed (code {code}): {detail}";
+                    throw new InvalidOperationException(message);
+                }
 
-            _selectedOutputDeviceId = normalized;
-        }
+                _selectedInputDeviceId = normalized;
+            }
+        }, cancellationToken).ConfigureAwait(false);
 
         RaiseStateChanged();
-        return Task.CompletedTask;
+    }
+
+    public async Task SetOutputDeviceAsync(string? deviceId, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            await Task.Run(
+                () => _fallback.SetOutputDeviceAsync(deviceId, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        string? normalized = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId.Trim();
+        await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
+            {
+                ThrowIfDisposed();
+                int code = _setOutputDeviceNative(_handle, normalized);
+                if (code != 0)
+                {
+                    string? detail = ExtractNativeLastErrorLocked();
+                    string message = string.IsNullOrWhiteSpace(detail)
+                        ? $"mumbo_voice_set_output_device failed with code {code}."
+                        : $"mumbo_voice_set_output_device failed (code {code}): {detail}";
+                    throw new InvalidOperationException(message);
+                }
+
+                _selectedOutputDeviceId = normalized;
+            }
+        }, cancellationToken).ConfigureAwait(false);
+
+        RaiseStateChanged();
     }
 
     /// <summary>

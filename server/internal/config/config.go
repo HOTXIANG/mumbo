@@ -31,8 +31,18 @@ const (
 	DefaultDataPath = "./data/channels.json"
 	// DefaultPolicyPath keeps policy storage in memory by default when empty.
 	DefaultPolicyPath = ""
+	// DefaultACLPath keeps channel ACL storage in memory when both MUMBO_ACL_PATH
+	// and MUMBO_DATA_PATH are empty. When MUMBO_DATA_PATH is set and MUMBO_ACL_PATH
+	// is empty, ACLs persist alongside channels as acls.json.
+	DefaultACLPath = ""
 	// DefaultAuditPath keeps audit logs in memory by default (empty path).
 	DefaultAuditPath = ""
+	// DefaultMessagePath keeps message storage derived from DataPath (or memory when DataPath is empty).
+	DefaultMessagePath = ""
+	// DefaultMessageRateLimitPerMin is the default per-IP rate limit for sending messages.
+	DefaultMessageRateLimitPerMin = 60
+	// DefaultTreeBroadcastRateLimitPerMin is the default per-IP rate limit for tree broadcasts.
+	DefaultTreeBroadcastRateLimitPerMin = 6
 	// DefaultLiveKitRPCTimeout is the default HTTP timeout per LiveKit Twirp RPC call.
 	DefaultLiveKitRPCTimeout = 5 * time.Second
 	// DefaultLiveKitRPCMaxAttempts is the default maximum attempts per LiveKit Twirp RPC call.
@@ -112,7 +122,9 @@ type Config struct {
 	LiveKitTokenRevocationTTL     time.Duration
 	DataPath                      string
 	PolicyPath                    string
+	ACLPath                       string
 	AuditPath                     string
+	MessagePath                   string
 	ServerName                    string
 	ServerVersion                 string
 	ProtocolVersion               string
@@ -139,6 +151,8 @@ type Config struct {
 	TrustedProxies                []netip.Prefix
 	TokenRateLimitPerMin          int
 	ChannelCreateRateLimitPerMin  int
+	MessageRateLimitPerMin        int
+	TreeBroadcastRateLimitPerMin  int
 	PublicStatsEnabled            bool
 	ServerLoopbackEnabled         bool
 	StatusRateLimitPerMin         int
@@ -215,11 +229,25 @@ func LoadFromEnv() (Config, error) {
 		sources["MUMBO_POLICY_PATH"] = "env"
 	}
 
+	aclPath := DefaultACLPath
+	sources["MUMBO_ACL_PATH"] = "default"
+	if raw, ok := os.LookupEnv("MUMBO_ACL_PATH"); ok {
+		aclPath = strings.TrimSpace(raw)
+		sources["MUMBO_ACL_PATH"] = "env"
+	}
+
 	auditPath := DefaultAuditPath
 	sources["MUMBO_AUDIT_PATH"] = "default"
 	if raw, ok := os.LookupEnv("MUMBO_AUDIT_PATH"); ok {
 		auditPath = strings.TrimSpace(raw)
 		sources["MUMBO_AUDIT_PATH"] = "env"
+	}
+
+	messagePath := DefaultMessagePath
+	sources["MUMBO_MESSAGE_PATH"] = "default"
+	if raw, ok := os.LookupEnv("MUMBO_MESSAGE_PATH"); ok {
+		messagePath = strings.TrimSpace(raw)
+		sources["MUMBO_MESSAGE_PATH"] = "env"
 	}
 
 	adminListenAddr := DefaultAdminListenAddr
@@ -249,7 +277,9 @@ func LoadFromEnv() (Config, error) {
 		LiveKitTokenRevocationTTL:     DefaultLiveKitTokenRevocationTTL,
 		DataPath:                      dataPath,
 		PolicyPath:                    policyPath,
+		ACLPath:                       aclPath,
 		AuditPath:                     auditPath,
+		MessagePath:                   messagePath,
 		ServerName:                    getStr("MUMBO_SERVER_NAME", DefaultServerName),
 		ServerVersion:                 getStr("MUMBO_SERVER_VERSION", DefaultServerVersion),
 		ProtocolVersion:               DefaultProtocolVersion,
@@ -273,6 +303,8 @@ func LoadFromEnv() (Config, error) {
 		RedisAddr:                     getStr("MUMBO_REDIS_ADDR", DefaultRedisAddr),
 		TokenRateLimitPerMin:          DefaultTokenRateLimitPerMin,
 		ChannelCreateRateLimitPerMin:  DefaultChannelCreateRateLimitPerMin,
+		MessageRateLimitPerMin:        DefaultMessageRateLimitPerMin,
+		TreeBroadcastRateLimitPerMin:  DefaultTreeBroadcastRateLimitPerMin,
 		PublicStatsEnabled:            DefaultPublicStatsEnabled,
 		ServerLoopbackEnabled:         DefaultServerLoopbackEnabled,
 		StatusRateLimitPerMin:         DefaultStatusRateLimitPerMin,
@@ -448,6 +480,24 @@ func LoadFromEnv() (Config, error) {
 		sources["MUMBO_CHANNEL_CREATE_RATE_LIMIT_PER_MIN"] = "env"
 	}
 
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_MESSAGE_RATE_LIMIT_PER_MIN")); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_MESSAGE_RATE_LIMIT_PER_MIN %q: %w", raw, err)
+		}
+		cfg.MessageRateLimitPerMin = limit
+		sources["MUMBO_MESSAGE_RATE_LIMIT_PER_MIN"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_TREE_BROADCAST_RATE_LIMIT_PER_MIN")); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_TREE_BROADCAST_RATE_LIMIT_PER_MIN %q: %w", raw, err)
+		}
+		cfg.TreeBroadcastRateLimitPerMin = limit
+		sources["MUMBO_TREE_BROADCAST_RATE_LIMIT_PER_MIN"] = "env"
+	}
+
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_PUBLIC_STATS_ENABLED")); raw != "" {
 		enabled, err := strconv.ParseBool(raw)
 		if err != nil {
@@ -566,6 +616,12 @@ func (c Config) Validate() error {
 	}
 	if c.ChannelCreateRateLimitPerMin < 0 {
 		return errors.New("MUMBO_CHANNEL_CREATE_RATE_LIMIT_PER_MIN must be non-negative")
+	}
+	if c.MessageRateLimitPerMin < 0 {
+		return errors.New("MUMBO_MESSAGE_RATE_LIMIT_PER_MIN must be non-negative")
+	}
+	if c.TreeBroadcastRateLimitPerMin < 0 {
+		return errors.New("MUMBO_TREE_BROADCAST_RATE_LIMIT_PER_MIN must be non-negative")
 	}
 	if c.StatusRateLimitPerMin < 0 {
 		return errors.New("MUMBO_STATUS_RATE_LIMIT_PER_MIN must be non-negative")

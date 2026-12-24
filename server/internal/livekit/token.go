@@ -127,6 +127,13 @@ type PreviousTokenVerifier interface {
 	VerifyPreviousJoinToken(rawToken, expectedIdentity, expectedRoom string) error
 }
 
+// IdentityTokenVerifier verifies a strictly unexpired LiveKit join JWT signed
+// by this server and returns the authenticated participant identity and room.
+// Implementations must never include raw JWTs in returned errors.
+type IdentityTokenVerifier interface {
+	VerifyActiveJoinToken(rawToken string) (identity string, roomName string, err error)
+}
+
 // TokenMinter mints LiveKit room join tokens.
 type TokenMinter interface {
 	MintJoinToken(req TokenRequest) (TokenResult, error)
@@ -333,6 +340,85 @@ func (m *Minter) VerifyPreviousJoinToken(rawToken, expectedIdentity, expectedRoo
 		return ErrInvalidPreviousToken
 	}
 	return nil
+}
+
+// VerifyActiveJoinToken verifies that rawToken is a strictly unexpired HS256
+// LiveKit join JWT signed by this Minter's API key/secret and returns its
+// authenticated participant identity (sub) and room name (video.room).
+func (m *Minter) VerifyActiveJoinToken(rawToken string) (string, string, error) {
+	raw := strings.TrimSpace(rawToken)
+	if strings.HasPrefix(strings.ToLower(raw), "bearer ") {
+		raw = strings.TrimSpace(raw[len("bearer "):])
+	}
+	if raw == "" {
+		return "", "", ErrInvalidPreviousToken
+	}
+
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return "", "", ErrInvalidPreviousToken
+	}
+
+	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return "", "", ErrInvalidPreviousToken
+	}
+	var header struct {
+		Alg string `json:"alg"`
+	}
+	if err := json.Unmarshal(headerBytes, &header); err != nil || header.Alg != "HS256" {
+		return "", "", ErrInvalidPreviousToken
+	}
+
+	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return "", "", ErrInvalidPreviousToken
+	}
+	mac := hmac.New(sha256.New, []byte(m.apiSecret))
+	_, _ = mac.Write([]byte(parts[0]))
+	_, _ = mac.Write([]byte("."))
+	_, _ = mac.Write([]byte(parts[1]))
+	expectedSig := mac.Sum(nil)
+	if subtle.ConstantTimeCompare(sigBytes, expectedSig) != 1 {
+		return "", "", ErrInvalidPreviousToken
+	}
+
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", "", ErrInvalidPreviousToken
+	}
+	var claims struct {
+		Iss   string `json:"iss"`
+		Sub   string `json:"sub"`
+		Exp   int64  `json:"exp"`
+		Nbf   int64  `json:"nbf"`
+		Video *struct {
+			Room     string `json:"room"`
+			RoomJoin bool   `json:"roomJoin"`
+		} `json:"video"`
+	}
+	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+		return "", "", ErrInvalidPreviousToken
+	}
+	if subtle.ConstantTimeCompare([]byte(claims.Iss), []byte(m.apiKey)) != 1 {
+		return "", "", ErrInvalidPreviousToken
+	}
+	identity := strings.TrimSpace(claims.Sub)
+	if identity == "" {
+		return "", "", ErrInvalidPreviousToken
+	}
+	if claims.Video == nil || !claims.Video.RoomJoin || strings.TrimSpace(claims.Video.Room) == "" {
+		return "", "", ErrInvalidPreviousToken
+	}
+
+	now := m.now().UTC()
+	if claims.Nbf > 0 && time.Unix(claims.Nbf, 0).UTC().After(now.Add(previousTokenClockSkew)) {
+		return "", "", ErrInvalidPreviousToken
+	}
+	if claims.Exp <= 0 || !now.Before(time.Unix(claims.Exp, 0).UTC()) {
+		return "", "", ErrInvalidPreviousToken
+	}
+	return identity, strings.TrimSpace(claims.Video.Room), nil
 }
 
 // Verify checks a LiveKit webhook Authorization header JWT against the configured

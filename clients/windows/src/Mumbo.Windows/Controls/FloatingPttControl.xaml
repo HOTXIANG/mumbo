@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Mumbo.Windows.Controls.FloatingPttControl"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Width="92"
+    Height="92"
+    IsTabStop="True"
+    UseSystemFocusVisuals="False"
+    AutomationProperties.Name="Push to Talk"
+    AutomationProperties.HelpText="Hold to transmit audio; drag to reposition"
+    ToolTipService.ToolTip="Hold to talk (drag to move)">
+
+    <UserControl.RenderTransform>
+        <TranslateTransform x:Name="DragTranslateTransform" X="0" Y="0" />
+    </UserControl.RenderTransform>
+
+    <Grid x:Name="PttRootGrid"
+          Width="92"
+          Height="92"
+          Background="Transparent">
+        <!-- Subtle active transmit halo ring -->
+        <Ellipse x:Name="ActiveHalo"
+                 Width="88"
+                 Height="88"
+                 HorizontalAlignment="Center"
+                 VerticalAlignment="Center"
+                 Stroke="#66FF3B30"
+                 StrokeThickness="2"
+                 Opacity="0"
+                 IsHitTestVisible="False" />
+
+        <!-- 80x80 circular floating PTT button matching NeoMumble PTTButton.swift -->
+        <Border x:Name="PttCircle"
+                Width="80"
+                Height="80"
+                CornerRadius="40"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                Background="#FF007AFF"
+                BorderBrush="#40FFFFFF"
+                BorderThickness="1.5"
+                RenderTransformOrigin="0.5,0.5"
+                Translation="0,0,16"
+                PointerPressed="PttCircle_PointerPressed"
+                PointerMoved="PttCircle_PointerMoved"
+                PointerReleased="PttCircle_PointerReleased"
+                PointerCanceled="PttCircle_PointerCanceled"
+                PointerCaptureLost="PttCircle_PointerCaptureLost">
+            <Border.Shadow>
+                <ThemeShadow />
+            </Border.Shadow>
+            <Border.RenderTransform>
+                <ScaleTransform x:Name="PttScaleTransform" ScaleX="1.0" ScaleY="1.0" />
+            </Border.RenderTransform>
+
+            <FontIcon x:Name="MicIcon"
+                      Glyph="&#xEC54;"
+                      FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                      FontSize="30"
+                      Foreground="#FFFFFFFF"
+                      HorizontalAlignment="Center"
+                      VerticalAlignment="Center"
+                      IsHitTestVisible="False" />
+        </Border>
+    </Grid>
+</UserControl>
