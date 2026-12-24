@@ -3,6 +3,7 @@
 This document audits the SwiftUI layer of **NeoMumble** (`/Users/hotxiang/Coding/mumble-iphoneos`, ~38,932 lines of Swift under `Source/Classes/SwiftUI/`, targeting iOS 17+ / macOS 14+) and maps each module to its target architecture in **Mumbo** (`clients/apple`), which replaces **MumbleKit (ObjC MRC) + Murmur** with **LiveKit Swift SDK + Mumbo Go Control Plane (`server/`)**.
 
 > Source audit baseline: `CLAUDE.md`, `MIXER_ARCHITECTURE.md`, and `Source/Classes/SwiftUI/**` (read-only audit).
+> Visual reference archive (screenshots, Glass logo assets, extracted design tokens, and screen catalog): [`../ui-reference/neomumble/README.md`](../ui-reference/neomumble/README.md).
 
 ## Migration Disposition Legend
 
