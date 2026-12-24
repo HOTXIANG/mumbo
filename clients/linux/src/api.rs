@@ -4,9 +4,9 @@
 //! [`StdHttpTransport`] provides zero-extra-dependency `http://` networking via
 //! `std::net::TcpStream` for local development and integration testing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,7 +48,710 @@ impl Default for ChannelCapabilities {
 }
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_SSE_READ_TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SSE_HEADER_BYTES: usize = 64 * 1024;
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+const MAX_SSE_DATA_BYTES: usize = 2 * 1024 * 1024;
+
+/// Public event types emitted by `GET /api/v1/events` (`server/internal/api/events_stream.go`).
+pub const SSE_EVENT_CHANNEL_CREATED: &str = "channel_created";
+pub const SSE_EVENT_CHANNEL_UPDATED: &str = "channel_updated";
+pub const SSE_EVENT_CHANNEL_DELETED: &str = "channel_deleted";
+pub const SSE_EVENT_PRESENCE_UPDATED: &str = "presence_updated";
+pub const SSE_EVENT_LAG: &str = "lag";
+
+/// Wire-format JSON payload for `GET /api/v1/events` frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicEvent {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub timestamp: String,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    #[serde(default)]
+    pub room_name: Option<String>,
+    #[serde(default)]
+    pub identity: Option<String>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub channel: Option<Channel>,
+    #[serde(default)]
+    pub participants: Option<Vec<PresenceParticipant>>,
+}
+
+/// Raw Server-Sent Event frame emitted by [`SseParser`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SseFrame {
+    pub id: Option<String>,
+    pub event: Option<String>,
+    pub data: String,
+}
+
+/// Typed control-plane event decoded from a `GET /api/v1/events` SSE frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedSseEvent {
+    ChannelCreated {
+        channel: Channel,
+        capabilities: ChannelCapabilities,
+    },
+    ChannelUpdated {
+        channel: Channel,
+        capabilities: ChannelCapabilities,
+    },
+    ChannelDeleted {
+        channel_id: String,
+    },
+    PresenceUpdated {
+        channel_id: Option<String>,
+        room_name: Option<String>,
+        identity: Option<String>,
+        action: Option<String>,
+        participants: Vec<PresenceParticipant>,
+    },
+    Lag {
+        reason: String,
+        after_id: Option<u64>,
+        dropped: Option<u64>,
+    },
+}
+
+/// Incremental, chunk-boundary-safe Server-Sent Events parser.
+///
+/// Handles `\n`, `\r\n`, and lone `\r` line endings split across arbitrary byte
+/// chunks, ignores comment/heartbeat lines starting with `:`, concatenates
+/// repeated `data:` lines with `\n`, and ignores `id:` values containing NUL.
+#[derive(Debug, Default)]
+pub struct SseParser {
+    line_buf: Vec<u8>,
+    pending_cr: bool,
+    cur_event: Option<String>,
+    cur_data: String,
+    has_data: bool,
+    last_event_id: Option<String>,
+}
+
+impl SseParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the most recent valid `id:` value observed on the stream.
+    pub fn last_event_id(&self) -> Option<&str> {
+        self.last_event_id.as_deref()
+    }
+
+    /// Feeds an arbitrary chunk of UTF-8 SSE bytes and returns all completed frames.
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseFrame>, ApiError> {
+        let mut frames = Vec::new();
+        for &byte in chunk {
+            if self.pending_cr {
+                self.pending_cr = false;
+                if byte == b'\n' {
+                    continue;
+                }
+            }
+            if byte == b'\r' {
+                self.pending_cr = true;
+                self.process_line(&mut frames)?;
+            } else if byte == b'\n' {
+                self.process_line(&mut frames)?;
+            } else {
+                if self.line_buf.len() >= MAX_SSE_LINE_BYTES {
+                    return Err(ApiError::Transport(
+                        "SSE line exceeded 1 MiB safety limit".to_string(),
+                    ));
+                }
+                self.line_buf.push(byte);
+            }
+        }
+        Ok(frames)
+    }
+
+    /// Flushes any trailing buffered frame on EOF if data lines were received.
+    pub fn finish(&mut self) -> Result<Option<SseFrame>, ApiError> {
+        if !self.line_buf.is_empty() {
+            let mut tmp = Vec::new();
+            self.process_line(&mut tmp)?;
+            if let Some(frame) = tmp.into_iter().next() {
+                return Ok(Some(frame));
+            }
+        }
+        Ok(self.dispatch_frame())
+    }
+
+    fn process_line(&mut self, frames: &mut Vec<SseFrame>) -> Result<(), ApiError> {
+        let line = String::from_utf8_lossy(&self.line_buf).into_owned();
+        self.line_buf.clear();
+
+        if line.is_empty() {
+            if let Some(frame) = self.dispatch_frame() {
+                frames.push(frame);
+            }
+            return Ok(());
+        }
+        // Comment / heartbeat line (`: connected`, `: keepalive`).
+        if line.starts_with(':') {
+            return Ok(());
+        }
+
+        let (field, raw_value) = match line.split_once(':') {
+            Some((k, v)) => (k, v.strip_prefix(' ').unwrap_or(v)),
+            None => (line.as_str(), ""),
+        };
+
+        match field {
+            "event" => {
+                self.cur_event = Some(raw_value.to_string());
+            }
+            "data" => {
+                let extra = usize::from(self.has_data) + raw_value.len();
+                if self.cur_data.len().saturating_add(extra) > MAX_SSE_DATA_BYTES {
+                    return Err(ApiError::Transport(
+                        "SSE event payload exceeded 2 MiB safety limit".to_string(),
+                    ));
+                }
+                if self.has_data {
+                    self.cur_data.push('\n');
+                }
+                self.cur_data.push_str(raw_value);
+                self.has_data = true;
+            }
+            "id" if !raw_value.contains('\0') => {
+                self.last_event_id = Some(raw_value.to_string());
+            }
+            _ => {
+                // Unknown fields and `retry:` are safely ignored.
+            }
+        }
+        Ok(())
+    }
+
+    fn dispatch_frame(&mut self) -> Option<SseFrame> {
+        let event = self.cur_event.take();
+        if !self.has_data {
+            self.cur_data.clear();
+            return None;
+        }
+        self.has_data = false;
+        let data = std::mem::take(&mut self.cur_data);
+        Some(SseFrame {
+            id: self.last_event_id.clone(),
+            event,
+            data,
+        })
+    }
+}
+
+/// Decodes a raw [`SseFrame`] into a typed [`DecodedSseEvent`].
+///
+/// Malformed JSON payloads, unknown event types, and incomplete frames are
+/// safely ignored by returning `None`.
+pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
+    let payload: serde_json::Value = serde_json::from_str(&frame.data).ok()?;
+    let frame_event = frame
+        .event
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if frame_event == Some(SSE_EVENT_LAG) {
+        let reason = payload
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("lag")
+            .to_string();
+        let after_id = payload.get("after_id").and_then(|v| v.as_u64());
+        let dropped = payload.get("dropped").and_then(|v| v.as_u64());
+        return Some(DecodedSseEvent::Lag {
+            reason,
+            after_id,
+            dropped,
+        });
+    }
+
+    let event_type =
+        frame_event.or_else(|| payload.get("type").and_then(|v| v.as_str()).map(str::trim))?;
+
+    match event_type {
+        SSE_EVENT_CHANNEL_CREATED | SSE_EVENT_CHANNEL_UPDATED => {
+            let channel_val = payload.get("channel")?;
+            let channel: Channel = serde_json::from_value(channel_val.clone()).ok()?;
+            let capabilities: ChannelCapabilities =
+                serde_json::from_value(channel_val.clone()).unwrap_or_default();
+            if event_type == SSE_EVENT_CHANNEL_CREATED {
+                Some(DecodedSseEvent::ChannelCreated {
+                    channel,
+                    capabilities,
+                })
+            } else {
+                Some(DecodedSseEvent::ChannelUpdated {
+                    channel,
+                    capabilities,
+                })
+            }
+        }
+        SSE_EVENT_CHANNEL_DELETED => {
+            let channel_id = payload
+                .get("channel_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    payload
+                        .get("channel")
+                        .and_then(|c| c.get("id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })?
+                .to_string();
+            Some(DecodedSseEvent::ChannelDeleted { channel_id })
+        }
+        SSE_EVENT_PRESENCE_UPDATED => {
+            let participants: Vec<PresenceParticipant> = match payload.get("participants") {
+                Some(v) if !v.is_null() => serde_json::from_value(v.clone()).ok()?,
+                _ => Vec::new(),
+            };
+            Some(DecodedSseEvent::PresenceUpdated {
+                channel_id: payload
+                    .get("channel_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                room_name: payload
+                    .get("room_name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                identity: payload
+                    .get("identity")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                action: payload
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                participants,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` when the server rejected `Last-Event-ID` with HTTP 400 so the
+/// caller should clear the cursor and perform a clean full resync.
+pub fn should_clear_last_event_id(err: &ApiError) -> bool {
+    matches!(
+        err,
+        ApiError::Http { status: 400, code, .. } if code == "invalid_last_event_id"
+    )
+}
+
+/// Raw streaming HTTP response for `GET /api/v1/events`.
+pub struct SseStreamResponse {
+    pub status: u16,
+    pub reader: Box<dyn Read + Send>,
+}
+
+/// Pluggable streaming transport for Server-Sent Events (`GET /api/v1/events`).
+pub trait SseTransport: Send + Sync {
+    fn open_events_stream(
+        &self,
+        url: &str,
+        last_event_id: Option<&str>,
+    ) -> Result<SseStreamResponse, ApiError>;
+}
+
+/// Zero-dependency HTTP/1.1 streaming SSE transport supporting `http://` URLs
+/// and incremental `Transfer-Encoding: chunked` decoding.
+#[derive(Debug, Clone)]
+pub struct StdSseTransport {
+    connect_timeout: Duration,
+    read_timeout: Duration,
+}
+
+impl Default for StdSseTransport {
+    fn default() -> Self {
+        Self {
+            connect_timeout: DEFAULT_TIMEOUT,
+            read_timeout: DEFAULT_SSE_READ_TIMEOUT,
+        }
+    }
+}
+
+impl StdSseTransport {
+    pub fn new(connect_timeout: Duration, read_timeout: Duration) -> Self {
+        Self {
+            connect_timeout,
+            read_timeout,
+        }
+    }
+}
+
+impl SseTransport for StdSseTransport {
+    fn open_events_stream(
+        &self,
+        url: &str,
+        last_event_id: Option<&str>,
+    ) -> Result<SseStreamResponse, ApiError> {
+        let parsed = ParsedUrl::parse(url)?;
+        if let Some(id) = last_event_id {
+            if has_ctl_or_whitespace(id) {
+                return Err(ApiError::InvalidArgument(
+                    "Last-Event-ID must not contain whitespace or control characters".to_string(),
+                ));
+            }
+        }
+
+        let addr_str = format!("{}:{}", parsed.connect_host(), parsed.port);
+        let mut addrs = addr_str
+            .to_socket_addrs()
+            .map_err(|err| ApiError::Transport(format!("resolve {addr_str}: {err}")))?;
+        let sock_addr = addrs
+            .next()
+            .ok_or_else(|| ApiError::Transport(format!("no addresses resolved for {addr_str}")))?;
+
+        let mut stream = TcpStream::connect_timeout(&sock_addr, self.connect_timeout)
+            .map_err(|err| ApiError::Transport(format!("connect {addr_str}: {err}")))?;
+        let _ = stream.set_read_timeout(Some(self.read_timeout));
+        let _ = stream.set_write_timeout(Some(self.connect_timeout));
+
+        let mut raw = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n",
+            parsed.path_and_query,
+            parsed.host_header()
+        );
+        if let Some(id) = last_event_id.map(str::trim).filter(|s| !s.is_empty()) {
+            raw.push_str(&format!("Last-Event-ID: {id}\r\n"));
+        }
+        raw.push_str("\r\n");
+
+        stream
+            .write_all(raw.as_bytes())
+            .map_err(|err| ApiError::Transport(format!("write SSE request headers: {err}")))?;
+        stream
+            .flush()
+            .map_err(|err| ApiError::Transport(format!("flush SSE request: {err}")))?;
+
+        let (head_bytes, leftover) = read_http_header_bytes(&mut stream)?;
+        let (status, is_chunked) = parse_sse_response_head(&head_bytes)?;
+
+        let chained = Cursor::new(leftover).chain(stream);
+        if !(200..300).contains(&status) {
+            let mut err_body = Vec::new();
+            let reader: Box<dyn Read> = if is_chunked {
+                Box::new(ChunkedStreamReader::new(chained))
+            } else {
+                Box::new(chained)
+            };
+            let _ = reader.take(64 * 1024).read_to_end(&mut err_body);
+            return Err(build_http_error(&HttpResponse {
+                status,
+                body: err_body,
+            }));
+        }
+
+        let reader: Box<dyn Read + Send> = if is_chunked {
+            Box::new(ChunkedStreamReader::new(chained))
+        } else {
+            Box::new(chained)
+        };
+        Ok(SseStreamResponse { status, reader })
+    }
+}
+
+/// Pull-based reader yielding decoded [`DecodedSseEvent`]s from an SSE stream
+/// while tracking the latest valid numeric `Last-Event-ID` cursor.
+pub struct SseEventReader {
+    reader: Box<dyn Read + Send>,
+    parser: SseParser,
+    buf: [u8; 4096],
+    pending: VecDeque<DecodedSseEvent>,
+    last_numeric_event_id: Option<String>,
+    eof: bool,
+}
+
+impl SseEventReader {
+    pub fn from_reader(reader: Box<dyn Read + Send>, initial_last_event_id: Option<&str>) -> Self {
+        let initial = initial_last_event_id
+            .map(str::trim)
+            .filter(|s| is_valid_numeric_event_id(s))
+            .map(str::to_string);
+        Self {
+            reader,
+            parser: SseParser::new(),
+            buf: [0u8; 4096],
+            pending: VecDeque::new(),
+            last_numeric_event_id: initial,
+            eof: false,
+        }
+    }
+
+    /// Returns the last valid numeric event ID seen on this stream, safe to
+    /// send as `Last-Event-ID` on reconnect to `mumbo-server`.
+    pub fn last_event_id(&self) -> Option<&str> {
+        self.last_numeric_event_id.as_deref()
+    }
+
+    /// Reads and returns the next decoded event, skipping comments, heartbeats,
+    /// unknown event types, and malformed JSON frames.
+    ///
+    /// Returns `Ok(None)` when the stream ends cleanly.
+    pub fn next_event(&mut self) -> Result<Option<DecodedSseEvent>, ApiError> {
+        loop {
+            if let Some(ev) = self.pending.pop_front() {
+                return Ok(Some(ev));
+            }
+            if self.eof {
+                return Ok(None);
+            }
+            match self.reader.read(&mut self.buf) {
+                Ok(0) => {
+                    self.eof = true;
+                    if let Some(frame) = self.parser.finish()? {
+                        self.enqueue_frame(frame, true);
+                    }
+                }
+                Ok(n) => {
+                    let frames = self.parser.push(&self.buf[..n])?;
+                    for frame in frames {
+                        self.enqueue_frame(frame, false);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    return Err(ApiError::Transport(format!("read SSE stream: {err}")));
+                }
+            }
+        }
+    }
+
+    fn enqueue_frame(&mut self, frame: SseFrame, is_eof_partial: bool) {
+        let decoded = decode_sse_frame(&frame);
+        // Only advance the cursor for truncated EOF frames (missing terminating
+        // blank line) when the payload actually decoded cleanly, so reconnect
+        // replays any cut-off event.
+        if !is_eof_partial || decoded.is_some() {
+            if let Some(id) = frame
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| is_valid_numeric_event_id(s))
+            {
+                self.last_numeric_event_id = Some(id.to_string());
+            }
+        }
+        if let Some(event) = decoded {
+            self.pending.push_back(event);
+        }
+    }
+}
+
+fn is_valid_numeric_event_id(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u64>().is_ok()
+}
+
+fn read_http_header_bytes<R: Read>(reader: &mut R) -> Result<(Vec<u8>, Vec<u8>), ApiError> {
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = match reader.read(&mut tmp) {
+            Ok(0) => {
+                return Err(ApiError::Transport(
+                    "unexpected EOF while reading SSE response headers".to_string(),
+                ));
+            }
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(ApiError::Transport(format!(
+                    "read SSE response headers: {err}"
+                )));
+            }
+        };
+        raw.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            let leftover = raw.split_off(pos + 4);
+            raw.truncate(pos);
+            return Ok((raw, leftover));
+        }
+        if raw.len() > MAX_SSE_HEADER_BYTES {
+            return Err(ApiError::Transport(
+                "SSE response headers exceeded 64 KiB safety limit".to_string(),
+            ));
+        }
+    }
+}
+
+fn parse_sse_response_head(head_bytes: &[u8]) -> Result<(u16, bool), ApiError> {
+    let head = std::str::from_utf8(head_bytes)
+        .map_err(|_| ApiError::Transport("non-UTF-8 SSE response headers".to_string()))?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| ApiError::Transport("missing HTTP status line".to_string()))?;
+    let mut parts = status_line.split_whitespace();
+    let proto = parts
+        .next()
+        .ok_or_else(|| ApiError::Transport(format!("invalid HTTP status line: {status_line}")))?;
+    if proto != "HTTP/1.0" && proto != "HTTP/1.1" {
+        return Err(ApiError::Transport(format!(
+            "unsupported HTTP protocol version in status line: {status_line}"
+        )));
+    }
+    let status = parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|code| (100..=599).contains(code))
+        .ok_or_else(|| ApiError::Transport(format!("invalid HTTP status line: {status_line}")))?;
+
+    let mut is_chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+        }
+    }
+    Ok((status, is_chunked))
+}
+
+/// Streaming HTTP/1.1 `Transfer-Encoding: chunked` decoder yielding chunk
+/// payload bytes immediately without waiting for subsequent chunks.
+struct ChunkedStreamReader<R> {
+    inner: R,
+    remaining: usize,
+    need_crlf: bool,
+    done: bool,
+}
+
+impl<R: Read> ChunkedStreamReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            remaining: 0,
+            need_crlf: false,
+            done: false,
+        }
+    }
+
+    fn read_byte(&mut self) -> std::io::Result<Option<u8>> {
+        let mut b = [0u8; 1];
+        loop {
+            match self.inner.read(&mut b) {
+                Ok(0) => return Ok(None),
+                Ok(_) => return Ok(Some(b[0])),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn read_line_crlf(&mut self) -> std::io::Result<Option<String>> {
+        let mut line = Vec::new();
+        loop {
+            let Some(b) = self.read_byte()? else {
+                if line.is_empty() {
+                    return Ok(None);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated chunk line",
+                ));
+            };
+            if b == b'\n' {
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                } else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "chunk line missing CR before LF",
+                    ));
+                }
+                let text = String::from_utf8(line).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid UTF-8 chunk size")
+                })?;
+                return Ok(Some(text));
+            }
+            if line.len() >= 1024 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "chunk size line too long",
+                ));
+            }
+            line.push(b);
+        }
+    }
+}
+
+impl<R: Read> Read for ChunkedStreamReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.done || buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.need_crlf {
+                let line = self.read_line_crlf()?;
+                if line.as_deref() != Some("") {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "missing CRLF after chunk payload",
+                    ));
+                }
+                self.need_crlf = false;
+            }
+            if self.remaining > 0 {
+                let to_read = buf.len().min(self.remaining);
+                let n = self.inner.read(&mut buf[..to_read])?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated chunk payload",
+                    ));
+                }
+                self.remaining -= n;
+                if self.remaining == 0 {
+                    self.need_crlf = true;
+                }
+                return Ok(n);
+            }
+            let Some(size_line) = self.read_line_crlf()? else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF before terminating zero chunk",
+                ));
+            };
+            let hex = size_line.split(';').next().unwrap_or(&size_line).trim();
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid chunk size",
+                ));
+            }
+            let size = usize::from_str_radix(hex, 16).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "chunk size overflow")
+            })?;
+            if size == 0 {
+                // Consume terminating empty line (ignoring any trailers up to blank line).
+                loop {
+                    match self.read_line_crlf()? {
+                        Some(trailer) if trailer.is_empty() => break,
+                        Some(_) => continue,
+                        None => break,
+                    }
+                }
+                self.done = true;
+                return Ok(0);
+            }
+            self.remaining = size;
+        }
+    }
+}
 
 /// Errors returned by [`MumboApiClient`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -312,6 +1015,39 @@ impl MumboApiClient {
     pub fn list_presence(&self) -> Result<Vec<PresenceParticipant>, ApiError> {
         let resp: PresenceResponse = self.get_json("/api/v1/presence")?;
         Ok(resp.participants)
+    }
+
+    /// Returns the SSE event-stream URL (`GET /api/v1/events`).
+    pub fn events_url(&self) -> String {
+        format!("{}/api/v1/events", self.base_url)
+    }
+
+    /// Opens `GET /api/v1/events` using the default [`StdSseTransport`].
+    pub fn open_events_stream(
+        &self,
+        last_event_id: Option<&str>,
+    ) -> Result<SseEventReader, ApiError> {
+        self.open_events_stream_with(&StdSseTransport::default(), last_event_id)
+    }
+
+    /// Opens `GET /api/v1/events` using a pluggable [`SseTransport`].
+    pub fn open_events_stream_with(
+        &self,
+        transport: &dyn SseTransport,
+        last_event_id: Option<&str>,
+    ) -> Result<SseEventReader, ApiError> {
+        let url = self.events_url();
+        let resp = transport.open_events_stream(&url, last_event_id)?;
+        if !(200..300).contains(&resp.status) {
+            let mut body = Vec::new();
+            let reader = resp.reader;
+            let _ = reader.take(64 * 1024).read_to_end(&mut body);
+            return Err(build_http_error(&HttpResponse {
+                status: resp.status,
+                body,
+            }));
+        }
+        Ok(SseEventReader::from_reader(resp.reader, last_event_id))
     }
 
     fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
@@ -965,5 +1701,299 @@ mod tests {
             let err = decode_chunked_body(evil.as_bytes()).expect_err("must reject overflow");
             assert!(matches!(err, ApiError::Transport(_)));
         }
+    }
+
+    struct ScriptedSseTransport {
+        seen_ids: Mutex<Vec<Option<String>>>,
+        responses: Mutex<Vec<Result<SseStreamResponse, ApiError>>>,
+    }
+
+    impl ScriptedSseTransport {
+        fn new(responses: Vec<Result<SseStreamResponse, ApiError>>) -> Self {
+            Self {
+                seen_ids: Mutex::new(Vec::new()),
+                responses: Mutex::new(responses),
+            }
+        }
+
+        fn seen_ids(&self) -> Vec<Option<String>> {
+            self.seen_ids.lock().unwrap().clone()
+        }
+    }
+
+    impl SseTransport for ScriptedSseTransport {
+        fn open_events_stream(
+            &self,
+            url: &str,
+            last_event_id: Option<&str>,
+        ) -> Result<SseStreamResponse, ApiError> {
+            assert!(url.ends_with("/api/v1/events"));
+            self.seen_ids
+                .lock()
+                .unwrap()
+                .push(last_event_id.map(str::to_string));
+            self.responses.lock().unwrap().remove(0)
+        }
+    }
+
+    struct ChunkedMockReader {
+        chunks: VecDeque<std::io::Result<Vec<u8>>>,
+    }
+
+    impl Read for ChunkedMockReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.chunks.pop_front() {
+                Some(Ok(data)) => {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    if n < data.len() {
+                        self.chunks.push_front(Ok(data[n..].to_vec()));
+                    }
+                    Ok(n)
+                }
+                Some(Err(err)) => Err(err),
+                None => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn sse_parser_handles_fragmented_chunks_crlf_comments_and_multiline_data() {
+        let mut parser = SseParser::new();
+        let parts = [
+            b": connec" as &[u8],
+            b"ted\r",
+            b"\n",
+            b"id: 7\r\nevent: channel_cre",
+            b"ated\r\ndata: {\"type\":\"channel_created\",",
+            b"\r",
+            b"\ndata: \"channel\":{\"id\":\"gen\",\"parent_id\":\"root\",\"name\":\"General\",\"room_name\":\"mumbo-gen\"}}\n\n",
+            b": keepalive\n\n",
+            b"id: bad\0id\nevent: presence_updated\ndata: {not-json}\n\n",
+        ];
+
+        let mut all_frames = Vec::new();
+        for part in parts {
+            all_frames.extend(parser.push(part).expect("push"));
+        }
+        assert!(parser.finish().expect("finish").is_none());
+
+        assert_eq!(all_frames.len(), 2);
+        assert_eq!(all_frames[0].id.as_deref(), Some("7"));
+        assert_eq!(all_frames[0].event.as_deref(), Some("channel_created"));
+        assert!(decode_sse_frame(&all_frames[0]).is_some());
+
+        // NUL in `id:` is ignored per SSE spec; invalid JSON returns None cleanly.
+        assert_eq!(all_frames[1].id.as_deref(), Some("7"));
+        assert!(decode_sse_frame(&all_frames[1]).is_none());
+    }
+
+    #[test]
+    fn sse_event_reader_decodes_all_public_events_and_tracks_numeric_last_event_id() {
+        let raw = concat!(
+            ": connected\n\n",
+            "id: 10\nevent: channel_created\ndata: {\"id\":10,\"type\":\"channel_created\",\"channel\":{\"id\":\"gen\",\"parent_id\":\"root\",\"name\":\"General\",\"room_name\":\"mumbo-gen\",\"e2ee_enabled\":true,\"e2ee_mode\":\"aes-gcm\",\"allow_screen_share\":false,\"allow_video\":true}}\n\n",
+            "id: 11\nevent: channel_updated\ndata: {\"id\":11,\"type\":\"channel_updated\",\"channel\":{\"id\":\"gen\",\"parent_id\":\"root\",\"name\":\"General 2\",\"room_name\":\"mumbo-gen\"}}\n\n",
+            "id: not-a-number\nevent: channel_deleted\ndata: {\"type\":\"channel_deleted\",\"channel_id\":\"old\"}\n\n",
+            "id: 12\nevent: presence_updated\ndata: {\"id\":12,\"type\":\"presence_updated\",\"channel_id\":\"gen\",\"room_name\":\"mumbo-gen\",\"identity\":\"alice\",\"action\":\"join\",\"participants\":[{\"identity\":\"alice\",\"display_name\":\"Alice\",\"channel_id\":\"gen\",\"room_name\":\"mumbo-gen\",\"is_muted\":false,\"joined_at\":\"2026-12-24T00:00:00Z\"}]}\n\n",
+            "event: lag\ndata: {\"reason\":\"replay_gap\",\"after_id\":5}\n\n",
+            "id: 13\nevent: unknown_event\ndata: {\"foo\":\"bar\"}\n\n",
+            "id: 14\nevent: presence_updated\ndata: {broken json\n\n",
+        );
+
+        let reader = ChunkedMockReader {
+            chunks: raw.as_bytes().chunks(13).map(|c| Ok(c.to_vec())).collect(),
+        };
+        let transport = ScriptedSseTransport::new(vec![Ok(SseStreamResponse {
+            status: 200,
+            reader: Box::new(reader),
+        })]);
+
+        let client = MumboApiClient::new("http://127.0.0.1:8080").unwrap();
+        let mut events = client
+            .open_events_stream_with(&transport, Some("9"))
+            .expect("open stream");
+
+        assert!(matches!(
+            events.next_event().unwrap(),
+            Some(DecodedSseEvent::ChannelCreated { channel, capabilities })
+            if channel.id == "gen" && capabilities.e2ee_enabled && !capabilities.allow_screen_share
+        ));
+        assert_eq!(events.last_event_id(), Some("10"));
+
+        assert!(matches!(
+            events.next_event().unwrap(),
+            Some(DecodedSseEvent::ChannelUpdated { channel, .. }) if channel.name == "General 2"
+        ));
+        assert_eq!(events.last_event_id(), Some("11"));
+
+        // Non-numeric ID must not overwrite the numeric Last-Event-ID cursor.
+        assert!(matches!(
+            events.next_event().unwrap(),
+            Some(DecodedSseEvent::ChannelDeleted { channel_id }) if channel_id == "old"
+        ));
+        assert_eq!(events.last_event_id(), Some("11"));
+
+        assert!(matches!(
+            events.next_event().unwrap(),
+            Some(DecodedSseEvent::PresenceUpdated { participants, .. })
+            if participants.len() == 1 && participants[0].identity == "alice"
+        ));
+        assert_eq!(events.last_event_id(), Some("12"));
+
+        assert!(matches!(
+            events.next_event().unwrap(),
+            Some(DecodedSseEvent::Lag { reason, after_id: Some(5), .. }) if reason == "replay_gap"
+        ));
+
+        // Unknown event and broken JSON are skipped until EOF.
+        assert_eq!(events.next_event().unwrap(), None);
+        assert_eq!(events.last_event_id(), Some("14"));
+        assert_eq!(transport.seen_ids(), vec![Some("9".to_string())]);
+    }
+
+    #[test]
+    fn sse_event_reader_surfaces_disconnect_error_and_invalid_last_event_id() {
+        let mid_stream = ChunkedMockReader {
+            chunks: VecDeque::from(vec![
+                Ok(b"id: 42\nevent: channel_deleted\ndata: {\"type\":\"channel_deleted\",\"channel_id\":\"c1\"}\n\n".to_vec()),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "reset",
+                )),
+            ]),
+        };
+        let transport = ScriptedSseTransport::new(vec![
+            Ok(SseStreamResponse {
+                status: 200,
+                reader: Box::new(mid_stream),
+            }),
+            Ok(SseStreamResponse {
+                status: 400,
+                reader: Box::new(Cursor::new(
+                    br#"{"error":{"code":"invalid_last_event_id","message":"bad id"}}"#.to_vec(),
+                )),
+            }),
+        ]);
+
+        let client = MumboApiClient::new("http://127.0.0.1:8080").unwrap();
+        let mut reader = client
+            .open_events_stream_with(&transport, None)
+            .expect("open");
+        assert!(matches!(
+            reader.next_event().unwrap(),
+            Some(DecodedSseEvent::ChannelDeleted { channel_id }) if channel_id == "c1"
+        ));
+        assert_eq!(reader.last_event_id(), Some("42"));
+        assert!(matches!(reader.next_event(), Err(ApiError::Transport(_))));
+
+        // Reconnect rejects invalid_last_event_id -> helper instructs cursor reset.
+        let err = client
+            .open_events_stream_with(&transport, reader.last_event_id())
+            .err()
+            .expect("expected 400");
+        assert!(should_clear_last_event_id(&err));
+        assert_eq!(transport.seen_ids(), vec![None, Some("42".to_string())]);
+    }
+
+    #[test]
+    fn std_sse_transport_streams_chunked_loopback_and_sends_last_event_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut req = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                req.push_str(&line);
+            }
+            assert!(req.starts_with("GET /api/v1/events HTTP/1.1\r\n"));
+            assert!(req.contains("Last-Event-ID: 55\r\n"));
+            assert!(req.contains("Accept: text/event-stream\r\n"));
+
+            let frame1 = ": connected\n\n";
+            let frame2 = "id: 56\nevent: channel_created\ndata: {\"id\":56,\"type\":\"channel_created\",\"channel\":{\"id\":\"voice\",\"parent_id\":\"root\",\"name\":\"Voice\",\"room_name\":\"mumbo-voice\"}}\n\n";
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            stream.write_all(head.as_bytes()).unwrap();
+            stream
+                .write_all(format!("{:x}\r\n{frame1}\r\n", frame1.len()).as_bytes())
+                .unwrap();
+            stream.flush().unwrap();
+            stream
+                .write_all(format!("{:x}\r\n{frame2}\r\n0\r\n\r\n", frame2.len()).as_bytes())
+                .unwrap();
+            stream.flush().unwrap();
+        });
+
+        let client = MumboApiClient::new(&format!("http://{addr}")).unwrap();
+        let transport = StdSseTransport::new(Duration::from_secs(3), Duration::from_secs(3));
+        let mut events = client
+            .open_events_stream_with(&transport, Some("55"))
+            .expect("open loopback sse");
+
+        match events.next_event().expect("read event") {
+            Some(DecodedSseEvent::ChannelCreated { channel, .. }) => {
+                assert_eq!(channel.id, "voice");
+                assert_eq!(channel.name, "Voice");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(events.last_event_id(), Some("56"));
+        assert_eq!(events.next_event().expect("eof"), None);
+        server.join().unwrap();
+
+        // Reject CRLF injection in Last-Event-ID without echoing the header value.
+        let err = transport
+            .open_events_stream(
+                &format!("http://{addr}/api/v1/events"),
+                Some("1\r\nX-Evil: 1"),
+            )
+            .err()
+            .expect("must reject header injection");
+        assert!(matches!(err, ApiError::InvalidArgument(_)));
+        assert!(!err.to_string().contains("X-Evil"));
+    }
+
+    #[test]
+    fn sse_event_reader_does_not_advance_cursor_on_truncated_eof_frame() {
+        let raw_truncated = concat!(
+            "id: 10\nevent: channel_deleted\ndata: {\"type\":\"channel_deleted\",\"channel_id\":\"c1\"}\n\n",
+            "id: 99\nevent: channel_created\ndata: {\"type\":\"channel_created\",\"channel\":{\"id\":\"cut"
+        );
+        let mut reader = SseEventReader::from_reader(
+            Box::new(Cursor::new(raw_truncated.as_bytes().to_vec())),
+            None,
+        );
+        assert!(matches!(
+            reader.next_event().unwrap(),
+            Some(DecodedSseEvent::ChannelDeleted { channel_id }) if channel_id == "c1"
+        ));
+        assert_eq!(reader.last_event_id(), Some("10"));
+        assert_eq!(reader.next_event().unwrap(), None);
+        // Truncated frame at EOF without blank terminator must NOT advance cursor to 99.
+        assert_eq!(reader.last_event_id(), Some("10"));
+
+        // Complete valid JSON frame at EOF still decodes and advances cursor.
+        let raw_valid_eof = concat!(
+            "id: 10\nevent: channel_deleted\ndata: {\"type\":\"channel_deleted\",\"channel_id\":\"c1\"}\n\n",
+            "id: 11\nevent: channel_deleted\ndata: {\"type\":\"channel_deleted\",\"channel_id\":\"c2\"}"
+        );
+        let mut reader2 = SseEventReader::from_reader(
+            Box::new(Cursor::new(raw_valid_eof.as_bytes().to_vec())),
+            None,
+        );
+        assert!(reader2.next_event().unwrap().is_some());
+        assert!(matches!(
+            reader2.next_event().unwrap(),
+            Some(DecodedSseEvent::ChannelDeleted { channel_id }) if channel_id == "c2"
+        ));
+        assert_eq!(reader2.last_event_id(), Some("11"));
+        assert_eq!(reader2.next_event().unwrap(), None);
     }
 }

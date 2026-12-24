@@ -1,5 +1,12 @@
 package com.mumbo.core.network
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.SerializationException
@@ -49,6 +56,15 @@ interface MumboControlPlaneClient {
     suspend fun deleteChannel(id: String)
     suspend fun createChannelToken(channelId: String, request: CreateTokenRequest): JoinTokenResponse
     suspend fun listPresence(): List<PresenceParticipant>
+
+    /**
+     * Subscribes to the real-time Server-Sent Events stream at `GET /api/v1/events`.
+     * Implementations should reconnect with exponential backoff and send `Last-Event-ID`.
+     */
+    fun streamEvents(
+        lastEventId: String? = null,
+        types: List<String> = emptyList(),
+    ): Flow<PublicEvent> = emptyFlow()
 }
 
 /**
@@ -115,6 +131,100 @@ class MumboApiClient(
 
     override suspend fun listPresence(): List<PresenceParticipant> {
         return get(PresenceResponse.serializer(), "api", "v1", "presence").participants
+    }
+
+    override fun streamEvents(
+        lastEventId: String?,
+        types: List<String>,
+    ): Flow<PublicEvent> = flow {
+        val sseClient = client.newBuilder()
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .build()
+
+        var cursor: String? = lastEventId?.takeIf { it.isNotBlank() }
+        var attempt = 0
+
+        while (currentCoroutineContext().isActive) {
+            val urlBuilder = parsedBaseUrl.newBuilder()
+                .addPathSegment("api")
+                .addPathSegment("v1")
+                .addPathSegment("events")
+            val cleanTypes = types.map { it.trim() }.filter { it.isNotEmpty() }
+            if (cleanTypes.isNotEmpty()) {
+                urlBuilder.addQueryParameter("types", cleanTypes.joinToString(","))
+            }
+
+            val reqBuilder = Request.Builder()
+                .url(urlBuilder.build())
+                .header("Accept", SSE_MEDIA_TYPE_VALUE)
+                .header("Cache-Control", "no-cache")
+                .get()
+            cursor?.let { reqBuilder.header("Last-Event-ID", it) }
+
+            var retryDelayMs = computeBackoffMs(attempt)
+            try {
+                val response = sseClient.newCall(reqBuilder.build()).await()
+                response.use { res ->
+                    if (!res.isSuccessful) {
+                        val rawBody = res.body?.string().orEmpty()
+                        throw MumboApiException.HttpError(
+                            statusCode = res.code,
+                            code = if (res.code == 404 || res.code == 405) "sse_unsupported" else "http_error",
+                            detailMessage = rawBody.ifBlank { res.message.ifBlank { "SSE request failed" } },
+                        )
+                    }
+                    attempt = 0
+                    val source = res.body?.source()
+                        ?: throw MumboApiException.NetworkError("SSE response body was null")
+                    val frameLines = mutableListOf<String>()
+                    while (currentCoroutineContext().isActive) {
+                        val line = source.readUtf8Line() ?: break
+                        if (line.isEmpty()) {
+                            val frame = parseSseEventLines(frameLines)
+                            frameLines.clear()
+                            if (frame != null) {
+                                frame.retryMillis?.let { retryDelayMs = it.coerceIn(250L, MAX_SSE_BACKOFF_MS) }
+                                frame.id?.takeIf { it.isNotBlank() }?.let { cursor = it }
+                                if (frame.data.isNotBlank()) {
+                                    val event = decode(PublicEvent.serializer(), frame.data)
+                                    if (cursor == null) {
+                                        cursor = event.id.toString()
+                                    }
+                                    emit(event)
+                                }
+                            }
+                        } else {
+                            frameLines.add(line)
+                        }
+                    }
+                    if (frameLines.isNotEmpty()) {
+                        val trailing = parseSseEventLines(frameLines)
+                        if (trailing != null && trailing.data.isNotBlank()) {
+                            trailing.id?.takeIf { it.isNotBlank() }?.let { cursor = it }
+                            val event = decode(PublicEvent.serializer(), trailing.data)
+                            emit(event)
+                        }
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (httpErr: MumboApiException.HttpError) {
+                // Server does not support SSE or rejected the request permanently: let caller fall back.
+                if (httpErr.statusCode == 404 || httpErr.statusCode == 405 || httpErr.statusCode == 401 || httpErr.statusCode == 403) {
+                    throw httpErr
+                }
+                attempt += 1
+            } catch (_: IOException) {
+                attempt += 1
+            } catch (_: MumboApiException.NetworkError) {
+                attempt += 1
+            } catch (_: MumboApiException.DecodingError) {
+                attempt += 1
+            }
+
+            if (!currentCoroutineContext().isActive) break
+            delay(retryDelayMs)
+        }
     }
 
     private suspend fun <T> get(
@@ -212,7 +322,52 @@ class MumboApiClient(
 
     companion object {
         private const val JSON_MEDIA_TYPE_VALUE = "application/json"
+        private const val SSE_MEDIA_TYPE_VALUE = "text/event-stream"
+        private const val INITIAL_SSE_BACKOFF_MS = 1_000L
+        private const val MAX_SSE_BACKOFF_MS = 30_000L
         private val JSON_MEDIA_TYPE = JSON_MEDIA_TYPE_VALUE.toMediaType()
+
+        /**
+         * Parses raw SSE lines (for a single event block separated by a blank line) into a
+         * structured [SseEventFrame]. Comment lines starting with `:` are ignored.
+         */
+        internal fun parseSseEventLines(lines: List<String>): SseEventFrame? {
+            if (lines.isEmpty()) return null
+            var id: String? = null
+            var event: String? = null
+            var retryMillis: Long? = null
+            val dataLines = mutableListOf<String>()
+
+            for (line in lines) {
+                if (line.startsWith(":")) continue
+                val colonIndex = line.indexOf(':')
+                val field = if (colonIndex >= 0) line.substring(0, colonIndex) else line
+                val rawValue = if (colonIndex >= 0) line.substring(colonIndex + 1) else ""
+                val value = if (rawValue.startsWith(" ")) rawValue.substring(1) else rawValue
+                when (field) {
+                    "id" -> if (!value.contains('\u0000')) id = value
+                    "event" -> event = value
+                    "data" -> dataLines.add(value)
+                    "retry" -> retryMillis = value.trim().toLongOrNull()
+                }
+            }
+
+            if (dataLines.isEmpty() && id == null && event == null && retryMillis == null) {
+                return null
+            }
+            return SseEventFrame(
+                id = id,
+                event = event,
+                data = dataLines.joinToString("\n"),
+                retryMillis = retryMillis,
+            )
+        }
+
+        internal fun computeBackoffMs(attempt: Int): Long {
+            val clampedShift = attempt.coerceIn(0, 5)
+            val delay = INITIAL_SSE_BACKOFF_MS * (1L shl clampedShift)
+            return delay.coerceAtMost(MAX_SSE_BACKOFF_MS)
+        }
 
         fun defaultJson(): Json = Json {
             ignoreUnknownKeys = true

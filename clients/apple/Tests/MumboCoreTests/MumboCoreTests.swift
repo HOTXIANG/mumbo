@@ -1240,6 +1240,150 @@ final class MumboCoreTests: XCTestCase {
     }
 
     @MainActor
+    func testServerModerationDTOAndSessionLock() async throws {
+        // Legacy JSON defaults server_muted/server_deafened to false.
+        let legacyJSON = """
+        {
+          "identity": "alice",
+          "display_name": "Alice",
+          "channel_id": "root",
+          "room_name": "mumbo-root",
+          "is_muted": false,
+          "joined_at": "2026-12-24T12:00:00Z"
+        }
+        """.data(using: .utf8)!
+        let legacy = try JSONDecoder().decode(PresenceParticipant.self, from: legacyJSON)
+        XCTAssertFalse(legacy.isServerMuted)
+        XCTAssertFalse(legacy.isServerDeafened)
+
+        // Deafen implies muted invariant on PresenceParticipant and MumboParticipant.
+        let deafenedJSON = """
+        {
+          "identity": "alice",
+          "display_name": "Alice",
+          "channel_id": "root",
+          "room_name": "mumbo-root",
+          "is_muted": false,
+          "server_muted": false,
+          "server_deafened": true,
+          "joined_at": "2026-12-24T12:00:00Z"
+        }
+        """.data(using: .utf8)!
+        let deafened = try JSONDecoder().decode(PresenceParticipant.self, from: deafenedJSON)
+        XCTAssertTrue(deafened.isServerDeafened)
+        XCTAssertTrue(deafened.isServerMuted)
+        XCTAssertTrue(deafened.isMuted)
+
+        let hardMutedParticipant = MumboParticipant(
+            id: "bob",
+            displayName: "Bob",
+            channelID: "root",
+            isMuted: false,
+            isDeafened: false,
+            isServerMuted: true,
+            isServerDeafened: false,
+            talkingState: .talking,
+            audioLevel: 0.8
+        )
+        XCTAssertTrue(hardMutedParticipant.isMuted)
+        XCTAssertFalse(hardMutedParticipant.effectiveIsTalking)
+
+        let selfMutedParticipant = MumboParticipant(
+            id: "carol",
+            displayName: "Carol",
+            channelID: "root",
+            isMuted: true,
+            talkingState: .talking
+        )
+        XCTAssertFalse(selfMutedParticipant.effectiveIsTalking)
+
+        // Session store enforces lock against local unmute/undeafen and PTT while server-moderated.
+        let mock = MockVoiceTransport()
+        let rootChannel = MumboChannel(id: "root", parentID: nil, name: "Root", roomName: "mumbo-root", createdAt: "2026-12-24T12:00:00Z")
+        let info = MumboServerInfo(name: "Test", version: "0.1.0", protocolVersion: "1", livekitURL: "ws://localhost:7880", rootChannelID: "root", channelCount: 1)
+        let suiteName = "mumbo.moderation.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let session = makeStubSession()
+        StubURLProtocol.handler = { [weak self] request in
+            guard let self else {
+                return (HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            switch request.url?.path {
+            case "/api/v1/server":
+                return (self.httpResponse(for: request, status: 200), try JSONEncoder().encode(info))
+            case "/api/v1/channels":
+                return (self.httpResponse(for: request, status: 200), try JSONEncoder().encode(ChannelsResponse(channels: [rootChannel])))
+            case "/api/v1/presence":
+                return (self.httpResponse(for: request, status: 200), try JSONEncoder().encode(PresenceResponse(participants: [])))
+            case "/api/v1/channels/root/token":
+                return (self.httpResponse(for: request, status: 200), try JSONEncoder().encode(JoinTokenResponse(
+                    url: "ws://localhost:7880",
+                    token: "test-token",
+                    channelID: "root",
+                    roomName: "mumbo-root",
+                    identity: "alice",
+                    displayName: "Alice",
+                    expiresAt: "2026-12-24T13:00:00Z"
+                )))
+            default:
+                return (self.httpResponse(for: request, status: 404), Data("{}".utf8))
+            }
+        }
+
+        let store = MumboSessionStore(
+            voiceTransport: mock,
+            userDefaults: defaults,
+            bookmarksStorageKey: "bookmarks.\(suiteName)",
+            recentServersStorageKey: "recents.\(suiteName)",
+            presencePollInterval: .seconds(60),
+            eventStreamFactory: { _, _ in AsyncThrowingStream { $0.finish() } },
+            apiClientFactory: { MumboAPIClient(baseURL: $0, session: session) }
+        )
+
+        await store.connect(to: MumboServerBookmark(
+            name: "Local",
+            baseURLString: "http://127.0.0.1:8080",
+            identity: "alice",
+            displayName: "Alice"
+        ))
+
+        // Server mute locks unmute and PTT.
+        mock.setServerModerationState(muted: true, deafened: false)
+        XCTAssertTrue(store.isServerMuted)
+        XCTAssertFalse(store.isServerDeafened)
+        XCTAssertTrue(store.isMuted)
+        await store.toggleMute()
+        XCTAssertTrue(store.isMuted)
+        XCTAssertEqual(store.toast?.type, MumboToastType.error)
+        store.transmitMode = .ptt
+        await store.setPushToTalkTransmitting(true)
+        XCTAssertTrue(store.isMuted)
+
+        // Server deafen implies server mute and locks both undeafen and unmute.
+        mock.setServerModerationState(muted: false, deafened: true)
+        XCTAssertTrue(store.isServerDeafened)
+        XCTAssertTrue(store.isServerMuted)
+        XCTAssertTrue(store.isDeafened)
+        XCTAssertTrue(store.isMuted)
+        await store.toggleDeafen()
+        XCTAssertTrue(store.isDeafened)
+        XCTAssertTrue(store.isMuted)
+        await store.toggleMute()
+        XCTAssertTrue(store.isMuted)
+
+        // Clearing moderation unlocks local controls.
+        mock.setServerModerationState(muted: false, deafened: false)
+        XCTAssertFalse(store.isServerMuted)
+        XCTAssertFalse(store.isServerDeafened)
+        await store.toggleDeafen()
+        XCTAssertFalse(store.isDeafened)
+        await store.toggleMute()
+        XCTAssertFalse(store.isMuted)
+    }
+
+    @MainActor
     func testSessionStoreRollsBackMuteDeafenAndPTTWhenTransportThrows() async {
         let session = makeStubSession()
         let rootChannel = MumboChannel(

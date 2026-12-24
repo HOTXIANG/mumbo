@@ -95,7 +95,7 @@ class ClientMcpBridge(
     /** Updates the cached sanitized [MediaQoSSnapshot] served by `get_media_qos` and `mumbo-client://media-qos`. */
     fun setMediaQoS(snapshot: MediaQoSSnapshot?) {
         synchronized(lock) {
-            mediaQoS = snapshot
+            mediaQoS = snapshot?.let(::sanitizeMediaQoS)
         }
     }
 
@@ -702,6 +702,20 @@ class ClientMcpBridge(
     private class RpcDispatchException(val code: Int, message: String) : RuntimeException(message)
 
     companion object {
+        /**
+         * Clamps and sanitizes a [MediaQoSSnapshot] before storing or serving over loopback MCP.
+         * Drops non-finite/negative values and trims codec strings to prevent unsafe payloads.
+         */
+        fun sanitizeMediaQoS(snapshot: MediaQoSSnapshot): MediaQoSSnapshot = snapshot.copy(
+            rttMs = snapshot.rttMs?.takeIf { it.isFinite() && it >= 0.0 },
+            jitterMs = snapshot.jitterMs?.takeIf { it.isFinite() && it >= 0.0 },
+            packetLossRatio = snapshot.packetLossRatio?.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0),
+            bitrateKbps = snapshot.bitrateKbps?.takeIf { it.isFinite() && it >= 0.0 },
+            audioCodec = snapshot.audioCodec
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && it.length <= 32 && it.all { ch -> ch.isLetterOrDigit() || ch == '/' || ch == '-' || ch == '_' || ch == '.' } },
+        )
+
         fun toolDefinitions(): List<McpToolDefinition> = listOf(
             McpToolDefinition(
                 name = "client_get_state",

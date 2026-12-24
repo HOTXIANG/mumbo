@@ -384,4 +384,48 @@ class ClientMcpBridgeTest {
         val rawArr = json.parseToJsonElement(rawBatch!!) as JsonArray
         assertEquals(ERR_INVALID_REQUEST, rawArr[0].jsonObject["error"]!!.jsonObject["code"]!!.jsonPrimitive.int)
     }
+
+    @Test
+    fun `get_media_qos and resource serve sanitized MediaQoSSnapshot without sensitive fields`() {
+        val bridge = ClientMcpBridge(clock = { Instant.parse("2026-12-24T12:00:00Z") })
+
+        val empty = callTool(bridge, 1, "get_media_qos")["structuredContent"]!!.jsonObject
+        assertFalse(empty["available"]!!.jsonPrimitive.boolean)
+        assertTrue(empty["qos"] is JsonNull)
+
+        bridge.setMediaQoS(
+            MediaQoSSnapshot(
+                connectionQuality = MediaConnectionQuality.GOOD,
+                rttMs = 34.5,
+                jitterMs = -1.0, // clamped to null
+                packetLossRatio = 1.5, // clamped to 1.0
+                bitrateKbps = 48.0,
+                audioCodec = "opus/48000",
+                transportType = MediaTransportType.UDP,
+                iceState = MediaICEState.CONNECTED,
+                updatedAt = "2026-12-24T12:00:00Z",
+            ),
+        )
+
+        val result = callTool(bridge, 2, "get_media_qos")["structuredContent"]!!.jsonObject
+        assertTrue(result["available"]!!.jsonPrimitive.boolean)
+        val qos = result["qos"]!!.jsonObject
+        assertEquals("good", qos["connection_quality"]!!.jsonPrimitive.content)
+        assertEquals(34.5, qos["rtt_ms"]!!.jsonPrimitive.double, 0.001)
+        assertTrue(qos["jitter_ms"] is JsonNull)
+        assertEquals(1.0, qos["packet_loss_ratio"]!!.jsonPrimitive.double, 0.001)
+        assertEquals(48.0, qos["bitrate_kbps"]!!.jsonPrimitive.double, 0.001)
+        assertEquals("opus/48000", qos["audio_codec"]!!.jsonPrimitive.content)
+        assertEquals("udp", qos["transport_type"]!!.jsonPrimitive.content)
+        assertEquals("connected", qos["ice_state"]!!.jsonPrimitive.content)
+
+        val rawResource = callRpc(
+            bridge,
+            """{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"mumbo-client://media-qos"}}""",
+        )["result"]!!.jsonObject["contents"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
+        assertTrue(rawResource.contains("\"opus/48000\""))
+        assertFalse(rawResource.contains("candidate"))
+        assertFalse(rawResource.contains("token"))
+        assertFalse(rawResource.contains("turn_credential"))
+    }
 }

@@ -261,3 +261,108 @@ func TestParseWebhookEventEgressAndIngress(t *testing.T) {
 		t.Fatalf("expected egress/ingress webhooks not to create participants, got %+v", got)
 	}
 }
+
+func TestTrackerModerationMatrixReconnectAndChangeEvents(t *testing.T) {
+	tr := NewTracker()
+	var events []ChangeEvent
+	unsub := tr.AddChangeListener(func(ev ChangeEvent) {
+		events = append(events, ev)
+	})
+	defer unsub()
+
+	tr.HandleWebhookEvent(WebhookEvent{
+		Event:       "participant_joined",
+		Room:        WebhookRoom{Name: "mumbo-root"},
+		Participant: WebhookParticipant{Identity: "alice", Name: "Alice"},
+	}, resolveSample)
+
+	// 1. unmuted -> deafen -> undeafen (restores unmuted)
+	tr.SetModerationState("mumbo-root", "alice", ModerationState{Muted: false, Deafened: true, WasMutedBeforeDeafen: false})
+	p := tr.ListParticipants()[0]
+	if !p.ServerDeafened || !p.ServerMuted || !p.IsMuted {
+		t.Fatalf("deafen invariant violated: %+v", p)
+	}
+	if len(events) == 0 || events[len(events)-1].Action != "participant_deafened" {
+		t.Fatalf("expected participant_deafened event, got %+v", events)
+	}
+
+	tr.SetModerationState("mumbo-root", "alice", ModerationState{Muted: false, Deafened: false, WasMutedBeforeDeafen: false})
+	p = tr.ListParticipants()[0]
+	if p.ServerDeafened || p.ServerMuted || p.IsMuted {
+		t.Fatalf("expected undeafen to restore unmuted, got %+v", p)
+	}
+	if events[len(events)-1].Action != "participant_undeafened" {
+		t.Fatalf("expected participant_undeafened event, got %+v", events[len(events)-1].Action)
+	}
+
+	// 2. muted -> deafen -> undeafen (restores muted) and deafen on already-muted MUST emit SSE event
+	tr.SetModerationState("mumbo-root", "alice", ModerationState{Muted: true})
+	events = nil
+	tr.SetModerationState("mumbo-root", "alice", ModerationState{Muted: true, Deafened: true, WasMutedBeforeDeafen: true})
+	if len(events) != 1 || events[0].Action != "participant_deafened" {
+		t.Fatalf("expected participant_deafened event on already-muted user, got %+v", events)
+	}
+	events = nil
+	tr.SetModerationState("mumbo-root", "alice", ModerationState{Muted: true, Deafened: false, WasMutedBeforeDeafen: false})
+	p = tr.ListParticipants()[0]
+	if p.ServerDeafened || !p.ServerMuted || !p.IsMuted {
+		t.Fatalf("expected undeafen to restore muted, got %+v", p)
+	}
+	if len(events) != 1 || events[0].Action != "participant_undeafened" {
+		t.Fatalf("expected participant_undeafened event when restoring mute, got %+v", events)
+	}
+
+	// 3. Reconnect retention: active moderation survives participant_left, participant_connection_aborted,
+	// room_finished, RemoveParticipant, and Reconcile absence.
+	tr.SetModerationState("mumbo-root", "alice", ModerationState{Muted: true, Deafened: true, WasMutedBeforeDeafen: true})
+	tr.HandleWebhookEvent(WebhookEvent{
+		Event:       "participant_left",
+		Room:        WebhookRoom{Name: "mumbo-root"},
+		Participant: WebhookParticipant{Identity: "alice"},
+	}, resolveSample)
+	if st, ok := tr.GetModerationState("mumbo-root", "alice"); !ok || !st.Deafened || !st.Muted {
+		t.Fatalf("expected moderation retained after participant_left, got %+v (ok=%v)", st, ok)
+	}
+
+	tr.HandleWebhookEvent(WebhookEvent{
+		Event: "room_finished",
+		Room:  WebhookRoom{Name: "mumbo-root"},
+	}, resolveSample)
+	if st, ok := tr.GetModerationState("mumbo-root", "alice"); !ok || !st.Deafened || !st.Muted {
+		t.Fatalf("expected moderation retained after room_finished, got %+v (ok=%v)", st, ok)
+	}
+
+	tr.Reconcile(nil, nil, resolveSample)
+	if st, ok := tr.GetModerationState("mumbo-root", "alice"); !ok || !st.Deafened || !st.Muted {
+		t.Fatalf("expected moderation retained across Reconcile absence, got %+v (ok=%v)", st, ok)
+	}
+
+	// Rejoin + unmuted track_published webhook cannot clear server moderation flags.
+	tr.HandleWebhookEvent(WebhookEvent{
+		Event:       "participant_joined",
+		Room:        WebhookRoom{Name: "mumbo-root"},
+		Participant: WebhookParticipant{Identity: "alice", Name: "Alice"},
+	}, resolveSample)
+	tr.HandleWebhookEvent(WebhookEvent{
+		Event:       "track_published",
+		Room:        WebhookRoom{Name: "mumbo-root"},
+		Participant: WebhookParticipant{Identity: "alice"},
+		Track:       WebhookTrack{Type: "AUDIO", Muted: false},
+	}, resolveSample)
+	p = tr.ListParticipants()[0]
+	if !p.ServerDeafened || !p.ServerMuted || !p.IsMuted {
+		t.Fatalf("expected moderation flags re-applied after rejoin and unmuted track_published, got %+v", p)
+	}
+
+	// RemoveParticipant (kick) retains active moderation too.
+	tr.RemoveParticipant("mumbo-root", "alice")
+	if st, ok := tr.GetModerationState("mumbo-root", "alice"); !ok || !st.Deafened || !st.Muted {
+		t.Fatalf("expected moderation retained after RemoveParticipant, got %+v (ok=%v)", st, ok)
+	}
+
+	// Explicit clear removes the stored moderation entry.
+	tr.SetModerationState("mumbo-root", "alice", ModerationState{})
+	if _, ok := tr.GetModerationState("mumbo-root", "alice"); ok {
+		t.Fatal("expected cleared moderation state to be deleted")
+	}
+}

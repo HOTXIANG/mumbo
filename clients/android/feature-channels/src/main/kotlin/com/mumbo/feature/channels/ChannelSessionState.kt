@@ -9,6 +9,7 @@ import com.mumbo.core.network.ServerInfo
 import com.mumbo.core.network.buildChannelTree
 import com.mumbo.core.network.filterChannelTree
 import com.mumbo.core.network.flattenChannelTree
+import com.mumbo.core.voice.VoiceAudioDevice
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceParticipant
 
@@ -41,6 +42,12 @@ data class ChannelSessionUiState(
     val connectionState: VoiceConnectionState = VoiceConnectionState.Disconnected,
     val isMuted: Boolean = false,
     val isDeafened: Boolean = false,
+    val isScreenSharing: Boolean = false,
+    val isRecording: Boolean = false,
+    val e2eeEnabled: Boolean = false,
+    val allowScreenShare: Boolean = true,
+    val availableAudioDevices: List<VoiceAudioDevice> = emptyList(),
+    val selectedAudioDeviceId: String? = null,
     val transmitMode: TransmitMode = TransmitMode.VAD,
     val isPttPressed: Boolean = false,
     val isLoading: Boolean = false,

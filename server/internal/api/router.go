@@ -851,6 +851,23 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var (
+		canPublish   *bool
+		canSubscribe *bool
+	)
+	if s.presence != nil {
+		if mod, ok := s.presence.GetModerationState(ch.RoomName(), identity); ok {
+			if mod.Deafened {
+				pub, sub := false, false
+				canPublish = &pub
+				canSubscribe = &sub
+			} else if mod.Muted {
+				pub := false
+				canPublish = &pub
+			}
+		}
+	}
+
 	canPublishSources := livekit.PublishSourcesForChannel(ch.AllowScreenShare, ch.AllowVideo)
 	res, err := s.minter.MintJoinToken(livekit.TokenRequest{
 		Identity:          identity,
@@ -858,6 +875,8 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		RoomName:          ch.RoomName(),
 		Metadata:          req.Metadata,
 		Attributes:        attrs,
+		CanPublish:        canPublish,
+		CanSubscribe:      canSubscribe,
 		CanPublishSources: canPublishSources,
 	})
 	if err != nil {

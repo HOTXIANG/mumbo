@@ -138,6 +138,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
     public let hasPassword: Bool?
     public let audioProfile: ChannelAudioProfile?
     public let roomName: String
+    public let allowScreenShare: Bool?
+    public let allowVideo: Bool?
     public let e2eeEnabled: Bool?
     public let e2eeMode: E2EEMode?
     public let createdAt: String
@@ -152,6 +154,21 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
 
     public var effectiveAudioProfile: ChannelAudioProfile {
         audioProfile ?? .voice
+    }
+
+    public var isScreenShareAllowed: Bool {
+        allowScreenShare ?? false
+    }
+
+    public var isVideoAllowed: Bool {
+        allowVideo ?? false
+    }
+
+    public var mediaACL: ChannelMediaACL {
+        ChannelMediaACL(
+            allowScreenShare: isScreenShareAllowed,
+            allowVideo: isVideoAllowed
+        )
     }
 
     public var isE2EEEnabled: Bool {
@@ -173,6 +190,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         case hasPassword = "has_password"
         case audioProfile = "audio_profile"
         case roomName = "room_name"
+        case allowScreenShare = "allow_screen_share"
+        case allowVideo = "allow_video"
         case e2eeEnabled = "e2ee_enabled"
         case e2eeMode = "e2ee_mode"
         case createdAt = "created_at"
@@ -189,6 +208,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         hasPassword: Bool? = nil,
         audioProfile: ChannelAudioProfile? = nil,
         roomName: String,
+        allowScreenShare: Bool? = nil,
+        allowVideo: Bool? = nil,
         e2eeEnabled: Bool? = nil,
         e2eeMode: E2EEMode? = nil,
         createdAt: String
@@ -203,6 +224,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         self.hasPassword = hasPassword
         self.audioProfile = audioProfile
         self.roomName = roomName
+        self.allowScreenShare = allowScreenShare
+        self.allowVideo = allowVideo
         self.e2eeEnabled = e2eeEnabled
         self.e2eeMode = e2eeMode
         self.createdAt = createdAt
@@ -537,6 +560,8 @@ public struct PresenceParticipant: Codable, Identifiable, Equatable, Sendable {
     public let channelID: String
     public let roomName: String
     public let isMuted: Bool
+    public let serverMuted: Bool?
+    public let serverDeafened: Bool?
     public let metadata: String?
     public let attributes: [String: String]?
     public let hidden: Bool?
@@ -544,6 +569,16 @@ public struct PresenceParticipant: Codable, Identifiable, Equatable, Sendable {
     public let recorder: Bool?
     public let prioritySpeaker: Bool?
     public let joinedAt: String
+
+    /// Effective server-side mute state (deafened always implies muted).
+    public var isServerMuted: Bool {
+        (serverMuted ?? false) || (serverDeafened ?? false)
+    }
+
+    /// Effective server-side deafen state.
+    public var isServerDeafened: Bool {
+        serverDeafened ?? false
+    }
 
     /// Effective priority-speaker flag from explicit `priority_speaker` JSON field or participant attributes.
     public var isPrioritySpeaker: Bool {
@@ -556,6 +591,8 @@ public struct PresenceParticipant: Codable, Identifiable, Equatable, Sendable {
         case channelID = "channel_id"
         case roomName = "room_name"
         case isMuted = "is_muted"
+        case serverMuted = "server_muted"
+        case serverDeafened = "server_deafened"
         case metadata
         case attributes
         case hidden
@@ -571,6 +608,8 @@ public struct PresenceParticipant: Codable, Identifiable, Equatable, Sendable {
         channelID: String,
         roomName: String,
         isMuted: Bool = false,
+        serverMuted: Bool? = nil,
+        serverDeafened: Bool? = nil,
         metadata: String? = nil,
         attributes: [String: String]? = nil,
         hidden: Bool? = nil,
@@ -583,7 +622,9 @@ public struct PresenceParticipant: Codable, Identifiable, Equatable, Sendable {
         self.displayName = displayName
         self.channelID = channelID
         self.roomName = roomName
-        self.isMuted = isMuted
+        self.serverDeafened = serverDeafened
+        self.serverMuted = (serverDeafened == true) ? true : serverMuted
+        self.isMuted = isMuted || (serverMuted == true) || (serverDeafened == true)
         self.metadata = metadata
         self.attributes = attributes
         self.hidden = hidden
@@ -591,6 +632,40 @@ public struct PresenceParticipant: Codable, Identifiable, Equatable, Sendable {
         self.recorder = recorder
         self.prioritySpeaker = prioritySpeaker
         self.joinedAt = joinedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let identity = try container.decode(String.self, forKey: .identity)
+        let displayName = try container.decode(String.self, forKey: .displayName)
+        let channelID = try container.decode(String.self, forKey: .channelID)
+        let roomName = try container.decode(String.self, forKey: .roomName)
+        let isMuted = try container.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
+        let serverMuted = try container.decodeIfPresent(Bool.self, forKey: .serverMuted)
+        let serverDeafened = try container.decodeIfPresent(Bool.self, forKey: .serverDeafened)
+        let metadata = try container.decodeIfPresent(String.self, forKey: .metadata)
+        let attributes = try container.decodeIfPresent([String: String].self, forKey: .attributes)
+        let hidden = try container.decodeIfPresent(Bool.self, forKey: .hidden)
+        let agent = try container.decodeIfPresent(Bool.self, forKey: .agent)
+        let recorder = try container.decodeIfPresent(Bool.self, forKey: .recorder)
+        let prioritySpeaker = try container.decodeIfPresent(Bool.self, forKey: .prioritySpeaker)
+        let joinedAt = try container.decode(String.self, forKey: .joinedAt)
+        self.init(
+            identity: identity,
+            displayName: displayName,
+            channelID: channelID,
+            roomName: roomName,
+            isMuted: isMuted,
+            serverMuted: serverMuted,
+            serverDeafened: serverDeafened,
+            metadata: metadata,
+            attributes: attributes,
+            hidden: hidden,
+            agent: agent,
+            recorder: recorder,
+            prioritySpeaker: prioritySpeaker,
+            joinedAt: joinedAt
+        )
     }
 }
 
@@ -860,6 +935,16 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
     public let body: String
     public let sentAt: Date
 
+    /// Canonical deduplication key reserved for merging live Text Streams with
+    /// persistent history (#216).
+    public var deduplicationKey: String {
+        Self.makeDeduplicationKey(channelID: channelID, messageID: id)
+    }
+
+    public static func makeDeduplicationKey(channelID: String, messageID: UUID) -> String {
+        "\(channelID)|\(messageID.uuidString.lowercased())"
+    }
+
     public init(
         id: UUID = UUID(),
         senderID: String,
@@ -1081,6 +1166,8 @@ public struct MumboParticipant: Identifiable, Codable, Equatable, Sendable {
     public let channelID: String
     public var isMuted: Bool
     public var isDeafened: Bool
+    public var isServerMuted: Bool
+    public var isServerDeafened: Bool
     public var talkingState: MumboTalkingState
     public var isSelf: Bool
     public var isLocalMuted: Bool
@@ -1092,12 +1179,25 @@ public struct MumboParticipant: Identifiable, Codable, Equatable, Sendable {
     public var isRecorder: Bool?
     public var isPrioritySpeaker: Bool
 
+    /// Enforces NeoMumble's hard-mute speaking rule: any self, local, or server
+    /// mute/deafen state suppresses the talking highlight animation.
+    public var effectiveIsTalking: Bool {
+        talkingState == .talking
+            && !isLocalMuted
+            && !isMuted
+            && !isDeafened
+            && !isServerMuted
+            && !isServerDeafened
+    }
+
     enum CodingKeys: String, CodingKey {
         case id
         case displayName = "display_name"
         case channelID = "channel_id"
         case isMuted = "is_muted"
         case isDeafened = "is_deafened"
+        case isServerMuted = "server_muted"
+        case isServerDeafened = "server_deafened"
         case talkingState = "talking_state"
         case isSelf = "is_self"
         case isLocalMuted = "is_local_muted"
@@ -1117,6 +1217,8 @@ public struct MumboParticipant: Identifiable, Codable, Equatable, Sendable {
         channelID: String,
         isMuted: Bool = false,
         isDeafened: Bool = false,
+        isServerMuted: Bool = false,
+        isServerDeafened: Bool = false,
         talkingState: MumboTalkingState = .passive,
         isSelf: Bool = false,
         isLocalMuted: Bool = false,
@@ -1131,8 +1233,10 @@ public struct MumboParticipant: Identifiable, Codable, Equatable, Sendable {
         self.id = id
         self.displayName = displayName
         self.channelID = channelID
-        self.isMuted = isMuted
-        self.isDeafened = isDeafened
+        self.isServerDeafened = isServerDeafened
+        self.isServerMuted = isServerMuted || isServerDeafened
+        self.isDeafened = isDeafened || isServerDeafened
+        self.isMuted = isMuted || self.isDeafened || self.isServerMuted
         self.talkingState = talkingState
         self.isSelf = isSelf
         self.isLocalMuted = isLocalMuted
@@ -1147,27 +1251,43 @@ public struct MumboParticipant: Identifiable, Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try container.decode(String.self, forKey: .id)
-        self.displayName = try container.decode(String.self, forKey: .displayName)
-        self.channelID = try container.decode(String.self, forKey: .channelID)
-        self.isMuted = try container.decode(Bool.self, forKey: .isMuted)
-        self.isDeafened = try container.decode(Bool.self, forKey: .isDeafened)
-        self.talkingState = try container.decode(MumboTalkingState.self, forKey: .talkingState)
-        self.isSelf = try container.decode(Bool.self, forKey: .isSelf)
-        self.isLocalMuted = try container.decode(Bool.self, forKey: .isLocalMuted)
-        self.localVolume = try container.decode(Double.self, forKey: .localVolume)
-        self.audioLevel = try container.decode(Float.self, forKey: .audioLevel)
-        self.attributes = try container.decodeIfPresent([String: String].self, forKey: .attributes)
-        self.isHidden = try container.decodeIfPresent(Bool.self, forKey: .isHidden)
-        self.isAgent = try container.decodeIfPresent(Bool.self, forKey: .isAgent)
-        self.isRecorder = try container.decodeIfPresent(Bool.self, forKey: .isRecorder)
-        if let explicit = try container.decodeIfPresent(Bool.self, forKey: .isPrioritySpeaker) {
-            self.isPrioritySpeaker = explicit
-        } else if let legacy = try container.decodeIfPresent(Bool.self, forKey: .prioritySpeaker) {
-            self.isPrioritySpeaker = legacy
-        } else {
-            self.isPrioritySpeaker = MumboPrioritySpeakerAttribute.parse(self.attributes?[MumboPrioritySpeakerAttribute.attributeKey])
-        }
+        let id = try container.decode(String.self, forKey: .id)
+        let displayName = try container.decode(String.self, forKey: .displayName)
+        let channelID = try container.decode(String.self, forKey: .channelID)
+        let isMuted = try container.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
+        let isDeafened = try container.decodeIfPresent(Bool.self, forKey: .isDeafened) ?? false
+        let isServerMuted = try container.decodeIfPresent(Bool.self, forKey: .isServerMuted) ?? false
+        let isServerDeafened = try container.decodeIfPresent(Bool.self, forKey: .isServerDeafened) ?? false
+        let talkingState = try container.decodeIfPresent(MumboTalkingState.self, forKey: .talkingState) ?? .passive
+        let isSelf = try container.decodeIfPresent(Bool.self, forKey: .isSelf) ?? false
+        let isLocalMuted = try container.decodeIfPresent(Bool.self, forKey: .isLocalMuted) ?? false
+        let localVolume = try container.decodeIfPresent(Double.self, forKey: .localVolume) ?? 1.0
+        let audioLevel = try container.decodeIfPresent(Float.self, forKey: .audioLevel) ?? 0.0
+        let attributes = try container.decodeIfPresent([String: String].self, forKey: .attributes)
+        let isHidden = try container.decodeIfPresent(Bool.self, forKey: .isHidden)
+        let isAgent = try container.decodeIfPresent(Bool.self, forKey: .isAgent)
+        let isRecorder = try container.decodeIfPresent(Bool.self, forKey: .isRecorder)
+        let explicitPriority = try container.decodeIfPresent(Bool.self, forKey: .isPrioritySpeaker)
+            ?? container.decodeIfPresent(Bool.self, forKey: .prioritySpeaker)
+        self.init(
+            id: id,
+            displayName: displayName,
+            channelID: channelID,
+            isMuted: isMuted,
+            isDeafened: isDeafened,
+            isServerMuted: isServerMuted,
+            isServerDeafened: isServerDeafened,
+            talkingState: talkingState,
+            isSelf: isSelf,
+            isLocalMuted: isLocalMuted,
+            localVolume: localVolume,
+            audioLevel: audioLevel,
+            attributes: attributes,
+            isHidden: isHidden,
+            isAgent: isAgent,
+            isRecorder: isRecorder,
+            isPrioritySpeaker: explicitPriority
+        )
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -1177,6 +1297,12 @@ public struct MumboParticipant: Identifiable, Codable, Equatable, Sendable {
         try container.encode(channelID, forKey: .channelID)
         try container.encode(isMuted, forKey: .isMuted)
         try container.encode(isDeafened, forKey: .isDeafened)
+        if isServerMuted {
+            try container.encode(true, forKey: .isServerMuted)
+        }
+        if isServerDeafened {
+            try container.encode(true, forKey: .isServerDeafened)
+        }
         try container.encode(talkingState, forKey: .talkingState)
         try container.encode(isSelf, forKey: .isSelf)
         try container.encode(isLocalMuted, forKey: .isLocalMuted)
@@ -1242,6 +1368,165 @@ public enum MumboE2EEState: String, Codable, CaseIterable, Equatable, Sendable {
     case active
     case keyMismatch = "key_mismatch"
     case error
+}
+
+/// Redacted UI-safe snapshot of SFrame E2EE status for a session.
+/// Strictly excludes raw key bytes, passphrases, and safety numbers.
+public struct MumboE2EEStatus: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public let enabled: Bool
+    public let state: MumboE2EEState
+    public let mode: E2EEMode
+    public let kdf: MumboE2EEKDF
+    public let keyIndex: Int32
+    public let epoch: UInt64
+    public let errorCode: String?
+    public let error: String?
+
+    public static let disabled = MumboE2EEStatus(
+        enabled: false,
+        state: .disabled,
+        mode: .none,
+        kdf: .hkdf,
+        keyIndex: 0,
+        epoch: 0,
+        errorCode: nil,
+        error: nil
+    )
+
+    public init(
+        enabled: Bool,
+        state: MumboE2EEState,
+        mode: E2EEMode,
+        kdf: MumboE2EEKDF = .pbkdf2,
+        keyIndex: Int32 = 0,
+        epoch: UInt64 = 0,
+        errorCode: String? = nil,
+        error: String? = nil
+    ) {
+        self.enabled = enabled
+        self.state = state
+        self.mode = enabled ? (mode == .none ? .sframeSharedKey : mode) : .none
+        self.kdf = kdf
+        self.keyIndex = keyIndex
+        self.epoch = epoch
+        self.errorCode = errorCode
+        self.error = error
+    }
+
+    public var description: String {
+        "MumboE2EEStatus(enabled: \(enabled), state: \(state.rawValue), mode: \(mode.rawValue), kdf: \(kdf.rawValue), keyIndex: \(keyIndex), epoch: \(epoch), errorCode: \(errorCode ?? "none"))"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(
+            self,
+            children: [
+                "enabled": enabled,
+                "state": state.rawValue,
+                "mode": mode.rawValue,
+                "kdf": kdf.rawValue,
+                "keyIndex": keyIndex,
+                "epoch": epoch,
+                "errorCode": errorCode ?? "",
+                "error": error ?? ""
+            ],
+            displayStyle: .struct
+        )
+    }
+}
+
+/// Maps server 409 fail-closed E2EE policy conflict codes to clear, redacted messages.
+public enum MumboE2EEPolicyError {
+    public static let incompatibleGrantCode = "e2ee_incompatible_grant"
+    public static let agentForbiddenCode = "e2ee_agent_forbidden"
+    public static let recordingForbiddenCode = "e2ee_recording_forbidden"
+
+    public static let allConflictCodes: Set<String> = [
+        incompatibleGrantCode,
+        agentForbiddenCode,
+        recordingForbiddenCode
+    ]
+
+    public static func message(forCode code: String, fallback: String? = nil) -> String? {
+        switch code {
+        case incompatibleGrantCode:
+            return "Privileged agent or recorder tokens cannot join an E2EE-enabled channel (409 \(incompatibleGrantCode))."
+        case agentForbiddenCode:
+            return "Agent dispatch is forbidden on E2EE-enabled channels (409 \(agentForbiddenCode))."
+        case recordingForbiddenCode:
+            return "Egress recording is forbidden on E2EE-enabled channels (409 \(recordingForbiddenCode))."
+        default:
+            return fallback
+        }
+    }
+}
+
+/// Tracks progress for an outgoing or incoming Byte Stream transfer.
+public struct MumboByteTransferProgress: Identifiable, Equatable, Sendable {
+    public enum Direction: String, Codable, Equatable, Sendable {
+        case send
+        case receive
+    }
+
+    public enum State: Equatable, Sendable {
+        case inProgress
+        case completed
+        case failed(String)
+    }
+
+    public let id: String
+    public let topic: String
+    public let name: String
+    public let direction: Direction
+    public var bytesTransferred: Int
+    public let totalBytes: Int
+    public var state: State
+    public var updatedAt: Date
+
+    public var fraction: Double {
+        if state == .completed { return 1.0 }
+        guard totalBytes > 0 else { return 0.0 }
+        return min(1.0, max(0.0, Double(bytesTransferred) / Double(totalBytes)))
+    }
+
+    public init(
+        id: String,
+        topic: String,
+        name: String,
+        direction: Direction,
+        bytesTransferred: Int,
+        totalBytes: Int,
+        state: State = .inProgress,
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.topic = topic
+        self.name = name
+        self.direction = direction
+        self.bytesTransferred = max(0, bytesTransferred)
+        self.totalBytes = max(0, totalBytes)
+        self.state = state
+        self.updatedAt = updatedAt
+    }
+}
+
+/// Pending cross-server `mumbo://` deep-link switch awaiting explicit user confirmation.
+public struct MumboPendingDeepLinkSwitch: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let currentServerURL: String
+    public let target: MumboDeepLink
+
+    public init(
+        id: UUID = UUID(),
+        currentServerURL: String,
+        target: MumboDeepLink
+    ) {
+        self.id = id
+        self.currentServerURL = currentServerURL
+        self.target = target
+    }
 }
 
 /// Key derivation algorithm aligned with LiveKit SDK `KeyDerivationAlgorithm`.
@@ -1342,6 +1627,12 @@ public struct MumboE2EEConfiguration: Equatable, Sendable {
                 sharedKeyMode: sharedKeyMode
             )
         }
+    }
+
+    public var minimumKeyByteCount: Int {
+        keyDerivationAlgorithm == .pbkdf2
+            ? MumboE2EEKeyMaterial.minimumKeyByteCount
+            : keySize.byteCount
     }
 
     /// Normalizes `(enabled, mode)` consistently with the server's `NormalizeE2EEPolicy`.
@@ -1761,7 +2052,14 @@ public final class MumboE2EEKeyMaterial: @unchecked Sendable, CustomStringConver
 
     public static func secureZero(_ data: inout Data) {
         guard !data.isEmpty else { return }
+        #if canImport(Darwin)
+        data.withUnsafeMutableBytes { buffer in
+            guard let baseAddress = buffer.baseAddress, buffer.count > 0 else { return }
+            _ = memset_s(baseAddress, buffer.count, 0, buffer.count)
+        }
+        #else
         data.resetBytes(in: data.startIndex..<data.endIndex)
+        #endif
     }
 
     public var description: String {

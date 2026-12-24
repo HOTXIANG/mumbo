@@ -15,7 +15,7 @@ use mumbo_core::{
 };
 
 pub use crate::api::ChannelCapabilities;
-use crate::api::{ApiError, HttpTransport, MumboApiClient};
+use crate::api::{ApiError, DecodedSseEvent, HttpTransport, MumboApiClient};
 use crate::voice::{ParticipantState, TransmitMode, VoiceError, VoiceTransport};
 
 /// User-facing badge descriptor derived from optional channel capabilities.
@@ -415,6 +415,60 @@ impl MumboSessionState {
     /// Commits refreshed presence fetched outside the session lock.
     pub fn apply_refreshed_presence(&mut self, presence: Vec<PresenceParticipant>) {
         self.presence = presence;
+    }
+
+    /// Applies an incremental event received from `GET /api/v1/events` SSE.
+    ///
+    /// Returns `true` when session state changed, or `false` when the caller
+    /// should trigger a full REST resync (e.g. on [`DecodedSseEvent::Lag`]).
+    pub fn apply_sse_event(&mut self, event: &DecodedSseEvent) -> bool {
+        match event {
+            DecodedSseEvent::ChannelCreated {
+                channel,
+                capabilities,
+            }
+            | DecodedSseEvent::ChannelUpdated {
+                channel,
+                capabilities,
+            } => {
+                if let Some(existing) = self.channels.iter_mut().find(|c| c.id == channel.id) {
+                    *existing = channel.clone();
+                } else {
+                    self.channels.push(channel.clone());
+                }
+                self.channel_capabilities
+                    .insert(channel.id.clone(), capabilities.clone());
+                self.rebuild_filtered_tree();
+                true
+            }
+            DecodedSseEvent::ChannelDeleted { channel_id } => {
+                if self.voice.active_channel_id() == Some(channel_id.as_str()) {
+                    let _ = self.voice.disconnect();
+                }
+                if self.selected_channel_id.as_deref() == Some(channel_id.as_str()) {
+                    self.selected_channel_id =
+                        self.server_info.as_ref().map(|s| s.root_channel_id.clone());
+                }
+                self.channels.retain(|c| c.id != *channel_id);
+                self.channel_capabilities.remove(channel_id);
+                self.presence.retain(|p| p.channel_id != *channel_id);
+                self.rebuild_filtered_tree();
+                true
+            }
+            DecodedSseEvent::PresenceUpdated { participants, .. } => {
+                // `server/internal/presence/tracker.go` emits the full global
+                // presence list on every change, so replacing avoids stale ghosts.
+                self.presence = participants.clone();
+                true
+            }
+            DecodedSseEvent::Lag { .. } => false,
+        }
+    }
+
+    /// Synchronizes asynchronous participant/connection changes from the active
+    /// [`VoiceTransport`] (such as `LiveKitVoiceAdapter` room events).
+    pub fn sync_voice_state(&mut self) {
+        self.voice.sync_from_backend();
     }
 
     /// Commits a created channel and refreshed tree fetched outside the session lock.
@@ -978,5 +1032,108 @@ mod tests {
         // Disconnect clears cached capabilities.
         session.disconnect().expect("disconnect");
         assert!(session.channel_badges("secret").is_empty());
+    }
+
+    #[test]
+    fn apply_sse_event_incrementally_updates_channels_presence_and_handles_lag() {
+        let http = QueueTransport::new(vec![
+            json_resp(200, r#"{"status":"ok"}"#),
+            json_resp(
+                200,
+                r#"{"name":"Mumbo SSE","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":1}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"channels":[{"id":"root","parent_id":null,"name":"Root","description":"","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-24T00:00:00Z"}]}"#,
+            ),
+            json_resp(200, r#"{"participants":[]}"#),
+            json_resp(
+                200,
+                r#"{"url":"ws://127.0.0.1:7880","token":"jwt-secret","channel_id":"lounge","room_name":"mumbo-lounge","identity":"alice","display_name":"Alice","expires_at":"2026-12-25T00:00:00Z"}"#,
+            ),
+        ]);
+
+        let mut session =
+            MumboSessionState::with_http_transport(Box::new(MockVoiceTransport::new()), Some(http));
+        session
+            .connect(ServerBookmark::default_local())
+            .expect("connect");
+
+        let lounge = Channel {
+            id: "lounge".to_string(),
+            parent_id: Some("root".to_string()),
+            name: "Lounge".to_string(),
+            description: "Hangout".to_string(),
+            position: 1,
+            max_users: 0,
+            allow_screen_share: false,
+            allow_video: true,
+            room_name: "mumbo-lounge".to_string(),
+            e2ee_enabled: true,
+            e2ee_mode: "aes-gcm".to_string(),
+            has_password: false,
+            temporary: false,
+            created_at: "2026-12-24T00:00:00Z".to_string(),
+        };
+        let caps = ChannelCapabilities {
+            e2ee_enabled: true,
+            e2ee_mode: Some("aes-gcm".to_string()),
+            allow_screen_share: false,
+            allow_video: true,
+        };
+        assert!(session.apply_sse_event(&DecodedSseEvent::ChannelCreated {
+            channel: lounge.clone(),
+            capabilities: caps.clone(),
+        }));
+        assert_eq!(session.flat_channels().len(), 2);
+        assert!(session.channel_capabilities("lounge").e2ee_enabled);
+
+        // Update existing channel name.
+        let mut updated = lounge.clone();
+        updated.name = "Chill Lounge".to_string();
+        assert!(session.apply_sse_event(&DecodedSseEvent::ChannelUpdated {
+            channel: updated,
+            capabilities: caps,
+        }));
+        assert_eq!(session.flat_channels()[1].channel.name, "Chill Lounge");
+
+        // Presence update replaces snapshot.
+        assert!(session.apply_sse_event(&DecodedSseEvent::PresenceUpdated {
+            channel_id: Some("lounge".to_string()),
+            room_name: Some("mumbo-lounge".to_string()),
+            identity: Some("bob".to_string()),
+            action: Some("join".to_string()),
+            participants: vec![PresenceParticipant {
+                identity: "bob".to_string(),
+                display_name: "Bob".to_string(),
+                channel_id: "lounge".to_string(),
+                room_name: "mumbo-lounge".to_string(),
+                is_muted: true,
+                server_muted: false,
+                server_deafened: false,
+                joined_at: "2026-12-24T00:01:00Z".to_string(),
+            }],
+        }));
+        assert_eq!(session.presence().len(), 1);
+        assert_eq!(session.presence()[0].identity, "bob");
+
+        // Lag signals caller to trigger full REST resync.
+        assert!(!session.apply_sse_event(&DecodedSseEvent::Lag {
+            reason: "replay_gap".to_string(),
+            after_id: Some(1),
+            dropped: None,
+        }));
+
+        // Deleting active channel disconnects voice, resets selection, and prunes presence.
+        session.join_channel("lounge").expect("join lounge");
+        assert_eq!(session.active_channel_id(), Some("lounge"));
+        assert!(session.apply_sse_event(&DecodedSseEvent::ChannelDeleted {
+            channel_id: "lounge".to_string(),
+        }));
+        assert_eq!(session.active_channel_id(), None);
+        assert_eq!(session.selected_channel_id(), Some("root"));
+        assert!(session.presence().is_empty());
+        assert_eq!(session.flat_channels().len(), 1);
+        session.sync_voice_state();
     }
 }

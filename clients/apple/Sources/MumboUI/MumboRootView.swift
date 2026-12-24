@@ -9,6 +9,7 @@ public struct MumboRootView: View {
     public let connectionState: VoiceConnectionState
     public let isMuted: Bool
     public let isDeafened: Bool
+    public let isRecording: Bool
     public let mcpDebugEndpoint: String?
     public let onSelectChannel: (MumboChannel) -> Void
     public let onToggleMute: () -> Void
@@ -23,6 +24,7 @@ public struct MumboRootView: View {
         connectionState: VoiceConnectionState = .disconnected,
         isMuted: Bool = false,
         isDeafened: Bool = false,
+        isRecording: Bool = false,
         mcpDebugEndpoint: String? = nil,
         onSelectChannel: @escaping (MumboChannel) -> Void = { _ in },
         onToggleMute: @escaping () -> Void = {},
@@ -34,6 +36,7 @@ public struct MumboRootView: View {
         self.connectionState = connectionState
         self.isMuted = isMuted
         self.isDeafened = isDeafened
+        self.isRecording = isRecording
         self.mcpDebugEndpoint = mcpDebugEndpoint
         self.onSelectChannel = onSelectChannel
         self.onToggleMute = onToggleMute
@@ -83,36 +86,41 @@ public struct MumboRootView: View {
                 }
             }
         } detail: {
-            if let channel = selectedChannel {
-                VStack(spacing: 12) {
-                    Image(systemName: "waveform")
-                        .font(.system(size: 40))
-                        .foregroundStyle(Color.accentColor)
-                    Text(channel.name)
-                        .font(.title2.weight(.semibold))
-                    if !channel.description.isEmpty {
-                        Text(channel.description)
-                            .foregroundStyle(.secondary)
-                    }
-                    Text("Room: \(channel.roomName)")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                    MumboConnectionBadge(connectionState: connectionState)
-                    if let mcpDebugEndpoint, !mcpDebugEndpoint.isEmpty {
-                        Text("MCP: \(mcpDebugEndpoint)")
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.tertiary)
-                    }
+            VStack(spacing: 0) {
+                if isRecording {
+                    MumboRecordingBannerView()
                 }
-                .padding()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.secondarySystemBackground)
-            } else {
-                ContentUnavailableView(
-                    "Select a Channel",
-                    systemImage: "bubble.left.and.text.bubble.right",
-                    description: Text("Choose a channel from the sidebar to join its LiveKit voice room.")
-                )
+                if let channel = selectedChannel {
+                    VStack(spacing: 12) {
+                        Image(systemName: "waveform")
+                            .font(.system(size: 40))
+                            .foregroundStyle(Color.accentColor)
+                        Text(channel.name)
+                            .font(.title2.weight(.semibold))
+                        if !channel.description.isEmpty {
+                            Text(channel.description)
+                                .foregroundStyle(.secondary)
+                        }
+                        Text("Room: \(channel.roomName)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                        MumboConnectionBadge(connectionState: connectionState)
+                        if let mcpDebugEndpoint, !mcpDebugEndpoint.isEmpty {
+                            Text("MCP: \(mcpDebugEndpoint)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.secondarySystemBackground)
+                } else {
+                    ContentUnavailableView(
+                        "Select a Channel",
+                        systemImage: "bubble.left.and.text.bubble.right",
+                        description: Text("Choose a channel from the sidebar to join its LiveKit voice room.")
+                    )
+                }
             }
         }
     }
@@ -131,6 +139,8 @@ public struct MumboWorkspaceView: View {
     @State private var showingAudioMixer = false
     @State private var showingConnectionStats = false
     @State private var showingPreferences = false
+    @State private var showingE2EESettings = false
+    @State private var showingStreamsPanel = false
 
     public init(
         store: MumboSessionStore,
@@ -210,6 +220,35 @@ public struct MumboWorkspaceView: View {
         .sheet(isPresented: $showingPreferences) {
             PreferencesView(store: store, preferences: preferences, rackManager: rackManager)
         }
+        .sheet(isPresented: $showingE2EESettings) {
+            E2EESettingsSheet(store: store)
+        }
+        .sheet(isPresented: $showingStreamsPanel) {
+            if let channel = selectedChannel {
+                StreamPanelView(store: store, channel: channel)
+            }
+        }
+        .alert(
+            "Switch Server?",
+            isPresented: Binding(
+                get: { store.pendingServerSwitch != nil },
+                set: { if !$0 { store.cancelPendingDeepLinkSwitch() } }
+            ),
+            presenting: store.pendingServerSwitch
+        ) { _ in
+            Button("Switch Server") {
+                Task { await store.confirmPendingDeepLinkSwitch() }
+            }
+            Button("Cancel", role: .cancel) {
+                store.cancelPendingDeepLinkSwitch()
+            }
+        } message: { pending in
+            if let channelTarget = pending.target.channelID ?? pending.target.channelPath {
+                Text("Disconnect from \(pending.currentServerURL) and connect to \(pending.target.canonicalServerURL) (channel: \(channelTarget))?")
+            } else {
+                Text("Disconnect from \(pending.currentServerURL) and connect to \(pending.target.canonicalServerURL)?")
+            }
+        }
         .sheet(item: $parentForNewChannel) { parent in
             ChannelEditSheet(parentChannel: parent) { parentID, name, description, position, maxUsers in
                 await store.createChannel(
@@ -280,7 +319,9 @@ public struct MumboWorkspaceView: View {
                     onOpenAudioMixer: { _ in
                         showingAudioMixer = true
                     },
-                    isPriorityDuckingEnabled: preferences.prioritySpeakerDuckingEnabled
+                    isPriorityDuckingEnabled: preferences.prioritySpeakerDuckingEnabled,
+                    serverLatencyMs: store.serverLatencyMs,
+                    serverLatencyTier: store.activeServerLatencyTier
                 )
                 Divider()
                 sidebarFooter
@@ -354,11 +395,39 @@ public struct MumboWorkspaceView: View {
     }
 
     private func macAudioToolbarButton(control: ToolbarAudioControl) -> some View {
+        let isLocked: Bool = {
+            switch control {
+            case .deafen: return store.isServerDeafened
+            case .mute: return store.isServerMuted || store.isServerDeafened
+            }
+        }()
+
         let title: String = {
             switch control {
-            case .deafen: return store.isDeafened ? "Undeafen" : "Deafen"
-            case .mute: return store.isMuted ? "Unmute" : "Mute"
+            case .deafen:
+                if store.isServerDeafened {
+                    return "Deafened by server moderator"
+                }
+                return store.isDeafened ? "Undeafen" : "Deafen"
+            case .mute:
+                if store.isServerDeafened {
+                    return "Muted and deafened by server moderator"
+                }
+                if store.isServerMuted {
+                    return "Muted by server moderator"
+                }
+                return store.isMuted ? "Unmute" : "Mute"
             }
+        }()
+
+        let tooltip: String = {
+            if isLocked {
+                switch control {
+                case .deafen: return "Deafened by server moderator — cannot undeafen locally"
+                case .mute: return "Muted by server moderator — cannot unmute locally"
+                }
+            }
+            return title
         }()
 
         return Button {
@@ -373,16 +442,22 @@ public struct MumboWorkspaceView: View {
             Group {
                 switch control {
                 case .deafen:
-                    Image(systemName: store.isDeafened ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        .font(.system(size: 16))
-                        .foregroundStyle(store.isDeafened ? Color.red : Color.primary)
-                case .mute:
-                    Image(systemName: store.isMuted ? "mic.slash.fill" : "mic.fill")
+                    Image(systemName: (store.isDeafened || store.isServerDeafened) ? "speaker.slash.fill" : "speaker.wave.2.fill")
                         .font(.system(size: 16))
                         .foregroundStyle(
-                            store.isDeafened
-                                ? Color.red
-                                : (store.isMuted ? Color.orange : Color.primary)
+                            store.isServerDeafened
+                                ? Color.blue
+                                : (store.isDeafened ? Color.red : Color.primary)
+                        )
+                case .mute:
+                    Image(systemName: (store.isMuted || store.isServerMuted || store.isServerDeafened) ? "mic.slash.fill" : "mic.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(
+                            (store.isServerMuted || store.isServerDeafened)
+                                ? Color.blue
+                                : (store.isDeafened
+                                    ? Color.red
+                                    : (store.isMuted ? Color.orange : Color.primary))
                         )
                 }
             }
@@ -391,8 +466,9 @@ public struct MumboWorkspaceView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
+        .disabled(isLocked)
         .accessibilityLabel(title)
-        .help(title)
+        .help(tooltip)
     }
 
     private var searchBar: some View {
@@ -434,9 +510,14 @@ public struct MumboWorkspaceView: View {
                     }
 
                     if let ms = store.serverLatencyMs {
-                        Text("\(ms) ms")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 3) {
+                            Circle()
+                                .fill(ChannelTreeView.latencyTierColor(store.activeServerLatencyTier))
+                                .frame(width: 6, height: 6)
+                            Text("\(ms) ms")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
                     }
 
                     Button {
@@ -458,9 +539,14 @@ public struct MumboWorkspaceView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     if let ms = store.serverLatencyMs {
-                        Text("\(ms) ms")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 3) {
+                            Circle()
+                                .fill(ChannelTreeView.latencyTierColor(store.activeServerLatencyTier))
+                                .frame(width: 6, height: 6)
+                            Text("\(ms) ms")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -472,10 +558,16 @@ public struct MumboWorkspaceView: View {
 
     @ViewBuilder
     private var detailView: some View {
-        if let channel = selectedChannel {
-            let isJoined = (store.activeChannelID == channel.id)
-            VStack(spacing: 0) {
+        VStack(spacing: 0) {
+            if store.isRecording {
+                MumboRecordingBannerView()
+            }
+            if let channel = selectedChannel {
+                let isJoined = (store.activeChannelID == channel.id)
                 activeChannelVoiceBar(channel: channel, isJoined: isJoined)
+                if isJoined && !store.remoteVideoTracks.isEmpty {
+                    remoteVideoTracksStrip
+                }
                 Divider()
                 MessagesView(
                     channel: channel,
@@ -486,20 +578,75 @@ public struct MumboWorkspaceView: View {
                         await store.sendChatMessage(text)
                     }
                 )
+            } else {
+                ContentUnavailableView(
+                    "Select a Channel",
+                    systemImage: "bubble.left.and.text.bubble.right",
+                    description: Text("Select a channel in the sidebar, or double-click to join its LiveKit voice room.")
+                )
             }
-            .background(Color.secondarySystemBackground)
-        } else {
-            ContentUnavailableView(
-                "Select a Channel",
-                systemImage: "bubble.left.and.text.bubble.right",
-                description: Text("Select a channel in the sidebar, or double-click to join its LiveKit voice room.")
-            )
+        }
+        .background(Color.secondarySystemBackground)
+    }
+
+    private var remoteVideoTracksStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(store.remoteVideoTracks) { track in
+                    HStack(spacing: 6) {
+                        Image(systemName: track.source == .screenShare ? "rectangle.on.rectangle" : "video.fill")
+                            .font(.caption)
+                            .foregroundStyle(track.isSubscribed ? Color.accentColor : .secondary)
+                        Text("\(track.participantID) · \(track.source == .screenShare ? "Screen" : "Camera")")
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        Button(track.isSubscribed ? "Unsubscribe" : "Subscribe") {
+                            Task {
+                                await store.setRemoteVideoTrackSubscribed(
+                                    trackID: track.id,
+                                    subscribed: !track.isSubscribed
+                                )
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.systemGray5, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
+        .background(.ultraThinMaterial)
+    }
+
+    private func e2eeBadgeColor(for status: MumboE2EEStatus) -> Color {
+        switch status.state {
+        case .active: return .green
+        case .keyMismatch: return .orange
+        case .error: return .red
+        case .disabled: return .secondary
+        }
+    }
+
+    private func e2eeBadgeTitle(for status: MumboE2EEStatus) -> String {
+        switch status.state {
+        case .active: return "E2EE"
+        case .keyMismatch: return "Key!"
+        case .error: return "E2EE Err"
+        case .disabled: return "E2EE Off"
         }
     }
 
     private func activeChannelVoiceBar(channel: MumboChannel, isJoined: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
+        let canShareScreen = isJoined && store.channelMediaACL.allowScreenShare
+        let canUseCamera = isJoined && store.channelMediaACL.allowVideo
+        let streamCount = store.byteStreams(for: channel.id).count + store.byteTransferProgress.count
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
                 Image(systemName: "number")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(isJoined ? .green : Color.accentColor)
@@ -519,6 +666,65 @@ public struct MumboWorkspaceView: View {
                 }
 
                 Spacer()
+
+                Button {
+                    showingE2EESettings = true
+                } label: {
+                    Label(
+                        e2eeBadgeTitle(for: store.e2eeStatus),
+                        systemImage: store.e2eeStatus.state == .active ? "lock.shield.fill" : "lock.open"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(e2eeBadgeColor(for: store.e2eeStatus))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Configure SFrame E2EE")
+
+                if isJoined {
+                    Button {
+                        Task { await store.toggleScreenShare() }
+                    } label: {
+                        Label(
+                            store.isScreenShareEnabled ? "Stop Share" : "Share",
+                            systemImage: store.isScreenShareEnabled ? "rectangle.inset.filled.and.person.filled" : "rectangle.on.rectangle"
+                        )
+                        .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(store.isScreenShareEnabled ? .accentColor : nil)
+                    .controlSize(.small)
+                    .disabled(!canShareScreen && !store.isScreenShareEnabled)
+                    .help(canShareScreen ? "Toggle screen sharing" : "Screen sharing is disabled by channel ACL or SFU permissions")
+
+                    Button {
+                        Task { await store.toggleCamera() }
+                    } label: {
+                        Label(
+                            store.isCameraEnabled ? "Cam Off" : "Camera",
+                            systemImage: store.isCameraEnabled ? "video.fill" : "video.slash"
+                        )
+                        .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(store.isCameraEnabled ? .accentColor : nil)
+                    .controlSize(.small)
+                    .disabled(!canUseCamera && !store.isCameraEnabled)
+                    .help(canUseCamera ? "Toggle camera video" : "Camera video is disabled by channel ACL or SFU permissions")
+
+                    Button {
+                        showingStreamsPanel = true
+                    } label: {
+                        Label(
+                            streamCount > 0 ? "Streams (\(streamCount))" : "Streams",
+                            systemImage: "arrow.up.arrow.down.circle"
+                        )
+                        .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Open Text & Byte Streams panel")
+                }
 
                 Button {
                     showingAudioSettings = true
@@ -553,10 +759,19 @@ public struct MumboWorkspaceView: View {
             }
 
             if isJoined {
+                let hardMuted = store.isMuted || store.isServerMuted || store.isServerDeafened || store.isDeafened
+                let micColor: Color = (store.isServerMuted || store.isServerDeafened)
+                    ? .blue
+                    : (store.isDeafened ? .red : (store.isMuted ? .orange : .green))
                 HStack(spacing: 10) {
-                    Image(systemName: store.isMuted ? "mic.slash.fill" : "mic.fill")
+                    Image(systemName: hardMuted ? "mic.slash.fill" : "mic.fill")
                         .font(.caption)
-                        .foregroundStyle(store.isMuted ? .orange : .green)
+                        .foregroundStyle(micColor)
+                        .accessibilityLabel(
+                            store.isServerDeafened
+                                ? "Muted and deafened by server moderator"
+                                : (store.isServerMuted ? "Muted by server moderator" : (hardMuted ? "Muted" : "Live microphone"))
+                        )
                     AudioBarView(level: store.localAudioLevel, lower: 0.08, upper: 0.25, height: 14)
                     Text("\(Int((Double(store.localAudioLevel) * 100).rounded()))%")
                         .font(.caption2.monospacedDigit())
@@ -583,6 +798,26 @@ public struct MumboWorkspaceView: View {
         if store.childCount(of: channel.id) > 0 { return false }
         if !(store.participantsByChannel[channel.id] ?? []).isEmpty { return false }
         return true
+    }
+}
+
+public struct MumboRecordingBannerView: View {
+    public init() {}
+
+    public var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "record.circle.fill")
+                .foregroundStyle(.white)
+            Text("Recording in progress — this room is being recorded by the server.")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+            Spacer()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(Color.red.opacity(0.92))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Recording active. This room is being recorded by the server.")
     }
 }
 

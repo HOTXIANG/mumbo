@@ -227,8 +227,26 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var participantVolumes: [String: Double] = [:]
     @Published public private(set) var locallyMutedParticipantIDs: Set<String> = []
     @Published public private(set) var chatMessagesByChannel: [String: [MumboChatMessage]] = [:]
+    @Published public private(set) var textStreamEventsByChannel: [String: [MumboTextMessage]] = [:]
+    @Published public private(set) var byteStreamsByChannel: [String: [MumboByteStreamMessage]] = [:]
+    @Published public private(set) var byteTransferProgress: [MumboByteTransferProgress] = []
+    @Published public private(set) var seenMessageIDsByChannel: [String: Set<String>] = [:]
+    private var seenTextStreamKeysByChannel: [String: Set<String>] = [:]
+    private var mediaOperationGeneration: UInt64 = 0
+    @Published public private(set) var e2eeStatus: MumboE2EEStatus = .disabled
+    @Published public private(set) var channelMediaACL: ChannelMediaACL = .audioOnly
+    @Published public private(set) var isScreenShareEnabled: Bool = false
+    @Published public private(set) var isCameraEnabled: Bool = false
+    @Published public private(set) var screenShareCaptureBackend: ScreenShareCaptureBackend?
+    @Published public private(set) var remoteVideoTracks: [RemoteVideoTrackInfo] = []
+    @Published public private(set) var mediaError: String?
+    @Published public private(set) var isRecording: Bool = false
+    @Published public private(set) var pingTracker = MumboServerPingTracker()
+    @Published public var pendingServerSwitch: MumboPendingDeepLinkSwitch?
     @Published public private(set) var isMuted: Bool = false
     @Published public private(set) var isDeafened: Bool = false
+    @Published public private(set) var isServerMuted: Bool = false
+    @Published public private(set) var isServerDeafened: Bool = false
     @Published public var transmitMode: MumboTransmitMode = .vad {
         didSet {
             voiceTransport.setTransmitMode(transmitMode)
@@ -239,6 +257,13 @@ public final class MumboSessionStore: ObservableObject {
     @Published public var toast: MumboToast?
     @Published public private(set) var isLoading: Bool = false
     @Published public private(set) var serverLatencyMs: Int?
+
+    public var activeServerLatencyTier: MumboLatencyTier {
+        if let activeID = activeBookmark?.id, pingTracker.activeGeneration(for: activeID) != nil || pingTracker.latencyMs(for: activeID) != nil || pingTracker.isFailed(for: activeID) {
+            return pingTracker.latencyTier(for: activeID)
+        }
+        return MumboLatencyTier.classify(latencyMs: serverLatencyMs)
+    }
 
     public var isConnectedToServer: Bool {
         activeBookmark != nil && serverInfo != nil
@@ -327,8 +352,30 @@ public final class MumboSessionStore: ObservableObject {
         self.voiceTransport.onStateChange = { [weak self] in
             self?.syncFromTransport()
         }
+        self.voiceTransport.onMediaStateChange = { [weak self] in
+            self?.syncMediaFromTransport()
+        }
+        self.voiceTransport.onRecordingStateChange = { [weak self] recording in
+            guard let self else { return }
+            self.isRecording = recording
+        }
+        self.voiceTransport.onE2EEStateChange = { [weak self] _ in
+            self?.syncE2EEFromTransport(clearErrorOnActive: true)
+        }
+        self.voiceTransport.onE2EEKeyRotation = { [weak self] _ in
+            self?.syncE2EEFromTransport(clearErrorOnActive: true)
+        }
+        self.voiceTransport.onE2EEDecryptionFailure = { [weak self] event in
+            self?.handleE2EEDecryptionFailure(event)
+        }
         self.voiceTransport.onChatMessageReceived = { [weak self] message in
             self?.appendChatMessage(message)
+        }
+        self.voiceTransport.onTextStreamReceived = { [weak self] message in
+            self?.appendTextStream(message)
+        }
+        self.voiceTransport.onByteStreamReceived = { [weak self] message in
+            self?.appendByteStream(message)
         }
         observePreferences()
         syncDuckingConfigToTransport()
@@ -419,13 +466,17 @@ public final class MumboSessionStore: ObservableObject {
                 continue
             }
             let isSelf = (participant.identity == localIdentity)
+            let serverDeafened = participant.isServerDeafened
+            let serverMuted = participant.isServerMuted || serverDeafened
             grouped[participant.channelID, default: []].append(
                 MumboParticipant(
                     id: participant.identity,
                     displayName: participant.displayName,
                     channelID: participant.channelID,
-                    isMuted: participant.isMuted,
-                    isDeafened: false,
+                    isMuted: participant.isMuted || serverMuted,
+                    isDeafened: serverDeafened,
+                    isServerMuted: serverMuted,
+                    isServerDeafened: serverDeafened,
                     talkingState: .passive,
                     isSelf: isSelf,
                     isLocalMuted: isSelf ? false : locallyMutedParticipantIDs.contains(participant.identity),
@@ -441,21 +492,37 @@ public final class MumboSessionStore: ObservableObject {
         }
 
         if hasLiveRoom, let activeChannelID {
+            let serverModByID: [String: PresenceParticipant] = Dictionary(
+                serverParticipants
+                    .filter { $0.channelID == activeChannelID }
+                    .map { ($0.identity, $0) },
+                uniquingKeysWith: { _, latest in latest }
+            )
             grouped[activeChannelID] = liveParticipants.map { participant in
                 let isSelf = participant.isSelf || (participant.id == localIdentity)
                 let resolvedChannelID = participant.channelID.isEmpty ? activeChannelID : participant.channelID
+                let serverEntry = serverModByID[participant.id]
+                let serverDeafened = participant.isServerDeafened || (serverEntry?.isServerDeafened ?? false)
+                let serverMuted = participant.isServerMuted || (serverEntry?.isServerMuted ?? false) || serverDeafened
+                let effectiveMuted = participant.isMuted || serverMuted
+                let effectiveDeafened = participant.isDeafened || serverDeafened
+                let effectiveTalking: MumboTalkingState = (effectiveMuted || effectiveDeafened || serverMuted || serverDeafened)
+                    ? .passive
+                    : participant.talkingState
                 let isPriority = participant.isPrioritySpeaker || (presencePriorityByID[participant.id] ?? false)
                 return MumboParticipant(
                     id: participant.id,
                     displayName: participant.displayName,
                     channelID: resolvedChannelID,
-                    isMuted: participant.isMuted,
-                    isDeafened: participant.isDeafened,
-                    talkingState: participant.talkingState,
+                    isMuted: effectiveMuted,
+                    isDeafened: effectiveDeafened,
+                    isServerMuted: serverMuted,
+                    isServerDeafened: serverDeafened,
+                    talkingState: effectiveTalking,
                     isSelf: isSelf,
                     isLocalMuted: isSelf ? false : (locallyMutedParticipantIDs.contains(participant.id) || participant.isLocalMuted),
                     localVolume: isSelf ? 1.0 : (participantVolumes[participant.id] ?? participant.localVolume),
-                    audioLevel: participant.audioLevel,
+                    audioLevel: effectiveTalking == .passive && effectiveMuted ? 0.0 : participant.audioLevel,
                     attributes: participant.attributes,
                     isHidden: participant.isHidden,
                     isAgent: participant.isAgent,
@@ -501,24 +568,121 @@ public final class MumboSessionStore: ObservableObject {
         chatMessagesByChannel[channelID] ?? []
     }
 
+    public func textStreamEvents(for channelID: String) -> [MumboTextMessage] {
+        textStreamEventsByChannel[channelID] ?? []
+    }
+
+    public func byteStreams(for channelID: String) -> [MumboByteStreamMessage] {
+        byteStreamsByChannel[channelID] ?? []
+    }
+
+    public func hasSeenMessage(id: UUID, in channelID: String) -> Bool {
+        let key = MumboChatMessage.makeDeduplicationKey(channelID: channelID, messageID: id)
+        return seenMessageIDsByChannel[channelID]?.contains(key) ?? false
+    }
+
+    public func latencyMs(for bookmarkID: UUID) -> Int? {
+        pingTracker.latencyMs(for: bookmarkID)
+    }
+
+    public func latencyTier(for bookmarkID: UUID) -> MumboLatencyTier {
+        pingTracker.latencyTier(for: bookmarkID)
+    }
+
+    public func isPingFailed(for bookmarkID: UUID) -> Bool {
+        pingTracker.isFailed(for: bookmarkID)
+    }
+
+    public func cancelPing(for bookmarkID: UUID) {
+        pingTracker.cancel(id: bookmarkID)
+    }
+
     // MARK: - Server Connection & Health
 
+    @discardableResult
     public func pingServer(baseURL: URL) async -> Int? {
+        let activeID = activeBookmark?.id
+        let urlKey = (try? MumboServerURLNormalizer.canonicalKey(for: baseURL)) ?? baseURL.absoluteString
+        let generation = activeID.map { pingTracker.beginPing(for: $0, urlKey: urlKey) }
         let client = apiClientFactory(baseURL)
         let clock = ContinuousClock()
         let start = clock.now
         do {
             _ = try await client.healthz()
             let elapsed = start.duration(to: clock.now)
-            let ms = Int(
-                elapsed.components.seconds * 1000
-                    + elapsed.components.attoseconds / 1_000_000_000_000_000
+            let ms = max(
+                0,
+                Int(
+                    elapsed.components.seconds * 1000
+                        + elapsed.components.attoseconds / 1_000_000_000_000_000
+                )
             )
-            serverLatencyMs = max(0, ms)
-            return serverLatencyMs
+            if let activeID, let generation {
+                guard pingTracker.completePing(id: activeID, generation: generation, latencyMs: ms, urlKey: urlKey) else {
+                    return pingTracker.latencyMs(for: activeID)
+                }
+            }
+            serverLatencyMs = ms
+            return ms
         } catch {
+            if let activeID, let generation {
+                guard pingTracker.failPing(id: activeID, generation: generation, urlKey: urlKey) else {
+                    return pingTracker.latencyMs(for: activeID)
+                }
+            }
             serverLatencyMs = nil
             return nil
+        }
+    }
+
+    @discardableResult
+    public func pingBookmark(_ bookmark: MumboServerBookmark) async -> Int? {
+        let trimmed = bookmark.baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host != nil else {
+            let gen = pingTracker.beginPing(for: bookmark.id, urlKey: trimmed)
+            _ = pingTracker.failPing(id: bookmark.id, generation: gen, urlKey: trimmed)
+            return nil
+        }
+        let urlKey = (try? MumboServerURLNormalizer.canonicalKey(for: url)) ?? trimmed
+        let generation = pingTracker.beginPing(for: bookmark.id, urlKey: urlKey)
+        let client = apiClientFactory(url)
+        let clock = ContinuousClock()
+        let start = clock.now
+        do {
+            _ = try await client.healthz()
+            let elapsed = start.duration(to: clock.now)
+            let ms = max(
+                0,
+                Int(
+                    elapsed.components.seconds * 1000
+                        + elapsed.components.attoseconds / 1_000_000_000_000_000
+                )
+            )
+            let accepted = pingTracker.completePing(id: bookmark.id, generation: generation, latencyMs: ms, urlKey: urlKey)
+            if accepted, activeBookmark?.id == bookmark.id {
+                serverLatencyMs = ms
+            }
+            return accepted ? ms : pingTracker.latencyMs(for: bookmark.id)
+        } catch {
+            let accepted = pingTracker.failPing(id: bookmark.id, generation: generation, urlKey: urlKey)
+            if accepted, activeBookmark?.id == bookmark.id {
+                serverLatencyMs = nil
+            }
+            return nil
+        }
+    }
+
+    public func pingAllBookmarks() async {
+        let snapshot = bookmarks
+        await withTaskGroup(of: Void.self) { group in
+            for bookmark in snapshot {
+                group.addTask { [weak self] in
+                    _ = await self?.pingBookmark(bookmark)
+                }
+            }
         }
     }
 
@@ -616,6 +780,7 @@ public final class MumboSessionStore: ObservableObject {
             serverInfo = info
             channels = fetchedChannels
             serverParticipants = fetchedPresence
+            syncServerModerationFromPresence()
             channelFilterText = ""
             loadPersistedParticipantAudio(forServerKey: nextServerKey)
             syncDuckingConfigToTransport()
@@ -648,6 +813,7 @@ public final class MumboSessionStore: ObservableObject {
             guard self.apiClient?.baseURL == apiClient.baseURL else { return }
             channels = fetchedChannels
             serverParticipants = fetchedPresence
+            syncServerModerationFromPresence()
             syncPrioritySpeakerOverridesToTransport()
         } catch {
             if !silent {
@@ -683,6 +849,8 @@ public final class MumboSessionStore: ObservableObject {
         activeChannelID = nil
         liveParticipants = []
         localAudioLevel = 0.0
+        isServerMuted = false
+        isServerDeafened = false
         connectionState = .disconnected
         controlPlaneState = .disconnected
         mediaPlaneState = .disconnected
@@ -693,8 +861,21 @@ public final class MumboSessionStore: ObservableObject {
 
     private func clearServerScopedState() {
         chatMessagesByChannel = [:]
+        textStreamEventsByChannel = [:]
+        byteStreamsByChannel = [:]
+        byteTransferProgress = []
+        seenMessageIDsByChannel = [:]
+        seenTextStreamKeysByChannel = [:]
         participantVolumes = [:]
         locallyMutedParticipantIDs = []
+        channelMediaACL = .audioOnly
+        isScreenShareEnabled = false
+        isCameraEnabled = false
+        screenShareCaptureBackend = nil
+        remoteVideoTracks = []
+        mediaError = nil
+        isRecording = false
+        e2eeStatus = .disabled
         voiceTransport.setPrioritySpeakerOverrides([])
     }
 
@@ -766,14 +947,28 @@ public final class MumboSessionStore: ObservableObject {
             }
 
             try await voiceTransport.connect(using: tokenResponse)
+            voiceTransport.setChannelMediaACL(channel.mediaACL)
             syncPrioritySpeakerOverridesToTransport()
             try await voiceTransport.setDeafened(targetDeafened)
             if !targetDeafened {
                 try await voiceTransport.setMuted(targetMuted)
             }
+            mediaError = nil
+            if !tokenResponse.isE2EEEnabled && !voiceTransport.e2eeConfiguration.enabled {
+                e2eeStatus = .disabled
+            }
             syncFromTransport()
             await refreshChannelsAndPresence()
             showToast("Joined \(channel.name)", type: .success)
+        } catch let MumboAPIError.httpError(statusCode, code, message) where statusCode == 409 && MumboE2EEPolicyError.allConflictCodes.contains(code) {
+            let formatted = recordE2EEPolicyConflict(code: code, message: message)
+            if case .connected = voiceTransport.connectionState {
+                // Keep current room state if voice transport stayed connected.
+            } else {
+                activeChannelID = nil
+            }
+            syncFromTransport()
+            showToast(formatted, type: .error)
         } catch {
             if case .connected = voiceTransport.connectionState {
                 // Keep current room state if voice transport stayed connected.
@@ -868,6 +1063,15 @@ public final class MumboSessionStore: ObservableObject {
         let previousMuted = isMuted
         let previousDeafened = isDeafened
         let nextMuted = !isMuted
+        if !nextMuted && (isServerMuted || isServerDeafened) {
+            showToast(
+                isServerDeafened
+                    ? "You are deafened by a server moderator and cannot unmute yourself."
+                    : "You are muted by a server moderator and cannot unmute yourself.",
+                type: .error
+            )
+            return
+        }
         isMuted = nextMuted
         if !nextMuted && isDeafened {
             isDeafened = false
@@ -882,8 +1086,12 @@ public final class MumboSessionStore: ObservableObject {
         let previousMuted = isMuted
         let previousDeafened = isDeafened
         let nextDeafened = !isDeafened
+        if !nextDeafened && isServerDeafened {
+            showToast("You are deafened by a server moderator and cannot undeafen yourself.", type: .error)
+            return
+        }
         isDeafened = nextDeafened
-        if nextDeafened {
+        if nextDeafened || isServerMuted {
             isMuted = true
         }
         await applyAudioStateToTransport(
@@ -894,7 +1102,7 @@ public final class MumboSessionStore: ObservableObject {
 
     public func setPushToTalkTransmitting(_ transmitting: Bool) async {
         guard transmitMode == .ptt else { return }
-        if transmitting && isDeafened { return }
+        if transmitting && (isDeafened || isServerMuted || isServerDeafened) { return }
         let nextMuted = !transmitting
         guard nextMuted != isMuted else { return }
         isMuted = nextMuted
@@ -1011,9 +1219,545 @@ public final class MumboSessionStore: ObservableObject {
         }
     }
 
+    // MARK: - E2EE Controls (Redacted State, Zero Secret Retention)
+
+    @discardableResult
+    public func configureE2EE(
+        _ configuration: MumboE2EEConfiguration,
+        initialKey: MumboE2EEKeyMaterial? = nil
+    ) async -> Bool {
+        do {
+            try await voiceTransport.configureE2EE(configuration, initialKey: initialKey)
+            syncE2EEFromTransport(clearErrorOnActive: true)
+            if !configuration.enabled {
+                e2eeStatus = .disabled
+            } else if voiceTransport.e2eeState == .active || voiceTransport.e2eeState == .disabled {
+                // Clear prior error when a new valid configuration is accepted.
+                let config = voiceTransport.e2eeConfiguration
+                e2eeStatus = MumboE2EEStatus(
+                    enabled: config.enabled,
+                    state: voiceTransport.e2eeState,
+                    mode: config.mode,
+                    kdf: config.keyDerivationAlgorithm,
+                    keyIndex: voiceTransport.e2eeKeyIndex,
+                    epoch: voiceTransport.e2eeEpoch,
+                    errorCode: nil,
+                    error: nil
+                )
+            }
+            showToast(configuration.enabled ? "E2EE configured (\(configuration.mode.rawValue))" : "E2EE disabled", type: .success)
+            return true
+        } catch {
+            setE2EEError(code: nil, message: error.localizedDescription)
+            showToast("E2EE configuration failed: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
+    /// Configures SFrame E2EE from a transient passphrase (PBKDF2) or raw key bytes (HKDF).
+    /// Zeroizes transient byte copies before returning and never stores secret material.
+    @discardableResult
+    public func configureE2EE(
+        mode: E2EEMode,
+        passphraseOrKeyData: Data?,
+        keyIndex: Int32 = 0,
+        keySize: MumboE2EEKeySize = .bits256,
+        sharedKeyMode: Bool = true
+    ) async -> Bool {
+        guard mode != .none else {
+            await clearE2EEKeys()
+            return true
+        }
+        let config = MumboE2EEConfiguration.forMode(mode, keySize: keySize, sharedKeyMode: sharedKeyMode)
+        guard let rawInput = passphraseOrKeyData, !rawInput.isEmpty else {
+            return await configureE2EE(config, initialKey: nil)
+        }
+        var keyBytes = [UInt8](rawInput)
+        defer { MumboE2EEKeyMaterial.secureZero(&keyBytes) }
+
+        let requiredBytes = config.minimumKeyByteCount
+        guard keyBytes.count >= requiredBytes else {
+            let reason = (config.keyDerivationAlgorithm == .pbkdf2)
+                ? "Passphrase must be at least \(requiredBytes) UTF-8 bytes."
+                : "Raw HKDF key must be at least \(requiredBytes) bytes."
+            setE2EEError(code: "invalid_key_length", message: reason)
+            showToast(reason, type: .error)
+            return false
+        }
+        do {
+            let material = try MumboE2EEKeyMaterial(
+                keyBytes: keyBytes,
+                keyIndex: keyIndex,
+                epoch: 0,
+                mode: config.mode,
+                keyRingSize: config.keyRingSize
+            )
+            return await configureE2EE(config, initialKey: material)
+        } catch {
+            setE2EEError(code: nil, message: error.localizedDescription)
+            showToast("E2EE configuration failed: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func rotateE2EEKey(keyData: Data, keyIndex: Int32? = nil) async -> Bool {
+        var mutableData = keyData
+        defer { MumboE2EEKeyMaterial.secureZero(&mutableData) }
+        let config = voiceTransport.e2eeConfiguration.normalized()
+        if config.enabled {
+            let requiredBytes = config.minimumKeyByteCount
+            guard mutableData.count >= requiredBytes else {
+                let reason = (config.keyDerivationAlgorithm == .pbkdf2)
+                    ? "Passphrase must be at least \(requiredBytes) UTF-8 bytes."
+                    : "Raw HKDF key must be at least \(requiredBytes) bytes."
+                setE2EEError(code: "invalid_key_length", message: reason)
+                showToast(reason, type: .error)
+                return false
+            }
+        }
+        do {
+            _ = try await voiceTransport.rotateE2EEKey(keyData: mutableData, keyIndex: keyIndex)
+            syncE2EEFromTransport(clearErrorOnActive: true)
+            showToast("E2EE key rotated (index \(voiceTransport.e2eeKeyIndex))", type: .success)
+            return true
+        } catch {
+            setE2EEError(code: nil, message: error.localizedDescription)
+            showToast("E2EE key rotation failed: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func ratchetE2EEKey(participantIdentity: String? = nil, keyIndex: Int32? = nil) async -> Bool {
+        do {
+            _ = try await voiceTransport.ratchetE2EEKey(participantIdentity: participantIdentity, keyIndex: keyIndex)
+            syncE2EEFromTransport(clearErrorOnActive: true)
+            showToast("E2EE key ratcheted (epoch \(voiceTransport.e2eeEpoch))", type: .success)
+            return true
+        } catch {
+            setE2EEError(code: nil, message: error.localizedDescription)
+            showToast("E2EE key ratchet failed: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
+    public func clearE2EEKeys() async {
+        await voiceTransport.clearE2EEKeys()
+        e2eeStatus = .disabled
+        showToast("E2EE keys cleared", type: .info)
+    }
+
+    @discardableResult
+    public func recordE2EEPolicyConflict(code: String, message: String? = nil) -> String {
+        let resolved = MumboE2EEPolicyError.message(forCode: code, fallback: message)
+            ?? "E2EE policy conflict (409 \(code))."
+        setE2EEError(code: code, message: resolved)
+        return resolved
+    }
+
+    private func setE2EEError(code: String?, message: String) {
+        let config = voiceTransport.e2eeConfiguration
+        e2eeStatus = MumboE2EEStatus(
+            enabled: config.enabled,
+            state: voiceTransport.e2eeState,
+            mode: config.mode,
+            kdf: config.keyDerivationAlgorithm,
+            keyIndex: voiceTransport.e2eeKeyIndex,
+            epoch: voiceTransport.e2eeEpoch,
+            errorCode: code,
+            error: message
+        )
+    }
+
+    private func syncE2EEFromTransport(clearErrorOnActive: Bool = false) {
+        let config = voiceTransport.e2eeConfiguration
+        let state = voiceTransport.e2eeState
+        let preserveError: Bool = {
+            if clearErrorOnActive && state == .active {
+                return false
+            }
+            if let existingCode = e2eeStatus.errorCode, MumboE2EEPolicyError.allConflictCodes.contains(existingCode) {
+                return true
+            }
+            return state == .error || state == .keyMismatch
+        }()
+        e2eeStatus = MumboE2EEStatus(
+            enabled: config.enabled,
+            state: state,
+            mode: config.mode,
+            kdf: config.keyDerivationAlgorithm,
+            keyIndex: voiceTransport.e2eeKeyIndex,
+            epoch: voiceTransport.e2eeEpoch,
+            errorCode: preserveError ? e2eeStatus.errorCode : nil,
+            error: preserveError ? e2eeStatus.error : nil
+        )
+    }
+
+    private func handleE2EEDecryptionFailure(_ event: MumboE2EEDecryptionFailureEvent) {
+        let message = "E2EE decryption failure (\(event.source.rawValue): \(event.reason)). Check shared key or rotate keys."
+        setE2EEError(code: event.reason, message: message)
+    }
+
+    // MARK: - ACL-Gated Screen Share & Camera Controls
+
+    @discardableResult
+    public func toggleScreenShare(includeAppAudio: Bool = false) async -> Bool {
+        await setScreenShareEnabled(!isScreenShareEnabled, includeAppAudio: includeAppAudio)
+    }
+
+    @discardableResult
+    public func setScreenShareEnabled(_ enabled: Bool, includeAppAudio: Bool = false) async -> Bool {
+        let previousEnabled = isScreenShareEnabled
+        let previousBackend = screenShareCaptureBackend
+        if enabled {
+            guard case .connected = connectionState, activeChannelID != nil else {
+                mediaError = MediaPublishError.notConnected.errorDescription
+                showToast(MediaPublishError.notConnected.errorDescription ?? "Not connected.", type: .error)
+                return false
+            }
+            guard voiceTransport.channelMediaACL.allowScreenShare else {
+                mediaError = MediaPublishError.screenShareNotAllowed.errorDescription
+                showToast(MediaPublishError.screenShareNotAllowed.errorDescription ?? "Screen share disabled.", type: .error)
+                return false
+            }
+        }
+        mediaOperationGeneration &+= 1
+        let expectedGeneration = mediaOperationGeneration
+        isScreenShareEnabled = enabled
+        do {
+            try await voiceTransport.setScreenShareEnabled(enabled, includeAppAudio: includeAppAudio)
+            guard expectedGeneration == mediaOperationGeneration else { return false }
+            mediaError = nil
+            syncMediaFromTransport()
+            return true
+        } catch {
+            guard expectedGeneration == mediaOperationGeneration else { return false }
+            // Roll back optimistically updated UI state to match transport on cancel/denial/error.
+            isScreenShareEnabled = previousEnabled && voiceTransport.isScreenShareEnabled
+            screenShareCaptureBackend = isScreenShareEnabled ? (voiceTransport.screenShareCaptureBackend ?? previousBackend) : nil
+            syncMediaFromTransport()
+            mediaError = error.localizedDescription
+            showToast("Screen share failed: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func toggleCamera() async -> Bool {
+        await setCameraEnabled(!isCameraEnabled)
+    }
+
+    @discardableResult
+    public func setCameraEnabled(_ enabled: Bool) async -> Bool {
+        let previousEnabled = isCameraEnabled
+        if enabled {
+            guard case .connected = connectionState, activeChannelID != nil else {
+                mediaError = MediaPublishError.notConnected.errorDescription
+                showToast(MediaPublishError.notConnected.errorDescription ?? "Not connected.", type: .error)
+                return false
+            }
+            guard voiceTransport.channelMediaACL.allowVideo else {
+                mediaError = MediaPublishError.videoNotAllowed.errorDescription
+                showToast(MediaPublishError.videoNotAllowed.errorDescription ?? "Camera disabled.", type: .error)
+                return false
+            }
+        }
+        mediaOperationGeneration &+= 1
+        let expectedGeneration = mediaOperationGeneration
+        isCameraEnabled = enabled
+        do {
+            try await voiceTransport.setCameraEnabled(enabled)
+            guard expectedGeneration == mediaOperationGeneration else { return false }
+            mediaError = nil
+            syncMediaFromTransport()
+            return true
+        } catch {
+            guard expectedGeneration == mediaOperationGeneration else { return false }
+            isCameraEnabled = previousEnabled && voiceTransport.isCameraEnabled
+            syncMediaFromTransport()
+            mediaError = error.localizedDescription
+            showToast("Camera failed: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func setRemoteVideoTrackSubscribed(trackID: String, subscribed: Bool) async -> Bool {
+        do {
+            try await voiceTransport.setRemoteVideoTrackSubscribed(trackID: trackID, subscribed: subscribed)
+            mediaError = nil
+            syncMediaFromTransport()
+            return true
+        } catch {
+            mediaError = error.localizedDescription
+            showToast("Video subscription update failed: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
+    private func syncMediaFromTransport() {
+        channelMediaACL = voiceTransport.channelMediaACL
+        isScreenShareEnabled = voiceTransport.isScreenShareEnabled
+        isCameraEnabled = voiceTransport.isCameraEnabled
+        screenShareCaptureBackend = voiceTransport.screenShareCaptureBackend
+        remoteVideoTracks = voiceTransport.remoteVideoTracks
+    }
+
+    // MARK: - Text & Byte Streams (with #216-Aligned Deduplication Key)
+
+    @discardableResult
+    public func sendTextStream(
+        _ text: String,
+        topic: String = MumboRealtimeTopics.textChat,
+        operation: MumboTextMessage.Operation = .create,
+        generated: Bool = false,
+        destinationIdentities: [String] = []
+    ) async -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        guard case .connected = connectionState, activeChannelID != nil else {
+            showToast("Join a voice channel to send text streams.", type: .error)
+            return false
+        }
+        do {
+            try await voiceTransport.sendTextStream(
+                trimmed,
+                topic: topic,
+                operation: operation,
+                generated: generated,
+                destinationIdentities: destinationIdentities
+            )
+            return true
+        } catch {
+            showToast("Text stream failed: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func sendByteStream(
+        _ data: Data,
+        topic: String = MumboRealtimeTopics.bytesAttachment,
+        name: String? = nil,
+        mimeType: String = "application/octet-stream",
+        destinationIdentities: [String] = [],
+        onProgress: ((Double) -> Void)? = nil
+    ) async -> Bool {
+        guard case .connected = connectionState, activeChannelID != nil else {
+            showToast("Join a voice channel to send files.", type: .error)
+            return false
+        }
+        let displayName = (name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "payload.bin"
+        let transferID = "send-\(UUID().uuidString.lowercased())"
+        upsertTransferProgress(
+            MumboByteTransferProgress(
+                id: transferID,
+                topic: topic,
+                name: displayName,
+                direction: .send,
+                bytesTransferred: 0,
+                totalBytes: data.count,
+                state: .inProgress
+            )
+        )
+        onProgress?(0.0)
+        do {
+            try await voiceTransport.sendByteStream(
+                data,
+                topic: topic,
+                name: displayName,
+                mimeType: mimeType,
+                destinationIdentities: destinationIdentities
+            )
+            upsertTransferProgress(
+                MumboByteTransferProgress(
+                    id: transferID,
+                    topic: topic,
+                    name: displayName,
+                    direction: .send,
+                    bytesTransferred: data.count,
+                    totalBytes: data.count,
+                    state: .completed
+                )
+            )
+            onProgress?(1.0)
+            showToast("Sent \(displayName)", type: .success)
+            return true
+        } catch {
+            upsertTransferProgress(
+                MumboByteTransferProgress(
+                    id: transferID,
+                    topic: topic,
+                    name: displayName,
+                    direction: .send,
+                    bytesTransferred: 0,
+                    totalBytes: data.count,
+                    state: .failed(error.localizedDescription)
+                )
+            )
+            showToast("File transfer failed: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
+    private func upsertTransferProgress(_ progress: MumboByteTransferProgress) {
+        if let idx = byteTransferProgress.firstIndex(where: { $0.id == progress.id }) {
+            byteTransferProgress[idx] = progress
+        } else {
+            byteTransferProgress.insert(progress, at: 0)
+            if byteTransferProgress.count > 20 {
+                byteTransferProgress = Array(byteTransferProgress.prefix(20))
+            }
+        }
+    }
+
     private func appendChatMessage(_ message: MumboChatMessage) {
         let targetChannelID = message.channelID.isEmpty ? (activeChannelID ?? "root") : message.channelID
+        let dedupKey = MumboChatMessage.makeDeduplicationKey(channelID: targetChannelID, messageID: message.id)
+        if seenMessageIDsByChannel[targetChannelID, default: []].contains(dedupKey) {
+            return
+        }
+        seenMessageIDsByChannel[targetChannelID, default: []].insert(dedupKey)
         chatMessagesByChannel[targetChannelID, default: []].append(message)
+    }
+
+    private func appendTextStream(_ message: MumboTextMessage) {
+        let targetChannelID = message.channelID.isEmpty ? (activeChannelID ?? "root") : message.channelID
+        let dedupKey = MumboChatMessage.makeDeduplicationKey(channelID: targetChannelID, messageID: message.id)
+        if seenTextStreamKeysByChannel[targetChannelID, default: []].contains(dedupKey) {
+            return
+        }
+        seenTextStreamKeysByChannel[targetChannelID, default: []].insert(dedupKey)
+        textStreamEventsByChannel[targetChannelID, default: []].append(message)
+    }
+
+    private func appendByteStream(_ message: MumboByteStreamMessage) {
+        let targetChannelID = message.channelID.isEmpty ? (activeChannelID ?? "root") : message.channelID
+        if let existing = byteStreamsByChannel[targetChannelID],
+           existing.contains(where: { $0.id == message.id }) {
+            return
+        }
+        byteStreamsByChannel[targetChannelID, default: []].append(message)
+        let isLocalEcho = message.senderID == (activeBookmark?.identity ?? "local")
+        if !isLocalEcho {
+            upsertTransferProgress(
+                MumboByteTransferProgress(
+                    id: "recv-\(message.id)",
+                    topic: message.topic,
+                    name: message.name ?? "received.bin",
+                    direction: .receive,
+                    bytesTransferred: message.data.count,
+                    totalBytes: message.data.count,
+                    state: .completed
+                )
+            )
+        }
+    }
+
+    // MARK: - Deep Link Routing (`mumbo://`)
+
+    @discardableResult
+    public func handleDeepLink(_ url: URL, performActions: Bool = true) -> MumboDeepLinkAction? {
+        handleDeepLink(url.absoluteString, performActions: performActions)
+    }
+
+    @discardableResult
+    public func handleDeepLink(_ rawURLString: String, performActions: Bool = true) -> MumboDeepLinkAction? {
+        let parsed: MumboDeepLink
+        do {
+            parsed = try MumboDeepLink.parse(rawURLString)
+        } catch {
+            showToast(error.localizedDescription, type: .error)
+            return nil
+        }
+
+        let action = MumboDeepLinkAction.resolveAction(
+            for: parsed,
+            activeServerURL: activeBookmark?.baseURLString
+        )
+
+        guard performActions else {
+            return action
+        }
+
+        switch action {
+        case let .connectToServer(target):
+            Task { await connectFromDeepLink(target) }
+        case let .switchChannel(channelID, channelPath):
+            if let channel = resolveChannel(channelID: channelID, channelPath: channelPath) {
+                Task { await joinChannel(channel) }
+            } else {
+                showToast("Deep link target channel was not found on the active server.", type: .error)
+            }
+        case let .confirmServerSwitch(currentServerURL, target):
+            pendingServerSwitch = MumboPendingDeepLinkSwitch(
+                currentServerURL: currentServerURL,
+                target: target
+            )
+        }
+        return action
+    }
+
+    public func confirmPendingDeepLinkSwitch() async {
+        guard let pending = pendingServerSwitch else { return }
+        pendingServerSwitch = nil
+        await connectFromDeepLink(pending.target)
+    }
+
+    public func cancelPendingDeepLinkSwitch() {
+        pendingServerSwitch = nil
+    }
+
+    public func resolveChannel(channelID: String?, channelPath: String?) -> MumboChannel? {
+        if let id = channelID?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty,
+           let direct = channels.first(where: { $0.id == id }) {
+            return direct
+        }
+        guard let rawPath = channelPath?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPath.isEmpty else {
+            return nil
+        }
+        let segments = rawPath.split(separator: "/").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !segments.isEmpty else { return nil }
+        if segments.count == 1 {
+            return channels.first(where: { $0.name.localizedCaseInsensitiveCompare(segments[0]) == .orderedSame })
+        }
+        var currentParentID: String?
+        var match: MumboChannel?
+        for (index, segment) in segments.enumerated() {
+            let candidates = channels.filter { channel in
+                channel.name.localizedCaseInsensitiveCompare(segment) == .orderedSame
+                    && (index == 0 || channel.parentID == currentParentID)
+            }
+            guard let found = candidates.first else { return nil }
+            match = found
+            currentParentID = found.id
+        }
+        return match
+    }
+
+    private func connectFromDeepLink(_ target: MumboDeepLink) async {
+        let existingBookmark = bookmarks.first { bookmark in
+            (try? MumboServerURLNormalizer.canonicalKey(bookmark.baseURLString)) == target.canonicalServerURL
+        }
+        let fallbackIdentity = existingBookmark?.identity ?? activeBookmark?.identity ?? "mumbo-user"
+        let displayName = target.displayName ?? existingBookmark?.displayName ?? activeBookmark?.displayName ?? fallbackIdentity
+        let bookmark = MumboServerBookmark(
+            id: existingBookmark?.id ?? UUID(),
+            name: existingBookmark?.name ?? (target.serverURL.host ?? "Mumbo Server"),
+            baseURLString: target.canonicalServerURL,
+            identity: fallbackIdentity,
+            displayName: displayName
+        )
+        let hasTargetChannel = (target.channelID != nil || target.channelPath != nil)
+        await connect(to: bookmark, autoJoinRoot: !hasTargetChannel)
+        if hasTargetChannel, isConnectedToServer {
+            if let channel = resolveChannel(channelID: target.channelID, channelPath: target.channelPath) {
+                await joinChannel(channel)
+            } else {
+                showToast("Connected, but deep link channel was not found.", type: .error)
+            }
+        }
     }
 
     private func applyAudioStateToTransport(
@@ -1021,8 +1765,8 @@ public final class MumboSessionStore: ObservableObject {
         previousDeafened: Bool
     ) async {
         guard case .connected = voiceTransport.connectionState else { return }
-        let targetDeafened = isDeafened
-        let targetMuted = targetDeafened ? true : isMuted
+        let targetDeafened = isDeafened || isServerDeafened
+        let targetMuted = (targetDeafened || isServerMuted) ? true : isMuted
         var deafenApplied = false
         do {
             try await voiceTransport.setDeafened(targetDeafened)
@@ -1033,10 +1777,10 @@ public final class MumboSessionStore: ObservableObject {
             syncFromTransport()
         } catch {
             if deafenApplied && targetDeafened != previousDeafened {
-                try? await voiceTransport.setDeafened(previousDeafened)
+                try? await voiceTransport.setDeafened(isServerDeafened ? true : previousDeafened)
             }
-            isDeafened = previousDeafened
-            isMuted = previousDeafened ? true : previousMuted
+            isDeafened = isServerDeafened ? true : previousDeafened
+            isMuted = (isDeafened || isServerMuted) ? true : previousMuted
             syncFromTransport()
             if isDeafened && !isMuted {
                 isMuted = true
@@ -1045,21 +1789,72 @@ public final class MumboSessionStore: ObservableObject {
         }
     }
 
+    private func selfServerModerationFromPresence() -> (muted: Bool, deafened: Bool) {
+        guard let localIdentity = activeBookmark?.identity else { return (false, false) }
+        let match: PresenceParticipant? = {
+            if let activeChannelID {
+                return serverParticipants.first { $0.identity == localIdentity && $0.channelID == activeChannelID }
+            }
+            return serverParticipants.first { $0.identity == localIdentity }
+        }()
+        guard let match else { return (false, false) }
+        let deafened = match.isServerDeafened
+        return (muted: match.isServerMuted || deafened, deafened: deafened)
+    }
+
+    private func syncServerModerationFromPresence() {
+        let presenceMod = selfServerModerationFromPresence()
+        let nextServerDeafened = voiceTransport.isServerDeafened || presenceMod.deafened
+        let nextServerMuted = voiceTransport.isServerMuted || presenceMod.muted || nextServerDeafened
+        let wasEnforced = isServerMuted || isServerDeafened
+        isServerDeafened = nextServerDeafened
+        isServerMuted = nextServerMuted
+        if nextServerDeafened {
+            isDeafened = true
+            isMuted = true
+            localAudioLevel = 0.0
+        } else if nextServerMuted {
+            isMuted = true
+            localAudioLevel = 0.0
+        }
+        if (nextServerMuted || nextServerDeafened) && !wasEnforced {
+            let enforcedDeafened = isDeafened || nextServerDeafened
+            let enforcedMuted = isMuted || nextServerMuted || enforcedDeafened
+            Task { [weak self] in
+                await self?.applyAudioStateToTransport(
+                    previousMuted: enforcedMuted,
+                    previousDeafened: enforcedDeafened
+                )
+            }
+        }
+    }
+
     private func syncFromTransport() {
         connectionState = voiceTransport.connectionState
         mediaPlaneState = voiceTransport.mediaPlaneState
         liveParticipants = voiceTransport.participants
-        localAudioLevel = voiceTransport.localAudioLevel
-        isMuted = voiceTransport.isMuted
-        isDeafened = voiceTransport.isDeafened
+        let presenceMod = selfServerModerationFromPresence()
+        let nextServerDeafened = voiceTransport.isServerDeafened || presenceMod.deafened
+        let nextServerMuted = voiceTransport.isServerMuted || presenceMod.muted || nextServerDeafened
+        isServerDeafened = nextServerDeafened
+        isServerMuted = nextServerMuted
+        isDeafened = voiceTransport.isDeafened || nextServerDeafened
+        isMuted = voiceTransport.isMuted || nextServerMuted || isDeafened
+        localAudioLevel = (isMuted || isDeafened || isServerMuted || isServerDeafened) ? 0.0 : voiceTransport.localAudioLevel
         inputDevices = voiceTransport.inputDevices
         outputDevices = voiceTransport.outputDevices
         selectedInputDeviceID = voiceTransport.selectedInputDeviceID
         selectedOutputDeviceID = voiceTransport.selectedOutputDeviceID
+        isRecording = voiceTransport.isRecording
+        syncMediaFromTransport()
+        syncE2EEFromTransport()
         if case .disconnected = voiceTransport.connectionState,
            voiceTransport.mediaPlaneState == .disconnected {
             if activeChannelID != nil {
                 activeChannelID = nil
+            }
+            if isRecording {
+                isRecording = false
             }
         }
     }
@@ -1254,6 +2049,7 @@ public final class MumboSessionStore: ObservableObject {
         case "presence_updated":
             if let participants = event.participants {
                 serverParticipants = participants
+                syncServerModerationFromPresence()
                 syncPrioritySpeakerOverridesToTransport()
             }
         default:
@@ -1271,6 +2067,7 @@ public final class MumboSessionStore: ObservableObject {
                 guard let client = self.apiClient else { break }
                 if let fetched = try? await client.fetchPresence() {
                     self.serverParticipants = fetched
+                    self.syncServerModerationFromPresence()
                     self.syncPrioritySpeakerOverridesToTransport()
                 }
             }

@@ -24,8 +24,9 @@ interface VoiceNotificationActionListener {
 }
 
 /**
- * Foreground service keeping microphone capture and remote audio playout alive while the user
- * switches apps during a voice session. Started only after joining a channel.
+ * Foreground service keeping microphone capture, remote audio playout, and optional Android 14+
+ * `MediaProjection` screen sharing alive while the user switches apps during a voice session.
+ * Started only after joining a channel.
  */
 class VoiceForegroundService : Service() {
 
@@ -49,12 +50,53 @@ class VoiceForegroundService : Service() {
             }
 
             ACTION_DISCONNECT -> {
+                screenShareGuard.reset()
                 actionListener?.onDisconnect()
                 stopSelf()
                 return START_NOT_STICKY
             }
 
+            ACTION_STOP_MEDIA_PROJECTION -> {
+                screenShareGuard.reset()
+                val roomName = intent.getStringExtra(EXTRA_ROOM_NAME) ?: "Voice Channel"
+                val isMuted = intent.getBooleanExtra(EXTRA_IS_MUTED, false)
+                val isDeafened = intent.getBooleanExtra(EXTRA_IS_DEAFENED, false)
+                val notification = buildNotification(
+                    roomName = roomName,
+                    isMuted = isMuted,
+                    isDeafened = isDeafened,
+                    isScreenSharing = false,
+                )
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    notification,
+                    resolveServiceType(includeMediaProjection = false),
+                )
+                return START_NOT_STICKY
+            }
+
+            ACTION_START_MEDIA_PROJECTION -> {
+                val roomName = intent.getStringExtra(EXTRA_ROOM_NAME) ?: "Voice Channel"
+                val isMuted = intent.getBooleanExtra(EXTRA_IS_MUTED, false)
+                val isDeafened = intent.getBooleanExtra(EXTRA_IS_DEAFENED, false)
+                val notification = buildNotification(
+                    roomName = roomName,
+                    isMuted = isMuted,
+                    isDeafened = isDeafened,
+                    isScreenSharing = true,
+                )
+                val serviceType = resolveServiceType(includeMediaProjection = true)
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
+                val hasMediaProjectionType =
+                    Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+                        (serviceType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION) != 0
+                screenShareGuard.onForegroundServiceStarted(hasMediaProjectionType)
+                return START_NOT_STICKY
+            }
+
             ACTION_STOP -> {
+                screenShareGuard.reset()
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -64,27 +106,38 @@ class VoiceForegroundService : Service() {
                 val roomName = intent?.getStringExtra(EXTRA_ROOM_NAME) ?: "Voice Channel"
                 val isMuted = intent?.getBooleanExtra(EXTRA_IS_MUTED, false) ?: false
                 val isDeafened = intent?.getBooleanExtra(EXTRA_IS_DEAFENED, false) ?: false
+                val isScreenSharing = intent?.getBooleanExtra(EXTRA_IS_SCREEN_SHARING, false) ?: false
                 val notification = buildNotification(
                     roomName = roomName,
                     isMuted = isMuted,
                     isDeafened = isDeafened,
+                    isScreenSharing = isScreenSharing,
                 )
-                val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                } else {
-                    0
-                }
+                val serviceType = resolveServiceType(includeMediaProjection = isScreenSharing)
                 ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
             }
         }
         return START_NOT_STICKY
     }
 
+    private fun resolveServiceType(includeMediaProjection: Boolean): Int {
+        var type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        } else {
+            0
+        }
+        if (includeMediaProjection && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        }
+        return type
+    }
+
     private fun buildNotification(
         roomName: String,
         isMuted: Boolean,
         isDeafened: Boolean,
+        isScreenSharing: Boolean,
     ): Notification {
         val muteLabel = if (isMuted) "Unmute" else "Mute"
         val deafenLabel = if (isDeafened) "Undeafen" else "Deafen"
@@ -95,6 +148,7 @@ class VoiceForegroundService : Service() {
                 isDeafened -> append(" · Deafened")
                 isMuted -> append(" · Muted")
             }
+            if (isScreenSharing) append(" · Sharing screen")
         }
 
         val contentIntent = packageManager
@@ -140,6 +194,8 @@ class VoiceForegroundService : Service() {
         const val NOTIFICATION_ID = 1001
 
         const val ACTION_START_OR_UPDATE = "com.mumbo.core.voice.START_OR_UPDATE"
+        const val ACTION_START_MEDIA_PROJECTION = "com.mumbo.core.voice.START_MEDIA_PROJECTION"
+        const val ACTION_STOP_MEDIA_PROJECTION = "com.mumbo.core.voice.STOP_MEDIA_PROJECTION"
         const val ACTION_STOP = "com.mumbo.core.voice.STOP"
         const val ACTION_TOGGLE_MUTE = "com.mumbo.core.voice.TOGGLE_MUTE"
         const val ACTION_TOGGLE_DEAFEN = "com.mumbo.core.voice.TOGGLE_DEAFEN"
@@ -148,6 +204,10 @@ class VoiceForegroundService : Service() {
         private const val EXTRA_ROOM_NAME = "room_name"
         private const val EXTRA_IS_MUTED = "is_muted"
         private const val EXTRA_IS_DEAFENED = "is_deafened"
+        private const val EXTRA_IS_SCREEN_SHARING = "is_screen_sharing"
+
+        /** Strict 3-step guard enforcing Android 14+ MediaProjection authorization order. */
+        val screenShareGuard: ScreenShareStateMachine = ScreenShareStateMachine()
 
         @Volatile
         var actionListener: VoiceNotificationActionListener? = null
@@ -157,9 +217,51 @@ class VoiceForegroundService : Service() {
             roomName: String,
             isMuted: Boolean,
             isDeafened: Boolean,
+            isScreenSharing: Boolean = false,
         ) {
             val intent = Intent(context, VoiceForegroundService::class.java).apply {
                 action = ACTION_START_OR_UPDATE
+                putExtra(EXTRA_ROOM_NAME, roomName)
+                putExtra(EXTRA_IS_MUTED, isMuted)
+                putExtra(EXTRA_IS_DEAFENED, isDeafened)
+                putExtra(EXTRA_IS_SCREEN_SHARING, isScreenSharing)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        /**
+         * Step 2 of Android 14+ MediaProjection flow: upgrades the foreground service to include
+         * `FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION` after [screenShareGuard.onProjectionAuthorized].
+         */
+        fun startForMediaProjection(
+            context: Context,
+            roomName: String,
+            isMuted: Boolean,
+            isDeafened: Boolean,
+        ) {
+            if (screenShareGuard.step != ScreenShareStep.AUTHORIZED) {
+                throw SecurityException(
+                    "MediaProjection authorization must be recorded before starting foreground service.",
+                )
+            }
+            val intent = Intent(context, VoiceForegroundService::class.java).apply {
+                action = ACTION_START_MEDIA_PROJECTION
+                putExtra(EXTRA_ROOM_NAME, roomName)
+                putExtra(EXTRA_IS_MUTED, isMuted)
+                putExtra(EXTRA_IS_DEAFENED, isDeafened)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stopMediaProjection(
+            context: Context,
+            roomName: String,
+            isMuted: Boolean,
+            isDeafened: Boolean,
+        ) {
+            screenShareGuard.reset()
+            val intent = Intent(context, VoiceForegroundService::class.java).apply {
+                action = ACTION_STOP_MEDIA_PROJECTION
                 putExtra(EXTRA_ROOM_NAME, roomName)
                 putExtra(EXTRA_IS_MUTED, isMuted)
                 putExtra(EXTRA_IS_DEAFENED, isDeafened)
@@ -168,6 +270,7 @@ class VoiceForegroundService : Service() {
         }
 
         fun stop(context: Context) {
+            screenShareGuard.reset()
             val intent = Intent(context, VoiceForegroundService::class.java).apply {
                 action = ACTION_STOP
             }

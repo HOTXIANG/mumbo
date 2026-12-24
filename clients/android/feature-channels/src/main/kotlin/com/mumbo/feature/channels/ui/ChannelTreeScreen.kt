@@ -21,6 +21,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Headset
 import androidx.compose.material.icons.filled.HeadsetOff
@@ -28,9 +29,14 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.StopScreenShare
 import androidx.compose.material.icons.filled.Tag
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
@@ -78,6 +84,8 @@ fun ChannelTreeScreen(
     onToggleDeafen: () -> Unit,
     onTransmitModeChange: (TransmitMode) -> Unit,
     onPttPressedChange: (Boolean) -> Unit,
+    onSelectAudioDevice: (String) -> Unit = {},
+    onToggleScreenShare: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
@@ -124,6 +132,8 @@ fun ChannelTreeScreen(
                 onToggleDeafen = onToggleDeafen,
                 onLeaveChannel = onLeaveChannel,
                 onTransmitModeChange = onTransmitModeChange,
+                onSelectAudioDevice = onSelectAudioDevice,
+                onToggleScreenShare = onToggleScreenShare,
             )
         },
     ) { innerPadding ->
@@ -133,6 +143,34 @@ fun ChannelTreeScreen(
                 .padding(innerPadding),
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
+                if (state.isRecording) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        shape = MaterialTheme.shapes.small,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FiberManualRecord,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Recording in progress",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                    }
+                }
+
                 OutlinedTextField(
                     value = state.searchQuery,
                     onValueChange = onSearchQueryChange,
@@ -333,7 +371,11 @@ private fun VoiceControlsBar(
     onToggleDeafen: () -> Unit,
     onLeaveChannel: () -> Unit,
     onTransmitModeChange: (TransmitMode) -> Unit,
+    onSelectAudioDevice: (String) -> Unit,
+    onToggleScreenShare: () -> Unit,
 ) {
+    var showAudioDevices by remember { mutableStateOf(false) }
+
     Surface(
         tonalElevation = 3.dp,
         modifier = Modifier.fillMaxWidth(),
@@ -359,6 +401,50 @@ private fun VoiceControlsBar(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (state.availableAudioDevices.isNotEmpty()) {
+                    Box {
+                        FilledTonalIconButton(onClick = { showAudioDevices = true }) {
+                            Icon(
+                                imageVector = Icons.Default.VolumeUp,
+                                contentDescription = "Select audio device",
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showAudioDevices,
+                            onDismissRequest = { showAudioDevices = false },
+                        ) {
+                            state.availableAudioDevices.forEach { device ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (device.isSelected) "✓ ${device.name}" else device.name,
+                                        )
+                                    },
+                                    onClick = {
+                                        showAudioDevices = false
+                                        onSelectAudioDevice(device.id)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+                if (state.activeChannelId != null && state.allowScreenShare) {
+                    FilledTonalIconButton(onClick = onToggleScreenShare) {
+                        Icon(
+                            imageVector = if (state.isScreenSharing) {
+                                Icons.Default.StopScreenShare
+                            } else {
+                                Icons.Default.ScreenShare
+                            },
+                            contentDescription = if (state.isScreenSharing) {
+                                "Stop screen share"
+                            } else {
+                                "Start screen share"
+                            },
+                        )
+                    }
+                }
                 FilledTonalIconButton(onClick = onToggleMute) {
                     Icon(
                         imageVector = if (state.isMuted) Icons.Default.MicOff else Icons.Default.Mic,

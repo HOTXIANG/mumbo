@@ -18,6 +18,8 @@ public struct ChannelTreeView: View {
     public let onResetParticipantAudio: ((String) -> Void)?
     public let onOpenAudioMixer: ((MumboParticipant) -> Void)?
     public let isPriorityDuckingEnabled: Bool
+    public let serverLatencyMs: Int?
+    public let serverLatencyTier: MumboLatencyTier
 
     @State private var collapsedChannelIDs: Set<String> = []
     @State private var popoverParticipantID: String?
@@ -37,7 +39,9 @@ public struct ChannelTreeView: View {
         onSetParticipantLocalMuted: ((String, Bool) -> Void)? = nil,
         onResetParticipantAudio: ((String) -> Void)? = nil,
         onOpenAudioMixer: ((MumboParticipant) -> Void)? = nil,
-        isPriorityDuckingEnabled: Bool = true
+        isPriorityDuckingEnabled: Bool = true,
+        serverLatencyMs: Int? = nil,
+        serverLatencyTier: MumboLatencyTier = .unreachable
     ) {
         self.nodes = nodes
         self.activeChannelID = activeChannelID
@@ -54,11 +58,27 @@ public struct ChannelTreeView: View {
         self.onResetParticipantAudio = onResetParticipantAudio
         self.onOpenAudioMixer = onOpenAudioMixer
         self.isPriorityDuckingEnabled = isPriorityDuckingEnabled
+        self.serverLatencyMs = serverLatencyMs
+        self.serverLatencyTier = serverLatencyTier
     }
 
     public var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: MumboChannelMetrics.rowSpacing) {
+                if let serverLatencyMs {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(Self.latencyTierColor(serverLatencyTier))
+                            .frame(width: 6, height: 6)
+                        Text("RTT \(serverLatencyMs) ms")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
+                    .padding(.bottom, 2)
+                }
+
                 ForEach(visibleNodes(from: nodes, depth: 0), id: \.node.id) { entry in
                     let channel = entry.node.channel
                     let participants = participantsByChannel[entry.node.id] ?? []
@@ -106,6 +126,15 @@ public struct ChannelTreeView: View {
             .padding(.vertical, MumboChannelMetrics.rowPaddingVertical)
         }
         .modifier(ChannelTopScrollEdgeModifier(hasContent: !nodes.isEmpty))
+    }
+
+    public static func latencyTierColor(_ tier: MumboLatencyTier) -> Color {
+        switch tier {
+        case .good: return .green
+        case .fair: return .yellow
+        case .poor: return .orange
+        case .unreachable: return .red
+        }
     }
 
     private func toggleCollapse(_ id: String) {
@@ -187,6 +216,28 @@ private struct ChannelRowView: View {
                     .lineLimit(1)
 
                 Spacer()
+
+                if node.channel.isE2EEEnabled {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.green)
+                        .accessibilityLabel("E2EE Enabled")
+                        .help("End-to-end encrypted (\(node.channel.effectiveE2EEMode.rawValue))")
+                }
+                if node.channel.isScreenShareAllowed {
+                    Image(systemName: "rectangle.on.rectangle")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Screen sharing allowed")
+                        .help("Screen sharing enabled")
+                }
+                if node.channel.isVideoAllowed {
+                    Image(systemName: "video.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Video allowed")
+                        .help("Camera video enabled")
+                }
 
                 if node.channel.maxUsers > 0 {
                     Text("\(participants.count)/\(node.channel.maxUsers)")
@@ -290,7 +341,7 @@ private struct UserRowView: View {
             Spacer().frame(width: indentWidth)
 
             TalkingAvatarView(
-                isTalking: participant.talkingState == .talking && !participant.isLocalMuted
+                isTalking: participant.effectiveIsTalking
             )
 
             Text(participant.displayName)
@@ -376,18 +427,50 @@ private struct UserRowView: View {
                 Image(systemName: "speaker.slash.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(.yellow)
+                    .accessibilityLabel("Locally muted")
+                    .help("Locally muted")
             }
-            if participant.isDeafened {
+            if participant.isServerDeafened {
+                Image(systemName: "speaker.slash.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.blue)
+                    .accessibilityLabel("Deafened by server moderator")
+                    .help("Deafened by server moderator")
+                Image(systemName: "mic.slash.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.blue)
+                    .accessibilityLabel("Muted by server moderator")
+                    .help("Muted by server moderator")
+            } else if participant.isServerMuted {
+                if participant.isDeafened {
+                    Image(systemName: "speaker.slash.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                        .accessibilityLabel("Self-deafened")
+                        .help("Self-deafened")
+                }
+                Image(systemName: "mic.slash.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.blue)
+                    .accessibilityLabel("Muted by server moderator")
+                    .help("Muted by server moderator")
+            } else if participant.isDeafened {
                 Image(systemName: "speaker.slash.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(.red)
+                    .accessibilityLabel("Self-deafened")
+                    .help("Self-deafened")
                 Image(systemName: "mic.slash.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(.red)
+                    .accessibilityLabel("Self-muted")
+                    .help("Self-muted")
             } else if participant.isMuted {
                 Image(systemName: "mic.slash.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(.orange)
+                    .accessibilityLabel("Self-muted")
+                    .help("Self-muted")
             }
         }
     }
