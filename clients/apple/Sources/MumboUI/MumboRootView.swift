@@ -188,7 +188,7 @@ public struct MumboWorkspaceView: View {
             if store.isConnectedToServer && isPTTActive {
                 PTTKeyboardMonitor(
                     isEnabled: true,
-                    hotkeyCode: UInt16(preferences.pttHotkeyCode)
+                    binding: preferences.pttBinding
                 ) { transmitting in
                     Task { await store.setPushToTalkTransmitting(transmitting) }
                 }

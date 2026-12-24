@@ -223,6 +223,32 @@ public enum MumboPTTTriggerReason: String, CaseIterable, Codable, Hashable, Send
     case mcpDebug = "mcp_debug"
 }
 
+/// Reason why the stuck-key failsafe forcefully released Push-to-Talk.
+public enum MumboPTTStuckKeyReason: String, CaseIterable, Codable, Hashable, Sendable {
+    case tapTimeout = "tap_timeout"
+    case systemSleep = "system_sleep"
+    case disconnected
+    case focusLost = "focus_lost"
+    case monitorStopped = "monitor_stopped"
+    case bindingChanged = "binding_changed"
+    case permissionLost = "permission_lost"
+}
+
+/// Active monitoring backend used for macOS Push-to-Talk capture.
+public enum MumboPTTMonitorMode: String, Equatable, Sendable {
+    case globalEventTap = "global_event_tap"
+    case localFallback = "local_fallback"
+    case stopped
+}
+
+/// Permission state for macOS global event monitoring (Input Monitoring / Accessibility).
+public enum MumboPTTPermissionStatus: String, Equatable, Sendable {
+    case granted
+    case denied
+    case unknown
+    case notApplicable = "not_applicable"
+}
+
 /// Deterministic state machine managing transmit mode, mute/deafen precedence,
 /// connection safety, focus-loss release, and multi-trigger PTT reference counting.
 public struct MumboPTTState: Equatable, Sendable {
@@ -334,16 +360,22 @@ public struct MumboPTTState: Equatable, Sendable {
 
     /// Marks the session disconnected and releases all active PTT triggers.
     public mutating func handleDisconnected() {
-        isConnected = false
-        activeTriggers.removeAll()
-        if transmitMode == .ptt {
-            isMuted = true
-        }
+        triggerStuckKeyFailsafe(reason: .disconnected)
     }
 
     /// Releases all active PTT triggers on app-resign / window focus loss to prevent stuck-open mics.
     /// Does not alter manual mute state while in `.vad` mode.
     public mutating func handleFocusLost() {
+        triggerStuckKeyFailsafe(reason: .focusLost)
+    }
+
+    /// Failsafe invoked on tap timeout, system sleep, disconnect, focus loss, monitor teardown,
+    /// binding change, or permission revocation to immediately release Push-to-Talk and prevent
+    /// stuck-open microphones. Manual mute state in `.vad` mode is left untouched.
+    public mutating func triggerStuckKeyFailsafe(reason: MumboPTTStuckKeyReason) {
+        if reason == .disconnected {
+            isConnected = false
+        }
         activeTriggers.removeAll()
         if transmitMode == .ptt {
             isMuted = true
@@ -410,5 +442,270 @@ public enum MumboHotkeyConflictValidator {
         }
 
         return conflicts
+    }
+
+    /// Validates generalized `[MumboHotkeyAction: MumboPTTBinding]` bindings in deterministic order.
+    ///
+    /// Checks:
+    /// - Valid key code (`0...UInt16.max`) or non-primary mouse button (`2...31` when `rejectPrimaryMouseButtons` is true).
+    /// - Reserved macOS system shortcuts (e.g., `⌘Q`, `⌘W`, `⌘H`, `⌘Tab`, `⌘Space`, `⌘,`, `⌘⌥Esc`) when enabled.
+    /// - Duplicate normalized bindings shared by multiple actions.
+    public static func validateBindings(
+        _ bindings: [MumboHotkeyAction: MumboPTTBinding],
+        rejectPrimaryMouseButtons: Bool = true,
+        rejectReservedSystemShortcuts: Bool = true
+    ) -> [MumboPTTBindingConflict] {
+        var conflicts: [MumboPTTBindingConflict] = []
+        var actionsByBinding: [MumboPTTBinding: [MumboHotkeyAction]] = [:]
+
+        for action in MumboHotkeyAction.allCases {
+            guard let binding = bindings[action] else { continue }
+            let isValidMouse = !rejectPrimaryMouseButtons && binding.kind == .mouseButton
+                ? (binding.code >= 0 && binding.code <= MumboPTTBinding.maxMouseButton)
+                : binding.isValid
+
+            if !isValidMouse {
+                conflicts.append(.invalidBinding(action: action, binding: binding))
+                continue
+            }
+
+            if rejectReservedSystemShortcuts, let reason = reservedSystemShortcutReason(for: binding) {
+                conflicts.append(.reservedSystemBinding(action: action, binding: binding, reason: reason))
+            }
+
+            actionsByBinding[binding, default: []].append(action)
+        }
+
+        let sortedDuplicates = actionsByBinding
+            .filter { $0.value.count > 1 }
+            .sorted { lhs, rhs in
+                if lhs.key.kind.rawValue != rhs.key.kind.rawValue {
+                    return lhs.key.kind.rawValue < rhs.key.kind.rawValue
+                }
+                if lhs.key.code != rhs.key.code {
+                    return lhs.key.code < rhs.key.code
+                }
+                return lhs.key.modifiers.rawValue < rhs.key.modifiers.rawValue
+            }
+
+        for (binding, actions) in sortedDuplicates {
+            conflicts.append(.duplicateBinding(binding: binding, actions: actions))
+        }
+
+        return conflicts
+    }
+
+    /// Convenience helper validating a candidate Push-to-Talk binding against any existing bindings.
+    public static func validatePTTBinding(
+        _ binding: MumboPTTBinding,
+        existingBindings: [MumboHotkeyAction: MumboPTTBinding] = [:],
+        rejectPrimaryMouseButtons: Bool = true,
+        rejectReservedSystemShortcuts: Bool = true
+    ) -> [MumboPTTBindingConflict] {
+        var candidate = existingBindings
+        candidate[.pushToTalk] = binding
+        return validateBindings(
+            candidate,
+            rejectPrimaryMouseButtons: rejectPrimaryMouseButtons,
+            rejectReservedSystemShortcuts: rejectReservedSystemShortcuts
+        )
+    }
+
+    private static func reservedSystemShortcutReason(for binding: MumboPTTBinding) -> String? {
+        guard binding.kind == .key else { return nil }
+        let mods = binding.modifiers.canonicalMask
+        switch (mods, binding.code) {
+        case ([.command], 12): return "Quit Application (⌘Q)"
+        case ([.command], 13): return "Close Window (⌘W)"
+        case ([.command], 4): return "Hide Application (⌘H)"
+        case ([.command], 48): return "App Switcher (⌘Tab)"
+        case ([.command], 49): return "Spotlight (⌘Space)"
+        case ([.command], 43): return "Settings (⌘,)"
+        case ([.command, .option], 53): return "Force Quit (⌘⌥Esc)"
+        default: return nil
+        }
+    }
+}
+
+/// Diagnostic describing an invalid, reserved, or conflicting generalized PTT binding.
+public enum MumboPTTBindingConflict: Equatable, Sendable {
+    case invalidBinding(action: MumboHotkeyAction, binding: MumboPTTBinding)
+    case reservedSystemBinding(action: MumboHotkeyAction, binding: MumboPTTBinding, reason: String)
+    case duplicateBinding(binding: MumboPTTBinding, actions: [MumboHotkeyAction])
+
+    public var message: String {
+        switch self {
+        case let .invalidBinding(_, binding):
+            if binding.kind == .mouseButton && binding.code < MumboPTTBinding.minNonPrimaryMouseButton {
+                return "Primary mouse buttons cannot be bound to Push to Talk."
+            }
+            return "Invalid binding: \(binding.displayName)."
+        case let .reservedSystemBinding(_, binding, reason):
+            return "\(binding.displayName) conflicts with macOS shortcut: \(reason)."
+        case let .duplicateBinding(binding, actions):
+            let names = actions.map(\.displayName).joined(separator: ", ")
+            return "\(binding.displayName) is already assigned to: \(names)."
+        }
+    }
+}
+
+// MARK: - Key Recorder State Machine
+
+/// Phase of the interactive Push-to-Talk binding recorder.
+public enum MumboPTTKeyRecorderPhase: Equatable, Sendable {
+    case idle
+    case recording
+}
+
+/// Deterministic, offline-testable state machine for recording arbitrary keyboard keys
+/// (with optional modifiers), standalone modifier keys, and mouse side/extra buttons.
+public struct MumboPTTKeyRecorderState: Equatable, Sendable {
+    public static let escapeKeyCode = 53
+
+    public private(set) var phase: MumboPTTKeyRecorderPhase = .idle
+    public private(set) var pendingModifierCode: Int?
+    public private(set) var activeModifiers: MumboPTTModifierFlags = []
+    public private(set) var lastValidationConflicts: [MumboPTTBindingConflict] = []
+    public private(set) var lastError: String?
+
+    public init() {}
+
+    public mutating func startRecording() {
+        phase = .recording
+        pendingModifierCode = nil
+        activeModifiers = []
+        lastValidationConflicts = []
+        lastError = nil
+    }
+
+    public mutating func cancelRecording() {
+        phase = .idle
+        pendingModifierCode = nil
+        activeModifiers = []
+    }
+
+    public mutating func clearError() {
+        lastValidationConflicts = []
+        lastError = nil
+    }
+
+    /// Processes a single normalized input event while recording.
+    ///
+    /// - Returns: A validated `MumboPTTBinding` when recording completes, or `nil` otherwise.
+    @discardableResult
+    public mutating func handleEvent(
+        _ event: MumboPTTInputEvent,
+        existingBindings: [MumboHotkeyAction: MumboPTTBinding] = [:]
+    ) -> MumboPTTBinding? {
+        guard phase == .recording else { return nil }
+
+        switch event {
+        case let .keyDown(code, modifiers, isAutoRepeat):
+            guard !isAutoRepeat else { return nil }
+            pendingModifierCode = nil
+            let cleanModifiers = modifiers.canonicalMask
+            if code == Self.escapeKeyCode && cleanModifiers.isEmpty {
+                cancelRecording()
+                return nil
+            }
+            let candidate = MumboPTTBinding(kind: .key, code: code, modifiers: cleanModifiers)
+            return validateAndCommit(candidate, existingBindings: existingBindings)
+
+        case let .modifierChanged(code, isDown, modifiers):
+            activeModifiers = modifiers.canonicalMask
+            if isDown {
+                pendingModifierCode = code
+                return nil
+            }
+            guard pendingModifierCode == code else { return nil }
+            pendingModifierCode = nil
+            let candidate = MumboPTTBinding(kind: .modifier, code: code, modifiers: [])
+            return validateAndCommit(candidate, existingBindings: existingBindings)
+
+        case let .mouseDown(button, modifiers):
+            pendingModifierCode = nil
+            let candidate = MumboPTTBinding(kind: .mouseButton, code: button, modifiers: modifiers.canonicalMask)
+            return validateAndCommit(candidate, existingBindings: existingBindings)
+
+        case .keyUp, .mouseUp:
+            return nil
+        }
+    }
+
+    private mutating func validateAndCommit(
+        _ candidate: MumboPTTBinding,
+        existingBindings: [MumboHotkeyAction: MumboPTTBinding]
+    ) -> MumboPTTBinding? {
+        let conflicts = MumboHotkeyConflictValidator.validatePTTBinding(
+            candidate,
+            existingBindings: existingBindings
+        )
+        if !conflicts.isEmpty {
+            lastValidationConflicts = conflicts
+            lastError = conflicts.first?.message
+            return nil
+        }
+        lastValidationConflicts = []
+        lastError = nil
+        phase = .idle
+        pendingModifierCode = nil
+        activeModifiers = []
+        return candidate
+    }
+}
+
+// MARK: - Global / Local PTT Event Router
+
+/// Deterministic press/release and stuck-key router backing the macOS `CGEventTap` listener
+/// and local `NSEvent` fallback monitor.
+public struct MumboPTTEventRouter: Equatable, Sendable {
+    public var binding: MumboPTTBinding
+    public var isEnabled: Bool
+    public private(set) var isPressed: Bool = false
+    public private(set) var lastFailsafeReason: MumboPTTStuckKeyReason?
+
+    public init(binding: MumboPTTBinding = .defaultSpace, isEnabled: Bool = false) {
+        self.binding = binding
+        self.isEnabled = isEnabled
+    }
+
+    /// Processes a normalized input event.
+    ///
+    /// - Parameters:
+    ///   - event: Incoming key, modifier, or mouse button event.
+    ///   - isTextInputFocused: When `true`, suppresses new press activations for regular key bindings.
+    /// - Returns: `true` to begin transmitting, `false` to stop transmitting, or `nil` for no transition.
+    public mutating func handleEvent(
+        _ event: MumboPTTInputEvent,
+        isTextInputFocused: Bool = false
+    ) -> Bool? {
+        if isPressed {
+            if binding.matchesRelease(event) {
+                isPressed = false
+                return false
+            }
+            return nil
+        }
+
+        guard isEnabled else { return nil }
+        if binding.kind == .key && isTextInputFocused {
+            return nil
+        }
+        if binding.matchesPress(event) {
+            isPressed = true
+            lastFailsafeReason = nil
+            return true
+        }
+        return nil
+    }
+
+    /// Immediately releases PTT if currently pressed.
+    /// - Returns: `true` if a release transition should be emitted to audio transport.
+    @discardableResult
+    public mutating func forceRelease(reason: MumboPTTStuckKeyReason) -> Bool {
+        lastFailsafeReason = reason
+        guard isPressed else { return false }
+        isPressed = false
+        return true
     }
 }
