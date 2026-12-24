@@ -2,7 +2,7 @@ import { hasRole } from "../api/client.ts";
 import type { AdminRole } from "../api/types.ts";
 import type { MessageKey } from "../i18n/messages.ts";
 
-export type AppRoute = "dashboard" | "channels" | "audit" | "diagnostics" | "config";
+export type AppRoute = "dashboard" | "channels" | "rooms" | "audit" | "diagnostics" | "config";
 
 export interface RouteMeta {
   id: AppRoute;
@@ -13,7 +13,8 @@ export interface RouteMeta {
 
 export const ROUTES: ReadonlyArray<RouteMeta> = [
   { id: "dashboard", labelKey: "nav.dashboard", minRole: "viewer", implemented: true },
-  { id: "channels", labelKey: "nav.channels", minRole: "moderator", implemented: false },
+  { id: "channels", labelKey: "nav.channels", minRole: "viewer", implemented: true },
+  { id: "rooms", labelKey: "nav.rooms", minRole: "viewer", implemented: true },
   { id: "audit", labelKey: "nav.audit", minRole: "viewer", implemented: false },
   { id: "diagnostics", labelKey: "nav.diagnostics", minRole: "viewer", implemented: false },
   { id: "config", labelKey: "nav.config", minRole: "admin", implemented: false },

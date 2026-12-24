@@ -1,5 +1,8 @@
+import type { OpsAPIClient } from "../api/client.ts";
 import type { AdminConfigResponse, AdminOverviewResponse, AdminRole, DashboardSparklines, WebhookDiagnosticsResponse } from "../api/types.ts";
+import { ChannelsView } from "../features/channels/ChannelsView.tsx";
 import { DashboardView } from "../features/dashboard/DashboardView.tsx";
+import { RoomsView } from "../features/rooms/RoomsView.tsx";
 import type { Locale } from "../i18n/messages.ts";
 import { t } from "../i18n/messages.ts";
 import type { AppRoute } from "./routeUtils.ts";
@@ -12,23 +15,52 @@ interface RouteContentProps {
   route: AppRoute;
   role: AdminRole;
   locale: Locale;
+  client: OpsAPIClient;
   overview: AdminOverviewResponse | null;
   config: AdminConfigResponse | null;
   webhooks: WebhookDiagnosticsResponse | null;
   sparklines: DashboardSparklines;
   referenceNowMs?: number;
+  selectedRoomName?: string | null;
+  onInspectRoom?: (roomName: string) => void;
 }
 
 export function RouteContent({
   route,
   role,
   locale,
+  client,
   overview,
   config,
   webhooks,
   sparklines,
   referenceNowMs,
+  selectedRoomName,
+  onInspectRoom,
 }: RouteContentProps) {
+  if (route === "channels") {
+    return (
+      <ChannelsView
+        client={client}
+        role={role}
+        locale={locale}
+        onInspectRoom={onInspectRoom}
+      />
+    );
+  }
+
+  if (route === "rooms") {
+    return (
+      <RoomsView
+        client={client}
+        role={role}
+        locale={locale}
+        initialRoomName={selectedRoomName}
+        referenceNowMs={referenceNowMs}
+      />
+    );
+  }
+
   if (route === "dashboard") {
     if (!overview || !config) {
       return (

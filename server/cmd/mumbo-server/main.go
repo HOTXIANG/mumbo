@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
+	"github.com/HOTXIANG/mumbo/server/internal/adminui"
 	"github.com/HOTXIANG/mumbo/server/internal/api"
 	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
@@ -139,7 +140,10 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	cancelReconcile()
 
 	useDedicatedAdmin := cfg.AdminReady() && cfg.AdminListenAddr != "" && cfg.AdminListenAddr != cfg.ListenAddr
-	var adminSvc *adminauth.Service
+	var (
+		adminSvc       *adminauth.Service
+		adminUIHandler http.Handler
+	)
 	if cfg.AdminReady() {
 		cookiePath := adminauth.SharedCookiePath
 		if useDedicatedAdmin {
@@ -151,6 +155,10 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 			CookiePath:     cookiePath,
 			CookieSecure:   cfg.AdminCookieSecure,
 		})
+		if err != nil {
+			return err
+		}
+		adminUIHandler, err = adminui.NewHandler(adminui.Options{UIDir: cfg.AdminUIDir})
 		if err != nil {
 			return err
 		}
@@ -187,6 +195,9 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	}
 	if adminSvc != nil {
 		opts = append(opts, api.WithAdminService(adminSvc))
+	}
+	if adminUIHandler != nil {
+		opts = append(opts, api.WithAdminUIHandler(adminUIHandler))
 	}
 	handler := api.NewHandlerWithOptions(
 		cfg,
@@ -253,6 +264,9 @@ func serveHTTPServers(ctx context.Context, cfg config.Config, srv, adminSrv *htt
 			"mcp_enabled", cfg.MCPEnabled,
 			"mcp_path", cfg.MCPPath,
 			"admin_enabled", cfg.AdminReady(),
+			"admin_mount_path", cfg.AdminMountPath,
+			"admin_ui_embedded", adminui.HasEmbedded(),
+			"admin_ui_dir", cfg.AdminUIDir,
 			"metrics_addr", cfg.MetricsAddr,
 		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

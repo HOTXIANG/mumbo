@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
+	"github.com/HOTXIANG/mumbo/server/internal/adminui"
 )
 
 const maxAdminLoginBodyBytes = 16 << 10 // 16 KiB
@@ -46,8 +47,8 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 
 func adminSecurityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
+		adminui.SetSecurityHeaders(w.Header())
+		w.Header().Set("Cache-Control", adminui.CacheControlNoStore)
 		next.ServeHTTP(w, r)
 	})
 }

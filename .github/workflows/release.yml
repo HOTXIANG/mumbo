@@ -11,8 +11,35 @@ permissions:
   packages: write
 
 jobs:
+  build-admin:
+    name: Build Admin Ops Panel
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: admin/package-lock.json
+
+      - name: Build admin UI
+        working-directory: admin
+        run: npm ci && npm run build
+
+      - name: Upload admin dist artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: admin-dist
+          path: admin/dist
+          if-no-files-found: error
+          retention-days: 1
+
   build-binaries:
     name: Build mumbo-server (${{ matrix.goos }}/${{ matrix.goarch }})
+    needs: build-admin
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -29,6 +56,12 @@ jobs:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
 
+      - name: Download admin dist artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: admin-dist
+          path: server/internal/adminui/dist
+
       - name: Build binary
         working-directory: server
         env:
@@ -40,7 +73,7 @@ jobs:
           ext=""
           if [[ "${GOOS}" == "windows" ]]; then ext=".exe"; fi
           out="mumbo-server-${GOOS}-${GOARCH}${ext}"
-          go build -trimpath -ldflags "-s -w" -o "../dist/${out}" ./cmd/mumbo-server
+          go build -tags adminui -trimpath -ldflags "-s -w" -o "../dist/${out}" ./cmd/mumbo-server
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -109,7 +142,7 @@ jobs:
       - name: Build and push image
         uses: docker/build-push-action@v7
         with:
-          context: ./server
+          context: .
           file: ./server/Dockerfile
           push: true
           tags: |

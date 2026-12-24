@@ -3,7 +3,9 @@ package livekit
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -131,5 +133,85 @@ func TestVerifyWebhook(t *testing.T) {
 	}
 	if err := wrongKey.Verify(jwt, body); !errors.Is(err, ErrInvalidWebhookAuth) {
 		t.Fatalf("expected ErrInvalidWebhookAuth for wrong api key, got %v", err)
+	}
+}
+
+func TestMintJoinTokenIncludesNbfAndIatForRevocation(t *testing.T) {
+	minter, err := NewMinter("devkey", "super-secret-dev-key-at-least-32-bytes", 2*time.Hour)
+	if err != nil {
+		t.Fatalf("NewMinter: %v", err)
+	}
+
+	res, err := minter.MintJoinToken(TokenRequest{
+		Identity: "bob",
+		RoomName: "mumbo-root",
+	})
+	if err != nil {
+		t.Fatalf("MintJoinToken: %v", err)
+	}
+
+	parts := strings.Split(res.Token, ".")
+	if len(parts) != 3 {
+		t.Fatalf("expected 3 JWT segments, got %d", len(parts))
+	}
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatalf("decode JWT payload: %v", err)
+	}
+	var claims struct {
+		Nbf int64 `json:"nbf"`
+		Iat int64 `json:"iat"`
+	}
+	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+		t.Fatalf("unmarshal JWT payload: %v", err)
+	}
+	if claims.Nbf <= 0 || claims.Iat <= 0 {
+		t.Fatalf("expected positive nbf and iat claims for token revocation, got nbf=%d iat=%d", claims.Nbf, claims.Iat)
+	}
+}
+
+func TestNormalizeRevokeTokenTs(t *testing.T) {
+	now := time.Unix(1766590000, 500_000_000).UTC()
+
+	ts, err := NormalizeRevokeTokenTs(time.Time{}, now)
+	if err != nil || ts != 0 {
+		t.Fatalf("zero time: want (0, nil), got (%d, %v)", ts, err)
+	}
+
+	for _, offset := range []time.Duration{-60 * time.Second, -15 * time.Second, 0, 30 * time.Second, 60 * time.Second} {
+		target := now.Add(offset)
+		got, err := NormalizeRevokeTokenTs(target, now)
+		if err != nil {
+			t.Fatalf("offset %v: unexpected error: %v", offset, err)
+		}
+		if got != target.Unix() {
+			t.Fatalf("offset %v: want %d, got %d", offset, target.Unix(), got)
+		}
+	}
+
+	for _, offset := range []time.Duration{-61 * time.Second, 61 * time.Second, -5 * time.Minute} {
+		if _, err := NormalizeRevokeTokenTs(now.Add(offset), now); !errors.Is(err, ErrInvalidRevokeTokenTs) {
+			t.Fatalf("offset %v: expected ErrInvalidRevokeTokenTs, got %v", offset, err)
+		}
+	}
+}
+
+func TestIsTokenRevoked(t *testing.T) {
+	cutoff := time.Unix(1766590000, 0).UTC()
+
+	if IsTokenRevoked(cutoff.Add(-time.Second), time.Time{}) {
+		t.Fatal("zero cutoff must not revoke token")
+	}
+	if !IsTokenRevoked(time.Time{}, cutoff) {
+		t.Fatal("zero token nbf must fail closed as revoked")
+	}
+	if !IsTokenRevoked(cutoff.Add(-time.Second), cutoff) {
+		t.Fatal("token issued before cutoff must be revoked")
+	}
+	if IsTokenRevoked(cutoff, cutoff) {
+		t.Fatal("token issued at exact cutoff must not be revoked")
+	}
+	if IsTokenRevoked(cutoff.Add(time.Second), cutoff) {
+		t.Fatal("token issued after cutoff must not be revoked")
 	}
 }

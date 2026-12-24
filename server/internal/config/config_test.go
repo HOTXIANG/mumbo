@@ -232,3 +232,90 @@ func TestLoadFromEnvAuditPath(t *testing.T) {
 		t.Fatalf("unexpected AuditPath config: %q (%s)", cfg.AuditPath, cfg.FieldSource("MUMBO_AUDIT_PATH"))
 	}
 }
+
+func TestLoadFromEnvAdminMountPathAndUIDir(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+	t.Setenv("MUMBO_ADMIN_MOUNT_PATH", "")
+	t.Setenv("MUMBO_ADMIN_UI_DIR", "")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv defaults: %v", err)
+	}
+	if cfg.AdminMountPath != "" || cfg.AdminUIDir != "" {
+		t.Fatalf("expected empty defaults, got mount=%q uiDir=%q", cfg.AdminMountPath, cfg.AdminUIDir)
+	}
+
+	t.Setenv("MUMBO_ADMIN_MOUNT_PATH", "/admin/")
+	t.Setenv("MUMBO_ADMIN_UI_DIR", "/tmp/admin-dist")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv valid mount path: %v", err)
+	}
+	if cfg.AdminMountPath != "/admin" {
+		t.Fatalf("expected normalized mount path /admin, got %q", cfg.AdminMountPath)
+	}
+	if cfg.AdminUIDir != "/tmp/admin-dist" {
+		t.Fatalf("expected AdminUIDir /tmp/admin-dist, got %q", cfg.AdminUIDir)
+	}
+
+	for _, bad := range []string{"/", "admin", "/api", "/api/admin", "/mcp", "/mcp/ui", "/healthz", "/readyz", "/metrics", "/admin/../x", "/admin?x=1"} {
+		t.Setenv("MUMBO_ADMIN_MOUNT_PATH", bad)
+		if _, err := LoadFromEnv(); err == nil {
+			t.Fatalf("expected error for invalid MUMBO_ADMIN_MOUNT_PATH=%q", bad)
+		}
+	}
+}
+
+func TestLoadFromEnvLiveKitTokenRevocation(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+	t.Setenv("LIVEKIT_TOKEN_REVOCATION_ENABLED", "")
+	t.Setenv("LIVEKIT_TOKEN_REVOCATION_TTL", "")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv defaults: %v", err)
+	}
+	if cfg.LiveKitTokenRevocationEnabled {
+		t.Fatal("expected LiveKitTokenRevocationEnabled false by default")
+	}
+	if cfg.LiveKitTokenRevocationTTL != 0 {
+		t.Fatalf("expected default LiveKitTokenRevocationTTL 0, got %v", cfg.LiveKitTokenRevocationTTL)
+	}
+
+	t.Setenv("LIVEKIT_TOKEN_REVOCATION_ENABLED", "true")
+	t.Setenv("LIVEKIT_TOKEN_REVOCATION_TTL", "2h5m")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv custom token revocation: %v", err)
+	}
+	if !cfg.LiveKitTokenRevocationEnabled {
+		t.Fatal("expected LiveKitTokenRevocationEnabled true")
+	}
+	if cfg.LiveKitTokenRevocationTTL.Minutes() != 125 {
+		t.Fatalf("expected 2h5m TTL, got %v", cfg.LiveKitTokenRevocationTTL)
+	}
+	if cfg.FieldSource("LIVEKIT_TOKEN_REVOCATION_ENABLED") != "env" || cfg.FieldSource("LIVEKIT_TOKEN_REVOCATION_TTL") != "env" {
+		t.Fatalf("expected env sources for token revocation fields")
+	}
+
+	t.Setenv("LIVEKIT_TOKEN_REVOCATION_ENABLED", "not-a-bool")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for invalid LIVEKIT_TOKEN_REVOCATION_ENABLED")
+	}
+
+	t.Setenv("LIVEKIT_TOKEN_REVOCATION_ENABLED", "true")
+	t.Setenv("LIVEKIT_TOKEN_REVOCATION_TTL", "-10s")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for negative LIVEKIT_TOKEN_REVOCATION_TTL")
+	}
+
+	t.Setenv("LIVEKIT_TOKEN_REVOCATION_TTL", "not-a-duration")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for invalid LIVEKIT_TOKEN_REVOCATION_TTL")
+	}
+}
