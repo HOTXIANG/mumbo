@@ -30,6 +30,12 @@ public final class PlatformSelectionFeedback {
 #endif
 
 public enum InteractionFeedback {
+    #if os(iOS)
+    private typealias ImpactStyle = UIImpactFeedbackGenerator.FeedbackStyle
+    #else
+    private typealias ImpactStyle = PlatformImpactFeedback.Style
+    #endif
+
     public static func cancel() {
         trigger(style: .light)
     }
@@ -42,7 +48,7 @@ public enum InteractionFeedback {
         trigger(style: .heavy)
     }
 
-    private static func trigger(style: PlatformImpactFeedback.Style) {
+    private static func trigger(style: ImpactStyle) {
         #if os(iOS)
         Task { @MainActor in
             let feedback = PlatformImpactFeedback(style: style)

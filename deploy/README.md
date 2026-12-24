@@ -13,6 +13,8 @@ Configuration files for running the LiveKit SFU and Mumbo Go control plane.
 
 ## LiveKit Version Baseline & Upgrade Policy
 
+See [`docs/architecture/cross-platform-parity-and-livekit-fork.md`](../docs/architecture/cross-platform-parity-and-livekit-fork.md#5-hotxianglivekit-sync-cadence-version-pinning--fork-change-review-gate) for the upstream sync cadence (monthly / CVE 48–72h SLA), version-pinning rules, and mandatory `HOTXIANG/livekit` fork-change review gate.
+
 - **Pinned image:** `livekit/livekit-server:v1.14.1` (Docker Hub OCI index digest `sha256:d5156d09b1053fd51a11d4cb568031185813044ea6a93a19363705fa270b1b3c`, active `linux/amd64` and `linux/arm64` manifests, pushed `2026-12-16`).
 - **Upstream boundary:** `HOTXIANG/livekit` remains a clean upstream mirror with zero Mumbo-specific patches unless an approved ADR authorizes a media-plane change (see `docs/adr/0001-livekit-backend.md`). Product logic, channel trees, JWT issuance, and token revocation orchestration belong in `server/`.
 - **Go dependency baseline (`server/go.mod`):** `github.com/livekit/protocol` remains pinned at `v1.56.0` and `github.com/livekit/psrpc` at `v0.8.2` — the latest tagged stable releases. LiveKit `v1.14.1` references untagged pseudo-versions (`protocol v1.56.1-0.20261215180639-74479d5d92ba`, `psrpc v0.8.3-0.20261130174834-3a5e18b97e27`). Because `protocol v1.56.0` already exposes `RoomParticipantIdentity.RevokeTokenTs` and no new API blocks `server/`, we track `protocol v1.56.1` and `psrpc v0.8.3` for upgrade once officially tagged.

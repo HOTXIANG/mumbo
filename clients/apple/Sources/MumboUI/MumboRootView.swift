@@ -195,7 +195,7 @@ public struct MumboWorkspaceView: View {
             if store.isConnectedToServer {
                 connectedSplitView
             } else {
-                WelcomeView(store: store)
+                WelcomeView(store: store, preferences: preferences)
             }
 
             if store.isConnectedToServer && isPTTActive && store.showPTTButton {

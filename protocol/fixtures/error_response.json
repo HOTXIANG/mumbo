@@ -1,0 +1,8 @@
+{
+  "error": {
+    "code": "channel_not_found",
+    "message": "channel not found",
+    "room_name": "mumbo-general",
+    "hint": "refresh the channel list and retry"
+  }
+}
