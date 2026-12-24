@@ -6,6 +6,13 @@ public enum MumboAPIError: Error, Equatable, LocalizedError, Sendable {
     case httpError(statusCode: Int, code: String, message: String)
     case decodingFailed(String)
 
+    public var isVersionConflict: Bool {
+        if case let .httpError(statusCode, code, _) = self {
+            return statusCode == 409 && code == "version_conflict"
+        }
+        return false
+    }
+
     public var errorDescription: String? {
         switch self {
         case let .invalidURL(value):
@@ -440,7 +447,373 @@ public struct MumboAPIClient: Sendable {
         return try decode(MumboReadCursor.self, from: data)
     }
 
+    // MARK: - Admin Auth, Moderation, Bans, Registered Users & Channel Role/ACL
+
+    public static func strongETag(forVersion version: Int64) -> String {
+        "\"\(version)\""
+    }
+
+    public func adminLogin(token: String) async throws -> AdminSessionResponse {
+        let bodyData = try encoder.encode(AdminLoginRequest(token: token))
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/admin/auth/login",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData
+        )
+        return try decode(AdminSessionResponse.self, from: data)
+    }
+
+    public func adminLogout(
+        bearerToken: String? = nil,
+        csrfToken: String? = nil
+    ) async throws {
+        _ = try await perform(
+            method: "POST",
+            path: "api/v1/admin/auth/logout",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            csrfToken: csrfToken
+        )
+    }
+
+    public func adminSessionMe(
+        bearerToken: String? = nil
+    ) async throws -> AdminSessionResponse {
+        let data = try await perform(
+            method: "GET",
+            path: "api/v1/admin/auth/me",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken
+        )
+        return try decode(AdminSessionResponse.self, from: data)
+    }
+
+    public func adminKickParticipant(
+        roomName: String,
+        identity: String,
+        reason: String? = nil,
+        bearerToken: String? = nil,
+        csrfToken: String? = nil
+    ) async throws -> AdminModerationResponse {
+        let encodedRoom = Self.encodePathSegment(roomName)
+        let encodedIdentity = Self.encodePathSegment(identity)
+        let bodyData = try encoder.encode(AdminKickRequest(reason: reason))
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/admin/rooms/\(encodedRoom)/participants/\(encodedIdentity)/kick",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            csrfToken: csrfToken
+        )
+        return try decode(AdminModerationResponse.self, from: data)
+    }
+
+    public func adminMuteParticipant(
+        roomName: String,
+        identity: String,
+        muted: Bool,
+        reason: String? = nil,
+        bearerToken: String? = nil,
+        csrfToken: String? = nil
+    ) async throws -> AdminModerationResponse {
+        let encodedRoom = Self.encodePathSegment(roomName)
+        let encodedIdentity = Self.encodePathSegment(identity)
+        let bodyData = try encoder.encode(AdminMuteRequest(muted: muted, reason: reason))
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/admin/rooms/\(encodedRoom)/participants/\(encodedIdentity)/mute",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            csrfToken: csrfToken
+        )
+        return try decode(AdminModerationResponse.self, from: data)
+    }
+
+    public func adminDeafenParticipant(
+        roomName: String,
+        identity: String,
+        deafened: Bool,
+        reason: String? = nil,
+        bearerToken: String? = nil,
+        csrfToken: String? = nil
+    ) async throws -> AdminModerationResponse {
+        let encodedRoom = Self.encodePathSegment(roomName)
+        let encodedIdentity = Self.encodePathSegment(identity)
+        let bodyData = try encoder.encode(AdminDeafenRequest(deafened: deafened, reason: reason))
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/admin/rooms/\(encodedRoom)/participants/\(encodedIdentity)/deafen",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            csrfToken: csrfToken
+        )
+        return try decode(AdminModerationResponse.self, from: data)
+    }
+
+    public func adminMoveParticipant(
+        roomName: String,
+        identity: String,
+        targetChannelID: String,
+        reason: String? = nil,
+        bearerToken: String? = nil,
+        csrfToken: String? = nil
+    ) async throws -> AdminModerationResponse {
+        let encodedRoom = Self.encodePathSegment(roomName)
+        let encodedIdentity = Self.encodePathSegment(identity)
+        let bodyData = try encoder.encode(
+            AdminMoveRequest(targetChannelID: targetChannelID, reason: reason)
+        )
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/admin/rooms/\(encodedRoom)/participants/\(encodedIdentity)/move",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            csrfToken: csrfToken
+        )
+        return try decode(AdminModerationResponse.self, from: data)
+    }
+
+    public func adminResetUserBio(
+        userID: String,
+        reason: String? = nil,
+        bearerToken: String? = nil,
+        csrfToken: String? = nil
+    ) async throws -> AdminResetUserBioResponse {
+        let encodedID = Self.encodePathSegment(userID)
+        let bodyData = try encoder.encode(AdminResetUserBioRequest(reason: reason))
+        let data = try await perform(
+            method: "DELETE",
+            path: "api/v1/admin/users/\(encodedID)/bio",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            csrfToken: csrfToken
+        )
+        return try decode(AdminResetUserBioResponse.self, from: data)
+    }
+
+    public func adminListBans(
+        includeExpired: Bool = false,
+        bearerToken: String? = nil
+    ) async throws -> [AdminBan] {
+        let path = includeExpired ? "api/v1/admin/bans?include_expired=true" : "api/v1/admin/bans"
+        let data = try await perform(
+            method: "GET",
+            path: path,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken
+        )
+        let response = try decode(AdminBanListResponse.self, from: data)
+        return response.bans
+    }
+
+    public func adminCreateBan(
+        _ request: AdminCreateBanRequest,
+        bearerToken: String? = nil,
+        csrfToken: String? = nil
+    ) async throws -> AdminBan {
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/admin/bans",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            csrfToken: csrfToken
+        )
+        return try decode(AdminBan.self, from: data)
+    }
+
+    public func adminUpdateBan(
+        id: String,
+        request: AdminUpdateBanRequest,
+        ifMatchVersion: Int64? = nil,
+        bearerToken: String? = nil,
+        csrfToken: String? = nil
+    ) async throws -> AdminBan {
+        let encodedID = Self.encodePathSegment(id)
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "PATCH",
+            path: "api/v1/admin/bans/\(encodedID)",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            ifMatch: ifMatchVersion.map(Self.strongETag(forVersion:)),
+            csrfToken: csrfToken
+        )
+        return try decode(AdminBan.self, from: data)
+    }
+
+    public func adminDeleteBan(
+        id: String,
+        ifMatchVersion: Int64? = nil,
+        bearerToken: String? = nil,
+        csrfToken: String? = nil
+    ) async throws {
+        let encodedID = Self.encodePathSegment(id)
+        _ = try await perform(
+            method: "DELETE",
+            path: "api/v1/admin/bans/\(encodedID)",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            ifMatch: ifMatchVersion.map(Self.strongETag(forVersion:)),
+            csrfToken: csrfToken
+        )
+    }
+
+    public func adminListRoles(
+        bearerToken: String? = nil
+    ) async throws -> [RBACRole] {
+        let data = try await perform(
+            method: "GET",
+            path: "api/v1/admin/roles",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken
+        )
+        let response = try decode(RBACRoleListResponse.self, from: data)
+        return response.roles
+    }
+
+    public func adminGetChannelRoleOverrides(
+        channelID: String,
+        bearerToken: String? = nil
+    ) async throws -> ChannelRoleOverridesResponse {
+        let encodedID = Self.encodePathSegment(channelID)
+        let data = try await perform(
+            method: "GET",
+            path: "api/v1/admin/channels/\(encodedID)/role-overrides",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken
+        )
+        return try decode(ChannelRoleOverridesResponse.self, from: data)
+    }
+
+    public func adminPutChannelRoleOverrides(
+        channelID: String,
+        request: PutChannelRoleOverridesRequest,
+        ifMatchVersion: Int64? = nil,
+        bearerToken: String? = nil,
+        csrfToken: String? = nil
+    ) async throws -> PutChannelRoleOverridesResponse {
+        let encodedID = Self.encodePathSegment(channelID)
+        let bodyData = try encoder.encode(request)
+        let ifMatch: String? = ifMatchVersion.flatMap { $0 > 0 ? Self.strongETag(forVersion: $0) : nil }
+        let data = try await perform(
+            method: "PUT",
+            path: "api/v1/admin/channels/\(encodedID)/role-overrides",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            ifMatch: ifMatch,
+            csrfToken: csrfToken
+        )
+        return try decode(PutChannelRoleOverridesResponse.self, from: data)
+    }
+
+    public func adminListUsers(
+        query: String? = nil,
+        role: String? = nil,
+        status: RegisteredUserStatus? = nil,
+        limit: Int = 100,
+        offset: Int = 0,
+        bearerToken: String? = nil
+    ) async throws -> RegisteredUserListResponse {
+        var items: [String] = [
+            "limit=\(max(1, min(200, limit)))",
+            "offset=\(max(0, offset))"
+        ]
+        if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
+            items.append("q=\(encoded)")
+        }
+        if let role, !role.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = role.trimmingCharacters(in: .whitespacesAndNewlines)
+            let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
+            items.append("role=\(encoded)")
+        }
+        if let status {
+            items.append("status=\(status.rawValue)")
+        }
+        let path = "api/v1/admin/users?\(items.joined(separator: "&"))"
+        let data = try await perform(
+            method: "GET",
+            path: path,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken
+        )
+        return try decode(RegisteredUserListResponse.self, from: data)
+    }
+
+    public func adminCreateUser(
+        _ request: CreateRegisteredUserRequest,
+        bearerToken: String? = nil,
+        csrfToken: String? = nil
+    ) async throws -> RegisteredUser {
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/admin/users",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            csrfToken: csrfToken
+        )
+        return try decode(RegisteredUser.self, from: data)
+    }
+
+    public func adminUpdateUser(
+        userID: String,
+        request: UpdateRegisteredUserRequest,
+        ifMatchVersion: Int64? = nil,
+        bearerToken: String? = nil,
+        csrfToken: String? = nil
+    ) async throws -> RegisteredUserMutationResponse {
+        let encodedID = Self.encodePathSegment(userID)
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "PATCH",
+            path: "api/v1/admin/users/\(encodedID)",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            ifMatch: ifMatchVersion.map(Self.strongETag(forVersion:)),
+            csrfToken: csrfToken
+        )
+        return try decode(RegisteredUserMutationResponse.self, from: data)
+    }
+
+    public func adminDeleteUser(
+        userID: String,
+        ifMatchVersion: Int64? = nil,
+        bearerToken: String? = nil,
+        csrfToken: String? = nil
+    ) async throws -> DeleteRegisteredUserResponse {
+        let encodedID = Self.encodePathSegment(userID)
+        let data = try await perform(
+            method: "DELETE",
+            path: "api/v1/admin/users/\(encodedID)",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken,
+            ifMatch: ifMatchVersion.map(Self.strongETag(forVersion:)),
+            csrfToken: csrfToken
+        )
+        return try decode(DeleteRegisteredUserResponse.self, from: data)
+    }
+
     // MARK: - Private helpers
+
+    private static func encodePathSegment(_ value: String) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?&=#")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
 
     private static func appendPaginationQuery(path: String, before: String?, limit: Int) -> String {
         var items: [String] = ["limit=\(max(1, min(100, limit)))"]
@@ -485,7 +858,9 @@ public struct MumboAPIClient: Sendable {
         path: String,
         bodyData: Data? = nil,
         cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
-        bearerToken: String? = nil
+        bearerToken: String? = nil,
+        ifMatch: String? = nil,
+        csrfToken: String? = nil
     ) async throws -> Data {
         var request = URLRequest(url: try makeURL(path: path))
         request.httpMethod = method
@@ -496,6 +871,18 @@ public struct MumboAPIClient: Sendable {
             if !trimmed.isEmpty {
                 let value = trimmed.lowercased().hasPrefix("bearer ") ? trimmed : "Bearer \(trimmed)"
                 request.setValue(value, forHTTPHeaderField: "Authorization")
+            }
+        }
+        if let ifMatch {
+            let trimmed = ifMatch.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                request.setValue(trimmed, forHTTPHeaderField: "If-Match")
+            }
+        }
+        if let csrfToken {
+            let trimmed = csrfToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                request.setValue(trimmed, forHTTPHeaderField: "X-CSRF-Token")
             }
         }
         if let bodyData {

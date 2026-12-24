@@ -168,6 +168,11 @@ public struct MumboWorkspaceView: View {
     @State private var showingPreferences = false
     @State private var showingE2EESettings = false
     @State private var showingStreamsPanel = false
+    @State private var showingAdminAuth = false
+    @State private var showingBanList = false
+    @State private var showingRegisteredUsers = false
+    @State private var moderationTarget: ParticipantModerationTarget?
+    @State private var participantPendingBioReset: MumboParticipant?
     private let onWindowReopened: (() -> Void)?
 
     public init(
@@ -270,6 +275,55 @@ public struct MumboWorkspaceView: View {
                 StreamPanelView(store: store, channel: channel)
             }
         }
+        .sheet(isPresented: $showingAdminAuth) {
+            AdminAuthSheet(store: store)
+        }
+        .sheet(isPresented: $showingBanList) {
+            BanListSheet(store: store)
+        }
+        .sheet(isPresented: $showingRegisteredUsers) {
+            RegisteredUsersSheet(store: store)
+        }
+        .sheet(item: $moderationTarget) { target in
+            ParticipantKickBanSheet(
+                target: target,
+                onKick: { participant, reason in
+                    await store.moderateKickParticipant(participant, reason: reason)
+                },
+                onBan: { participant, reason, expiresAt, disconnectActive in
+                    await store.moderateBanParticipant(
+                        participant,
+                        reason: reason,
+                        expiresAt: expiresAt,
+                        disconnectActive: disconnectActive
+                    )
+                }
+            )
+        }
+        .alert(
+            "Reset User Bio?",
+            isPresented: Binding(
+                get: { participantPendingBioReset != nil },
+                set: { if !$0 { participantPendingBioReset = nil } }
+            ),
+            presenting: participantPendingBioReset
+        ) { participant in
+            Button("Reset Bio", role: .destructive) {
+                let target = participant
+                participantPendingBioReset = nil
+                Task {
+                    await store.moderateResetUserBio(
+                        userID: target.id,
+                        displayName: target.displayName
+                    )
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                participantPendingBioReset = nil
+            }
+        } message: { participant in
+            Text("Clear \"\(participant.displayName)\"'s bio on the server? Your own bio will not be affected.")
+        }
         .alert(
             "Switch Server?",
             isPresented: Binding(
@@ -308,7 +362,18 @@ public struct MumboWorkspaceView: View {
             ChannelEditSheet(
                 channel: channel,
                 allChannels: store.channels,
-                rootChannelID: rootChannelID
+                rootChannelID: rootChannelID,
+                availableRoles: store.rbacRoles,
+                canEditRoleACL: store.canManageChannelACL,
+                onLoadRoleOverrides: store.isAdminAuthenticated ? { channelID in
+                    if store.rbacRoles.isEmpty {
+                        await store.refreshRoles()
+                    }
+                    return await store.fetchChannelRoleOverrides(channelID: channelID)
+                } : nil,
+                onSaveRoleOverrides: store.isAdminAuthenticated ? { channelID, draft in
+                    await store.saveChannelRoleOverrides(channelID: channelID, draft: draft)
+                } : nil
             ) { id, request in
                 await store.updateChannel(id: id, request: request)
             }
@@ -434,6 +499,56 @@ public struct MumboWorkspaceView: View {
                     onOpenAudioMixer: { _ in
                         showingAudioMixer = true
                     },
+                    canModerate: store.canModerateParticipants,
+                    movingParticipant: store.moveTargetParticipant,
+                    onBeginMoveParticipant: { participant in
+                        store.beginMoveParticipant(participant)
+                    },
+                    onCancelMoveParticipant: {
+                        store.cancelMoveParticipant()
+                    },
+                    onMoveParticipantToChannel: { _, targetChannel in
+                        Task { await store.confirmMoveParticipant(to: targetChannel) }
+                    },
+                    onToggleServerMute: { participant in
+                        Task {
+                            await store.moderateSetServerMuted(
+                                participant,
+                                muted: !participant.isServerMuted
+                            )
+                        }
+                    },
+                    onToggleServerDeafen: { participant in
+                        Task {
+                            await store.moderateSetServerDeafened(
+                                participant,
+                                deafened: !participant.isServerDeafened
+                            )
+                        }
+                    },
+                    onTogglePrioritySpeaker: { participant in
+                        Task {
+                            await store.moderateSetPrioritySpeaker(
+                                participant,
+                                enabled: !participant.isPrioritySpeaker
+                            )
+                        }
+                    },
+                    onKickParticipant: { participant in
+                        moderationTarget = ParticipantModerationTarget(
+                            participant: participant,
+                            action: .kick
+                        )
+                    },
+                    onBanParticipant: { participant in
+                        moderationTarget = ParticipantModerationTarget(
+                            participant: participant,
+                            action: .ban
+                        )
+                    },
+                    onResetParticipantBio: { participant in
+                        participantPendingBioReset = participant
+                    },
                     isPriorityDuckingEnabled: preferences.prioritySpeakerDuckingEnabled,
                     serverLatencyMs: store.serverLatencyMs,
                     serverLatencyTier: store.activeServerLatencyTier
@@ -446,6 +561,37 @@ public struct MumboWorkspaceView: View {
                 ToolbarItemGroup(placement: .automatic) {
                     macAudioToolbarButton(control: .deafen)
                     macAudioToolbarButton(control: .mute)
+
+                    Menu {
+                        Button {
+                            showingAdminAuth = true
+                        } label: {
+                            Label(
+                                store.isAdminAuthenticated
+                                    ? "Operator Session (\(store.adminRole?.displayName ?? "Active"))"
+                                    : "Operator Sign In…",
+                                systemImage: store.isAdminAuthenticated ? "person.badge.shield.checkmark" : "key.fill"
+                            )
+                        }
+                        if store.isAdminAuthenticated {
+                            Divider()
+                            Button {
+                                showingBanList = true
+                            } label: {
+                                Label("Ban List…", systemImage: "hand.raised.slash")
+                            }
+                            Button {
+                                showingRegisteredUsers = true
+                            } label: {
+                                Label("Registered Users…", systemImage: "person.2.badge.gearshape")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: store.isAdminAuthenticated ? "shield.lefthalf.filled" : "shield")
+                            .foregroundStyle(store.isAdminAuthenticated ? Color.accentColor : Color.primary)
+                    }
+                    .help("Moderation Console")
+                    .accessibilityLabel("Moderation Console")
 
                     Button {
                         showingAudioMixer = true

@@ -17,6 +17,13 @@ public struct ChannelEditSheet: View {
         public var id: String { rawValue }
     }
 
+    public enum EditorTab: String, CaseIterable, Identifiable {
+        case general = "General"
+        case roleACL = "Roles & ACL"
+
+        public var id: String { rawValue }
+    }
+
     private let mode: Mode
     private let allChannels: [MumboChannel]
     private let rootChannelID: String
@@ -30,9 +37,14 @@ public struct ChannelEditSheet: View {
         _ password: String?
     ) async -> Bool
     private let onUpdate: ((_ id: String, _ request: UpdateChannelRequest) async -> Bool)?
+    private let availableRoles: [RBACRole]
+    private let canEditRoleACL: Bool
+    private let onLoadRoleOverrides: ((_ channelID: String) async -> Result<ChannelRoleOverridesResponse, MumboModerationActionError>)?
+    private let onSaveRoleOverrides: ((_ channelID: String, _ draft: ChannelRoleOverrideDraft) async -> Result<PutChannelRoleOverridesResponse, MumboModerationActionError>)?
 
     @Environment(\.dismiss) private var dismiss
 
+    @State private var selectedTab: EditorTab = .general
     @State private var name: String
     @State private var description: String
     @State private var position: Int
@@ -43,6 +55,13 @@ public struct ChannelEditSheet: View {
     @State private var passwordInput: String = ""
     @State private var validationError: String?
     @State private var isSubmitting: Bool = false
+
+    // Isolated Role/ACL draft state (never persisted until Save).
+    @State private var aclDraft: ChannelRoleOverrideDraft?
+    @State private var isLoadingACL: Bool = false
+    @State private var aclError: String?
+    @State private var aclConflictMessage: String?
+    @State private var isSavingACL: Bool = false
 
     /// Backward-compatible initializer for creating a sub-channel without extra options.
     public init(
@@ -56,6 +75,10 @@ public struct ChannelEditSheet: View {
             await onCreate(parentID, name, description, position, maxUsers)
         }
         self.onUpdate = nil
+        self.availableRoles = []
+        self.canEditRoleACL = false
+        self.onLoadRoleOverrides = nil
+        self.onSaveRoleOverrides = nil
         _name = State(initialValue: "")
         _description = State(initialValue: "")
         _position = State(initialValue: 0)
@@ -83,6 +106,10 @@ public struct ChannelEditSheet: View {
         self.rootChannelID = "root"
         self.onCreateWithOptions = onCreate
         self.onUpdate = nil
+        self.availableRoles = []
+        self.canEditRoleACL = false
+        self.onLoadRoleOverrides = nil
+        self.onSaveRoleOverrides = nil
         _name = State(initialValue: "")
         _description = State(initialValue: "")
         _position = State(initialValue: 0)
@@ -92,11 +119,16 @@ public struct ChannelEditSheet: View {
         _passwordMode = State(initialValue: .keep)
     }
 
-    /// Edits or reparents an existing channel using a diff-only `PATCH` payload.
+    /// Edits or reparents an existing channel using a diff-only `PATCH` payload,
+    /// with an optional Roles & ACL tab backed by draft-isolated RBAC role overrides.
     public init(
         channel: MumboChannel,
         allChannels: [MumboChannel],
         rootChannelID: String = "root",
+        availableRoles: [RBACRole] = [],
+        canEditRoleACL: Bool = false,
+        onLoadRoleOverrides: ((_ channelID: String) async -> Result<ChannelRoleOverridesResponse, MumboModerationActionError>)? = nil,
+        onSaveRoleOverrides: ((_ channelID: String, _ draft: ChannelRoleOverrideDraft) async -> Result<PutChannelRoleOverridesResponse, MumboModerationActionError>)? = nil,
         onUpdate: @escaping (_ id: String, _ request: UpdateChannelRequest) async -> Bool
     ) {
         self.mode = .edit(channel: channel)
@@ -104,6 +136,10 @@ public struct ChannelEditSheet: View {
         self.rootChannelID = rootChannelID
         self.onCreateWithOptions = { _, _, _, _, _, _, _ in false }
         self.onUpdate = onUpdate
+        self.availableRoles = availableRoles
+        self.canEditRoleACL = canEditRoleACL
+        self.onLoadRoleOverrides = onLoadRoleOverrides
+        self.onSaveRoleOverrides = onSaveRoleOverrides
         _name = State(initialValue: channel.name)
         _description = State(initialValue: channel.description)
         _position = State(initialValue: channel.position)
@@ -166,7 +202,15 @@ public struct ChannelEditSheet: View {
         }
     }
 
+    private var hasRoleACLTab: Bool {
+        isEditing && onLoadRoleOverrides != nil
+    }
+
     private var canSubmit: Bool {
+        if selectedTab == .roleACL {
+            guard !isSavingACL, canEditRoleACL, let aclDraft else { return false }
+            return aclDraft.isDirty
+        }
         guard !isSubmitting else { return false }
         if isEditing {
             if passwordMode == .set && passwordInput.isEmpty {
@@ -185,7 +229,66 @@ public struct ChannelEditSheet: View {
 
     public var body: some View {
         NavigationStack {
-            Form {
+            VStack(spacing: 0) {
+                if hasRoleACLTab {
+                    Picker("Section", selection: $selectedTab) {
+                        ForEach(EditorTab.allCases) { tab in
+                            Text(tab.rawValue).tag(tab)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                    .padding(.bottom, 6)
+                }
+
+                if selectedTab == .roleACL, let channel = editingChannel {
+                    roleACLEditorBody(for: channel)
+                } else {
+                    generalFormBody
+                }
+            }
+            #if os(macOS)
+            .frame(minWidth: hasRoleACLTab ? 540 : 440, minHeight: hasRoleACLTab ? 480 : 380)
+            #endif
+            .navigationTitle(isEditing ? "Edit Channel" : "Create Sub-channel")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        clearSecretInput()
+                        aclDraft?.discardChanges()
+                        InteractionFeedback.cancel()
+                        dismiss()
+                    }
+                    .disabled(isSubmitting || isSavingACL)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(selectedTab == .roleACL ? "Save ACL" : (isEditing ? "Save" : "Create")) {
+                        if selectedTab == .roleACL {
+                            submitRoleACL()
+                        } else {
+                            submit()
+                        }
+                    }
+                    .disabled(!canSubmit)
+                }
+            }
+            .onChange(of: selectedTab) { _, next in
+                if next == .roleACL, aclDraft == nil, !isLoadingACL, let channel = editingChannel {
+                    Task { await loadRoleOverrides(channelID: channel.id) }
+                }
+            }
+            .onDisappear {
+                clearSecretInput()
+            }
+        }
+    }
+
+    private var generalFormBody: some View {
+        Form {
                 if let validationError {
                     Section {
                         Label(validationError, systemImage: "exclamationmark.triangle.fill")
@@ -308,30 +411,272 @@ public struct ChannelEditSheet: View {
             }
             #if os(macOS)
             .formStyle(.grouped)
-            .frame(minWidth: 440, minHeight: 380)
             #endif
-            .navigationTitle(isEditing ? "Edit Channel" : "Create Sub-channel")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        clearSecretInput()
-                        InteractionFeedback.cancel()
-                        dismiss()
+    }
+
+    @ViewBuilder
+    private func roleACLEditorBody(for channel: MumboChannel) -> some View {
+        Form {
+            if let aclConflictMessage {
+                Section {
+                    VersionConflictBannerView(message: aclConflictMessage) {
+                        self.aclConflictMessage = nil
+                        Task { await loadRoleOverrides(channelID: channel.id) }
                     }
-                    .disabled(isSubmitting)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(isEditing ? "Save" : "Create") {
-                        submit()
-                    }
-                    .disabled(!canSubmit)
                 }
             }
-            .onDisappear {
-                clearSecretInput()
+
+            if let aclError {
+                Section {
+                    Label(aclError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            if isLoadingACL && aclDraft == nil {
+                Section {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Loading channel role overrides…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else if let draft = aclDraft {
+                Section {
+                    Toggle(
+                        "Inherit overrides from parent channel",
+                        isOn: Binding(
+                            get: { aclDraft?.inheritParent ?? draft.inheritParent },
+                            set: { next in
+                                aclDraft?.inheritParent = next
+                            }
+                        )
+                    )
+                    .disabled(!canEditRoleACL)
+
+                    HStack {
+                        Text(draft.isDirty ? "Unsaved draft changes (isolated until Save ACL)" : "No unsaved changes")
+                            .font(.caption2)
+                            .foregroundStyle(draft.isDirty ? .orange : .secondary)
+                        Spacer()
+                        if draft.isDirty {
+                            Button("Discard Draft") {
+                                aclDraft?.discardChanges()
+                                InteractionFeedback.cancel()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                } header: {
+                    Text("Inheritance & Draft Status")
+                }
+
+                Section {
+                    if !draft.inheritParent {
+                        Text("Parent inheritance is disabled for this channel.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if draft.inheritedOverrides.isEmpty {
+                        Text("No inherited role overrides from ancestor channels.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(draft.inheritedOverrides) { inherited in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.down.right.circle")
+                                        .foregroundStyle(.secondary)
+                                    Text(roleDisplayName(for: inherited.override.roleID))
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text("Inherited from #\(channelName(for: inherited.sourceChannelID))")
+                                        .font(.caption2)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.secondary.opacity(0.14), in: Capsule())
+                                        .foregroundStyle(.secondary)
+                                }
+                                HStack(spacing: 6) {
+                                    ForEach(inherited.override.allow ?? [], id: \.self) { perm in
+                                        Text("+ \(perm.displayName)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.green)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.green.opacity(0.10), in: Capsule())
+                                    }
+                                    ForEach(inherited.override.deny ?? [], id: \.self) { perm in
+                                        Text("- \(perm.displayName)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.red)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.red.opacity(0.10), in: Capsule())
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 2)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityLabel("Read-only inherited override for \(roleDisplayName(for: inherited.override.roleID)) from \(channelName(for: inherited.sourceChannelID))")
+                        }
+                    }
+                } header: {
+                    Label("Inherited Overrides (Read-Only)", systemImage: "lock.fill")
+                }
+
+                Section {
+                    if draft.entries.isEmpty {
+                        Text("No explicit role overrides on this channel.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(draft.entries) { entry in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text(roleDisplayName(for: entry.roleID))
+                                        .font(.subheadline.weight(.semibold))
+                                    Spacer()
+                                    Toggle(
+                                        "Pass to sub-channels",
+                                        isOn: Binding(
+                                            get: { entry.inheritToChildren },
+                                            set: { next in
+                                                if let idx = aclDraft?.entries.firstIndex(where: { $0.roleID == entry.roleID }) {
+                                                    aclDraft?.entries[idx].inheritToChildren = next
+                                                }
+                                            }
+                                        )
+                                    )
+                                    .controlSize(.mini)
+                                    .disabled(!canEditRoleACL)
+
+                                    if canEditRoleACL {
+                                        Button(role: .destructive) {
+                                            aclDraft?.removeRoleOverride(roleID: entry.roleID)
+                                        } label: {
+                                            Image(systemName: "trash")
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .accessibilityLabel("Remove \(roleDisplayName(for: entry.roleID)) override")
+                                    }
+                                }
+
+                                ForEach(ACLPermission.allCases) { permission in
+                                    HStack(spacing: 8) {
+                                        Label(permission.displayName, systemImage: permission.sfSymbol)
+                                            .font(.caption)
+                                        Spacer()
+                                        Picker(
+                                            permission.displayName,
+                                            selection: Binding(
+                                                get: { entry.state(for: permission) },
+                                                set: { next in
+                                                    if let idx = aclDraft?.entries.firstIndex(where: { $0.roleID == entry.roleID }) {
+                                                        aclDraft?.entries[idx].setState(next, for: permission)
+                                                    }
+                                                }
+                                            )
+                                        ) {
+                                            Text("Inherit").tag(ACLPermissionTriState.inherit)
+                                            Text("Allow").tag(ACLPermissionTriState.allow)
+                                            Text("Deny").tag(ACLPermissionTriState.deny)
+                                        }
+                                        .pickerStyle(.segmented)
+                                        .labelsHidden()
+                                        .frame(width: 195)
+                                        .disabled(!canEditRoleACL)
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+
+                    if canEditRoleACL {
+                        let remainingRoles = availableRoleIDs.filter { roleID in
+                            !draft.entries.contains(where: { $0.roleID == roleID })
+                        }
+                        if !remainingRoles.isEmpty {
+                            Menu {
+                                ForEach(remainingRoles, id: \.self) { roleID in
+                                    Button(roleDisplayName(for: roleID)) {
+                                        aclDraft?.addRoleOverride(roleID: roleID)
+                                    }
+                                }
+                            } label: {
+                                Label("Add Role Override", systemImage: "plus.circle")
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Explicit Channel Role Overrides")
+                } footer: {
+                    if !canEditRoleACL {
+                        Text("Admin operator role is required to modify channel role overrides.")
+                            .font(.caption2)
+                    }
+                }
+            }
+        }
+        #if os(macOS)
+        .formStyle(.grouped)
+        #endif
+    }
+
+    private var availableRoleIDs: [String] {
+        let serverIDs = availableRoles.map(\.id)
+        if !serverIDs.isEmpty { return serverIDs }
+        return ["owner", "admin", "moderator", "member", "guest"]
+    }
+
+    private func roleDisplayName(for roleID: String) -> String {
+        availableRoles.first(where: { $0.id == roleID })?.name ?? roleID.capitalized
+    }
+
+    private func channelName(for channelID: String) -> String {
+        allChannels.first(where: { $0.id == channelID })?.name ?? channelID
+    }
+
+    private func loadRoleOverrides(channelID: String) async {
+        guard let onLoadRoleOverrides else { return }
+        isLoadingACL = true
+        aclError = nil
+        let result = await onLoadRoleOverrides(channelID)
+        isLoadingACL = false
+        switch result {
+        case let .success(response):
+            aclDraft = ChannelRoleOverrideDraft(from: response)
+        case let .failure(err):
+            aclError = err.localizedDescription
+        }
+    }
+
+    private func submitRoleACL() {
+        guard let channel = editingChannel,
+              let draft = aclDraft,
+              let onSaveRoleOverrides else { return }
+        aclError = nil
+        aclConflictMessage = nil
+        isSavingACL = true
+        Task {
+            let result = await onSaveRoleOverrides(channel.id, draft)
+            isSavingACL = false
+            switch result {
+            case let .success(updated):
+                aclDraft = ChannelRoleOverrideDraft(from: updated.asOverridesResponse)
+                InteractionFeedback.action()
+                dismiss()
+            case let .failure(err):
+                if err.isVersionConflict {
+                    aclConflictMessage = err.localizedDescription
+                } else {
+                    aclError = err.localizedDescription
+                }
             }
         }
     }

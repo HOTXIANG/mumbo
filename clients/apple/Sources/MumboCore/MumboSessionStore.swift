@@ -354,6 +354,44 @@ public final class MumboSessionStore: ObservableObject {
         )
     }
 
+    // MARK: - Moderation, Bans, Registered Users & RBAC State
+
+    @Published public private(set) var adminSession: AdminSessionResponse?
+    @Published public private(set) var moveTargetParticipant: MumboParticipant?
+    @Published public private(set) var adminBans: [AdminBan] = []
+    @Published public private(set) var isLoadingBans: Bool = false
+    @Published public private(set) var registeredUsers: [RegisteredUser] = []
+    @Published public private(set) var registeredUsersTotal: Int = 0
+    @Published public private(set) var isLoadingRegisteredUsers: Bool = false
+    @Published public private(set) var rbacRoles: [RBACRole] = []
+    @Published public private(set) var isLoadingRoles: Bool = false
+    @Published public private(set) var moderatorPrioritySpeakerOverrides: [String: Bool] = [:]
+    private var adminBearerToken: String?
+
+    public var isAdminAuthenticated: Bool {
+        adminSession != nil
+    }
+
+    public var adminRole: MumboAdminRole? {
+        adminSession?.role
+    }
+
+    public var canModerateParticipants: Bool {
+        adminSession?.role.canModerate ?? false
+    }
+
+    public var canManageIPBans: Bool {
+        adminSession?.role.canManageIPBans ?? false
+    }
+
+    public var canManageRegisteredUsers: Bool {
+        adminSession?.role.canManageRegisteredUsers ?? false
+    }
+
+    public var canManageChannelACL: Bool {
+        adminSession?.role.canManageChannelACL ?? false
+    }
+
     // MARK: - Dependencies
 
     public let voiceTransport: VoiceTransport
@@ -593,11 +631,18 @@ public final class MumboSessionStore: ObservableObject {
             voiceTransport.setPrioritySpeakerOverrides([])
             return
         }
-        let ids = Set(
+        var ids = Set(
             serverParticipants
                 .filter { $0.channelID == activeChannelID && $0.isPrioritySpeaker }
                 .map(\.identity)
         )
+        for (identity, enabled) in moderatorPrioritySpeakerOverrides {
+            if enabled {
+                ids.insert(identity)
+            } else {
+                ids.remove(identity)
+            }
+        }
         voiceTransport.setPrioritySpeakerOverrides(ids)
     }
 
@@ -649,7 +694,7 @@ public final class MumboSessionStore: ObservableObject {
                     isHidden: participant.hidden,
                     isAgent: participant.agent,
                     isRecorder: participant.recorder,
-                    isPrioritySpeaker: participant.isPrioritySpeaker
+                    isPrioritySpeaker: moderatorPrioritySpeakerOverrides[participant.identity] ?? participant.isPrioritySpeaker
                 )
             )
         }
@@ -672,7 +717,8 @@ public final class MumboSessionStore: ObservableObject {
                 let effectiveTalking: MumboTalkingState = (effectiveMuted || effectiveDeafened || serverMuted || serverDeafened)
                     ? .passive
                     : participant.talkingState
-                let isPriority = participant.isPrioritySpeaker || (presencePriorityByID[participant.id] ?? false)
+                let isPriority = moderatorPrioritySpeakerOverrides[participant.id]
+                    ?? (participant.isPrioritySpeaker || (presencePriorityByID[participant.id] ?? false))
                 return MumboParticipant(
                     id: participant.id,
                     displayName: participant.displayName,
@@ -1150,6 +1196,17 @@ public final class MumboSessionStore: ObservableObject {
         mediaError = nil
         isRecording = false
         e2eeStatus = .disabled
+        adminSession = nil
+        adminBearerToken = nil
+        moveTargetParticipant = nil
+        adminBans = []
+        isLoadingBans = false
+        registeredUsers = []
+        registeredUsersTotal = 0
+        isLoadingRegisteredUsers = false
+        rbacRoles = []
+        isLoadingRoles = false
+        moderatorPrioritySpeakerOverrides = [:]
         voiceTransport.setPrioritySpeakerOverrides([])
     }
 
@@ -2968,5 +3025,606 @@ public final class MumboSessionStore: ObservableObject {
     private func stopPresencePolling() {
         presencePollTask?.cancel()
         presencePollTask = nil
+    }
+
+    // MARK: - Moderation, Bans, Registered Users & Channel Role/ACL
+
+    /// Authenticates an operator session against `/api/v1/admin/auth/login` (cookie + CSRF)
+    /// or falls back to bearer authentication via `/api/v1/admin/auth/me`.
+    /// Credentials are kept strictly in memory and cleared on disconnect or sign-out.
+    @discardableResult
+    public func authenticateAdmin(token: String) async -> Bool {
+        guard let apiClient else {
+            errorMessage = "Not connected to a server."
+            return false
+        }
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = "Admin token cannot be empty."
+            return false
+        }
+        do {
+            let session = try await apiClient.adminLogin(token: trimmed)
+            adminSession = session
+            adminBearerToken = nil
+            errorMessage = nil
+            showToast("Signed in as \(session.role.displayName)", type: .success)
+            return true
+        } catch {
+            do {
+                let session = try await apiClient.adminSessionMe(bearerToken: trimmed)
+                adminSession = session
+                adminBearerToken = trimmed
+                errorMessage = nil
+                showToast("Signed in as \(session.role.displayName)", type: .success)
+                return true
+            } catch let fallbackError {
+                errorMessage = "Operator authentication failed: \(fallbackError.localizedDescription)"
+                return false
+            }
+        }
+    }
+
+    public func logoutAdmin() async {
+        let client = apiClient
+        let bearer = adminBearerToken
+        let csrf = adminSession?.csrfToken
+        adminSession = nil
+        adminBearerToken = nil
+        moveTargetParticipant = nil
+        adminBans = []
+        registeredUsers = []
+        registeredUsersTotal = 0
+        rbacRoles = []
+        if let client {
+            try? await client.adminLogout(bearerToken: bearer, csrfToken: csrf)
+        }
+        showToast("Operator session signed out", type: .info)
+    }
+
+    /// Resolves the LiveKit room name for a participant's current channel.
+    public func roomName(for participant: MumboParticipant) -> String? {
+        if let match = channels.first(where: { $0.id == participant.channelID }) {
+            return match.roomName
+        }
+        if let activeID = activeChannelID, let match = channels.first(where: { $0.id == activeID }) {
+            return match.roomName
+        }
+        return nil
+    }
+
+    public func beginMoveParticipant(_ participant: MumboParticipant) {
+        moveTargetParticipant = participant
+    }
+
+    public func cancelMoveParticipant() {
+        moveTargetParticipant = nil
+    }
+
+    @discardableResult
+    public func confirmMoveParticipant(
+        to targetChannel: MumboChannel,
+        reason: String? = nil
+    ) async -> Bool {
+        guard let participant = moveTargetParticipant else { return false }
+        moveTargetParticipant = nil
+        return await moderateMoveParticipant(participant, to: targetChannel, reason: reason)
+    }
+
+    @discardableResult
+    public func moderateMoveParticipant(
+        _ participant: MumboParticipant,
+        to targetChannel: MumboChannel,
+        reason: String? = nil
+    ) async -> Bool {
+        guard let apiClient else {
+            errorMessage = "Not connected to a server."
+            return false
+        }
+        guard participant.channelID != targetChannel.id else {
+            return true
+        }
+        guard let roomName = roomName(for: participant) else {
+            errorMessage = "Unable to resolve participant's current room."
+            return false
+        }
+        do {
+            _ = try await apiClient.adminMoveParticipant(
+                roomName: roomName,
+                identity: participant.id,
+                targetChannelID: targetChannel.id,
+                reason: reason,
+                bearerToken: adminBearerToken,
+                csrfToken: adminSession?.csrfToken
+            )
+            await refreshChannelsAndPresence()
+            showToast("Moved \(participant.displayName) to \(targetChannel.name)", type: .success)
+            return true
+        } catch {
+            errorMessage = "Move failed: \(error.localizedDescription)"
+            showToast("Failed to move \(participant.displayName)", type: .error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func moderateSetServerMuted(
+        _ participant: MumboParticipant,
+        muted: Bool,
+        reason: String? = nil
+    ) async -> Bool {
+        guard let apiClient else {
+            errorMessage = "Not connected to a server."
+            return false
+        }
+        guard let roomName = roomName(for: participant) else {
+            errorMessage = "Unable to resolve participant's current room."
+            return false
+        }
+        do {
+            _ = try await apiClient.adminMuteParticipant(
+                roomName: roomName,
+                identity: participant.id,
+                muted: muted,
+                reason: reason,
+                bearerToken: adminBearerToken,
+                csrfToken: adminSession?.csrfToken
+            )
+            await refreshChannelsAndPresence()
+            showToast(
+                muted ? "Server-muted \(participant.displayName)" : "Removed server mute for \(participant.displayName)",
+                type: .success
+            )
+            return true
+        } catch {
+            errorMessage = "Server mute failed: \(error.localizedDescription)"
+            showToast("Failed to update server mute", type: .error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func moderateSetServerDeafened(
+        _ participant: MumboParticipant,
+        deafened: Bool,
+        reason: String? = nil
+    ) async -> Bool {
+        guard let apiClient else {
+            errorMessage = "Not connected to a server."
+            return false
+        }
+        guard let roomName = roomName(for: participant) else {
+            errorMessage = "Unable to resolve participant's current room."
+            return false
+        }
+        do {
+            let response = try await apiClient.adminDeafenParticipant(
+                roomName: roomName,
+                identity: participant.id,
+                deafened: deafened,
+                reason: reason,
+                bearerToken: adminBearerToken,
+                csrfToken: adminSession?.csrfToken
+            )
+            await refreshChannelsAndPresence()
+            if deafened {
+                showToast("Server-deafened \(participant.displayName)", type: .success)
+            } else if response.wasMutedBeforeDeafen == true || response.muted == true {
+                showToast("Undeafened \(participant.displayName) (server mute preserved)", type: .info)
+            } else {
+                showToast("Removed server deafen for \(participant.displayName)", type: .success)
+            }
+            return true
+        } catch {
+            errorMessage = "Server deafen failed: \(error.localizedDescription)"
+            showToast("Failed to update server deafen", type: .error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func moderateSetPrioritySpeaker(
+        _ participant: MumboParticipant,
+        enabled: Bool
+    ) async -> Bool {
+        moderatorPrioritySpeakerOverrides[participant.id] = enabled
+        syncPrioritySpeakerOverridesToTransport()
+        showToast(
+            enabled ? "Granted Priority Speaker to \(participant.displayName)" : "Removed Priority Speaker from \(participant.displayName)",
+            type: .info
+        )
+        return true
+    }
+
+    @discardableResult
+    public func moderateKickParticipant(
+        _ participant: MumboParticipant,
+        reason: String? = nil
+    ) async -> Bool {
+        guard let apiClient else {
+            errorMessage = "Not connected to a server."
+            return false
+        }
+        guard let roomName = roomName(for: participant) else {
+            errorMessage = "Unable to resolve participant's current room."
+            return false
+        }
+        do {
+            _ = try await apiClient.adminKickParticipant(
+                roomName: roomName,
+                identity: participant.id,
+                reason: reason,
+                bearerToken: adminBearerToken,
+                csrfToken: adminSession?.csrfToken
+            )
+            await refreshChannelsAndPresence()
+            showToast("Kicked \(participant.displayName)", type: .success)
+            return true
+        } catch {
+            errorMessage = "Kick failed: \(error.localizedDescription)"
+            showToast("Failed to kick \(participant.displayName)", type: .error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func moderateBanParticipant(
+        _ participant: MumboParticipant,
+        reason: String?,
+        expiresAt: String?,
+        disconnectActive: Bool = true
+    ) async -> Bool {
+        let result = await createBan(
+            identity: participant.id,
+            ipCIDR: nil,
+            reason: reason ?? "",
+            expiresAt: expiresAt,
+            disconnectActive: disconnectActive
+        )
+        switch result {
+        case .success:
+            await refreshChannelsAndPresence()
+            showToast("Banned \(participant.displayName)", type: .success)
+            return true
+        case let .failure(err):
+            errorMessage = err.localizedDescription
+            showToast("Failed to ban \(participant.displayName)", type: .error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func moderateResetUserBio(
+        userID: String,
+        displayName: String? = nil,
+        reason: String? = nil
+    ) async -> Bool {
+        guard let apiClient else {
+            errorMessage = "Not connected to a server."
+            return false
+        }
+        do {
+            _ = try await apiClient.adminResetUserBio(
+                userID: userID,
+                reason: reason,
+                bearerToken: adminBearerToken,
+                csrfToken: adminSession?.csrfToken
+            )
+            let label = displayName ?? userID
+            showToast("Reset bio for \(label)", type: .success)
+            return true
+        } catch {
+            errorMessage = "Reset bio failed: \(error.localizedDescription)"
+            showToast("Failed to reset user bio", type: .error)
+            return false
+        }
+    }
+
+    // MARK: - Ban Management
+
+    public func refreshBans(includeExpired: Bool = false) async {
+        guard let apiClient else { return }
+        isLoadingBans = true
+        defer { isLoadingBans = false }
+        do {
+            adminBans = try await apiClient.adminListBans(
+                includeExpired: includeExpired,
+                bearerToken: adminBearerToken
+            )
+        } catch {
+            errorMessage = "Failed to load bans: \(error.localizedDescription)"
+        }
+    }
+
+    public func createBan(
+        identity: String?,
+        ipCIDR: String?,
+        reason: String,
+        expiresAt: String?,
+        disconnectActive: Bool = true
+    ) async -> Result<AdminBan, MumboModerationActionError> {
+        guard let apiClient else {
+            return .failure(.notConnected)
+        }
+        let trimmedIdentity = identity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedIP = ipCIDR?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmedIdentity.isEmpty || !trimmedIP.isEmpty else {
+            return .failure(.invalidInput("Provide an identity, an IPv4/IPv6 CIDR, or both."))
+        }
+        var normalizedCIDR: String?
+        if !trimmedIP.isEmpty {
+            switch MumboCIDRValidator.validate(trimmedIP) {
+            case let .success(validated):
+                normalizedCIDR = validated.canonicalCIDR
+            case let .failure(err):
+                return .failure(.invalidInput(err.localizedDescription))
+            }
+        }
+        do {
+            let created = try await apiClient.adminCreateBan(
+                AdminCreateBanRequest(
+                    identity: trimmedIdentity.isEmpty ? nil : trimmedIdentity,
+                    ipCIDR: normalizedCIDR,
+                    reason: reason,
+                    expiresAt: expiresAt,
+                    disconnectActive: disconnectActive
+                ),
+                bearerToken: adminBearerToken,
+                csrfToken: adminSession?.csrfToken
+            )
+            adminBans.append(created)
+            return .success(created)
+        } catch {
+            return .failure(Self.mapModerationError(error))
+        }
+    }
+
+    public func updateBan(
+        id: String,
+        identity: String?,
+        ipCIDR: String?,
+        reason: String?,
+        expiry: AdminUpdateBanRequest.ExpiryPatch,
+        expectedVersion: Int64
+    ) async -> Result<AdminBan, MumboModerationActionError> {
+        guard let apiClient else {
+            return .failure(.notConnected)
+        }
+        var normalizedCIDR: String?
+        if let ipCIDR {
+            let trimmedIP = ipCIDR.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedIP.isEmpty {
+                switch MumboCIDRValidator.validate(trimmedIP) {
+                case let .success(validated):
+                    normalizedCIDR = validated.canonicalCIDR
+                case let .failure(err):
+                    return .failure(.invalidInput(err.localizedDescription))
+                }
+            } else {
+                normalizedCIDR = ""
+            }
+        }
+        do {
+            let updated = try await apiClient.adminUpdateBan(
+                id: id,
+                request: AdminUpdateBanRequest(
+                    identity: identity,
+                    ipCIDR: normalizedCIDR,
+                    reason: reason,
+                    expiry: expiry,
+                    version: expectedVersion
+                ),
+                ifMatchVersion: expectedVersion,
+                bearerToken: adminBearerToken,
+                csrfToken: adminSession?.csrfToken
+            )
+            if let idx = adminBans.firstIndex(where: { $0.id == updated.id }) {
+                adminBans[idx] = updated
+            } else {
+                adminBans.append(updated)
+            }
+            return .success(updated)
+        } catch {
+            return .failure(Self.mapModerationError(error))
+        }
+    }
+
+    public func deleteBan(
+        id: String,
+        expectedVersion: Int64
+    ) async -> Result<Void, MumboModerationActionError> {
+        guard let apiClient else {
+            return .failure(.notConnected)
+        }
+        do {
+            try await apiClient.adminDeleteBan(
+                id: id,
+                ifMatchVersion: expectedVersion,
+                bearerToken: adminBearerToken,
+                csrfToken: adminSession?.csrfToken
+            )
+            adminBans.removeAll { $0.id == id }
+            return .success(())
+        } catch {
+            return .failure(Self.mapModerationError(error))
+        }
+    }
+
+    // MARK: - RBAC Roles & Registered Users
+
+    public func refreshRoles() async {
+        guard let apiClient else { return }
+        isLoadingRoles = true
+        defer { isLoadingRoles = false }
+        do {
+            rbacRoles = try await apiClient.adminListRoles(bearerToken: adminBearerToken)
+        } catch {
+            errorMessage = "Failed to load RBAC roles: \(error.localizedDescription)"
+        }
+    }
+
+    public func refreshRegisteredUsers(
+        query: String? = nil,
+        role: String? = nil,
+        status: RegisteredUserStatus? = nil
+    ) async {
+        guard let apiClient else { return }
+        isLoadingRegisteredUsers = true
+        defer { isLoadingRegisteredUsers = false }
+        do {
+            let response = try await apiClient.adminListUsers(
+                query: query,
+                role: role,
+                status: status,
+                bearerToken: adminBearerToken
+            )
+            registeredUsers = response.users
+            registeredUsersTotal = response.total
+        } catch {
+            errorMessage = "Failed to load registered users: \(error.localizedDescription)"
+        }
+    }
+
+    public func createRegisteredUser(
+        identity: String,
+        displayName: String?,
+        roles: [String]
+    ) async -> Result<RegisteredUser, MumboModerationActionError> {
+        guard let apiClient else {
+            return .failure(.notConnected)
+        }
+        let trimmedIdentity = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedIdentity.isEmpty else {
+            return .failure(.invalidInput("Identity cannot be empty."))
+        }
+        do {
+            let created = try await apiClient.adminCreateUser(
+                CreateRegisteredUserRequest(
+                    identity: trimmedIdentity,
+                    displayName: displayName,
+                    roles: roles.isEmpty ? nil : roles
+                ),
+                bearerToken: adminBearerToken,
+                csrfToken: adminSession?.csrfToken
+            )
+            registeredUsers.append(created)
+            registeredUsersTotal = max(registeredUsersTotal + 1, registeredUsers.count)
+            return .success(created)
+        } catch {
+            return .failure(Self.mapModerationError(error))
+        }
+    }
+
+    public func updateRegisteredUser(
+        userID: String,
+        displayName: String?,
+        roles: [String]?,
+        status: RegisteredUserStatus?,
+        reason: String? = nil,
+        expectedVersion: Int64
+    ) async -> Result<RegisteredUserMutationResponse, MumboModerationActionError> {
+        guard let apiClient else {
+            return .failure(.notConnected)
+        }
+        do {
+            let updated = try await apiClient.adminUpdateUser(
+                userID: userID,
+                request: UpdateRegisteredUserRequest(
+                    displayName: displayName,
+                    roles: roles,
+                    status: status,
+                    reason: reason,
+                    version: expectedVersion
+                ),
+                ifMatchVersion: expectedVersion,
+                bearerToken: adminBearerToken,
+                csrfToken: adminSession?.csrfToken
+            )
+            let user = updated.asRegisteredUser
+            if let idx = registeredUsers.firstIndex(where: { $0.id == user.id }) {
+                registeredUsers[idx] = user
+            }
+            return .success(updated)
+        } catch {
+            return .failure(Self.mapModerationError(error))
+        }
+    }
+
+    /// Calls `DELETE /api/v1/admin/users/{userId}` and removes the user from `registeredUsers`
+    /// ONLY after the server confirms deletion.
+    public func deleteRegisteredUser(
+        userID: String,
+        expectedVersion: Int64
+    ) async -> Result<DeleteRegisteredUserResponse, MumboModerationActionError> {
+        guard let apiClient else {
+            return .failure(.notConnected)
+        }
+        do {
+            let response = try await apiClient.adminDeleteUser(
+                userID: userID,
+                ifMatchVersion: expectedVersion,
+                bearerToken: adminBearerToken,
+                csrfToken: adminSession?.csrfToken
+            )
+            if response.deleted {
+                registeredUsers.removeAll { $0.id == userID }
+                registeredUsersTotal = max(0, registeredUsersTotal - 1)
+            }
+            return .success(response)
+        } catch {
+            return .failure(Self.mapModerationError(error))
+        }
+    }
+
+    // MARK: - Channel Role/ACL Overrides
+
+    public func fetchChannelRoleOverrides(
+        channelID: String
+    ) async -> Result<ChannelRoleOverridesResponse, MumboModerationActionError> {
+        guard let apiClient else {
+            return .failure(.notConnected)
+        }
+        do {
+            let response = try await apiClient.adminGetChannelRoleOverrides(
+                channelID: channelID,
+                bearerToken: adminBearerToken
+            )
+            return .success(response)
+        } catch {
+            return .failure(Self.mapModerationError(error))
+        }
+    }
+
+    public func saveChannelRoleOverrides(
+        channelID: String,
+        draft: ChannelRoleOverrideDraft
+    ) async -> Result<PutChannelRoleOverridesResponse, MumboModerationActionError> {
+        guard let apiClient else {
+            return .failure(.notConnected)
+        }
+        do {
+            let response = try await apiClient.adminPutChannelRoleOverrides(
+                channelID: channelID,
+                request: draft.toPutRequest(),
+                ifMatchVersion: draft.baseVersion > 0 ? draft.baseVersion : nil,
+                bearerToken: adminBearerToken,
+                csrfToken: adminSession?.csrfToken
+            )
+            return .success(response)
+        } catch {
+            return .failure(Self.mapModerationError(error))
+        }
+    }
+
+    private static func mapModerationError(_ error: Error) -> MumboModerationActionError {
+        if let apiError = error as? MumboAPIError {
+            if apiError.isVersionConflict {
+                return .versionConflict(
+                    "This record was modified by another operator (409 version_conflict). Reload the latest version and try again."
+                )
+            }
+            return .serverError(apiError.localizedDescription)
+        }
+        return .serverError(error.localizedDescription)
     }
 }
