@@ -18,6 +18,7 @@ public struct PreferencesView: View {
     @ObservedObject var rackManager: AudioPluginRackManager
 
     @State private var showingMixer = false
+    @State private var showingTTSSettings = false
     @State private var pendingVADToken: MumboAudioPreserveToken?
 
     public init(
@@ -195,6 +196,27 @@ public struct PreferencesView: View {
 
             Section("Audio Loopback Test") {
                 AudioLoopbackSectionView(store: store, preferences: preferences)
+            }
+
+            Section("Experimental") {
+                DisclosureGroup("TTS Voice Announcements", isExpanded: $showingTTSSettings) {
+                    Toggle("Enable TTS Voice Announcements", isOn: $preferences.ttsEnabled)
+                    Text("Experimental and off by default. Uses Apple Speech Synthesizer with audio-session safety; never activates the audio session while idle.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    if preferences.ttsEnabled {
+                        Toggle("Auto-Detect Language", isOn: $preferences.ttsAutoDetectLanguage)
+                        ForEach(TTSEvent.allCases) { event in
+                            Toggle(
+                                event.displayName,
+                                isOn: Binding(
+                                    get: { preferences.isTTSEventEnabled(event) },
+                                    set: { preferences.setTTSEvent(event, enabled: $0) }
+                                )
+                            )
+                        }
+                    }
+                }
             }
         }
         #if os(macOS)
