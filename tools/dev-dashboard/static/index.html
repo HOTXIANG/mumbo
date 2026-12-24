@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Mumbo · 开发进度与 Agent 看板</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <div>
+          <h1 id="brandTitle">Mumbo · 开发进度与 Agent 看板</h1>
+          <div class="subtitle">
+            <span id="repoBadge" class="chip chip-cyan">HOTXIANG/mumbo</span>
+            <span id="scopeBadge" class="chip chip-indigo">仅 Mumbo 会话</span>
+            <span class="status-inline">
+              <span id="lsDot" class="dot dot-off"></span>
+              <span id="lsText">LS API 检测中…</span>
+            </span>
+            <span id="ghUpdated" class="muted">GitHub: 等待数据</span>
+            <span id="agUpdated" class="muted">Agent: 等待数据</span>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <label class="toggle" title="每 10 秒自动拉取最新快照">
+        <input type="checkbox" id="autoRefresh" checked />
+        <span>自动刷新 <em id="countdown">10s</em></span>
+      </label>
+      <button id="btnRefresh" class="btn btn-secondary" type="button">立即刷新</button>
+      <button id="btnReport" class="btn btn-primary" type="button">导出简报</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="errorBanner" class="banner banner-warn hidden"></div>
+    <div id="conflictBanner" class="banner banner-danger hidden"></div>
+
+    <section class="kpi-grid" aria-label="核心指标">
+      <div class="kpi-card" data-jump="agents">
+        <div class="kpi-label">进行中 Agent / Swarm</div>
+        <div class="kpi-value" id="kpiRunning">—</div>
+        <div class="kpi-sub" id="kpiRunningSub">Worker — · 子Agent —</div>
+      </div>
+      <div class="kpi-card" data-jump="projects">
+        <div class="kpi-label">我方单与 PR 流水线</div>
+        <div class="kpi-value" id="kpiMine">—</div>
+        <div class="kpi-sub" id="kpiMineSub">CI — · Auto-Merge —</div>
+      </div>
+      <div class="kpi-card" data-jump="projects">
+        <div class="kpi-label">里程碑总进度 (M0–M5)</div>
+        <div class="kpi-value" id="kpiMilestone">—</div>
+        <div class="kpi-sub" id="kpiMilestoneSub">Epics — · 均进度 —</div>
+      </div>
+      <div class="kpi-card" data-jump="remaining">
+        <div class="kpi-label">可直接认领任务池</div>
+        <div class="kpi-value" id="kpiRemaining">—</div>
+        <div class="kpi-sub" id="kpiRemainingSub">等依赖 — / 待补规范 — / 阻塞 —</div>
+      </div>
+      <div class="kpi-card" data-jump="others">
+        <div class="kpi-label">他人进行中</div>
+        <div class="kpi-value" id="kpiOthers">—</div>
+        <div class="kpi-sub" id="kpiOthersSub">— 单 / — PR</div>
+      </div>
+      <div class="kpi-card" data-jump="projects">
+        <div class="kpi-label">24h 内合入</div>
+        <div class="kpi-value" id="kpiMerged">—</div>
+        <div class="kpi-sub" id="kpiMergedSub">我方 — / 他人 —</div>
+      </div>
+    </section>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="overview" role="tab" type="button">总览</button>
+      <button class="tab" data-tab="rca" role="tab" type="button">根因与健康 <span class="tab-count" id="tabCountRca">0</span></button>
+      <button class="tab" data-tab="agents" role="tab" type="button">Agent 实例 <span class="tab-count" id="tabCountAgents">0</span></button>
+      <button class="tab" data-tab="projects" role="tab" type="button">里程碑与模块 <span class="tab-count" id="tabCountProjects">0</span></button>
+      <button class="tab" data-tab="remaining" role="tab" type="button">任务池与依赖 <span class="tab-count" id="tabCountRemaining">0</span></button>
+      <button class="tab" data-tab="others" role="tab" type="button">他人进行中 <span class="tab-count" id="tabCountOthers">0</span></button>
+    </nav>
+
+    <!-- Tab 1: Overview -->
+    <section id="tab-overview" class="tab-panel active">
+      <div class="panel mb-md" id="bottleneckRadarPanel">
+        <div class="panel-head">
+          <h2>卡点与耗时雷达（AI 思考 / 编译检查 / 测试校验 / PR·CI 合并）</h2>
+          <div class="row gap-sm">
+            <span class="muted" id="bnTotalActive"></span>
+            <button class="link-btn" data-jump="rca" type="button">全部根因与健康 →</button>
+          </div>
+        </div>
+        <div id="ovRcaStrip" class="rca-mini-strip mb-sm hidden"></div>
+        <div class="radar-grid">
+          <div>
+            <div class="radar-label">当前卡点分布（点击筛选 Agent）</div>
+            <div id="bnStagePills" class="bn-pills"></div>
+            <div class="radar-label mt-sm">累计耗时占比（基于各会话近期执行窗口）</div>
+            <div id="bnTimeBar" class="bn-stack-bar"></div>
+            <div id="bnTimeLegend" class="bn-legend"></div>
+          </div>
+          <div>
+            <div class="radar-label">当前单步耗时 Top 卡点（点击查看详情）</div>
+            <div id="bnTopStuck" class="bn-top-list"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel mb-md" id="localStackStripPanel">
+        <div class="panel-head">
+          <h2>本地开发栈、MCP 调试桥 & LiveKit Fork 边界</h2>
+          <span class="muted" id="ovStackMeta">探测中…</span>
+        </div>
+        <div id="ovLocalStack" class="stack-strip"></div>
+      </div>
+
+      <div class="overview-grid">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>活跃 Mumbo Agent / Swarm 树</h2>
+            <button class="link-btn" data-jump="agents" type="button">展开全部 →</button>
+          </div>
+          <div id="ovRunningAgents" class="stack"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>里程碑（M0–M5）& Tracking Epics</h2>
+            <button class="link-btn" data-jump="projects" type="button">展开详情 →</button>
+          </div>
+          <div id="ovMilestones" class="stack"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>9 大模块矩阵（点击筛选任务池）</h2>
+            <button class="link-btn" data-jump="projects" type="button">完整视图 →</button>
+          </div>
+          <div id="ovModules" class="mini-mod-grid"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>我方 Open PR 流水线（CI Gate & Auto-Merge）</h2>
+            <button class="link-btn" data-jump="projects" type="button">查看全部 →</button>
+          </div>
+          <div id="ovMyPrs" class="stack"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 2: Root Cause & Stack Health -->
+    <section id="tab-rca" class="tab-panel">
+      <div class="health-grid mb-md">
+        <div class="health-card">
+          <div class="kpi-label">本机 CPU 负载</div>
+          <div class="health-val" id="hcCpu">—</div>
+          <div class="kpi-sub" id="hcCpuSub">—</div>
+        </div>
+        <div class="health-card">
+          <div class="kpi-label">多工具链构建队列</div>
+          <div class="health-val" id="hcQueue">—</div>
+          <div class="kpi-sub" id="hcQueueSub">—</div>
+        </div>
+        <div class="health-card">
+          <div class="kpi-label">GitHub Actions 队列</div>
+          <div class="health-val" id="hcGh">—</div>
+          <div class="kpi-sub" id="hcGhSub">—</div>
+        </div>
+        <div class="health-card">
+          <div class="kpi-label">磁盘可用空间</div>
+          <div class="health-val" id="hcDisk">—</div>
+          <div class="kpi-sub" id="hcDiskSub">—</div>
+        </div>
+      </div>
+
+      <div class="panel mb-md">
+        <div class="panel-head">
+          <h2>本地开发栈（loopback）与 LiveKit Fork 状态</h2>
+          <span class="muted" id="stackDetailMeta"></span>
+        </div>
+        <div id="stackDetailTable" class="table-wrap"></div>
+      </div>
+
+      <div class="toolbar">
+        <div class="pills" id="rcaFilters">
+          <button class="pill active" data-filter="all" type="button">全部根因</button>
+          <button class="pill" data-filter="crit_high" type="button">严重·高优</button>
+          <button class="pill" data-filter="ci_gov" type="button">PR·CI·治理</button>
+          <button class="pill" data-filter="stall_clean" type="button">卡死与清理</button>
+          <button class="pill" data-filter="build" type="button">编译·测试</button>
+          <button class="pill" data-filter="swarm_ai" type="button">Swarm·AI</button>
+        </div>
+        <span class="muted" id="rcaSummaryMeta"></span>
+      </div>
+
+      <div id="rcaList" class="stack"></div>
+
+      <div class="panel mt-lg" id="liveQueuePanel">
+        <div class="panel-head">
+          <h2>实时并发队列明细（Go / Swift / Rust / Android / Web / GitHub Actions）</h2>
+          <span class="muted" id="queuePanelMeta"></span>
+        </div>
+        <div class="two-col">
+          <div>
+            <h3>本机多工具链活跃构建 / 治理进程</h3>
+            <div id="queueBuildTable" class="table-wrap"></div>
+          </div>
+          <div>
+            <h3>GitHub Actions 近期 / 活跃 Runs</h3>
+            <div id="queueGhTable" class="table-wrap"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: Agents & Worktrees -->
+    <section id="tab-agents" class="tab-panel">
+      <div class="toolbar">
+        <div class="pills" id="agentFilters">
+          <button class="pill active" data-filter="active" type="button">进行中</button>
+          <button class="pill" data-filter="running" type="button">仅执行中</button>
+          <button class="pill" data-filter="swarm" type="button">Swarm</button>
+          <button class="pill" data-filter="with_children" type="button">含子 Agent</button>
+          <button class="pill" data-filter="recent" type="button">近 24h</button>
+          <button class="pill" data-filter="all" type="button">全部</button>
+        </div>
+        <div class="row gap-sm wrap">
+          <select id="agentStageFilter" class="select" title="按当前卡点阶段筛选">
+            <option value="">全部卡点阶段</option>
+            <option value="ai_thinking">AI 思考/输出</option>
+            <option value="compile">编译/检查</option>
+            <option value="test">测试/校验</option>
+            <option value="pr_ci_merge">PR 合并/CI</option>
+            <option value="waiting">等待交接</option>
+          </select>
+          <label class="toggle" title="显示已结束(killed)的 Worker 和 Subagent">
+            <input type="checkbox" id="showKilledChildren" />
+            <span>显示已结束子实例</span>
+          </label>
+          <input id="agentSearch" class="input" type="search" placeholder="搜索会话、Worker、分支或 #issue…" />
+        </div>
+      </div>
+      <div id="agentsGrid" class="agents-tree"></div>
+
+      <div id="orphanWtPanel" class="panel mt-lg hidden">
+        <div class="panel-head">
+          <h2>待清理的已合入 / 已关单 Worktree（<code>../mumbo-wt/</code>）</h2>
+          <span class="chip chip-amber" id="orphanWtCount">0</span>
+        </div>
+        <div id="orphanWtList" class="table-wrap"></div>
+      </div>
+
+      <details id="allWtWrap" class="panel mt-lg hidden">
+        <summary class="panel-summary">全部本地 Git Worktree (<span id="allWtCount">0</span>)</summary>
+        <div id="allWtList" class="table-wrap mt-sm"></div>
+      </details>
+    </section>
+
+    <!-- Tab 4: Milestones, Modules & Tracking Epics -->
+    <section id="tab-projects" class="tab-panel">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>里程碑（M0–M5 · 融合 <code>docs/ROADMAP.md</code> 验收标准）</h2>
+          <span class="muted">点击卡片展开验收项与关联 Issue</span>
+        </div>
+        <div id="milestonesList" class="stack"></div>
+      </div>
+
+      <div class="panel mt-lg">
+        <div class="panel-head">
+          <h2>9 大模块架构矩阵（<code>area:*</code>）</h2>
+          <span class="muted">点击模块卡片跳转并筛选任务池</span>
+        </div>
+        <div id="modulesMatrix" class="mod-grid"></div>
+      </div>
+
+      <div class="panel mt-lg">
+        <div class="panel-head">
+          <h2>Tracking Epics / 拆解总览单（#18 / #48 / #78 …）</h2>
+          <span class="muted">同时解析复选框与 Markdown 表格子单</span>
+        </div>
+        <div id="epicsList" class="stack"></div>
+      </div>
+
+      <div class="two-col mt-lg">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>我方 Open PR（CI Gate & Auto-Merge）</h2>
+            <span id="myPrsSummary" class="muted"></span>
+          </div>
+          <div id="myPrsTable" class="table-wrap"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>我方已认领 Issue（含 STALLED 自检）</h2>
+            <span id="myIssuesSummary" class="muted"></span>
+          </div>
+          <div id="myIssuesTable" class="table-wrap"></div>
+        </div>
+      </div>
+
+      <div class="panel mt-lg">
+        <div class="panel-head">
+          <h2>近期已合入 PR</h2>
+          <div class="pills" id="mergedFilters">
+            <button class="pill active" data-filter="all" type="button">全部</button>
+            <button class="pill" data-filter="mine" type="button">仅我方</button>
+            <button class="pill" data-filter="others" type="button">仅他人</button>
+          </div>
+        </div>
+        <div id="mergedList" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <!-- Tab 5: Backlog & Dependency DAG -->
+    <section id="tab-remaining" class="tab-panel">
+      <div class="two-col">
+        <div class="panel">
+          <div class="panel-head"><h2>优先级分布（<code>prio:p0/p1/p2</code>）</h2></div>
+          <div id="chartPriority" class="bar-chart"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>模块分布（<code>area:*</code>）</h2></div>
+          <div id="chartArea" class="bar-chart"></div>
+        </div>
+      </div>
+
+      <div class="panel mt-lg">
+        <div class="toolbar">
+          <div class="pills" id="remBucketFilter">
+            <button class="pill active" data-filter="all" type="button">全部未认领</button>
+            <button class="pill" data-filter="claimable" type="button">可直接认领</button>
+            <button class="pill" data-filter="waiting_dep" type="button">等待前置依赖</button>
+            <button class="pill" data-filter="needs_spec" type="button">待补规范</button>
+            <button class="pill" data-filter="open_decision" type="button">待架构决策</button>
+            <button class="pill" data-filter="blocked" type="button">已阻塞</button>
+          </div>
+          <select id="remPrio" class="select">
+            <option value="">全部优先级</option>
+            <option value="prio:p0">P0</option>
+            <option value="prio:p1">P1</option>
+            <option value="prio:p2">P2</option>
+            <option value="__none__">无优先级</option>
+          </select>
+          <select id="remArea" class="select"><option value="">全部模块</option></select>
+          <select id="remType" class="select"><option value="">全部类型</option></select>
+          <select id="remMs" class="select"><option value="">全部里程碑</option></select>
+          <input id="remSearch" class="input" type="search" placeholder="搜索 Issue 标题、#号或依赖…" />
+        </div>
+        <div class="muted mb-sm" id="remCountInfo"></div>
+        <div id="remTable" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <!-- Tab 6: Others -->
+    <section id="tab-others" class="tab-panel">
+      <div class="toolbar">
+        <input id="othersSearch" class="input wide" type="search" placeholder="搜索他人认领 Issue、PR 标题、分支或贡献者…" />
+        <span class="muted" id="othersMeta"></span>
+      </div>
+      <div id="othersContainer" class="stack"></div>
+    </section>
+  </main>
+
+  <!-- Agent Detail Drawer -->
+  <div id="drawerBackdrop" class="backdrop hidden"></div>
+  <aside id="agentDrawer" class="drawer hidden" aria-label="Agent 详情">
+    <div class="drawer-head">
+      <div>
+        <h2 id="drawerTitle">会话详情</h2>
+        <div id="drawerMeta" class="muted"></div>
+      </div>
+      <button id="drawerClose" class="btn btn-ghost" type="button">关闭 ✕</button>
+    </div>
+    <div id="drawerBody" class="drawer-body"></div>
+  </aside>
+
+  <!-- Live Task Log Modal -->
+  <div id="logModalBackdrop" class="backdrop hidden"></div>
+  <div id="taskLogModal" class="modal hidden" role="dialog" aria-label="实时任务日志">
+    <div class="modal-head">
+      <div>
+        <h2 id="logModalTitle">实时任务日志</h2>
+        <div id="logModalMeta" class="muted mono"></div>
+      </div>
+      <div class="row gap-sm">
+        <button id="btnLogOpenDrawer" class="btn btn-secondary" type="button">打开所属 Worker</button>
+        <button id="btnLogRefresh" class="btn btn-primary" type="button">刷新日志</button>
+        <button id="logModalClose" class="btn btn-ghost" type="button">✕</button>
+      </div>
+    </div>
+    <div id="logModalFlags" class="row gap-sm wrap hidden log-flags-bar"></div>
+    <div id="logModalBody" class="log-pre">加载中…</div>
+  </div>
+
+  <!-- Report Modal -->
+  <div id="modalBackdrop" class="backdrop hidden"></div>
+  <div id="reportModal" class="modal hidden" role="dialog" aria-label="进度简报">
+    <div class="modal-head">
+      <h2>Markdown 开发进度简报</h2>
+      <div class="row gap-sm">
+        <button id="btnCopyReport" class="btn btn-secondary" type="button">复制 Markdown</button>
+        <button id="btnDownloadReport" class="btn btn-primary" type="button">下载 .md</button>
+        <button id="modalClose" class="btn btn-ghost" type="button">✕</button>
+      </div>
+    </div>
+    <pre id="reportContent" class="report-pre">生成中…</pre>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
