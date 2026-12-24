@@ -9,14 +9,393 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use mumbo_core::mcp::VoiceConnectionState;
+use mumbo_core::vad::VadConfig;
 use mumbo_core::{
     build_channel_tree, flatten_channel_tree, Channel, ChannelNode, CreateChannelRequest,
     FlatChannelEntry, JoinTokenRequest, PresenceParticipant, ServerInfo,
 };
+use mumbo_voice::AudioDeviceList;
 
 pub use crate::api::ChannelCapabilities;
 use crate::api::{ApiError, DecodedSseEvent, HttpTransport, MumboApiClient};
 use crate::voice::{ParticipantState, TransmitMode, VoiceError, VoiceTransport};
+
+/// Maximum number of recent server connections retained in the welcome view.
+pub const MAX_RECENT_BOOKMARKS: usize = 10;
+/// Minimum separation between VAD silence (lower) and speech (upper) thresholds.
+pub const MIN_VAD_THRESHOLD_GAP: f32 = 0.05;
+/// Magnetic snap radius around 100% (`1.0`) for per-user audio volume sliders.
+pub const USER_VOLUME_SNAP_RADIUS: f64 = 0.025;
+/// Upper bound (300%) for per-user local volume boost.
+pub const USER_VOLUME_MAX: f64 = 3.0;
+/// Maximum hold duration in milliseconds shown in the NeoMumble VAD slider.
+pub const MAX_VAD_HOLD_MS: f64 = 300.0;
+/// Default Linux Push-to-Talk shortcut (OS-level modifier adapted from macOS Cmd).
+pub const DEFAULT_PTT_SHORTCUT: &str = "Ctrl+Space";
+
+/// Appearance override matching the NeoMumble Preferences General screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppearanceMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl AppearanceMode {
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::System => "System Default",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    pub const fn from_index(index: u32) -> Self {
+        match index {
+            1 => Self::Light,
+            2 => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    pub const fn to_index(self) -> u32 {
+        match self {
+            Self::System => 0,
+            Self::Light => 1,
+            Self::Dark => 2,
+        }
+    }
+}
+
+/// Detection strategy displayed in the NeoMumble Input / VAD settings view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VadDetectionMode {
+    #[default]
+    Amplitude,
+    SignalToNoise,
+}
+
+impl VadDetectionMode {
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::Amplitude => "Amplitude",
+            Self::SignalToNoise => "Signal to Noise",
+        }
+    }
+
+    pub const fn from_index(index: u32) -> Self {
+        match index {
+            1 => Self::SignalToNoise,
+            _ => Self::Amplitude,
+        }
+    }
+
+    pub const fn to_index(self) -> u32 {
+        match self {
+            Self::Amplitude => 0,
+            Self::SignalToNoise => 1,
+        }
+    }
+}
+
+/// Persisted local audio/VAD/PTT preferences for the Linux client.
+///
+/// Cold-start invariant: constructing [`AudioSettings::default`] never opens
+/// any microphone or playback device.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioSettings {
+    pub selected_input_id: Option<String>,
+    pub selected_output_id: Option<String>,
+    pub input_gain: f64,
+    pub vad_detection_mode: VadDetectionMode,
+    pub vad_config: VadConfig,
+    pub ptt_shortcut: String,
+    pub appearance: AppearanceMode,
+    pub close_to_tray: bool,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            selected_input_id: None,
+            selected_output_id: None,
+            input_gain: 1.0,
+            vad_detection_mode: VadDetectionMode::Amplitude,
+            // Aligned with docs/ui-reference/neomumble/screenshots/macos-preferences-input-dark.png
+            vad_config: VadConfig::new(0.30, 0.60, 100.0, VadConfig::DEFAULT_MIN_ATTACK_FRAMES),
+            ptt_shortcut: DEFAULT_PTT_SHORTCUT.to_string(),
+            appearance: AppearanceMode::System,
+            close_to_tray: true,
+        }
+    }
+}
+
+impl AudioSettings {
+    /// Clamps and stores lower (silence) threshold while preserving at least
+    /// [`MIN_VAD_THRESHOLD_GAP`] below upper (speech) threshold.
+    pub fn set_vad_lower_threshold(&mut self, value: f32) {
+        let upper = self.vad_config.upper_threshold;
+        let max_lower = (upper - MIN_VAD_THRESHOLD_GAP).max(0.0);
+        let lower = sanitize_unit(value).min(max_lower);
+        self.vad_config = VadConfig::new(
+            lower,
+            upper,
+            self.vad_config.hold_duration_ms,
+            self.vad_config.min_attack_frames,
+        );
+    }
+
+    /// Clamps and stores upper (speech) threshold while preserving at least
+    /// [`MIN_VAD_THRESHOLD_GAP`] above lower (silence) threshold.
+    pub fn set_vad_upper_threshold(&mut self, value: f32) {
+        let lower = self.vad_config.lower_threshold;
+        let min_upper = (lower + MIN_VAD_THRESHOLD_GAP).min(1.0);
+        let upper = sanitize_unit(value).max(min_upper);
+        self.vad_config = VadConfig::new(
+            lower,
+            upper,
+            self.vad_config.hold_duration_ms,
+            self.vad_config.min_attack_frames,
+        );
+    }
+
+    /// Clamps hold duration to `[0.0, MAX_VAD_HOLD_MS]`.
+    pub fn set_vad_hold_ms(&mut self, hold_ms: f64) {
+        let clamped = if hold_ms.is_finite() {
+            hold_ms.clamp(0.0, MAX_VAD_HOLD_MS)
+        } else {
+            0.0
+        };
+        self.vad_config = VadConfig::new(
+            self.vad_config.lower_threshold,
+            self.vad_config.upper_threshold,
+            clamped,
+            self.vad_config.min_attack_frames,
+        );
+    }
+
+    /// Clamps microphone input gain to `[0.0, 2.0]`.
+    pub fn set_input_gain(&mut self, gain: f64) {
+        self.input_gain = if gain.is_finite() {
+            gain.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+    }
+}
+
+fn sanitize_unit(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Per-user local audio preference keyed by stable participant `identity`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UserAudioSetting {
+    pub volume: f64,
+    pub muted: bool,
+}
+
+impl Default for UserAudioSetting {
+    fn default() -> Self {
+        Self {
+            volume: 1.0,
+            muted: false,
+        }
+    }
+}
+
+impl UserAudioSetting {
+    pub fn is_default(&self) -> bool {
+        (self.volume - 1.0).abs() <= f64::EPSILON && !self.muted
+    }
+}
+
+/// Clamps a user volume multiplier into `[0.0, 3.0]` and magnetically snaps
+/// values within `±0.025` of `1.0` back to `1.0` (matching NeoMumble
+/// `design-tokens.md` §5).
+pub fn snap_user_volume(raw: f64) -> f64 {
+    if !raw.is_finite() {
+        return 1.0;
+    }
+    let clamped = raw.clamp(0.0, USER_VOLUME_MAX);
+    if (clamped - 1.0).abs() <= USER_VOLUME_SNAP_RADIUS {
+        1.0
+    } else {
+        clamped
+    }
+}
+
+/// Formats a volume multiplier (e.g. `1.2`) as a compact percentage pill (`"120%"`).
+pub fn format_volume_percent(volume: f64) -> String {
+    format!("{}%", (snap_user_volume(volume) * 100.0).round() as u32)
+}
+
+/// Maps round-trip latency (ms) to a NeoMumble semantic CSS class.
+///
+/// Thresholds match `docs/ui-reference/neomumble/design-tokens.md` §3.2:
+/// green `<= 125ms`, yellow `126..=250ms`, red `> 250ms`.
+pub fn ping_quality_class(latency_ms: u64) -> &'static str {
+    if latency_ms <= 125 {
+        "ping-good"
+    } else if latency_ms <= 250 {
+        "ping-medium"
+    } else {
+        "ping-bad"
+    }
+}
+
+/// Formats a channel/server occupancy badge and reports whether it is at capacity.
+pub fn format_user_count(current: usize, max_users: i32) -> (String, bool) {
+    if max_users > 0 {
+        let is_full = current >= max_users as usize;
+        (format!("{current}/{max_users}"), is_full)
+    } else {
+        (current.to_string(), false)
+    }
+}
+
+/// Channel or system chat message rendered in the workspace messages pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelMessage {
+    pub id: u64,
+    pub channel_id: String,
+    pub sender_identity: String,
+    pub sender_display_name: String,
+    pub body: String,
+    pub timestamp_label: String,
+    pub is_local: bool,
+    pub is_system: bool,
+    pub is_direct: bool,
+    pub direct_peer: Option<String>,
+}
+
+/// Determines whether `current` should display a sender header above its bubble
+/// (groups consecutive same-sender non-system messages in the same minute).
+pub fn should_show_message_header(
+    previous: Option<&ChannelMessage>,
+    current: &ChannelMessage,
+) -> bool {
+    if current.is_system {
+        return false;
+    }
+    let Some(prev) = previous else {
+        return true;
+    };
+    prev.is_system
+        || prev.sender_identity != current.sender_identity
+        || prev.is_local != current.is_local
+        || prev.is_direct != current.is_direct
+        || prev.direct_peer != current.direct_peer
+        || prev.timestamp_label != current.timestamp_label
+}
+
+/// 5-state system tray status matching `MUStatusBarController` in
+/// `docs/ui-reference/neomumble/design-tokens.md` §3.2 & `screens-catalog.md` §11.
+///
+/// Precedence: `Deafened > Muted > Speaking > Idle > Disconnected`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayVoiceStatus {
+    Deafened,
+    Muted,
+    Speaking,
+    Idle,
+    Disconnected,
+}
+
+impl TrayVoiceStatus {
+    /// Freedesktop symbolic icon name corresponding to the 5 NeoMumble states.
+    pub const fn icon_name(self) -> &'static str {
+        match self {
+            Self::Deafened => "audio-volume-muted-symbolic",
+            Self::Muted => "microphone-disabled-symbolic",
+            Self::Speaking => "audio-input-microphone-symbolic",
+            Self::Idle => "audio-headphones-symbolic",
+            Self::Disconnected => "network-offline-symbolic",
+        }
+    }
+
+    pub const fn status_label(self) -> &'static str {
+        match self {
+            Self::Deafened => "Deafened",
+            Self::Muted => "Muted",
+            Self::Speaking => "Speaking",
+            Self::Idle => "Connected",
+            Self::Disconnected => "Disconnected",
+        }
+    }
+
+    pub const fn css_class(self) -> &'static str {
+        match self {
+            Self::Deafened => "tray-deafened",
+            Self::Muted => "tray-muted",
+            Self::Speaking => "tray-speaking",
+            Self::Idle => "tray-idle",
+            Self::Disconnected => "tray-disconnected",
+        }
+    }
+}
+
+/// Computes the 5-state tray icon status from the current session snapshot.
+pub fn derive_tray_status(snapshot: &SessionSnapshot) -> TrayVoiceStatus {
+    if !snapshot.is_connected {
+        return TrayVoiceStatus::Disconnected;
+    }
+    if snapshot.is_deafened {
+        return TrayVoiceStatus::Deafened;
+    }
+    if snapshot.is_muted {
+        return TrayVoiceStatus::Muted;
+    }
+    if snapshot.is_transmitting
+        || snapshot
+            .local_participants
+            .iter()
+            .any(|p| p.is_local && p.is_speaking)
+    {
+        return TrayVoiceStatus::Speaking;
+    }
+    TrayVoiceStatus::Idle
+}
+
+/// Derived state for the StatusNotifierItem tray tooltip and context menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayMenuState {
+    pub status: TrayVoiceStatus,
+    pub show_window_label: &'static str,
+    pub show_audio_controls: bool,
+    pub is_muted: bool,
+    pub is_deafened: bool,
+    pub can_disconnect: bool,
+    pub tooltip: String,
+}
+
+/// Builds the tray menu/tooltip state from `snapshot` and current window visibility.
+pub fn derive_tray_menu_state(snapshot: &SessionSnapshot, window_visible: bool) -> TrayMenuState {
+    let status = derive_tray_status(snapshot);
+    let tooltip = if let Some(info) = &snapshot.server_info {
+        format!("Mumbo — {} ({})", info.name, status.status_label())
+    } else {
+        format!("Mumbo — {}", status.status_label())
+    };
+    TrayMenuState {
+        status,
+        show_window_label: if window_visible {
+            "Hide Mumbo"
+        } else {
+            "Show Mumbo"
+        },
+        show_audio_controls: snapshot.is_connected,
+        is_muted: snapshot.is_muted,
+        is_deafened: snapshot.is_deafened,
+        can_disconnect: snapshot.is_connected,
+        tooltip,
+    }
+}
 
 /// User-facing badge descriptor derived from optional channel capabilities.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,13 +518,17 @@ impl From<VoiceError> for SessionError {
 }
 
 /// Snapshot of state consumed by GTK4 views and tests.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SessionSnapshot {
     pub is_connected: bool,
     pub server_info: Option<ServerInfo>,
     pub latency_ms: Option<u64>,
+    pub bookmarks: Vec<ServerBookmark>,
+    pub recent_bookmarks: Vec<ServerBookmark>,
+    pub last_ping_ms: HashMap<String, u64>,
     pub flat_channels: Vec<FlatChannelEntry>,
     pub channel_capabilities: HashMap<String, ChannelCapabilities>,
+    pub search_query: String,
     pub selected_channel_id: Option<String>,
     pub active_channel_id: Option<String>,
     pub voice_state: VoiceConnectionState,
@@ -153,6 +536,9 @@ pub struct SessionSnapshot {
     pub is_deafened: bool,
     pub is_transmitting: bool,
     pub transmit_mode: TransmitMode,
+    pub audio_settings: AudioSettings,
+    pub user_audio_settings: HashMap<String, UserAudioSetting>,
+    pub messages: Vec<ChannelMessage>,
     pub presence: Vec<PresenceParticipant>,
     pub local_participants: Vec<ParticipantState>,
 }
@@ -166,6 +552,31 @@ impl SessionSnapshot {
             .map(channel_badges)
             .unwrap_or_default()
     }
+
+    /// Returns per-user local audio settings for `identity`, defaulting to `100%` unmuted.
+    pub fn user_audio_setting(&self, identity: &str) -> UserAudioSetting {
+        self.user_audio_settings
+            .get(identity)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Counts deduplicated active participants currently in `channel_id`
+    /// combining control-plane SSE presence and local voice state.
+    pub fn channel_participant_count(&self, channel_id: &str) -> usize {
+        let mut seen: HashSet<&str> = HashSet::new();
+        for p in &self.presence {
+            if p.channel_id == channel_id {
+                seen.insert(p.identity.as_str());
+            }
+        }
+        if self.active_channel_id.as_deref() == Some(channel_id) {
+            for p in &self.local_participants {
+                seen.insert(p.identity.as_str());
+            }
+        }
+        seen.len()
+    }
 }
 
 /// Session state manager shared by headless tests and the GTK4 UI.
@@ -174,6 +585,8 @@ pub struct MumboSessionState {
     http_transport: Option<Arc<dyn HttpTransport>>,
     api_client: Option<MumboApiClient>,
     bookmarks: Vec<ServerBookmark>,
+    recent_bookmarks: Vec<ServerBookmark>,
+    last_ping_ms: HashMap<String, u64>,
     active_bookmark: Option<ServerBookmark>,
     server_info: Option<ServerInfo>,
     channels: Vec<Channel>,
@@ -186,6 +599,10 @@ pub struct MumboSessionState {
     latency_ms: Option<u64>,
     is_connected: bool,
     transmit_mode: TransmitMode,
+    audio_settings: AudioSettings,
+    user_audio_settings: HashMap<String, UserAudioSetting>,
+    messages_by_channel: HashMap<String, Vec<ChannelMessage>>,
+    next_message_id: u64,
     latest_toast: Option<ToastMessage>,
     connection_epoch: u64,
 }
@@ -206,6 +623,8 @@ impl MumboSessionState {
             http_transport,
             api_client: None,
             bookmarks: vec![ServerBookmark::default_local()],
+            recent_bookmarks: Vec::new(),
+            last_ping_ms: HashMap::new(),
             active_bookmark: None,
             server_info: None,
             channels: Vec::new(),
@@ -218,6 +637,10 @@ impl MumboSessionState {
             latency_ms: None,
             is_connected: false,
             transmit_mode: TransmitMode::VoiceActivity,
+            audio_settings: AudioSettings::default(),
+            user_audio_settings: HashMap::new(),
+            messages_by_channel: HashMap::new(),
+            next_message_id: 1,
             latest_toast: None,
             connection_epoch: 0,
         }
@@ -346,6 +769,166 @@ impl MumboSessionState {
         self.transmit_mode = mode;
     }
 
+    pub fn audio_settings(&self) -> &AudioSettings {
+        &self.audio_settings
+    }
+
+    pub fn audio_settings_mut(&mut self) -> &mut AudioSettings {
+        &mut self.audio_settings
+    }
+
+    /// Enumerates audio devices lazily from the active voice transport.
+    pub fn list_audio_devices(&self) -> AudioDeviceList {
+        self.voice.list_audio_devices()
+    }
+
+    /// Selects the preferred audio input device without opening the microphone
+    /// when disconnected.
+    pub fn set_input_device(&mut self, device_id: Option<String>) -> Result<(), SessionError> {
+        let normalized = device_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.voice.set_input_device(normalized.as_deref())?;
+        self.audio_settings.selected_input_id = normalized;
+        Ok(())
+    }
+
+    /// Selects the preferred audio output device.
+    pub fn set_output_device(&mut self, device_id: Option<String>) -> Result<(), SessionError> {
+        let normalized = device_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.voice.set_output_device(normalized.as_deref())?;
+        self.audio_settings.selected_output_id = normalized;
+        Ok(())
+    }
+
+    pub fn user_audio_setting(&self, identity: &str) -> UserAudioSetting {
+        self.user_audio_settings
+            .get(identity)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Updates a participant's local volume with magnetic snapping around `100%`.
+    pub fn set_user_volume(&mut self, identity: &str, raw_volume: f64) -> f64 {
+        let snapped = snap_user_volume(raw_volume);
+        let entry = self
+            .user_audio_settings
+            .entry(identity.to_string())
+            .or_default();
+        entry.volume = snapped;
+        if entry.is_default() {
+            self.user_audio_settings.remove(identity);
+        }
+        snapped
+    }
+
+    /// Updates a participant's local mute override keyed by stable `identity`.
+    pub fn set_user_muted(&mut self, identity: &str, muted: bool) {
+        let entry = self
+            .user_audio_settings
+            .entry(identity.to_string())
+            .or_default();
+        entry.muted = muted;
+        if entry.is_default() {
+            self.user_audio_settings.remove(identity);
+        }
+    }
+
+    /// Restores a participant's local volume (`100%`) and mute (`false`) to defaults.
+    pub fn reset_user_audio_setting(&mut self, identity: &str) {
+        self.user_audio_settings.remove(identity);
+    }
+
+    pub fn recent_bookmarks(&self) -> &[ServerBookmark] {
+        &self.recent_bookmarks
+    }
+
+    /// Appends a deduplicated system notice to `channel_id` (consecutive
+    /// identical notices are collapsed per `screens-catalog.md` §5).
+    pub fn append_system_message(&mut self, channel_id: &str, body: impl Into<String>) {
+        let text = body.into();
+        let trimmed = text.trim();
+        if trimmed.is_empty() || channel_id.is_empty() {
+            return;
+        }
+        let messages = self
+            .messages_by_channel
+            .entry(channel_id.to_string())
+            .or_default();
+        if messages
+            .last()
+            .is_some_and(|m| m.is_system && m.body == trimmed)
+        {
+            return;
+        }
+        let id = self.next_message_id;
+        self.next_message_id = self.next_message_id.wrapping_add(1);
+        messages.push(ChannelMessage {
+            id,
+            channel_id: channel_id.to_string(),
+            sender_identity: "system".to_string(),
+            sender_display_name: "System".to_string(),
+            body: trimmed.to_string(),
+            timestamp_label: current_clock_label(),
+            is_local: false,
+            is_system: true,
+            is_direct: false,
+            direct_peer: None,
+        });
+    }
+
+    /// Sends an optimistic local message into `channel_id`'s workspace stream.
+    pub fn send_local_message(
+        &mut self,
+        channel_id: &str,
+        body: impl Into<String>,
+    ) -> Option<ChannelMessage> {
+        let text = body.into();
+        let trimmed = text.trim();
+        if trimmed.is_empty() || channel_id.is_empty() {
+            return None;
+        }
+        let (identity, display_name) = match &self.active_bookmark {
+            Some(b) => (
+                b.identity.clone(),
+                if b.display_name.trim().is_empty() {
+                    b.identity.clone()
+                } else {
+                    b.display_name.clone()
+                },
+            ),
+            None => ("local".to_string(), "You".to_string()),
+        };
+        let id = self.next_message_id;
+        self.next_message_id = self.next_message_id.wrapping_add(1);
+        let msg = ChannelMessage {
+            id,
+            channel_id: channel_id.to_string(),
+            sender_identity: identity,
+            sender_display_name: display_name,
+            body: trimmed.to_string(),
+            timestamp_label: current_clock_label(),
+            is_local: true,
+            is_system: false,
+            is_direct: false,
+            direct_peer: None,
+        };
+        self.messages_by_channel
+            .entry(channel_id.to_string())
+            .or_default()
+            .push(msg.clone());
+        Some(msg)
+    }
+
+    pub fn messages_for_channel(&self, channel_id: &str) -> &[ChannelMessage] {
+        self.messages_by_channel
+            .get(channel_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     pub fn add_or_update_bookmark(&mut self, bookmark: ServerBookmark) {
         if let Some(existing) = self.bookmarks.iter_mut().find(|b| b.id == bookmark.id) {
             *existing = bookmark;
@@ -391,14 +974,19 @@ impl MumboSessionState {
 
         self.voice.disconnect()?;
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
+        self.record_recent_bookmark(bookmark.clone());
+        self.last_ping_ms
+            .insert(bookmark.base_url.clone(), elapsed_ms);
         self.api_client = Some(client);
         self.active_bookmark = Some(bookmark);
         self.server_info = Some(info);
         self.presence = presence;
         self.latency_ms = Some(elapsed_ms);
         self.is_connected = true;
+        self.messages_by_channel.clear();
         self.apply_channels(channels);
-        self.selected_channel_id = Some(root_id);
+        self.selected_channel_id = Some(root_id.clone());
+        self.append_system_message(&root_id, format!("Connected to {server_name}"));
         self.push_toast(
             "Connected",
             format!("Connected to {server_name} ({elapsed_ms} ms)."),
@@ -455,9 +1043,32 @@ impl MumboSessionState {
                 self.rebuild_filtered_tree();
                 true
             }
-            DecodedSseEvent::PresenceUpdated { participants, .. } => {
+            DecodedSseEvent::PresenceUpdated {
+                channel_id,
+                identity,
+                action,
+                participants,
+                ..
+            } => {
                 // `server/internal/presence/tracker.go` emits the full global
                 // presence list on every change, so replacing avoids stale ghosts.
+                if let (Some(ch), Some(id), Some(act)) = (
+                    channel_id.as_deref(),
+                    identity.as_deref(),
+                    action.as_deref(),
+                ) {
+                    let display = participants
+                        .iter()
+                        .find(|p| p.identity == id)
+                        .or_else(|| self.presence.iter().find(|p| p.identity == id))
+                        .map(|p| p.display_name.clone())
+                        .unwrap_or_else(|| id.to_string());
+                    match act {
+                        "join" => self.append_system_message(ch, format!("{display} joined")),
+                        "leave" => self.append_system_message(ch, format!("{display} left")),
+                        _ => {}
+                    }
+                }
                 self.presence = participants.clone();
                 true
             }
@@ -532,6 +1143,7 @@ impl MumboSessionState {
         self.is_connected = false;
         self.selected_channel_id = None;
         self.channel_capabilities.clear();
+        self.messages_by_channel.clear();
         self.apply_channels(Vec::new());
         self.push_toast(
             "Disconnected",
@@ -617,6 +1229,7 @@ impl MumboSessionState {
         let room_name = token.room_name.clone();
         self.voice.connect(&token)?;
         self.selected_channel_id = Some(channel_id.to_string());
+        self.append_system_message(channel_id, format!("Joined voice ({room_name})"));
         self.push_toast(
             "Joined channel",
             format!("Joined {room_name}."),
@@ -626,6 +1239,9 @@ impl MumboSessionState {
     }
 
     pub fn leave_channel(&mut self) -> Result<(), SessionError> {
+        if let Some(ch) = self.voice.active_channel_id().map(str::to_string) {
+            self.append_system_message(&ch, "Left voice");
+        }
         self.voice.disconnect()?;
         Ok(())
     }
@@ -649,12 +1265,21 @@ impl MumboSessionState {
 
     /// Returns a cloned snapshot suitable for passing across threads to GTK4.
     pub fn snapshot(&self) -> SessionSnapshot {
+        let messages = self
+            .selected_channel_id
+            .as_deref()
+            .map(|id| self.messages_for_channel(id).to_vec())
+            .unwrap_or_default();
         SessionSnapshot {
             is_connected: self.is_connected,
             server_info: self.server_info.clone(),
             latency_ms: self.latency_ms,
+            bookmarks: self.bookmarks.clone(),
+            recent_bookmarks: self.recent_bookmarks.clone(),
+            last_ping_ms: self.last_ping_ms.clone(),
             flat_channels: self.flat_channels.clone(),
             channel_capabilities: self.channel_capabilities.clone(),
+            search_query: self.search_query.clone(),
             selected_channel_id: self.selected_channel_id.clone(),
             active_channel_id: self.voice.active_channel_id().map(str::to_string),
             voice_state: self.voice.connection_state().clone(),
@@ -662,9 +1287,19 @@ impl MumboSessionState {
             is_deafened: self.voice.is_deafened(),
             is_transmitting: self.voice.is_transmitting(),
             transmit_mode: self.transmit_mode,
+            audio_settings: self.audio_settings.clone(),
+            user_audio_settings: self.user_audio_settings.clone(),
+            messages,
             presence: self.presence.clone(),
             local_participants: self.voice.participants().to_vec(),
         }
+    }
+
+    fn record_recent_bookmark(&mut self, bookmark: ServerBookmark) {
+        self.recent_bookmarks
+            .retain(|b| b.base_url != bookmark.base_url || b.identity != bookmark.identity);
+        self.recent_bookmarks.insert(0, bookmark);
+        self.recent_bookmarks.truncate(MAX_RECENT_BOOKMARKS);
     }
 
     fn build_client(&self, base_url: &str) -> Result<MumboApiClient, ApiError> {
@@ -706,6 +1341,15 @@ impl MumboSessionState {
             severity,
         });
     }
+}
+
+fn current_clock_label() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mins_in_day = (secs / 60) % (24 * 60);
+    format!("{:02}:{:02}", mins_in_day / 60, mins_in_day % 60)
 }
 
 /// Filters channels by case-insensitive substring match against `name` or
@@ -1136,5 +1780,153 @@ mod tests {
         assert!(session.presence().is_empty());
         assert_eq!(session.flat_channels().len(), 1);
         session.sync_voice_state();
+    }
+
+    #[test]
+    fn user_volume_snaps_near_unity_and_persists_per_identity() {
+        assert_eq!(snap_user_volume(-0.5), 0.0);
+        assert_eq!(snap_user_volume(0.98), 1.0);
+        assert_eq!(snap_user_volume(1.024), 1.0);
+        assert_eq!(snap_user_volume(1.03), 1.03);
+        assert_eq!(snap_user_volume(5.0), 3.0);
+        assert_eq!(snap_user_volume(f64::NAN), 1.0);
+        assert_eq!(format_volume_percent(1.2), "120%");
+        assert_eq!(format_volume_percent(1.01), "100%");
+
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        assert_eq!(
+            session.user_audio_setting("alice"),
+            UserAudioSetting::default()
+        );
+        assert_eq!(session.set_user_volume("alice", 1.5), 1.5);
+        session.set_user_muted("alice", true);
+        assert_eq!(
+            session.user_audio_setting("alice"),
+            UserAudioSetting {
+                volume: 1.5,
+                muted: true
+            }
+        );
+        session.reset_user_audio_setting("alice");
+        assert_eq!(
+            session.user_audio_setting("alice"),
+            UserAudioSetting::default()
+        );
+    }
+
+    #[test]
+    fn vad_settings_enforce_minimum_gap_and_cold_start_keeps_devices_idle() {
+        let mut settings = AudioSettings::default();
+        assert_eq!(settings.vad_config.lower_threshold, 0.30);
+        assert_eq!(settings.vad_config.upper_threshold, 0.60);
+        assert_eq!(settings.vad_config.hold_duration_ms, 100.0);
+        assert!(settings.selected_input_id.is_none());
+        assert!(settings.selected_output_id.is_none());
+        assert!(settings.close_to_tray);
+
+        settings.set_vad_lower_threshold(0.80);
+        assert!((settings.vad_config.lower_threshold - 0.55).abs() < 1e-4);
+
+        settings.set_vad_upper_threshold(0.10);
+        assert!((settings.vad_config.upper_threshold - 0.60).abs() < 1e-4);
+
+        settings.set_vad_hold_ms(999.0);
+        assert_eq!(settings.vad_config.hold_duration_ms, MAX_VAD_HOLD_MS);
+        settings.set_vad_hold_ms(-5.0);
+        assert_eq!(settings.vad_config.hold_duration_ms, 0.0);
+
+        settings.set_input_gain(3.0);
+        assert_eq!(settings.input_gain, 2.0);
+        settings.set_input_gain(f64::NAN);
+        assert_eq!(settings.input_gain, 1.0);
+    }
+
+    #[test]
+    fn messages_group_consecutive_senders_and_deduplicate_system_notices() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        session.append_system_message("root", "Connected");
+        session.append_system_message("root", "Connected");
+        assert_eq!(session.messages_for_channel("root").len(), 1);
+
+        let m1 = session.send_local_message("root", "Hello").expect("m1");
+        let m2 = session.send_local_message("root", "World").expect("m2");
+        assert!(session.send_local_message("root", "   ").is_none());
+        assert!(should_show_message_header(None, &m1));
+        assert!(!should_show_message_header(Some(&m1), &m2));
+
+        let sys = &session.messages_for_channel("root")[0];
+        assert!(!should_show_message_header(None, sys));
+        assert!(should_show_message_header(Some(sys), &m1));
+    }
+
+    #[test]
+    fn tray_status_precedence_and_ping_badges() {
+        assert_eq!(ping_quality_class(40), "ping-good");
+        assert_eq!(ping_quality_class(125), "ping-good");
+        assert_eq!(ping_quality_class(180), "ping-medium");
+        assert_eq!(ping_quality_class(251), "ping-bad");
+        assert_eq!(format_user_count(2, 0), ("2".to_string(), false));
+        assert_eq!(format_user_count(8, 8), ("8/8".to_string(), true));
+
+        let session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let mut snap = session.snapshot();
+        assert_eq!(derive_tray_status(&snap), TrayVoiceStatus::Disconnected);
+        let menu_hidden = derive_tray_menu_state(&snap, false);
+        assert_eq!(menu_hidden.show_window_label, "Show Mumbo");
+        assert!(!menu_hidden.show_audio_controls);
+
+        snap.is_connected = true;
+        assert_eq!(derive_tray_status(&snap), TrayVoiceStatus::Idle);
+
+        snap.is_transmitting = true;
+        assert_eq!(derive_tray_status(&snap), TrayVoiceStatus::Speaking);
+
+        snap.is_muted = true;
+        assert_eq!(derive_tray_status(&snap), TrayVoiceStatus::Muted);
+
+        snap.is_deafened = true;
+        assert_eq!(derive_tray_status(&snap), TrayVoiceStatus::Deafened);
+        let menu_shown = derive_tray_menu_state(&snap, true);
+        assert_eq!(menu_shown.show_window_label, "Hide Mumbo");
+        assert!(menu_shown.show_audio_controls);
+    }
+
+    #[test]
+    fn channel_participant_count_deduplicates_local_and_presence() {
+        let session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let mut snap = session.snapshot();
+        snap.active_channel_id = Some("lobby".to_string());
+        snap.presence = vec![
+            PresenceParticipant {
+                identity: "alice".to_string(),
+                display_name: "Alice".to_string(),
+                channel_id: "lobby".to_string(),
+                room_name: "mumbo-lobby".to_string(),
+                is_muted: false,
+                server_muted: false,
+                server_deafened: false,
+                joined_at: "2026-12-25T00:00:00Z".to_string(),
+            },
+            PresenceParticipant {
+                identity: "bob".to_string(),
+                display_name: "Bob".to_string(),
+                channel_id: "lobby".to_string(),
+                room_name: "mumbo-lobby".to_string(),
+                is_muted: false,
+                server_muted: false,
+                server_deafened: false,
+                joined_at: "2026-12-25T00:00:00Z".to_string(),
+            },
+        ];
+        snap.local_participants = vec![ParticipantState {
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            is_speaking: true,
+            is_muted: false,
+            is_deafened: false,
+            is_local: true,
+        }];
+        assert_eq!(snap.channel_participant_count("lobby"), 2);
+        assert_eq!(snap.channel_participant_count("other"), 0);
     }
 }
