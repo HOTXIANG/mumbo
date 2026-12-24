@@ -137,6 +137,13 @@ export class MumboAPIError extends Error {
   }
 }
 
+/**
+ * Builds a deterministic hierarchical channel tree sorted by `(position, lower(name), id)`.
+ * Channels whose `parent_id` is null or missing from `channels` become top-level roots.
+ * Cyclic parent graphs (including self-parenting) are not dropped: after building normal
+ * roots, remaining unplaced cycle members are deterministically promoted as fallback roots
+ * in `(position, lower(name), id)` order without duplicating channel IDs.
+ */
 export function buildChannelTree(channels: Channel[]): ChannelNode[] {
   const byParent = new Map<string | null, Channel[]>();
   const knownIds = new Set(channels.map((ch) => ch.id));
@@ -163,25 +170,38 @@ export function buildChannelTree(channels: Channel[]): ChannelNode[] {
     return 0;
   };
 
-  const visiting = new Set<string>();
+  const placed = new Set<string>();
+  const buildSubtree = (channel: Channel): ChannelNode | null => {
+    if (placed.has(channel.id)) {
+      return null;
+    }
+    placed.add(channel.id);
+    return {
+      channel,
+      children: build(channel.id),
+    };
+  };
   const build = (parentId: string | null): ChannelNode[] => {
     const children = (byParent.get(parentId) ?? []).slice().sort(compare);
     const nodes: ChannelNode[] = [];
     for (const channel of children) {
-      if (visiting.has(channel.id)) {
-        continue;
+      const node = buildSubtree(channel);
+      if (node !== null) {
+        nodes.push(node);
       }
-      visiting.add(channel.id);
-      nodes.push({
-        channel,
-        children: build(channel.id),
-      });
-      visiting.delete(channel.id);
     }
     return nodes;
   };
 
-  return build(null);
+  const roots = build(null);
+  const remaining = channels.filter((ch) => !placed.has(ch.id)).sort(compare);
+  for (const channel of remaining) {
+    const node = buildSubtree(channel);
+    if (node !== null) {
+      roots.push(node);
+    }
+  }
+  return roots;
 }
 
 export function filterChannelTree(

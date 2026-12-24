@@ -184,6 +184,43 @@ final class MumboCoreTests: XCTestCase {
         XCTAssertEqual(flat.map(\.depth), [0, 1, 1, 2, 0])
     }
 
+    func testBuildChannelTreeTieBreakingAndCyclePromotion() {
+        let siblings = [
+            MumboChannel(id: "root", parentID: nil, name: "Root", position: 0, roomName: "mumbo-root", createdAt: "2026-01-01T00:00:00Z"),
+            MumboChannel(id: "z", parentID: "root", name: "Zulu", position: 1, roomName: "mumbo-z", createdAt: "2026-01-01T00:00:00Z"),
+            MumboChannel(id: "b", parentID: "root", name: "alpha", position: 1, roomName: "mumbo-b", createdAt: "2026-01-01T00:00:00Z"),
+            MumboChannel(id: "dup-2", parentID: "root", name: "Alpha", position: 1, roomName: "mumbo-dup-2", createdAt: "2026-01-01T00:00:00Z"),
+            MumboChannel(id: "a", parentID: "root", name: "Alpha", position: 1, roomName: "mumbo-a", createdAt: "2026-01-01T00:00:00Z"),
+            MumboChannel(id: "dup-1", parentID: "root", name: "Alpha", position: 1, roomName: "mumbo-dup-1", createdAt: "2026-01-01T00:00:00Z"),
+            MumboChannel(id: "first", parentID: "root", name: "Lobby", position: 0, roomName: "mumbo-first", createdAt: "2026-01-01T00:00:00Z")
+        ]
+        let siblingTree = MumboChannelNode.buildTree(from: siblings)
+        XCTAssertEqual(siblingTree[0].children.map(\.id), ["first", "a", "b", "dup-1", "dup-2", "z"])
+
+        let selfCycle = [
+            MumboChannel(id: "self", parentID: "self", name: "Self", position: 0, roomName: "mumbo-self", createdAt: "2026-01-01T00:00:00Z")
+        ]
+        XCTAssertEqual(MumboChannelNode.buildTree(from: selfCycle).map(\.id), ["self"])
+
+        let pureCycle = [
+            MumboChannel(id: "cyc-b", parentID: "cyc-a", name: "Beta", position: 0, roomName: "mumbo-cyc-b", createdAt: "2026-01-01T00:00:00Z"),
+            MumboChannel(id: "cyc-a", parentID: "cyc-b", name: "Alpha", position: 0, roomName: "mumbo-cyc-a", createdAt: "2026-01-01T00:00:00Z")
+        ]
+        let pureFlat = MumboChannelNode.flatten(MumboChannelNode.buildTree(from: pureCycle))
+        XCTAssertEqual(pureFlat.map(\.channel.id), ["cyc-a", "cyc-b"])
+        XCTAssertEqual(pureFlat.map(\.depth), [0, 1])
+
+        let duplicateIDCycle = [
+            MumboChannel(id: "root", parentID: nil, name: "Root", position: 0, roomName: "mumbo-root", createdAt: "2026-01-01T00:00:00Z"),
+            MumboChannel(id: "a", parentID: "root", name: "A", position: 0, roomName: "mumbo-a", createdAt: "2026-01-01T00:00:00Z"),
+            MumboChannel(id: "b", parentID: "a", name: "B", position: 0, roomName: "mumbo-b", createdAt: "2026-01-01T00:00:00Z"),
+            MumboChannel(id: "a", parentID: "b", name: "A-dup", position: 1, roomName: "mumbo-a-dup", createdAt: "2026-01-01T00:00:00Z")
+        ]
+        let dupFlat = MumboChannelNode.flatten(MumboChannelNode.buildTree(from: duplicateIDCycle))
+        XCTAssertEqual(dupFlat.map(\.channel.id), ["root", "a", "b"])
+        XCTAssertEqual(dupFlat.map(\.depth), [0, 1, 2])
+    }
+
     func testFilterChannelTreePreservesAncestorsForChannelAndParticipantMatches() {
         let channels = [
             MumboChannel(id: "root", parentID: nil, name: "Root", position: 0, roomName: "mumbo-root", createdAt: "2026-01-01T00:00:00Z"),

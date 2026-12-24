@@ -70,12 +70,37 @@ pub enum VoiceConnectionState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientDebugEvent {
     pub id: u64,
-    pub timestamp_ms: u64,
+    pub timestamp: String,
     #[serde(rename = "type")]
     pub event_type: String,
     pub summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
+}
+
+fn format_utc_rfc3339_millis(time: SystemTime) -> String {
+    let dur = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let total_secs = dur.as_secs() as i64;
+    let millis = dur.subsec_millis();
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (Gregorian proleptic calendar).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
 /// Aggregated client media connection quality aligned with `protocol/openapi.yaml`.
@@ -261,13 +286,10 @@ impl ClientMcpServer {
 
     /// Appends a diagnostic event to the bounded ring buffer.
     pub fn record_event(&mut self, event_type: &str, summary: &str, data: Option<Value>) {
-        let timestamp_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let timestamp = format_utc_rfc3339_millis(SystemTime::now());
         let ev = ClientDebugEvent {
             id: self.next_event_id,
-            timestamp_ms,
+            timestamp,
             event_type: event_type.to_string(),
             summary: summary.to_string(),
             data,
@@ -470,6 +492,9 @@ impl ClientMcpServer {
                 let Some(channel_id) = channel_id else {
                     return Ok(tool_error("channel_id is required"));
                 };
+                if !self.channels.is_empty() && !self.channels.iter().any(|c| c.id == channel_id) {
+                    return Ok(tool_error(&format!("unknown channel_id: {channel_id}")));
+                }
                 self.selected_channel_id = Some(channel_id.to_string());
                 self.handler.on_select_channel(channel_id);
                 self.record_event(
@@ -780,7 +805,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "client_select_channel",
-            "description": "Select a channel in the client state by channel_id.",
+            "description": "Select a channel in the client state by channel_id. Returns isError=true when channels are synced and do not contain channel_id; when zero channels are synced, any non-empty channel_id is accepted.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -796,11 +821,11 @@ fn tool_definitions() -> Value {
                 "additionalProperties": false,
                 "required": ["channel_id", "room_name", "url", "token", "identity"],
                 "properties": {
-                    "channel_id": { "type": "string" },
-                    "room_name": { "type": "string" },
-                    "url": { "type": "string" },
-                    "token": { "type": "string" },
-                    "identity": { "type": "string" },
+                    "channel_id": { "type": "string", "minLength": 1 },
+                    "room_name": { "type": "string", "minLength": 1 },
+                    "url": { "type": "string", "minLength": 1 },
+                    "token": { "type": "string", "minLength": 1 },
+                    "identity": { "type": "string", "minLength": 1 },
                     "display_name": { "type": "string" }
                 }
             }
@@ -850,7 +875,23 @@ fn tool_definitions() -> Value {
                 "additionalProperties": false,
                 "required": ["channels"],
                 "properties": {
-                    "channels": { "type": "array" }
+                    "channels": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["id", "name", "room_name"],
+                            "properties": {
+                                "id": { "type": "string" },
+                                "parent_id": { "type": ["string", "null"] },
+                                "name": { "type": "string" },
+                                "description": { "type": "string" },
+                                "position": { "type": "integer" },
+                                "max_users": { "type": "integer" },
+                                "room_name": { "type": "string" },
+                                "created_at": { "type": "string" }
+                            }
+                        }
+                    }
                 }
             }
         },
@@ -886,7 +927,12 @@ fn resource_definitions() -> Value {
         { "uri": "mumbo-client://channels", "name": "Client Channel Tree", "mimeType": "application/json" },
         { "uri": "mumbo-client://participants", "name": "Client Participants", "mimeType": "application/json" },
         { "uri": "mumbo-client://events", "name": "Client Debug Events", "mimeType": "application/json" },
-        { "uri": "mumbo-client://media-qos", "name": "Client Media QoS", "mimeType": "application/json" }
+        {
+            "uri": "mumbo-client://media-qos",
+            "name": "Client Media QoS",
+            "mimeType": "application/json",
+            "description": "Aggregated client media QoS snapshot without candidate IPs, TURN credentials, or room JWTs."
+        }
     ])
 }
 
@@ -1189,5 +1235,176 @@ mod tests {
             .unwrap();
             assert!(pr.get("error").is_none());
         }
+    }
+
+    #[test]
+    fn enforces_select_channel_validation_timestamp_and_schema_parity() {
+        let mut srv = ClientMcpServer::new("desktop");
+
+        // Zero synced channels allows selecting any non-empty channel_id.
+        let initial_sel = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "client_select_channel", "arguments": { "channel_id": "bootstrap" } }
+            }),
+        )
+        .unwrap();
+        assert!(initial_sel["result"].get("isError").is_none());
+        assert_eq!(
+            initial_sel["result"]["structuredContent"]["selected_channel_id"],
+            "bootstrap"
+        );
+
+        // Sync channels, then unknown channel_id must return isError=true without mutating state.
+        let sync = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "client_sync_channels",
+                    "arguments": {
+                        "channels": [
+                            { "id": "cyc-b", "parent_id": "cyc-a", "name": "Beta", "room_name": "mumbo-cyc-b", "created_at": "2026-01-01T00:00:00Z" },
+                            { "id": "cyc-a", "parent_id": "cyc-b", "name": "Alpha", "room_name": "mumbo-cyc-a", "created_at": "2026-01-01T00:00:00Z" }
+                        ]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert!(sync["result"].get("isError").is_none());
+
+        let bad_sel = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "client_select_channel", "arguments": { "channel_id": "does-not-exist-999" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_sel["result"]["isError"], true);
+        let state = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "client_get_state", "arguments": {} }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            state["result"]["structuredContent"]["selected_channel_id"],
+            "bootstrap"
+        );
+
+        // Cyclic channels are promoted deterministically rather than dropped.
+        let tree = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "client_get_channel_tree", "arguments": {} }
+            }),
+        )
+        .unwrap();
+        assert_eq!(tree["result"]["structuredContent"]["channel_count"], 2);
+        assert_eq!(
+            tree["result"]["structuredContent"]["tree"][0]["channel"]["id"],
+            "cyc-a"
+        );
+        assert_eq!(
+            tree["result"]["structuredContent"]["tree"][0]["children"][0]["channel"]["id"],
+            "cyc-b"
+        );
+
+        // Events emit canonical ISO-8601 UTC "timestamp" instead of "timestamp_ms".
+        let events = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": { "name": "client_list_events", "arguments": { "limit": 5 } }
+            }),
+        )
+        .unwrap();
+        let ev0 = &events["result"]["structuredContent"]["events"][0];
+        let ts = ev0["timestamp"].as_str().expect("timestamp string");
+        assert!(ts.ends_with('Z') && ts.contains('T'));
+        assert!(ev0.get("timestamp_ms").is_none());
+
+        assert_eq!(
+            format_utc_rfc3339_millis(UNIX_EPOCH),
+            "1970-01-01T00:00:00.000Z"
+        );
+        assert_eq!(
+            format_utc_rfc3339_millis(
+                UNIX_EPOCH + std::time::Duration::from_millis(1_709_210_096_789)
+            ),
+            "2024-02-29T12:34:56.789Z"
+        );
+
+        // tools/list inputSchema parity.
+        let tools_resp = rpc(
+            &mut srv,
+            json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/list" }),
+        )
+        .unwrap();
+        let tools = tools_resp["result"]["tools"].as_array().unwrap();
+        for tool in tools {
+            assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        }
+        let find_tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
+        for field in ["channel_id", "room_name", "url", "token", "identity"] {
+            assert_eq!(
+                find_tool("client_connect")["inputSchema"]["properties"][field]["minLength"],
+                1
+            );
+        }
+        assert_eq!(
+            find_tool("client_select_channel")["inputSchema"]["properties"]["channel_id"]
+                ["minLength"],
+            1
+        );
+        assert_eq!(
+            find_tool("client_simulate_participant")["inputSchema"]["properties"]["id"]
+                ["minLength"],
+            1
+        );
+        let limit_schema = &find_tool("client_list_events")["inputSchema"]["properties"]["limit"];
+        assert_eq!(limit_schema["minimum"], 1);
+        assert_eq!(limit_schema["maximum"], 256);
+        assert_eq!(limit_schema["default"], 50);
+        let sync_items =
+            &find_tool("client_sync_channels")["inputSchema"]["properties"]["channels"]["items"];
+        assert_eq!(sync_items["type"], "object");
+        assert_eq!(sync_items["required"], json!(["id", "name", "room_name"]));
+        assert_eq!(
+            sync_items["properties"]["parent_id"]["type"],
+            json!(["string", "null"])
+        );
+
+        // resources/list includes description on mumbo-client://media-qos.
+        let res_resp = rpc(
+            &mut srv,
+            json!({ "jsonrpc": "2.0", "id": 8, "method": "resources/list" }),
+        )
+        .unwrap();
+        let media_qos_res = res_resp["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["uri"] == "mumbo-client://media-qos")
+            .unwrap();
+        assert!(!media_qos_res["description"].as_str().unwrap().is_empty());
     }
 }

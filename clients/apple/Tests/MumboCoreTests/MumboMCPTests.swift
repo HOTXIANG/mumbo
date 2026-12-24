@@ -181,6 +181,64 @@ final class MumboMCPTests: XCTestCase {
         XCTAssertEqual(afterDiscQoS?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["available"]?.boolValue, false)
     }
 
+    @MainActor
+    func testClientMCPSelectChannelValidationTimestampAndSchemaParity() async {
+        let session = MumboSessionController(platform: "macos", transport: MockVoiceTransport())
+        let server = MumboClientMCPServer(session: session)
+
+        // Zero synced channels allows any non-empty channel_id.
+        let initialSel = await sendRPC(server, #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"client_select_channel","arguments":{"channel_id":"bootstrap"}}}"#)
+        XCTAssertNil(initialSel?.objectValue?["result"]?.objectValue?["isError"])
+        XCTAssertEqual(initialSel?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["selected_channel_id"]?.stringValue, "bootstrap")
+
+        // Sync cyclic channels, then unknown channel_id returns isError=true without mutating state.
+        let _ = await sendRPC(server, #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"client_sync_channels","arguments":{"channels":[{"id":"cyc-b","parent_id":"cyc-a","name":"Beta","room_name":"mumbo-cyc-b"},{"id":"cyc-a","parent_id":"cyc-b","name":"Alpha","room_name":"mumbo-cyc-a"}]}}}"#)
+        let badSel = await sendRPC(server, #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"client_select_channel","arguments":{"channel_id":"does-not-exist-999"}}}"#)
+        XCTAssertEqual(badSel?.objectValue?["result"]?.objectValue?["isError"]?.boolValue, true)
+        XCTAssertEqual(session.selectedChannelID, "bootstrap")
+
+        let treeResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"client_get_channel_tree","arguments":{}}}"#)
+        let tree = treeResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["tree"]?.arrayValue
+        XCTAssertEqual(tree?.first?.objectValue?["channel"]?.objectValue?["id"]?.stringValue, "cyc-a")
+        XCTAssertEqual(tree?.first?.objectValue?["children"]?.arrayValue?.first?.objectValue?["channel"]?.objectValue?["id"]?.stringValue, "cyc-b")
+
+        // Event timestamp uses canonical ISO-8601 UTC "timestamp".
+        let eventsResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"client_list_events","arguments":{"limit":5}}}"#)
+        let ev0 = eventsResp?.objectValue?["result"]?.objectValue?["structuredContent"]?.objectValue?["events"]?.arrayValue?.first?.objectValue
+        let ts = ev0?["timestamp"]?.stringValue ?? ""
+        XCTAssertTrue(ts.contains("T") && ts.hasSuffix("Z"))
+        XCTAssertNil(ev0?["timestamp_ms"])
+
+        // tools/list inputSchema parity across all 11 canonical tools.
+        let toolsResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":6,"method":"tools/list"}"#)
+        let tools = toolsResp?.objectValue?["result"]?.objectValue?["tools"]?.arrayValue ?? []
+        XCTAssertEqual(tools.count, 11)
+        for tool in tools {
+            XCTAssertEqual(tool.objectValue?["inputSchema"]?.objectValue?["additionalProperties"]?.boolValue, false)
+        }
+        func findTool(_ name: String) -> [String: JSONValue]? {
+            tools.first(where: { $0.objectValue?["name"]?.stringValue == name })?.objectValue
+        }
+        XCTAssertEqual(findTool("client_select_channel")?["inputSchema"]?.objectValue?["properties"]?.objectValue?["channel_id"]?.objectValue?["minLength"]?.intValue, 1)
+        for field in ["channel_id", "room_name", "url", "token", "identity"] {
+            XCTAssertEqual(findTool("client_connect")?["inputSchema"]?.objectValue?["properties"]?.objectValue?[field]?.objectValue?["minLength"]?.intValue, 1)
+        }
+        XCTAssertEqual(findTool("client_simulate_participant")?["inputSchema"]?.objectValue?["properties"]?.objectValue?["id"]?.objectValue?["minLength"]?.intValue, 1)
+        let limitSchema = findTool("client_list_events")?["inputSchema"]?.objectValue?["properties"]?.objectValue?["limit"]?.objectValue
+        XCTAssertEqual(limitSchema?["minimum"]?.intValue, 1)
+        XCTAssertEqual(limitSchema?["maximum"]?.intValue, 256)
+        XCTAssertEqual(limitSchema?["default"]?.intValue, 50)
+        let syncItems = findTool("client_sync_channels")?["inputSchema"]?.objectValue?["properties"]?.objectValue?["channels"]?.objectValue?["items"]?.objectValue
+        XCTAssertEqual(syncItems?["type"]?.stringValue, "object")
+        XCTAssertEqual(syncItems?["required"], .array([.string("id"), .string("name"), .string("room_name")]))
+        XCTAssertEqual(syncItems?["properties"]?.objectValue?["parent_id"]?.objectValue?["type"], .array([.string("string"), .string("null")]))
+
+        // resources/list includes description on mumbo-client://media-qos.
+        let resResp = await sendRPC(server, #"{"jsonrpc":"2.0","id":7,"method":"resources/list"}"#)
+        let mediaQoSRes = resResp?.objectValue?["result"]?.objectValue?["resources"]?.arrayValue?.first(where: { $0.objectValue?["uri"]?.stringValue == "mumbo-client://media-qos" })?.objectValue
+        XCTAssertFalse((mediaQoSRes?["description"]?.stringValue ?? "").isEmpty)
+    }
+
     #if canImport(Network)
     func testLoopbackHTTPBridgeEndToEnd() async throws {
         let server = await MainActor.run {

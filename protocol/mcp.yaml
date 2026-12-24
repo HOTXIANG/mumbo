@@ -435,7 +435,16 @@ server:
 
 client:
   name: mumbo-client-debug-bridge
-  description: Canonical debug bridge shared across Rust core (desktop FFI/CLI), Apple (Swift), Web (TypeScript), and planned Android/Linux/Windows integrations.
+  description: |
+    Canonical debug bridge shared across Rust core (desktop FFI/CLI), Apple (Swift),
+    Web (TypeScript), and planned Android/Linux/Windows integrations.
+    Channel tree ordering & cycle policy: siblings are sorted by (position, lower(name), id);
+    channels with parent_id=null or missing parent_id become roots, and cyclic graphs
+    (including self-parenting) are not silently dropped — unvisited cycle members are
+    deterministically promoted as fallback roots in (position, lower(name), id) order
+    without duplicating IDs.
+    Event timestamp format: client debug events use RFC3339 / ISO-8601 UTC strings
+    under the "timestamp" field (matching the Go server event stream).
   default_ports:
     apple_debug_http: 8081
     desktop_debug_http: 8082
@@ -454,7 +463,10 @@ client:
         additionalProperties: false
         properties: {}
     - name: client_select_channel
-      description: Select a channel in the client state by channel_id.
+      description: |
+        Select a channel in the client state by channel_id. Returns isError=true when
+        channels are synced and do not contain channel_id; when zero channels are synced,
+        any non-empty channel_id is accepted.
       input_schema:
         type: object
         additionalProperties: false
@@ -512,7 +524,7 @@ client:
           channel_id:
             type: string
     - name: client_list_events
-      description: Read recent client debug events.
+      description: Read recent client debug events (each event carries id, ISO-8601 UTC timestamp, type, summary, and optional data).
       input_schema:
         type: object
         additionalProperties: false

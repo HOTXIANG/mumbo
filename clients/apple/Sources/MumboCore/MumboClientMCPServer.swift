@@ -188,7 +188,9 @@ public final class MumboClientMCPServer {
             else {
                 return wrapToolResult(.error("channel_id is required"))
             }
-            session.selectChannel(id: channelID)
+            guard session.selectChannel(id: channelID) else {
+                return wrapToolResult(.error("unknown channel_id: \(channelID)"))
+            }
             toolResult = .json(.object(["selected_channel_id": .string(channelID)]))
 
         case "client_connect":
@@ -503,11 +505,12 @@ public final class MumboClientMCPServer {
             ),
             MCPTool(
                 name: "client_select_channel",
-                description: "Select a channel in the client state by channel_id.",
+                description: "Select a channel in the client state by channel_id. Returns isError=true when channels are synced and do not contain channel_id; when zero channels are synced, any non-empty channel_id is accepted.",
                 inputSchema: .object([
                     "type": .string("object"),
+                    "additionalProperties": .bool(false),
                     "required": .array([.string("channel_id")]),
-                    "properties": .object(["channel_id": .object(["type": .string("string")])])
+                    "properties": .object(["channel_id": .object(["type": .string("string"), "minLength": .int(1)])])
                 ])
             ),
             MCPTool(
@@ -515,13 +518,14 @@ public final class MumboClientMCPServer {
                 description: "Connect the client's voice transport using explicit join token parameters.",
                 inputSchema: .object([
                     "type": .string("object"),
+                    "additionalProperties": .bool(false),
                     "required": .array([.string("channel_id"), .string("room_name"), .string("url"), .string("token"), .string("identity")]),
                     "properties": .object([
-                        "channel_id": .object(["type": .string("string")]),
-                        "room_name": .object(["type": .string("string")]),
-                        "url": .object(["type": .string("string")]),
-                        "token": .object(["type": .string("string")]),
-                        "identity": .object(["type": .string("string")]),
+                        "channel_id": .object(["type": .string("string"), "minLength": .int(1)]),
+                        "room_name": .object(["type": .string("string"), "minLength": .int(1)]),
+                        "url": .object(["type": .string("string"), "minLength": .int(1)]),
+                        "token": .object(["type": .string("string"), "minLength": .int(1)]),
+                        "identity": .object(["type": .string("string"), "minLength": .int(1)]),
                         "display_name": .object(["type": .string("string")])
                     ])
                 ])
@@ -536,6 +540,7 @@ public final class MumboClientMCPServer {
                 description: "Update mute and/or deafen state (enforcing deafened=true implies muted=true).",
                 inputSchema: .object([
                     "type": .string("object"),
+                    "additionalProperties": .bool(false),
                     "properties": .object([
                         "muted": .object(["type": .string("boolean")]),
                         "deafened": .object(["type": .string("boolean")])
@@ -547,6 +552,7 @@ public final class MumboClientMCPServer {
                 description: "List participants currently tracked by the client, optionally filtered by channel_id.",
                 inputSchema: .object([
                     "type": .string("object"),
+                    "additionalProperties": .bool(false),
                     "properties": .object(["channel_id": .object(["type": .string("string")])])
                 ])
             ),
@@ -555,7 +561,15 @@ public final class MumboClientMCPServer {
                 description: "Read recent client debug events.",
                 inputSchema: .object([
                     "type": .string("object"),
-                    "properties": .object(["limit": .object(["type": .string("integer")])])
+                    "additionalProperties": .bool(false),
+                    "properties": .object([
+                        "limit": .object([
+                            "type": .string("integer"),
+                            "minimum": .int(1),
+                            "maximum": .int(MumboSessionController.maxEventLogCapacity),
+                            "default": .int(50)
+                        ])
+                    ])
                 ])
             ),
             MCPTool(
@@ -563,8 +577,27 @@ public final class MumboClientMCPServer {
                 description: "Replace the client's cached channel list for offline UI and tree debugging.",
                 inputSchema: .object([
                     "type": .string("object"),
+                    "additionalProperties": .bool(false),
                     "required": .array([.string("channels")]),
-                    "properties": .object(["channels": .object(["type": .string("array")])])
+                    "properties": .object([
+                        "channels": .object([
+                            "type": .string("array"),
+                            "items": .object([
+                                "type": .string("object"),
+                                "required": .array([.string("id"), .string("name"), .string("room_name")]),
+                                "properties": .object([
+                                    "id": .object(["type": .string("string")]),
+                                    "parent_id": .object(["type": .array([.string("string"), .string("null")])]),
+                                    "name": .object(["type": .string("string")]),
+                                    "description": .object(["type": .string("string")]),
+                                    "position": .object(["type": .string("integer")]),
+                                    "max_users": .object(["type": .string("integer")]),
+                                    "room_name": .object(["type": .string("string")]),
+                                    "created_at": .object(["type": .string("string")])
+                                ])
+                            ])
+                        ])
+                    ])
                 ])
             ),
             MCPTool(
@@ -572,10 +605,11 @@ public final class MumboClientMCPServer {
                 description: "Upsert or remove a mock participant for offline UI, speaking indicator, and presence debugging.",
                 inputSchema: .object([
                     "type": .string("object"),
+                    "additionalProperties": .bool(false),
                     "required": .array([.string("action"), .string("id")]),
                     "properties": .object([
                         "action": .object(["type": .string("string"), "enum": .array([.string("upsert"), .string("remove")])]),
-                        "id": .object(["type": .string("string")]),
+                        "id": .object(["type": .string("string"), "minLength": .int(1)]),
                         "display_name": .object(["type": .string("string")]),
                         "channel_id": .object(["type": .string("string")]),
                         "is_muted": .object(["type": .string("boolean")]),
@@ -622,7 +656,11 @@ public final class MumboClientMCPServer {
             MCPResource(uri: "mumbo-client://channels", name: "Client Channel Tree"),
             MCPResource(uri: "mumbo-client://participants", name: "Client Participants"),
             MCPResource(uri: "mumbo-client://events", name: "Client Debug Events"),
-            MCPResource(uri: "mumbo-client://media-qos", name: "Client Media QoS")
+            MCPResource(
+                uri: "mumbo-client://media-qos",
+                name: "Client Media QoS",
+                description: "Aggregated client media QoS snapshot without candidate IPs, TURN credentials, or room JWTs."
+            )
         ]
     }
 
