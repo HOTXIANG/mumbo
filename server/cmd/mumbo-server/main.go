@@ -15,6 +15,7 @@ import (
 
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
 	"github.com/HOTXIANG/mumbo/server/internal/api"
+	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
 	"github.com/HOTXIANG/mumbo/server/internal/events"
@@ -82,6 +83,21 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	mcpPresence := events.NewPresenceStore()
 	startedAt := time.Now().UTC()
 
+	var auditStore audit.Store
+	if cfg.AuditPath != "" {
+		jsonlStore, err := audit.NewJSONLStore(cfg.AuditPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = jsonlStore.Close() }()
+		auditStore = jsonlStore
+		logger.Info("audit log persistence enabled", "audit_path", cfg.AuditPath)
+	} else {
+		auditStore = audit.NewMemoryStore()
+		logger.Info("audit log persistence disabled; using in-memory store")
+	}
+	webhookDiag := api.NewWebhookDiagnostics()
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -135,16 +151,26 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	})
 	metrics := observability.NewMetrics(startedAt)
 
+	var mcpServer *mcp.Server
+	if cfg.MCPEnabled {
+		mcpServer = mcp.NewMumboServer(cfg, store, minter, eventLog, mcpPresence)
+	}
+
 	opts := []api.Option{
 		api.WithChannelStore(store),
 		api.WithRoomManager(roomManager),
 		api.WithPresenceTracker(tracker),
 		api.WithEventLog(eventLog),
+		api.WithAuditStore(auditStore),
+		api.WithWebhookDiagnostics(webhookDiag),
 		api.WithPresenceStore(mcpPresence),
 		api.WithHealthChecker(healthChecker),
 		api.WithMetrics(metrics),
 		api.WithStartedAt(startedAt),
 		api.WithSharedAdminRoutes(!useDedicatedAdmin),
+	}
+	if mcpServer != nil {
+		opts = append(opts, api.WithMCPServer(mcpServer))
 	}
 	if adminSvc != nil {
 		opts = append(opts, api.WithAdminService(adminSvc))

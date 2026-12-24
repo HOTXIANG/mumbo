@@ -1,0 +1,825 @@
+//! Stateful session coordinator for the Mumbo Linux client.
+//!
+//! Uses `mumbo_core::build_channel_tree` and `mumbo_core::flatten_channel_tree`
+//! directly (zero FFI overhead) and delegates real-time media to a pluggable
+//! [`VoiceTransport`].
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+use mumbo_core::mcp::VoiceConnectionState;
+use mumbo_core::{
+    build_channel_tree, flatten_channel_tree, Channel, ChannelNode, CreateChannelRequest,
+    FlatChannelEntry, JoinTokenRequest, PresenceParticipant, ServerInfo,
+};
+
+use crate::api::{ApiError, HttpTransport, MumboApiClient};
+use crate::voice::{ParticipantState, TransmitMode, VoiceError, VoiceTransport};
+
+/// Saved Mumbo server connection profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerBookmark {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub identity: String,
+    pub display_name: String,
+}
+
+impl ServerBookmark {
+    /// Returns the default local development server bookmark.
+    pub fn default_local() -> Self {
+        let user = std::env::var("USER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "linux-user".to_string());
+        Self {
+            id: "local-dev".to_string(),
+            name: "Local Dev Server".to_string(),
+            base_url: "http://127.0.0.1:8080".to_string(),
+            identity: user.clone(),
+            display_name: user,
+        }
+    }
+}
+
+/// Severity for transient user-facing notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastSeverity {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// Transient user-facing notification message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastMessage {
+    pub title: String,
+    pub message: String,
+    pub severity: ToastSeverity,
+}
+
+/// Combined error type surfaced by [`MumboSessionState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionError {
+    NotConnected,
+    Api(ApiError),
+    Voice(VoiceError),
+}
+
+impl std::fmt::Display for SessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConnected => f.write_str("not connected to a Mumbo server"),
+            Self::Api(err) => err.fmt(f),
+            Self::Voice(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+impl From<ApiError> for SessionError {
+    fn from(value: ApiError) -> Self {
+        Self::Api(value)
+    }
+}
+
+impl From<VoiceError> for SessionError {
+    fn from(value: VoiceError) -> Self {
+        Self::Voice(value)
+    }
+}
+
+/// Snapshot of state consumed by GTK4 views and tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSnapshot {
+    pub is_connected: bool,
+    pub server_info: Option<ServerInfo>,
+    pub latency_ms: Option<u64>,
+    pub flat_channels: Vec<FlatChannelEntry>,
+    pub selected_channel_id: Option<String>,
+    pub active_channel_id: Option<String>,
+    pub voice_state: VoiceConnectionState,
+    pub is_muted: bool,
+    pub is_deafened: bool,
+    pub is_transmitting: bool,
+    pub transmit_mode: TransmitMode,
+    pub presence: Vec<PresenceParticipant>,
+    pub local_participants: Vec<ParticipantState>,
+}
+
+/// Session state manager shared by headless tests and the GTK4 UI.
+pub struct MumboSessionState {
+    voice: Box<dyn VoiceTransport>,
+    http_transport: Option<Arc<dyn HttpTransport>>,
+    api_client: Option<MumboApiClient>,
+    bookmarks: Vec<ServerBookmark>,
+    active_bookmark: Option<ServerBookmark>,
+    server_info: Option<ServerInfo>,
+    channels: Vec<Channel>,
+    channel_tree: Vec<ChannelNode>,
+    flat_channels: Vec<FlatChannelEntry>,
+    presence: Vec<PresenceParticipant>,
+    search_query: String,
+    selected_channel_id: Option<String>,
+    latency_ms: Option<u64>,
+    is_connected: bool,
+    transmit_mode: TransmitMode,
+    latest_toast: Option<ToastMessage>,
+    connection_epoch: u64,
+}
+
+impl MumboSessionState {
+    /// Creates a session state using the default HTTP transport.
+    pub fn new(voice: Box<dyn VoiceTransport>) -> Self {
+        Self::with_http_transport(voice, None)
+    }
+
+    /// Creates a session state with an optional custom [`HttpTransport`] for testing.
+    pub fn with_http_transport(
+        voice: Box<dyn VoiceTransport>,
+        http_transport: Option<Arc<dyn HttpTransport>>,
+    ) -> Self {
+        Self {
+            voice,
+            http_transport,
+            api_client: None,
+            bookmarks: vec![ServerBookmark::default_local()],
+            active_bookmark: None,
+            server_info: None,
+            channels: Vec::new(),
+            channel_tree: Vec::new(),
+            flat_channels: Vec::new(),
+            presence: Vec::new(),
+            search_query: String::new(),
+            selected_channel_id: None,
+            latency_ms: None,
+            is_connected: false,
+            transmit_mode: TransmitMode::VoiceActivity,
+            latest_toast: None,
+            connection_epoch: 0,
+        }
+    }
+
+    /// Returns a cloned API client for lock-free background HTTP requests.
+    pub fn api_client(&self) -> Option<MumboApiClient> {
+        self.api_client.clone()
+    }
+
+    /// Returns the monotonic connection epoch used to discard stale async results.
+    pub fn connection_epoch(&self) -> u64 {
+        self.connection_epoch
+    }
+
+    pub fn bookmarks(&self) -> &[ServerBookmark] {
+        &self.bookmarks
+    }
+
+    pub fn active_bookmark(&self) -> Option<&ServerBookmark> {
+        self.active_bookmark.as_ref()
+    }
+
+    pub fn server_info(&self) -> Option<&ServerInfo> {
+        self.server_info.as_ref()
+    }
+
+    pub fn channels(&self) -> &[Channel] {
+        &self.channels
+    }
+
+    pub fn channel_tree(&self) -> &[ChannelNode] {
+        &self.channel_tree
+    }
+
+    pub fn flat_channels(&self) -> &[FlatChannelEntry] {
+        &self.flat_channels
+    }
+
+    pub fn presence(&self) -> &[PresenceParticipant] {
+        &self.presence
+    }
+
+    pub fn search_query(&self) -> &str {
+        &self.search_query
+    }
+
+    pub fn selected_channel_id(&self) -> Option<&str> {
+        self.selected_channel_id.as_deref()
+    }
+
+    pub fn active_channel_id(&self) -> Option<&str> {
+        self.voice.active_channel_id()
+    }
+
+    pub fn voice_state(&self) -> &VoiceConnectionState {
+        self.voice.connection_state()
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.is_connected
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.voice.is_muted()
+    }
+
+    pub fn is_deafened(&self) -> bool {
+        self.voice.is_deafened()
+    }
+
+    pub fn is_transmitting(&self) -> bool {
+        self.voice.is_transmitting()
+    }
+
+    pub fn transmit_mode(&self) -> TransmitMode {
+        self.transmit_mode
+    }
+
+    pub fn latency_ms(&self) -> Option<u64> {
+        self.latency_ms
+    }
+
+    pub fn participants(&self) -> &[ParticipantState] {
+        self.voice.participants()
+    }
+
+    pub fn take_latest_toast(&mut self) -> Option<ToastMessage> {
+        self.latest_toast.take()
+    }
+
+    pub fn set_search_query(&mut self, query: impl Into<String>) {
+        let next = query.into();
+        if self.search_query != next {
+            self.search_query = next;
+            self.rebuild_filtered_tree();
+        }
+    }
+
+    pub fn set_selected_channel_id(&mut self, channel_id: Option<String>) {
+        self.selected_channel_id = channel_id;
+    }
+
+    pub fn set_transmit_mode(&mut self, mode: TransmitMode) {
+        self.transmit_mode = mode;
+    }
+
+    pub fn add_or_update_bookmark(&mut self, bookmark: ServerBookmark) {
+        if let Some(existing) = self.bookmarks.iter_mut().find(|b| b.id == bookmark.id) {
+            *existing = bookmark;
+        } else {
+            self.bookmarks.push(bookmark);
+        }
+    }
+
+    pub fn remove_bookmark(&mut self, bookmark_id: &str) -> bool {
+        let before = self.bookmarks.len();
+        self.bookmarks.retain(|b| b.id != bookmark_id);
+        before != self.bookmarks.len()
+    }
+
+    /// Connects to a Mumbo control-plane server and loads its channel tree.
+    pub fn connect(&mut self, bookmark: ServerBookmark) -> Result<(), SessionError> {
+        let client = self.build_client(&bookmark.base_url)?;
+        let start = Instant::now();
+        let _ = client.health()?;
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+
+        let info = client.server_info()?;
+        let channels = client.list_channels()?;
+        let presence = client.list_presence().unwrap_or_default();
+
+        self.apply_connected(client, bookmark, info, channels, presence, elapsed_ms)?;
+        Ok(())
+    }
+
+    /// Commits a completed control-plane connection fetched outside the session lock.
+    pub fn apply_connected(
+        &mut self,
+        client: MumboApiClient,
+        bookmark: ServerBookmark,
+        info: ServerInfo,
+        channels: Vec<Channel>,
+        presence: Vec<PresenceParticipant>,
+        elapsed_ms: u64,
+    ) -> Result<(), SessionError> {
+        let root_id = info.root_channel_id.clone();
+        let server_name = info.name.clone();
+
+        self.voice.disconnect()?;
+        self.connection_epoch = self.connection_epoch.wrapping_add(1);
+        self.api_client = Some(client);
+        self.active_bookmark = Some(bookmark);
+        self.server_info = Some(info);
+        self.presence = presence;
+        self.latency_ms = Some(elapsed_ms);
+        self.is_connected = true;
+        self.apply_channels(channels);
+        self.selected_channel_id = Some(root_id);
+        self.push_toast(
+            "Connected",
+            format!("Connected to {server_name} ({elapsed_ms} ms)."),
+            ToastSeverity::Success,
+        );
+        Ok(())
+    }
+
+    /// Commits refreshed channels fetched outside the session lock.
+    pub fn apply_refreshed_channels(&mut self, channels: Vec<Channel>) {
+        self.apply_channels(channels);
+    }
+
+    /// Commits refreshed presence fetched outside the session lock.
+    pub fn apply_refreshed_presence(&mut self, presence: Vec<PresenceParticipant>) {
+        self.presence = presence;
+    }
+
+    /// Commits a created channel and refreshed tree fetched outside the session lock.
+    pub fn apply_created_channel(&mut self, created: Channel, channels: Vec<Channel>) {
+        self.apply_channels(channels);
+        self.selected_channel_id = Some(created.id);
+        self.push_toast(
+            "Channel created",
+            format!("Created \"{}\".", created.name),
+            ToastSeverity::Success,
+        );
+    }
+
+    /// Commits a deleted channel and refreshed tree fetched outside the session lock.
+    pub fn apply_deleted_channel(
+        &mut self,
+        channel_id: &str,
+        channels: Vec<Channel>,
+    ) -> Result<(), SessionError> {
+        if self.voice.active_channel_id() == Some(channel_id) {
+            self.voice.disconnect()?;
+        }
+        if self.selected_channel_id.as_deref() == Some(channel_id) {
+            self.selected_channel_id = self.server_info.as_ref().map(|s| s.root_channel_id.clone());
+        }
+        self.apply_channels(channels);
+        self.push_toast(
+            "Channel deleted",
+            format!("Deleted channel {channel_id}."),
+            ToastSeverity::Info,
+        );
+        Ok(())
+    }
+
+    /// Commits a minted LiveKit join token fetched outside the session lock.
+    pub fn apply_join_token(
+        &mut self,
+        channel_id: &str,
+        token: &mumbo_core::JoinTokenResponse,
+    ) -> Result<(), SessionError> {
+        let room_name = token.room_name.clone();
+        self.voice.connect(token)?;
+        self.selected_channel_id = Some(channel_id.to_string());
+        self.push_toast(
+            "Joined channel",
+            format!("Joined {room_name}."),
+            ToastSeverity::Success,
+        );
+        Ok(())
+    }
+
+    /// Disconnects from both the voice transport and control-plane session.
+    pub fn disconnect(&mut self) -> Result<(), SessionError> {
+        self.voice.disconnect()?;
+        self.connection_epoch = self.connection_epoch.wrapping_add(1);
+        self.api_client = None;
+        self.active_bookmark = None;
+        self.server_info = None;
+        self.presence.clear();
+        self.latency_ms = None;
+        self.is_connected = false;
+        self.selected_channel_id = None;
+        self.apply_channels(Vec::new());
+        self.push_toast(
+            "Disconnected",
+            "Disconnected from server.",
+            ToastSeverity::Info,
+        );
+        Ok(())
+    }
+
+    /// Refreshes the channel list from the control plane.
+    pub fn refresh_channels(&mut self) -> Result<(), SessionError> {
+        let client = self.require_client()?.clone();
+        let channels = client.list_channels()?;
+        self.apply_channels(channels);
+        Ok(())
+    }
+
+    /// Refreshes live participant presence from the control plane.
+    pub fn refresh_presence(&mut self) -> Result<(), SessionError> {
+        let client = self.require_client()?.clone();
+        self.presence = client.list_presence()?;
+        Ok(())
+    }
+
+    /// Creates a new channel and refreshes the local tree.
+    pub fn create_channel(
+        &mut self,
+        request: CreateChannelRequest,
+    ) -> Result<Channel, SessionError> {
+        let client = self.require_client()?.clone();
+        let created = client.create_channel(&request)?;
+        self.refresh_channels()?;
+        self.selected_channel_id = Some(created.id.clone());
+        self.push_toast(
+            "Channel created",
+            format!("Created \"{}\".", created.name),
+            ToastSeverity::Success,
+        );
+        Ok(created)
+    }
+
+    /// Deletes a channel, leaving voice if that channel is currently active.
+    pub fn delete_channel(&mut self, channel_id: &str) -> Result<(), SessionError> {
+        let client = self.require_client()?.clone();
+        client.delete_channel(channel_id)?;
+        if self.voice.active_channel_id() == Some(channel_id) {
+            self.voice.disconnect()?;
+        }
+        if self.selected_channel_id.as_deref() == Some(channel_id) {
+            self.selected_channel_id = self.server_info.as_ref().map(|s| s.root_channel_id.clone());
+        }
+        self.refresh_channels()?;
+        self.push_toast(
+            "Channel deleted",
+            format!("Deleted channel {channel_id}."),
+            ToastSeverity::Info,
+        );
+        Ok(())
+    }
+
+    /// Mints a LiveKit join token for `channel_id` and connects the voice transport.
+    pub fn join_channel(&mut self, channel_id: &str) -> Result<(), SessionError> {
+        let client = self.require_client()?.clone();
+        let bookmark = self
+            .active_bookmark
+            .clone()
+            .ok_or(SessionError::NotConnected)?;
+        let display_name = if bookmark.display_name.trim().is_empty() {
+            bookmark.identity.clone()
+        } else {
+            bookmark.display_name.clone()
+        };
+        let token = client.request_join_token(
+            channel_id,
+            &JoinTokenRequest {
+                identity: bookmark.identity,
+                display_name,
+                metadata: String::new(),
+            },
+        )?;
+        let room_name = token.room_name.clone();
+        self.voice.connect(&token)?;
+        self.selected_channel_id = Some(channel_id.to_string());
+        self.push_toast(
+            "Joined channel",
+            format!("Joined {room_name}."),
+            ToastSeverity::Success,
+        );
+        Ok(())
+    }
+
+    pub fn leave_channel(&mut self) -> Result<(), SessionError> {
+        self.voice.disconnect()?;
+        Ok(())
+    }
+
+    pub fn toggle_mute(&mut self) -> Result<bool, SessionError> {
+        let next = !self.voice.is_muted();
+        self.voice.set_muted(next)?;
+        Ok(self.voice.is_muted())
+    }
+
+    pub fn toggle_deafen(&mut self) -> Result<bool, SessionError> {
+        let next = !self.voice.is_deafened();
+        self.voice.set_deafened(next)?;
+        Ok(self.voice.is_deafened())
+    }
+
+    pub fn set_push_to_talk_active(&mut self, active: bool) -> Result<(), SessionError> {
+        self.voice.set_transmitting(active)?;
+        Ok(())
+    }
+
+    /// Returns a cloned snapshot suitable for passing across threads to GTK4.
+    pub fn snapshot(&self) -> SessionSnapshot {
+        SessionSnapshot {
+            is_connected: self.is_connected,
+            server_info: self.server_info.clone(),
+            latency_ms: self.latency_ms,
+            flat_channels: self.flat_channels.clone(),
+            selected_channel_id: self.selected_channel_id.clone(),
+            active_channel_id: self.voice.active_channel_id().map(str::to_string),
+            voice_state: self.voice.connection_state().clone(),
+            is_muted: self.voice.is_muted(),
+            is_deafened: self.voice.is_deafened(),
+            is_transmitting: self.voice.is_transmitting(),
+            transmit_mode: self.transmit_mode,
+            presence: self.presence.clone(),
+            local_participants: self.voice.participants().to_vec(),
+        }
+    }
+
+    fn build_client(&self, base_url: &str) -> Result<MumboApiClient, ApiError> {
+        match &self.http_transport {
+            Some(transport) => MumboApiClient::with_transport(base_url, Arc::clone(transport)),
+            None => MumboApiClient::new(base_url),
+        }
+    }
+
+    fn require_client(&self) -> Result<&MumboApiClient, SessionError> {
+        self.api_client.as_ref().ok_or(SessionError::NotConnected)
+    }
+
+    fn apply_channels(&mut self, channels: Vec<Channel>) {
+        self.channels = channels;
+        self.rebuild_filtered_tree();
+    }
+
+    fn rebuild_filtered_tree(&mut self) {
+        if self.channels.is_empty() {
+            self.channel_tree.clear();
+            self.flat_channels.clear();
+            return;
+        }
+        let filtered = filter_channels_preserving_ancestors(&self.channels, &self.search_query);
+        self.channel_tree = build_channel_tree(&filtered);
+        self.flat_channels = flatten_channel_tree(&self.channel_tree);
+    }
+
+    fn push_toast(
+        &mut self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        severity: ToastSeverity,
+    ) {
+        self.latest_toast = Some(ToastMessage {
+            title: title.into(),
+            message: message.into(),
+            severity,
+        });
+    }
+}
+
+/// Filters channels by case-insensitive substring match against `name` or
+/// `description` while retaining every ancestor needed to preserve hierarchy.
+pub fn filter_channels_preserving_ancestors(channels: &[Channel], query: &str) -> Vec<Channel> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return channels.to_vec();
+    }
+    let needle = trimmed.to_lowercase();
+    let by_id: HashMap<&str, &Channel> = channels.iter().map(|c| (c.id.as_str(), c)).collect();
+    let mut keep: HashSet<&str> = HashSet::new();
+
+    for channel in channels {
+        if channel.name.to_lowercase().contains(&needle)
+            || channel.description.to_lowercase().contains(&needle)
+        {
+            let mut current_id = Some(channel.id.as_str());
+            while let Some(id) = current_id {
+                if !keep.insert(id) {
+                    break;
+                }
+                current_id = by_id.get(id).and_then(|c| c.parent_id.as_deref());
+            }
+        }
+    }
+
+    channels
+        .iter()
+        .filter(|c| keep.contains(c.id.as_str()))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{HttpRequest, HttpResponse};
+    use crate::voice::MockVoiceTransport;
+    use std::sync::Mutex;
+
+    struct QueueTransport {
+        responses: Mutex<Vec<HttpResponse>>,
+    }
+
+    impl QueueTransport {
+        fn new(responses: Vec<HttpResponse>) -> Arc<Self> {
+            Arc::new(Self {
+                responses: Mutex::new(responses),
+            })
+        }
+    }
+
+    impl HttpTransport for QueueTransport {
+        fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, ApiError> {
+            let mut q = self.responses.lock().unwrap();
+            if q.is_empty() {
+                return Err(ApiError::Transport("unexpected HTTP request".to_string()));
+            }
+            Ok(q.remove(0))
+        }
+    }
+
+    fn json_resp(status: u16, body: &str) -> HttpResponse {
+        HttpResponse {
+            status,
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn session_connect_tree_search_voice_and_delete_lifecycle() {
+        let http = QueueTransport::new(vec![
+            // connect: health, server_info, list_channels, list_presence
+            json_resp(200, r#"{"status":"ok"}"#),
+            json_resp(
+                200,
+                r#"{"name":"Mumbo Dev","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":3}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"channels":[
+                    {"id":"music","parent_id":"root","name":"Music","description":"Tunes","position":2,"max_users":0,"room_name":"mumbo-music","created_at":"2026-12-24T00:00:00Z"},
+                    {"id":"root","parent_id":null,"name":"Root","description":"Default","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-24T00:00:00Z"},
+                    {"id":"lofi","parent_id":"music","name":"Lo-Fi","description":"Chill beats","position":0,"max_users":0,"room_name":"mumbo-lofi","created_at":"2026-12-24T00:00:00Z"}
+                ]}"#,
+            ),
+            json_resp(200, r#"{"participants":[]}"#),
+            // join_channel: token
+            json_resp(
+                200,
+                r#"{"url":"ws://127.0.0.1:7880","token":"jwt-test","channel_id":"lofi","room_name":"mumbo-lofi","identity":"alice","display_name":"Alice","expires_at":"2026-12-25T00:00:00Z"}"#,
+            ),
+            // create_channel: POST + refresh GET
+            json_resp(
+                201,
+                r#"{"id":"gen","parent_id":"root","name":"General","description":"","position":1,"max_users":0,"room_name":"mumbo-gen","created_at":"2026-12-24T00:00:00Z"}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"channels":[
+                    {"id":"root","parent_id":null,"name":"Root","description":"Default","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-24T00:00:00Z"},
+                    {"id":"gen","parent_id":"root","name":"General","description":"","position":1,"max_users":0,"room_name":"mumbo-gen","created_at":"2026-12-24T00:00:00Z"},
+                    {"id":"music","parent_id":"root","name":"Music","description":"Tunes","position":2,"max_users":0,"room_name":"mumbo-music","created_at":"2026-12-24T00:00:00Z"},
+                    {"id":"lofi","parent_id":"music","name":"Lo-Fi","description":"Chill beats","position":0,"max_users":0,"room_name":"mumbo-lofi","created_at":"2026-12-24T00:00:00Z"}
+                ]}"#,
+            ),
+            // delete_channel("lofi"): DELETE + refresh GET
+            HttpResponse {
+                status: 204,
+                body: Vec::new(),
+            },
+            json_resp(
+                200,
+                r#"{"channels":[
+                    {"id":"root","parent_id":null,"name":"Root","description":"Default","position":0,"max_users":0,"room_name":"mumbo-root","created_at":"2026-12-24T00:00:00Z"},
+                    {"id":"gen","parent_id":"root","name":"General","description":"","position":1,"max_users":0,"room_name":"mumbo-gen","created_at":"2026-12-24T00:00:00Z"},
+                    {"id":"music","parent_id":"root","name":"Music","description":"Tunes","position":2,"max_users":0,"room_name":"mumbo-music","created_at":"2026-12-24T00:00:00Z"}
+                ]}"#,
+            ),
+        ]);
+
+        let mut session =
+            MumboSessionState::with_http_transport(Box::new(MockVoiceTransport::new()), Some(http));
+
+        let bookmark = ServerBookmark {
+            id: "dev".to_string(),
+            name: "Dev".to_string(),
+            base_url: "http://127.0.0.1:8080".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+        };
+        session.connect(bookmark).expect("connect");
+        assert!(session.is_connected());
+        assert_eq!(session.selected_channel_id(), Some("root"));
+
+        // Verify deterministic tree order from mumbo-core.
+        let flat: Vec<(&str, usize)> = session
+            .flat_channels()
+            .iter()
+            .map(|e| (e.channel.id.as_str(), e.depth))
+            .collect();
+        assert_eq!(flat, vec![("root", 0), ("music", 1), ("lofi", 2)]);
+
+        // Search preserves ancestors.
+        session.set_search_query("chill");
+        let filtered: Vec<&str> = session
+            .flat_channels()
+            .iter()
+            .map(|e| e.channel.id.as_str())
+            .collect();
+        assert_eq!(filtered, vec!["root", "music", "lofi"]);
+        session.set_search_query("");
+
+        // Join voice and toggle mute/deafen.
+        session.join_channel("lofi").expect("join");
+        assert_eq!(session.active_channel_id(), Some("lofi"));
+        assert!(session.toggle_deafen().expect("deafen"));
+        assert!(session.is_deafened());
+        assert!(session.is_muted());
+
+        // Create channel.
+        let created = session
+            .create_channel(CreateChannelRequest {
+                parent_id: "root".to_string(),
+                name: "General".to_string(),
+                description: String::new(),
+                position: 1,
+                max_users: 0,
+            })
+            .expect("create");
+        assert_eq!(created.id, "gen");
+        assert_eq!(session.selected_channel_id(), Some("gen"));
+
+        // Deleting active voice channel disconnects voice automatically.
+        session.delete_channel("lofi").expect("delete active");
+        assert_eq!(session.active_channel_id(), None);
+        assert_eq!(session.voice_state(), &VoiceConnectionState::Disconnected);
+        assert_eq!(session.channels().len(), 3);
+
+        session.disconnect().expect("disconnect");
+        assert!(!session.is_connected());
+        assert!(session.channels().is_empty());
+    }
+
+    #[test]
+    fn bookmark_crud_and_disconnected_guards() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        assert_eq!(session.bookmarks().len(), 1);
+        assert!(matches!(
+            session.refresh_channels(),
+            Err(SessionError::NotConnected)
+        ));
+
+        session.add_or_update_bookmark(ServerBookmark {
+            id: "prod".to_string(),
+            name: "Prod".to_string(),
+            base_url: "http://127.0.0.1:8081".to_string(),
+            identity: "bob".to_string(),
+            display_name: "Bob".to_string(),
+        });
+        assert_eq!(session.bookmarks().len(), 2);
+        assert!(session.remove_bookmark("prod"));
+        assert!(!session.remove_bookmark("missing"));
+        assert_eq!(session.bookmarks().len(), 1);
+    }
+
+    #[test]
+    fn reconnect_to_new_server_resets_selected_channel_and_bumps_epoch() {
+        let http = QueueTransport::new(vec![
+            json_resp(200, r#"{"status":"ok"}"#),
+            json_resp(
+                200,
+                r#"{"name":"Server A","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root-a","channel_count":1}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"channels":[{"id":"root-a","parent_id":null,"name":"Root A","description":"","position":0,"max_users":0,"room_name":"mumbo-root-a","created_at":"2026-12-24T00:00:00Z"}]}"#,
+            ),
+            json_resp(200, r#"{"participants":[]}"#),
+            json_resp(200, r#"{"status":"ok"}"#),
+            json_resp(
+                200,
+                r#"{"name":"Server B","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root-b","channel_count":1}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"channels":[{"id":"root-b","parent_id":null,"name":"Root B","description":"","position":0,"max_users":0,"room_name":"mumbo-root-b","created_at":"2026-12-24T00:00:00Z"}]}"#,
+            ),
+            json_resp(200, r#"{"participants":[]}"#),
+        ]);
+
+        let mut session =
+            MumboSessionState::with_http_transport(Box::new(MockVoiceTransport::new()), Some(http));
+        let epoch0 = session.connection_epoch();
+        session
+            .connect(ServerBookmark::default_local())
+            .expect("connect A");
+        assert_eq!(session.selected_channel_id(), Some("root-a"));
+        let epoch1 = session.connection_epoch();
+        assert!(epoch1 > epoch0);
+
+        session.set_selected_channel_id(Some("stale-channel".to_string()));
+        session
+            .connect(ServerBookmark {
+                id: "b".to_string(),
+                name: "B".to_string(),
+                base_url: "http://127.0.0.1:8081".to_string(),
+                identity: "alice".to_string(),
+                display_name: "Alice".to_string(),
+            })
+            .expect("connect B");
+        assert_eq!(session.selected_channel_id(), Some("root-b"));
+        assert!(session.connection_epoch() > epoch1);
+    }
+}

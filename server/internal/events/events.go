@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -13,6 +14,8 @@ const (
 	DefaultLogCapacity = 256
 	// DefaultListLimit is the default maximum number of events returned by List.
 	DefaultListLimit = 50
+	// DefaultSubscriberBuffer is the default per-subscriber buffered event capacity.
+	DefaultSubscriberBuffer = 64
 )
 
 // Event represents a single structured control-plane diagnostic event.
@@ -24,6 +27,46 @@ type Event struct {
 	Data      map[string]any `json:"data,omitempty"`
 }
 
+// Subscription represents a bounded, non-blocking live event subscriber.
+type Subscription struct {
+	Events <-chan Event
+
+	log       *Log
+	ch        chan Event
+	types     map[string]struct{}
+	dropped   atomic.Uint64
+	closeOnce sync.Once
+}
+
+// TakeDropped returns and resets the number of events dropped for this
+// subscriber due to slow consumption since the last call.
+func (s *Subscription) TakeDropped() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.dropped.Swap(0)
+}
+
+// Close unsubscribes and closes the subscription event channel.
+func (s *Subscription) Close() {
+	if s == nil {
+		return
+	}
+	s.closeOnce.Do(func() {
+		if s.log != nil {
+			s.log.unsubscribe(s)
+		}
+	})
+}
+
+func (s *Subscription) matches(eventType string) bool {
+	if len(s.types) == 0 {
+		return true
+	}
+	_, ok := s.types[eventType]
+	return ok
+}
+
 // Log is a thread-safe fixed-capacity ring buffer of recent diagnostic events.
 type Log struct {
 	mu            sync.RWMutex
@@ -33,6 +76,7 @@ type Log struct {
 	mcpToolCalls  uint64
 	mcpToolErrors uint64
 	items         []Event
+	subs          map[*Subscription]struct{}
 	now           func() time.Time
 }
 
@@ -46,11 +90,13 @@ func NewLog(capacity int) *Log {
 		capacity: capacity,
 		nextID:   1,
 		items:    make([]Event, 0, capacity),
+		subs:     make(map[*Subscription]struct{}),
 		now:      func() time.Time { return time.Now().UTC() },
 	}
 }
 
-// Record appends a new event to the ring buffer, evicting the oldest entry if full.
+// Record appends a new redacted event to the ring buffer, evicting the oldest
+// entry if full, and fans out non-blockingly to active subscribers.
 func (l *Log) Record(eventType, summary string, data map[string]any) Event {
 	if l == nil {
 		return Event{}
@@ -58,22 +104,22 @@ func (l *Log) Record(eventType, summary string, data map[string]any) Event {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	var copied map[string]any
+	var redacted map[string]any
 	if len(data) > 0 {
-		copied = maps.Clone(data)
+		redacted = RedactMap(data)
 	}
 	ev := Event{
 		ID:        l.nextID,
 		Timestamp: l.now(),
 		Type:      strings.TrimSpace(eventType),
-		Summary:   strings.TrimSpace(summary),
-		Data:      copied,
+		Summary:   RedactString(strings.TrimSpace(summary)),
+		Data:      redacted,
 	}
 	l.nextID++
 	l.totalRecorded++
 	if ev.Type == "mcp_tool_call" {
 		l.mcpToolCalls++
-		if isErr, ok := copied["is_error"].(bool); ok && isErr {
+		if isErr, ok := redacted["is_error"].(bool); ok && isErr {
 			l.mcpToolErrors++
 		}
 	}
@@ -84,7 +130,138 @@ func (l *Log) Record(eventType, summary string, data map[string]any) Event {
 	} else {
 		l.items = append(l.items, ev)
 	}
+
+	for sub := range l.subs {
+		if !sub.matches(ev.Type) {
+			continue
+		}
+		select {
+		case sub.ch <- cloneEvent(ev):
+		default:
+			// Drop the oldest unread event so slow subscribers never block Record.
+			select {
+			case <-sub.ch:
+				sub.dropped.Add(1)
+			default:
+			}
+			select {
+			case sub.ch <- cloneEvent(ev):
+			default:
+				sub.dropped.Add(1)
+			}
+		}
+	}
+
 	return cloneEvent(ev)
+}
+
+// Subscribe registers a bounded subscriber for live events matching types
+// (empty matches all event types).
+func (l *Log) Subscribe(bufferSize int, types []string) *Subscription {
+	_, _, sub := l.SubscribeWithReplay(0, bufferSize, types)
+	return sub
+}
+
+// SubscribeWithReplay atomically collects retained events with ID > afterID
+// matching types and registers a live subscriber so no events are missed or
+// duplicated across the replay handoff. The returned gap boolean is true when
+// events strictly after afterID were already evicted or the log was reset.
+func (l *Log) SubscribeWithReplay(afterID uint64, bufferSize int, types []string) (replayed []Event, gap bool, sub *Subscription) {
+	if l == nil {
+		ch := make(chan Event)
+		close(ch)
+		return nil, false, &Subscription{Events: ch}
+	}
+	if bufferSize <= 0 {
+		bufferSize = DefaultSubscriberBuffer
+	}
+	typeSet := makeTypeFilter(types)
+
+	ch := make(chan Event, bufferSize)
+	sub = &Subscription{
+		Events: ch,
+		log:    l,
+		ch:     ch,
+		types:  typeSet,
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if afterID > 0 {
+		replayed, gap = l.listAfterLocked(afterID, typeSet)
+	}
+	l.subs[sub] = struct{}{}
+	return replayed, gap, sub
+}
+
+// ListAfter returns retained events with ID > afterID matching types in
+// chronological order, plus whether a replay gap occurred.
+func (l *Log) ListAfter(afterID uint64, types []string) ([]Event, bool) {
+	if l == nil || afterID == 0 {
+		return []Event{}, false
+	}
+	typeSet := makeTypeFilter(types)
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.listAfterLocked(afterID, typeSet)
+}
+
+func (l *Log) listAfterLocked(afterID uint64, typeSet map[string]struct{}) ([]Event, bool) {
+	if afterID == 0 {
+		return []Event{}, false
+	}
+	gap := false
+	if len(l.items) == 0 {
+		if l.nextID > afterID+1 || afterID >= l.nextID {
+			gap = true
+		}
+		return []Event{}, gap
+	}
+	oldestID := l.items[0].ID
+	if oldestID > afterID+1 || afterID >= l.nextID {
+		gap = true
+	}
+	matched := make([]Event, 0, len(l.items))
+	for _, ev := range l.items {
+		if ev.ID <= afterID {
+			continue
+		}
+		if len(typeSet) > 0 {
+			if _, ok := typeSet[ev.Type]; !ok {
+				continue
+			}
+		}
+		matched = append(matched, cloneEvent(ev))
+	}
+	return matched, gap
+}
+
+func (l *Log) unsubscribe(sub *Subscription) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, ok := l.subs[sub]; ok {
+		delete(l.subs, sub)
+		close(sub.ch)
+	}
+}
+
+func makeTypeFilter(types []string) map[string]struct{} {
+	if len(types) == 0 {
+		return nil
+	}
+	var set map[string]struct{}
+	for _, t := range types {
+		name := strings.TrimSpace(t)
+		if name == "" {
+			continue
+		}
+		if set == nil {
+			set = make(map[string]struct{})
+		}
+		set[name] = struct{}{}
+	}
+	return set
 }
 
 // List returns the last `limit` matching events in chronological order (oldest first).
@@ -163,7 +340,7 @@ func (l *Log) Reset() {
 
 func cloneEvent(ev Event) Event {
 	if len(ev.Data) > 0 {
-		ev.Data = maps.Clone(ev.Data)
+		ev.Data = CloneMap(ev.Data)
 	}
 	return ev
 }

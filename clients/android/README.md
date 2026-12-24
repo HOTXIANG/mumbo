@@ -1,25 +1,25 @@
 # Mumbo Android Client
 
-Native Android client built with **Kotlin**, **Jetpack Compose**, and the **LiveKit Android SDK** (`io.livekit:livekit-android`).
+Native Android client built with **Kotlin**, **Jetpack Compose**, Material 3, and the **LiveKit Android SDK** (`io.livekit:livekit-android`).
 
 ## Status
 
-Scaffold & architecture baseline (M0). Gradle wrapper (`gradlew`) and Compose UI implementation are scheduled for M3 — see [ARCHITECTURE.md](ARCHITECTURE.md).
+Bootstrapped multi-module Gradle project (M3). Debug loopback MCP bridge (`core-mcp/`) remains planned.
 
-## Planned Module Layout
+## Module Layout
 
 ```text
 clients/android/
-├── app/                 # Android application entry, MainActivity, Compose theme, navigation
-├── core-network/        # Mumbo Go Control Plane REST client (OkHttp/Retrofit + kotlinx.serialization)
-├── core-voice/          # VoiceTransport interface & LiveKit Android SDK implementation
-├── core-mcp/            # Debug-only loopback MCP bridge (127.0.0.1:8083 via adb forward)
-└── feature-channels/    # Channel tree, participant list, PTT overlay, mute/deafen controls
+├── app/                 # Android application entry, MainActivity, Material 3 theme, permission & service wiring
+├── core-network/        # Pure JVM DTOs, channel tree utilities, and OkHttp REST client (`protocol/openapi.yaml`)
+├── core-voice/          # `VoiceTransport` contract, `FakeVoiceTransport`, LiveKit Android SDK adapter, `VoiceForegroundService`
+├── core-mcp/            # Planned debug-only loopback MCP bridge (127.0.0.1:8083 via adb forward)
+└── feature-channels/    # `ChannelSessionViewModel` (`StateFlow`), Material 3 server list and channel tree screens
 ```
 
 ## Alignment with Mumbo Control Plane
 
-Consumes the same REST contract documented in `protocol/openapi.yaml`:
+Consumes the REST contract documented in `protocol/openapi.yaml`:
 
 - `GET /healthz`
 - `GET /api/v1/server`
@@ -27,7 +27,18 @@ Consumes the same REST contract documented in `protocol/openapi.yaml`:
 - `POST /api/v1/channels`
 - `DELETE /api/v1/channels/{id}`
 - `POST /api/v1/channels/{id}/token`
+- `GET /api/v1/presence`
 
-## CI Behavior
+## Build & Test
 
-`.github/workflows/ci-android.yml` validates scaffold layout until `gradlew` is committed, then automatically switches to Gradle build/unit-test checks.
+Requires **JDK 17** and an Android SDK with API 35 installed (`ANDROID_HOME`).
+
+```bash
+cd clients/android
+./gradlew :core-network:test testDebugUnitTest assembleDebug --no-daemon
+```
+
+## Connecting to Local `mumbo-server`
+
+- **Android emulator:** `http://10.0.2.2:8080` (maps to host `127.0.0.1:8080`). Debug builds enable cleartext traffic in `app/src/debug/AndroidManifest.xml`; release builds require HTTPS/WSS.
+- **Physical device over USB:** run `adb reverse tcp:8080 tcp:8080` and `adb reverse tcp:7880 tcp:7880`, then use `http://127.0.0.1:8080`.

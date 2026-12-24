@@ -6,8 +6,11 @@
  *
  * Ownership rules:
  * - mumbo_core_version() returns a static NUL-terminated UTF-8 string; DO NOT free it.
- * - All other non-null char* return values are heap-allocated by Rust and MUST be
- *   released with mumbo_core_free_string().
+ * - All other non-null char* return values (mumbo_core_build_channel_tree_json,
+ *   mumbo_core_flatten_channel_tree_json, mumbo_core_mcp_handle_json) are
+ *   heap-allocated by Rust and MUST be released with mumbo_core_free_string().
+ * - Opaque ClientMcpHandle* pointers returned by mumbo_core_mcp_create() MUST
+ *   be released with mumbo_core_mcp_destroy().
  *
  * License: Apache-2.0
  */
@@ -50,6 +53,33 @@ char *mumbo_core_flatten_channel_tree_json(const char *channels_response_json);
  * Passing NULL is a safe no-op. Each non-null pointer must be freed at most once.
  */
 void mumbo_core_free_string(char *ptr);
+
+/**
+ * Opaque handle owning a thread-safe ClientMcpServer instance.
+ */
+typedef struct ClientMcpHandle ClientMcpHandle;
+
+/**
+ * Creates a new client MCP debug bridge handle for the given platform label.
+ * Passing NULL or an empty string defaults the platform label to "desktop".
+ *
+ * Free non-null handles with mumbo_core_mcp_destroy().
+ */
+ClientMcpHandle *mumbo_core_mcp_create(const char *platform);
+
+/**
+ * Dispatches a JSON-RPC 2.0 MCP request string against handle.
+ *
+ * Returns NULL on null pointers, invalid UTF-8, or JSON-RPC notifications
+ * that require no reply. Free non-null results with mumbo_core_free_string().
+ */
+char *mumbo_core_mcp_handle_json(ClientMcpHandle *handle, const char *request_json);
+
+/**
+ * Destroys a handle previously returned by mumbo_core_mcp_create().
+ * Passing NULL is a safe no-op. Each non-null handle must be destroyed at most once.
+ */
+void mumbo_core_mcp_destroy(ClientMcpHandle *handle);
 
 #ifdef __cplusplus
 }

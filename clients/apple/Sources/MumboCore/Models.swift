@@ -408,6 +408,55 @@ public struct MumboChatMessage: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+public struct MumboConnectionStats: Equatable, Sendable {
+    public let serverName: String
+    public let roomName: String
+    public let channelName: String
+    public let connectionQuality: String
+    public let rttMs: Double?
+    public let inboundBitrateKbps: Double
+    public let outboundBitrateKbps: Double
+    public let packetsLost: Int64
+    public let jitterMs: Double?
+    public let audioCodec: String
+    public let sampleRateHz: Int
+    public let activeInputPluginCount: Int
+    public let activeMasterPluginCount: Int
+    public let updatedAt: Date
+
+    public init(
+        serverName: String,
+        roomName: String,
+        channelName: String,
+        connectionQuality: String = "unknown",
+        rttMs: Double? = nil,
+        inboundBitrateKbps: Double = 0,
+        outboundBitrateKbps: Double = 0,
+        packetsLost: Int64 = 0,
+        jitterMs: Double? = nil,
+        audioCodec: String = "opus",
+        sampleRateHz: Int = 48_000,
+        activeInputPluginCount: Int = 0,
+        activeMasterPluginCount: Int = 0,
+        updatedAt: Date = Date()
+    ) {
+        self.serverName = serverName
+        self.roomName = roomName
+        self.channelName = channelName
+        self.connectionQuality = connectionQuality
+        self.rttMs = rttMs
+        self.inboundBitrateKbps = inboundBitrateKbps
+        self.outboundBitrateKbps = outboundBitrateKbps
+        self.packetsLost = packetsLost
+        self.jitterMs = jitterMs
+        self.audioCodec = audioCodec
+        self.sampleRateHz = sampleRateHz
+        self.activeInputPluginCount = activeInputPluginCount
+        self.activeMasterPluginCount = activeMasterPluginCount
+        self.updatedAt = updatedAt
+    }
+}
+
 public enum MumboTransmitMode: String, Codable, CaseIterable, Equatable, Sendable {
     case vad
     case ptt
