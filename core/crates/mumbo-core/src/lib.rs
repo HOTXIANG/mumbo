@@ -160,8 +160,11 @@ pub struct FlatChannelEntry {
     pub depth: usize,
 }
 
-/// Builds a deterministic hierarchical channel tree sorted by `(position, name, id)`.
+/// Builds a deterministic hierarchical channel tree sorted by `(position, lower(name), id)`.
 /// Channels whose `parent_id` is `None` or missing from `channels` become top-level roots.
+/// Cyclic parent graphs (including self-parenting) are not dropped: after building normal
+/// roots, remaining unplaced cycle members are deterministically promoted as fallback roots
+/// in `(position, lower(name), id)` order without duplicating channel IDs.
 pub fn build_channel_tree(channels: &[Channel]) -> Vec<ChannelNode> {
     let known_ids: HashSet<&str> = channels.iter().map(|c| c.id.as_str()).collect();
     let mut grouped: HashMap<Option<&str>, Vec<&Channel>> = HashMap::new();
@@ -174,41 +177,64 @@ pub fn build_channel_tree(channels: &[Channel]) -> Vec<ChannelNode> {
         grouped.entry(parent_key).or_default().push(channel);
     }
 
+    fn cmp_channels(a: &Channel, b: &Channel) -> std::cmp::Ordering {
+        a.position
+            .cmp(&b.position)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    }
+
+    fn build_subtree<'a>(
+        ch: &'a Channel,
+        grouped: &HashMap<Option<&'a str>, Vec<&'a Channel>>,
+        placed: &mut HashSet<&'a str>,
+    ) -> Option<ChannelNode> {
+        if !placed.insert(ch.id.as_str()) {
+            return None;
+        }
+        let children = build_children(Some(ch.id.as_str()), grouped, placed);
+        Some(ChannelNode {
+            channel: ch.clone(),
+            children,
+        })
+    }
+
     fn build_children<'a>(
         parent_id: Option<&str>,
         grouped: &HashMap<Option<&'a str>, Vec<&'a Channel>>,
-        visiting: &mut HashSet<&'a str>,
+        placed: &mut HashSet<&'a str>,
     ) -> Vec<ChannelNode> {
         let Some(items) = grouped.get(&parent_id) else {
             return Vec::new();
         };
 
         let mut sorted = items.clone();
-        sorted.sort_by(|a, b| {
-            a.position
-                .cmp(&b.position)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        sorted.sort_by(|a, b| cmp_channels(a, b));
 
         let mut nodes = Vec::with_capacity(sorted.len());
         for ch in sorted {
-            if !visiting.insert(ch.id.as_str()) {
-                continue;
+            if let Some(node) = build_subtree(ch, grouped, placed) {
+                nodes.push(node);
             }
-            let children = build_children(Some(ch.id.as_str()), grouped, visiting);
-            visiting.remove(ch.id.as_str());
-            nodes.push(ChannelNode {
-                channel: ch.clone(),
-                children,
-            });
         }
         nodes
     }
 
-    let mut visiting = HashSet::new();
-    build_children(None, &grouped, &mut visiting)
+    let mut placed = HashSet::new();
+    let mut roots = build_children(None, &grouped, &mut placed);
+
+    let mut remaining: Vec<&Channel> = channels
+        .iter()
+        .filter(|ch| !placed.contains(ch.id.as_str()))
+        .collect();
+    remaining.sort_by(|a, b| cmp_channels(a, b));
+    for ch in remaining {
+        if let Some(node) = build_subtree(ch, &grouped, &mut placed) {
+            roots.push(node);
+        }
+    }
+
+    roots
 }
 
 /// Filters a channel tree case-insensitively by channel name, description, or
@@ -646,20 +672,34 @@ mod tests {
             .collect();
         assert_eq!(
             root_children,
-            vec!["first", "a", "dup-1", "dup-2", "b", "z"]
+            vec!["first", "a", "b", "dup-1", "dup-2", "z"]
         );
     }
 
     #[test]
-    fn build_channel_tree_guards_against_self_and_cyclic_parents() {
+    fn build_channel_tree_promotes_cyclic_parents_deterministically() {
         let self_cycle = vec![sample_channel("self", Some("self"), "Self", 0)];
-        assert!(build_channel_tree(&self_cycle).is_empty());
+        let self_tree = build_channel_tree(&self_cycle);
+        assert_eq!(
+            flatten_channel_tree(&self_tree)
+                .iter()
+                .map(|e| (e.channel.id.as_str(), e.depth))
+                .collect::<Vec<_>>(),
+            vec![("self", 0)]
+        );
 
         let pure_cycle = vec![
-            sample_channel("c1", Some("c2"), "One", 0),
-            sample_channel("c2", Some("c1"), "Two", 0),
+            sample_channel("cyc-b", Some("cyc-a"), "Beta", 0),
+            sample_channel("cyc-a", Some("cyc-b"), "Alpha", 0),
         ];
-        assert!(build_channel_tree(&pure_cycle).is_empty());
+        let pure_tree = build_channel_tree(&pure_cycle);
+        assert_eq!(
+            flatten_channel_tree(&pure_tree)
+                .iter()
+                .map(|e| (e.channel.id.as_str(), e.depth))
+                .collect::<Vec<_>>(),
+            vec![("cyc-a", 0), ("cyc-b", 1)]
+        );
 
         let reachable_cycle = vec![
             sample_channel("root", None, "Root", 0),

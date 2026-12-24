@@ -435,8 +435,21 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
         }
 
-        var visiting = new HashSet<string>(StringComparer.Ordinal);
-        return BuildChildren(roots, byParent, visiting);
+        var placed = new HashSet<string>(StringComparer.Ordinal);
+        List<ChannelNode> tree = BuildChildren(roots, byParent, placed);
+
+        var remaining = channels.Where(c => !placed.Contains(c.Id)).ToList();
+        remaining.Sort(CompareChannels);
+        foreach (Channel channel in remaining)
+        {
+            ChannelNode? node = BuildSubtree(channel, byParent, placed);
+            if (node is not null)
+            {
+                tree.Add(node);
+            }
+        }
+
+        return tree;
     }
 
     /// <summary>
@@ -460,10 +473,26 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
     }
 
+    private static ChannelNode? BuildSubtree(
+        Channel channel,
+        Dictionary<string, List<Channel>> byParent,
+        HashSet<string> placed)
+    {
+        if (!placed.Add(channel.Id))
+        {
+            return null;
+        }
+
+        IReadOnlyList<ChannelNode> children = byParent.TryGetValue(channel.Id, out List<Channel>? childItems)
+            ? BuildChildren(childItems, byParent, placed)
+            : [];
+        return new ChannelNode(channel, children);
+    }
+
     private static List<ChannelNode> BuildChildren(
         List<Channel> items,
         Dictionary<string, List<Channel>> byParent,
-        HashSet<string> visiting)
+        HashSet<string> placed)
     {
         var sorted = new List<Channel>(items);
         sorted.Sort(CompareChannels);
@@ -471,16 +500,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         var nodes = new List<ChannelNode>(sorted.Count);
         foreach (Channel channel in sorted)
         {
-            if (!visiting.Add(channel.Id))
+            ChannelNode? node = BuildSubtree(channel, byParent, placed);
+            if (node is not null)
             {
-                continue;
+                nodes.Add(node);
             }
-
-            IReadOnlyList<ChannelNode> children = byParent.TryGetValue(channel.Id, out List<Channel>? childItems)
-                ? BuildChildren(childItems, byParent, visiting)
-                : [];
-            visiting.Remove(channel.Id);
-            nodes.Add(new ChannelNode(channel, children));
         }
 
         return nodes;
@@ -498,12 +522,6 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         if (byLowerName != 0)
         {
             return byLowerName;
-        }
-
-        int byName = string.CompareOrdinal(a.Name, b.Name);
-        if (byName != 0)
-        {
-            return byName;
         }
 
         return string.CompareOrdinal(a.Id, b.Id);

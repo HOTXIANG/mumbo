@@ -44,6 +44,7 @@ export interface McpResourceDefinition {
   uri: string;
   name: string;
   mimeType?: string;
+  description?: string;
 }
 
 export interface McpPromptArgument {
@@ -501,6 +502,9 @@ export class MumboWebClientMCPBridge {
       case "client_select_channel": {
         const channelId = typeof args.channel_id === "string" ? args.channel_id.trim() : "";
         if (!channelId) return errorToolResult("channel_id is required");
+        if (this.channels.length > 0 && !this.channels.some((c) => c.id === channelId)) {
+          return errorToolResult(`unknown channel_id: ${channelId}`);
+        }
         this.selectedChannelId = channelId;
         this.recordEvent("channel_selected", channelId, { channel_id: channelId });
         return jsonToolResult({ selected_channel_id: channelId });
@@ -935,11 +939,13 @@ function webToolDefinitions(): McpToolDefinition[] {
     },
     {
       name: "client_select_channel",
-      description: "Select a channel in the client state by channel_id.",
+      description:
+        "Select a channel in the client state by channel_id. Returns isError=true when channels are synced and do not contain channel_id; when zero channels are synced, any non-empty channel_id is accepted.",
       inputSchema: {
         type: "object",
+        additionalProperties: false,
         required: ["channel_id"],
-        properties: { channel_id: { type: "string" } },
+        properties: { channel_id: { type: "string", minLength: 1 } },
       },
     },
     {
@@ -947,13 +953,14 @@ function webToolDefinitions(): McpToolDefinition[] {
       description: "Connect the client's voice transport using explicit join token parameters.",
       inputSchema: {
         type: "object",
+        additionalProperties: false,
         required: ["channel_id", "room_name", "url", "token", "identity"],
         properties: {
-          channel_id: { type: "string" },
-          room_name: { type: "string" },
-          url: { type: "string" },
-          token: { type: "string" },
-          identity: { type: "string" },
+          channel_id: { type: "string", minLength: 1 },
+          room_name: { type: "string", minLength: 1 },
+          url: { type: "string", minLength: 1 },
+          token: { type: "string", minLength: 1 },
+          identity: { type: "string", minLength: 1 },
           display_name: { type: "string" },
         },
       },
@@ -968,6 +975,7 @@ function webToolDefinitions(): McpToolDefinition[] {
       description: "Update mute and/or deafen state (enforcing deafened=true implies muted=true).",
       inputSchema: {
         type: "object",
+        additionalProperties: false,
         properties: {
           muted: { type: "boolean" },
           deafened: { type: "boolean" },
@@ -979,6 +987,7 @@ function webToolDefinitions(): McpToolDefinition[] {
       description: "List participants currently tracked by the client, optionally filtered by channel_id.",
       inputSchema: {
         type: "object",
+        additionalProperties: false,
         properties: { channel_id: { type: "string" } },
       },
     },
@@ -987,7 +996,10 @@ function webToolDefinitions(): McpToolDefinition[] {
       description: "Read recent client debug events.",
       inputSchema: {
         type: "object",
-        properties: { limit: { type: "integer" } },
+        additionalProperties: false,
+        properties: {
+          limit: { type: "integer", minimum: 1, maximum: MAX_EVENT_LOG_CAPACITY, default: DEFAULT_EVENT_LIMIT },
+        },
       },
     },
     {
@@ -995,8 +1007,27 @@ function webToolDefinitions(): McpToolDefinition[] {
       description: "Replace the client's cached channel list for offline UI and tree debugging.",
       inputSchema: {
         type: "object",
+        additionalProperties: false,
         required: ["channels"],
-        properties: { channels: { type: "array" } },
+        properties: {
+          channels: {
+            type: "array",
+            items: {
+              type: "object",
+              required: ["id", "name", "room_name"],
+              properties: {
+                id: { type: "string" },
+                parent_id: { type: ["string", "null"] },
+                name: { type: "string" },
+                description: { type: "string" },
+                position: { type: "integer" },
+                max_users: { type: "integer" },
+                room_name: { type: "string" },
+                created_at: { type: "string" },
+              },
+            },
+          },
+        },
       },
     },
     {
@@ -1004,10 +1035,11 @@ function webToolDefinitions(): McpToolDefinition[] {
       description: "Upsert or remove a mock participant for offline UI, speaking indicator, and presence debugging.",
       inputSchema: {
         type: "object",
+        additionalProperties: false,
         required: ["action", "id"],
         properties: {
           action: { type: "string", enum: ["upsert", "remove"] },
-          id: { type: "string" },
+          id: { type: "string", minLength: 1 },
           display_name: { type: "string" },
           channel_id: { type: "string" },
           is_muted: { type: "boolean" },
@@ -1128,7 +1160,12 @@ function webResourceDefinitions(): McpResourceDefinition[] {
     { uri: "mumbo-client://channels", name: "Client Channel Tree", mimeType: "application/json" },
     { uri: "mumbo-client://participants", name: "Client Participants", mimeType: "application/json" },
     { uri: "mumbo-client://events", name: "Client Debug Events", mimeType: "application/json" },
-    { uri: "mumbo-client://media-qos", name: "Client Media QoS", mimeType: "application/json" },
+    {
+      uri: "mumbo-client://media-qos",
+      name: "Client Media QoS",
+      mimeType: "application/json",
+      description: "Aggregated client media QoS snapshot without candidate IPs, TURN credentials, or room JWTs.",
+    },
     { uri: "mumbo-client://chat", name: "Client Chat Messages", mimeType: "application/json" },
     { uri: "mumbo-client://audio", name: "Client Audio Devices & Mode", mimeType: "application/json" },
   ];
