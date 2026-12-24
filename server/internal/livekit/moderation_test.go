@@ -134,6 +134,7 @@ func TestTwirpRoomManagerModerationRPCs(t *testing.T) {
 					CanSubscribe:      true,
 					CanPublish:        true,
 					CanPublishData:    false,
+					CanPublishSources: []lkproto.TrackSource{lkproto.TrackSource_MICROPHONE},
 					CanUpdateMetadata: true,
 				},
 			})
@@ -249,6 +250,9 @@ func TestTwirpRoomManagerModerationRPCs(t *testing.T) {
 	}
 	if gotUpdatedPerm == nil || gotUpdatedPerm.CanSubscribe || !gotUpdatedPerm.CanPublish || gotUpdatedPerm.CanPublishData || !gotUpdatedPerm.CanUpdateMetadata {
 		t.Fatalf("permissions were not merged accurately: %+v", gotUpdatedPerm)
+	}
+	if len(gotUpdatedPerm.CanPublishSources) != 1 || gotUpdatedPerm.CanPublishSources[0] != lkproto.TrackSource_MICROPHONE {
+		t.Fatalf("CanPublishSources was clobbered during partial update: %+v", gotUpdatedPerm.CanPublishSources)
 	}
 	if snap == nil || snap.CanSubscribe || !snap.CanPublish || len(snap.AudioTracks) != 1 || snap.AudioTracks[0].SID != "TR_123" {
 		t.Fatalf("unexpected participant snapshot: %+v", snap)

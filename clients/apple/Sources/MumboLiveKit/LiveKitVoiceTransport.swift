@@ -29,6 +29,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public private(set) var lastDisconnectReason: MumboDisconnectReason?
     public private(set) var isMuted: Bool = false
     public private(set) var isDeafened: Bool = false
+    public private(set) var isServerMuted: Bool = false
+    public private(set) var isServerDeafened: Bool = false
     public private(set) var localAudioLevel: Float = 0.0
     public private(set) var participants: [MumboParticipant] = []
     public private(set) var inputDevices: [MumboAudioDevice] = []
@@ -200,7 +202,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     private func shouldEnableMicrophoneCapture() -> Bool {
-        if isDeafened || isIdleHardwareMuted {
+        if isDeafened || isServerMuted || isServerDeafened || isIdleHardwareMuted {
             return false
         }
         return inStreamAudioGatingEnabled ? true : !isMuted
@@ -383,6 +385,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             LiveKitAudioRackBridge.shared.attachProcessors()
             syncInputGateState()
             attachNoiseCancellationProcessorIfNeeded()
+            applyLocalServerModeration(from: newRoom.localParticipant.permissions)
             applyAllRemoteAudioPlayoutVolumes(in: newRoom)
 
             let shouldEnableMicNow = shouldEnableMicrophoneCapture()
@@ -494,6 +497,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         lastPublishedAudioConfig = nil
         configuredChannelMediaACL = .audioOnly
         sfuChannelMediaACL = nil
+        isServerMuted = false
+        isServerDeafened = false
         isScreenShareEnabled = false
         isCameraEnabled = false
         screenShareCaptureBackend = nil
@@ -503,6 +508,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         activeServerURL = ""
         participants = []
         localAudioLevel = 0.0
+        isServerMuted = false
+        isServerDeafened = false
         participantVolumes.removeAll()
         locallyMutedParticipantIDs.removeAll()
 
@@ -765,7 +772,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     public func setMuted(_ muted: Bool) async throws {
-        if room != nil, case .connected = connectionState, !muted && !isDeafened {
+        if room != nil, case .connected = connectionState, !muted && !isDeafened && !isServerMuted && !isServerDeafened {
             let authGeneration = connectionGeneration
             try await ensureMicrophoneAuthorization(requestIfNeeded: true)
             guard authGeneration == connectionGeneration,
@@ -776,11 +783,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
 
         // Re-read state after any authorization suspension so concurrent
-        // setDeafened(true), setMuted(true), or disconnect() cannot be clobbered.
+        // setDeafened(true), setMuted(true), moderation, or disconnect() cannot be clobbered.
         let previousMuted = isMuted
         let previousAudioLevel = localAudioLevel
-        let effectiveMuted = isDeafened ? true : muted
-        let willEnableMic = !effectiveMuted && !isDeafened
+        let effectiveMuted = (isDeafened || isServerMuted || isServerDeafened) ? true : muted
+        let willEnableMic = !effectiveMuted && !isDeafened && !isServerMuted && !isServerDeafened
 
         isMuted = effectiveMuted
         bluetoothMuteLock.userExplicitlySetMute(effectiveMuted)
@@ -813,12 +820,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     guard opGeneration == connectionGeneration else {
                         throw Self.mapMicrophoneErrorIfNeeded(error)
                     }
-                    let rollbackMuted = isDeafened ? true : previousMuted
+                    let rollbackMuted = (isDeafened || isServerMuted || isServerDeafened) ? true : previousMuted
                     isMuted = rollbackMuted
                     isIdleHardwareMuted = wasIdleHardwareMuted
                     bluetoothMuteLock.userExplicitlySetMute(rollbackMuted)
                     LiveKitAudioRackBridge.shared.inputGate.setSelfMuted(rollbackMuted)
-                    localAudioLevel = (isDeafened || rollbackMuted) ? 0.0 : previousAudioLevel
+                    localAudioLevel = (isDeafened || rollbackMuted || isServerMuted || isServerDeafened) ? 0.0 : previousAudioLevel
                     rebuildParticipants()
                     throw Self.mapMicrophoneErrorIfNeeded(error)
                 }
@@ -828,7 +835,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     public func setDeafened(_ deafened: Bool) async throws {
-        if room != nil, case .connected = connectionState, !deafened && !isMuted {
+        if room != nil, case .connected = connectionState, !deafened && !isMuted && !isServerDeafened && !isServerMuted {
             let authGeneration = connectionGeneration
             try await ensureMicrophoneAuthorization(requestIfNeeded: true)
             guard authGeneration == connectionGeneration,
@@ -839,16 +846,17 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
 
         // Re-read state after any authorization suspension so concurrent
-        // mute/deafen/disconnect transitions preserve the deafened => muted invariant.
+        // mute/deafen/moderation/disconnect transitions preserve invariants.
         let previousDeafened = isDeafened
         let previousMuted = isMuted
         let previousAudioLevel = localAudioLevel
-        let nextMuted = deafened ? true : isMuted
-        let willEnableMic = !nextMuted && !deafened
+        let effectiveDeafened = isServerDeafened ? true : deafened
+        let nextMuted = (effectiveDeafened || isServerMuted) ? true : isMuted
+        let willEnableMic = !nextMuted && !effectiveDeafened && !isServerMuted && !isServerDeafened
 
-        isDeafened = deafened
+        isDeafened = effectiveDeafened
         let wasIdleHardwareMuted = isIdleHardwareMuted
-        if deafened {
+        if effectiveDeafened || isServerMuted {
             isMuted = true
             isIdleHardwareMuted = false
             localAudioLevel = 0.0
@@ -856,14 +864,16 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             isIdleHardwareMuted = false
         }
         bluetoothMuteLock.userExplicitlySetMute(isMuted)
-        LiveKitAudioRackBridge.shared.inputGate.setDeafened(deafened)
-        if !deafened {
+        LiveKitAudioRackBridge.shared.inputGate.setDeafened(effectiveDeafened)
+        if !effectiveDeafened {
             LiveKitAudioRackBridge.shared.inputGate.setSelfMuted(isMuted)
         }
         if let room {
             updateDuckingAndPlayoutVolumes(in: room)
             if case .connected = connectionState {
-                let shouldEnableMic = inStreamAudioGatingEnabled ? (!deafened && !isIdleHardwareMuted) : willEnableMic
+                let shouldEnableMic = inStreamAudioGatingEnabled
+                    ? (!effectiveDeafened && !isServerMuted && !isServerDeafened && !isIdleHardwareMuted)
+                    : willEnableMic
                 let opGeneration = connectionGeneration
                 do {
                     try await room.localParticipant.setMicrophone(
@@ -880,16 +890,17 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     guard opGeneration == connectionGeneration else {
                         throw Self.mapMicrophoneErrorIfNeeded(error)
                     }
-                    let rollbackMuted = previousDeafened ? true : previousMuted
-                    isDeafened = previousDeafened
+                    let rollbackDeafened = isServerDeafened ? true : previousDeafened
+                    let rollbackMuted = (rollbackDeafened || isServerMuted) ? true : previousMuted
+                    isDeafened = rollbackDeafened
                     isMuted = rollbackMuted
                     isIdleHardwareMuted = wasIdleHardwareMuted
                     bluetoothMuteLock.userExplicitlySetMute(rollbackMuted)
-                    LiveKitAudioRackBridge.shared.inputGate.setDeafened(previousDeafened)
-                    if !previousDeafened {
+                    LiveKitAudioRackBridge.shared.inputGate.setDeafened(rollbackDeafened)
+                    if !rollbackDeafened {
                         LiveKitAudioRackBridge.shared.inputGate.setSelfMuted(rollbackMuted)
                     }
-                    localAudioLevel = (previousDeafened || rollbackMuted) ? 0.0 : previousAudioLevel
+                    localAudioLevel = (rollbackDeafened || rollbackMuted || isServerMuted || isServerDeafened) ? 0.0 : previousAudioLevel
                     applyAllRemoteAudioPlayoutVolumes(in: room)
                     rebuildParticipants()
                     throw Self.mapMicrophoneErrorIfNeeded(error)
@@ -903,8 +914,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     /// the WebRTC capture track remains warm with zero first-syllable clipping.
     public func setPushToTalkActive(_ active: Bool) async {
         guard currentTransmitMode == .ptt else { return }
-        if active && isDeafened { return }
-        let nextMuted = !active
+        if active && (isDeafened || isServerMuted || isServerDeafened) { return }
+        let nextMuted = (isDeafened || isServerMuted || isServerDeafened) ? true : !active
         isMuted = nextMuted
         bluetoothMuteLock.userExplicitlySetMute(nextMuted)
         if nextMuted {
@@ -918,7 +929,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             isIdleHardwareMuted = false
         }
         if (!inStreamAudioGatingEnabled || shouldWakeIdleMic), let room, case .connected = connectionState {
-            let enable = active && !isDeafened
+            let enable = active && !isDeafened && !isServerMuted && !isServerDeafened
             _ = try? await room.localParticipant.setMicrophone(
                 enabled: enable,
                 captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
@@ -1921,7 +1932,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     private func pollAudioLevels(in room: Room) {
-        let unclampedLocal = (isMuted || isDeafened) ? Float(0.0) : max(0.0, min(1.0, room.localParticipant.audioLevel))
+        let localHardMuted = isMuted || isDeafened || isServerMuted || isServerDeafened
+        let unclampedLocal = localHardMuted ? Float(0.0) : max(0.0, min(1.0, room.localParticipant.audioLevel))
         let rawLocal: Float = unclampedLocal < 0.015 ? 0.0 : unclampedLocal
         var changed = abs(rawLocal - localAudioLevel) > 0.015 || (rawLocal == 0.0 && localAudioLevel != 0.0)
         if changed {
@@ -1934,7 +1946,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         var updated = participants
         for idx in updated.indices {
             if updated[idx].id == localID {
-                let nextState: MumboTalkingState = (isMuted || isDeafened) ? .passive : (currentLocalTalking ? .talking : .passive)
+                let nextState: MumboTalkingState = localHardMuted ? .passive : (currentLocalTalking ? .talking : .passive)
                 if updated[idx].talkingState != nextState
                     || abs(updated[idx].audioLevel - rawLocal) > 0.015
                     || (rawLocal == 0.0 && updated[idx].audioLevel != 0.0) {
@@ -1943,9 +1955,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     changed = true
                 }
             } else if let remote = room.remoteParticipants.values.first(where: { $0.identity?.stringValue == updated[idx].id }) {
-                let unclampedRemote = max(0.0, min(1.0, remote.audioLevel))
+                let remoteHardMuted = updated[idx].isMuted || updated[idx].isServerMuted || updated[idx].isServerDeafened
+                let unclampedRemote = remoteHardMuted ? Float(0.0) : max(0.0, min(1.0, remote.audioLevel))
                 let rawRemote: Float = unclampedRemote < 0.015 ? 0.0 : unclampedRemote
-                let nextState: MumboTalkingState = (remote.isSpeaking || rawRemote > 0.05) ? .talking : .passive
+                let nextState: MumboTalkingState = remoteHardMuted ? .passive : ((remote.isSpeaking || rawRemote > 0.05) ? .talking : .passive)
                 if updated[idx].talkingState != nextState
                     || abs(updated[idx].audioLevel - rawRemote) > 0.015
                     || (rawRemote == 0.0 && updated[idx].audioLevel != 0.0) {
@@ -2111,20 +2124,53 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         )
     }
 
+    private func applyLocalServerModeration(from permissions: ParticipantPermissions) {
+        let nextServerDeafened = !permissions.canSubscribe
+        let nextServerMuted = !permissions.canPublish || nextServerDeafened
+        isServerDeafened = nextServerDeafened
+        isServerMuted = nextServerMuted
+        if nextServerDeafened {
+            isDeafened = true
+            isMuted = true
+            localAudioLevel = 0.0
+            LiveKitAudioRackBridge.shared.inputGate.setDeafened(true)
+            LiveKitAudioRackBridge.shared.inputGate.setSelfMuted(true)
+        } else if nextServerMuted {
+            isMuted = true
+            localAudioLevel = 0.0
+            LiveKitAudioRackBridge.shared.inputGate.setSelfMuted(true)
+        }
+    }
+
     fileprivate func handleRoomDidUpdatePermissions(
         sourceRoom: Room?,
         participant: Participant,
         permissions: ParticipantPermissions
     ) {
-        guard let room, let sourceRoom, sourceRoom === room,
-              participant === room.localParticipant
-        else {
+        guard let room, let sourceRoom, sourceRoom === room else {
             return
         }
+        guard participant === room.localParticipant else {
+            rebuildParticipants()
+            return
+        }
+        let prevServerMuted = isServerMuted
+        let prevServerDeafened = isServerDeafened
         sfuChannelMediaACL = Self.channelMediaACL(from: permissions)
+        applyLocalServerModeration(from: permissions)
+        if isServerMuted || isServerDeafened || prevServerMuted != isServerMuted || prevServerDeafened != isServerDeafened {
+            applyAllRemoteAudioPlayoutVolumes(in: room)
+            if isServerMuted || isServerDeafened {
+                let expectedRoom = room
+                Task { [weak self] in
+                    guard let self, self.room === expectedRoom else { return }
+                    _ = try? await expectedRoom.localParticipant.setMicrophone(enabled: false)
+                }
+            }
+        }
         enforceActiveMediaACL()
+        rebuildParticipants()
         onMediaStateChange?()
-        onStateChange?()
     }
 
     fileprivate func handleRoomDidDisconnect(sourceRoom: Room?, error: LiveKitError?) {
@@ -2151,6 +2197,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         lastPublishedAudioConfig = nil
         configuredChannelMediaACL = .audioOnly
         sfuChannelMediaACL = nil
+        isServerMuted = false
+        isServerDeafened = false
         isScreenShareEnabled = false
         isCameraEnabled = false
         screenShareCaptureBackend = nil
@@ -2622,7 +2670,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             let localName = (room.localParticipant.name?.isEmpty == false)
                 ? room.localParticipant.name!
                 : localID
-            let rawLocal = (isMuted || isDeafened) ? Float(0.0) : max(0.0, min(1.0, room.localParticipant.audioLevel))
+            let localHardMuted = isMuted || isDeafened || isServerMuted || isServerDeafened
+            let rawLocal = localHardMuted ? Float(0.0) : max(0.0, min(1.0, room.localParticipant.audioLevel))
             let localAttrs = room.localParticipant.attributes
             let localPriority = prioritySpeakerOverrides.contains(localID)
                 || MumboPrioritySpeakerAttribute.parse(localAttrs[MumboPrioritySpeakerAttribute.attributeKey])
@@ -2631,9 +2680,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     id: localID,
                     displayName: localName,
                     channelID: activeChannelID,
-                    isMuted: isMuted || !room.localParticipant.isMicrophoneEnabled(),
-                    isDeafened: isDeafened,
-                    talkingState: (isMuted || isDeafened) ? .passive : (room.localParticipant.isSpeaking || rawLocal > 0.05 ? .talking : .passive),
+                    isMuted: localHardMuted || !room.localParticipant.isMicrophoneEnabled(),
+                    isDeafened: isDeafened || isServerDeafened,
+                    isServerMuted: isServerMuted || isServerDeafened,
+                    isServerDeafened: isServerDeafened,
+                    talkingState: localHardMuted ? .passive : (room.localParticipant.isSpeaking || rawLocal > 0.05 ? .talking : .passive),
                     isSelf: true,
                     isLocalMuted: false,
                     localVolume: 1.0,
@@ -2647,7 +2698,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         for remote in room.remoteParticipants.values {
             guard let remoteID = remote.identity?.stringValue, !remoteID.isEmpty else { continue }
             let remoteName = (remote.name?.isEmpty == false) ? remote.name! : remoteID
-            let rawRemote = max(0.0, min(1.0, remote.audioLevel))
+            let remoteServerDeafened = !remote.permissions.canSubscribe
+            let remoteServerMuted = !remote.permissions.canPublish || remoteServerDeafened
+            let remoteMuted = !remote.isMicrophoneEnabled() || remoteServerMuted
+            let remoteHardMuted = remoteMuted || remoteServerDeafened
+            let rawRemote = remoteHardMuted ? Float(0.0) : max(0.0, min(1.0, remote.audioLevel))
             let remoteAttrs = remote.attributes
             let remotePriority = prioritySpeakerOverrides.contains(remoteID)
                 || MumboPrioritySpeakerAttribute.parse(remoteAttrs[MumboPrioritySpeakerAttribute.attributeKey])
@@ -2656,9 +2711,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     id: remoteID,
                     displayName: remoteName,
                     channelID: activeChannelID,
-                    isMuted: !remote.isMicrophoneEnabled(),
-                    isDeafened: false,
-                    talkingState: (remote.isSpeaking || rawRemote > 0.05) ? .talking : .passive,
+                    isMuted: remoteMuted,
+                    isDeafened: remoteServerDeafened,
+                    isServerMuted: remoteServerMuted,
+                    isServerDeafened: remoteServerDeafened,
+                    talkingState: remoteHardMuted ? .passive : ((remote.isSpeaking || rawRemote > 0.05) ? .talking : .passive),
                     isSelf: false,
                     isLocalMuted: locallyMutedParticipantIDs.contains(remoteID),
                     localVolume: participantVolumes[remoteID] ?? 1.0,

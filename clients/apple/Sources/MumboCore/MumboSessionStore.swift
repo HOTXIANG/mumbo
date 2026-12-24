@@ -229,6 +229,8 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var chatMessagesByChannel: [String: [MumboChatMessage]] = [:]
     @Published public private(set) var isMuted: Bool = false
     @Published public private(set) var isDeafened: Bool = false
+    @Published public private(set) var isServerMuted: Bool = false
+    @Published public private(set) var isServerDeafened: Bool = false
     @Published public var transmitMode: MumboTransmitMode = .vad {
         didSet {
             voiceTransport.setTransmitMode(transmitMode)
@@ -419,13 +421,17 @@ public final class MumboSessionStore: ObservableObject {
                 continue
             }
             let isSelf = (participant.identity == localIdentity)
+            let serverDeafened = participant.isServerDeafened
+            let serverMuted = participant.isServerMuted || serverDeafened
             grouped[participant.channelID, default: []].append(
                 MumboParticipant(
                     id: participant.identity,
                     displayName: participant.displayName,
                     channelID: participant.channelID,
-                    isMuted: participant.isMuted,
-                    isDeafened: false,
+                    isMuted: participant.isMuted || serverMuted,
+                    isDeafened: serverDeafened,
+                    isServerMuted: serverMuted,
+                    isServerDeafened: serverDeafened,
                     talkingState: .passive,
                     isSelf: isSelf,
                     isLocalMuted: isSelf ? false : locallyMutedParticipantIDs.contains(participant.identity),
@@ -441,21 +447,37 @@ public final class MumboSessionStore: ObservableObject {
         }
 
         if hasLiveRoom, let activeChannelID {
+            let serverModByID: [String: PresenceParticipant] = Dictionary(
+                serverParticipants
+                    .filter { $0.channelID == activeChannelID }
+                    .map { ($0.identity, $0) },
+                uniquingKeysWith: { _, latest in latest }
+            )
             grouped[activeChannelID] = liveParticipants.map { participant in
                 let isSelf = participant.isSelf || (participant.id == localIdentity)
                 let resolvedChannelID = participant.channelID.isEmpty ? activeChannelID : participant.channelID
+                let serverEntry = serverModByID[participant.id]
+                let serverDeafened = participant.isServerDeafened || (serverEntry?.isServerDeafened ?? false)
+                let serverMuted = participant.isServerMuted || (serverEntry?.isServerMuted ?? false) || serverDeafened
+                let effectiveMuted = participant.isMuted || serverMuted
+                let effectiveDeafened = participant.isDeafened || serverDeafened
+                let effectiveTalking: MumboTalkingState = (effectiveMuted || effectiveDeafened || serverMuted || serverDeafened)
+                    ? .passive
+                    : participant.talkingState
                 let isPriority = participant.isPrioritySpeaker || (presencePriorityByID[participant.id] ?? false)
                 return MumboParticipant(
                     id: participant.id,
                     displayName: participant.displayName,
                     channelID: resolvedChannelID,
-                    isMuted: participant.isMuted,
-                    isDeafened: participant.isDeafened,
-                    talkingState: participant.talkingState,
+                    isMuted: effectiveMuted,
+                    isDeafened: effectiveDeafened,
+                    isServerMuted: serverMuted,
+                    isServerDeafened: serverDeafened,
+                    talkingState: effectiveTalking,
                     isSelf: isSelf,
                     isLocalMuted: isSelf ? false : (locallyMutedParticipantIDs.contains(participant.id) || participant.isLocalMuted),
                     localVolume: isSelf ? 1.0 : (participantVolumes[participant.id] ?? participant.localVolume),
-                    audioLevel: participant.audioLevel,
+                    audioLevel: effectiveTalking == .passive && effectiveMuted ? 0.0 : participant.audioLevel,
                     attributes: participant.attributes,
                     isHidden: participant.isHidden,
                     isAgent: participant.isAgent,
@@ -616,6 +638,7 @@ public final class MumboSessionStore: ObservableObject {
             serverInfo = info
             channels = fetchedChannels
             serverParticipants = fetchedPresence
+            syncServerModerationFromPresence()
             channelFilterText = ""
             loadPersistedParticipantAudio(forServerKey: nextServerKey)
             syncDuckingConfigToTransport()
@@ -648,6 +671,7 @@ public final class MumboSessionStore: ObservableObject {
             guard self.apiClient?.baseURL == apiClient.baseURL else { return }
             channels = fetchedChannels
             serverParticipants = fetchedPresence
+            syncServerModerationFromPresence()
             syncPrioritySpeakerOverridesToTransport()
         } catch {
             if !silent {
@@ -683,6 +707,8 @@ public final class MumboSessionStore: ObservableObject {
         activeChannelID = nil
         liveParticipants = []
         localAudioLevel = 0.0
+        isServerMuted = false
+        isServerDeafened = false
         connectionState = .disconnected
         controlPlaneState = .disconnected
         mediaPlaneState = .disconnected
@@ -868,6 +894,15 @@ public final class MumboSessionStore: ObservableObject {
         let previousMuted = isMuted
         let previousDeafened = isDeafened
         let nextMuted = !isMuted
+        if !nextMuted && (isServerMuted || isServerDeafened) {
+            showToast(
+                isServerDeafened
+                    ? "You are deafened by a server moderator and cannot unmute yourself."
+                    : "You are muted by a server moderator and cannot unmute yourself.",
+                type: .error
+            )
+            return
+        }
         isMuted = nextMuted
         if !nextMuted && isDeafened {
             isDeafened = false
@@ -882,8 +917,12 @@ public final class MumboSessionStore: ObservableObject {
         let previousMuted = isMuted
         let previousDeafened = isDeafened
         let nextDeafened = !isDeafened
+        if !nextDeafened && isServerDeafened {
+            showToast("You are deafened by a server moderator and cannot undeafen yourself.", type: .error)
+            return
+        }
         isDeafened = nextDeafened
-        if nextDeafened {
+        if nextDeafened || isServerMuted {
             isMuted = true
         }
         await applyAudioStateToTransport(
@@ -894,7 +933,7 @@ public final class MumboSessionStore: ObservableObject {
 
     public func setPushToTalkTransmitting(_ transmitting: Bool) async {
         guard transmitMode == .ptt else { return }
-        if transmitting && isDeafened { return }
+        if transmitting && (isDeafened || isServerMuted || isServerDeafened) { return }
         let nextMuted = !transmitting
         guard nextMuted != isMuted else { return }
         isMuted = nextMuted
@@ -1021,8 +1060,8 @@ public final class MumboSessionStore: ObservableObject {
         previousDeafened: Bool
     ) async {
         guard case .connected = voiceTransport.connectionState else { return }
-        let targetDeafened = isDeafened
-        let targetMuted = targetDeafened ? true : isMuted
+        let targetDeafened = isDeafened || isServerDeafened
+        let targetMuted = (targetDeafened || isServerMuted) ? true : isMuted
         var deafenApplied = false
         do {
             try await voiceTransport.setDeafened(targetDeafened)
@@ -1033,10 +1072,10 @@ public final class MumboSessionStore: ObservableObject {
             syncFromTransport()
         } catch {
             if deafenApplied && targetDeafened != previousDeafened {
-                try? await voiceTransport.setDeafened(previousDeafened)
+                try? await voiceTransport.setDeafened(isServerDeafened ? true : previousDeafened)
             }
-            isDeafened = previousDeafened
-            isMuted = previousDeafened ? true : previousMuted
+            isDeafened = isServerDeafened ? true : previousDeafened
+            isMuted = (isDeafened || isServerMuted) ? true : previousMuted
             syncFromTransport()
             if isDeafened && !isMuted {
                 isMuted = true
@@ -1045,13 +1084,58 @@ public final class MumboSessionStore: ObservableObject {
         }
     }
 
+    private func selfServerModerationFromPresence() -> (muted: Bool, deafened: Bool) {
+        guard let localIdentity = activeBookmark?.identity else { return (false, false) }
+        let match: PresenceParticipant? = {
+            if let activeChannelID {
+                return serverParticipants.first { $0.identity == localIdentity && $0.channelID == activeChannelID }
+            }
+            return serverParticipants.first { $0.identity == localIdentity }
+        }()
+        guard let match else { return (false, false) }
+        let deafened = match.isServerDeafened
+        return (muted: match.isServerMuted || deafened, deafened: deafened)
+    }
+
+    private func syncServerModerationFromPresence() {
+        let presenceMod = selfServerModerationFromPresence()
+        let nextServerDeafened = voiceTransport.isServerDeafened || presenceMod.deafened
+        let nextServerMuted = voiceTransport.isServerMuted || presenceMod.muted || nextServerDeafened
+        let wasEnforced = isServerMuted || isServerDeafened
+        isServerDeafened = nextServerDeafened
+        isServerMuted = nextServerMuted
+        if nextServerDeafened {
+            isDeafened = true
+            isMuted = true
+            localAudioLevel = 0.0
+        } else if nextServerMuted {
+            isMuted = true
+            localAudioLevel = 0.0
+        }
+        if (nextServerMuted || nextServerDeafened) && !wasEnforced {
+            let enforcedDeafened = isDeafened || nextServerDeafened
+            let enforcedMuted = isMuted || nextServerMuted || enforcedDeafened
+            Task { [weak self] in
+                await self?.applyAudioStateToTransport(
+                    previousMuted: enforcedMuted,
+                    previousDeafened: enforcedDeafened
+                )
+            }
+        }
+    }
+
     private func syncFromTransport() {
         connectionState = voiceTransport.connectionState
         mediaPlaneState = voiceTransport.mediaPlaneState
         liveParticipants = voiceTransport.participants
-        localAudioLevel = voiceTransport.localAudioLevel
-        isMuted = voiceTransport.isMuted
-        isDeafened = voiceTransport.isDeafened
+        let presenceMod = selfServerModerationFromPresence()
+        let nextServerDeafened = voiceTransport.isServerDeafened || presenceMod.deafened
+        let nextServerMuted = voiceTransport.isServerMuted || presenceMod.muted || nextServerDeafened
+        isServerDeafened = nextServerDeafened
+        isServerMuted = nextServerMuted
+        isDeafened = voiceTransport.isDeafened || nextServerDeafened
+        isMuted = voiceTransport.isMuted || nextServerMuted || isDeafened
+        localAudioLevel = (isMuted || isDeafened || isServerMuted || isServerDeafened) ? 0.0 : voiceTransport.localAudioLevel
         inputDevices = voiceTransport.inputDevices
         outputDevices = voiceTransport.outputDevices
         selectedInputDeviceID = voiceTransport.selectedInputDeviceID
@@ -1254,6 +1338,7 @@ public final class MumboSessionStore: ObservableObject {
         case "presence_updated":
             if let participants = event.participants {
                 serverParticipants = participants
+                syncServerModerationFromPresence()
                 syncPrioritySpeakerOverridesToTransport()
             }
         default:
@@ -1271,6 +1356,7 @@ public final class MumboSessionStore: ObservableObject {
                 guard let client = self.apiClient else { break }
                 if let fetched = try? await client.fetchPresence() {
                     self.serverParticipants = fetched
+                    self.syncServerModerationFromPresence()
                     self.syncPrioritySpeakerOverridesToTransport()
                 }
             }

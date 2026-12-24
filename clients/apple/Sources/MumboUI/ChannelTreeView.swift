@@ -290,7 +290,7 @@ private struct UserRowView: View {
             Spacer().frame(width: indentWidth)
 
             TalkingAvatarView(
-                isTalking: participant.talkingState == .talking && !participant.isLocalMuted
+                isTalking: participant.effectiveIsTalking
             )
 
             Text(participant.displayName)
@@ -376,18 +376,50 @@ private struct UserRowView: View {
                 Image(systemName: "speaker.slash.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(.yellow)
+                    .accessibilityLabel("Locally muted")
+                    .help("Locally muted")
             }
-            if participant.isDeafened {
+            if participant.isServerDeafened {
+                Image(systemName: "speaker.slash.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.blue)
+                    .accessibilityLabel("Deafened by server moderator")
+                    .help("Deafened by server moderator")
+                Image(systemName: "mic.slash.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.blue)
+                    .accessibilityLabel("Muted by server moderator")
+                    .help("Muted by server moderator")
+            } else if participant.isServerMuted {
+                if participant.isDeafened {
+                    Image(systemName: "speaker.slash.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
+                        .accessibilityLabel("Self-deafened")
+                        .help("Self-deafened")
+                }
+                Image(systemName: "mic.slash.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.blue)
+                    .accessibilityLabel("Muted by server moderator")
+                    .help("Muted by server moderator")
+            } else if participant.isDeafened {
                 Image(systemName: "speaker.slash.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(.red)
+                    .accessibilityLabel("Self-deafened")
+                    .help("Self-deafened")
                 Image(systemName: "mic.slash.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(.red)
+                    .accessibilityLabel("Self-muted")
+                    .help("Self-muted")
             } else if participant.isMuted {
                 Image(systemName: "mic.slash.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(.orange)
+                    .accessibilityLabel("Self-muted")
+                    .help("Self-muted")
             }
         }
     }
