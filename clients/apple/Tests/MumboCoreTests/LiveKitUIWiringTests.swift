@@ -5,7 +5,7 @@ import XCTest
 @MainActor
 final class LiveKitUIWiringTests: XCTestCase {
     private func makeIsolatedDefaults() -> (UserDefaults, String) {
-        let suite = "com.hotxiang.mumbo.tests.wiring.\(UUID().uuidString)"
+        let suite = "cn.hotxiang.mumbo.tests.wiring.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         return (defaults, suite)
     }

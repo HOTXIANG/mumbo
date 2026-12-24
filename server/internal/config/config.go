@@ -31,6 +31,16 @@ const (
 	DefaultTokenTTL = 2 * time.Hour
 	// DefaultDataPath is the default JSON file path for durable channel storage.
 	DefaultDataPath = "./data/channels.json"
+	// DBDriverJSON selects legacy atomic JSON file / in-memory persistence.
+	DBDriverJSON = "json"
+	// DBDriverSQLite selects pure-Go SQLite persistence (single-node self-hosting).
+	DBDriverSQLite = "sqlite"
+	// DBDriverPostgres selects pure-Go PostgreSQL persistence (production HA).
+	DBDriverPostgres = "postgres"
+	// DefaultDBDriver keeps legacy JSON persistence as the default for local dev and fast tests.
+	DefaultDBDriver = DBDriverJSON
+	// DefaultDBDSN is empty by default (required when MUMBO_DB_DRIVER is sqlite or postgres).
+	DefaultDBDSN = ""
 	// DefaultPolicyPath keeps policy storage in memory by default when empty.
 	DefaultPolicyPath = ""
 	// DefaultACLPath keeps channel ACL storage in memory when both MUMBO_ACL_PATH
@@ -152,6 +162,8 @@ type Config struct {
 	LiveKitTokenRevocationEnabled   bool
 	LiveKitTokenRevocationTTL       time.Duration
 	DataPath                        string
+	DBDriver                        string
+	DBDSN                           string
 	PolicyPath                      string
 	ACLPath                         string
 	AuditPath                       string
@@ -209,6 +221,26 @@ type Config struct {
 	TempChannelGracePeriod          time.Duration
 	IdentityConflictPolicy          string
 	sources                         map[string]string
+}
+
+// IsValidDBDriver reports whether raw is a supported MUMBO_DB_DRIVER value.
+func IsValidDBDriver(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case DBDriverJSON, DBDriverSQLite, DBDriverPostgres:
+		return true
+	default:
+		return false
+	}
+}
+
+// EffectiveDBDriver returns the normalized database driver, falling back to
+// DefaultDBDriver when unset.
+func (c Config) EffectiveDBDriver() string {
+	normalized := strings.ToLower(strings.TrimSpace(c.DBDriver))
+	if normalized == "" {
+		return DefaultDBDriver
+	}
+	return normalized
 }
 
 // IsValidIdentityConflictPolicy reports whether raw is a supported
@@ -276,6 +308,20 @@ func LoadFromEnv() (Config, error) {
 	if raw, ok := os.LookupEnv("MUMBO_DATA_PATH"); ok {
 		dataPath = strings.TrimSpace(raw)
 		sources["MUMBO_DATA_PATH"] = "env"
+	}
+
+	dbDriver := DefaultDBDriver
+	sources["MUMBO_DB_DRIVER"] = "default"
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_DB_DRIVER")); raw != "" {
+		dbDriver = strings.ToLower(raw)
+		sources["MUMBO_DB_DRIVER"] = "env"
+	}
+
+	dbDSN := DefaultDBDSN
+	sources["MUMBO_DB_DSN"] = "default"
+	if raw, ok := os.LookupEnv("MUMBO_DB_DSN"); ok {
+		dbDSN = strings.TrimSpace(raw)
+		sources["MUMBO_DB_DSN"] = "env"
 	}
 
 	policyPath := DefaultPolicyPath
@@ -353,6 +399,8 @@ func LoadFromEnv() (Config, error) {
 		LiveKitTokenRevocationEnabled:   DefaultLiveKitTokenRevocationEnabled,
 		LiveKitTokenRevocationTTL:       DefaultLiveKitTokenRevocationTTL,
 		DataPath:                        dataPath,
+		DBDriver:                        dbDriver,
+		DBDSN:                           dbDSN,
 		PolicyPath:                      policyPath,
 		ACLPath:                         aclPath,
 		AuditPath:                       auditPath,
@@ -865,6 +913,18 @@ func (c Config) Validate() error {
 	}
 	if c.TempChannelGracePeriod < 0 {
 		return errors.New("MUMBO_TEMP_CHANNEL_GRACE_PERIOD must be non-negative")
+	}
+	if strings.TrimSpace(c.DBDriver) != "" && !IsValidDBDriver(c.DBDriver) {
+		return fmt.Errorf(
+			"invalid MUMBO_DB_DRIVER %q: must be one of %q, %q, %q",
+			c.DBDriver,
+			DBDriverJSON,
+			DBDriverSQLite,
+			DBDriverPostgres,
+		)
+	}
+	if driver := c.EffectiveDBDriver(); (driver == DBDriverSQLite || driver == DBDriverPostgres) && strings.TrimSpace(c.DBDSN) == "" {
+		return fmt.Errorf("MUMBO_DB_DSN must be set when MUMBO_DB_DRIVER=%s", driver)
 	}
 	if strings.TrimSpace(c.IdentityConflictPolicy) != "" && !IsValidIdentityConflictPolicy(c.IdentityConflictPolicy) {
 		return fmt.Errorf(
