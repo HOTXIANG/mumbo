@@ -1,0 +1,16 @@
+[package]
+name = "mumbo-voice"
+description = "Shared desktop voice transport abstraction, reconnection policy, and offline mock implementation for Mumbo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Reserved adapter feature for wiring the real LiveKit Rust SDK (`livekit`)
+# without pulling WebRTC or native audio dependencies into default CI builds.
+livekit = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

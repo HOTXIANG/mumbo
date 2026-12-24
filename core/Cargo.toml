@@ -1,5 +1,8 @@
 [workspace]
-members = ["crates/mumbo-core"]
+members = [
+    "crates/mumbo-core",
+    "crates/mumbo-voice",
+]
 resolver = "2"
 
 [workspace.package]

@@ -781,6 +781,10 @@ mod tests {
                 description: "Talk".to_string(),
                 position: 1,
                 max_users: 0,
+                allow_screen_share: false,
+                allow_video: false,
+                e2ee_enabled: false,
+                e2ee_mode: "none".to_string(),
             })
             .unwrap();
         assert_eq!(created.id, "gen");
@@ -826,6 +830,10 @@ mod tests {
                 description: String::new(),
                 position: 0,
                 max_users: 0,
+                allow_screen_share: false,
+                allow_video: false,
+                e2ee_enabled: false,
+                e2ee_mode: "none".to_string(),
             })
             .expect_err("should fail");
         assert_eq!(

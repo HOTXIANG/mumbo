@@ -516,6 +516,10 @@ fn wire_signals(
                     description: String::new(),
                     position: 0,
                     max_users: 0,
+                    allow_screen_share: false,
+                    allow_video: false,
+                    e2ee_enabled: false,
+                    e2ee_mode: "none".to_string(),
                 })?;
                 let (channels, capabilities) = client.list_channels_with_capabilities()?;
                 let mut guard = match session.lock() {
