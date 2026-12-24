@@ -46,6 +46,7 @@ struct Widgets {
     identity_entry: gtk::Entry,
     channel_name_label: gtk::Label,
     channel_meta_label: gtk::Label,
+    channel_badges_box: gtk::Box,
     participants_list: gtk::ListBox,
     new_channel_entry: gtk::Entry,
     join_button: gtk::Button,
@@ -185,6 +186,10 @@ pub fn build_main_window(app: &adw::Application) {
     channel_meta_label.set_xalign(0.0);
     channel_meta_label.set_wrap(true);
 
+    let channel_badges_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    channel_badges_box.set_halign(gtk::Align::Start);
+    channel_badges_box.set_visible(false);
+
     let join_button = gtk::Button::with_label("Join Voice");
     join_button.add_css_class("suggested-action");
     let leave_button = gtk::Button::with_label("Leave Voice");
@@ -221,6 +226,7 @@ pub fn build_main_window(app: &adw::Application) {
     detail_box.set_margin_bottom(24);
     detail_box.append(&channel_name_label);
     detail_box.append(&channel_meta_label);
+    detail_box.append(&channel_badges_box);
     detail_box.append(&channel_actions);
     detail_box.append(&create_row);
     detail_box.append(&participants_heading);
@@ -265,6 +271,7 @@ pub fn build_main_window(app: &adw::Application) {
         identity_entry,
         channel_name_label,
         channel_meta_label,
+        channel_badges_box,
         participants_list,
         new_channel_entry,
         join_button,
@@ -338,7 +345,7 @@ fn wire_signals(
                 let _ = client.health()?;
                 let elapsed_ms = start.elapsed().as_millis() as u64;
                 let info = client.server_info()?;
-                let channels = client.list_channels()?;
+                let (channels, capabilities) = client.list_channels_with_capabilities()?;
                 let presence = client.list_presence().unwrap_or_default();
 
                 let mut guard = match session.lock() {
@@ -346,6 +353,7 @@ fn wire_signals(
                     Err(_) => return Ok(()),
                 };
                 guard.apply_connected(client, bookmark, info, channels, presence, elapsed_ms)?;
+                guard.set_channel_capabilities(capabilities);
                 Ok(())
             })();
             send_result(&session, &tx, result);
@@ -374,7 +382,7 @@ fn wire_signals(
                 Err(_) => return,
             };
             let result = (|| -> Result<(), SessionError> {
-                let channels = client.list_channels()?;
+                let (channels, capabilities) = client.list_channels_with_capabilities()?;
                 let presence = client.list_presence().ok();
                 let mut guard = match session.lock() {
                     Ok(g) => g,
@@ -384,6 +392,7 @@ fn wire_signals(
                     return Ok(());
                 }
                 guard.apply_refreshed_channels(channels);
+                guard.set_channel_capabilities(capabilities);
                 if let Some(p) = presence {
                     guard.apply_refreshed_presence(p);
                 }
@@ -508,7 +517,7 @@ fn wire_signals(
                     position: 0,
                     max_users: 0,
                 })?;
-                let channels = client.list_channels()?;
+                let (channels, capabilities) = client.list_channels_with_capabilities()?;
                 let mut guard = match session.lock() {
                     Ok(g) => g,
                     Err(_) => return Ok(()),
@@ -517,6 +526,7 @@ fn wire_signals(
                     return Ok(());
                 }
                 guard.apply_created_channel(created, channels);
+                guard.set_channel_capabilities(capabilities);
                 Ok(())
             })();
             send_result(&session, &tx, result);
@@ -542,7 +552,7 @@ fn wire_signals(
                 };
                 let result = (|| -> Result<(), SessionError> {
                     client.delete_channel(&channel_id)?;
-                    let channels = client.list_channels()?;
+                    let (channels, capabilities) = client.list_channels_with_capabilities()?;
                     let mut guard = match session.lock() {
                         Ok(g) => g,
                         Err(_) => return Ok(()),
@@ -550,6 +560,7 @@ fn wire_signals(
                     if guard.connection_epoch() != epoch {
                         return Ok(());
                     }
+                    guard.set_channel_capabilities(capabilities);
                     guard.apply_deleted_channel(&channel_id, channels)
                 })();
                 send_result(&session, &tx, result);
@@ -681,6 +692,13 @@ fn apply_snapshot(ctx: &UiContext, snapshot: SessionSnapshot) {
             "folder-symbolic"
         });
         row.add_prefix(&icon);
+        for badge in snapshot.channel_badges(&entry.channel.id) {
+            let badge_label = gtk::Label::new(Some(&badge.label));
+            badge_label.add_css_class("caption");
+            badge_label.add_css_class(badge.css_class);
+            badge_label.set_valign(gtk::Align::Center);
+            row.add_suffix(&badge_label);
+        }
         ctx.widgets.channel_list.append(&row);
         if snapshot.selected_channel_id.as_deref() == Some(entry.channel.id.as_str()) {
             ctx.widgets.channel_list.select_row(Some(&row));
@@ -727,6 +745,19 @@ fn apply_snapshot(ctx: &UiContext, snapshot: SessionSnapshot) {
             )
         };
         ctx.widgets.channel_meta_label.set_text(&meta);
+        while let Some(child) = ctx.widgets.channel_badges_box.first_child() {
+            ctx.widgets.channel_badges_box.remove(&child);
+        }
+        let badges = snapshot.channel_badges(&channel.id);
+        for badge in &badges {
+            let badge_label = gtk::Label::new(Some(&badge.label));
+            badge_label.add_css_class("caption");
+            badge_label.add_css_class(badge.css_class);
+            ctx.widgets.channel_badges_box.append(&badge_label);
+        }
+        ctx.widgets
+            .channel_badges_box
+            .set_visible(!badges.is_empty());
         ctx.widgets.join_button.set_sensitive(true);
         ctx.widgets.delete_button.set_sensitive(!is_root);
     } else {
@@ -734,6 +765,10 @@ fn apply_snapshot(ctx: &UiContext, snapshot: SessionSnapshot) {
         ctx.widgets.content_title.set_subtitle("");
         ctx.widgets.channel_name_label.set_text("Select a channel");
         ctx.widgets.channel_meta_label.set_text("");
+        while let Some(child) = ctx.widgets.channel_badges_box.first_child() {
+            ctx.widgets.channel_badges_box.remove(&child);
+        }
+        ctx.widgets.channel_badges_box.set_visible(false);
         ctx.widgets.join_button.set_sensitive(false);
         ctx.widgets.delete_button.set_sensitive(false);
     }
