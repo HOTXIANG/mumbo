@@ -8,8 +8,9 @@
  * - mumbo_core_version() returns a static NUL-terminated UTF-8 string; DO NOT free it.
  * - All other non-null char* return values (mumbo_core_build_channel_tree_json,
  *   mumbo_core_flatten_channel_tree_json, mumbo_core_filter_channel_tree_json,
- *   mumbo_core_validate_channel_switch_json, mumbo_core_mcp_handle_json) are
- *   heap-allocated by Rust and MUST be released with mumbo_core_free_string().
+ *   mumbo_core_validate_channel_switch_json, mumbo_core_parse_deep_link_json,
+ *   mumbo_core_mcp_handle_json) are heap-allocated by Rust and MUST be released
+ *   with mumbo_core_free_string().
  * - Opaque ClientMcpHandle* pointers returned by mumbo_core_mcp_create() MUST
  *   be released with mumbo_core_mcp_destroy().
  * - Voice-handle VAD/PTT controls (mumbo_voice_set_vad_config,
@@ -159,6 +160,17 @@ char *mumbo_core_validate_channel_switch_json(
     int64_t now_unix_ms,
     const char *seen_request_ids_json
 );
+
+/**
+ * Parses and validates a dual-track Mumbo deep link (`mumbo://join?...` or
+ * `https://<host>/join?...`) and returns a heap-allocated JSON
+ * DeepLinkParseResult string (strictly redacted; never echoes rejected secret
+ * values or raw URLs).
+ *
+ * Returns NULL on null pointer, invalid UTF-8, or internal panic.
+ * Free non-null results with mumbo_core_free_string().
+ */
+char *mumbo_core_parse_deep_link_json(const char *raw_url_utf8);
 
 /**
  * Destroys a handle previously returned by mumbo_core_mcp_create().

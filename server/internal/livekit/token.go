@@ -90,9 +90,12 @@ func IsTokenRevoked(tokenNotBefore, revokeBefore time.Time) bool {
 }
 
 // TokenRequest describes a LiveKit room join token request.
+// When UserID is set, the minted LiveKit JWT identity (sub) is strictly bound
+// to UserID, decoupling stable user identity from mutable display names.
 // Zero values preserve the legacy default policy (CanPublish, CanSubscribe,
 // and CanPublishData granted; privileged flags false).
 type TokenRequest struct {
+	UserID               string
 	Identity             string
 	DisplayName          string
 	RoomName             string
@@ -173,7 +176,10 @@ func NewMinter(apiKey, apiSecret string, ttl time.Duration) (*Minter, error) {
 // MintJoinToken creates a signed LiveKit AccessToken JWT granting join/publish/subscribe
 // access to the requested room.
 func (m *Minter) MintJoinToken(req TokenRequest) (TokenResult, error) {
-	identity := strings.TrimSpace(req.Identity)
+	identity := strings.TrimSpace(req.UserID)
+	if identity == "" {
+		identity = strings.TrimSpace(req.Identity)
+	}
 	roomName := strings.TrimSpace(req.RoomName)
 	if identity == "" || roomName == "" {
 		return TokenResult{}, ErrInvalidTokenRequest

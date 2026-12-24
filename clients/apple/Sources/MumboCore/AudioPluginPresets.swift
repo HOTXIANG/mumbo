@@ -365,6 +365,214 @@ public enum MumboTrackSendRouter {
         }
         return accepted
     }
+
+    /// Evaluates whether a sidechain route's source track is currently available in the active audio pipeline.
+    /// Remote user sources are preserved (never silently deleted) and reported with a placeholder reason
+    /// when running in post-mix Option B mode or when the remote participant is absent.
+    public static func sidechainSourceStatus(
+        for route: TrackSendRoute,
+        availableRemoteIdentities: Set<String> = [],
+        supportsRemotePreMix: Bool = false
+    ) -> MumboSidechainSourceStatus {
+        let canonicalSource = MumboTrackKey.migrateRawKey(route.sourceKey)
+        guard let track = MumboTrackKey(rawKey: canonicalSource) else {
+            return MumboSidechainSourceStatus(
+                route: route,
+                isAvailable: false,
+                displayName: canonicalSource,
+                placeholderReason: "Unavailable sidechain source"
+            )
+        }
+
+        switch track {
+        case .input:
+            return MumboSidechainSourceStatus(
+                route: route,
+                isAvailable: true,
+                displayName: track.displayTitle,
+                placeholderReason: nil
+            )
+        case let .remoteUser(identity):
+            if !supportsRemotePreMix {
+                return MumboSidechainSourceStatus(
+                    route: route,
+                    isAvailable: false,
+                    displayName: track.displayTitle,
+                    placeholderReason: "Per-user sidechain is inactive in post-mix mode"
+                )
+            }
+            if !availableRemoteIdentities.contains(identity) {
+                return MumboSidechainSourceStatus(
+                    route: route,
+                    isAvailable: false,
+                    displayName: track.displayTitle,
+                    placeholderReason: "Participant \"\(identity)\" is currently offline"
+                )
+            }
+            return MumboSidechainSourceStatus(
+                route: route,
+                isAvailable: true,
+                displayName: track.displayTitle,
+                placeholderReason: nil
+            )
+        case .sidetone, .masterBus1, .masterBus2:
+            return MumboSidechainSourceStatus(
+                route: route,
+                isAvailable: false,
+                displayName: track.displayTitle,
+                placeholderReason: "\(track.displayTitle) cannot act as a sidechain source"
+            )
+        }
+    }
+}
+
+/// UI/diagnostic status describing whether a configured sidechain source is live or showing a placeholder.
+public struct MumboSidechainSourceStatus: Identifiable, Equatable, Sendable {
+    public let route: TrackSendRoute
+    public let isAvailable: Bool
+    public let displayName: String
+    public let placeholderReason: String?
+
+    public var id: String { route.id }
+
+    public init(
+        route: TrackSendRoute,
+        isAvailable: Bool,
+        displayName: String,
+        placeholderReason: String?
+    ) {
+        self.route = route
+        self.isAvailable = isAvailable
+        self.displayName = displayName
+        self.placeholderReason = placeholderReason
+    }
+}
+
+// MARK: - Plugin Categories & Custom Overrides
+
+/// Built-in DAW effect categories used for automatic plugin grouping and picker filtering.
+public enum MumboPluginCategory: String, Codable, CaseIterable, Equatable, Hashable, Sendable, Identifiable {
+    case dynamics
+    case eq
+    case reverb
+    case delay
+    case modulation
+    case distortion
+    case utility
+    case other
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .dynamics: return "Dynamics"
+        case .eq: return "EQ & Filter"
+        case .reverb: return "Reverb"
+        case .delay: return "Delay"
+        case .modulation: return "Modulation"
+        case .distortion: return "Distortion & Saturation"
+        case .utility: return "Utility"
+        case .other: return "Other"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .dynamics: return "waveform.badge.minus"
+        case .eq: return "slider.vertical.3"
+        case .reverb: return "aqi.medium"
+        case .delay: return "repeat"
+        case .modulation: return "waveform.path.ecg"
+        case .distortion: return "bolt.fill"
+        case .utility: return "wrench.and.screwdriver"
+        case .other: return "puzzlepiece.extension"
+        }
+    }
+}
+
+/// Stores automatic category heuristics plus user-defined category overrides keyed by canonical AU identity.
+/// Kept separate from `MumboTrackChainPresetFile` so the cross-platform Preset v2 schema stays unchanged.
+public struct MumboPluginCategoryStore: Codable, Equatable, Sendable {
+    public private(set) var overridesByIdentifier: [String: String]
+
+    public init(overridesByIdentifier: [String: String] = [:]) {
+        var normalized: [String: String] = [:]
+        for (rawID, rawCategory) in overridesByIdentifier {
+            let trimmed = rawCategory.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let key = MumboAudioPluginChainPreset.componentIdentity(rawID, source: .audioUnit)
+            normalized[key] = trimmed
+        }
+        self.overridesByIdentifier = normalized
+    }
+
+    public static func autoCategory(
+        name: String,
+        subtitle: String = "",
+        typeLabel: String = ""
+    ) -> MumboPluginCategory {
+        let haystack = "\(name) \(subtitle) \(typeLabel)".lowercased()
+        let rules: [(MumboPluginCategory, [String])] = [
+            (.dynamics, ["compressor", "comp", "limiter", "limit", "dynamics", "gate", "expander", "ducker", "de-ess", "deess", "transient", "maximizer", "leveller", "leveler", "agc"]),
+            (.eq, ["eq", "equalizer", "filter", "highpass", "high pass", "lowpass", "low pass", "bandpass", "band pass", "notch", "shelf", "tilt", "parametric", "graphic eq"]),
+            (.reverb, ["reverb", "verb", "hall", "plate", "spring", "chamber", "convolution", "ambience", "matrixreverb", "rogerbeep"]),
+            (.delay, ["delay", "echo", "slapback", "pingpong", "ping-pong", "tape delay"]),
+            (.modulation, ["chorus", "flanger", "phaser", "tremolo", "vibrato", "rotary", "pitch", "harmonizer", "autotune", "modulator", "shifter"]),
+            (.distortion, ["distortion", "overdrive", "fuzz", "saturat", "clipper", "bitcrush", "crusher", "tube", "amplifier", "amp sim", "drive"]),
+            (.utility, ["gain", "trim", "pan", "stereo", "width", "phase", "meter", "analyzer", "tuner", "denoise", "noise", "repair", "voice", "utility", "channel", "matrix", "mixer", "netsend", "netreceive"])
+        ]
+        for (category, keywords) in rules {
+            for keyword in keywords where haystack.contains(keyword) {
+                return category
+            }
+        }
+        return .other
+    }
+
+    public mutating func setOverride(_ categoryName: String?, for identifier: String) {
+        let key = MumboAudioPluginChainPreset.componentIdentity(identifier, source: .audioUnit)
+        let trimmed = categoryName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            overridesByIdentifier.removeValue(forKey: key)
+        } else {
+            overridesByIdentifier[key] = trimmed
+        }
+    }
+
+    public func override(for identifier: String) -> String? {
+        let key = MumboAudioPluginChainPreset.componentIdentity(identifier, source: .audioUnit)
+        return overridesByIdentifier[key]
+    }
+
+    public func isCustomOverride(for identifier: String) -> Bool {
+        override(for: identifier) != nil
+    }
+
+    public func resolvedCategory(
+        identifier: String,
+        name: String,
+        subtitle: String = "",
+        typeLabel: String = ""
+    ) -> String {
+        if let custom = override(for: identifier) {
+            return custom
+        }
+        return Self.autoCategory(name: name, subtitle: subtitle, typeLabel: typeLabel).displayName
+    }
+
+    /// Returns all built-in categories followed by any unique custom override categories sorted alphabetically.
+    public func allAvailableCategories() -> [String] {
+        let builtIns = MumboPluginCategory.allCases.map(\.displayName)
+        let builtInLower = Set(builtIns.map { $0.lowercased() })
+        var customSet = Set<String>()
+        for value in overridesByIdentifier.values {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !builtInLower.contains(trimmed.lowercased()) else { continue }
+            customSet.insert(trimmed)
+        }
+        let customs = customSet.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        return builtIns + customs
+    }
 }
 
 // MARK: - Config Migration Helpers
@@ -599,6 +807,49 @@ public struct MumboTrackChainUndoSnapshot: Codable, Equatable, Sendable {
     }
 }
 
+/// Manages single-step per-track "Restore Previous Chain" undo snapshots with legacy key migration.
+public struct MumboTrackChainUndoHistory: Codable, Equatable, Sendable {
+    public private(set) var snapshotsByTrack: [String: MumboTrackChainUndoSnapshot]
+
+    public init(snapshotsByTrack: [String: MumboTrackChainUndoSnapshot] = [:]) {
+        var migrated: [String: MumboTrackChainUndoSnapshot] = [:]
+        for (rawKey, snap) in snapshotsByTrack {
+            let key = MumboTrackKey.migrateRawKey(rawKey)
+            migrated[key] = MumboTrackChainUndoSnapshot(
+                trackKey: key,
+                slotCount: snap.slotCount,
+                plugins: snap.plugins,
+                capturedAt: snap.capturedAt
+            )
+        }
+        self.snapshotsByTrack = migrated
+    }
+
+    public mutating func capture(trackKey: String, slotCount: Int, plugins: [MumboTrackPlugin], at date: Date = Date()) {
+        let key = MumboTrackKey.migrateRawKey(trackKey)
+        snapshotsByTrack[key] = MumboTrackChainUndoSnapshot(
+            trackKey: key,
+            slotCount: slotCount,
+            plugins: plugins,
+            capturedAt: date
+        )
+    }
+
+    public mutating func pop(for trackKey: String) -> MumboTrackChainUndoSnapshot? {
+        let key = MumboTrackKey.migrateRawKey(trackKey)
+        return snapshotsByTrack.removeValue(forKey: key)
+    }
+
+    public func peek(for trackKey: String) -> MumboTrackChainUndoSnapshot? {
+        let key = MumboTrackKey.migrateRawKey(trackKey)
+        return snapshotsByTrack[key]
+    }
+
+    public func canRestore(for trackKey: String) -> Bool {
+        peek(for: trackKey) != nil
+    }
+}
+
 public struct MumboAudioPluginChainPreset: Identifiable, Codable, Equatable, Hashable, Sendable {
     public let id: String
     public var name: String
@@ -732,6 +983,11 @@ public struct MumboAudioRackMeterSnapshot: Equatable, Sendable {
     public let sidetoneEnabled: Bool
     public let masterBus1Enabled: Bool
     public let masterBus2Enabled: Bool
+    public let inputPreFaderRMS: Float
+    public let masterBus1DuckGain: Float
+    public let masterBus2DuckGain: Float
+    public let masterBus1SidechainActive: Bool
+    public let masterBus2SidechainActive: Bool
 
     public static let empty = MumboAudioRackMeterSnapshot()
 
@@ -752,7 +1008,12 @@ public struct MumboAudioRackMeterSnapshot: Equatable, Sendable {
         activeMasterBus2Plugins: Int = 0,
         sidetoneEnabled: Bool = false,
         masterBus1Enabled: Bool = true,
-        masterBus2Enabled: Bool = false
+        masterBus2Enabled: Bool = false,
+        inputPreFaderRMS: Float = 0,
+        masterBus1DuckGain: Float = 1.0,
+        masterBus2DuckGain: Float = 1.0,
+        masterBus1SidechainActive: Bool = false,
+        masterBus2SidechainActive: Bool = false
     ) {
         self.inputRMS = inputRMS
         self.inputPeak = inputPeak
@@ -771,6 +1032,11 @@ public struct MumboAudioRackMeterSnapshot: Equatable, Sendable {
         self.sidetoneEnabled = sidetoneEnabled
         self.masterBus1Enabled = masterBus1Enabled
         self.masterBus2Enabled = masterBus2Enabled
+        self.inputPreFaderRMS = inputPreFaderRMS
+        self.masterBus1DuckGain = masterBus1DuckGain
+        self.masterBus2DuckGain = masterBus2DuckGain
+        self.masterBus1SidechainActive = masterBus1SidechainActive
+        self.masterBus2SidechainActive = masterBus2SidechainActive
     }
 }
 

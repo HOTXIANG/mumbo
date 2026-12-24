@@ -143,6 +143,7 @@ func NewAdminHandlerWithOptions(
 			s.adminMutationLimiter = newClientRateLimiter(limit, defaultRateLimitWindow, nil)
 		}
 	}
+	s.initAuthService()
 	if s.profiles == nil {
 		s.profiles = profile.NewMemoryProfileStore()
 	}
@@ -161,6 +162,7 @@ func NewAdminHandlerWithOptions(
 	s.registerAdminACLRoutes(mux)
 	s.registerAdminRBACRoutes(mux)
 	s.registerAdminUserRoutes(mux)
+	s.registerAdminInviteRoutes(mux)
 	if ui := s.resolvedAdminUIHandler(); ui != nil {
 		mux.Handle("/", ui)
 	}

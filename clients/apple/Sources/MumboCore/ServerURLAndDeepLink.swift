@@ -183,7 +183,7 @@ public enum MumboDeepLinkError: Error, LocalizedError, Equatable, Sendable {
         case .invalidURL:
             return "Deep link URL is malformed"
         case .unsupportedScheme:
-            return "Deep link must use the mumbo:// scheme"
+            return "Deep link must use the mumbo:// scheme or an https://.../join URL"
         case .missingServerURL:
             return "Deep link is missing a target server URL"
         case let .invalidServerURL(reason):
@@ -196,26 +196,34 @@ public enum MumboDeepLinkError: Error, LocalizedError, Equatable, Sendable {
     }
 }
 
-/// Parsed, validated `mumbo://` deep link containing only non-sensitive target metadata.
+/// Parsed, validated dual-track deep link (`mumbo://join?...` or `https://<host>/join?...`)
+/// containing only non-sensitive target metadata.
 public struct MumboDeepLink: Equatable, Sendable {
     public static let scheme = "mumbo"
+    public static let joinPathSuffix = "/join"
 
-    /// Case-insensitive query parameter names that are strictly rejected.
+    /// Case-insensitive query/fragment parameter names that are strictly rejected.
     public static let forbiddenQueryParameters: Set<String> = [
+        "password",
         "token",
         "jwt",
-        "password",
         "secret",
         "api_key",
-        "access_token"
+        "api_secret",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "client_secret"
     ]
 
     private static let actionHosts: Set<String> = ["connect", "open", "join"]
+    private static let universalSchemes: Set<String> = ["http", "https"]
 
     public let serverURL: URL
     public let canonicalServerURL: String
     public let channelID: String?
     public let channelPath: String?
+    public let invite: String?
     public let displayName: String?
 
     public init(
@@ -223,24 +231,29 @@ public struct MumboDeepLink: Equatable, Sendable {
         canonicalServerURL: String,
         channelID: String? = nil,
         channelPath: String? = nil,
+        invite: String? = nil,
         displayName: String? = nil
     ) {
         self.serverURL = serverURL
         self.canonicalServerURL = canonicalServerURL
         self.channelID = channelID
         self.channelPath = channelPath
+        self.invite = invite
         self.displayName = displayName
     }
 
-    /// Parses and validates a raw `mumbo://` URL string.
+    /// Parses and validates a raw `mumbo://...` or `https://<host>/join?...` URL string.
+    /// Accepts canonical `channel` and backward-compatible alias `channel_id`, plus optional `invite`.
     public static func parse(_ rawURLString: String) throws -> MumboDeepLink {
         let trimmed = rawURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
+              !containsControlCharacters(trimmed),
               let components = URLComponents(string: trimmed) else {
             throw MumboDeepLinkError.invalidURL
         }
 
-        guard components.scheme?.lowercased() == Self.scheme else {
+        guard let rawScheme = components.scheme?.lowercased(),
+              rawScheme == Self.scheme || universalSchemes.contains(rawScheme) else {
             throw MumboDeepLinkError.unsupportedScheme
         }
 
@@ -249,22 +262,27 @@ public struct MumboDeepLink: Equatable, Sendable {
         }
 
         try rejectForbiddenQueryItems(components.queryItems)
+        try rejectForbiddenDelimitedParameters(components.percentEncodedQuery)
         try rejectForbiddenFragmentParameters(components.percentEncodedFragment)
 
         let queryMap = firstValueByLowercasedName(components.queryItems)
+        let explicitServer = nonEmptyTrimmed(queryMap["server"])
         let rawServerCandidate: String
 
-        if let serverParam = nonEmptyTrimmed(queryMap["server"]) {
+        if let serverParam = explicitServer {
             if let serverComponents = URLComponents(string: serverParam) {
                 if MumboServerURLNormalizer.hasEmbeddedUserInfo(components: serverComponents, rawURLString: serverParam) {
                     throw MumboDeepLinkError.embeddedUserInfo
                 }
                 try rejectForbiddenQueryItems(serverComponents.queryItems)
+                try rejectForbiddenDelimitedParameters(serverComponents.percentEncodedQuery)
                 try rejectForbiddenFragmentParameters(serverComponents.percentEncodedFragment)
             }
             rawServerCandidate = serverParam
-        } else {
+        } else if rawScheme == Self.scheme {
             rawServerCandidate = try buildServerURLFromHostAndPath(components)
+        } else {
+            rawServerCandidate = try buildServerURLFromUniversalJoinLink(components, scheme: rawScheme)
         }
 
         let canonicalURLString: String
@@ -279,18 +297,78 @@ public struct MumboDeepLink: Equatable, Sendable {
             throw MumboDeepLinkError.invalidServerURL(error)
         }
 
+        let resolvedChannelID = nonEmptyTrimmed(queryMap["channel"])
+            ?? nonEmptyTrimmed(queryMap["channel_id"])
+        let resolvedDisplayName = nonEmptyTrimmed(queryMap["display_name"])
+            ?? nonEmptyTrimmed(queryMap["name"])
+
         return MumboDeepLink(
             serverURL: normalizedURL,
             canonicalServerURL: canonicalURLString,
-            channelID: nonEmptyTrimmed(queryMap["channel_id"]),
+            channelID: resolvedChannelID,
             channelPath: nonEmptyTrimmed(queryMap["channel_path"]),
-            displayName: nonEmptyTrimmed(queryMap["display_name"])
+            invite: nonEmptyTrimmed(queryMap["invite"]),
+            displayName: resolvedDisplayName
         )
     }
 
     /// Parses and validates a `URL` value using `parse(_:)`.
     public static func parse(_ url: URL) throws -> MumboDeepLink {
         try parse(url.absoluteString)
+    }
+
+    /// Builds a canonical `mumbo://join?server=<url>[&channel=<id>][&invite=<code>]` deep link.
+    /// Never embeds userinfo, passwords, tokens, or JWTs.
+    public static func makeJoinURL(
+        serverURL: String,
+        channelID: String? = nil,
+        invite: String? = nil
+    ) throws -> URL {
+        let canonical = try MumboServerURLNormalizer.canonicalKey(serverURL)
+        var components = URLComponents()
+        components.scheme = Self.scheme
+        components.host = "join"
+        var items: [URLQueryItem] = [URLQueryItem(name: "server", value: canonical)]
+        if let channel = nonEmptyTrimmed(channelID) {
+            items.append(URLQueryItem(name: "channel", value: channel))
+        }
+        if let inviteCode = nonEmptyTrimmed(invite) {
+            items.append(URLQueryItem(name: "invite", value: inviteCode))
+        }
+        components.queryItems = items
+        guard let url = components.url else {
+            throw MumboDeepLinkError.invalidURL
+        }
+        return url
+    }
+
+    /// Builds a canonical `https://<host>[:<port>][/<prefix>]/join[?channel=<id>&invite=<code>]` Universal Link.
+    /// Never embeds userinfo, passwords, tokens, or JWTs.
+    public static func makeUniversalJoinURL(
+        serverURL: String,
+        channelID: String? = nil,
+        invite: String? = nil
+    ) throws -> URL {
+        let canonical = try MumboServerURLNormalizer.canonicalKey(serverURL)
+        guard var components = URLComponents(string: canonical) else {
+            throw MumboDeepLinkError.invalidURL
+        }
+        let basePath = components.percentEncodedPath
+        components.percentEncodedPath = basePath == "/" || basePath.isEmpty
+            ? Self.joinPathSuffix
+            : "\(basePath)\(Self.joinPathSuffix)"
+        var items: [URLQueryItem] = []
+        if let channel = nonEmptyTrimmed(channelID) {
+            items.append(URLQueryItem(name: "channel", value: channel))
+        }
+        if let inviteCode = nonEmptyTrimmed(invite) {
+            items.append(URLQueryItem(name: "invite", value: inviteCode))
+        }
+        components.queryItems = items.isEmpty ? nil : items
+        guard let url = components.url else {
+            throw MumboDeepLinkError.invalidURL
+        }
+        return url
     }
 
     private static func buildServerURLFromHostAndPath(_ components: URLComponents) throws -> String {
@@ -311,29 +389,65 @@ public struct MumboDeepLink: Equatable, Sendable {
         return "https://\(formattedHost)\(portPart)\(path)"
     }
 
+    private static func buildServerURLFromUniversalJoinLink(
+        _ components: URLComponents,
+        scheme: String
+    ) throws -> String {
+        var trimmedPath = components.percentEncodedPath
+        while trimmedPath.hasSuffix("/") {
+            trimmedPath.removeLast()
+        }
+        guard trimmedPath.lowercased().hasSuffix(Self.joinPathSuffix) else {
+            throw MumboDeepLinkError.unsupportedScheme
+        }
+        let prefixRange = trimmedPath.index(trimmedPath.endIndex, offsetBy: -Self.joinPathSuffix.count)
+        let prefixPath = String(trimmedPath[..<prefixRange])
+        guard let host = nonEmptyTrimmed(components.host) else {
+            throw MumboDeepLinkError.missingServerURL
+        }
+        let lowerHost = host.lowercased()
+        let formattedHost = lowerHost.contains(":") && !lowerHost.hasPrefix("[")
+            ? "[\(lowerHost)]"
+            : lowerHost
+        let portPart = components.port.map { ":\($0)" } ?? ""
+        return "\(scheme)://\(formattedHost)\(portPart)\(prefixPath)"
+    }
+
+    private static func containsControlCharacters(_ value: String) -> Bool {
+        value.unicodeScalars.contains { scalar in
+            scalar.value <= 0x1F || scalar.value == 0x7F
+        }
+    }
+
     private static func rejectForbiddenQueryItems(_ items: [URLQueryItem]?) throws {
         guard let items else { return }
         for item in items {
-            let lowerName = item.name.lowercased()
+            let lowerName = item.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if forbiddenQueryParameters.contains(lowerName) {
                 throw MumboDeepLinkError.forbiddenCredentialParameter(name: lowerName)
             }
         }
     }
 
-    private static func rejectForbiddenFragmentParameters(_ percentEncodedFragment: String?) throws {
-        guard let fragment = percentEncodedFragment, !fragment.isEmpty else { return }
-        let decoded = fragment.removingPercentEncoding ?? fragment
-        for candidate in decoded.split(separator: "?") {
-            for pair in candidate.split(separator: "&") {
-                let key = pair.split(separator: "=", maxSplits: 1).first.map {
-                    String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                } ?? ""
-                if forbiddenQueryParameters.contains(key) {
-                    throw MumboDeepLinkError.forbiddenCredentialParameter(name: key)
-                }
+    private static func rejectForbiddenDelimitedParameters(_ raw: String?) throws {
+        guard let raw, !raw.isEmpty else { return }
+        for part in raw.split(whereSeparator: { $0 == "?" || $0 == "&" || $0 == ";" }) {
+            let rawKey = part.split(separator: "=", maxSplits: 1).first.map(String.init) ?? ""
+            guard !rawKey.isEmpty else { continue }
+            let plusNormalized = rawKey.replacingOccurrences(of: "+", with: " ")
+            let decoded = plusNormalized.removingPercentEncoding ?? plusNormalized
+            let key = decoded.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if forbiddenQueryParameters.contains(key) {
+                throw MumboDeepLinkError.forbiddenCredentialParameter(name: key)
             }
         }
+    }
+
+    private static func rejectForbiddenFragmentParameters(_ percentEncodedFragment: String?) throws {
+        guard let fragment = percentEncodedFragment, !fragment.isEmpty else { return }
+        try rejectForbiddenDelimitedParameters(fragment)
+        let decoded = fragment.removingPercentEncoding ?? fragment
+        try rejectForbiddenDelimitedParameters(decoded)
     }
 
     private static func firstValueByLowercasedName(_ items: [URLQueryItem]?) -> [String: String] {

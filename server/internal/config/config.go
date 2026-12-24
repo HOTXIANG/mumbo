@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/HOTXIANG/mumbo/server/internal/auth"
 )
 
 const (
@@ -131,6 +133,8 @@ const (
 	DefaultChannelCreateRateLimitPerMin = 30
 	// DefaultPublicStatsEnabled controls whether GET /api/v1/status exposes active_users.
 	DefaultPublicStatsEnabled = true
+	// DefaultStatusExposeCounts controls whether GET /api/v1/status exposes active_users and max_users.
+	DefaultStatusExposeCounts = true
 	// DefaultServerLoopbackEnabled controls whether private server loopback audio
 	// monitoring sessions (POST /api/v1/loopback/session) are enabled.
 	DefaultServerLoopbackEnabled = true
@@ -151,6 +155,18 @@ const (
 	IdentityConflictPolicyTakeover = "takeover"
 	// DefaultIdentityConflictPolicy is the default duplicate-identity conflict policy.
 	DefaultIdentityConflictPolicy = IdentityConflictPolicyAllowSFUDefault
+	// DefaultAuthPath keeps auth storage derived from DataPath (or memory when DataPath is empty).
+	DefaultAuthPath = ""
+	// DefaultAuthMode preserves backward-compatible guest access unless configured otherwise.
+	DefaultAuthMode = string(auth.AuthModeOptional)
+	// DefaultAuthAccessTokenTTL is the default validity window for opaque access session tokens.
+	DefaultAuthAccessTokenTTL = auth.DefaultAccessTokenTTL
+	// DefaultAuthRefreshTokenTTL is the default validity window for single-use rotating refresh tokens.
+	DefaultAuthRefreshTokenTTL = auth.DefaultRefreshTokenTTL
+	// DefaultAuthAllowLocalAccounts enables optional local registered username/password accounts by default.
+	DefaultAuthAllowLocalAccounts = true
+	// DefaultAuthRateLimitPerMin is the default per-IP rate limit for /api/v1/auth/session and /refresh.
+	DefaultAuthRateLimitPerMin = 30
 )
 
 // Config holds runtime configuration for mumbo-server.
@@ -174,6 +190,13 @@ type Config struct {
 	UsersPath                       string
 	AuditPath                       string
 	MessagePath                     string
+	AuthPath                        string
+	AuthMode                        string
+	InstancePassphraseHash          string
+	AuthAccessTokenTTL              time.Duration
+	AuthRefreshTokenTTL             time.Duration
+	AuthAllowLocalAccounts          bool
+	AuthRateLimitPerMin             int
 	ProfilePath                     string
 	AvatarDir                       string
 	AvatarMaxBytes                  int64
@@ -217,6 +240,7 @@ type Config struct {
 	MessageRateLimitPerMin          int
 	TreeBroadcastRateLimitPerMin    int
 	PublicStatsEnabled              bool
+	StatusExposeCounts              bool
 	ServerLoopbackEnabled           bool
 	StatusRateLimitPerMin           int
 	AdminMutationRateLimitPerMin    int
@@ -267,6 +291,12 @@ func (c Config) EffectiveIdentityConflictPolicy() string {
 		return DefaultIdentityConflictPolicy
 	}
 	return normalized
+}
+
+// EffectiveAuthMode returns the normalized hybrid auth mode, falling back to
+// auth.AuthModeOptional when unset.
+func (c Config) EffectiveAuthMode() auth.AuthMode {
+	return auth.NormalizeAuthMode(c.AuthMode)
 }
 
 // FieldSource returns the configuration origin ("default", "env", or "file")
@@ -363,6 +393,20 @@ func LoadFromEnv() (Config, error) {
 		sources["MUMBO_MESSAGE_PATH"] = "env"
 	}
 
+	authPath := DefaultAuthPath
+	sources["MUMBO_AUTH_PATH"] = "default"
+	if raw, ok := os.LookupEnv("MUMBO_AUTH_PATH"); ok {
+		authPath = strings.TrimSpace(raw)
+		sources["MUMBO_AUTH_PATH"] = "env"
+	}
+
+	instancePassphraseHash := strings.TrimSpace(os.Getenv("MUMBO_INSTANCE_PASSPHRASE_HASH"))
+	if instancePassphraseHash != "" {
+		sources["MUMBO_INSTANCE_PASSPHRASE_HASH"] = "env"
+	} else {
+		sources["MUMBO_INSTANCE_PASSPHRASE_HASH"] = "default"
+	}
+
 	profilePath := DefaultProfilePath
 	sources["MUMBO_PROFILE_PATH"] = "default"
 	if raw, ok := os.LookupEnv("MUMBO_PROFILE_PATH"); ok {
@@ -418,6 +462,13 @@ func LoadFromEnv() (Config, error) {
 		UsersPath:                       usersPath,
 		AuditPath:                       auditPath,
 		MessagePath:                     messagePath,
+		AuthPath:                        authPath,
+		AuthMode:                        DefaultAuthMode,
+		InstancePassphraseHash:          instancePassphraseHash,
+		AuthAccessTokenTTL:              DefaultAuthAccessTokenTTL,
+		AuthRefreshTokenTTL:             DefaultAuthRefreshTokenTTL,
+		AuthAllowLocalAccounts:          DefaultAuthAllowLocalAccounts,
+		AuthRateLimitPerMin:             DefaultAuthRateLimitPerMin,
 		ProfilePath:                     profilePath,
 		AvatarDir:                       avatarDir,
 		AvatarMaxBytes:                  DefaultAvatarMaxBytes,
@@ -458,6 +509,7 @@ func LoadFromEnv() (Config, error) {
 		MessageRateLimitPerMin:          DefaultMessageRateLimitPerMin,
 		TreeBroadcastRateLimitPerMin:    DefaultTreeBroadcastRateLimitPerMin,
 		PublicStatsEnabled:              DefaultPublicStatsEnabled,
+		StatusExposeCounts:              DefaultStatusExposeCounts,
 		ServerLoopbackEnabled:           DefaultServerLoopbackEnabled,
 		StatusRateLimitPerMin:           DefaultStatusRateLimitPerMin,
 		AdminMutationRateLimitPerMin:    DefaultAdminMutationRateLimitPerMin,
@@ -735,6 +787,16 @@ func LoadFromEnv() (Config, error) {
 		sources["MUMBO_PUBLIC_STATS_ENABLED"] = "env"
 	}
 
+	sources["MUMBO_STATUS_EXPOSE_COUNTS"] = "default"
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_STATUS_EXPOSE_COUNTS")); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_STATUS_EXPOSE_COUNTS %q: %w", raw, err)
+		}
+		cfg.StatusExposeCounts = enabled
+		sources["MUMBO_STATUS_EXPOSE_COUNTS"] = "env"
+	}
+
 	sources["MUMBO_SERVER_LOOPBACK_ENABLED"] = "default"
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_SERVER_LOOPBACK_ENABLED")); raw != "" {
 		enabled, err := strconv.ParseBool(raw)
@@ -794,6 +856,56 @@ func LoadFromEnv() (Config, error) {
 		}
 		cfg.IdentityConflictPolicy = normalized
 		sources["MUMBO_IDENTITY_CONFLICT_POLICY"] = "env"
+	}
+
+	sources["MUMBO_AUTH_MODE"] = "default"
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_AUTH_MODE")); raw != "" {
+		mode := auth.NormalizeAuthMode(raw)
+		if !mode.Valid() {
+			return Config{}, fmt.Errorf("invalid MUMBO_AUTH_MODE %q: must be one of optional, required, passphrase, invite_only", raw)
+		}
+		cfg.AuthMode = string(mode)
+		sources["MUMBO_AUTH_MODE"] = "env"
+	}
+
+	sources["MUMBO_AUTH_ACCESS_TOKEN_TTL"] = "default"
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_AUTH_ACCESS_TOKEN_TTL")); raw != "" {
+		ttl, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_AUTH_ACCESS_TOKEN_TTL %q: %w", raw, err)
+		}
+		cfg.AuthAccessTokenTTL = ttl
+		sources["MUMBO_AUTH_ACCESS_TOKEN_TTL"] = "env"
+	}
+
+	sources["MUMBO_AUTH_REFRESH_TOKEN_TTL"] = "default"
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_AUTH_REFRESH_TOKEN_TTL")); raw != "" {
+		ttl, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_AUTH_REFRESH_TOKEN_TTL %q: %w", raw, err)
+		}
+		cfg.AuthRefreshTokenTTL = ttl
+		sources["MUMBO_AUTH_REFRESH_TOKEN_TTL"] = "env"
+	}
+
+	sources["MUMBO_AUTH_ALLOW_LOCAL_ACCOUNTS"] = "default"
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_AUTH_ALLOW_LOCAL_ACCOUNTS")); raw != "" {
+		allowed, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_AUTH_ALLOW_LOCAL_ACCOUNTS %q: %w", raw, err)
+		}
+		cfg.AuthAllowLocalAccounts = allowed
+		sources["MUMBO_AUTH_ALLOW_LOCAL_ACCOUNTS"] = "env"
+	}
+
+	sources["MUMBO_AUTH_RATE_LIMIT_PER_MIN"] = "default"
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_AUTH_RATE_LIMIT_PER_MIN")); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_AUTH_RATE_LIMIT_PER_MIN %q: %w", raw, err)
+		}
+		cfg.AuthRateLimitPerMin = limit
+		sources["MUMBO_AUTH_RATE_LIMIT_PER_MIN"] = "env"
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -919,6 +1031,30 @@ func (c Config) Validate() error {
 			IdentityConflictPolicyReject,
 			IdentityConflictPolicyTakeover,
 		)
+	}
+	authMode := c.EffectiveAuthMode()
+	if !authMode.Valid() {
+		return fmt.Errorf("invalid MUMBO_AUTH_MODE %q: must be one of optional, required, passphrase, invite_only", c.AuthMode)
+	}
+	if strings.TrimSpace(c.InstancePassphraseHash) != "" {
+		if err := auth.ValidatePasswordHash(c.InstancePassphraseHash); err != nil {
+			return fmt.Errorf("invalid MUMBO_INSTANCE_PASSPHRASE_HASH: %w", err)
+		}
+	}
+	if authMode == auth.AuthModePassphrase && strings.TrimSpace(c.InstancePassphraseHash) == "" {
+		return errors.New("MUMBO_INSTANCE_PASSPHRASE_HASH must be set when MUMBO_AUTH_MODE=passphrase")
+	}
+	if c.AuthAccessTokenTTL < 0 {
+		return errors.New("MUMBO_AUTH_ACCESS_TOKEN_TTL must be non-negative")
+	}
+	if c.AuthRefreshTokenTTL < 0 {
+		return errors.New("MUMBO_AUTH_REFRESH_TOKEN_TTL must be non-negative")
+	}
+	if c.AuthAccessTokenTTL > 0 && c.AuthRefreshTokenTTL > 0 && c.AuthRefreshTokenTTL < c.AuthAccessTokenTTL {
+		return errors.New("MUMBO_AUTH_REFRESH_TOKEN_TTL must be >= MUMBO_AUTH_ACCESS_TOKEN_TTL")
+	}
+	if c.AuthRateLimitPerMin < 0 {
+		return errors.New("MUMBO_AUTH_RATE_LIMIT_PER_MIN must be non-negative")
 	}
 	return nil
 }

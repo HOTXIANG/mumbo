@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestLoadFromEnvDataPath(t *testing.T) {
@@ -467,6 +468,7 @@ func TestLoadFromEnvPublicStatsAndStatusRateLimit(t *testing.T) {
 	t.Setenv("LIVEKIT_API_KEY", "devkey")
 	t.Setenv("LIVEKIT_API_SECRET", "secret")
 	t.Setenv("MUMBO_PUBLIC_STATS_ENABLED", "")
+	t.Setenv("MUMBO_STATUS_EXPOSE_COUNTS", "")
 	t.Setenv("MUMBO_STATUS_RATE_LIMIT_PER_MIN", "")
 
 	cfg, err := LoadFromEnv()
@@ -476,11 +478,18 @@ func TestLoadFromEnvPublicStatsAndStatusRateLimit(t *testing.T) {
 	if !cfg.PublicStatsEnabled {
 		t.Fatal("expected PublicStatsEnabled true by default")
 	}
+	if !cfg.StatusExposeCounts {
+		t.Fatal("expected StatusExposeCounts true by default")
+	}
+	if cfg.FieldSource("MUMBO_STATUS_EXPOSE_COUNTS") != "default" {
+		t.Fatalf("expected default source for MUMBO_STATUS_EXPOSE_COUNTS, got %q", cfg.FieldSource("MUMBO_STATUS_EXPOSE_COUNTS"))
+	}
 	if cfg.StatusRateLimitPerMin != DefaultStatusRateLimitPerMin {
 		t.Fatalf("expected default StatusRateLimitPerMin=%d, got %d", DefaultStatusRateLimitPerMin, cfg.StatusRateLimitPerMin)
 	}
 
 	t.Setenv("MUMBO_PUBLIC_STATS_ENABLED", "false")
+	t.Setenv("MUMBO_STATUS_EXPOSE_COUNTS", "false")
 	t.Setenv("MUMBO_STATUS_RATE_LIMIT_PER_MIN", "30")
 	cfg, err = LoadFromEnv()
 	if err != nil {
@@ -489,11 +498,17 @@ func TestLoadFromEnvPublicStatsAndStatusRateLimit(t *testing.T) {
 	if cfg.PublicStatsEnabled {
 		t.Fatal("expected PublicStatsEnabled false")
 	}
+	if cfg.StatusExposeCounts {
+		t.Fatal("expected StatusExposeCounts false")
+	}
 	if cfg.StatusRateLimitPerMin != 30 {
 		t.Fatalf("expected StatusRateLimitPerMin=30, got %d", cfg.StatusRateLimitPerMin)
 	}
 	if cfg.FieldSource("MUMBO_PUBLIC_STATS_ENABLED") != "env" {
 		t.Fatalf("expected env source for MUMBO_PUBLIC_STATS_ENABLED, got %q", cfg.FieldSource("MUMBO_PUBLIC_STATS_ENABLED"))
+	}
+	if cfg.FieldSource("MUMBO_STATUS_EXPOSE_COUNTS") != "env" {
+		t.Fatalf("expected env source for MUMBO_STATUS_EXPOSE_COUNTS, got %q", cfg.FieldSource("MUMBO_STATUS_EXPOSE_COUNTS"))
 	}
 
 	t.Setenv("MUMBO_PUBLIC_STATS_ENABLED", "maybe")
@@ -502,6 +517,12 @@ func TestLoadFromEnvPublicStatsAndStatusRateLimit(t *testing.T) {
 	}
 
 	t.Setenv("MUMBO_PUBLIC_STATS_ENABLED", "true")
+	t.Setenv("MUMBO_STATUS_EXPOSE_COUNTS", "maybe")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for invalid MUMBO_STATUS_EXPOSE_COUNTS")
+	}
+
+	t.Setenv("MUMBO_STATUS_EXPOSE_COUNTS", "true")
 	t.Setenv("MUMBO_STATUS_RATE_LIMIT_PER_MIN", "-1")
 	if _, err := LoadFromEnv(); err == nil {
 		t.Fatal("expected error for negative MUMBO_STATUS_RATE_LIMIT_PER_MIN")
@@ -716,5 +737,57 @@ func TestLoadFromEnvServerLoopbackEnabled(t *testing.T) {
 	t.Setenv("MUMBO_SERVER_LOOPBACK_ENABLED", "not-a-bool")
 	if _, err := LoadFromEnv(); err == nil {
 		t.Fatal("expected error for invalid MUMBO_SERVER_LOOPBACK_ENABLED")
+	}
+}
+
+func TestLoadFromEnvHybridAuth(t *testing.T) {
+	t.Setenv("LIVEKIT_URL", "ws://127.0.0.1:7880")
+	t.Setenv("LIVEKIT_API_KEY", "devkey")
+	t.Setenv("LIVEKIT_API_SECRET", "secret")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv default: %v", err)
+	}
+	if cfg.EffectiveAuthMode() != "optional" {
+		t.Fatalf("expected default auth mode optional, got %q", cfg.EffectiveAuthMode())
+	}
+	if !cfg.AuthAllowLocalAccounts {
+		t.Fatal("expected AuthAllowLocalAccounts to default to true")
+	}
+
+	// Passphrase mode without hash must fail validation.
+	t.Setenv("MUMBO_AUTH_MODE", "passphrase")
+	t.Setenv("MUMBO_INSTANCE_PASSPHRASE_HASH", "")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error when MUMBO_AUTH_MODE=passphrase without MUMBO_INSTANCE_PASSPHRASE_HASH")
+	}
+
+	// Valid passphrase hash and TTL overrides.
+	t.Setenv("MUMBO_INSTANCE_PASSPHRASE_HASH", "pbkdf2-sha256$100000$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+	t.Setenv("MUMBO_AUTH_ACCESS_TOKEN_TTL", "10m")
+	t.Setenv("MUMBO_AUTH_REFRESH_TOKEN_TTL", "48h")
+	t.Setenv("MUMBO_AUTH_ALLOW_LOCAL_ACCOUNTS", "false")
+	t.Setenv("MUMBO_AUTH_RATE_LIMIT_PER_MIN", "20")
+	cfg, err = LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv passphrase valid: %v", err)
+	}
+	if cfg.EffectiveAuthMode() != "passphrase" || cfg.AuthAccessTokenTTL != 10*time.Minute || cfg.AuthRefreshTokenTTL != 48*time.Hour || cfg.AuthAllowLocalAccounts || cfg.AuthRateLimitPerMin != 20 {
+		t.Fatalf("unexpected hybrid auth config: %+v", cfg)
+	}
+
+	// Invalid auth mode rejected.
+	t.Setenv("MUMBO_AUTH_MODE", "unknown_mode")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error for invalid MUMBO_AUTH_MODE")
+	}
+
+	// Refresh TTL shorter than access TTL rejected.
+	t.Setenv("MUMBO_AUTH_MODE", "optional")
+	t.Setenv("MUMBO_AUTH_ACCESS_TOKEN_TTL", "2h")
+	t.Setenv("MUMBO_AUTH_REFRESH_TOKEN_TTL", "1h")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected error when refresh TTL < access TTL")
 	}
 }

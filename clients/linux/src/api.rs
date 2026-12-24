@@ -22,6 +22,57 @@ fn default_true() -> bool {
     true
 }
 
+/// Optional server-level capability metadata parsed alongside [`ServerInfo`]
+/// without modifying `mumbo_core::ServerInfo`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerCapabilities {
+    #[serde(default)]
+    pub server_loopback_enabled: Option<bool>,
+}
+
+/// Request payload for `POST /api/v1/loopback/session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateLoopbackSessionRequest {
+    pub identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+}
+
+/// Ephemeral dual-identity loopback session response from `POST /api/v1/loopback/session`.
+/// `Debug` strictly redacts `publisher_token`, `subscriber_token`, and `room_name`.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct LoopbackSessionResponse {
+    pub session_id: String,
+    pub room_name: String,
+    pub url: String,
+    pub audio_profile: String,
+    pub publisher_identity: String,
+    pub subscriber_identity: String,
+    pub publisher_token: String,
+    pub subscriber_token: String,
+    pub token_ttl_seconds: i64,
+    pub expires_at: String,
+}
+
+impl fmt::Debug for LoopbackSessionResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoopbackSessionResponse")
+            .field("session_id", &self.session_id)
+            .field("room_name", &"[REDACTED]")
+            .field("url", &self.url)
+            .field("audio_profile", &self.audio_profile)
+            .field("publisher_identity", &self.publisher_identity)
+            .field("subscriber_identity", &self.subscriber_identity)
+            .field("publisher_token", &"[REDACTED]")
+            .field("subscriber_token", &"[REDACTED]")
+            .field("token_ttl_seconds", &self.token_ttl_seconds)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 /// Optional per-channel E2EE and media-ACL metadata parsed alongside
 /// [`Channel`] without modifying `mumbo_core::Channel`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -931,6 +982,52 @@ impl MumboApiClient {
         self.get_json("/api/v1/server")
     }
 
+    /// `GET /api/v1/server`, also parsing optional `server_loopback_enabled`.
+    pub fn server_info_with_capabilities(
+        &self,
+    ) -> Result<(ServerInfo, ServerCapabilities), ApiError> {
+        let raw: serde_json::Value = self.get_json("/api/v1/server")?;
+        let info: ServerInfo = serde_json::from_value(raw.clone())
+            .map_err(|err| ApiError::Json(format!("decode server info: {err}")))?;
+        let caps = ServerCapabilities {
+            server_loopback_enabled: raw.get("server_loopback_enabled").and_then(|v| v.as_bool()),
+        };
+        Ok((info, caps))
+    }
+
+    /// `POST /api/v1/loopback/session`
+    pub fn create_loopback_session(
+        &self,
+        request: &CreateLoopbackSessionRequest,
+    ) -> Result<LoopbackSessionResponse, ApiError> {
+        if request.identity.trim().is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "identity must not be empty".to_string(),
+            ));
+        }
+        self.post_json("/api/v1/loopback/session", request)
+    }
+
+    /// `DELETE /api/v1/loopback/session/{session_id}` (idempotent).
+    pub fn delete_loopback_session(&self, session_id: &str) -> Result<(), ApiError> {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "loopback session_id must not be empty".to_string(),
+            ));
+        }
+        let encoded = percent_encode_path_segment(trimmed);
+        let resp = self.transport.send(&HttpRequest {
+            method: "DELETE".to_string(),
+            url: format!("{}/api/v1/loopback/session/{encoded}", self.base_url),
+            body: None,
+        })?;
+        if resp.status == 404 {
+            return Ok(());
+        }
+        ensure_success(&resp)
+    }
+
     /// `GET /api/v1/channels`
     pub fn list_channels(&self) -> Result<Vec<Channel>, ApiError> {
         let resp: ChannelsResponse = self.get_json("/api/v1/channels")?;
@@ -1535,6 +1632,7 @@ mod tests {
                     display_name: "Alice".to_string(),
                     metadata: String::new(),
                     password: None,
+                    passphrase: None,
                 },
             )
             .unwrap();
