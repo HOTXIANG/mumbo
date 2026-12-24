@@ -114,8 +114,7 @@ public enum MumboServerURLNormalizer {
         } catch MumboServerURLNormalizationError.embeddedUserInfo {
             return "\(normalizedIdentity)@<invalid-userinfo>"
         } catch {
-            let fallback = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return "\(normalizedIdentity)@\(fallback)"
+            return "\(normalizedIdentity)@<invalid-url>"
         }
     }
 
@@ -318,12 +317,14 @@ public struct MumboDeepLink: Equatable, Sendable {
     private static func rejectForbiddenFragmentParameters(_ percentEncodedFragment: String?) throws {
         guard let fragment = percentEncodedFragment, !fragment.isEmpty else { return }
         let decoded = fragment.removingPercentEncoding ?? fragment
-        for pair in decoded.split(separator: "&") {
-            let key = pair.split(separator: "=", maxSplits: 1).first.map {
-                String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            } ?? ""
-            if forbiddenQueryParameters.contains(key) {
-                throw MumboDeepLinkError.forbiddenCredentialParameter(name: key)
+        for candidate in decoded.split(separator: "?") {
+            for pair in candidate.split(separator: "&") {
+                let key = pair.split(separator: "=", maxSplits: 1).first.map {
+                    String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                } ?? ""
+                if forbiddenQueryParameters.contains(key) {
+                    throw MumboDeepLinkError.forbiddenCredentialParameter(name: key)
+                }
             }
         }
     }

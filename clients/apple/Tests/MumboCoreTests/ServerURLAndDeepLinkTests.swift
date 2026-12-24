@@ -128,7 +128,19 @@ final class ServerURLAndDeepLinkTests: XCTestCase {
             identity: "alice",
             baseURLString: "https://alice:\(sentinelSecret)@mumbo.example.com"
         )
+        XCTAssertEqual(idUserInfo, "alice@<invalid-userinfo>")
         XCTAssertFalse(idUserInfo.contains(sentinelSecret))
+
+        let leakingFailureInputs = [
+            "ws://alice:\(sentinelSecret)@mumbo.example.com",
+            "https://alice:\(sentinelSecret)@bad host",
+            "https://mumbo.example.com:0/?token=\(sentinelSecret)"
+        ]
+        for input in leakingFailureInputs {
+            let derived = MumboServerURLNormalizer.recentServerID(identity: "alice", baseURLString: input)
+            XCTAssertEqual(derived, "alice@<invalid-url>", "Unexpected fallback for input: \(input)")
+            XCTAssertFalse(derived.contains(sentinelSecret), "Secret leaked for input: \(input)")
+        }
     }
 
     // MARK: - MumboDeepLink
@@ -187,6 +199,20 @@ final class ServerURLAndDeepLinkTests: XCTestCase {
                 )
                 XCTAssertFalse(error.localizedDescription.contains(sentinelSecret))
             }
+
+            let hashRouterFragments = [
+                "mumbo://connect?server=https://mumbo.example.com#/join?\(key)=\(sentinelSecret)",
+                "mumbo://connect?server=https://mumbo.example.com#/join?foo=1&\(key)=\(sentinelSecret)"
+            ]
+            for hashFragment in hashRouterFragments {
+                XCTAssertThrowsError(try MumboDeepLink.parse(hashFragment)) { error in
+                    XCTAssertEqual(
+                        error as? MumboDeepLinkError,
+                        .forbiddenCredentialParameter(name: key.lowercased())
+                    )
+                    XCTAssertFalse(error.localizedDescription.contains(sentinelSecret))
+                }
+            }
         }
 
         // Empty credential parameter value must still be rejected.
@@ -205,6 +231,16 @@ final class ServerURLAndDeepLinkTests: XCTestCase {
         XCTAssertThrowsError(try MumboDeepLink.parse(innerUserInfo)) { error in
             XCTAssertEqual(error as? MumboDeepLinkError, .embeddedUserInfo)
             XCTAssertFalse(error.localizedDescription.contains(sentinelSecret))
+        }
+
+        let emptyUserInfoLinks = [
+            "mumbo://@mumbo.example.com",
+            "mumbo://connect?server=https://@mumbo.example.com"
+        ]
+        for link in emptyUserInfoLinks {
+            XCTAssertThrowsError(try MumboDeepLink.parse(link)) { error in
+                XCTAssertEqual(error as? MumboDeepLinkError, .embeddedUserInfo)
+            }
         }
 
         // Invalid schemes & missing server URL.
