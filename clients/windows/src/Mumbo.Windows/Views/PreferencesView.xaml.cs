@@ -30,7 +30,7 @@ public enum PreferencesTransmitMode
 }
 
 /// <summary>Voice Activity Detection mode options.</summary>
-public enum VadDetectionMode
+public enum PreferencesVadDetectionMode
 {
     Amplitude = 0,
     SignalToNoise = 1,
@@ -53,7 +53,7 @@ public sealed class VadThresholdsChangedEventArgs : EventArgs
         float lowerThreshold,
         float upperThreshold,
         int holdMilliseconds,
-        VadDetectionMode detectionMode)
+        PreferencesVadDetectionMode detectionMode)
     {
         LowerThreshold = lowerThreshold;
         UpperThreshold = upperThreshold;
@@ -67,7 +67,7 @@ public sealed class VadThresholdsChangedEventArgs : EventArgs
 
     public int HoldMilliseconds { get; }
 
-    public VadDetectionMode DetectionMode { get; }
+    public PreferencesVadDetectionMode DetectionMode { get; }
 }
 
 /// <summary>Snapshot of General preferences selections.</summary>
@@ -114,7 +114,7 @@ public sealed partial class PreferencesView : UserControl
 
     private PreferencesTab _selectedTab = PreferencesTab.General;
     private PreferencesTransmitMode _transmitMode = PreferencesTransmitMode.VoiceActivity;
-    private VadDetectionMode _vadDetectionMode = VadDetectionMode.Amplitude;
+    private PreferencesVadDetectionMode _vadDetectionMode = PreferencesVadDetectionMode.Amplitude;
     private float _vadLowerThreshold = VadMeterZones.DefaultLowerThreshold;
     private float _vadUpperThreshold = VadMeterZones.DefaultUpperThreshold;
     private int _vadHoldMilliseconds = 100;
@@ -433,7 +433,7 @@ public sealed partial class PreferencesView : UserControl
         float lower,
         float upper,
         int holdMilliseconds = 100,
-        VadDetectionMode detectionMode = VadDetectionMode.Amplitude)
+        PreferencesVadDetectionMode detectionMode = PreferencesVadDetectionMode.Amplitude)
     {
         (float safeLower, float safeUpper) = VadMeterZones.NormalizeThresholds(lower, upper);
         int safeHold = Math.Clamp(holdMilliseconds, 0, 300);
@@ -672,7 +672,7 @@ public sealed partial class PreferencesView : UserControl
 
     private void VadDetectionModeButton_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: string tag } || !Enum.TryParse(tag, out VadDetectionMode mode))
+        if (sender is not Button { Tag: string tag } || !Enum.TryParse(tag, out PreferencesVadDetectionMode mode))
         {
             return;
         }
@@ -961,8 +961,8 @@ public sealed partial class PreferencesView : UserControl
 
     private void UpdateVadDetectionModeVisuals()
     {
-        ApplySegmentedStyle(VadAmplitudeButton, _vadDetectionMode == VadDetectionMode.Amplitude);
-        ApplySegmentedStyle(VadSnrButton, _vadDetectionMode == VadDetectionMode.SignalToNoise);
+        ApplySegmentedStyle(VadAmplitudeButton, _vadDetectionMode == PreferencesVadDetectionMode.Amplitude);
+        ApplySegmentedStyle(VadSnrButton, _vadDetectionMode == PreferencesVadDetectionMode.SignalToNoise);
     }
 
     private void ApplySegmentedStyle(Button button, bool isSelected)
