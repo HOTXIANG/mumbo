@@ -212,6 +212,7 @@ public protocol VoiceTransport: AnyObject {
     var channelMediaACL: ChannelMediaACL { get }
     var isScreenShareEnabled: Bool { get }
     var isCameraEnabled: Bool { get }
+    var isRecording: Bool { get }
     var screenShareCaptureBackend: ScreenShareCaptureBackend? { get }
     var remoteVideoTracks: [RemoteVideoTrackInfo] { get }
     var currentMediaQoS: MediaQoSSnapshot? { get }
@@ -221,6 +222,7 @@ public protocol VoiceTransport: AnyObject {
     var e2eeEpoch: UInt64 { get }
     var onStateChange: (() -> Void)? { get set }
     var onMediaStateChange: (() -> Void)? { get set }
+    var onRecordingStateChange: ((Bool) -> Void)? { get set }
     var onSDKReconnecting: (() -> Void)? { get set }
     var onSDKReconnected: (() -> Void)? { get set }
     var onDisconnectedWithReason: ((MumboDisconnectReason) -> Void)? { get set }
@@ -301,6 +303,13 @@ public extension VoiceTransport {
 
     func setPrioritySpeakerOverrides(_ participantIDs: Set<String>) {}
 
+    var isRecording: Bool { false }
+
+    var onRecordingStateChange: ((Bool) -> Void)? {
+        get { nil }
+        set {}
+    }
+
     func fetchMediaQoS() async -> MediaQoSSnapshot? {
         currentMediaQoS
     }
@@ -380,6 +389,7 @@ public final class MockVoiceTransport: VoiceTransport {
     }
     public private(set) var isScreenShareEnabled: Bool = false
     public private(set) var isCameraEnabled: Bool = false
+    public private(set) var isRecording: Bool = false
     public private(set) var screenShareCaptureBackend: ScreenShareCaptureBackend?
     public private(set) var remoteVideoTracks: [RemoteVideoTrackInfo] = []
     public private(set) var screenShareActivationCount: Int = 0
@@ -405,6 +415,7 @@ public final class MockVoiceTransport: VoiceTransport {
     }
     public var onStateChange: (() -> Void)?
     public var onMediaStateChange: (() -> Void)?
+    public var onRecordingStateChange: ((Bool) -> Void)?
     public var onSDKReconnecting: (() -> Void)?
     public var onSDKReconnected: (() -> Void)?
     public var onDisconnectedWithReason: ((MumboDisconnectReason) -> Void)?
@@ -461,6 +472,10 @@ public final class MockVoiceTransport: VoiceTransport {
     public var nextConnectError: Error?
     public var mockSetMutedError: Error?
     public var mockSetDeafenedError: Error?
+    public var mockSetScreenShareError: Error?
+    public var mockSetCameraError: Error?
+    public var mockSendTextStreamError: Error?
+    public var mockSendByteStreamError: Error?
 
     public init(participants: [MumboParticipant] = []) {
         self.participants = participants
@@ -547,12 +562,14 @@ public final class MockVoiceTransport: VoiceTransport {
         simulatedSFUMediaACL = nil
         isScreenShareEnabled = false
         isCameraEnabled = false
+        isRecording = false
         screenShareCaptureBackend = nil
         lastScreenShareIncludeAppAudio = false
         remoteVideoTracks.removeAll()
         participantVolumes.removeAll()
         locallyMutedParticipantIDs.removeAll()
         await clearE2EEKeys()
+        onRecordingStateChange?(false)
         lastDisconnectReason = .userInitiated
         mediaPlaneState = .disconnected
         connectionState = .disconnected
@@ -570,9 +587,9 @@ public final class MockVoiceTransport: VoiceTransport {
             guard !initialKey.isZeroized else {
                 throw MumboE2EEError.keyZeroized
             }
-            guard initialKey.keyByteCount >= normalized.keySize.byteCount else {
+            guard initialKey.keyByteCount >= normalized.minimumKeyByteCount else {
                 throw MumboE2EEError.invalidKeyLength(
-                    expectedMinimum: normalized.keySize.byteCount,
+                    expectedMinimum: normalized.minimumKeyByteCount,
                     actual: initialKey.keyByteCount
                 )
             }
@@ -597,7 +614,7 @@ public final class MockVoiceTransport: VoiceTransport {
         guard config.enabled else {
             throw MumboE2EEError.notEnabled
         }
-        let requiredBytes = config.keySize.byteCount
+        let requiredBytes = config.minimumKeyByteCount
         guard keyData.count >= requiredBytes else {
             throw MumboE2EEError.invalidKeyLength(expectedMinimum: requiredBytes, actual: keyData.count)
         }
@@ -862,6 +879,9 @@ public final class MockVoiceTransport: VoiceTransport {
     }
 
     public func setScreenShareEnabled(_ enabled: Bool, includeAppAudio: Bool = false) async throws {
+        if let mockSetScreenShareError {
+            throw mockSetScreenShareError
+        }
         guard enabled else {
             isScreenShareEnabled = false
             screenShareCaptureBackend = nil
@@ -888,6 +908,9 @@ public final class MockVoiceTransport: VoiceTransport {
     }
 
     public func setCameraEnabled(_ enabled: Bool) async throws {
+        if let mockSetCameraError {
+            throw mockSetCameraError
+        }
         guard enabled else {
             isCameraEnabled = false
             onMediaStateChange?()
@@ -918,6 +941,14 @@ public final class MockVoiceTransport: VoiceTransport {
         }
         remoteVideoTracks[idx].isSubscribed = subscribed
         onMediaStateChange?()
+        onStateChange?()
+    }
+
+    /// Simulates a room recording state update (`didUpdateIsRecording:`) offline.
+    public func simulateRecordingState(_ recording: Bool) {
+        guard isRecording != recording else { return }
+        isRecording = recording
+        onRecordingStateChange?(recording)
         onStateChange?()
     }
 
@@ -1055,6 +1086,9 @@ public final class MockVoiceTransport: VoiceTransport {
         guard MumboRealtimeTopics.isValidTextTopic(topic) else {
             throw MumboStreamError.invalidTopic(topic)
         }
+        if let mockSendTextStreamError {
+            throw mockSendTextStreamError
+        }
         let senderID = lastJoinToken?.identity ?? "local"
         let senderName = lastJoinToken?.displayName ?? "Local User"
         let channelID = lastJoinToken?.channelID ?? "root"
@@ -1084,6 +1118,9 @@ public final class MockVoiceTransport: VoiceTransport {
     ) async throws {
         guard MumboRealtimeTopics.isValidByteTopic(topic) else {
             throw MumboStreamError.invalidTopic(topic)
+        }
+        if let mockSendByteStreamError {
+            throw mockSendByteStreamError
         }
         guard data.count <= MumboStreamLimits.maxByteStreamBytes else {
             throw MumboStreamError.payloadTooLarge(limit: MumboStreamLimits.maxByteStreamBytes, actual: data.count)

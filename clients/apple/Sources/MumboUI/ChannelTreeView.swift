@@ -18,6 +18,8 @@ public struct ChannelTreeView: View {
     public let onResetParticipantAudio: ((String) -> Void)?
     public let onOpenAudioMixer: ((MumboParticipant) -> Void)?
     public let isPriorityDuckingEnabled: Bool
+    public let serverLatencyMs: Int?
+    public let serverLatencyTier: MumboLatencyTier
 
     @State private var collapsedChannelIDs: Set<String> = []
     @State private var popoverParticipantID: String?
@@ -37,7 +39,9 @@ public struct ChannelTreeView: View {
         onSetParticipantLocalMuted: ((String, Bool) -> Void)? = nil,
         onResetParticipantAudio: ((String) -> Void)? = nil,
         onOpenAudioMixer: ((MumboParticipant) -> Void)? = nil,
-        isPriorityDuckingEnabled: Bool = true
+        isPriorityDuckingEnabled: Bool = true,
+        serverLatencyMs: Int? = nil,
+        serverLatencyTier: MumboLatencyTier = .unreachable
     ) {
         self.nodes = nodes
         self.activeChannelID = activeChannelID
@@ -54,11 +58,27 @@ public struct ChannelTreeView: View {
         self.onResetParticipantAudio = onResetParticipantAudio
         self.onOpenAudioMixer = onOpenAudioMixer
         self.isPriorityDuckingEnabled = isPriorityDuckingEnabled
+        self.serverLatencyMs = serverLatencyMs
+        self.serverLatencyTier = serverLatencyTier
     }
 
     public var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: MumboChannelMetrics.rowSpacing) {
+                if let serverLatencyMs {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(Self.latencyTierColor(serverLatencyTier))
+                            .frame(width: 6, height: 6)
+                        Text("RTT \(serverLatencyMs) ms")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
+                    .padding(.bottom, 2)
+                }
+
                 ForEach(visibleNodes(from: nodes, depth: 0), id: \.node.id) { entry in
                     let channel = entry.node.channel
                     let participants = participantsByChannel[entry.node.id] ?? []
@@ -106,6 +126,15 @@ public struct ChannelTreeView: View {
             .padding(.vertical, MumboChannelMetrics.rowPaddingVertical)
         }
         .modifier(ChannelTopScrollEdgeModifier(hasContent: !nodes.isEmpty))
+    }
+
+    public static func latencyTierColor(_ tier: MumboLatencyTier) -> Color {
+        switch tier {
+        case .good: return .green
+        case .fair: return .yellow
+        case .poor: return .orange
+        case .unreachable: return .red
+        }
     }
 
     private func toggleCollapse(_ id: String) {
@@ -187,6 +216,28 @@ private struct ChannelRowView: View {
                     .lineLimit(1)
 
                 Spacer()
+
+                if node.channel.isE2EEEnabled {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.green)
+                        .accessibilityLabel("E2EE Enabled")
+                        .help("End-to-end encrypted (\(node.channel.effectiveE2EEMode.rawValue))")
+                }
+                if node.channel.isScreenShareAllowed {
+                    Image(systemName: "rectangle.on.rectangle")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Screen sharing allowed")
+                        .help("Screen sharing enabled")
+                }
+                if node.channel.isVideoAllowed {
+                    Image(systemName: "video.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Video allowed")
+                        .help("Camera video enabled")
+                }
 
                 if node.channel.maxUsers > 0 {
                     Text("\(participants.count)/\(node.channel.maxUsers)")
