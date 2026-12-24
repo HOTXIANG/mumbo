@@ -159,7 +159,13 @@ public final class MumboPreferencesStore: ObservableObject {
             .flatMap(MumboTransmitMode.init(rawValue:)) ?? .vad
 
         self.prioritySpeakerDuckingEnabled = userDefaults.object(forKey: Keys.prioritySpeakerDuckingEnabled) as? Bool ?? true
-        let savedDuckFactor = (userDefaults.object(forKey: Keys.prioritySpeakerDuckFactor) as? NSNumber)?.doubleValue ?? 0.25
+        let savedDuckFactor: Double = {
+            if let num = userDefaults.object(forKey: Keys.prioritySpeakerDuckFactor) as? NSNumber,
+               CFGetTypeID(num) != CFBooleanGetTypeID() {
+                return num.doubleValue
+            }
+            return 0.25
+        }()
         self.prioritySpeakerDuckFactor = Self.clampDuckFactor(savedDuckFactor)
 
         self.participantAudioPreferencesByServer = Self.loadParticipantAudioPreferences(

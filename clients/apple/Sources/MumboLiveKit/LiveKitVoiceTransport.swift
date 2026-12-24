@@ -1550,11 +1550,6 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         guard let room, let sourceRoom, sourceRoom === room else { return }
         rebuildParticipants()
         updateDuckingAndPlayoutVolumes(in: room)
-        if publication.kind == .audio, let audioTrack = publication.track as? RemoteAudioTrack {
-            let remoteID = participant.identity?.stringValue ?? ""
-            let targetVolume = effectiveVolume(for: remoteID, in: room)
-            enqueueRemoteVolumeUpdates([(audioTrack, targetVolume)])
-        }
     }
 
     fileprivate func handleRoomDidReceiveData(

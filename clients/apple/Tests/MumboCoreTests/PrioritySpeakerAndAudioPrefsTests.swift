@@ -488,4 +488,110 @@ final class PrioritySpeakerAndAudioPrefsTests: XCTestCase {
         XCTAssertFalse(store.locallyMutedParticipantIDs.contains("bob"))
         XCTAssertEqual(prefs.storedParticipantAudioEntryCount, 0)
     }
+
+    @MainActor
+    func testParticipantsByChannelHandlesDuplicateIdentitiesWithoutCrashingOrLeakingPriority() async {
+        let session = makeStubSession()
+        let transport = MockVoiceTransport()
+        let prefs = MumboPreferencesStore(
+            userDefaults: defaults,
+            participantAudioStorageKey: "mumbo.dup.audio"
+        )
+        let rootChannel = MumboChannel(id: "root", parentID: nil, name: "Root", position: 0, roomName: "mumbo-root", createdAt: "2026-01-01T00:00:00Z")
+        let loungeChannel = MumboChannel(id: "lounge", parentID: "root", name: "Lounge", position: 1, roomName: "mumbo-lounge", createdAt: "2026-01-01T00:00:00Z")
+
+        // Simulate duplicate identity across rooms (bob priority in lounge, non-priority in root)
+        // and duplicate identity within the same active room (dup flagged once as false, once as true).
+        let duplicatePresence = [
+            PresenceParticipant(
+                identity: "bob",
+                displayName: "Bob",
+                channelID: "root",
+                roomName: "mumbo-root",
+                isMuted: false,
+                prioritySpeaker: false,
+                joinedAt: "2026-01-01T00:00:00Z"
+            ),
+            PresenceParticipant(
+                identity: "bob",
+                displayName: "Bob",
+                channelID: "lounge",
+                roomName: "mumbo-lounge",
+                isMuted: false,
+                prioritySpeaker: true,
+                joinedAt: "2026-01-01T00:00:01Z"
+            ),
+            PresenceParticipant(
+                identity: "dup",
+                displayName: "Dup",
+                channelID: "root",
+                roomName: "mumbo-root",
+                isMuted: false,
+                prioritySpeaker: false,
+                joinedAt: "2026-01-01T00:00:02Z"
+            ),
+            PresenceParticipant(
+                identity: "dup",
+                displayName: "Dup",
+                channelID: "root",
+                roomName: "mumbo-root",
+                isMuted: false,
+                prioritySpeaker: true,
+                joinedAt: "2026-01-01T00:00:03Z"
+            )
+        ]
+
+        let encoder = JSONEncoder()
+        PriorityTestURLProtocol.handler = { request in
+            switch request.url?.path ?? "" {
+            case "/api/v1/server":
+                let body = """
+                {"server_id":"srv-dup","name":"Dup","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":2}
+                """.data(using: .utf8)!
+                return (self.httpResponse(for: request, status: 200), body)
+            case "/api/v1/channels":
+                return (self.httpResponse(for: request, status: 200), try encoder.encode(ChannelsResponse(channels: [rootChannel, loungeChannel])))
+            case "/api/v1/presence":
+                return (self.httpResponse(for: request, status: 200), try encoder.encode(PresenceResponse(participants: duplicatePresence)))
+            case "/api/v1/channels/root/token":
+                let body = """
+                {"url":"ws://127.0.0.1:7880","token":"tok-root","channel_id":"root","room_name":"mumbo-root","identity":"alice","display_name":"Alice","expires_at":"2026-12-25T00:00:00Z"}
+                """.data(using: .utf8)!
+                return (self.httpResponse(for: request, status: 200), body)
+            default:
+                return (self.httpResponse(for: request, status: 404), Data())
+            }
+        }
+
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults,
+            preferences: prefs,
+            bookmarksStorageKey: "mumbo.dup.bookmarks",
+            recentServersStorageKey: "mumbo.dup.recents",
+            presencePollInterval: .seconds(60),
+            apiClientFactory: { MumboAPIClient(baseURL: $0, session: session) }
+        )
+
+        await store.connect(to: MumboServerBookmark(name: "Dup", baseURLString: "http://127.0.0.1:8080", identity: "alice", displayName: "Alice"))
+        transport.participants = [
+            MumboParticipant(id: "alice", displayName: "Alice", channelID: "root", isSelf: true),
+            MumboParticipant(id: "bob", displayName: "Bob", channelID: "root"),
+            MumboParticipant(id: "dup", displayName: "Dup", channelID: "root")
+        ]
+
+        let rootParticipants = store.participantsByChannel["root"] ?? []
+        XCTAssertEqual(rootParticipants.first(where: { $0.id == "bob" })?.isPrioritySpeaker, false)
+        XCTAssertEqual(rootParticipants.first(where: { $0.id == "dup" })?.isPrioritySpeaker, true)
+
+        let loungeParticipants = store.participantsByChannel["lounge"] ?? []
+        XCTAssertEqual(loungeParticipants.first(where: { $0.id == "bob" })?.isPrioritySpeaker, true)
+    }
+
+    @MainActor
+    func testPreferencesStoreRejectsBooleanStoredAsDuckFactor() {
+        defaults.set(true, forKey: "mumbo.prefs.prioritySpeakerDuckFactor")
+        let prefs = MumboPreferencesStore(userDefaults: defaults, participantAudioStorageKey: "mumbo.bool.duck")
+        XCTAssertEqual(prefs.prioritySpeakerDuckFactor, 0.25, accuracy: 1e-9)
+    }
 }

@@ -378,9 +378,15 @@ public final class MumboSessionStore: ObservableObject {
             return false
         }()
 
-        let presencePriorityByID = Dictionary(
-            uniqueKeysWithValues: serverParticipants.map { ($0.identity, $0.isPrioritySpeaker) }
-        )
+        let presencePriorityByID: [String: Bool] = {
+            guard let activeChannelID else { return [:] }
+            return Dictionary(
+                serverParticipants
+                    .filter { $0.channelID == activeChannelID }
+                    .map { ($0.identity, $0.isPrioritySpeaker) },
+                uniquingKeysWith: { $0 || $1 }
+            )
+        }()
 
         for participant in serverParticipants {
             if hasLiveRoom, participant.channelID == activeChannelID {
