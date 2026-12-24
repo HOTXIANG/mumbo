@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.IO;
 using Microsoft.UI.Xaml;
 using Mumbo.Core.Services;
 using Mumbo.Windows.Services;
@@ -15,12 +17,34 @@ public partial class App : Application
     public App()
     {
         InitializeComponent();
+        UnhandledException += OnAppUnhandledException;
         _audioDeviceService = CreateAudioDeviceService();
         Session = new MumboSessionStore(
             transport: NativeVoiceTransport.CreateDefault(),
             bookmarkStore: new JsonBookmarkStore(),
             audioDevicePreferenceStore: new JsonAudioDevicePreferenceStore(),
             audioDeviceEnumerator: _audioDeviceService);
+    }
+
+    private static void OnAppUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)
+    {
+        try
+        {
+            string logDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Mumbo",
+                "logs");
+            Directory.CreateDirectory(logDir);
+            string logPath = Path.Combine(logDir, "crash.log");
+            string entry = string.Create(
+                CultureInfo.InvariantCulture,
+                $"[{DateTimeOffset.UtcNow:O}] UnhandledException: {e.Message}{Environment.NewLine}{e.Exception}{Environment.NewLine}{Environment.NewLine}");
+            File.AppendAllText(logPath, entry);
+        }
+        catch
+        {
+            // Never throw while logging a crash.
+        }
     }
 
     public MumboSessionStore Session { get; }

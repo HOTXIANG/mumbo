@@ -62,11 +62,15 @@ public sealed partial class AudioBarControl : UserControl
             typeof(AudioBarControl),
             new PropertyMetadata(new CornerRadius(4), OnVisualPropertyChanged));
 
+    private readonly RectangleGeometry _meterCanvasClip = new();
+    private readonly RectangleGeometry _gradientFillClip = new();
     private bool _isUpdating;
 
     public AudioBarControl()
     {
         InitializeComponent();
+        MeterCanvas.Clip = _meterCanvasClip;
+        GradientFillRect.Clip = _gradientFillClip;
         Loaded += (_, _) => UpdateVisuals();
     }
 
@@ -171,10 +175,7 @@ public sealed partial class AudioBarControl : UserControl
 
         MeterCanvas.Width = width;
         MeterCanvas.Height = height;
-        MeterCanvas.Clip = new RectangleGeometry
-        {
-            Rect = new global::Windows.Foundation.Rect(0.0, 0.0, width, height),
-        };
+        _meterCanvasClip.Rect = new global::Windows.Foundation.Rect(0.0, 0.0, width, height);
 
         VadMeterZones zones = VadMeterZones.Compute(Level, LowerThreshold, UpperThreshold, width);
         bool showThresholds = ShowThresholds;
@@ -224,10 +225,7 @@ public sealed partial class AudioBarControl : UserControl
 
             SetBand(NeutralTrack, 0.0, width, height);
             SetBand(GradientFillRect, 0.0, width, height);
-            GradientFillRect.Clip = new RectangleGeometry
-            {
-                Rect = new global::Windows.Foundation.Rect(0.0, 0.0, zones.LevelX, height),
-            };
+            _gradientFillClip.Rect = new global::Windows.Foundation.Rect(0.0, 0.0, zones.LevelX, height);
         }
 
         double safePeak = double.IsFinite(PeakLevel) ? Math.Clamp(PeakLevel, 0.0, 1.0) : 0.0;

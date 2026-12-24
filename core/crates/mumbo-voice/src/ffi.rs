@@ -244,31 +244,34 @@ pub extern "C" fn mumbo_voice_version() -> *const c_char {
 /// it with [`mumbo_voice_destroy`].
 #[no_mangle]
 pub extern "C" fn mumbo_voice_create() -> *mut MumboVoiceHandle {
-    #[cfg(feature = "livekit")]
-    {
-        let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .worker_threads(2)
-            .thread_name("mumbo-voice-ffi")
-            .build()
-        else {
-            return ptr::null_mut();
-        };
-        let rt_handle = runtime.handle().clone();
-        let handle = Box::new(MumboVoiceHandle {
-            session: Mutex::new(VoiceSession::new(rt_handle)),
-            _runtime: runtime,
-        });
-        Box::into_raw(handle)
-    }
+    let result = std::panic::catch_unwind(|| {
+        #[cfg(feature = "livekit")]
+        {
+            let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(2)
+                .thread_name("mumbo-voice-ffi")
+                .build()
+            else {
+                return ptr::null_mut();
+            };
+            let rt_handle = runtime.handle().clone();
+            let handle = Box::new(MumboVoiceHandle {
+                session: Mutex::new(VoiceSession::new(rt_handle)),
+                _runtime: runtime,
+            });
+            Box::into_raw(handle)
+        }
 
-    #[cfg(not(feature = "livekit"))]
-    {
-        let handle = Box::new(MumboVoiceHandle {
-            session: Mutex::new(VoiceSession::new()),
-        });
-        Box::into_raw(handle)
-    }
+        #[cfg(not(feature = "livekit"))]
+        {
+            let handle = Box::new(MumboVoiceHandle {
+                session: Mutex::new(VoiceSession::new()),
+            });
+            Box::into_raw(handle)
+        }
+    });
+    result.unwrap_or(ptr::null_mut())
 }
 
 /// Destroys a handle created by [`mumbo_voice_create`]. Safe to call with NULL.
@@ -279,11 +282,13 @@ pub extern "C" fn mumbo_voice_create() -> *mut MumboVoiceHandle {
 /// [`mumbo_voice_create`] that has not yet been destroyed.
 #[no_mangle]
 pub unsafe extern "C" fn mumbo_voice_destroy(handle: *mut MumboVoiceHandle) {
-    if handle.is_null() {
-        return;
-    }
-    // SAFETY: Caller guarantees `handle` came from `Box::into_raw` and is freed once.
-    drop(unsafe { Box::from_raw(handle) });
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return;
+        }
+        // SAFETY: Caller guarantees `handle` came from `Box::into_raw` and is freed once.
+        drop(unsafe { Box::from_raw(handle) });
+    }));
 }
 
 /// Connects the voice session using a UTF-8 JSON payload describing
@@ -298,95 +303,98 @@ pub unsafe extern "C" fn mumbo_voice_connect(
     handle: *mut MumboVoiceHandle,
     token_json: *const c_char,
 ) -> i32 {
-    if handle.is_null() || token_json.is_null() {
-        return MUMBO_VOICE_ERR_NULL;
-    }
-    // SAFETY: `token_json` is non-null and caller guarantees NUL-termination.
-    let raw = match unsafe { CStr::from_ptr(token_json) }.to_str() {
-        Ok(s) => s,
-        Err(_) => return MUMBO_VOICE_ERR_UTF8,
-    };
-
-    // SAFETY: `handle` is non-null and valid for the duration of this call.
-    let mut session = match unsafe { &*handle }.session.lock() {
-        Ok(guard) => guard,
-        Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
-    };
-
-    let mut req: FfiConnectRequest = match serde_json::from_str(raw) {
-        Ok(req) => req,
-        Err(err) => {
-            session.last_error = Some(err.to_string());
-            return MUMBO_VOICE_ERR_JSON;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || token_json.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
         }
-    };
+        // SAFETY: `token_json` is non-null and caller guarantees NUL-termination.
+        let raw = match unsafe { CStr::from_ptr(token_json) }.to_str() {
+            Ok(s) => s,
+            Err(_) => return MUMBO_VOICE_ERR_UTF8,
+        };
 
-    let options = req.options.take().unwrap_or_else(|| {
-        let current = session.transport.media_options();
-        VoiceMediaOptions {
-            auto_reconnect: current.auto_reconnect,
-            force_relay: current.force_relay,
-            ..VoiceMediaOptions::default()
-        }
-    });
-    let e2ee_cfg = match E2eeConfig::from_media_options(&options) {
-        Ok(cfg) => cfg,
-        Err(err) => {
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+
+        let mut req: FfiConnectRequest = match serde_json::from_str(raw) {
+            Ok(req) => req,
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                return MUMBO_VOICE_ERR_JSON;
+            }
+        };
+
+        let options = req.options.take().unwrap_or_else(|| {
+            let current = session.transport.media_options();
+            VoiceMediaOptions {
+                auto_reconnect: current.auto_reconnect,
+                force_relay: current.force_relay,
+                ..VoiceMediaOptions::default()
+            }
+        });
+        let e2ee_cfg = match E2eeConfig::from_media_options(&options) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                zeroize_string(&mut req.token);
+                session.last_error = Some(err.to_string());
+                return MUMBO_VOICE_ERR_TRANSPORT;
+            }
+        };
+        #[cfg(not(feature = "livekit"))]
+        if let Err(err) = session.e2ee.configure(e2ee_cfg) {
             zeroize_string(&mut req.token);
             session.last_error = Some(err.to_string());
             return MUMBO_VOICE_ERR_TRANSPORT;
         }
-    };
-    #[cfg(not(feature = "livekit"))]
-    if let Err(err) = session.e2ee.configure(e2ee_cfg) {
-        zeroize_string(&mut req.token);
-        session.last_error = Some(err.to_string());
-        return MUMBO_VOICE_ERR_TRANSPORT;
-    }
-    #[cfg(feature = "livekit")]
-    let _ = e2ee_cfg;
+        #[cfg(feature = "livekit")]
+        let _ = e2ee_cfg;
 
-    let room_name = req.room_name.clone();
-    let channel_id = req.channel_id.clone();
-    let identity = req.identity.clone();
-    let url = req.url.clone();
-    let mut params = VoiceJoinParams {
-        url: req.url,
-        token: req.token,
-        channel_id: req.channel_id,
-        room_name: req.room_name,
-        identity: req.identity,
-        display_name: req.display_name,
-    };
+        let room_name = req.room_name.clone();
+        let channel_id = req.channel_id.clone();
+        let identity = req.identity.clone();
+        let url = req.url.clone();
+        let mut params = VoiceJoinParams {
+            url: req.url,
+            token: req.token,
+            channel_id: req.channel_id,
+            room_name: req.room_name,
+            identity: req.identity,
+            display_name: req.display_name,
+        };
 
-    #[cfg(not(feature = "livekit"))]
-    session.loopback.stop();
-    let connect_res = session.transport.connect(params.clone(), options);
-    zeroize_string(&mut params.token);
+        #[cfg(not(feature = "livekit"))]
+        session.loopback.stop();
+        let connect_res = session.transport.connect(params.clone(), options);
+        zeroize_string(&mut params.token);
 
-    match connect_res {
-        Ok(()) => {
-            session.active_room = Some(room_name);
-            session.active_channel_id = Some(channel_id);
-            session.active_identity = Some(identity);
-            #[cfg(not(feature = "livekit"))]
-            {
-                session.active_url = Some(url);
-                session.channel_switch_validator.reset();
-                session.channel_switch_inbox.clear();
+        match connect_res {
+            Ok(()) => {
+                session.active_room = Some(room_name);
+                session.active_channel_id = Some(channel_id);
+                session.active_identity = Some(identity);
+                #[cfg(not(feature = "livekit"))]
+                {
+                    session.active_url = Some(url);
+                    session.channel_switch_validator.reset();
+                    session.channel_switch_inbox.clear();
+                }
+                #[cfg(feature = "livekit")]
+                let _ = url;
+                session.transmitting = false;
+                session.ptt_active = false;
+                session.last_error = None;
+                MUMBO_VOICE_OK
             }
-            #[cfg(feature = "livekit")]
-            let _ = url;
-            session.transmitting = false;
-            session.ptt_active = false;
-            session.last_error = None;
-            MUMBO_VOICE_OK
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
         }
-        Err(err) => {
-            session.last_error = Some(err.to_string());
-            MUMBO_VOICE_ERR_TRANSPORT
-        }
-    }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
 }
 
 /// Disconnects the voice session. Returns `0` on success.
@@ -396,39 +404,42 @@ pub unsafe extern "C" fn mumbo_voice_connect(
 /// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
 #[no_mangle]
 pub unsafe extern "C" fn mumbo_voice_disconnect(handle: *mut MumboVoiceHandle) -> i32 {
-    if handle.is_null() {
-        return MUMBO_VOICE_ERR_NULL;
-    }
-    // SAFETY: `handle` is non-null and valid for the duration of this call.
-    let mut session = match unsafe { &*handle }.session.lock() {
-        Ok(guard) => guard,
-        Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
-    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
 
-    match session.transport.disconnect() {
-        Ok(()) => {
-            #[cfg(not(feature = "livekit"))]
-            session.loopback.stop();
-            session.transmitting = false;
-            session.ptt_active = false;
-            session.active_room = None;
-            session.active_channel_id = None;
-            session.active_identity = None;
-            #[cfg(not(feature = "livekit"))]
-            {
-                session.active_url = None;
-                session.e2ee.clear_and_zeroize();
-                session.channel_switch_validator.reset();
-                session.channel_switch_inbox.clear();
+        match session.transport.disconnect() {
+            Ok(()) => {
+                #[cfg(not(feature = "livekit"))]
+                session.loopback.stop();
+                session.transmitting = false;
+                session.ptt_active = false;
+                session.active_room = None;
+                session.active_channel_id = None;
+                session.active_identity = None;
+                #[cfg(not(feature = "livekit"))]
+                {
+                    session.active_url = None;
+                    session.e2ee.clear_and_zeroize();
+                    session.channel_switch_validator.reset();
+                    session.channel_switch_inbox.clear();
+                }
+                session.last_error = None;
+                MUMBO_VOICE_OK
             }
-            session.last_error = None;
-            MUMBO_VOICE_OK
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
         }
-        Err(err) => {
-            session.last_error = Some(err.to_string());
-            MUMBO_VOICE_ERR_TRANSPORT
-        }
-    }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
 }
 
 /// Sets the local microphone mute state. Returns `0` on success.
@@ -438,29 +449,32 @@ pub unsafe extern "C" fn mumbo_voice_disconnect(handle: *mut MumboVoiceHandle) -
 /// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
 #[no_mangle]
 pub unsafe extern "C" fn mumbo_voice_set_muted(handle: *mut MumboVoiceHandle, muted: bool) -> i32 {
-    if handle.is_null() {
-        return MUMBO_VOICE_ERR_NULL;
-    }
-    // SAFETY: `handle` is non-null and valid for the duration of this call.
-    let mut session = match unsafe { &*handle }.session.lock() {
-        Ok(guard) => guard,
-        Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
-    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
 
-    match session.transport.set_muted(muted) {
-        Ok(()) => {
-            if muted {
-                session.transmitting = false;
-                session.ptt_active = false;
+        match session.transport.set_muted(muted) {
+            Ok(()) => {
+                if muted {
+                    session.transmitting = false;
+                    session.ptt_active = false;
+                }
+                session.last_error = None;
+                MUMBO_VOICE_OK
             }
-            session.last_error = None;
-            MUMBO_VOICE_OK
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
         }
-        Err(err) => {
-            session.last_error = Some(err.to_string());
-            MUMBO_VOICE_ERR_TRANSPORT
-        }
-    }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
 }
 
 /// Sets the local output deafen state. Returns `0` on success.
@@ -473,29 +487,32 @@ pub unsafe extern "C" fn mumbo_voice_set_deafened(
     handle: *mut MumboVoiceHandle,
     deafened: bool,
 ) -> i32 {
-    if handle.is_null() {
-        return MUMBO_VOICE_ERR_NULL;
-    }
-    // SAFETY: `handle` is non-null and valid for the duration of this call.
-    let mut session = match unsafe { &*handle }.session.lock() {
-        Ok(guard) => guard,
-        Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
-    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
 
-    match session.transport.set_deafened(deafened) {
-        Ok(()) => {
-            if deafened {
-                session.transmitting = false;
-                session.ptt_active = false;
+        match session.transport.set_deafened(deafened) {
+            Ok(()) => {
+                if deafened {
+                    session.transmitting = false;
+                    session.ptt_active = false;
+                }
+                session.last_error = None;
+                MUMBO_VOICE_OK
             }
-            session.last_error = None;
-            MUMBO_VOICE_OK
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
         }
-        Err(err) => {
-            session.last_error = Some(err.to_string());
-            MUMBO_VOICE_ERR_TRANSPORT
-        }
-    }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
 }
 
 /// Updates connection options (`auto_reconnect` and diagnostic `force_relay`)
@@ -547,45 +564,48 @@ pub unsafe extern "C" fn mumbo_voice_set_transmitting(
     handle: *mut MumboVoiceHandle,
     transmitting: bool,
 ) -> i32 {
-    if handle.is_null() {
-        return MUMBO_VOICE_ERR_NULL;
-    }
-    // SAFETY: `handle` is non-null and valid for the duration of this call.
-    let mut session = match unsafe { &*handle }.session.lock() {
-        Ok(guard) => guard,
-        Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
-    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
 
-    #[cfg(feature = "livekit")]
-    {
-        match session.transport.set_transmitting(transmitting) {
-            Ok(()) => {
-                session.transmitting = session.transport.is_transmitting();
-                session.last_error = None;
-                MUMBO_VOICE_OK
-            }
-            Err(err) => {
-                session.last_error = Some(err.to_string());
-                MUMBO_VOICE_ERR_TRANSPORT
+        #[cfg(feature = "livekit")]
+        {
+            match session.transport.set_transmitting(transmitting) {
+                Ok(()) => {
+                    session.transmitting = session.transport.is_transmitting();
+                    session.last_error = None;
+                    MUMBO_VOICE_OK
+                }
+                Err(err) => {
+                    session.last_error = Some(err.to_string());
+                    MUMBO_VOICE_ERR_TRANSPORT
+                }
             }
         }
-    }
 
-    #[cfg(not(feature = "livekit"))]
-    {
-        if !matches!(session.transport.state(), VoiceConnectionState::Connected) {
-            session.last_error = Some("voice transport is not connected".to_string());
-            return MUMBO_VOICE_ERR_TRANSPORT;
+        #[cfg(not(feature = "livekit"))]
+        {
+            if !matches!(session.transport.state(), VoiceConnectionState::Connected) {
+                session.last_error = Some("voice transport is not connected".to_string());
+                return MUMBO_VOICE_ERR_TRANSPORT;
+            }
+
+            let options = session.transport.media_options();
+            session.transmitting = transmitting
+                && !options.muted
+                && !options.deafened
+                && !session.loopback.is_uplink_paused();
+            session.last_error = None;
+            MUMBO_VOICE_OK
         }
-
-        let options = session.transport.media_options();
-        session.transmitting = transmitting
-            && !options.muted
-            && !options.deafened
-            && !session.loopback.is_uplink_paused();
-        session.last_error = None;
-        MUMBO_VOICE_OK
-    }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
 }
 
 /// Updates the dual-threshold VAD hysteresis configuration on `handle`.
@@ -695,24 +715,27 @@ pub unsafe extern "C" fn mumbo_voice_set_ptt_active(
 /// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
 #[no_mangle]
 pub unsafe extern "C" fn mumbo_voice_state_json(handle: *mut MumboVoiceHandle) -> *mut c_char {
-    if handle.is_null() {
-        return ptr::null_mut();
-    }
-    // SAFETY: `handle` is non-null and valid for the duration of this call.
-    let session = match unsafe { &*handle }.session.lock() {
-        Ok(guard) => guard,
-        Err(_) => return ptr::null_mut(),
-    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return ptr::null_mut(),
+        };
 
-    let json = match serde_json::to_string(&session.snapshot()) {
-        Ok(j) => j,
-        Err(_) => return ptr::null_mut(),
-    };
+        let json = match serde_json::to_string(&session.snapshot()) {
+            Ok(j) => j,
+            Err(_) => return ptr::null_mut(),
+        };
 
-    match CString::new(json) {
-        Ok(cstr) => cstr.into_raw(),
-        Err(_) => ptr::null_mut(),
-    }
+        match CString::new(json) {
+            Ok(cstr) => cstr.into_raw(),
+            Err(_) => ptr::null_mut(),
+        }
+    }));
+    result.unwrap_or(ptr::null_mut())
 }
 
 /// Frees a string returned by [`mumbo_voice_state_json`], [`mumbo_voice_qos_json`],
@@ -725,11 +748,13 @@ pub unsafe extern "C" fn mumbo_voice_state_json(handle: *mut MumboVoiceHandle) -
 /// allocating `mumbo_voice_*` functions that has not yet been freed.
 #[no_mangle]
 pub unsafe extern "C" fn mumbo_voice_free_string(ptr: *mut c_char) {
-    if ptr.is_null() {
-        return;
-    }
-    // SAFETY: Caller guarantees `ptr` came from `CString::into_raw` and is freed once.
-    drop(unsafe { CString::from_raw(ptr) });
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ptr.is_null() {
+            return;
+        }
+        // SAFETY: Caller guarantees `ptr` came from `CString::into_raw` and is freed once.
+        drop(unsafe { CString::from_raw(ptr) });
+    }));
 }
 
 /// Installs E2EE key material for either the shared slot (`participant_id` NULL or empty)
@@ -1792,6 +1817,88 @@ mod tests {
             assert_eq!(state["ptt_active"], false);
             assert_eq!(state["local_audio_level"], 0.0);
             assert!(state["room_name"].is_null());
+
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[cfg(not(feature = "livekit"))]
+    #[test]
+    fn ffi_set_transmitting_rapid_vad_toggle_and_disconnected_guards() {
+        let handle = mumbo_voice_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            // Disconnected set_transmitting fails cleanly without panicking.
+            assert_eq!(
+                mumbo_voice_set_transmitting(handle, true),
+                MUMBO_VOICE_ERR_TRANSPORT
+            );
+            assert_eq!(
+                mumbo_voice_set_transmitting(handle, false),
+                MUMBO_VOICE_ERR_TRANSPORT
+            );
+            assert_eq!(
+                mumbo_voice_set_transmitting(ptr::null_mut(), true),
+                MUMBO_VOICE_ERR_NULL
+            );
+
+            let payload = CString::new(
+                serde_json::json!({
+                    "url": "wss://livekit.example.com",
+                    "token": "test-jwt",
+                    "channel_id": "general",
+                    "room_name": "mumbo-general",
+                    "identity": "alice",
+                    "display_name": "Alice"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_connect(handle, payload.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+
+            // Rapidly toggle transmitting and VAD thresholds while connected.
+            for i in 0..20u32 {
+                let tx = i % 2 == 0;
+                assert_eq!(mumbo_voice_set_transmitting(handle, tx), MUMBO_VOICE_OK);
+                assert_eq!(
+                    mumbo_voice_set_vad_config(
+                        handle,
+                        if i % 3 == 0 { 0.08 } else { 0.12 },
+                        if i % 3 == 0 { 0.25 } else { 0.35 },
+                        350.0,
+                        2,
+                    ),
+                    MUMBO_VOICE_OK
+                );
+                let state = read_and_free(mumbo_voice_state_json(handle));
+                assert_eq!(state["transmitting"], tx);
+                assert_eq!(state["local_audio_level"], 0.0);
+            }
+
+            // While muted, set_transmitting(true) succeeds but keeps transmitting=false.
+            assert_eq!(mumbo_voice_set_muted(handle, true), MUMBO_VOICE_OK);
+            assert_eq!(mumbo_voice_set_transmitting(handle, true), MUMBO_VOICE_OK);
+            let muted_state = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(muted_state["muted"], true);
+            assert_eq!(muted_state["transmitting"], false);
+
+            // While deafened, set_transmitting(true) stays false and enforces muted=true.
+            assert_eq!(mumbo_voice_set_deafened(handle, true), MUMBO_VOICE_OK);
+            assert_eq!(mumbo_voice_set_transmitting(handle, true), MUMBO_VOICE_OK);
+            let deafened_state = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(deafened_state["deafened"], true);
+            assert_eq!(deafened_state["muted"], true);
+            assert_eq!(deafened_state["transmitting"], false);
+
+            assert_eq!(mumbo_voice_disconnect(handle), MUMBO_VOICE_OK);
+            assert_eq!(
+                mumbo_voice_set_transmitting(handle, true),
+                MUMBO_VOICE_ERR_TRANSPORT
+            );
 
             mumbo_voice_destroy(handle);
         }
