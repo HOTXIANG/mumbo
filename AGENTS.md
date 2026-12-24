@@ -6,11 +6,12 @@ Concise guidance for automated coding agents working in `HOTXIANG/mumbo`.
 
 Every AI agent and human contributor **MUST** follow [`docs/DEVELOPMENT_RULES.md`](docs/DEVELOPMENT_RULES.md):
 
-1. **Pre-Read:** Read `AGENTS.md`, `docs/DEVELOPMENT_RULES.md`, and untracked `AGENTS.local.md` (if present; **never** commit `AGENTS.local.md` or `*.local.md`).
+1. **Pre-Read:** Read `AGENTS.md`, `docs/DEVELOPMENT_RULES.md`, `docs/UI_DESIGN_RULES.md` (for any client UI task), and untracked `AGENTS.local.md` (if present; **never** commit `AGENTS.local.md` or `*.local.md`).
 2. **Issue-First (Zero-Context Executable):** Create a self-contained GitHub Issue before writing code or docs — include Background & Goal, Scope & exact Code Entrypoints, explicit Non-Goals, Dependencies (`Depends on #<id>` or `None`), Acceptance Criteria (`- [ ]`), and exact Verification Commands (no chat-only references).
 3. **Claim, Owner ID & Isolate:** Check `scripts/agent-flow.sh ready --owner <ID>` and claim with `scripts/agent-flow.sh claim <id> --owner <ID> --agent <name>` (applies both `status:in-progress` and your personal GitHub ID label, e.g., `HOTXIANG`, auto-creating it if absent). **Skip** any Issue carrying another contributor's ID label. If an Issue carries your own ID label and appears stuck, **must** run `scripts/agent-flow.sh inspect <id>` first; only take over with `claim <id> --takeover --reason "..."` once confirmed completely `STALLED`. **Never** commit, push, or force-push directly to `main`.
 4. **PR & CI-Gated Auto-Merge:** Submit via `scripts/agent-flow.sh pr-submit --issue <id> --title "<type>(<scope>): <summary>" --body-file <pr.md>`. Same-repo non-draft PRs automatically squash-merge once `Repo Hygiene & YAML Validation` and `CI Gate` pass (opt out with `do-not-merge` / `status:blocked`).
 5. **Contract Sync & Cleanup:** Keep `protocol/`, `server/`, `core/`, and clients synced; never commit secrets or build artifacts; run `scripts/agent-flow.sh cleanup <pr> <worktree>` after merge.
+6. **Apple-First UI Design & Replication:** Follow [`docs/UI_DESIGN_RULES.md`](docs/UI_DESIGN_RULES.md) — design and build UI on `clients/apple/` first per Apple HIG, aesthetics, and ergonomics; archive Light/Dark screenshots and layout/interaction specs under `docs/ui-reference/`; then faithfully replicate Apple's visual look and interaction logic on Android, Windows, Linux, and Web using their native UI SDKs.
 
 ## Repository Layout
 
@@ -66,6 +67,12 @@ Run only the checks relevant to your change (or `make test-all` when changing sh
 - Keep UI layers decoupled from live network/media transport via clean interfaces (e.g., `VoiceTransport` in `clients/apple`) so unit tests run offline and fast.
 - Do not introduce Electron, Flutter, React Native, or WebView shells for native clients.
 - Do not commit generated build artifacts (`DerivedData/`, `.build/`, `target/`, `node_modules/`, compiled binaries).
+
+## Apple-First UI Design Rules
+
+- **Single UI benchmark:** Apple (`clients/apple/`, iOS 17+ / macOS 14+) is the authoritative UI/UX design benchmark. Build and verify new/updated UI on Apple first according to Apple HIG, aesthetics (SwiftUI + Liquid Glass / translucency, typography, spacing, motion), and ergonomics.
+- **Record before porting:** Capture clean, synthetic-data Light/Dark screenshots plus layout metrics, design tokens, and interaction/state logic under `docs/ui-reference/` before replicating to other platforms.
+- **Faithful native replication:** Android (Jetpack Compose), Windows (WinUI 3), Linux (GTK4/libadwaita), and Web must imitate and faithfully replicate Apple's visual appearance and interaction logic while staying on their native UI SDKs (per `docs/adr/0002-native-client-sdks.md` and `docs/UI_DESIGN_RULES.md`). Only narrow OS-level chrome exceptions (window controls, system tray, ongoing notification, permission dialogs, shortcut modifiers) are allowed.
 
 ## LiveKit Fork Boundary
 

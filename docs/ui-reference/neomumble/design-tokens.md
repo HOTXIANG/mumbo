@@ -1,7 +1,7 @@
 # NeoMumble Design Tokens & Layout Metrics
 
 > Source baseline: `HOTXIANG/mumble-iphoneos` SwiftUI layer (`Source/Classes/SwiftUI/`).  
-> 本文提取自 NeoMumble 源码，供 Mumbo 各原生端（`clients/apple/`、`android`、`windows`、`linux`、`web`）做**视觉与交互参考**；非 Apple 平台请映射到对应设计系统（Material 3 / Fluent / Adwaita / CSS）。
+> 本文提取自 NeoMumble 源码，作为 Mumbo 以 Apple 平台为基准的视觉与交互参考（详见 [`docs/UI_DESIGN_RULES.md`](../../UI_DESIGN_RULES.md)）。所有非 Apple 原生端（`android`、`windows`、`linux`、`web`）须在各自原生 UI SDK 下**模仿并复刻 Apple 端的视觉效果、材质层次、间距比例、语义色与交互逻辑**，而非退回为各自平台的默认视觉风格（仅系统级窗口控制/托盘/通知等 OS 壳层按平台惯例适配）。
 
 ---
 

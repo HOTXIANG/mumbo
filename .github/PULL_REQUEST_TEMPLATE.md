@@ -38,5 +38,6 @@
 - [ ] API/MCP changes are reflected in `protocol/openapi.yaml` / `protocol/mcp.yaml` and aligned client/core models.
 - [ ] No real secrets, tokens, or private keys committed.
 - [ ] Native-first SDK boundaries are respected (no WebView wrappers for native clients).
+- [ ] For UI changes, followed `docs/UI_DESIGN_RULES.md` (Apple-first design/implementation, archived `docs/ui-reference/` screenshots & layout/logic spec, and faithful cross-platform replication on native SDKs).
 - [ ] Docs / ADRs updated where architecture or configuration changed.
 - [ ] CI-gated squash auto-merge is expected once `Repo Hygiene & YAML Validation` and `CI Gate` pass (add `do-not-merge` or `status:blocked` to opt out).

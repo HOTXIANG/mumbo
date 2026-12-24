@@ -11,8 +11,9 @@ These rules are **mandatory** for every AI coding agent (Codex, Claude Code, Ant
 - **EN:** Before starting any task, **MUST** read:
   1. [`AGENTS.md`](../AGENTS.md)
   2. [`docs/DEVELOPMENT_RULES.md`](DEVELOPMENT_RULES.md) (this file)
-  3. Untracked `AGENTS.local.md` in the repo root, **if present** (local-only build/test host info — **never** commit `AGENTS.local.md` or `*.local.md`).
-- **ZH:** 开始任何开发、修复、重构或文档任务前，**必须**先阅读 [`AGENTS.md`](../AGENTS.md)、[`docs/DEVELOPMENT_RULES.md`](DEVELOPMENT_RULES.md)，以及根目录未追踪的本地文件 `AGENTS.local.md`（若存在；**严禁**提交 `AGENTS.local.md` 或 `*.local.md`）。
+  3. [`docs/UI_DESIGN_RULES.md`](UI_DESIGN_RULES.md) — **for any client UI task** (Apple-first design benchmark & cross-platform visual replication)
+  4. Untracked `AGENTS.local.md` in the repo root, **if present** (local-only build/test host info — **never** commit `AGENTS.local.md` or `*.local.md`).
+- **ZH:** 开始任何开发、修复、重构或文档任务前，**必须**先阅读 [`AGENTS.md`](../AGENTS.md)、[`docs/DEVELOPMENT_RULES.md`](DEVELOPMENT_RULES.md)，以及根目录未追踪的本地文件 `AGENTS.local.md`（若存在；**严禁**提交 `AGENTS.local.md` 或 `*.local.md`）；涉及任何客户端 UI 任务时，**还必须**先阅读 [`docs/UI_DESIGN_RULES.md`](UI_DESIGN_RULES.md)。
 
 ## 2. Issue-First & Zero-Context Executability / 先提 Issue 且零上下文可执行
 
@@ -100,6 +101,21 @@ These rules are **mandatory** for every AI coding agent (Codex, Claude Code, Ant
   - 提 PR 前按 [`AGENTS.md`](../AGENTS.md) 运行对应模块验证命令。
   - 禁止提交构建产物、二进制文件、真实密钥或 `AGENTS.local.md`（仅允许在 dev 配置中使用 `devkey` / `secret`）。
 
+## 6. Apple-First UI Design & Cross-Platform Replication / Apple 基准 UI 设计与跨端复刻规范
+
+- **EN:**
+  - Full specification: [`docs/UI_DESIGN_RULES.md`](UI_DESIGN_RULES.md).
+  - **Apple (`clients/apple/`) is the single UI/UX design benchmark** for all end-user clients. Every new or updated UI feature follows the mandatory 3-stage workflow:
+    1. **Design & Build on Apple First:** Implement on `clients/apple/` (iOS 17+ / macOS 14+) following Apple HIG, aesthetics (SwiftUI + Liquid Glass / translucency, typography, spacing, motion), and ergonomics.
+    2. **Archive Reference:** Capture clean, synthetic-data Light/Dark screenshots and record layout metrics, design tokens, and interaction/state logic under `docs/ui-reference/`.
+    3. **Faithfully Replicate on Other Native Platforms:** Replicate Apple's visual effect, proportions, surface layering, semantic colors, and interaction logic on Android (Jetpack Compose), Windows (WinUI 3), Linux (GTK4/libadwaita), and optional Web (TypeScript) while preserving each platform's native UI SDK (`ADR-0002` — no Electron/Flutter/React Native/WebView). Only minimal OS-level chrome exceptions (window controls, system tray, ongoing notification, permission dialogs, shortcut modifiers) are allowed.
+- **ZH:**
+  - 完整规范见 [`docs/UI_DESIGN_RULES.md`](UI_DESIGN_RULES.md)。
+  - **Apple 平台（`clients/apple/`）是所有终端用户客户端的唯一 UI/UX 基准**，所有新增或改版 UI 必须遵循三阶段强制流程：
+    1. **先做 Apple 平台**：在 `clients/apple/`（iOS 17+ / macOS 14+）按 Apple HIG、美学（SwiftUI + Liquid Glass / 半透明层次、排版、间距、动效）与人机工效完成设计与实现。
+    2. **归档视觉与逻辑参考**：在 `docs/ui-reference/` 下保存浅/深色脱敏截图（仅合成数据）并记录布局尺寸、设计令牌与交互/状态逻辑。
+    3. **其他平台忠实复刻**：在保持各自原生 UI SDK 栈的前提下（遵循 `ADR-0002`，禁止 Electron/Flutter/React Native/WebView），于 Android（Jetpack Compose）、Windows（WinUI 3）、Linux（GTK4/libadwaita）及可选 Web 上模仿并复刻 Apple 的视觉效果、比例、材质层次、语义色与交互逻辑；仅允许系统窗口控制、托盘、持续通知、权限弹窗、修饰键等最小 OS 壳层例外。
+
 ---
 
 ## End-to-End Quickstart / 端到端标准命令
@@ -142,4 +158,5 @@ scripts/agent-flow.sh cleanup 43 /path/to/worktree
 - [ ] For any stalled self-owned Issue, ran `scripts/agent-flow.sh inspect <id>` first and took over only when confirmed `STALLED`.
 - [ ] PR title is Conventional Commit, links `Closes #<id>`, and includes real verification output.
 - [ ] No forbidden files (`AGENTS.local.md`, `*.local.md`, `.DS_Store`, `.env`) or secrets committed.
+- [ ] For UI changes, followed `docs/UI_DESIGN_RULES.md` (Apple-first design/implementation -> `docs/ui-reference/` screenshots & layout/logic spec -> faithful native-SDK replication on other platforms).
 - [ ] Auto-merge left enabled (unless `do-not-merge` / `status:blocked` is intentionally required).
