@@ -1071,6 +1071,8 @@ mod tests {
             room_name: "mumbo-lounge".to_string(),
             e2ee_enabled: true,
             e2ee_mode: "aes-gcm".to_string(),
+            has_password: false,
+            temporary: false,
             created_at: "2026-12-24T00:00:00Z".to_string(),
         };
         let caps = ChannelCapabilities {
