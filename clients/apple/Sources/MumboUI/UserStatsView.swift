@@ -1,11 +1,15 @@
 import MumboCore
 import SwiftUI
 
-/// Live WebRTC, LiveKit, and AU DSP Rack statistics panel.
+/// Live self ↔ SFU WebRTC (`MediaQoS`), LiveKit, and AU DSP Rack statistics panel.
 public struct UserStatsView: View {
+    /// Refresh cadence aligned with the 2–6s WebRTC stats window.
+    public static let refreshInterval: Duration = .seconds(3)
+
     @ObservedObject var store: MumboSessionStore
     @Environment(\.dismiss) private var dismiss
 
+    @State private var qos: MediaQoSSnapshot?
     @State private var stats: MumboConnectionStats?
     @State private var isLoading = true
 
@@ -16,18 +20,21 @@ public struct UserStatsView: View {
     public var body: some View {
         NavigationStack {
             Form {
-                if let stats {
-                    Section("Connection") {
+                if qos != nil || stats != nil {
+                    Section("Self ↔ SFU Link (WebRTC)") {
+                        let quality = qos?.connectionQuality.rawValue ?? stats?.connectionQuality ?? "unknown"
                         LabeledContent("Quality") {
-                            Text(stats.connectionQuality.capitalized)
-                                .foregroundStyle(qualityColor(stats.connectionQuality))
+                            Text(quality.capitalized)
+                                .foregroundStyle(qualityColor(quality))
                         }
-                        LabeledContent("Room") {
-                            Text(stats.roomName)
-                                .font(.caption.monospaced())
+                        if let roomName = stats?.roomName, !roomName.isEmpty {
+                            LabeledContent("Room") {
+                                Text(roomName)
+                                    .font(.caption.monospaced())
+                            }
                         }
                         LabeledContent("Round-Trip Time") {
-                            if let rtt = stats.rttMs {
+                            if let rtt = qos?.rttMs ?? stats?.rttMs {
                                 Text(String(format: "%.1f ms", rtt))
                                     .monospacedDigit()
                             } else {
@@ -35,52 +42,87 @@ public struct UserStatsView: View {
                             }
                         }
                         LabeledContent("Jitter") {
-                            if let jitter = stats.jitterMs {
+                            if let jitter = qos?.jitterMs ?? stats?.jitterMs {
                                 Text(String(format: "%.2f ms", jitter))
                                     .monospacedDigit()
                             } else {
                                 Text("—")
                             }
                         }
+                        if let lossRatio = qos?.packetLossRatio {
+                            LabeledContent("Packet Loss") {
+                                Text(String(format: "%.2f%%", lossRatio * 100.0))
+                                    .monospacedDigit()
+                                    .foregroundStyle(lossRatio > 0 ? .orange : .primary)
+                            }
+                        } else if let lost = stats?.packetsLost {
+                            LabeledContent("Packets Lost") {
+                                Text("\(lost)")
+                                    .monospacedDigit()
+                                    .foregroundStyle(lost > 0 ? .orange : .primary)
+                            }
+                        }
+                        if let transportType = qos?.transportType {
+                            LabeledContent("Transport") {
+                                Text(transportType.rawValue.uppercased())
+                                    .font(.caption.monospaced())
+                            }
+                        }
+                        if let iceState = qos?.iceState {
+                            LabeledContent("ICE State") {
+                                Text(iceState.rawValue.capitalized)
+                            }
+                        }
                     }
 
                     Section("Media") {
                         LabeledContent("Codec") {
-                            Text(stats.audioCodec)
+                            Text(qos?.audioCodec ?? stats?.audioCodec ?? "—")
                                 .font(.caption.monospaced())
                         }
-                        LabeledContent("Sample Rate") {
-                            Text("\(stats.sampleRateHz) Hz")
-                                .monospacedDigit()
+                        if let bitrate = qos?.bitrateKbps {
+                            LabeledContent("Bitrate") {
+                                Text(String(format: "%.1f kbps", bitrate))
+                                    .monospacedDigit()
+                            }
                         }
-                        LabeledContent("Outbound Bitrate") {
-                            Text(String(format: "%.1f kbps", stats.outboundBitrateKbps))
-                                .monospacedDigit()
-                        }
-                        LabeledContent("Inbound Bitrate") {
-                            Text(String(format: "%.1f kbps", stats.inboundBitrateKbps))
-                                .monospacedDigit()
-                        }
-                        LabeledContent("Packets Lost") {
-                            Text("\(stats.packetsLost)")
-                                .monospacedDigit()
-                                .foregroundStyle(stats.packetsLost > 0 ? .orange : .primary)
+                        if let stats {
+                            LabeledContent("Sample Rate") {
+                                Text("\(stats.sampleRateHz) Hz")
+                                    .monospacedDigit()
+                            }
+                            LabeledContent("Outbound Bitrate") {
+                                Text(String(format: "%.1f kbps", stats.outboundBitrateKbps))
+                                    .monospacedDigit()
+                            }
+                            LabeledContent("Inbound Bitrate") {
+                                Text(String(format: "%.1f kbps", stats.inboundBitrateKbps))
+                                    .monospacedDigit()
+                            }
                         }
                     }
 
-                    Section("Audio Plugin Rack") {
-                        LabeledContent("Active Input Plugins") {
-                            Text("\(stats.activeInputPluginCount)")
-                        }
-                        LabeledContent("Active Master Plugins") {
-                            Text("\(stats.activeMasterPluginCount)")
+                    if let stats {
+                        Section("Audio Plugin Rack") {
+                            LabeledContent("Active Input Plugins") {
+                                Text("\(stats.activeInputPluginCount)")
+                            }
+                            LabeledContent("Active Master Plugins") {
+                                Text("\(stats.activeMasterPluginCount)")
+                            }
                         }
                     }
                 } else if isLoading {
                     ProgressView("Gathering WebRTC statistics…")
                         .frame(maxWidth: .infinity, alignment: .center)
                 } else {
-                    Text("Join a voice channel to inspect live WebRTC & LiveKit statistics.")
+                    Text("Join a voice channel to inspect live self ↔ SFU WebRTC statistics.")
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("Scope & Privacy") {
+                    Text("Client-side WebRTC stats reflect only your connection to the LiveKit SFU. Other participants' uplink packet loss and IP/region require moderator/admin permissions via the control plane.")
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
 
@@ -90,7 +132,7 @@ public struct UserStatsView: View {
             }
             #if os(macOS)
             .formStyle(.grouped)
-            .frame(minWidth: 440, minHeight: 420)
+            .frame(minWidth: 440, minHeight: 460)
             #endif
             .navigationTitle("Connection Stats")
             #if os(iOS)
@@ -104,10 +146,13 @@ public struct UserStatsView: View {
         }
         .task {
             while !Task.isCancelled {
-                let fetched = await store.voiceTransport.fetchConnectionStats()
-                stats = fetched
+                async let fetchedQoS = store.voiceTransport.fetchMediaQoS()
+                async let fetchedStats = store.voiceTransport.fetchConnectionStats()
+                let (nextQoS, nextStats) = await (fetchedQoS, fetchedStats)
+                qos = nextQoS
+                stats = nextStats
                 isLoading = false
-                try? await Task.sleep(for: .seconds(1))
+                try? await Task.sleep(for: Self.refreshInterval)
             }
         }
     }
