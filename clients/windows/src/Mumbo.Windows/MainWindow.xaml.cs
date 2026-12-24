@@ -19,6 +19,8 @@ public sealed partial class MainWindow : Window
 {
     private readonly MumboSessionStore _session;
     private readonly Win32HotKeyService _hotKeyService = new();
+    private bool _isPttButtonPressed;
+    private bool _isHotKeyPttActive;
     private bool _isClosed;
 
     public MainWindow(MumboSessionStore session)
@@ -29,8 +31,14 @@ public sealed partial class MainWindow : Window
         SystemBackdrop = new MicaBackdrop();
         LoadCoreVersionBadge();
         SeedBookmarkInputs();
+
+        _hotKeyService.HotKeyPressed += OnHotKeyPressed;
+        _hotKeyService.HotKeyReleased += OnHotKeyReleased;
         RegisterDefaultPttHotKey();
 
+        PttButton.PointerCaptureLost += PttButton_PointerEnded;
+        PttButton.PointerCanceled += PttButton_PointerEnded;
+        Activated += MainWindow_Activated;
         _session.PropertyChanged += OnSessionPropertyChanged;
         Closed += MainWindow_Closed;
         UpdateUi();
@@ -67,7 +75,60 @@ public sealed partial class MainWindow : Window
     {
         _isClosed = true;
         _session.PropertyChanged -= OnSessionPropertyChanged;
+        Activated -= MainWindow_Activated;
+        PttButton.PointerCaptureLost -= PttButton_PointerEnded;
+        PttButton.PointerCanceled -= PttButton_PointerEnded;
+        _hotKeyService.HotKeyPressed -= OnHotKeyPressed;
+        _hotKeyService.HotKeyReleased -= OnHotKeyReleased;
+
+        bool hadActivePtt = _isPttButtonPressed || _isHotKeyPttActive;
+        _isPttButtonPressed = false;
+        _isHotKeyPttActive = false;
+        if (hadActivePtt)
+        {
+            _ = _session.SetPushToTalkActiveAsync(false);
+        }
+
         _hotKeyService.Dispose();
+    }
+
+    private void MainWindow_Activated(object sender, WindowActivatedEventArgs args)
+    {
+        if (!_isClosed && args.WindowActivationState == WindowActivationState.Deactivated)
+        {
+            _ = ReleasePttButtonAsync();
+        }
+    }
+
+    private void OnHotKeyPressed(object? sender, EventArgs e)
+    {
+        DispatcherQueue?.TryEnqueue(async () =>
+        {
+            if (_isClosed || _session.TransmitMode != TransmitMode.PushToTalk)
+            {
+                return;
+            }
+
+            _isHotKeyPttActive = true;
+            await _session.SetPushToTalkActiveAsync(true);
+        });
+    }
+
+    private void OnHotKeyReleased(object? sender, EventArgs e)
+    {
+        DispatcherQueue?.TryEnqueue(async () =>
+        {
+            if (_isClosed || !_isHotKeyPttActive)
+            {
+                return;
+            }
+
+            _isHotKeyPttActive = false;
+            if (_session.TransmitMode == TransmitMode.PushToTalk)
+            {
+                await _session.SetPushToTalkActiveAsync(false);
+            }
+        });
     }
 
     private void OnSessionPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -354,12 +415,37 @@ public sealed partial class MainWindow : Window
 
     private async void PttButton_PointerPressed(object sender, PointerRoutedEventArgs e)
     {
+        if (_isClosed || _session.TransmitMode != TransmitMode.PushToTalk)
+        {
+            return;
+        }
+
+        _isPttButtonPressed = true;
         await _session.SetPushToTalkActiveAsync(true);
     }
 
     private async void PttButton_PointerReleased(object sender, PointerRoutedEventArgs e)
     {
-        await _session.SetPushToTalkActiveAsync(false);
+        await ReleasePttButtonAsync();
+    }
+
+    private async void PttButton_PointerEnded(object sender, PointerRoutedEventArgs e)
+    {
+        await ReleasePttButtonAsync();
+    }
+
+    private async Task ReleasePttButtonAsync()
+    {
+        if (!_isPttButtonPressed)
+        {
+            return;
+        }
+
+        _isPttButtonPressed = false;
+        if (_session.TransmitMode == TransmitMode.PushToTalk)
+        {
+            await _session.SetPushToTalkActiveAsync(false);
+        }
     }
 
     private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)

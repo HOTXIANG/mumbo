@@ -1,5 +1,7 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Mumbo.Core.Models;
 
@@ -72,13 +74,145 @@ public sealed class MumboApiClient
         return payload.Channels;
     }
 
-    public async Task<IReadOnlyList<PresenceParticipant>> ListPresenceAsync(CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<PresenceParticipant>> GetPresenceAsync(
+        CancellationToken cancellationToken = default)
     {
         using HttpResponseMessage response = await _httpClient.GetAsync(
             BuildUri("api/v1/presence"), cancellationToken).ConfigureAwait(false);
         PresenceResponse payload = await ReadJsonOrThrowAsync<PresenceResponse>(response, cancellationToken)
             .ConfigureAwait(false);
         return payload.Participants ?? [];
+    }
+
+    /// <summary>
+    /// Subscribes to the real-time Server-Sent Events stream at <c>GET /api/v1/events</c>.
+    /// Yields <see cref="ServerEvent"/> instances for channel mutations, presence updates, and <c>lag</c> notifications.
+    /// </summary>
+    public async IAsyncEnumerable<ServerEvent> StreamEventsAsync(
+        string? lastEventId = null,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, BuildUri("api/v1/events"));
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+        if (!string.IsNullOrWhiteSpace(lastEventId))
+        {
+            request.Headers.TryAddWithoutValidation("Last-Event-ID", lastEventId.Trim());
+        }
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(
+            request,
+            HttpCompletionOption.ResponseHeadersRead,
+            cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw await BuildApiExceptionAsync(response, cancellationToken).ConfigureAwait(false);
+        }
+
+        await using Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var reader = new StreamReader(stream);
+
+        string? currentEvent = null;
+        string? currentId = null;
+        var dataLines = new List<string>();
+
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string? line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            if (line is null)
+            {
+                if (TryBuildServerEvent(currentEvent, currentId, dataLines, out ServerEvent? trailing))
+                {
+                    yield return trailing;
+                }
+
+                yield break;
+            }
+
+            if (line.Length == 0)
+            {
+                if (TryBuildServerEvent(currentEvent, currentId, dataLines, out ServerEvent? ev))
+                {
+                    yield return ev;
+                }
+
+                currentEvent = null;
+                currentId = null;
+                dataLines.Clear();
+                continue;
+            }
+
+            if (line.StartsWith(':'))
+            {
+                // Ignore SSE comment / keepalive lines.
+                continue;
+            }
+
+            if (line.StartsWith("event:", StringComparison.Ordinal))
+            {
+                currentEvent = line["event:".Length..].Trim();
+            }
+            else if (line.StartsWith("id:", StringComparison.Ordinal))
+            {
+                currentId = line["id:".Length..].Trim();
+            }
+            else if (line.StartsWith("data:", StringComparison.Ordinal))
+            {
+                string value = line["data:".Length..];
+                if (value.StartsWith(' '))
+                {
+                    value = value[1..];
+                }
+
+                dataLines.Add(value);
+            }
+        }
+    }
+
+    internal static bool TryBuildServerEvent(
+        string? eventName,
+        string? eventId,
+        List<string> dataLines,
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out ServerEvent? result)
+    {
+        result = null;
+        if (dataLines.Count == 0)
+        {
+            return false;
+        }
+
+        string rawJson = string.Join('\n', dataLines);
+        ServerEvent? decoded;
+        try
+        {
+            decoded = JsonSerializer.Deserialize<ServerEvent>(rawJson, JsonOptions);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        if (decoded is null)
+        {
+            return false;
+        }
+
+        string resolvedType = !string.IsNullOrWhiteSpace(decoded.Type)
+            ? decoded.Type
+            : (eventName ?? string.Empty);
+        if (string.IsNullOrWhiteSpace(resolvedType))
+        {
+            return false;
+        }
+
+        ulong? resolvedId = decoded.Id;
+        if (resolvedId is null && ulong.TryParse(eventId, out ulong parsedId))
+        {
+            resolvedId = parsedId;
+        }
+
+        result = decoded with { Id = resolvedId, Type = resolvedType };
+        return true;
     }
 
     public async Task<Channel> CreateChannelAsync(

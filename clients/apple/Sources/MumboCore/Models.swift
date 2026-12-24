@@ -328,6 +328,140 @@ public struct PresenceResponse: Codable, Equatable, Sendable {
     }
 }
 
+public struct MumboServerEvent: Codable, Equatable, Sendable {
+    public let id: UInt64?
+    public let timestamp: String?
+    public let type: String
+    public let channelID: String?
+    public let roomName: String?
+    public let identity: String?
+    public let action: String?
+    public let channel: MumboChannel?
+    public let participants: [PresenceParticipant]?
+    public let reason: String?
+    public let dropped: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case timestamp
+        case type
+        case channelID = "channel_id"
+        case roomName = "room_name"
+        case identity
+        case action
+        case channel
+        case participants
+        case reason
+        case dropped
+    }
+
+    public init(
+        id: UInt64? = nil,
+        timestamp: String? = nil,
+        type: String,
+        channelID: String? = nil,
+        roomName: String? = nil,
+        identity: String? = nil,
+        action: String? = nil,
+        channel: MumboChannel? = nil,
+        participants: [PresenceParticipant]? = nil,
+        reason: String? = nil,
+        dropped: UInt64? = nil
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.type = type
+        self.channelID = channelID
+        self.roomName = roomName
+        self.identity = identity
+        self.action = action
+        self.channel = channel
+        self.participants = participants
+        self.reason = reason
+        self.dropped = dropped
+    }
+}
+
+/// Pure, zero-dependency incremental parser for `text/event-stream` frames.
+public struct MumboSSEEventParser: Sendable {
+    private var currentEvent: String?
+    private var currentID: String?
+    private var dataLines: [String] = []
+    private let decoder: JSONDecoder
+
+    public init(decoder: JSONDecoder = JSONDecoder()) {
+        self.decoder = decoder
+    }
+
+    /// Feeds a single line (without trailing `\r`/`\n`). Returns a decoded
+    /// `MumboServerEvent` when a blank line completes an event frame.
+    public mutating func feedLine(_ rawLine: String) -> MumboServerEvent? {
+        let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
+        if line.isEmpty {
+            return finishFrame()
+        }
+        if line.hasPrefix(":") {
+            return nil
+        }
+        if line.hasPrefix("event:") {
+            currentEvent = line.dropFirst("event:".count).trimmingCharacters(in: .whitespaces)
+        } else if line.hasPrefix("id:") {
+            currentID = line.dropFirst("id:".count).trimmingCharacters(in: .whitespaces)
+        } else if line.hasPrefix("data:") {
+            var value = String(line.dropFirst("data:".count))
+            if value.hasPrefix(" ") {
+                value.removeFirst()
+            }
+            dataLines.append(value)
+        }
+        return nil
+    }
+
+    /// Flushes any buffered trailing frame at EOF.
+    public mutating func finishFrame() -> MumboServerEvent? {
+        defer {
+            currentEvent = nil
+            currentID = nil
+            dataLines.removeAll(keepingCapacity: true)
+        }
+        guard !dataLines.isEmpty else { return nil }
+        let payload = dataLines.joined(separator: "\n")
+        guard let data = payload.data(using: .utf8),
+              let decoded = try? decoder.decode(MumboServerEvent.self, from: data) else {
+            // Handle `event: lag` frames that omit the `type` JSON field.
+            if currentEvent == "lag",
+               let data = payload.data(using: .utf8),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let reason = json["reason"] as? String
+                let dropped = (json["dropped"] as? NSNumber)?.uint64Value
+                return MumboServerEvent(
+                    id: currentID.flatMap(UInt64.init),
+                    type: "lag",
+                    reason: reason,
+                    dropped: dropped
+                )
+            }
+            return nil
+        }
+        let resolvedType = decoded.type.isEmpty ? (currentEvent ?? "") : decoded.type
+        guard !resolvedType.isEmpty else { return nil }
+        let resolvedID = decoded.id ?? currentID.flatMap(UInt64.init)
+        return MumboServerEvent(
+            id: resolvedID,
+            timestamp: decoded.timestamp,
+            type: resolvedType,
+            channelID: decoded.channelID,
+            roomName: decoded.roomName,
+            identity: decoded.identity,
+            action: decoded.action,
+            channel: decoded.channel,
+            participants: decoded.participants,
+            reason: decoded.reason,
+            dropped: decoded.dropped
+        )
+    }
+}
+
 public struct MumboAPIErrorEnvelope: Codable, Equatable, Sendable {
     public struct Detail: Codable, Equatable, Sendable {
         public let code: String

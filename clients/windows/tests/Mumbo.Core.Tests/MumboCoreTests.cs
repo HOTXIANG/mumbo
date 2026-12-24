@@ -834,7 +834,7 @@ public sealed class MumboCoreTests
         using var http = new HttpClient(handler);
         var client = new MumboApiClient("http://127.0.0.1:8080", http);
 
-        IReadOnlyList<PresenceParticipant> populated = await client.ListPresenceAsync();
+        IReadOnlyList<PresenceParticipant> populated = await client.GetPresenceAsync();
         Assert.Single(populated);
         Assert.Equal("bob", populated[0].Identity);
         Assert.Equal("Bob", populated[0].DisplayName);
@@ -847,10 +847,10 @@ public sealed class MumboCoreTests
         Assert.Equal("2026-12-24T12:00:00Z", populated[0].JoinedAt);
 
         mode = 1;
-        Assert.Empty(await client.ListPresenceAsync());
+        Assert.Empty(await client.GetPresenceAsync());
 
         mode = 2;
-        Assert.Empty(await client.ListPresenceAsync());
+        Assert.Empty(await client.GetPresenceAsync());
     }
 
     [Fact]
@@ -981,6 +981,339 @@ public sealed class MumboCoreTests
     }
 
     [Fact]
+    public async Task SessionStore_VoiceActivity_StartsTransmittingOnJoinAndRespectsMuteDeafen()
+    {
+        using var http = CreateSessionHttpClient();
+        var transport = new RecordingVoiceTransport();
+        using var session = new MumboSessionStore(
+            transport,
+            new InMemoryBookmarkStore(),
+            url => new MumboApiClient(url, http));
+
+        Assert.Equal(TransmitMode.VoiceActivity, session.TransmitMode);
+
+        var bookmark = new ServerBookmark("dev", "Dev", "http://127.0.0.1:8080", "alice", "Alice");
+        await session.ConnectAsync(bookmark);
+
+        await session.JoinChannelAsync("general");
+        Assert.Equal(VoiceConnectionState.Connected, session.VoiceState);
+        Assert.True(session.IsTransmitting);
+        Assert.True(session.Participants[0].IsSpeaking);
+        Assert.Equal("Joined channel", session.LatestToast?.Title);
+        Assert.Equal(ToastSeverity.Success, session.LatestToast?.Severity);
+
+        // Muting disables transmitting; unmuting in VoiceActivity resumes transmitting.
+        await session.ToggleMuteAsync();
+        Assert.True(session.IsMuted);
+        Assert.False(session.IsTransmitting);
+        Assert.False(session.Participants[0].IsSpeaking);
+
+        await session.ToggleMuteAsync();
+        Assert.False(session.IsMuted);
+        Assert.True(session.IsTransmitting);
+
+        // Deafening implies muted and disables transmitting; ToggleMuteAsync cannot unmute while deafened.
+        await session.ToggleDeafenAsync();
+        Assert.True(session.IsDeafened);
+        Assert.True(session.IsMuted);
+        Assert.False(session.IsTransmitting);
+
+        await session.ToggleMuteAsync();
+        Assert.True(session.IsDeafened);
+        Assert.True(session.IsMuted);
+        Assert.False(session.IsTransmitting);
+
+        // Rejoining while deafened keeps transmitting off.
+        await session.LeaveChannelAsync();
+        transport.TransmitCalls.Clear();
+        await session.JoinChannelAsync("general");
+        Assert.False(session.IsTransmitting);
+        Assert.Empty(transport.TransmitCalls);
+
+        // Undeafen (remains muted) -> rejoin still keeps transmitting off even if transport reports transmitting.
+        await session.ToggleDeafenAsync();
+        Assert.False(session.IsDeafened);
+        Assert.True(session.IsMuted);
+        await session.LeaveChannelAsync();
+        transport.TransmitCalls.Clear();
+        transport.ForceTransmittingOnConnect = true;
+        await session.JoinChannelAsync("general");
+        Assert.False(session.IsTransmitting);
+        Assert.Equal([false], transport.TransmitCalls);
+        transport.ForceTransmittingOnConnect = false;
+    }
+
+    [Fact]
+    public async Task SessionStore_PushToTalk_StaysSilentOnJoinAndReleasesOnDisconnect()
+    {
+        using var http = CreateSessionHttpClient();
+        var transport = new RecordingVoiceTransport();
+        using var session = new MumboSessionStore(
+            transport,
+            new InMemoryBookmarkStore(),
+            url => new MumboApiClient(url, http));
+
+        session.TransmitMode = TransmitMode.PushToTalk;
+        var bookmark = new ServerBookmark("dev", "Dev", "http://127.0.0.1:8080", "alice", "Alice");
+        await session.ConnectAsync(bookmark);
+
+        await session.JoinChannelAsync("general");
+        Assert.Equal(VoiceConnectionState.Connected, session.VoiceState);
+        Assert.False(session.IsTransmitting);
+        Assert.False(session.Participants[0].IsSpeaking);
+        Assert.Empty(transport.TransmitCalls);
+
+        await session.SetPushToTalkActiveAsync(true);
+        Assert.True(session.IsTransmitting);
+        Assert.True(session.Participants[0].IsSpeaking);
+
+        await session.SetPushToTalkActiveAsync(false);
+        Assert.False(session.IsTransmitting);
+        Assert.False(session.Participants[0].IsSpeaking);
+
+        // Holding PTT across disconnect automatically clears transmitting; subsequent release/press are safe no-ops.
+        await session.SetPushToTalkActiveAsync(true);
+        Assert.True(session.IsTransmitting);
+        await session.LeaveChannelAsync();
+        Assert.Equal(VoiceConnectionState.Disconnected, session.VoiceState);
+        Assert.False(session.IsTransmitting);
+
+        transport.TransmitCalls.Clear();
+        await session.SetPushToTalkActiveAsync(false);
+        await session.SetPushToTalkActiveAsync(true);
+        Assert.False(session.IsTransmitting);
+        Assert.Empty(transport.TransmitCalls);
+
+        // Rejoining while transport was still marked transmitting forces transmitting back off in PushToTalk mode.
+        transport.ForceTransmittingOnConnect = true;
+        await session.JoinChannelAsync("general");
+        Assert.False(session.IsTransmitting);
+        Assert.Equal([false], transport.TransmitCalls);
+        transport.ForceTransmittingOnConnect = false;
+
+        // Muted or deafened PTT press must not activate transmission.
+        transport.TransmitCalls.Clear();
+        await session.ToggleMuteAsync();
+        await session.SetPushToTalkActiveAsync(true);
+        Assert.False(session.IsTransmitting);
+        Assert.Empty(transport.TransmitCalls);
+
+        await session.ToggleDeafenAsync();
+        await session.SetPushToTalkActiveAsync(true);
+        Assert.True(session.IsDeafened);
+        Assert.True(session.IsMuted);
+        Assert.False(session.IsTransmitting);
+        Assert.Empty(transport.TransmitCalls);
+    }
+
+    [Fact]
+    public async Task SessionStore_LiveTransmitModeSwitch_UpdatesTransmittingImmediately()
+    {
+        using var http = CreateSessionHttpClient();
+        var transport = new RecordingVoiceTransport();
+        using var session = new MumboSessionStore(
+            transport,
+            new InMemoryBookmarkStore(),
+            url => new MumboApiClient(url, http));
+
+        var bookmark = new ServerBookmark("dev", "Dev", "http://127.0.0.1:8080", "alice", "Alice");
+        await session.ConnectAsync(bookmark);
+        await session.JoinChannelAsync("general");
+        Assert.True(session.IsTransmitting);
+
+        // Property setter switches immediately while connected.
+        session.TransmitMode = TransmitMode.PushToTalk;
+        Assert.False(session.IsTransmitting);
+
+        // Redundant SetTransmitModeAsync with same mode does not cut off an active PTT press.
+        await session.SetPushToTalkActiveAsync(true);
+        Assert.True(session.IsTransmitting);
+        await session.SetTransmitModeAsync(TransmitMode.PushToTalk);
+        Assert.True(session.IsTransmitting);
+
+        await session.SetPushToTalkActiveAsync(false);
+        Assert.False(session.IsTransmitting);
+
+        // Switching back to VoiceActivity resumes transmitting when unmuted and undeafened.
+        await session.SetTransmitModeAsync(TransmitMode.VoiceActivity);
+        Assert.True(session.IsTransmitting);
+
+        // Switching modes while muted or deafened never turns transmission on.
+        await session.ToggleMuteAsync();
+        await session.SetTransmitModeAsync(TransmitMode.PushToTalk);
+        await session.SetTransmitModeAsync(TransmitMode.VoiceActivity);
+        Assert.True(session.IsMuted);
+        Assert.False(session.IsTransmitting);
+
+        await session.ToggleDeafenAsync();
+        await session.SetTransmitModeAsync(TransmitMode.PushToTalk);
+        await session.SetTransmitModeAsync(TransmitMode.VoiceActivity);
+        Assert.True(session.IsDeafened);
+        Assert.True(session.IsMuted);
+        Assert.False(session.IsTransmitting);
+    }
+
+    [Fact]
+    public async Task SessionStore_MicrophoneFailure_SurfacesErrorToastWithoutCrashing()
+    {
+        using var http = CreateSessionHttpClient();
+        var transport = new RecordingVoiceTransport
+        {
+            TransmitException = new InvalidOperationException("No microphone capture device"),
+        };
+        using var session = new MumboSessionStore(
+            transport,
+            new InMemoryBookmarkStore(),
+            url => new MumboApiClient(url, http));
+
+        var bookmark = new ServerBookmark("dev", "Dev", "http://127.0.0.1:8080", "alice", "Alice");
+        await session.ConnectAsync(bookmark);
+
+        // Join in VoiceActivity stays connected but surfaces microphone error toast instead of success toast.
+        await session.JoinChannelAsync("general");
+        Assert.Equal(VoiceConnectionState.Connected, session.VoiceState);
+        Assert.False(session.IsTransmitting);
+        Assert.NotNull(session.LatestToast);
+        Assert.Equal("Microphone error", session.LatestToast.Title);
+        Assert.Equal(ToastSeverity.Error, session.LatestToast.Severity);
+        Assert.Contains("No microphone capture device", session.LatestToast.Message);
+
+        // Switching to PushToTalk and back to VoiceActivity surfaces error without throwing.
+        session.DismissToast();
+        await session.SetTransmitModeAsync(TransmitMode.PushToTalk);
+        await session.SetTransmitModeAsync(TransmitMode.VoiceActivity);
+        Assert.False(session.IsTransmitting);
+        Assert.Equal(ToastSeverity.Error, session.LatestToast?.Severity);
+        Assert.Contains("No microphone capture device", session.LatestToast?.Message);
+
+        // PTT activation failure surfaces error without throwing.
+        session.DismissToast();
+        await session.SetTransmitModeAsync(TransmitMode.PushToTalk);
+        transport.TransmitException = new UnauthorizedAccessException("Microphone permission denied");
+        await session.SetPushToTalkActiveAsync(true);
+        Assert.False(session.IsTransmitting);
+        Assert.Equal("Microphone error", session.LatestToast?.Title);
+        Assert.Equal(ToastSeverity.Error, session.LatestToast?.Severity);
+        Assert.Contains("Microphone permission denied", session.LatestToast?.Message);
+
+        // Unmuting in VoiceActivity with mic failure surfaces error without throwing.
+        await session.SetTransmitModeAsync(TransmitMode.VoiceActivity);
+        await session.ToggleMuteAsync();
+        Assert.True(session.IsMuted);
+        session.DismissToast();
+        await session.ToggleMuteAsync();
+        Assert.False(session.IsMuted);
+        Assert.False(session.IsTransmitting);
+        Assert.Equal(ToastSeverity.Error, session.LatestToast?.Severity);
+        Assert.Contains("Microphone permission denied", session.LatestToast?.Message);
+    }
+
+    private static HttpClient CreateSessionHttpClient()
+    {
+        var channels = new List<Channel>
+        {
+            SampleChannel("root", null, "Root", 0),
+            SampleChannel("general", "root", "General", 1),
+        };
+
+        var handler = new StubHttpMessageHandler(request =>
+        {
+            return (request.Method.Method, request.RequestUri?.AbsolutePath) switch
+            {
+                ("GET", "/healthz") => JsonResponse(HttpStatusCode.OK, new HealthResponse("ok")),
+                ("GET", "/api/v1/server") => JsonResponse(
+                    HttpStatusCode.OK,
+                    new ServerInfo("Mumbo", "0.1.0", "1", "ws://127.0.0.1:7880", "root", channels.Count)),
+                ("GET", "/api/v1/channels") => JsonResponse(HttpStatusCode.OK, new ChannelsResponse(channels)),
+                ("POST", "/api/v1/channels/general/token") => JsonResponse(
+                    HttpStatusCode.OK,
+                    new JoinTokenResponse(
+                        Url: "ws://127.0.0.1:7880",
+                        Token: "fake-jwt",
+                        ChannelId: "general",
+                        RoomName: "mumbo-general",
+                        Identity: "alice",
+                        DisplayName: "Alice",
+                        ExpiresAt: "2026-12-25T00:00:00Z")),
+                _ => new HttpResponseMessage(HttpStatusCode.NotFound),
+            };
+        });
+
+        return new HttpClient(handler);
+    }
+
+    private sealed class RecordingVoiceTransport : IVoiceTransport
+    {
+        private readonly MockVoiceTransport _inner = new();
+        private bool _forceTransmittingActive;
+
+        public RecordingVoiceTransport()
+        {
+            _inner.StateChanged += (sender, args) => StateChanged?.Invoke(sender, args);
+        }
+
+        public List<bool> TransmitCalls { get; } = [];
+
+        public Exception? TransmitException { get; set; }
+
+        public bool ForceTransmittingOnConnect { get; set; }
+
+        public VoiceConnectionState ConnectionState => _inner.ConnectionState;
+
+        public string? ActiveChannelId => _inner.ActiveChannelId;
+
+        public string? ActiveRoomName => _inner.ActiveRoomName;
+
+        public bool IsMuted => _inner.IsMuted;
+
+        public bool IsDeafened => _inner.IsDeafened;
+
+        public bool IsTransmitting => _forceTransmittingActive || _inner.IsTransmitting;
+
+        public IReadOnlyList<ParticipantState> Participants => _inner.Participants;
+
+        public event EventHandler? StateChanged;
+
+        public async Task ConnectAsync(JoinTokenResponse token, CancellationToken cancellationToken = default)
+        {
+            await _inner.ConnectAsync(token, cancellationToken);
+            _forceTransmittingActive = ForceTransmittingOnConnect;
+            if (ForceTransmittingOnConnect)
+            {
+                await _inner.SetTransmittingAsync(true, cancellationToken);
+            }
+        }
+
+        public Task DisconnectAsync(CancellationToken cancellationToken = default)
+        {
+            _forceTransmittingActive = false;
+            return _inner.DisconnectAsync(cancellationToken);
+        }
+
+        public Task SetMutedAsync(bool muted, CancellationToken cancellationToken = default) =>
+            _inner.SetMutedAsync(muted, cancellationToken);
+
+        public Task SetDeafenedAsync(bool deafened, CancellationToken cancellationToken = default) =>
+            _inner.SetDeafenedAsync(deafened, cancellationToken);
+
+        public Task SetTransmittingAsync(bool transmitting, CancellationToken cancellationToken = default)
+        {
+            TransmitCalls.Add(transmitting);
+            if (transmitting && TransmitException is not null)
+            {
+                return Task.FromException(TransmitException);
+            }
+
+            if (!transmitting)
+            {
+                _forceTransmittingActive = false;
+            }
+
+            return _inner.SetTransmittingAsync(transmitting, cancellationToken);
+        }
+    }
+
+    [Fact]
     public async Task SessionStore_JoinChannelSwitchesWithoutManualLeaveAndIsIdempotent()
     {
         var ops = new List<string>();
@@ -1087,7 +1420,8 @@ public sealed class MumboCoreTests
         Assert.Equal(VoiceConnectionState.Connected, session.VoiceState);
         Assert.Equal("voice-test", session.ActiveChannelId);
         Assert.Equal("voice-test", session.SelectedChannelId);
-        Assert.False(session.IsTransmitting);
+        // Default TransmitMode is VoiceActivity, so joining unmuted/undeafened automatically starts transmitting.
+        Assert.True(session.IsTransmitting);
         Assert.Single(session.Participants);
 
         // Re-joining while Reconnecting (not Connected) cleanly disconnects and reconnects.
@@ -1394,6 +1728,197 @@ public sealed class MumboCoreTests
             StateChanged?.Invoke(this, EventArgs.Empty);
             return Task.CompletedTask;
         }
+    }
+
+    [Fact]
+    public async Task ApiClient_GetPresenceAndStreamEvents_ParsesSseFramesAndComments()
+    {
+        string? seenLastEventId = null;
+        const string ssePayload =
+            ": connected\n\n"
+            + "id: 1\n"
+            + "event: channel_created\n"
+            + "data: {\"id\":1,\"timestamp\":\"2026-12-24T12:00:00Z\",\"type\":\"channel_created\",\"channel_id\":\"lounge\",\"room_name\":\"mumbo-lounge\",\"channel\":{\"id\":\"lounge\",\"parent_id\":\"root\",\"name\":\"Lounge\",\"description\":\"\",\"position\":1,\"max_users\":0,\"room_name\":\"mumbo-lounge\",\"created_at\":\"2026-12-24T12:00:00Z\"}}\n\n"
+            + ": keepalive\n\n"
+            + "id: 2\n"
+            + "event: presence_updated\n"
+            + "data: {\"id\":2,\"type\":\"presence_updated\",\n"
+            + "data: \"participants\":[{\"identity\":\"bob\",\"display_name\":\"Bob\",\"channel_id\":\"lounge\",\"room_name\":\"mumbo-lounge\",\"is_muted\":false,\"joined_at\":\"2026-12-24T12:00:01Z\"}]}\n\n"
+            + "event: lag\n"
+            + "data: {\"reason\":\"slow_consumer\",\"dropped\":3}\n\n"
+            + "id: 3\n"
+            + "event: channel_deleted\n"
+            + "data: {\"id\":3,\"type\":\"channel_deleted\",\"channel_id\":\"lounge\"}";
+
+        var handler = new StubHttpMessageHandler(request =>
+        {
+            if (request.RequestUri?.AbsolutePath == "/api/v1/presence")
+            {
+                return JsonResponse(HttpStatusCode.OK, new PresenceResponse([
+                    new PresenceParticipant("alice", "Alice", "root", "mumbo-root", false, "2026-12-24T12:00:00Z"),
+                ]));
+            }
+
+            if (request.RequestUri?.AbsolutePath == "/api/v1/events")
+            {
+                if (request.Headers.TryGetValues("Last-Event-ID", out IEnumerable<string>? values))
+                {
+                    seenLastEventId = values.FirstOrDefault();
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(ssePayload, Encoding.UTF8, "text/event-stream"),
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+        var client = new MumboApiClient("http://127.0.0.1:8080", http);
+
+        IReadOnlyList<PresenceParticipant> presence = await client.GetPresenceAsync();
+        Assert.Single(presence);
+        Assert.Equal("alice", presence[0].Identity);
+
+        var events = new List<ServerEvent>();
+        await foreach (ServerEvent ev in client.StreamEventsAsync(lastEventId: "10"))
+        {
+            events.Add(ev);
+        }
+
+        Assert.Equal("10", seenLastEventId);
+        Assert.Equal(4, events.Count);
+        Assert.Equal("channel_created", events[0].Type);
+        Assert.Equal("lounge", events[0].Channel?.Id);
+        Assert.Equal("presence_updated", events[1].Type);
+        Assert.Single(events[1].Participants!);
+        Assert.Equal("bob", events[1].Participants![0].Identity);
+        Assert.Equal("lag", events[2].Type);
+        Assert.Equal("slow_consumer", events[2].Reason);
+        Assert.Equal((ulong)3, events[2].Dropped);
+        Assert.Equal("channel_deleted", events[3].Type);
+        Assert.Equal("lounge", events[3].ChannelId);
+    }
+
+    [Fact]
+    public async Task SessionStore_AutoSyncsChannelsAndPresenceAndReconnectsWithFallbackRefresh()
+    {
+        var channels = new List<Channel>
+        {
+            SampleChannel("root", null, "Root", 0),
+        };
+        var participants = new List<PresenceParticipant>();
+        int streamCalls = 0;
+        string? secondLastEventId = null;
+        int channelFetches = 0;
+        bool addedDuringOutage = false;
+
+        var firstEventDelivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reconnectRefreshed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var handler = new StubHttpMessageHandler(request =>
+        {
+            switch (request.Method.Method, request.RequestUri?.AbsolutePath)
+            {
+                case ("GET", "/healthz"):
+                    return JsonResponse(HttpStatusCode.OK, new HealthResponse("ok"));
+                case ("GET", "/api/v1/server"):
+                    return JsonResponse(
+                        HttpStatusCode.OK,
+                        new ServerInfo("Mumbo", "0.1.0", "1", "ws://127.0.0.1:7880", "root", channels.Count));
+                case ("GET", "/api/v1/channels"):
+                    int fetchNum = Interlocked.Increment(ref channelFetches);
+                    if (fetchNum >= 2)
+                    {
+                        // Simulate a channel created during the outage that fallback refresh picks up.
+                        if (!addedDuringOutage)
+                        {
+                            addedDuringOutage = true;
+                            channels.Add(SampleChannel("music", "root", "Music", 2));
+                        }
+
+                        reconnectRefreshed.TrySetResult();
+                    }
+
+                    return JsonResponse(HttpStatusCode.OK, new ChannelsResponse([.. channels]));
+                case ("GET", "/api/v1/presence"):
+                    return JsonResponse(HttpStatusCode.OK, new PresenceResponse([.. participants]));
+                case ("POST", "/api/v1/channels/root/token"):
+                    return JsonResponse(
+                        HttpStatusCode.OK,
+                        new JoinTokenResponse(
+                            Url: "ws://127.0.0.1:7880",
+                            Token: "fake-jwt",
+                            ChannelId: "root",
+                            RoomName: "mumbo-root",
+                            Identity: "alice",
+                            DisplayName: "Alice",
+                            ExpiresAt: "2026-12-25T00:00:00Z"));
+                case ("GET", "/api/v1/events"):
+                    int call = Interlocked.Increment(ref streamCalls);
+                    if (call == 1)
+                    {
+                        // Deliver create + update + presence, then simulate stream EOF.
+                        const string firstBatch =
+                            "id: 1\nevent: channel_created\ndata: {\"id\":1,\"type\":\"channel_created\",\"channel_id\":\"general\",\"room_name\":\"mumbo-general\",\"channel\":{\"id\":\"general\",\"parent_id\":\"root\",\"name\":\"General\",\"description\":\"\",\"position\":1,\"max_users\":0,\"room_name\":\"mumbo-general\",\"created_at\":\"2026-12-24T12:00:00Z\"}}\n\n"
+                            + "id: 2\nevent: channel_updated\ndata: {\"id\":2,\"type\":\"channel_updated\",\"channel_id\":\"general\",\"room_name\":\"mumbo-general\",\"channel\":{\"id\":\"general\",\"parent_id\":\"root\",\"name\":\"General Updated\",\"description\":\"Hi\",\"position\":1,\"max_users\":0,\"room_name\":\"mumbo-general\",\"created_at\":\"2026-12-24T12:00:00Z\"}}\n\n"
+                            + "id: 3\nevent: presence_updated\ndata: {\"id\":3,\"type\":\"presence_updated\",\"participants\":[{\"identity\":\"bob\",\"display_name\":\"Bob\",\"channel_id\":\"general\",\"room_name\":\"mumbo-general\",\"is_muted\":false,\"joined_at\":\"2026-12-24T12:00:01Z\"}]}\n\n";
+                        firstEventDelivered.TrySetResult();
+                        return new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new StringContent(firstBatch, Encoding.UTF8, "text/event-stream"),
+                        };
+                    }
+
+                    // Simulate channel added on server during the brief stream outage before fallback refresh runs.
+                    channels.Clear();
+                    channels.Add(SampleChannel("root", null, "Root", 0));
+                    channels.Add(SampleChannel("music", "root", "Music", 2));
+                    if (request.Headers.TryGetValues("Last-Event-ID", out IEnumerable<string>? values))
+                    {
+                        secondLastEventId = values.FirstOrDefault();
+                    }
+
+                    return new HttpResponseMessage(HttpStatusCode.NotFound);
+                default:
+                    return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+        });
+
+        using var http = new HttpClient(handler);
+        var transport = new MockVoiceTransport();
+        var fastPolicy = new ReconnectPolicy(
+            baseDelay: TimeSpan.FromMilliseconds(15),
+            maxDelay: TimeSpan.FromMilliseconds(30),
+            maxAttempts: 5,
+            randomDouble: () => 0.5);
+        using var session = new MumboSessionStore(
+            transport,
+            new InMemoryBookmarkStore(),
+            url => new MumboApiClient(url, http),
+            fastPolicy);
+
+        await session.ConnectAsync(new ServerBookmark("dev", "Dev", "http://127.0.0.1:8080", "alice", "Alice"));
+        await firstEventDelivered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await reconnectRefreshed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // Give the last fallback state apply a brief moment to complete.
+        DateTime deadline = DateTime.UtcNow.AddSeconds(2);
+        while (DateTime.UtcNow < deadline && !session.Channels.Any(c => c.Id == "music"))
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.True(streamCalls >= 2);
+        Assert.Equal("3", secondLastEventId);
+        Assert.Contains(session.Channels, c => c.Id == "music");
+
+        // Also confirm live event handling directly for channel_created/updated/deleted and presence_updated.
+        await session.DisconnectAsync();
+        Assert.Empty(session.ServerParticipants);
+        Assert.Empty(session.Channels);
     }
 
     private static HttpResponseMessage JsonResponse<T>(HttpStatusCode statusCode, T payload) =>

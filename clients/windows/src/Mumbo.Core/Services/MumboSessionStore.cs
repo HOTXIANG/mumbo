@@ -35,6 +35,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private readonly IBookmarkStore? _bookmarkStore;
     private readonly Func<string, MumboApiClient> _clientFactory;
     private readonly TimeSpan _presencePollInterval;
+    private readonly ReconnectPolicy _eventReconnectPolicy;
     private readonly List<ServerBookmark> _bookmarks = [];
 
     private MumboApiClient? _apiClient;
@@ -56,11 +57,15 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private bool _isBusy;
     private TransmitMode _transmitMode = TransmitMode.VoiceActivity;
     private ToastMessage? _latestToast;
+    private CancellationTokenSource? _eventStreamCts;
+    private Task? _eventStreamTask;
+    private string? _lastEventId;
 
     public MumboSessionStore(
         IVoiceTransport transport,
         IBookmarkStore? bookmarkStore = null,
         Func<string, MumboApiClient>? clientFactory = null,
+        ReconnectPolicy? eventReconnectPolicy = null,
         TimeSpan? presencePollInterval = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
@@ -71,6 +76,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         {
             throw new ArgumentOutOfRangeException(nameof(presencePollInterval), "Presence poll interval must be positive.");
         }
+
+        _eventReconnectPolicy = eventReconnectPolicy ?? new ReconnectPolicy(
+            baseDelay: TimeSpan.FromMilliseconds(250),
+            maxDelay: TimeSpan.FromSeconds(15),
+            maxAttempts: int.MaxValue);
 
         _presencePollInterval = resolvedInterval;
         _transport.StateChanged += OnTransportStateChanged;
@@ -159,7 +169,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     public TransmitMode TransmitMode
     {
         get => _transmitMode;
-        set => SetProperty(ref _transmitMode, value);
+        set
+        {
+            if (SetProperty(ref _transmitMode, value))
+            {
+                _ = SyncTransmitModeSafeAsync(value);
+            }
+        }
     }
 
     public ToastMessage? LatestToast
@@ -260,7 +276,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             IReadOnlyList<PresenceParticipant>? presence = await TryListPresenceAsync(client, cancellationToken)
                 .ConfigureAwait(false);
 
+            await StopEventStreamAsync().ConfigureAwait(false);
+
             _apiClient = client;
+            _lastEventId = null;
             ActiveBookmark = bookmark;
             ServerInfo = info;
             LatencyMs = stopwatch.ElapsedMilliseconds;
@@ -270,6 +289,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             ApplyChannels(channels);
             SelectedChannelId ??= info.RootChannelId;
             StartPresencePolling(client);
+            StartEventStream(client);
             PushToast("Connected", $"Connected to {info.Name} ({LatencyMs} ms).", ToastSeverity.Success);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -287,8 +307,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     public async Task DisconnectAsync(CancellationToken cancellationToken = default)
     {
         await StopPresencePollingAsync().ConfigureAwait(false);
+        await StopEventStreamAsync().ConfigureAwait(false);
         await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
         _apiClient = null;
+        _lastEventId = null;
         ActiveBookmark = null;
         ServerInfo = null;
         LatencyMs = null;
@@ -407,7 +429,25 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             await _transport.ConnectAsync(token, cancellationToken).ConfigureAwait(false);
             SelectedChannelId = channelId;
-            PushToast("Joined channel", $"Joined {token.RoomName}.", ToastSeverity.Success);
+            if (_transmitMode == TransmitMode.VoiceActivity && !_transport.IsMuted && !_transport.IsDeafened)
+            {
+                if (await TrySetTransmittingAsync(
+                        true,
+                        cancellationToken,
+                        context: $"Joined {token.RoomName}.").ConfigureAwait(false))
+                {
+                    PushToast("Joined channel", $"Joined {token.RoomName}.", ToastSeverity.Success);
+                }
+            }
+            else
+            {
+                if (_transport.IsTransmitting)
+                {
+                    await TrySetTransmittingAsync(false, cancellationToken).ConfigureAwait(false);
+                }
+
+                PushToast("Joined channel", $"Joined {token.RoomName}.", ToastSeverity.Success);
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -423,14 +463,49 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     public Task LeaveChannelAsync(CancellationToken cancellationToken = default) =>
         _transport.DisconnectAsync(cancellationToken);
 
-    public Task ToggleMuteAsync(CancellationToken cancellationToken = default) =>
-        _transport.SetMutedAsync(!_transport.IsMuted, cancellationToken);
+    public async Task SetTransmitModeAsync(TransmitMode mode, CancellationToken cancellationToken = default)
+    {
+        if (SetProperty(ref _transmitMode, mode))
+        {
+            await SyncTransmitModeAsync(mode, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public async Task ToggleMuteAsync(CancellationToken cancellationToken = default)
+    {
+        if (_transport.IsDeafened)
+        {
+            return;
+        }
+
+        bool targetMuted = !_transport.IsMuted;
+        await _transport.SetMutedAsync(targetMuted, cancellationToken).ConfigureAwait(false);
+        if (!targetMuted
+            && !_transport.IsDeafened
+            && _transmitMode == TransmitMode.VoiceActivity
+            && _transport.ConnectionState == VoiceConnectionState.Connected)
+        {
+            await TrySetTransmittingAsync(true, cancellationToken).ConfigureAwait(false);
+        }
+    }
 
     public Task ToggleDeafenAsync(CancellationToken cancellationToken = default) =>
         _transport.SetDeafenedAsync(!_transport.IsDeafened, cancellationToken);
 
-    public Task SetPushToTalkActiveAsync(bool active, CancellationToken cancellationToken = default) =>
-        _transport.SetTransmittingAsync(active, cancellationToken);
+    public async Task SetPushToTalkActiveAsync(bool active, CancellationToken cancellationToken = default)
+    {
+        if (_transport.ConnectionState != VoiceConnectionState.Connected)
+        {
+            return;
+        }
+
+        if (active && (_transport.IsMuted || _transport.IsDeafened))
+        {
+            return;
+        }
+
+        await TrySetTransmittingAsync(active, cancellationToken).ConfigureAwait(false);
+    }
 
     public void DismissToast() => LatestToast = null;
 
@@ -456,6 +531,258 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
         CancelAndDisposeWhenDone(pollCts, pollTask);
         _transport.StateChanged -= OnTransportStateChanged;
+        CancellationTokenSource? cts = Interlocked.Exchange(ref _eventStreamCts, null);
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Already disposed by StopEventStreamAsync.
+            }
+
+            cts.Dispose();
+        }
+    }
+
+    private void StartEventStream(MumboApiClient client)
+    {
+        var cts = new CancellationTokenSource();
+        CancellationTokenSource? previous = Interlocked.Exchange(ref _eventStreamCts, cts);
+        if (previous is not null)
+        {
+            previous.Cancel();
+            previous.Dispose();
+        }
+
+        SynchronizationContext? uiContext = SynchronizationContext.Current;
+        _eventStreamTask = Task.Run(() => RunEventStreamLoopAsync(client, uiContext, cts.Token));
+    }
+
+    private async Task StopEventStreamAsync()
+    {
+        CancellationTokenSource? cts = Interlocked.Exchange(ref _eventStreamCts, null);
+        Task? task = Interlocked.Exchange(ref _eventStreamTask, null);
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Ignore if already disposed.
+            }
+        }
+
+        if (task is not null)
+        {
+            try
+            {
+                await task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected on disconnect/shutdown.
+            }
+        }
+
+        cts?.Dispose();
+    }
+
+    private async Task RunEventStreamLoopAsync(
+        MumboApiClient client,
+        SynchronizationContext? uiContext,
+        CancellationToken cancellationToken)
+    {
+        int attempt = 0;
+        bool needsFallbackRefresh = false;
+
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                if (needsFallbackRefresh)
+                {
+                    await RefreshSilentlyAsync(client, uiContext, cancellationToken).ConfigureAwait(false);
+                    needsFallbackRefresh = false;
+                }
+
+                await foreach (ServerEvent ev in client.StreamEventsAsync(_lastEventId, cancellationToken)
+                    .ConfigureAwait(false))
+                {
+                    attempt = 0;
+                    if (ev.Id is { } eventId)
+                    {
+                        _lastEventId = eventId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    }
+
+                    if (string.Equals(ev.Type, "lag", StringComparison.Ordinal))
+                    {
+                        await RefreshSilentlyAsync(client, uiContext, cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    await HandleServerEventAsync(ev, uiContext, cancellationToken).ConfigureAwait(false);
+                }
+
+                needsFallbackRefresh = true;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (MumboApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                // Server does not expose /api/v1/events (older version). Stop retrying SSE cleanly.
+                return;
+            }
+            catch (Exception)
+            {
+                needsFallbackRefresh = true;
+            }
+
+            if (cancellationToken.IsCancellationRequested || !_eventReconnectPolicy.ShouldRetry(attempt))
+            {
+                return;
+            }
+
+            TimeSpan delay = _eventReconnectPolicy.GetDelay(attempt);
+            attempt++;
+            try
+            {
+                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+        }
+    }
+
+    private async Task RefreshSilentlyAsync(
+        MumboApiClient client,
+        SynchronizationContext? uiContext,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            IReadOnlyList<Channel> channels = await client.ListChannelsAsync(cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<PresenceParticipant>? presence = await TryListPresenceAsync(client, cancellationToken)
+                .ConfigureAwait(false);
+            DispatchStateUpdate(uiContext, () =>
+            {
+                if (!ReferenceEquals(_apiClient, client))
+                {
+                    return;
+                }
+
+                ApplyChannels(channels);
+                if (presence is not null)
+                {
+                    ApplyServerParticipants(presence);
+                }
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            // Keep existing state and retry on next loop iteration.
+        }
+    }
+
+    private async Task HandleServerEventAsync(
+        ServerEvent ev,
+        SynchronizationContext? uiContext,
+        CancellationToken cancellationToken)
+    {
+        switch (ev.Type)
+        {
+            case "channel_created":
+            case "channel_updated":
+                if (ev.Channel is { } channel)
+                {
+                    DispatchStateUpdate(uiContext, () => UpsertChannel(channel));
+                }
+
+                break;
+
+            case "channel_deleted":
+                if (!string.IsNullOrWhiteSpace(ev.ChannelId))
+                {
+                    string deletedId = ev.ChannelId;
+                    DispatchStateUpdate(uiContext, () => RemoveChannel(deletedId));
+                    if (ActiveChannelId == deletedId)
+                    {
+                        await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                }
+
+                break;
+
+            case "presence_updated":
+                if (ev.Participants is { } participants)
+                {
+                    DispatchStateUpdate(uiContext, () => ApplyServerParticipants(participants));
+                }
+
+                break;
+        }
+    }
+
+    private void UpsertChannel(Channel updated)
+    {
+        var next = new List<Channel>(_channels.Count + 1);
+        bool replaced = false;
+        foreach (Channel existing in _channels)
+        {
+            if (existing.Id == updated.Id)
+            {
+                next.Add(updated);
+                replaced = true;
+            }
+            else
+            {
+                next.Add(existing);
+            }
+        }
+
+        if (!replaced)
+        {
+            next.Add(updated);
+        }
+
+        ApplyChannels(next);
+    }
+
+    private void RemoveChannel(string channelId)
+    {
+        var next = _channels.Where(c => c.Id != channelId).ToList();
+        if (next.Count != _channels.Count)
+        {
+            ApplyChannels(next);
+            if (SelectedChannelId == channelId)
+            {
+                SelectedChannelId = ServerInfo?.RootChannelId;
+            }
+        }
+    }
+
+    private static void DispatchStateUpdate(SynchronizationContext? uiContext, Action action)
+    {
+        if (uiContext is not null)
+        {
+            uiContext.Post(_ => action(), null);
+        }
+        else
+        {
+            action();
+        }
     }
 
     public async Task RefreshPresenceAsync(CancellationToken cancellationToken = default)
@@ -758,6 +1085,52 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private MumboApiClient RequireClient() =>
         _apiClient ?? throw new InvalidOperationException("Not connected to a Mumbo server.");
 
+    private async Task SyncTransmitModeSafeAsync(TransmitMode mode)
+    {
+        try
+        {
+            await SyncTransmitModeAsync(mode, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Ignore cancellation triggered by unawaited mode switch.
+        }
+    }
+
+    private async Task SyncTransmitModeAsync(TransmitMode mode, CancellationToken cancellationToken)
+    {
+        if (_transmitMode != mode || _transport.ConnectionState != VoiceConnectionState.Connected)
+        {
+            return;
+        }
+
+        bool shouldTransmit = mode == TransmitMode.VoiceActivity
+            && !_transport.IsMuted
+            && !_transport.IsDeafened;
+        await TrySetTransmittingAsync(shouldTransmit, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<bool> TrySetTransmittingAsync(
+        bool transmitting,
+        CancellationToken cancellationToken = default,
+        string? context = null)
+    {
+        try
+        {
+            await _transport.SetTransmittingAsync(transmitting, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            string action = transmitting ? "start microphone transmission" : "stop microphone transmission";
+            string message = string.IsNullOrWhiteSpace(context)
+                ? $"Failed to {action}: {ex.Message}"
+                : $"{context} Failed to {action}: {ex.Message}";
+            PushToast("Microphone error", message, ToastSeverity.Error);
+            return false;
+        }
+    }
+
     private void PushToast(string title, string message, ToastSeverity severity) =>
         LatestToast = new ToastMessage(title, message, severity);
 
@@ -954,7 +1327,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     {
         try
         {
-            return await client.ListPresenceAsync(cancellationToken).ConfigureAwait(false);
+            return await client.GetPresenceAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is MumboApiException or HttpRequestException or JsonException or InvalidOperationException or NotSupportedException)
         {

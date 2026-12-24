@@ -25,6 +25,8 @@ tags:
     description: LiveKit room join token minting
   - name: presence
     description: Live participant presence across channels
+  - name: events
+    description: Real-time client-facing Server-Sent Events stream
   - name: webhooks
     description: Inbound LiveKit webhook events
   - name: mcp
@@ -345,6 +347,60 @@ paths:
                     room_name: mumbo-root
                     is_muted: false
                     joined_at: "2026-12-24T12:00:00Z"
+
+  /api/v1/events:
+    get:
+      tags: [events]
+      operationId: streamEvents
+      summary: Subscribe to real-time channel and presence events via SSE
+      description: |
+        Streams `text/event-stream` notifications for public channel mutations
+        (`channel_created`, `channel_updated`, `channel_deleted`) and live
+        participant presence updates (`presence_updated`). Supports optional
+        `Last-Event-ID` ring-buffer replay, optional `?types=` filtering,
+        periodic `: keepalive` heartbeat comments, and `event: lag` frames on
+        replay gaps or slow-consumer drops. Never emits secrets, raw JWTs, or
+        admin telemetry. Clears the HTTP response write deadline via
+        `ResponseController.SetWriteDeadline`.
+      parameters:
+        - name: Last-Event-ID
+          in: header
+          description: Replay retained events with ID strictly greater than this value
+          schema:
+            type: string
+        - name: types
+          in: query
+          description: Optional comma-separated or repeated event type filter
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Server-Sent Events stream of public channel and presence events
+          content:
+            text/event-stream:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/ChannelCreatedEvent"
+                  - $ref: "#/components/schemas/ChannelUpdatedEvent"
+                  - $ref: "#/components/schemas/ChannelDeletedEvent"
+                  - $ref: "#/components/schemas/PresenceUpdatedEvent"
+                  - $ref: "#/components/schemas/SSELagPayload"
+                description: |
+                  SSE frames formatted as `id: <uint64>\nevent: <type>\ndata: <JSON payload>\n\n`,
+                  `: connected\n\n` and `: keepalive\n\n` comments, and
+                  `event: lag\ndata: <SSELagPayload JSON>\n\n`.
+        "400":
+          description: Invalid `Last-Event-ID` header
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Public event stream is not configured
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/webhooks/livekit:
     post:
@@ -2922,6 +2978,98 @@ components:
       additionalProperties: false
       required: [participants]
       properties:
+        participants:
+          type: array
+          items:
+            $ref: "#/components/schemas/PresenceParticipant"
+
+    ChannelCreatedEvent:
+      type: object
+      additionalProperties: false
+      required: [id, timestamp, type, channel_id, room_name, channel]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        timestamp:
+          type: string
+          format: date-time
+        type:
+          type: string
+          const: channel_created
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        channel:
+          $ref: "#/components/schemas/Channel"
+
+    ChannelUpdatedEvent:
+      type: object
+      additionalProperties: false
+      required: [id, timestamp, type, channel_id, room_name, channel]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        timestamp:
+          type: string
+          format: date-time
+        type:
+          type: string
+          const: channel_updated
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        channel:
+          $ref: "#/components/schemas/Channel"
+
+    ChannelDeletedEvent:
+      type: object
+      additionalProperties: false
+      required: [id, timestamp, type, channel_id]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        timestamp:
+          type: string
+          format: date-time
+        type:
+          type: string
+          const: channel_deleted
+        channel_id:
+          type: string
+        room_name:
+          type: string
+
+    PresenceUpdatedEvent:
+      type: object
+      additionalProperties: false
+      required: [id, timestamp, type, participants]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        timestamp:
+          type: string
+          format: date-time
+        type:
+          type: string
+          const: presence_updated
+        action:
+          type: string
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        identity:
+          type: string
         participants:
           type: array
           items:

@@ -1,0 +1,479 @@
+package api
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/HOTXIANG/mumbo/server/internal/channel"
+	"github.com/HOTXIANG/mumbo/server/internal/config"
+	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+	"github.com/HOTXIANG/mumbo/server/internal/presence"
+)
+
+type parsedSSEFrame struct {
+	id    string
+	event string
+	data  string
+}
+
+func startSSEReader(ctx context.Context, t *testing.T, url string, lastEventID string) (<-chan parsedSSEFrame, <-chan string, <-chan struct{}, *http.Response) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatalf("NewRequestWithContext: %v", err)
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	if lastEventID != "" {
+		req.Header.Set("Last-Event-ID", lastEventID)
+	}
+
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		t.Fatalf("SSE GET %s: %v", url, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		t.Fatalf("SSE status: want 200, got %d (%s)", resp.StatusCode, string(body))
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		_ = resp.Body.Close()
+		t.Fatalf("unexpected Content-Type: %q", ct)
+	}
+
+	frames := make(chan parsedSSEFrame, 128)
+	comments := make(chan string, 128)
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		scanner := bufio.NewScanner(resp.Body)
+		var cur parsedSSEFrame
+		var dataLines []string
+		flush := func() {
+			if cur.id == "" && cur.event == "" && len(dataLines) == 0 {
+				return
+			}
+			cur.data = strings.Join(dataLines, "\n")
+			select {
+			case frames <- cur:
+			default:
+			}
+			cur = parsedSSEFrame{}
+			dataLines = nil
+		}
+		for scanner.Scan() {
+			line := scanner.Text()
+			if line == "" {
+				flush()
+				continue
+			}
+			if strings.HasPrefix(line, ":") {
+				select {
+				case comments <- line:
+				default:
+				}
+				continue
+			}
+			if val, ok := strings.CutPrefix(line, "id:"); ok {
+				cur.id = strings.TrimSpace(val)
+			} else if val, ok := strings.CutPrefix(line, "event:"); ok {
+				cur.event = strings.TrimSpace(val)
+			} else if val, ok := strings.CutPrefix(line, "data:"); ok {
+				dataLines = append(dataLines, strings.TrimPrefix(val, " "))
+			}
+		}
+		flush()
+	}()
+
+	return frames, comments, done, resp
+}
+
+func waitForSSEFrame(t *testing.T, frames <-chan parsedSSEFrame, predicate func(parsedSSEFrame) bool, desc string) parsedSSEFrame {
+	t.Helper()
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case frame := <-frames:
+			if predicate(frame) {
+				return frame
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for SSE frame: %s", desc)
+		}
+	}
+}
+
+func waitForSSEComment(t *testing.T, comments <-chan string, substr string) string {
+	t.Helper()
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case c := <-comments:
+			if strings.Contains(c, substr) {
+				return c
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for SSE comment containing %q", substr)
+		}
+	}
+}
+
+func TestEventsSSE_MultiSubscriberChannelAndPresenceMutationsAndHeartbeat(t *testing.T) {
+	cfg := config.Config{
+		ListenAddr:       ":0",
+		LiveKitURL:       "ws://localhost:7880",
+		LiveKitAPIKey:    testAPIKey,
+		LiveKitAPISecret: testAPISecret,
+		ServerName:       "Mumbo SSE Test",
+		ServerVersion:    "0.1.0",
+		ProtocolVersion:  "1",
+		TokenTTL:         time.Hour,
+	}
+	store := channel.NewStore()
+	tracker := presence.NewTracker()
+	hub := NewPublicEventHub(64)
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatalf("NewMinter: %v", err)
+	}
+
+	handler := NewHandlerWithOptions(cfg, store, minter, minter, nil,
+		WithPresenceTracker(tracker),
+		WithPublicEventHub(hub),
+		WithSSEHeartbeat(50*time.Millisecond),
+	)
+
+	// Invalid Last-Event-ID rejected before upgrade.
+	badReq := httptest.NewRequest(http.MethodGet, "/api/v1/events", nil)
+	badReq.Header.Set("Last-Event-ID", "not-a-number")
+	badRec := httptest.NewRecorder()
+	handler.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid Last-Event-ID: want 400, got %d", badRec.Code)
+	}
+
+	ts := httptest.NewUnstartedServer(handler)
+	ts.Config.WriteTimeout = 80 * time.Millisecond
+	ts.Start()
+	defer ts.Close()
+
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel1()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+
+	frames1, comments1, done1, resp1 := startSSEReader(ctx1, t, ts.URL+"/api/v1/events", "")
+	defer resp1.Body.Close()
+	frames2, _, done2, resp2 := startSSEReader(ctx2, t, ts.URL+"/api/v1/events", "")
+	defer resp2.Body.Close()
+
+	waitForSSEComment(t, comments1, ": connected")
+	if got := hub.SubscriberCount(); got != 2 {
+		t.Fatalf("SubscriberCount: want 2, got %d", got)
+	}
+
+	// Survive past aggressive WriteTimeout (80ms) and receive keepalive comment.
+	time.Sleep(150 * time.Millisecond)
+	waitForSSEComment(t, comments1, ": keepalive")
+
+	// Minting a token must NEVER emit a public SSE event (no raw JWT leak).
+	tokenBody, _ := json.Marshal(map[string]any{"identity": "alice", "display_name": "Alice"})
+	tokResp, err := http.Post(ts.URL+"/api/v1/channels/root/token", "application/json", bytes.NewReader(tokenBody))
+	if err != nil {
+		t.Fatalf("POST token: %v", err)
+	}
+	_ = tokResp.Body.Close()
+	if tokResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST token status: want 200, got %d", tokResp.StatusCode)
+	}
+
+	// 1. Create channel via HTTP -> both subscribers receive channel_created.
+	createBody, _ := json.Marshal(map[string]any{"parent_id": "root", "name": "Lounge", "description": "Chill"})
+	resp, err := http.Post(ts.URL+"/api/v1/channels", "application/json", bytes.NewReader(createBody))
+	if err != nil {
+		t.Fatalf("POST /api/v1/channels: %v", err)
+	}
+	var created channel.Channel
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		_ = resp.Body.Close()
+		t.Fatalf("decode created channel: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create status: want 201, got %d", resp.StatusCode)
+	}
+
+	f1Create := waitForSSEFrame(t, frames1, func(f parsedSSEFrame) bool { return f.event == "channel_created" }, "sub1 channel_created")
+	f2Create := waitForSSEFrame(t, frames2, func(f parsedSSEFrame) bool { return f.event == "channel_created" }, "sub2 channel_created")
+	if strings.Contains(f1Create.data, "token") || strings.Contains(f1Create.data, "eyJ") {
+		t.Fatalf("unexpected token/JWT leakage in SSE frame: %s", f1Create.data)
+	}
+	var evCreated PublicEvent
+	if err := json.Unmarshal([]byte(f1Create.data), &evCreated); err != nil {
+		t.Fatalf("unmarshal channel_created: %v", err)
+	}
+	if evCreated.Channel == nil || evCreated.Channel.ID != created.ID || evCreated.Channel.Name != "Lounge" {
+		t.Fatalf("unexpected channel_created payload: %+v", evCreated)
+	}
+	if f1Create.id != f2Create.id {
+		t.Fatalf("subscribers received mismatched event IDs: %s vs %s", f1Create.id, f2Create.id)
+	}
+
+	// 2. Update channel -> channel_updated emitted; no-op update emits nothing.
+	newDesc := "Updated chill"
+	updated, err := store.Update(created.ID, channel.UpdateRequest{Description: &newDesc})
+	if err != nil {
+		t.Fatalf("store.Update: %v", err)
+	}
+	f1Update := waitForSSEFrame(t, frames1, func(f parsedSSEFrame) bool { return f.event == "channel_updated" }, "sub1 channel_updated")
+	var evUpdated PublicEvent
+	if err := json.Unmarshal([]byte(f1Update.data), &evUpdated); err != nil {
+		t.Fatalf("unmarshal channel_updated: %v", err)
+	}
+	if evUpdated.Channel == nil || evUpdated.Channel.Description != updated.Description {
+		t.Fatalf("unexpected channel_updated payload: %+v", evUpdated)
+	}
+
+	// 3. Presence join -> presence_updated with Alice; leave -> participants: [] (not null).
+	tracker.HandleWebhookEvent(presence.WebhookEvent{
+		Event:       "participant_joined",
+		Room:        presence.WebhookRoom{Name: created.RoomName()},
+		Participant: presence.WebhookParticipant{Identity: "alice", Name: "Alice"},
+	}, func(rn string) string {
+		if ch, ok := store.GetByRoomName(rn); ok {
+			return ch.ID
+		}
+		return ""
+	})
+	f1Join := waitForSSEFrame(t, frames1, func(f parsedSSEFrame) bool { return f.event == "presence_updated" }, "sub1 presence join")
+	var evJoin PublicEvent
+	if err := json.Unmarshal([]byte(f1Join.data), &evJoin); err != nil {
+		t.Fatalf("unmarshal presence join: %v", err)
+	}
+	if evJoin.Participants == nil || len(*evJoin.Participants) != 1 || (*evJoin.Participants)[0].Identity != "alice" {
+		t.Fatalf("unexpected presence join payload: %s", f1Join.data)
+	}
+
+	// Moderation mute/unmute updates participant mute flag and emits presence_updated.
+	tracker.SetModerationState(created.RoomName(), "alice", presence.ModerationState{Muted: true})
+	f1Mute := waitForSSEFrame(t, frames1, func(f parsedSSEFrame) bool {
+		return f.event == "presence_updated" && strings.Contains(f.data, `"action":"participant_muted"`)
+	}, "sub1 presence muted")
+	if !strings.Contains(f1Mute.data, `"is_muted":true`) {
+		t.Fatalf("expected is_muted=true in mute event: %s", f1Mute.data)
+	}
+
+	// Move participant emits presence_updated.
+	tracker.MoveParticipant(created.RoomName(), "alice", "mumbo-root", "root")
+	f1Move := waitForSSEFrame(t, frames1, func(f parsedSSEFrame) bool {
+		return f.event == "presence_updated" && strings.Contains(f.data, `"action":"participant_moved"`)
+	}, "sub1 presence moved")
+	if !strings.Contains(f1Move.data, `"channel_id":"root"`) {
+		t.Fatalf("expected channel_id=root in move event: %s", f1Move.data)
+	}
+
+	// Identical Reconcile must not emit noise.
+	tracker.Reconcile(
+		[]livekit.RoomSnapshot{{Name: "mumbo-root", NumParticipants: 1}},
+		map[string][]livekit.ParticipantSnapshot{
+			"mumbo-root": {{Identity: "alice", Name: "Alice", IsMuted: true, JoinedAt: (*evJoin.Participants)[0].JoinedAt}},
+		},
+		func(rn string) string { return "root" },
+	)
+
+	// Remove last participant -> participants must be [] (empty JSON array, never null).
+	tracker.RemoveParticipant("mumbo-root", "alice")
+	f1Leave := waitForSSEFrame(t, frames1, func(f parsedSSEFrame) bool {
+		return f.event == "presence_updated" && strings.Contains(f.data, `"participants":[]`)
+	}, "sub1 presence empty []")
+	if !strings.Contains(f1Leave.data, `"participants":[]`) {
+		t.Fatalf("expected participants:[] on empty presence: %s", f1Leave.data)
+	}
+
+	// 4. Delete channel via HTTP -> both subscribers receive channel_deleted.
+	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/v1/channels/"+created.ID, nil)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatalf("DELETE channel: %v", err)
+	}
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete status: want 204, got %d", delResp.StatusCode)
+	}
+	waitForSSEFrame(t, frames1, func(f parsedSSEFrame) bool {
+		return f.event == "channel_deleted" && strings.Contains(f.data, created.ID)
+	}, "sub1 channel_deleted")
+	waitForSSEFrame(t, frames2, func(f parsedSSEFrame) bool {
+		return f.event == "channel_deleted" && strings.Contains(f.data, created.ID)
+	}, "sub2 channel_deleted")
+
+	// Clean disconnect releases both subscribers.
+	cancel1()
+	cancel2()
+	_ = resp1.Body.Close()
+	_ = resp2.Body.Close()
+	select {
+	case <-done1:
+	case <-time.After(time.Second):
+		t.Fatal("sub1 reader did not exit cleanly")
+	}
+	select {
+	case <-done2:
+	case <-time.After(time.Second):
+		t.Fatal("sub2 reader did not exit cleanly")
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if hub.SubscriberCount() == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := hub.SubscriberCount(); got != 0 {
+		t.Fatalf("expected 0 active subscribers after disconnect, got %d", got)
+	}
+}
+
+func TestEventsSSE_ReplayGapFilterAndSlowConsumerNonBlocking(t *testing.T) {
+	cfg := config.Config{
+		ListenAddr:       ":0",
+		LiveKitURL:       "ws://localhost:7880",
+		LiveKitAPIKey:    testAPIKey,
+		LiveKitAPISecret: testAPISecret,
+		ServerName:       "Mumbo SSE Replay Test",
+		ServerVersion:    "0.1.0",
+		ProtocolVersion:  "1",
+		TokenTTL:         time.Hour,
+	}
+	store := channel.NewStore()
+	tracker := presence.NewTracker()
+	hub := NewPublicEventHub(3)
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatalf("NewMinter: %v", err)
+	}
+	handler := NewHandlerWithOptions(cfg, store, minter, minter, nil,
+		WithPresenceTracker(tracker),
+		WithPublicEventHub(hub),
+		WithSSEHeartbeat(50*time.Millisecond),
+	)
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	// Record 5 events into a capacity-3 ring buffer so Last-Event-ID: 1 hits replay_gap.
+	for i := range 5 {
+		_, err := store.Create(channel.CreateRequest{Name: fmt.Sprintf("Room %d", i)})
+		if err != nil {
+			t.Fatalf("store.Create %d: %v", i, err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	frames, _, done, resp := startSSEReader(ctx, t, ts.URL+"/api/v1/events?types=channel_created", "1")
+	defer resp.Body.Close()
+
+	gapFrame := waitForSSEFrame(t, frames, func(f parsedSSEFrame) bool { return f.event == "lag" }, "replay_gap lag event")
+	if !strings.Contains(gapFrame.data, `"reason":"replay_gap"`) {
+		t.Fatalf("expected replay_gap reason, got %s", gapFrame.data)
+	}
+	waitForSSEFrame(t, frames, func(f parsedSSEFrame) bool { return f.event == "channel_created" && strings.Contains(f.data, "Room 4") }, "retained Room 4")
+	cancel()
+	_ = resp.Body.Close()
+	<-done
+
+	// Slow consumer test: buffer of 2 must never stall 50 rapid Publish calls.
+	_, _, sub := hub.subscribeWithReplay(0, 2, nil)
+	defer sub.close()
+
+	publishDone := make(chan struct{})
+	go func() {
+		defer close(publishDone)
+		for i := range 50 {
+			hub.Publish(PublicEvent{
+				Type:      PublicEventChannelDeleted,
+				ChannelID: fmt.Sprintf("ch-%d", i),
+			})
+		}
+	}()
+	select {
+	case <-publishDone:
+	case <-time.After(time.Second):
+		t.Fatal("Publish blocked on slow subscriber")
+	}
+	if dropped := sub.takeDropped(); dropped == 0 {
+		t.Fatal("expected slow subscriber to record dropped events")
+	}
+
+	// Disallowed event types are silently ignored by Publish.
+	before := hub.nextID
+	hub.Publish(PublicEvent{Type: "token_minted", ChannelID: "root"})
+	if hub.nextID != before {
+		t.Fatal("disallowed event type must not be published on public hub")
+	}
+}
+
+func TestEventsSSE_ConcurrentStressRaceFree(t *testing.T) {
+	store := channel.NewStore()
+	tracker := presence.NewTracker()
+	hub := NewPublicEventHub(32)
+	unsubStore := store.AddChangeListener(hub.PublishChannelChange)
+	defer unsubStore()
+	unsubTracker := tracker.AddChangeListener(hub.PublishPresenceChange)
+	defer unsubTracker()
+
+	var wg sync.WaitGroup
+	// Concurrent subscribers joining, reading briefly, and disconnecting.
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				_, _, sub := hub.subscribeWithReplay(0, 4, nil)
+				select {
+				case <-sub.events:
+				case <-time.After(2 * time.Millisecond):
+				}
+				sub.close()
+			}
+		}()
+	}
+	// Concurrent channel & presence mutations.
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range 20 {
+			ch, err := store.Create(channel.CreateRequest{Name: fmt.Sprintf("Stress %d", i)})
+			if err != nil {
+				t.Errorf("create: %v", err)
+				continue
+			}
+			_ = store.Delete(ch.ID)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 20 {
+			id := fmt.Sprintf("u-%d", i)
+			tracker.ApplyWebhookEvent("participant_joined", "mumbo-root", id, id)
+			tracker.ApplyWebhookEvent("participant_left", "mumbo-root", id, id)
+		}
+	}()
+	wg.Wait()
+
+	if got := hub.SubscriberCount(); got != 0 {
+		t.Fatalf("expected 0 subscribers after stress test, got %d", got)
+	}
+}

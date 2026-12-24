@@ -126,12 +126,91 @@ type UpdateRequest struct {
 	AllowVideo       *bool   `json:"allow_video,omitempty"`
 }
 
+// EventType identifies a committed mutation emitted by Store.
+type EventType string
+
+const (
+	// EventCreated is emitted after a new channel is added.
+	EventCreated EventType = "channel_created"
+	// EventUpdated is emitted after an existing channel changes.
+	EventUpdated EventType = "channel_updated"
+	// EventDeleted is emitted after a channel is removed.
+	EventDeleted EventType = "channel_deleted"
+)
+
+// ChangeEvent describes a committed mutation to the channel store.
+// Channel is populated for created/updated events and when available for deleted events.
+type ChangeEvent struct {
+	Type      EventType
+	ChannelID string
+	Channel   *Channel
+}
+
+type changeListener struct {
+	id uint64
+	fn func(ChangeEvent)
+}
+
 // Store is a thread-safe hierarchical channel tree with optional persistence.
 type Store struct {
-	mu          sync.RWMutex
-	channels    map[string]Channel
-	now         func() time.Time
-	persistence Persistence
+	mu             sync.RWMutex
+	channels       map[string]Channel
+	now            func() time.Time
+	persistence    Persistence
+	nextListenerID uint64
+	listeners      []changeListener
+}
+
+// AddChangeListener registers a callback invoked after Store mutations commit.
+// Callbacks run with Store's internal lock released and must not block callers.
+// The returned function unregisters the listener.
+func (s *Store) AddChangeListener(fn func(ChangeEvent)) func() {
+	if s == nil || fn == nil {
+		return func() {}
+	}
+	s.mu.Lock()
+	s.nextListenerID++
+	id := s.nextListenerID
+	s.listeners = append(s.listeners, changeListener{id: id, fn: fn})
+	s.mu.Unlock()
+
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for i, l := range s.listeners {
+			if l.id == id {
+				s.listeners = append(s.listeners[:i], s.listeners[i+1:]...)
+				return
+			}
+		}
+	}
+}
+
+func (s *Store) snapshotListenersLocked() []func(ChangeEvent) {
+	if len(s.listeners) == 0 {
+		return nil
+	}
+	fns := make([]func(ChangeEvent), len(s.listeners))
+	for i, l := range s.listeners {
+		fns[i] = l.fn
+	}
+	return fns
+}
+
+func emitChangeEvents(fns []func(ChangeEvent), evs ...ChangeEvent) {
+	if len(fns) == 0 || len(evs) == 0 {
+		return
+	}
+	for _, ev := range evs {
+		for _, fn := range fns {
+			copied := ev
+			if ev.Channel != nil {
+				c := cloneChannel(*ev.Channel)
+				copied.Channel = &c
+			}
+			fn(copied)
+		}
+	}
 }
 
 // NewStore creates a new in-memory Store initialized with the protected root channel.
@@ -316,19 +395,20 @@ func (s *Store) Create(req CreateRequest) (Channel, error) {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if _, ok := s.channels[parentID]; !ok {
+		s.mu.Unlock()
 		return Channel{}, ErrParentNotFound
 	}
 	for _, existing := range s.channels {
 		if existing.ParentID != nil && *existing.ParentID == parentID && strings.EqualFold(existing.Name, name) {
+			s.mu.Unlock()
 			return Channel{}, ErrDuplicateName
 		}
 	}
 
 	id, err := newChannelID(name, s.channels)
 	if err != nil {
+		s.mu.Unlock()
 		return Channel{}, err
 	}
 
@@ -352,10 +432,20 @@ func (s *Store) Create(req CreateRequest) (Channel, error) {
 	if s.persistence != nil {
 		if err := s.persistence.Save(s.listLocked()); err != nil {
 			delete(s.channels, id)
+			s.mu.Unlock()
 			return Channel{}, fmt.Errorf("persist channel creation: %w", err)
 		}
 	}
-	return cloneChannel(ch), nil
+	created := cloneChannel(ch)
+	listeners := s.snapshotListenersLocked()
+	s.mu.Unlock()
+
+	emitChangeEvents(listeners, ChangeEvent{
+		Type:      EventCreated,
+		ChannelID: created.ID,
+		Channel:   &created,
+	})
+	return cloneChannel(created), nil
 }
 
 // Update atomically applies a partial update to an existing channel.
@@ -367,142 +457,164 @@ func (s *Store) Update(id string, req UpdateRequest) (Channel, error) {
 		return Channel{}, ErrNotFound
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	var (
+		listeners []func(ChangeEvent)
+		updated   Channel
+		emitted   bool
+	)
+	err := func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 
-	prev, ok := s.channels[id]
-	if !ok {
-		return Channel{}, ErrNotFound
-	}
+		prev, ok := s.channels[id]
+		if !ok {
+			return ErrNotFound
+		}
 
-	next := cloneChannel(prev)
-	changed := false
+		next := cloneChannel(prev)
+		changed := false
 
-	if req.Name != nil {
-		name := strings.TrimSpace(*req.Name)
-		if name == "" {
-			return Channel{}, fmt.Errorf("%w: name is required", ErrInvalidInput)
-		}
-		if utf8.RuneCountInString(name) > MaxNameLength {
-			return Channel{}, fmt.Errorf("%w: name exceeds %d characters", ErrInvalidInput, MaxNameLength)
-		}
-		if id == RootChannelID && name != prev.Name {
-			return Channel{}, fmt.Errorf("%w: root channel cannot be renamed", ErrRootProtected)
-		}
-		if name != prev.Name {
-			next.Name = name
-			changed = true
-		}
-	}
-
-	if req.Description != nil {
-		description := strings.TrimSpace(*req.Description)
-		if utf8.RuneCountInString(description) > MaxDescriptionLength {
-			return Channel{}, fmt.Errorf("%w: description exceeds %d characters", ErrInvalidInput, MaxDescriptionLength)
-		}
-		if description != prev.Description {
-			next.Description = description
-			changed = true
-		}
-	}
-
-	if req.Position != nil {
-		if *req.Position < 0 {
-			return Channel{}, fmt.Errorf("%w: position must be non-negative", ErrInvalidInput)
-		}
-		if *req.Position != prev.Position {
-			next.Position = *req.Position
-			changed = true
-		}
-	}
-
-	if req.MaxUsers != nil {
-		if *req.MaxUsers < 0 {
-			return Channel{}, fmt.Errorf("%w: max_users must be non-negative", ErrInvalidInput)
-		}
-		if *req.MaxUsers != prev.MaxUsers {
-			next.MaxUsers = *req.MaxUsers
-			changed = true
-		}
-	}
-
-	if req.AudioProfile != nil {
-		raw := strings.TrimSpace(*req.AudioProfile)
-		if raw == "" {
-			return Channel{}, fmt.Errorf("%w: audio_profile must not be empty", ErrInvalidInput)
-		}
-		profile, err := NormalizeAudioProfile(raw)
-		if err != nil {
-			return Channel{}, err
-		}
-		if profile != EffectiveAudioProfile(prev.AudioProfile) {
-			next.AudioProfile = profile
-			changed = true
-		}
-	}
-
-	if req.E2EEEnabled != nil && *req.E2EEEnabled != prev.E2EEEnabled {
-		next.E2EEEnabled = *req.E2EEEnabled
-		changed = true
-	}
-
-	if req.AllowScreenShare != nil && *req.AllowScreenShare != prev.AllowScreenShare {
-		next.AllowScreenShare = *req.AllowScreenShare
-		changed = true
-	}
-
-	if req.AllowVideo != nil && *req.AllowVideo != prev.AllowVideo {
-		next.AllowVideo = *req.AllowVideo
-		changed = true
-	}
-
-	if req.ParentID != nil {
-		if id == RootChannelID {
-			return Channel{}, fmt.Errorf("%w: root channel parent cannot be changed", ErrRootProtected)
-		}
-		targetParent := strings.TrimSpace(*req.ParentID)
-		if targetParent == "" {
-			return Channel{}, fmt.Errorf("%w: parent_id must not be empty", ErrInvalidInput)
-		}
-		if targetParent == id {
-			return Channel{}, ErrCycleDetected
-		}
-		if _, exists := s.channels[targetParent]; !exists {
-			return Channel{}, ErrParentNotFound
-		}
-		if s.wouldCreateCycleLocked(id, targetParent) {
-			return Channel{}, ErrCycleDetected
-		}
-		if prev.ParentID == nil || *prev.ParentID != targetParent {
-			parentCopy := targetParent
-			next.ParentID = &parentCopy
-			changed = true
-		}
-	}
-
-	if !changed {
-		return cloneChannel(prev), nil
-	}
-
-	if next.ParentID != nil {
-		for _, existing := range s.channels {
-			if existing.ID == id {
-				continue
+		if req.Name != nil {
+			name := strings.TrimSpace(*req.Name)
+			if name == "" {
+				return fmt.Errorf("%w: name is required", ErrInvalidInput)
 			}
-			if existing.ParentID != nil && *existing.ParentID == *next.ParentID && strings.EqualFold(existing.Name, next.Name) {
-				return Channel{}, ErrDuplicateName
+			if utf8.RuneCountInString(name) > MaxNameLength {
+				return fmt.Errorf("%w: name exceeds %d characters", ErrInvalidInput, MaxNameLength)
+			}
+			if id == RootChannelID && name != prev.Name {
+				return fmt.Errorf("%w: root channel cannot be renamed", ErrRootProtected)
+			}
+			if name != prev.Name {
+				next.Name = name
+				changed = true
 			}
 		}
-	}
 
-	s.channels[id] = next
-	if s.persistence != nil {
-		if err := s.persistence.Save(s.listLocked()); err != nil {
-			s.channels[id] = prev
-			return Channel{}, fmt.Errorf("persist channel update: %w", err)
+		if req.Description != nil {
+			description := strings.TrimSpace(*req.Description)
+			if utf8.RuneCountInString(description) > MaxDescriptionLength {
+				return fmt.Errorf("%w: description exceeds %d characters", ErrInvalidInput, MaxDescriptionLength)
+			}
+			if description != prev.Description {
+				next.Description = description
+				changed = true
+			}
 		}
+
+		if req.Position != nil {
+			if *req.Position < 0 {
+				return fmt.Errorf("%w: position must be non-negative", ErrInvalidInput)
+			}
+			if *req.Position != prev.Position {
+				next.Position = *req.Position
+				changed = true
+			}
+		}
+
+		if req.MaxUsers != nil {
+			if *req.MaxUsers < 0 {
+				return fmt.Errorf("%w: max_users must be non-negative", ErrInvalidInput)
+			}
+			if *req.MaxUsers != prev.MaxUsers {
+				next.MaxUsers = *req.MaxUsers
+				changed = true
+			}
+		}
+
+		if req.AudioProfile != nil {
+			raw := strings.TrimSpace(*req.AudioProfile)
+			if raw == "" {
+				return fmt.Errorf("%w: audio_profile must not be empty", ErrInvalidInput)
+			}
+			profile, err := NormalizeAudioProfile(raw)
+			if err != nil {
+				return err
+			}
+			if profile != EffectiveAudioProfile(prev.AudioProfile) {
+				next.AudioProfile = profile
+				changed = true
+			}
+		}
+
+		if req.E2EEEnabled != nil && *req.E2EEEnabled != prev.E2EEEnabled {
+			next.E2EEEnabled = *req.E2EEEnabled
+			changed = true
+		}
+
+		if req.AllowScreenShare != nil && *req.AllowScreenShare != prev.AllowScreenShare {
+			next.AllowScreenShare = *req.AllowScreenShare
+			changed = true
+		}
+
+		if req.AllowVideo != nil && *req.AllowVideo != prev.AllowVideo {
+			next.AllowVideo = *req.AllowVideo
+			changed = true
+		}
+
+		if req.ParentID != nil {
+			if id == RootChannelID {
+				return fmt.Errorf("%w: root channel parent cannot be changed", ErrRootProtected)
+			}
+			targetParent := strings.TrimSpace(*req.ParentID)
+			if targetParent == "" {
+				return fmt.Errorf("%w: parent_id must not be empty", ErrInvalidInput)
+			}
+			if targetParent == id {
+				return ErrCycleDetected
+			}
+			if _, exists := s.channels[targetParent]; !exists {
+				return ErrParentNotFound
+			}
+			if s.wouldCreateCycleLocked(id, targetParent) {
+				return ErrCycleDetected
+			}
+			if prev.ParentID == nil || *prev.ParentID != targetParent {
+				parentCopy := targetParent
+				next.ParentID = &parentCopy
+				changed = true
+			}
+		}
+
+		if !changed {
+			updated = cloneChannel(prev)
+			return nil
+		}
+
+		if next.ParentID != nil {
+			for _, existing := range s.channels {
+				if existing.ID == id {
+					continue
+				}
+				if existing.ParentID != nil && *existing.ParentID == *next.ParentID && strings.EqualFold(existing.Name, next.Name) {
+					return ErrDuplicateName
+				}
+			}
+		}
+
+		s.channels[id] = next
+		if s.persistence != nil {
+			if err := s.persistence.Save(s.listLocked()); err != nil {
+				s.channels[id] = prev
+				return fmt.Errorf("persist channel update: %w", err)
+			}
+		}
+		updated = cloneChannel(next)
+		listeners = s.snapshotListenersLocked()
+		emitted = true
+		return nil
+	}()
+	if err != nil {
+		return Channel{}, err
 	}
-	return cloneChannel(next), nil
+	if emitted {
+		emitChangeEvents(listeners, ChangeEvent{
+			Type:      EventUpdated,
+			ChannelID: updated.ID,
+			Channel:   &updated,
+		})
+	}
+	return cloneChannel(updated), nil
 }
 
 func (s *Store) wouldCreateCycleLocked(channelID, newParentID string) bool {
@@ -537,14 +649,14 @@ func (s *Store) Delete(id string) error {
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	prev, ok := s.channels[id]
 	if !ok {
+		s.mu.Unlock()
 		return ErrNotFound
 	}
 	for _, ch := range s.channels {
 		if ch.ParentID != nil && *ch.ParentID == id {
+			s.mu.Unlock()
 			return ErrHasChildren
 		}
 	}
@@ -552,16 +664,25 @@ func (s *Store) Delete(id string) error {
 	if s.persistence != nil {
 		if err := s.persistence.Save(s.listLocked()); err != nil {
 			s.channels[id] = prev
+			s.mu.Unlock()
 			return fmt.Errorf("persist channel deletion: %w", err)
 		}
 	}
+	deleted := cloneChannel(prev)
+	listeners := s.snapshotListenersLocked()
+	s.mu.Unlock()
+
+	emitChangeEvents(listeners, ChangeEvent{
+		Type:      EventDeleted,
+		ChannelID: deleted.ID,
+		Channel:   &deleted,
+	})
 	return nil
 }
 
 // Reset removes all non-root channels and restores the default root channel.
 func (s *Store) Reset() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	prev := s.channels
 	s.channels = map[string]Channel{
 		RootChannelID: defaultRootChannel(s.now()),
@@ -569,9 +690,31 @@ func (s *Store) Reset() error {
 	if s.persistence != nil {
 		if err := s.persistence.Save(s.listLocked()); err != nil {
 			s.channels = prev
+			s.mu.Unlock()
 			return fmt.Errorf("persist channel reset: %w", err)
 		}
 	}
+	listeners := s.snapshotListenersLocked()
+	var removed []ChangeEvent
+	if len(listeners) > 0 {
+		for id, ch := range prev {
+			if id == RootChannelID {
+				continue
+			}
+			c := cloneChannel(ch)
+			removed = append(removed, ChangeEvent{
+				Type:      EventDeleted,
+				ChannelID: c.ID,
+				Channel:   &c,
+			})
+		}
+		sort.Slice(removed, func(i, j int) bool {
+			return removed[i].ChannelID < removed[j].ChannelID
+		})
+	}
+	s.mu.Unlock()
+
+	emitChangeEvents(listeners, removed...)
 	return nil
 }
 

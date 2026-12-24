@@ -30,6 +30,7 @@ var allowedRouteTemplates = map[string]struct{}{
 	"/api/v1/channels/{id}":       {},
 	"/api/v1/channels/{id}/token": {},
 	"/api/v1/presence":            {},
+	"/api/v1/events":              {},
 	"/api/v1/webhooks/livekit":    {},
 	"/api/v1/admin/auth/login":    {},
 	"/api/v1/admin/auth/logout":   {},

@@ -126,7 +126,7 @@ public sealed class MockVoiceTransport : IVoiceTransport
     public Task SetTransmittingAsync(bool transmitting, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        IsTransmitting = transmitting && !IsMuted;
+        IsTransmitting = transmitting && !IsMuted && !IsDeafened;
         UpdateLocalParticipant();
         RaiseStateChanged();
         return Task.CompletedTask;

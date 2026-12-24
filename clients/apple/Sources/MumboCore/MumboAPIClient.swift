@@ -51,6 +51,90 @@ public struct MumboAPIClient: Sendable {
         return response.participants
     }
 
+    /// Subscribes to the real-time Server-Sent Events stream at `GET /api/v1/events`.
+    /// Yields `MumboServerEvent` frames for channel mutations, presence updates, and `lag`.
+    public func streamEvents(
+        lastEventID: String? = nil
+    ) -> AsyncThrowingStream<MumboServerEvent, Error> {
+        let session = self.session
+        let decoder = self.decoder
+        let baseURL = self.baseURL
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    let trimmedBase = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    guard let url = URL(string: "\(trimmedBase)/api/v1/events") else {
+                        throw MumboAPIError.invalidURL("\(trimmedBase)/api/v1/events")
+                    }
+                    var request = URLRequest(url: url)
+                    request.httpMethod = "GET"
+                    request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                    request.timeoutInterval = .infinity
+                    if let lastEventID, !lastEventID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        request.setValue(lastEventID.trimmingCharacters(in: .whitespacesAndNewlines), forHTTPHeaderField: "Last-Event-ID")
+                    }
+
+                    let (bytes, response) = try await session.bytes(for: request)
+                    guard let http = response as? HTTPURLResponse else {
+                        throw MumboAPIError.invalidResponse
+                    }
+                    guard (200..<300).contains(http.statusCode) else {
+                        var errorData = Data()
+                        for try await byte in bytes {
+                            errorData.append(byte)
+                        }
+                        if let envelope = try? decoder.decode(MumboAPIErrorEnvelope.self, from: errorData) {
+                            throw MumboAPIError.httpError(
+                                statusCode: http.statusCode,
+                                code: envelope.error.code,
+                                message: envelope.error.message
+                            )
+                        }
+                        let fallback = String(data: errorData, encoding: .utf8) ?? "Unexpected HTTP error"
+                        throw MumboAPIError.httpError(
+                            statusCode: http.statusCode,
+                            code: "http_error",
+                            message: fallback
+                        )
+                    }
+
+                    var parser = MumboSSEEventParser(decoder: decoder)
+                    var lineBuffer = Data()
+
+                    for try await byte in bytes {
+                        if Task.isCancelled { break }
+                        if byte == 0x0A { // '\n'
+                            let line = String(data: lineBuffer, encoding: .utf8) ?? ""
+                            lineBuffer.removeAll(keepingCapacity: true)
+                            if let event = parser.feedLine(line) {
+                                continuation.yield(event)
+                            }
+                        } else if byte != 0x0D { // ignore '\r'
+                            lineBuffer.append(byte)
+                        }
+                    }
+
+                    if !lineBuffer.isEmpty, let line = String(data: lineBuffer, encoding: .utf8) {
+                        if let event = parser.feedLine(line) {
+                            continuation.yield(event)
+                        }
+                    }
+                    if let trailing = parser.finishFrame() {
+                        continuation.yield(trailing)
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
     public func createChannel(_ request: CreateChannelRequest) async throws -> MumboChannel {
         try await send(method: "POST", path: "api/v1/channels", body: request)
     }
