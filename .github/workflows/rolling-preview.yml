@@ -147,7 +147,9 @@ jobs:
             done
             for bundle in "${BIN_DIR}"/*.bundle; do
               if [[ -d "${bundle}" ]]; then
-                ditto "${bundle}" "${APP}/Contents/Resources/$(basename "${bundle}")"
+                bundle_name="$(basename "${bundle}")"
+                ditto "${bundle}" "${APP}/Contents/Resources/${bundle_name}"
+                chmod -R u+w "${APP}/Contents/Resources/${bundle_name}"
               fi
             done
             shopt -u nullglob
@@ -201,6 +203,36 @@ jobs:
             test -d "${APP}/Contents/Resources/LiveKit_LiveKit.bundle"
             otool -l "${APP}/Contents/MacOS/MumboApp" | awk '/cmd LC_RPATH/{f=1; next} f && $1=="path"{print $2; f=0}' | grep -Fxq '@executable_path/../Frameworks'
             codesign --verify --deep --strict --verbose=2 "${APP}"
+
+            smoke_log="$(mktemp)"
+            smoke_rc=0
+            "${APP}/Contents/MacOS/MumboApp" >"${smoke_log}" 2>&1 &
+            smoke_pid=$!
+            sleep 3
+            if ! kill -0 "${smoke_pid}" 2>/dev/null; then
+              wait "${smoke_pid}" || smoke_rc=$?
+              echo "::error::MumboApp exited prematurely during launch smoke check (exit ${smoke_rc})"
+              cat "${smoke_log}"
+              rm -f "${smoke_log}"
+              exit 1
+            fi
+            kill -TERM "${smoke_pid}" 2>/dev/null || true
+            for _ in 1 2 3 4 5; do
+              if ! kill -0 "${smoke_pid}" 2>/dev/null; then
+                break
+              fi
+              sleep 1
+            done
+            kill -KILL "${smoke_pid}" 2>/dev/null || true
+            wait "${smoke_pid}" 2>/dev/null || true
+            if grep -Eqi 'dyld|SIGTRAP|Fatal error|could not load resource bundle' "${smoke_log}"; then
+              echo "::error::MumboApp launch smoke check emitted fatal startup error"
+              cat "${smoke_log}"
+              rm -f "${smoke_log}"
+              exit 1
+            fi
+            cat "${smoke_log}"
+            rm -f "${smoke_log}"
 
             ditto -c -k --sequesterRsrc --keepParent "${APP}" "dist/mumbo-macos-arm64.zip"
             rm -rf "${APP}"
