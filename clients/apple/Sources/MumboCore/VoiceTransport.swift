@@ -22,6 +22,7 @@ public protocol VoiceTransport: AnyObject {
     var selectedInputDeviceID: String? { get }
     var selectedOutputDeviceID: String? { get }
     var rackMeterSnapshot: MumboAudioRackMeterSnapshot { get }
+    var currentMediaQoS: MediaQoSSnapshot? { get }
     var onStateChange: (() -> Void)? { get set }
     var onChatMessageReceived: ((MumboChatMessage) -> Void)? { get set }
 
@@ -35,6 +36,13 @@ public protocol VoiceTransport: AnyObject {
     func setParticipantLocalMuted(id: String, muted: Bool) async
     func sendChatMessage(_ text: String) async throws
     func fetchConnectionStats() async -> MumboConnectionStats?
+    func fetchMediaQoS() async -> MediaQoSSnapshot?
+}
+
+public extension VoiceTransport {
+    func fetchMediaQoS() async -> MediaQoSSnapshot? {
+        currentMediaQoS
+    }
 }
 
 /// In-memory `VoiceTransport` implementation for offline tests and previews.
@@ -69,6 +77,23 @@ public final class MockVoiceTransport: VoiceTransport {
     public private(set) var selectedOutputDeviceID: String? = "default-out"
     public var rackMeterSnapshot: MumboAudioRackMeterSnapshot = .empty
     public var mockConnectionStats: MumboConnectionStats?
+    public var mockMediaQoS: MediaQoSSnapshot?
+    public var currentMediaQoS: MediaQoSSnapshot? {
+        guard case .connected = connectionState else { return nil }
+        if let mockMediaQoS {
+            return mockMediaQoS
+        }
+        return MediaQoSSnapshot(
+            connectionQuality: .excellent,
+            rttMs: 12.0,
+            jitterMs: 1.5,
+            packetLossRatio: 0.0,
+            bitrateKbps: 64.0,
+            audioCodec: "audio/opus",
+            transportType: .udp,
+            iceState: .connected
+        )
+    }
     public var onStateChange: (() -> Void)?
     public var onChatMessageReceived: ((MumboChatMessage) -> Void)?
 

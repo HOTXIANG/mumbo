@@ -1263,8 +1263,9 @@ paths:
       summary: Atomically update channel metadata or parent
       description: |
         Requires `moderator` role or higher. Performs an atomic partial update on
-        `name`, `description`, `position`, `max_users`, and/or `parent_id`. Rejects
-        parent-child cycles and root channel rename/parent changes with `400`.
+        `name`, `description`, `position`, `max_users`, `parent_id`,
+        `allow_screen_share`, and/or `allow_video`. Rejects parent-child cycles
+        and root channel rename/parent changes with `400`.
       security:
         - adminSessionCookie: []
         - adminBearerAuth: []
@@ -2498,6 +2499,14 @@ components:
           type: integer
           minimum: 0
           description: Maximum participants allowed (0 means unlimited)
+        allow_screen_share:
+          type: boolean
+          default: false
+          description: Whether participants may publish `screen_share` and `screen_share_audio` tracks (default audio-only `false`)
+        allow_video:
+          type: boolean
+          default: false
+          description: Whether participants may publish `camera` video tracks (default audio-only `false`)
         room_name:
           type: string
           description: Deterministic LiveKit room name mapped from this channel
@@ -2542,6 +2551,14 @@ components:
         max_users:
           type: integer
           minimum: 0
+        allow_screen_share:
+          type: boolean
+          default: false
+          description: Optional flag enabling `screen_share` and `screen_share_audio` publishing (defaults to `false`)
+        allow_video:
+          type: boolean
+          default: false
+          description: Optional flag enabling `camera` publishing (defaults to `false`)
         e2ee_enabled:
           type: boolean
           default: false
@@ -2577,7 +2594,11 @@ components:
             over 128 bytes, or cumulative key+value sizes over 2048 UTF-8 bytes are
             rejected with `400 invalid_attributes`. Privileged `VideoGrant` fields
             (`agent`, `recorder`, `hidden`, `can_subscribe_metrics`,
-            `can_publish_sources`) are forbidden on this public endpoint.
+            `can_publish_sources`) are forbidden on this public endpoint. The
+            server always narrows `VideoGrant.canPublishSources` according to the
+            target channel's flags: `microphone` by default, plus `screen_share`
+            and `screen_share_audio` when `allow_screen_share` is `true`, and
+            `camera` when `allow_video` is `true`.
 
     JoinTokenResponse:
       type: object
@@ -3290,6 +3311,12 @@ components:
         max_users:
           type: integer
           minimum: 0
+        allow_screen_share:
+          type: boolean
+          description: Optional toggle enabling `screen_share` and `screen_share_audio` publishing
+        allow_video:
+          type: boolean
+          description: Optional toggle enabling `camera` publishing
 
     AdminRoomSummary:
       type: object
@@ -3957,3 +3984,120 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/AdminIngressSnapshot"
+
+    MediaConnectionQuality:
+      type: string
+      enum: [unknown, excellent, good, poor, lost]
+      description: Aggregated client media connection quality enum.
+
+    MediaTransportType:
+      type: string
+      enum: [unknown, udp, tcp, turn, webtransport]
+      description: |
+        Coarse media transport type without exposing raw candidate IPs, ports,
+        TURN server URLs, or credentials.
+
+    MediaICEState:
+      type: string
+      enum: [unknown, new, checking, connected, completed, disconnected, failed, closed]
+      description: W3C ICE transport state (or `unknown` when unavailable).
+
+    MediaQoSSnapshot:
+      type: object
+      additionalProperties: false
+      required: [connection_quality, transport_type, ice_state, updated_at]
+      description: |
+        Standardized cross-platform client media QoS snapshot. Contains only
+        aggregated network metrics and transport/ICE state enums; MUST NOT
+        expose raw candidate IPs, TURN credentials, or room JWTs.
+      properties:
+        connection_quality:
+          $ref: "#/components/schemas/MediaConnectionQuality"
+        rtt_ms:
+          type: ["number", "null"]
+          minimum: 0
+          description: Round-trip time in milliseconds, or null when unavailable.
+        jitter_ms:
+          type: ["number", "null"]
+          minimum: 0
+          description: Audio receive jitter in milliseconds, or null when unavailable.
+        packet_loss_ratio:
+          type: ["number", "null"]
+          minimum: 0
+          maximum: 1
+          description: Packet loss ratio in [0.0, 1.0], or null when unavailable.
+        bitrate_kbps:
+          type: ["number", "null"]
+          minimum: 0
+          description: Combined audio media bitrate in kbps, or null when unavailable.
+        audio_codec:
+          type: ["string", "null"]
+          maxLength: 64
+          description: Active audio codec MIME type (e.g. `audio/opus`), or null when unavailable.
+        transport_type:
+          $ref: "#/components/schemas/MediaTransportType"
+        ice_state:
+          $ref: "#/components/schemas/MediaICEState"
+        updated_at:
+          type: string
+          format: date-time
+          description: RFC3339 timestamp when this snapshot was sampled.
+
+    VoiceConnectionState:
+      type: object
+      description: |
+        Client voice transport connection state aligned across Apple
+        `MumboSessionController`, Rust `VoiceConnectionState`, and Web
+        `WebConnectionState`.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [status]
+          properties:
+            status:
+              type: string
+              const: disconnected
+        - type: object
+          additionalProperties: false
+          required: [status, room_name]
+          properties:
+            status:
+              type: string
+              const: connecting
+            room_name:
+              type: string
+        - type: object
+          additionalProperties: false
+          required: [status, room_name]
+          properties:
+            status:
+              type: string
+              const: connected
+            room_name:
+              type: string
+        - type: object
+          additionalProperties: false
+          required: [status, message]
+          properties:
+            status:
+              type: string
+              const: failed
+            message:
+              type: string
+
+    MediaQoSResponse:
+      type: object
+      additionalProperties: false
+      required: [available, connection_state, qos]
+      description: |
+        Client MCP debug bridge envelope returned by `get_media_qos` and
+        `mumbo-client://media-qos`.
+      properties:
+        available:
+          type: boolean
+        connection_state:
+          $ref: "#/components/schemas/VoiceConnectionState"
+        qos:
+          oneOf:
+            - $ref: "#/components/schemas/MediaQoSSnapshot"
+            - type: "null"

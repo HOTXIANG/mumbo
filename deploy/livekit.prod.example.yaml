@@ -57,3 +57,14 @@ room:
   enabled_codecs:
     - mime: audio/opus
     - mime: audio/red
+    # Optional video / screen-share codecs (uncomment only when enabling
+    # allow_screen_share or allow_video channels; keep disabled for audio-only).
+    # Clients should publish with Simulcast/SVC + Dynacast enabled so idle
+    # tracks consume zero uplink bandwidth.
+    # - mime: video/vp8
+    # - mime: video/vp9
+    # - mime: video/h264
+    # - mime: video/av1
+    # Optional FlexFEC-03 weak-network repair for video / screen-share tracks
+    # (LiveKit v1.14.1+ supports uplink repair + per-track adaptive downlink FEC):
+    # - mime: video/flexfec-03

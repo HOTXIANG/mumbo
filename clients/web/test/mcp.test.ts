@@ -20,7 +20,19 @@ test("MumboWebClientMCPBridge implements canonical tools, resources, and prompts
   assert.equal(bridge.handleRequest({ jsonrpc: "2.0", method: "notifications/initialized" }), null);
 
   const tools = bridge.handleRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-  assert.equal(((tools?.result as { tools: unknown[] }).tools).length, 10);
+  assert.equal(((tools?.result as { tools: unknown[] }).tools).length, 11);
+
+  const qosEmpty = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 20,
+    method: "tools/call",
+    params: { name: "get_media_qos", arguments: {} },
+  });
+  const qosEmptyContent = (
+    qosEmpty?.result as { structuredContent: { available: boolean; qos: unknown } }
+  ).structuredContent;
+  assert.equal(qosEmptyContent.available, false);
+  assert.equal(qosEmptyContent.qos, null);
 
   // Sync channels, select, connect (token redacted in events), deafen=>mute.
   const sync = bridge.handleRequest({
@@ -115,16 +127,67 @@ test("MumboWebClientMCPBridge implements canonical tools, resources, and prompts
   });
   assert.ok(!JSON.stringify(ev).includes("secret-web-jwt"));
 
+  // Media QoS snapshot roundtrip, privacy check, and disconnect cleanup.
+  bridge.setMediaQoS({
+    connection_quality: "good",
+    rtt_ms: 21.5,
+    jitter_ms: 1.8,
+    packet_loss_ratio: 0.005,
+    bitrate_kbps: 48.0,
+    audio_codec: "audio/opus",
+    transport_type: "webtransport",
+    ice_state: "connected",
+    updated_at: "2026-12-24T16:00:00Z",
+  });
+  const qosLive = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 21,
+    method: "tools/call",
+    params: { name: "get_media_qos", arguments: {} },
+  });
+  const qosLiveText = JSON.stringify(qosLive);
+  assert.ok(!qosLiveText.includes("secret-web-jwt"));
+  assert.ok(!qosLiveText.includes("127.0.0.1"));
+  const qosLiveContent = (
+    qosLive?.result as {
+      structuredContent: {
+        available: boolean;
+        qos: { transport_type: string; ice_state: string; connection_quality: string };
+      };
+    }
+  ).structuredContent;
+  assert.equal(qosLiveContent.available, true);
+  assert.equal(qosLiveContent.qos.transport_type, "webtransport");
+  assert.equal(qosLiveContent.qos.ice_state, "connected");
+  assert.equal(qosLiveContent.qos.connection_quality, "good");
+
   // Resources & prompts.
   for (const uri of [
     "mumbo-client://state",
     "mumbo-client://channels",
     "mumbo-client://participants",
     "mumbo-client://events",
+    "mumbo-client://media-qos",
   ]) {
     const rr = bridge.handleRequest({ jsonrpc: "2.0", id: 11, method: "resources/read", params: { uri } });
     assert.equal(rr?.error, undefined);
   }
+  bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 22,
+    method: "tools/call",
+    params: { name: "client_disconnect", arguments: {} },
+  });
+  const qosAfterDisconnect = bridge.handleRequest({
+    jsonrpc: "2.0",
+    id: 23,
+    method: "tools/call",
+    params: { name: "get_media_qos", arguments: {} },
+  });
+  assert.equal(
+    (qosAfterDisconnect?.result as { structuredContent: { available: boolean } }).structuredContent.available,
+    false,
+  );
   for (const name of ["diagnose_client_session", "verify_channel_tree_ui"]) {
     const pr = bridge.handleRequest({ jsonrpc: "2.0", id: 12, method: "prompts/get", params: { name } });
     assert.equal(pr?.error, undefined);
