@@ -2346,6 +2346,15 @@ pub fn compute_local_audio_level(
         .unwrap_or(0.0)
 }
 
+/// ICE transport policy mirrored with Apple `MumboIceTransportPolicy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IceTransportPolicy {
+    #[default]
+    All,
+    Relay,
+}
+
 /// Media and policy options applied when joining or updating a voice session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceMediaOptions {
@@ -2364,6 +2373,21 @@ pub struct VoiceMediaOptions {
     pub audio_preset: Option<AudioProfilePreset>,
     pub allow_screen_share: bool,
     pub allow_video: bool,
+    #[serde(default = "default_true")]
+    pub auto_reconnect: bool,
+    #[serde(default)]
+    pub force_relay: bool,
+}
+
+impl VoiceMediaOptions {
+    /// Returns the effective ICE transport policy derived from `force_relay`.
+    pub fn ice_transport_policy(&self) -> IceTransportPolicy {
+        if self.force_relay {
+            IceTransportPolicy::Relay
+        } else {
+            IceTransportPolicy::All
+        }
+    }
 }
 
 impl Default for VoiceMediaOptions {
@@ -2381,6 +2405,8 @@ impl Default for VoiceMediaOptions {
             audio_preset: None,
             allow_screen_share: false,
             allow_video: false,
+            auto_reconnect: true,
+            force_relay: false,
         }
     }
 }
@@ -2652,6 +2678,16 @@ pub trait VoiceTransport: Send + Sync {
     /// Returns the active media options.
     fn media_options(&self) -> VoiceMediaOptions;
 
+    /// Updates connection policy options (`auto_reconnect` and diagnostic `force_relay`).
+    /// Implementations apply these on the next `connect(...)` call.
+    fn set_connection_options(
+        &mut self,
+        _auto_reconnect: bool,
+        _force_relay: bool,
+    ) -> Result<(), VoiceError> {
+        Ok(())
+    }
+
     /// Returns the current participant roster known to the transport.
     fn participants(&self) -> Vec<ParticipantState>;
 
@@ -2895,6 +2931,16 @@ impl VoiceTransport for MockVoiceTransport {
 
     fn media_options(&self) -> VoiceMediaOptions {
         self.options.clone()
+    }
+
+    fn set_connection_options(
+        &mut self,
+        auto_reconnect: bool,
+        force_relay: bool,
+    ) -> Result<(), VoiceError> {
+        self.options.auto_reconnect = auto_reconnect;
+        self.options.force_relay = force_relay;
+        Ok(())
     }
 
     fn participants(&self) -> Vec<ParticipantState> {
@@ -4147,5 +4193,39 @@ mod tests {
         zeroize_bytes(&mut e2_k0_32);
         zeroize_bytes(&mut e3_k1_32);
         zeroize_bytes(&mut e1_k0_16);
+    }
+
+    #[test]
+    fn voice_media_options_defaults_serde_compat_and_force_relay_policy() {
+        let defaults = VoiceMediaOptions::default();
+        assert!(defaults.auto_reconnect);
+        assert!(!defaults.force_relay);
+        assert_eq!(defaults.ice_transport_policy(), IceTransportPolicy::All);
+
+        // Legacy JSON omitting `auto_reconnect` and `force_relay` must deserialize with safe defaults.
+        let legacy_json = r#"{
+            "muted": false,
+            "deafened": false,
+            "echo_cancellation": true,
+            "noise_suppression": true,
+            "auto_gain_control": true,
+            "e2ee_enabled": false,
+            "e2ee_mode": "none",
+            "allow_screen_share": false,
+            "allow_video": false
+        }"#;
+        let decoded: VoiceMediaOptions = serde_json::from_str(legacy_json).expect("legacy JSON");
+        assert!(decoded.auto_reconnect);
+        assert!(!decoded.force_relay);
+        assert_eq!(decoded.ice_transport_policy(), IceTransportPolicy::All);
+
+        let mut transport = MockVoiceTransport::new();
+        transport
+            .set_connection_options(false, true)
+            .expect("set_connection_options");
+        let opts = transport.media_options();
+        assert!(!opts.auto_reconnect);
+        assert!(opts.force_relay);
+        assert_eq!(opts.ice_transport_policy(), IceTransportPolicy::Relay);
     }
 }

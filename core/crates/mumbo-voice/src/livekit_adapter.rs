@@ -144,6 +144,23 @@ pub fn validate_join_params(params: &VoiceJoinParams) -> Result<(), VoiceError> 
     Ok(())
 }
 
+/// Applies Mumbo [`VoiceMediaOptions`] (`force_relay` and `auto_reconnect`) onto
+/// a LiveKit [`RoomOptions`] instance.
+pub fn apply_media_options_to_room_options(
+    room_options: &mut RoomOptions,
+    options: &VoiceMediaOptions,
+) {
+    room_options.join_retries = if options.auto_reconnect { 3 } else { 0 };
+    if options.force_relay {
+        // Use LiveKit's re-exported `IceTransportsType` via `rtc_config`.
+        room_options.rtc_config.ice_transport_type =
+            livekit::webrtc::peer_connection_factory::IceTransportsType::Relay;
+    } else {
+        room_options.rtc_config.ice_transport_type =
+            livekit::webrtc::peer_connection_factory::IceTransportsType::All;
+    }
+}
+
 /// Maps Mumbo [`AudioPublishParams`] into LiveKit [`TrackPublishOptions`].
 ///
 /// Note: `livekit` Rust SDK v0.15 `TrackPublishOptions` has no explicit `stereo`
@@ -1899,6 +1916,7 @@ impl LiveKitVoiceAdapter {
         room_options.auto_subscribe = self.config.auto_subscribe;
         room_options.dynacast = self.config.dynacast;
         room_options.connect_timeout = Duration::from_millis(self.config.connect_timeout_ms);
+        apply_media_options_to_room_options(&mut room_options, &options);
         if let Some(provider) = &e2ee_provider {
             room_options.encryption = Some(E2eeOptions {
                 encryption_type: EncryptionType::Gcm,
@@ -3282,6 +3300,20 @@ impl VoiceTransport for LiveKitVoiceAdapter {
             .lock()
             .map(|s| s.options.clone())
             .unwrap_or_default()
+    }
+
+    fn set_connection_options(
+        &mut self,
+        auto_reconnect: bool,
+        force_relay: bool,
+    ) -> Result<(), VoiceError> {
+        let mut shared = self
+            .shared
+            .lock()
+            .map_err(|_| VoiceError::Transport("state lock poisoned".to_string()))?;
+        shared.options.auto_reconnect = auto_reconnect;
+        shared.options.force_relay = force_relay;
+        Ok(())
     }
 
     fn participants(&self) -> Vec<ParticipantState> {

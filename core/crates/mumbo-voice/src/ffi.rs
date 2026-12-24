@@ -79,6 +79,8 @@ struct FfiStateSnapshot {
     loopback_telemetry: Option<LoopbackTelemetry>,
     vad_config: VadConfig,
     audio_profile: AudioProfile,
+    auto_reconnect: bool,
+    force_relay: bool,
     e2ee: E2eeKeyStatus,
     room_name: Option<String>,
     channel_id: Option<String>,
@@ -207,6 +209,8 @@ impl VoiceSession {
             loopback_telemetry: loopback.telemetry,
             vad_config: self.vad_config,
             audio_profile: options.audio_profile,
+            auto_reconnect: options.auto_reconnect,
+            force_relay: options.force_relay,
             e2ee,
             room_name: self.active_room.clone(),
             channel_id: self.active_channel_id.clone(),
@@ -317,7 +321,14 @@ pub unsafe extern "C" fn mumbo_voice_connect(
         }
     };
 
-    let options = req.options.take().unwrap_or_default();
+    let options = req.options.take().unwrap_or_else(|| {
+        let current = session.transport.media_options();
+        VoiceMediaOptions {
+            auto_reconnect: current.auto_reconnect,
+            force_relay: current.force_relay,
+            ..VoiceMediaOptions::default()
+        }
+    });
     let e2ee_cfg = match E2eeConfig::from_media_options(&options) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -485,6 +496,44 @@ pub unsafe extern "C" fn mumbo_voice_set_deafened(
             MUMBO_VOICE_ERR_TRANSPORT
         }
     }
+}
+
+/// Updates connection options (`auto_reconnect` and diagnostic `force_relay`)
+/// on `handle`. Takes effect on the next `mumbo_voice_connect` call.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_set_connection_options(
+    handle: *mut MumboVoiceHandle,
+    auto_reconnect: bool,
+    force_relay: bool,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        match session
+            .transport
+            .set_connection_options(auto_reconnect, force_relay)
+        {
+            Ok(()) => {
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
 }
 
 /// Sets whether the local client is actively transmitting audio (PTT / VAD).
@@ -2162,6 +2211,55 @@ mod tests {
                 read_and_free(mumbo_voice_state_json(handle))["loopback_mode"],
                 "off"
             );
+
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[cfg(not(feature = "livekit"))]
+    #[test]
+    fn ffi_connection_options_auto_reconnect_and_force_relay() {
+        let handle = mumbo_voice_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            assert_eq!(
+                mumbo_voice_set_connection_options(ptr::null_mut(), false, true),
+                MUMBO_VOICE_ERR_NULL
+            );
+
+            let initial = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(initial["auto_reconnect"], true);
+            assert_eq!(initial["force_relay"], false);
+
+            assert_eq!(
+                mumbo_voice_set_connection_options(handle, false, true),
+                MUMBO_VOICE_OK
+            );
+            let updated = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(updated["auto_reconnect"], false);
+            assert_eq!(updated["force_relay"], true);
+
+            // Connecting without explicit `options` inherits configured connection options.
+            let join_json = CString::new(
+                serde_json::json!({
+                    "url": "ws://127.0.0.1:7880",
+                    "token": "join-tok",
+                    "channel_id": "general",
+                    "room_name": "mumbo-general",
+                    "identity": "alice",
+                    "display_name": "Alice"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_connect(handle, join_json.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            let joined = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(joined["auto_reconnect"], false);
+            assert_eq!(joined["force_relay"], true);
 
             mumbo_voice_destroy(handle);
         }

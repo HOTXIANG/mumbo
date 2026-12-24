@@ -309,6 +309,10 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var serverLatencyMs: Int?
     @Published public private(set) var resolvedIdentity: MumboResolvedIdentitySummary?
     @Published public private(set) var isCredentialStoreLocked: Bool = false
+    @Published public private(set) var isNetworkAvailable: Bool = true
+    @Published public private(set) var lastClientError: MumboClientError?
+    @Published public private(set) var savedIntentMuted: Bool = false
+    @Published public private(set) var savedIntentDeafened: Bool = false
 
     public var hasStoredAuthSession: Bool {
         resolvedIdentity?.hasStoredCredentials ?? false
@@ -387,6 +391,7 @@ public final class MumboSessionStore: ObservableObject {
     public private(set) var preferences: MumboPreferencesStore
     private let userDefaults: UserDefaults
     private let credentialStore: any MumboSecureCredentialStore
+    private let sessionRestoreStore: MumboSessionRestoreStore
     private var identityCache = MumboResolvedIdentityCache()
     private var activeAuthSession: MumboStoredAuthSession?
     private let bookmarksStorageKey: String
@@ -405,6 +410,23 @@ public final class MumboSessionStore: ObservableObject {
     private var loopbackOperationGeneration: UInt64 = 0
     private var toastDismissTask: Task<Void, Never>?
     private var toastCooldown = MumboToastCooldown(cooldownSeconds: 4.0)
+    private var networkPathGate = MumboNetworkPathRecoveryGate(minTriggerIntervalSeconds: 1.0)
+    private var networkWaitContinuations: [CheckedContinuation<Void, Never>] = []
+    #if canImport(Network)
+    private var networkPathObserver: MumboNetworkPathObserver?
+    #endif
+    private var isRestoringOrReconnecting: Bool {
+        switch mediaPlaneState {
+        case .connecting, .sdkReconnecting, .refreshingToken, .reconnecting:
+            return true
+        case .disconnected, .connected:
+            break
+        }
+        if case .connecting = voiceTransport.connectionState {
+            return true
+        }
+        return false
+    }
 
     public var currentServerKey: String? {
         guard let activeBookmark else { return nil }
@@ -431,6 +453,7 @@ public final class MumboSessionStore: ObservableObject {
         preferences: MumboPreferencesStore? = nil,
         bookmarksStorageKey: String = MumboSessionStore.defaultBookmarksStorageKey,
         recentServersStorageKey: String = MumboSessionStore.defaultRecentServersStorageKey,
+        sessionRestoreStorageKey: String = MumboSessionRestoreStore.defaultStorageKey,
         presencePollInterval: Duration = .seconds(5),
         eventReconnectPolicy: MumboReconnectPolicy = MumboReconnectPolicy(
             baseDelaySeconds: 0.25,
@@ -446,6 +469,10 @@ public final class MumboSessionStore: ObservableObject {
         self.audioSessionCoordinator = audioSessionCoordinator
         self.userDefaults = userDefaults
         self.credentialStore = credentialStore ?? MumboKeychainCredentialStore()
+        self.sessionRestoreStore = MumboSessionRestoreStore(
+            userDefaults: userDefaults,
+            storageKey: sessionRestoreStorageKey
+        )
         self.preferences = preferences ?? MumboPreferencesStore(userDefaults: userDefaults)
         self.bookmarksStorageKey = bookmarksStorageKey
         self.recentServersStorageKey = recentServersStorageKey
@@ -506,6 +533,179 @@ public final class MumboSessionStore: ObservableObject {
         presencePollTask?.cancel()
         loopbackTelemetryTask?.cancel()
         toastDismissTask?.cancel()
+        #if canImport(Network)
+        networkPathObserver?.stop()
+        #endif
+    }
+
+    // MARK: - Live Network Path Monitoring (Signal-Only)
+
+    /// Starts observing live `NWPathMonitor` updates without ever tearing down active calls.
+    public func startNetworkPathMonitoring() {
+        #if canImport(Network)
+        guard networkPathObserver == nil else { return }
+        let observer = MumboNetworkPathObserver { [weak self] isAvailable in
+            Task { @MainActor [weak self] in
+                self?.handleNetworkPathChanged(isAvailable: isAvailable)
+            }
+        }
+        networkPathObserver = observer
+        observer.start()
+        #endif
+    }
+
+    /// Stops observing `NWPathMonitor` updates.
+    public func stopNetworkPathMonitoring() {
+        #if canImport(Network)
+        networkPathObserver?.stop()
+        networkPathObserver = nil
+        #endif
+    }
+
+    /// Handles connectivity availability transitions.
+    /// Never tears down an active voice session on Wi-Fi <-> cellular or offline flaps;
+    /// pauses control-plane retries while offline and wakes them when connectivity returns.
+    public func handleNetworkPathChanged(isAvailable: Bool) {
+        let wasAvailable = isNetworkAvailable
+        isNetworkAvailable = isAvailable
+        guard isAvailable else { return }
+
+        if !wasAvailable || !networkWaitContinuations.isEmpty {
+            let waiting = !networkWaitContinuations.isEmpty
+            if waiting && networkPathGate.shouldTriggerImmediateReconnect(
+                isNetworkAvailable: true,
+                isWaitingToReconnect: true,
+                now: Date()
+            ) {
+                resumeNetworkWaiters()
+            } else if waiting && !wasAvailable {
+                resumeNetworkWaiters()
+            }
+        }
+    }
+
+    private func waitForNetworkAvailability() async {
+        guard !isNetworkAvailable, !Task.isCancelled else { return }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if isNetworkAvailable || Task.isCancelled {
+                    continuation.resume()
+                    return
+                }
+                networkWaitContinuations.append(continuation)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.resumeNetworkWaiters()
+            }
+        }
+    }
+
+    private func resumeNetworkWaiters() {
+        guard !networkWaitContinuations.isEmpty else { return }
+        let pending = networkWaitContinuations
+        networkWaitContinuations.removeAll()
+        for continuation in pending {
+            continuation.resume()
+        }
+    }
+
+    // MARK: - Persisted Session Restoration (per `(server_key, identity)`)
+
+    public func savedRestoreTarget(forServerKey serverKey: String, identity: String) -> MumboSessionRestoreTarget? {
+        sessionRestoreStore.load(serverKey: serverKey, identity: identity)
+    }
+
+    private func persistRestoreTarget(channelID: String) {
+        guard let serverKey = currentServerKey,
+              let bookmark = activeBookmark else {
+            return
+        }
+        let target = MumboSessionRestoreTarget(
+            canonicalServerURL: bookmark.baseURLString,
+            serverKey: serverKey,
+            identity: bookmark.identity,
+            channelID: channelID,
+            displayName: bookmark.displayName,
+            wasMuted: savedIntentMuted || savedIntentDeafened,
+            wasDeafened: savedIntentDeafened
+        )
+        sessionRestoreStore.save(target, serverKey: serverKey, identity: bookmark.identity)
+    }
+
+    private func persistAudioIntent(muted: Bool, deafened: Bool) {
+        savedIntentDeafened = deafened
+        savedIntentMuted = muted || deafened
+        guard let serverKey = currentServerKey,
+              let bookmark = activeBookmark else {
+            return
+        }
+        sessionRestoreStore.updateAudioIntent(
+            serverKey: serverKey,
+            identity: bookmark.identity,
+            wasMuted: savedIntentMuted,
+            wasDeafened: savedIntentDeafened,
+            fallbackCanonicalServerURL: bookmark.baseURLString,
+            fallbackChannelID: activeChannelID ?? "",
+            fallbackDisplayName: bookmark.displayName
+        )
+    }
+
+    private func restorePersistedAudioIntent(forServerKey serverKey: String, identity: String) {
+        guard let saved = sessionRestoreStore.load(serverKey: serverKey, identity: identity) else {
+            savedIntentMuted = false
+            savedIntentDeafened = false
+            return
+        }
+        savedIntentDeafened = saved.wasDeafened
+        savedIntentMuted = saved.wasMuted || saved.wasDeafened
+        isDeafened = savedIntentDeafened
+        isMuted = savedIntentMuted
+    }
+
+    /// Rejoins the last saved channel for the active `(server_key, identity)` if present,
+    /// silently falling back to `root` with a toast when the channel was deleted or forbidden.
+    @discardableResult
+    public func restoreLastChannel(fallbackToRoot: Bool = true) async -> Bool {
+        guard let serverKey = currentServerKey,
+              let bookmark = activeBookmark,
+              let info = serverInfo else {
+            return false
+        }
+        let rootChannel = channels.first(where: { $0.id == info.rootChannelID }) ?? channels.first
+        guard let saved = sessionRestoreStore.load(serverKey: serverKey, identity: bookmark.identity) else {
+            guard fallbackToRoot, let rootChannel else { return false }
+            return await performJoinChannel(rootChannel, password: nil, isUserInitiated: false)
+        }
+
+        savedIntentDeafened = saved.wasDeafened
+        savedIntentMuted = saved.wasMuted || saved.wasDeafened
+        isDeafened = savedIntentDeafened
+        isMuted = savedIntentMuted
+
+        if let savedChannel = channels.first(where: { $0.id == saved.channelID }) {
+            let joined = await performJoinChannel(savedChannel, password: nil, isUserInitiated: false)
+            if joined {
+                return true
+            }
+            if fallbackToRoot,
+               let rootChannel,
+               rootChannel.id != savedChannel.id {
+                let fallbackJoined = await performJoinChannel(rootChannel, password: nil, isUserInitiated: false)
+                if fallbackJoined {
+                    showToast("Previous channel unavailable; joined \(rootChannel.name).", type: .info)
+                }
+                return fallbackJoined
+            }
+            return false
+        }
+
+        guard fallbackToRoot, let rootChannel else { return false }
+        let fallbackJoined = await performJoinChannel(rootChannel, password: nil, isUserInitiated: false)
+        if fallbackJoined {
+            showToast("Previous channel was deleted; joined \(rootChannel.name).", type: .info)
+        }
+        return fallbackJoined
     }
 
     /// Rebinds the session store to a shared UI `MumboPreferencesStore` so ducking
@@ -594,10 +794,25 @@ public final class MumboSessionStore: ObservableObject {
                 self.transmitMode = mode
             }
             .store(in: &preferencesCancellables)
+
+        preferences.$autoReconnectEnabled
+            .combineLatest(preferences.$forceRelayEnabled)
+            .sink { [weak self] autoReconnect, forceRelay in
+                guard let self else { return }
+                var next = self.voiceTransport.connectionOptions
+                next.autoReconnect = autoReconnect
+                next.forceRelay = forceRelay
+                self.voiceTransport.connectionOptions = next
+            }
+            .store(in: &preferencesCancellables)
     }
 
     private func syncPreferencesToTransport() {
         syncDuckingConfigToTransport()
+        var nextOptions = voiceTransport.connectionOptions
+        nextOptions.autoReconnect = preferences.autoReconnectEnabled
+        nextOptions.forceRelay = preferences.forceRelayEnabled
+        voiceTransport.connectionOptions = nextOptions
         voiceTransport.setVADConfiguration(preferences.vadConfiguration)
         voiceTransport.setInputMicGain(preferences.inputMicGain)
         voiceTransport.setInputChannelMapping(preferences.inputChannelMapping)
@@ -1177,6 +1392,8 @@ public final class MumboSessionStore: ObservableObject {
             loadPersistedChannelDisplayPreferences(forServerURL: normalizedBookmark.baseURLString)
             ignoredParticipantIDs = preferences.ignoredParticipants(forServerKey: nextServerKey)
             showHiddenChannels = preferences.showHiddenChannels
+            restorePersistedAudioIntent(forServerKey: nextServerKey, identity: normalizedBookmark.identity)
+            lastClientError = nil
             syncIdentityForConnectedServer(normalizedBookmark)
             syncDuckingConfigToTransport()
             syncPrioritySpeakerOverridesToTransport()
@@ -1184,14 +1401,15 @@ public final class MumboSessionStore: ObservableObject {
             startEventStream(for: client)
             startPresencePolling()
 
-            if autoJoinRoot,
-               let rootChannel = fetchedChannels.first(where: { $0.id == info.rootChannelID }) ?? fetchedChannels.first {
-                await joinChannel(rootChannel, isUserInitiated: false)
+            if autoJoinRoot {
+                await restoreLastChannel(fallbackToRoot: true)
             } else {
                 showToast("Connected to \(info.name)", type: .success)
             }
         } catch {
-            showToast("Failed to connect: \(error.localizedDescription)", type: .error)
+            let clientError = MumboClientError.from(error)
+            lastClientError = clientError
+            showToast("Failed to connect: \(clientError.errorDescription ?? error.localizedDescription)", type: .error)
         }
     }
 
@@ -1459,6 +1677,10 @@ public final class MumboSessionStore: ObservableObject {
             if !targetDeafened {
                 try await voiceTransport.setMuted(targetMuted)
             }
+            savedIntentDeafened = targetDeafened
+            savedIntentMuted = targetMuted || targetDeafened
+            persistRestoreTarget(channelID: channel.id)
+            lastClientError = nil
             mediaError = nil
             pendingPasswordPrompt = nil
             if !tokenResponse.isE2EEEnabled && !voiceTransport.e2eeConfiguration.enabled {
@@ -1502,13 +1724,15 @@ public final class MumboSessionStore: ObservableObject {
             return false
         } catch {
             pendingPasswordPrompt = nil
+            let clientError = MumboClientError.from(error)
+            lastClientError = clientError
             if case .connected = voiceTransport.connectionState {
                 // Keep current room state if voice transport stayed connected.
             } else {
                 activeChannelID = nil
             }
             syncFromTransport()
-            showToast("Could not join \(channel.name): \(error.localizedDescription)", type: .error)
+            showToast("Could not join \(channel.name): \(clientError.errorDescription ?? error.localizedDescription)", type: .error)
             return false
         }
     }
@@ -1911,6 +2135,7 @@ public final class MumboSessionStore: ObservableObject {
         if !nextMuted && isDeafened {
             isDeafened = false
         }
+        persistAudioIntent(muted: isMuted, deafened: isDeafened)
         if isLoopbackOutputMuted {
             loopbackAudioLevel = 0.0
         }
@@ -1932,6 +2157,7 @@ public final class MumboSessionStore: ObservableObject {
         if nextDeafened || isServerMuted {
             isMuted = true
         }
+        persistAudioIntent(muted: isMuted, deafened: isDeafened)
         if isLoopbackOutputMuted {
             loopbackAudioLevel = 0.0
         }
@@ -3279,8 +3505,15 @@ public final class MumboSessionStore: ObservableObject {
         isServerDeafened = nextServerDeafened
         isServerMuted = nextServerMuted
         let previousDeafened = isDeafened
-        isDeafened = voiceTransport.isDeafened || nextServerDeafened
-        isMuted = voiceTransport.isMuted || nextServerMuted || isDeafened
+        let preservingIntent = isRestoringOrReconnecting
+        if preservingIntent {
+            // Do not let transient transport/OS mute callbacks during reconnect clobber saved user intent.
+            isDeafened = savedIntentDeafened || nextServerDeafened
+            isMuted = savedIntentMuted || nextServerMuted || isDeafened
+        } else {
+            isDeafened = voiceTransport.isDeafened || nextServerDeafened
+            isMuted = voiceTransport.isMuted || nextServerMuted || isDeafened
+        }
         if isDeafened != previousDeafened {
             voiceTransport.setLoopbackOutputMuted(isDeafened)
         }
@@ -3893,6 +4126,16 @@ public final class MumboSessionStore: ObservableObject {
                 guard !Task.isCancelled,
                       self.controlStreamGeneration == expectedControlGen,
                       self.apiClient?.baseURL == client.baseURL else { break }
+                guard self.preferences.autoReconnectEnabled else {
+                    self.controlPlaneState = .disconnected
+                    break
+                }
+                if !self.isNetworkAvailable {
+                    // Pause retry budget while offline; never tear down active voice media.
+                    self.controlPlaneState = .reconnecting(attempt: attempt, nextRetryAt: nil)
+                    await self.waitForNetworkAvailability()
+                    continue
+                }
                 attempt += 1
                 if policy.maxAttempts > 0, attempt > policy.maxAttempts {
                     self.controlPlaneState = .disconnected
@@ -3914,6 +4157,7 @@ public final class MumboSessionStore: ObservableObject {
         controlStreamGeneration &+= 1
         eventStreamTask?.cancel()
         eventStreamTask = nil
+        resumeNetworkWaiters()
     }
 
     private func applyServerEvent(_ event: MumboServerEvent) async {

@@ -50,6 +50,7 @@ public final class MumboSessionController {
     public private(set) var generations = MumboConnectionGenerations()
     public private(set) var isNetworkAvailable: Bool = true
     public private(set) var lastNotice: String?
+    public private(set) var lastClientError: MumboClientError?
     public private(set) var lastDesiredMuted: Bool = false
     public private(set) var lastDesiredDeafened: Bool = false
     public private(set) var restoreTarget: MumboSessionRestoreTarget?
@@ -84,6 +85,9 @@ public final class MumboSessionController {
     private var cachedDisplayName: String = ""
     private var reconnectTask: Task<Void, Never>?
     private var tokenRefreshTask: Task<Void, Never>?
+    #if canImport(Network)
+    private var networkPathObserver: MumboNetworkPathObserver?
+    #endif
     private var nextChatID: UInt64 = 1
 
     private var nextEventID: UInt64 = 1
@@ -140,6 +144,32 @@ public final class MumboSessionController {
     deinit {
         reconnectTask?.cancel()
         tokenRefreshTask?.cancel()
+        #if canImport(Network)
+        networkPathObserver?.stop()
+        #endif
+    }
+
+    /// Starts observing live `NWPathMonitor` availability updates.
+    /// Signal-only: never initiates connections or tears down active calls.
+    public func startNetworkPathMonitoring() {
+        #if canImport(Network)
+        guard networkPathObserver == nil else { return }
+        let observer = MumboNetworkPathObserver { [weak self] isAvailable in
+            Task { @MainActor [weak self] in
+                self?.handleNetworkPathChanged(isAvailable: isAvailable)
+            }
+        }
+        networkPathObserver = observer
+        observer.start()
+        #endif
+    }
+
+    /// Stops observing `NWPathMonitor` updates.
+    public func stopNetworkPathMonitoring() {
+        #if canImport(Network)
+        networkPathObserver?.stop()
+        networkPathObserver = nil
+        #endif
     }
 
     public var isVoiceActive: Bool {
@@ -422,9 +452,12 @@ public final class MumboSessionController {
                 generation: machineGen,
                 connectedAt: nowProvider()
             )
+            lastClientError = nil
             cachedJoinToken = joinToken
             restoreTarget = MumboSessionRestoreTarget(
                 canonicalServerURL: apiClient?.baseURL.absoluteString ?? joinToken.url,
+                serverKey: boundStore?.currentServerKey,
+                identity: joinToken.identity,
                 channelID: joinToken.channelID,
                 displayName: joinToken.displayName,
                 wasMuted: desiredMuted,
@@ -455,6 +488,7 @@ public final class MumboSessionController {
             if generations.matchesConnectionRequest(requestGeneration),
                generations.matchesMediaAttempt(mediaGen) {
                 mediaPlaneState = .disconnected
+                lastClientError = MumboClientError.from(error)
             }
             throw error
         }
@@ -667,13 +701,32 @@ public final class MumboSessionController {
             cachedJoinToken = nil
             restoreTarget = nil
             mediaPlaneState = .disconnected
-            let message = reason.userFacingMessage ?? "Voice connection ended."
+            let clientError = MumboClientError.fromDisconnectReason(reason)
+            lastClientError = clientError
+            let message = clientError.errorDescription ?? reason.userFacingMessage ?? "Voice connection ended."
             recordEvent(
                 type: "media_terminal_disconnect",
                 summary: message,
-                data: ["reason": .string(String(describing: reason))]
+                data: ["reason": .string(String(describing: reason)), "error_code": .string(clientError.code)]
             )
             emitNotice(message, type: .error, cooldownKey: nil, bypassCooldown: true)
+            return
+        }
+
+        if !transport.connectionOptions.autoReconnect {
+            _ = recoveryMachine.cancelByUser()
+            cachedJoinToken = nil
+            restoreTarget = nil
+            mediaPlaneState = .disconnected
+            let clientError = MumboClientError.fromDisconnectReason(reason)
+            lastClientError = clientError
+            let message = clientError.errorDescription ?? reason.userFacingMessage ?? "Voice connection lost (auto-reconnect disabled)."
+            recordEvent(
+                type: "media_disconnected_auto_reconnect_disabled",
+                summary: message,
+                data: ["reason": .string(String(describing: reason)), "error_code": .string(clientError.code)]
+            )
+            emitNotice(message, type: .info, cooldownKey: nil, bypassCooldown: true)
             return
         }
 
@@ -782,11 +835,13 @@ public final class MumboSessionController {
             cachedJoinToken = nil
             restoreTarget = nil
             mediaPlaneState = .disconnected
-            let message = reason.userFacingMessage ?? "Unable to reconnect to voice channel."
+            let clientError = MumboClientError.fromDisconnectReason(reason)
+            lastClientError = clientError
+            let message = clientError.errorDescription ?? reason.userFacingMessage ?? "Unable to reconnect to voice channel."
             recordEvent(
                 type: "media_reconnect_exhausted",
                 summary: message,
-                data: ["reason": .string(String(describing: reason))]
+                data: ["reason": .string(String(describing: reason)), "error_code": .string(clientError.code)]
             )
             emitNotice(message, type: .error, cooldownKey: nil, bypassCooldown: true)
         }

@@ -195,6 +195,8 @@ struct MumboApp: App {
             Task { await rackManager.initializeOnStartup(useSafeMode: false) }
         }
 
+        store.startNetworkPathMonitoring()
+
         #if DEBUG
         startDebugMCPBridgeIfEnabled()
         #endif
