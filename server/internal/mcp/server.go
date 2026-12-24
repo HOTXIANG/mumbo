@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
+	"time"
 )
 
 // ToolHandler executes a registered MCP tool.
@@ -45,6 +47,11 @@ type Server struct {
 	prompts      []registeredPrompt
 	promptIdx    map[string]int
 	onToolCall   func(name string, isError bool)
+	diagMu       sync.RWMutex
+	toolStats    map[string]*toolCounter
+	totalCalls   uint64
+	totalErrors  uint64
+	lastCallAt   time.Time
 }
 
 // NewServer constructs an empty MCP server instance.
@@ -68,6 +75,8 @@ func (s *Server) SetToolObserver(fn func(name string, isError bool)) {
 
 // RegisterTool adds or replaces a tool handler.
 func (s *Server) RegisterTool(def Tool, handler ToolHandler) {
+	s.diagMu.Lock()
+	defer s.diagMu.Unlock()
 	if idx, ok := s.toolIndex[def.Name]; ok {
 		s.tools[idx] = registeredTool{def: def, handler: handler}
 		return
@@ -78,6 +87,8 @@ func (s *Server) RegisterTool(def Tool, handler ToolHandler) {
 
 // RegisterResource adds or replaces a resource handler.
 func (s *Server) RegisterResource(def Resource, handler ResourceHandler) {
+	s.diagMu.Lock()
+	defer s.diagMu.Unlock()
 	if idx, ok := s.resourceIdx[def.URI]; ok {
 		s.resources[idx] = registeredResource{def: def, handler: handler}
 		return
@@ -88,6 +99,8 @@ func (s *Server) RegisterResource(def Resource, handler ResourceHandler) {
 
 // RegisterPrompt adds or replaces a prompt handler.
 func (s *Server) RegisterPrompt(def Prompt, handler PromptHandler) {
+	s.diagMu.Lock()
+	defer s.diagMu.Unlock()
 	if idx, ok := s.promptIdx[def.Name]; ok {
 		s.prompts[idx] = registeredPrompt{def: def, handler: handler}
 		return
@@ -220,6 +233,7 @@ func (s *Server) dispatch(ctx context.Context, method string, params json.RawMes
 		if err != nil {
 			res = ToolErrorResult(err.Error())
 		}
+		s.recordToolCall(call.Name, res.IsError)
 		if s.onToolCall != nil {
 			s.onToolCall(call.Name, res.IsError)
 		}
