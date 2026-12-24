@@ -25,6 +25,8 @@ tags:
     description: LiveKit room join token minting
   - name: presence
     description: Live participant presence across channels
+  - name: attachments
+    description: Authenticated image attachment upload, thumbnailing, and download API
   - name: events
     description: Real-time client-facing Server-Sent Events stream
   - name: webhooks
@@ -1073,6 +1075,200 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "429":
           description: Message rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/attachments:
+    post:
+      tags: [attachments]
+      operationId: uploadAttachment
+      summary: Upload a sanitized image attachment and generate a thumbnail
+      description: |
+        Accepts a PNG, JPEG, WebP, or GIF image (via `multipart/form-data` field `file`
+        or raw image request body), validates MIME type strictly via magic-byte sniffing
+        (rejecting SVG, HTML, executables, and polyglots with HTTP 415), enforces the
+        configured maximum byte cap (HTTP 413) and upload rate limits (HTTP 429), strips
+        EXIF/metadata via re-encoding or container chunk stripping, and generates a
+        bounded aspect-preserving thumbnail. Requires a valid `Authorization: Bearer <join JWT>`
+        token. Unreferenced uploads expire after the configured orphan TTL.
+      security:
+        - bearerJoinToken: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: Image file payload (PNG, JPEG, WebP, or GIF).
+                channel_id:
+                  type: string
+                  description: Optional channel ID to pre-scope the attachment.
+                recipient_identity:
+                  type: string
+                  description: Optional DM peer identity to pre-scope the attachment.
+          image/png:
+            schema:
+              type: string
+              format: binary
+          image/jpeg:
+            schema:
+              type: string
+              format: binary
+          image/webp:
+            schema:
+              type: string
+              format: binary
+          image/gif:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "201":
+          description: Image attachment stored and thumbnail generated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AttachmentResponse"
+        "400":
+          description: Invalid request, corrupt image, or image dimensions exceed bounds
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Access denied by ban/allowlist policy or channel ACL
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Pre-scoped channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Attachment exceeds maximum allowed byte size
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "415":
+          description: Unsupported media type (SVG, HTML, polyglot, or non-image payload)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Attachment upload rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/attachments/{id}:
+    get:
+      tags: [attachments]
+      operationId: downloadAttachment
+      summary: Download an authenticated image attachment or its thumbnail
+      description: |
+        Streams the sanitized original image (`variant=original`, default) or
+        server-generated thumbnail (`variant=thumb`). Enforces bearer JWT authentication,
+        ban/allowlist policy, and channel ACL / password-room membership or DM
+        participant ownership. Always sets `X-Content-Type-Options: nosniff`,
+        `Content-Security-Policy: default-src 'none'`, `Content-Disposition`, and `ETag`
+        (supporting `If-None-Match` -> HTTP 304).
+      security:
+        - bearerJoinToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: "^att_[0-9a-f]{32}$"
+        - name: variant
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [original, thumb]
+            default: original
+        - name: If-None-Match
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Sanitized image binary payload
+          headers:
+            X-Content-Type-Options:
+              schema:
+                type: string
+                enum: [nosniff]
+            Content-Security-Policy:
+              schema:
+                type: string
+                example: "default-src 'none'"
+            Content-Disposition:
+              schema:
+                type: string
+            ETag:
+              schema:
+                type: string
+          content:
+            image/png:
+              schema:
+                type: string
+                format: binary
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+            image/webp:
+              schema:
+                type: string
+                format: binary
+            image/gif:
+              schema:
+                type: string
+                format: binary
+        "304":
+          description: Not Modified (ETag matched If-None-Match)
+        "400":
+          description: Invalid attachment ID or variant parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Caller is not authorized for this channel or direct message attachment
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Attachment not found or expired
           content:
             application/json:
               schema:
@@ -6694,14 +6890,51 @@ components:
           type: string
         tree_root_id:
           type: string
+        attachment_ids:
+          type: array
+          maxItems: 10
+          items:
+            type: string
+            pattern: "^att_[0-9a-f]{32}$"
         created_at:
+          type: string
+          format: date-time
+
+    AttachmentResponse:
+      type: object
+      required: [id, mime_type, width, height, size_bytes, url, thumb_url, created_at]
+      properties:
+        id:
+          type: string
+          pattern: "^att_[0-9a-f]{32}$"
+        mime_type:
+          type: string
+          enum: [image/png, image/jpeg, image/webp, image/gif]
+        width:
+          type: integer
+          minimum: 1
+        height:
+          type: integer
+          minimum: 1
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 1
+        url:
+          type: string
+        thumb_url:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
           type: string
           format: date-time
 
     CreateMessageRequest:
       type: object
       additionalProperties: false
-      required: [client_msg_id, body]
+      required: [client_msg_id]
       properties:
         client_msg_id:
           type: string
@@ -6716,14 +6949,21 @@ components:
           maxLength: 128
         body:
           type: string
-          minLength: 1
           maxLength: 4096
+          description: Message text body (required unless `attachment_ids` is non-empty).
         format:
           $ref: "#/components/schemas/MessageFormat"
           default: plain
         reply_to_id:
           type: string
           maxLength: 128
+        attachment_ids:
+          type: array
+          maxItems: 10
+          items:
+            type: string
+            pattern: "^att_[0-9a-f]{32}$"
+          description: Optional validated image attachment IDs uploaded via `POST /api/v1/attachments`.
 
     MessageMutationResponse:
       type: object
