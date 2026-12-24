@@ -54,6 +54,7 @@ public sealed partial class MainWindow : Window
     private bool _compactShowingMessages;
     private bool _isDialogOpen;
     private bool _isHotKeyPttActive;
+    private bool _isEnforcingMinSize;
     private bool _isClosed;
     private long _lastMeterTickMs;
     private string? _lastMessagesChannelId;
@@ -101,15 +102,41 @@ public sealed partial class MainWindow : Window
         try
         {
             AppWindow.Resize(new global::Windows.Graphics.SizeInt32(DefaultWindowWidth, DefaultWindowHeight));
-            if (AppWindow.Presenter is OverlappedPresenter presenter)
-            {
-                presenter.PreferredMinimumWidth = MinWindowWidth;
-                presenter.PreferredMinimumHeight = MinWindowHeight;
-            }
+            AppWindow.Changed += MainAppWindow_Changed;
         }
         catch
         {
             // Ignore resize/presenter errors on constrained or headless hosts.
+        }
+    }
+
+    private void MainAppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
+    {
+        if (_isClosed || _isEnforcingMinSize || !args.DidSizeChange)
+        {
+            return;
+        }
+
+        global::Windows.Graphics.SizeInt32 size = sender.Size;
+        if (size.Width >= MinWindowWidth && size.Height >= MinWindowHeight)
+        {
+            return;
+        }
+
+        _isEnforcingMinSize = true;
+        try
+        {
+            sender.Resize(new global::Windows.Graphics.SizeInt32(
+                Math.Max(size.Width, MinWindowWidth),
+                Math.Max(size.Height, MinWindowHeight)));
+        }
+        catch
+        {
+            // Ignore resize errors on constrained hosts.
+        }
+        finally
+        {
+            _isEnforcingMinSize = false;
         }
     }
 
@@ -225,6 +252,14 @@ public sealed partial class MainWindow : Window
         Activated -= MainWindow_Activated;
         SizeChanged -= MainWindow_SizeChanged;
         RootGrid.ActualThemeChanged -= RootGrid_ActualThemeChanged;
+        try
+        {
+            AppWindow.Changed -= MainAppWindow_Changed;
+        }
+        catch
+        {
+            // Ignore AppWindow teardown errors during close.
+        }
         _hotKeyService.HotKeyPressed -= OnHotKeyPressed;
         _hotKeyService.HotKeyReleased -= OnHotKeyReleased;
         UnwireChildViewEvents();
@@ -1382,14 +1417,41 @@ public sealed partial class MainWindow : Window
             Content = mixerView,
         };
 
+        bool isEnforcingMixerMinSize = false;
+        void OnMixerAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
+        {
+            if (isEnforcingMixerMinSize || !args.DidSizeChange)
+            {
+                return;
+            }
+
+            global::Windows.Graphics.SizeInt32 size = sender.Size;
+            if (size.Width >= 780 && size.Height >= 520)
+            {
+                return;
+            }
+
+            isEnforcingMixerMinSize = true;
+            try
+            {
+                sender.Resize(new global::Windows.Graphics.SizeInt32(
+                    Math.Max(size.Width, 780),
+                    Math.Max(size.Height, 520)));
+            }
+            catch
+            {
+                // Ignore resize errors on constrained hosts.
+            }
+            finally
+            {
+                isEnforcingMixerMinSize = false;
+            }
+        }
+
         try
         {
             mixerWindow.AppWindow.Resize(new global::Windows.Graphics.SizeInt32(960, 640));
-            if (mixerWindow.AppWindow.Presenter is OverlappedPresenter presenter)
-            {
-                presenter.PreferredMinimumWidth = 780;
-                presenter.PreferredMinimumHeight = 520;
-            }
+            mixerWindow.AppWindow.Changed += OnMixerAppWindowChanged;
         }
         catch
         {
@@ -1398,6 +1460,15 @@ public sealed partial class MainWindow : Window
 
         mixerWindow.Closed += (_, _) =>
         {
+            try
+            {
+                mixerWindow.AppWindow.Changed -= OnMixerAppWindowChanged;
+            }
+            catch
+            {
+                // Ignore AppWindow teardown errors during close.
+            }
+
             mixerView.TrackChanged -= MixerView_TrackChanged;
             mixerView.ResetRequested -= MixerView_ResetRequested;
             if (ReferenceEquals(_mixerWindow, mixerWindow))
