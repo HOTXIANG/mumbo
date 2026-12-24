@@ -326,6 +326,7 @@ public final class MumboPreferencesStore: ObservableObject {
     nonisolated public static let globalOutputVolumeDefault: Double = 1.0
     nonisolated public static let globalOutputVolumeDetentTolerance: Double = ParticipantAudioPreference.unitySnapTolerance
     nonisolated public static let defaultChannelDisplayStorageKey = "mumbo.prefs.channelDisplay.v1"
+    nonisolated public static let defaultIgnoredParticipantsStorageKey = "mumbo.prefs.ignoredParticipants.v1"
 
     private enum Keys {
         static let colorSchemeOption = "mumbo.prefs.colorSchemeOption"
@@ -335,6 +336,7 @@ public final class MumboPreferencesStore: ObservableObject {
         static let vadUpperThreshold = "mumbo.prefs.vadUpperThreshold"
         static let vadSilenceHoldMs = "mumbo.prefs.vadSilenceHoldMs"
         static let inputMicGainPercent = "mumbo.prefs.inputMicGainPercent"
+        static let inputChannelMapping = "mumbo.prefs.inputChannelMapping.v1"
         static let sidetoneEnabled = "mumbo.prefs.sidetoneEnabled"
         static let sidetoneVolumePercent = "mumbo.prefs.sidetoneVolumePercent"
         static let hasCompletedVADOnboarding = "mumbo.prefs.hasCompletedVADOnboarding"
@@ -359,6 +361,7 @@ public final class MumboPreferencesStore: ObservableObject {
     private let userDefaults: UserDefaults
     private let participantAudioStorageKey: String
     private let channelDisplayStorageKey: String
+    private let ignoredParticipantsStorageKey: String
     private var isSyncingPTTBinding = false
 
     @Published public var colorSchemeOption: MumboColorSchemeOption {
@@ -437,6 +440,29 @@ public final class MumboPreferencesStore: ObservableObject {
     /// Normalized input microphone gain multiplier (`0.0...2.0`).
     public var inputMicGain: Float {
         MumboMicGainLimiter.sanitizeGain(Float(inputMicGainPercent / 100.0))
+    }
+
+    /// Multichannel soundcard input mapping (Mono `1..N` or Stereo Pair `L,R`), clamped safely on device changes.
+    @Published public var inputChannelMapping: MumboInputChannelMapping {
+        didSet {
+            let clamped = inputChannelMapping.clamped(forDeviceChannelCount: MumboInputChannelMapping.maxAllowedChannelIndex)
+            if clamped != inputChannelMapping {
+                inputChannelMapping = clamped
+                return
+            }
+            if let data = try? JSONEncoder().encode(clamped) {
+                userDefaults.set(data, forKey: Keys.inputChannelMapping)
+            }
+        }
+    }
+
+    /// Clamps persisted input channel mapping indices safely when an input device drops channel count.
+    public func clampInputChannelMapping(forDeviceChannelCount channelCount: Int) {
+        guard channelCount > 0 else { return }
+        let clamped = inputChannelMapping.clamped(forDeviceChannelCount: channelCount)
+        if clamped != inputChannelMapping {
+            inputChannelMapping = clamped
+        }
     }
 
     /// Whether sidetone preference is enabled (audible AU sidetone DSP bus routing is out of scope here).
@@ -575,14 +601,19 @@ public final class MumboPreferencesStore: ObservableObject {
     /// Persisted per-server channel pin & hide sets keyed by canonical server URL (`scheme://host[:port][/path]`).
     @Published public private(set) var channelDisplayPreferencesByServer: [String: ChannelDisplayPreferences]
 
+    /// Persisted per-server locally ignored participant identities keyed by canonical `serverKey`.
+    @Published public private(set) var ignoredParticipantIDsByServer: [String: Set<String>]
+
     public init(
         userDefaults: UserDefaults = .standard,
         participantAudioStorageKey: String = MumboPreferencesStore.defaultParticipantAudioStorageKey,
-        channelDisplayStorageKey: String = MumboPreferencesStore.defaultChannelDisplayStorageKey
+        channelDisplayStorageKey: String = MumboPreferencesStore.defaultChannelDisplayStorageKey,
+        ignoredParticipantsStorageKey: String = MumboPreferencesStore.defaultIgnoredParticipantsStorageKey
     ) {
         self.userDefaults = userDefaults
         self.participantAudioStorageKey = participantAudioStorageKey
         self.channelDisplayStorageKey = channelDisplayStorageKey
+        self.ignoredParticipantsStorageKey = ignoredParticipantsStorageKey
 
         self.colorSchemeOption = userDefaults.string(forKey: Keys.colorSchemeOption)
             .flatMap(MumboColorSchemeOption.init(rawValue:)) ?? .system
@@ -623,6 +654,8 @@ public final class MumboPreferencesStore: ObservableObject {
             return MumboMicGainLimiter.defaultPercent
         }()
         self.inputMicGainPercent = MumboMicGainLimiter.sanitizePercent(savedMicGainPercent)
+
+        self.inputChannelMapping = Self.loadInputChannelMapping(from: userDefaults, key: Keys.inputChannelMapping)
 
         self.sidetoneEnabled = userDefaults.object(forKey: Keys.sidetoneEnabled) as? Bool ?? false
         let savedSidetoneVolume: Double = {
@@ -685,6 +718,74 @@ public final class MumboPreferencesStore: ObservableObject {
             from: userDefaults,
             key: channelDisplayStorageKey
         )
+        self.ignoredParticipantIDsByServer = Self.loadIgnoredParticipantIDs(
+            from: userDefaults,
+            key: ignoredParticipantsStorageKey
+        )
+    }
+
+    // MARK: - Canonical Server-Scoped Ignored Users
+
+    public func ignoredParticipants(forServerKey serverKey: String) -> Set<String> {
+        guard let normalizedServer = Self.normalizedComponent(serverKey) else { return [] }
+        return ignoredParticipantIDsByServer[normalizedServer] ?? []
+    }
+
+    public func isParticipantIgnored(serverKey: String, identity: String) -> Bool {
+        guard let normalizedIdentity = Self.normalizedComponent(identity) else { return false }
+        return ignoredParticipants(forServerKey: serverKey).contains(normalizedIdentity)
+    }
+
+    public func setParticipantIgnored(serverKey: String, identity: String, ignored: Bool) {
+        guard let normalizedServer = Self.normalizedComponent(serverKey),
+              let normalizedIdentity = Self.normalizedComponent(identity) else {
+            return
+        }
+        var current = ignoredParticipantIDsByServer[normalizedServer] ?? []
+        if ignored {
+            current.insert(normalizedIdentity)
+        } else {
+            current.remove(normalizedIdentity)
+        }
+        if current.isEmpty {
+            ignoredParticipantIDsByServer.removeValue(forKey: normalizedServer)
+        } else {
+            ignoredParticipantIDsByServer[normalizedServer] = current
+        }
+        persistIgnoredParticipantIDs()
+    }
+
+    private func persistIgnoredParticipantIDs() {
+        let encodable = ignoredParticipantIDsByServer.mapValues { $0.sorted() }
+        if encodable.isEmpty {
+            userDefaults.removeObject(forKey: ignoredParticipantsStorageKey)
+            return
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: encodable, options: [.sortedKeys]) {
+            userDefaults.set(data, forKey: ignoredParticipantsStorageKey)
+        }
+    }
+
+    private static func loadIgnoredParticipantIDs(
+        from userDefaults: UserDefaults,
+        key: String
+    ) -> [String: Set<String>] {
+        guard let data = userDefaults.data(forKey: key),
+              let raw = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            return [:]
+        }
+        var result: [String: Set<String>] = [:]
+        for (rawServer, value) in raw {
+            guard let serverKey = normalizedComponent(rawServer),
+                  let list = value as? [String] else {
+                continue
+            }
+            let cleaned = Set(list.compactMap(normalizedComponent))
+            if !cleaned.isEmpty {
+                result[serverKey] = cleaned
+            }
+        }
+        return result
     }
 
     // MARK: - Canonical Server-URL-Scoped Channel Pin & Hide Persistence
@@ -1070,6 +1171,14 @@ public final class MumboPreferencesStore: ObservableObject {
             return 50.0
         }
         return min(100.0, max(0.0, raw))
+    }
+
+    private static func loadInputChannelMapping(from userDefaults: UserDefaults, key: String) -> MumboInputChannelMapping {
+        guard let data = userDefaults.data(forKey: key),
+              let decoded = try? JSONDecoder().decode(MumboInputChannelMapping.self, from: data) else {
+            return .default
+        }
+        return decoded.clamped(forDeviceChannelCount: MumboInputChannelMapping.maxAllowedChannelIndex)
     }
 
     /// Tolerantly loads persisted per-user audio preferences.

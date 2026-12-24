@@ -486,3 +486,158 @@ export interface AdminDeleteAgentDispatchResponse {
   dispatch_id: string;
   deleted: boolean;
 }
+
+export type ACLPermission =
+  | "traverse"
+  | "enter"
+  | "speak"
+  | "text_message"
+  | "screen_share"
+  | "screen_share_audio"
+  | "camera"
+  | "write_acl";
+
+export interface ACLSyncError {
+  channel_id?: string;
+  room_name?: string;
+  identity?: string;
+  action: string;
+  error: string;
+}
+
+export interface RBACRole {
+  id: string;
+  name: string;
+  description?: string;
+  rank: number;
+  is_system: boolean;
+  allow?: ACLPermission[];
+  deny?: ACLPermission[];
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RBACRoleListResponse {
+  roles: RBACRole[];
+}
+
+export interface CreateRBACRoleRequest {
+  id: string;
+  name: string;
+  description?: string;
+  rank: number;
+  allow?: ACLPermission[];
+  deny?: ACLPermission[];
+}
+
+export interface UpdateRBACRoleRequest {
+  name?: string;
+  description?: string;
+  rank?: number;
+  allow?: ACLPermission[];
+  deny?: ACLPermission[];
+  version?: number;
+}
+
+export interface RBACRoleMutationResponse extends RBACRole {
+  synced_participants: number;
+  sync_errors: ACLSyncError[];
+}
+
+export interface DeleteRBACRoleResponse {
+  deleted: boolean;
+  role_id: string;
+  synced_participants: number;
+  sync_errors: ACLSyncError[];
+}
+
+export interface ChannelRoleOverride {
+  role_id: string;
+  inherit_to_children: boolean;
+  allow?: ACLPermission[];
+  deny?: ACLPermission[];
+}
+
+export interface InheritedChannelRoleOverride {
+  source_channel_id: string;
+  override: ChannelRoleOverride;
+}
+
+export interface ChannelRoleOverridesResponse {
+  channel_id: string;
+  inherit_parent: boolean;
+  overrides: ChannelRoleOverride[];
+  inherited_overrides: InheritedChannelRoleOverride[];
+  version: number;
+  updated_at: string;
+}
+
+export interface PutChannelRoleOverridesRequest {
+  inherit_parent?: boolean;
+  overrides: ChannelRoleOverride[];
+  version?: number;
+}
+
+export interface PutChannelRoleOverridesResponse extends ChannelRoleOverridesResponse {
+  affected_channel_ids: string[];
+  synced_participants: number;
+  sync_errors: ACLSyncError[];
+}
+
+export type RegisteredUserStatus = "active" | "deactivated";
+
+export interface RegisteredUser {
+  id: string;
+  identity: string;
+  display_name: string;
+  roles: string[];
+  status: RegisteredUserStatus;
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RegisteredUserListResponse {
+  users: RegisteredUser[];
+  total: number;
+}
+
+export interface RegisteredUserListQuery {
+  q?: string;
+  role?: string;
+  status?: RegisteredUserStatus | "";
+  limit?: number;
+  offset?: number;
+}
+
+export interface CreateRegisteredUserRequest {
+  id?: string;
+  identity: string;
+  display_name?: string;
+  roles?: string[];
+}
+
+export interface UpdateRegisteredUserRequest {
+  display_name?: string;
+  roles?: string[];
+  status?: RegisteredUserStatus;
+  reason?: string;
+  version?: number;
+}
+
+export interface RegisteredUserMutationResponse extends RegisteredUser {
+  revoked_sessions: number;
+  disconnected_rooms: string[];
+  synced_rooms: number;
+  sync_errors: ACLSyncError[];
+}
+
+export interface DeleteRegisteredUserResponse {
+  deleted: boolean;
+  user_id: string;
+  identity: string;
+  revoked_sessions: number;
+  disconnected_rooms: string[];
+  sync_errors: ACLSyncError[];
+}

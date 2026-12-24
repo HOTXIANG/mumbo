@@ -231,11 +231,31 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var showHiddenChannels: Bool = false
     @Published public private(set) var pendingPasswordPrompt: PendingChannelPasswordPrompt?
     @Published public private(set) var chatMessagesByChannel: [String: [MumboChatMessage]] = [:]
+    @Published public private(set) var chatHistoryCursorByChannel: [String: String] = [:]
+    @Published public private(set) var chatHistoryHasMoreByChannel: [String: Bool] = [:]
+    @Published public private(set) var isLoadingChatHistoryByChannel: Set<String> = []
+    @Published public private(set) var directMessagesByPeer: [String: [MumboChatMessage]] = [:]
+    @Published public private(set) var directHistoryCursorByPeer: [String: String] = [:]
+    @Published public private(set) var directHistoryHasMoreByPeer: [String: Bool] = [:]
+    @Published public private(set) var unreadCountsByChannel: [String: Int] = [:]
+    @Published public private(set) var directUnreadCountsByPeer: [String: Int] = [:]
+    @Published public private(set) var ignoredParticipantIDs: Set<String> = []
+    @Published public private(set) var focusedChannelID: String?
+    @Published public private(set) var focusedDirectPeerID: String?
+    @Published public private(set) var attachmentsByID: [String: MumboAttachment] = [:]
     @Published public private(set) var textStreamEventsByChannel: [String: [MumboTextMessage]] = [:]
     @Published public private(set) var byteStreamsByChannel: [String: [MumboByteStreamMessage]] = [:]
     @Published public private(set) var byteTransferProgress: [MumboByteTransferProgress] = []
     @Published public private(set) var seenMessageIDsByChannel: [String: Set<String>] = [:]
+    public let attachmentCache = MumboAttachmentCache()
+    private var seenClientMsgKeysByChannel: [String: Set<String>] = [:]
+    private var seenClientMsgKeysByPeer: [String: Set<String>] = [:]
     private var seenTextStreamKeysByChannel: [String: Set<String>] = [:]
+    private var unreadTracker = MumboUnreadTracker()
+    private var hasLoadedInitialPresence: Bool = false
+    /// In-memory only join JWT for authenticated messaging & attachment endpoints.
+    /// Never persisted to disk, logged, or exposed in descriptions.
+    private var activeJoinToken: String?
     private var mediaOperationGeneration: UInt64 = 0
     @Published public private(set) var e2eeStatus: MumboE2EEStatus = .disabled
     @Published public private(set) var channelMediaACL: ChannelMediaACL = .audioOnly
@@ -570,6 +590,16 @@ public final class MumboSessionStore: ObservableObject {
             }
             .store(in: &preferencesCancellables)
 
+        preferences.$inputChannelMapping
+            .sink { [weak self] mapping in
+                guard let self else { return }
+                let clamped = self.selectedInputDeviceChannelCount > 0
+                    ? mapping.clamped(forDeviceChannelCount: self.selectedInputDeviceChannelCount)
+                    : mapping
+                self.voiceTransport.setInputChannelMapping(clamped)
+            }
+            .store(in: &preferencesCancellables)
+
         preferences.$transmitMode
             .sink { [weak self] mode in
                 guard let self, self.transmitMode != mode else { return }
@@ -596,6 +626,7 @@ public final class MumboSessionStore: ObservableObject {
         ttsAnnouncer.updateConfiguration(preferences.ttsConfiguration)
         voiceTransport.setVADConfiguration(preferences.vadConfiguration)
         voiceTransport.setInputMicGain(preferences.inputMicGain)
+        voiceTransport.setInputChannelMapping(preferences.inputChannelMapping)
         if transmitMode != preferences.transmitMode {
             transmitMode = preferences.transmitMode
         } else {
@@ -849,7 +880,99 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     public func chatMessages(for channelID: String) -> [MumboChatMessage] {
-        chatMessagesByChannel[channelID] ?? []
+        let messages = chatMessagesByChannel[channelID] ?? []
+        if ignoredParticipantIDs.isEmpty {
+            return messages
+        }
+        return messages.filter { message in
+            message.kind == .systemEvent || !ignoredParticipantIDs.contains(message.senderID)
+        }
+    }
+
+    public func directMessages(for peerIdentity: String) -> [MumboChatMessage] {
+        let messages = directMessagesByPeer[peerIdentity] ?? []
+        if ignoredParticipantIDs.isEmpty {
+            return messages
+        }
+        return messages.filter { !ignoredParticipantIDs.contains($0.senderID) }
+    }
+
+    /// Returns merged chronological channel chat plus any cross-channel direct message cards
+    /// (excluding ignored users) for rendering inside `MessagesView`.
+    public func timelineMessages(for channelID: String) -> [MumboChatMessage] {
+        let channelMsgs = chatMessages(for: channelID)
+        let pmMsgs = directMessagesByPeer.values
+            .flatMap { $0 }
+            .filter { ignoredParticipantIDs.isEmpty || !ignoredParticipantIDs.contains($0.senderID) }
+        if pmMsgs.isEmpty {
+            return channelMsgs
+        }
+        return (channelMsgs + pmMsgs).sorted { lhs, rhs in
+            if lhs.sentAt != rhs.sentAt {
+                return lhs.sentAt < rhs.sentAt
+            }
+            if let lSeq = lhs.seq, let rSeq = rhs.seq, lSeq != rSeq {
+                return lSeq < rSeq
+            }
+            return lhs.clientMsgID < rhs.clientMsgID
+        }
+    }
+
+    public func unreadCount(forChannel channelID: String) -> Int {
+        unreadCountsByChannel[channelID] ?? 0
+    }
+
+    public func unreadCount(forDirectPeer peerIdentity: String) -> Int {
+        directUnreadCountsByPeer[peerIdentity] ?? 0
+    }
+
+    public var totalUnreadCount: Int {
+        unreadTracker.totalCount
+    }
+
+    public func setFocusedChannel(_ channelID: String?) {
+        focusedChannelID = channelID
+        if let channelID {
+            unreadTracker.clearChannel(channelID)
+            syncUnreadCounts()
+        }
+    }
+
+    public func setFocusedDirectPeer(_ peerIdentity: String?) {
+        focusedDirectPeerID = peerIdentity
+        if let peerIdentity {
+            unreadTracker.clearDirectPeer(peerIdentity)
+            syncUnreadCounts()
+        }
+    }
+
+    public func isParticipantIgnored(_ identity: String) -> Bool {
+        ignoredParticipantIDs.contains(identity)
+    }
+
+    public func setParticipantIgnored(id: String, ignored: Bool) {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != activeBookmark?.identity else { return }
+        if ignored {
+            ignoredParticipantIDs.insert(trimmed)
+        } else {
+            ignoredParticipantIDs.remove(trimmed)
+        }
+        if let serverKey = currentServerKey {
+            preferences.setParticipantIgnored(serverKey: serverKey, identity: trimmed, ignored: ignored)
+        }
+    }
+
+    /// Injects or updates the in-memory session join token (used for authenticated messaging/attachments).
+    /// Never logged or persisted.
+    public func setActiveJoinToken(_ token: String?) {
+        let trimmed = token?.trimmingCharacters(in: .whitespacesAndNewlines)
+        activeJoinToken = (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+
+    private func syncUnreadCounts() {
+        unreadCountsByChannel = unreadTracker.channelCounts
+        directUnreadCountsByPeer = unreadTracker.directPeerCounts
     }
 
     public func textStreamEvents(for channelID: String) -> [MumboTextMessage] {
@@ -863,6 +986,11 @@ public final class MumboSessionStore: ObservableObject {
     public func hasSeenMessage(id: UUID, in channelID: String) -> Bool {
         let key = MumboChatMessage.makeDeduplicationKey(channelID: channelID, messageID: id)
         return seenMessageIDsByChannel[channelID]?.contains(key) ?? false
+    }
+
+    public func hasSeenClientMsgID(_ clientMsgID: String, in channelID: String) -> Bool {
+        let key = MumboChatMessage.makeClientMsgDeduplicationKey(channelID: channelID, clientMsgID: clientMsgID)
+        return seenClientMsgKeysByChannel[channelID]?.contains(key) ?? false
     }
 
     public func latencyMs(for bookmarkID: UUID) -> Int? {
@@ -1039,24 +1167,25 @@ public final class MumboSessionStore: ObservableObject {
             )
 
             let previousServerKey = currentServerKey
+            let previousIdentity = activeBookmark?.identity
             let nextServerKey = ParticipantAudioPreference.canonicalServerKey(
                 serverID: info.serverID,
                 baseURLString: normalizedBookmark.baseURLString
             )
-            let isSwitchingServer: Bool = {
+            let isSwitchingServerOrIdentity: Bool = {
                 guard let previousServerKey else { return false }
-                return previousServerKey != nextServerKey
+                return previousServerKey != nextServerKey || previousIdentity != normalizedBookmark.identity
             }()
 
-            if isSwitchingServer {
+            if isSwitchingServerOrIdentity {
                 await stopLoopback(silent: true)
             }
-            if activeChannelID != nil || connectionState != .disconnected || isSwitchingServer {
+            if activeChannelID != nil || connectionState != .disconnected || isSwitchingServerOrIdentity {
                 await voiceTransport.disconnect()
                 activeChannelID = nil
             }
 
-            if isSwitchingServer {
+            if isSwitchingServerOrIdentity {
                 clearServerScopedState()
             }
 
@@ -1067,10 +1196,12 @@ public final class MumboSessionStore: ObservableObject {
             serverInfo = info
             channels = fetchedChannels
             serverParticipants = fetchedPresence
+            hasLoadedInitialPresence = true
             syncServerModerationFromPresence()
             channelFilterText = ""
             loadPersistedParticipantAudio(forServerKey: nextServerKey)
             loadPersistedChannelDisplayPreferences(forServerURL: normalizedBookmark.baseURLString)
+            ignoredParticipantIDs = preferences.ignoredParticipants(forServerKey: nextServerKey)
             showHiddenChannels = preferences.showHiddenChannels
             syncDuckingConfigToTransport()
             syncPrioritySpeakerOverridesToTransport()
@@ -1103,7 +1234,7 @@ public final class MumboSessionStore: ObservableObject {
             let (fetchedChannels, fetchedPresence) = try await (channelsTask, presenceTask)
             guard self.apiClient?.baseURL == apiClient.baseURL else { return }
             channels = fetchedChannels
-            serverParticipants = fetchedPresence
+            updateServerParticipants(fetchedPresence)
             syncServerModerationFromPresence()
             syncPrioritySpeakerOverridesToTransport()
         } catch {
@@ -1161,10 +1292,28 @@ public final class MumboSessionStore: ObservableObject {
 
     private func clearServerScopedState() {
         chatMessagesByChannel = [:]
+        chatHistoryCursorByChannel = [:]
+        chatHistoryHasMoreByChannel = [:]
+        isLoadingChatHistoryByChannel = []
+        directMessagesByPeer = [:]
+        directHistoryCursorByPeer = [:]
+        directHistoryHasMoreByPeer = [:]
+        unreadCountsByChannel = [:]
+        directUnreadCountsByPeer = [:]
+        unreadTracker.reset()
+        ignoredParticipantIDs = []
+        focusedChannelID = nil
+        focusedDirectPeerID = nil
+        attachmentsByID = [:]
+        attachmentCache.clearAll()
+        hasLoadedInitialPresence = false
+        activeJoinToken = nil
         textStreamEventsByChannel = [:]
         byteStreamsByChannel = [:]
         byteTransferProgress = []
         seenMessageIDsByChannel = [:]
+        seenClientMsgKeysByChannel = [:]
+        seenClientMsgKeysByPeer = [:]
         seenTextStreamKeysByChannel = [:]
         participantVolumes = [:]
         locallyMutedParticipantIDs = []
@@ -1311,6 +1460,7 @@ public final class MumboSessionStore: ObservableObject {
             }
 
             try await voiceTransport.connect(using: tokenResponse)
+            activeJoinToken = tokenResponse.token
             voiceTransport.setChannelMediaACL(channel.mediaACL)
             syncPrioritySpeakerOverridesToTransport()
             try await voiceTransport.setDeafened(targetDeafened)
@@ -1378,6 +1528,7 @@ public final class MumboSessionStore: ObservableObject {
             await stopLoopback(silent: true)
         }
         await voiceTransport.disconnect()
+        activeJoinToken = nil
         activeChannelID = nil
         syncFromTransport()
         await refreshChannelsAndPresence()
@@ -1854,6 +2005,14 @@ public final class MumboSessionStore: ObservableObject {
         audioSessionCoordinator.exitVADOnboarding(unconsumedToken: unconsumedToken)
     }
 
+    public var selectedInputDeviceChannelCount: Int {
+        guard let selectedID = selectedInputDeviceID,
+              let device = inputDevices.first(where: { $0.id == selectedID }) else {
+            return inputDevices.first(where: \.isDefault)?.channelCount ?? 0
+        }
+        return device.channelCount
+    }
+
     public func selectInputDevice(id: String) async {
         do {
             try await voiceTransport.selectInputDevice(id: id)
@@ -1919,20 +2078,396 @@ public final class MumboSessionStore: ObservableObject {
         syncFromTransport()
     }
 
-    public func sendChatMessage(_ text: String) async -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        guard case .connected = connectionState, activeChannelID != nil else {
-            showToast("Join a voice channel to send chat messages.", type: .error)
+    // MARK: - Persistent Chat, Direct Messages, Attachments & Unread State
+
+    /// Loads cursor-paginated channel history from `GET /api/v1/channels/{id}/messages`.
+    /// Merges results chronologically and deduplicates against live SSE / Text Stream messages.
+    @discardableResult
+    public func loadChannelHistory(
+        channelID: String,
+        loadMore: Bool = false,
+        limit: Int = 50
+    ) async -> Bool {
+        guard let apiClient else { return false }
+        guard !isLoadingChatHistoryByChannel.contains(channelID) else { return false }
+        if loadMore && chatHistoryHasMoreByChannel[channelID] == false {
             return false
         }
+        let cursor = loadMore ? chatHistoryCursorByChannel[channelID] : nil
+        isLoadingChatHistoryByChannel.insert(channelID)
+        defer { isLoadingChatHistoryByChannel.remove(channelID) }
+
         do {
-            try await voiceTransport.sendChatMessage(trimmed)
+            let response = try await apiClient.listChannelMessages(
+                channelID: channelID,
+                before: cursor,
+                limit: limit,
+                bearerToken: activeJoinToken
+            )
+            let chronological = response.messages.reversed().map {
+                MumboChatMessage.fromServerMessage($0, defaultChannelID: channelID)
+            }
+            for item in chronological {
+                upsertChannelMessage(item, fromHistory: true)
+            }
+            if let nextCursor = response.nextCursor, !nextCursor.isEmpty {
+                chatHistoryCursorByChannel[channelID] = nextCursor
+            } else if !response.hasMore {
+                chatHistoryCursorByChannel.removeValue(forKey: channelID)
+            }
+            chatHistoryHasMoreByChannel[channelID] = response.hasMore
             return true
         } catch {
-            showToast("Message failed: \(error.localizedDescription)", type: .error)
             return false
         }
+    }
+
+    @discardableResult
+    public func sendChatMessage(
+        _ text: String,
+        channelID: String? = nil,
+        attachmentIDs: [String] = [],
+        format: MumboMessageFormat = .plain
+    ) async -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !attachmentIDs.isEmpty else { return false }
+        let targetChannelID = channelID ?? activeChannelID
+
+        // Preserve offline MockVoiceTransport path when no control-plane join token is active.
+        guard let token = activeJoinToken, let apiClient, let targetChannelID else {
+            guard case .connected = connectionState, activeChannelID != nil else {
+                showToast("Join a voice channel to send chat messages.", type: .error)
+                return false
+            }
+            do {
+                try await voiceTransport.sendChatMessage(trimmed)
+                return true
+            } catch {
+                showToast("Message failed: \(error.localizedDescription)", type: .error)
+                return false
+            }
+        }
+
+        let clientUUID = UUID()
+        let clientMsgID = clientUUID.uuidString.lowercased()
+        let senderID = activeBookmark?.identity ?? "local"
+        let senderName = activeBookmark?.displayName ?? senderID
+        let optimistic = MumboChatMessage(
+            id: clientUUID,
+            clientMsgID: clientMsgID,
+            senderID: senderID,
+            senderName: senderName,
+            channelID: targetChannelID,
+            body: trimmed,
+            format: format,
+            deliveryState: .sending,
+            kind: .channel,
+            attachmentIDs: attachmentIDs,
+            sentAt: Date()
+        )
+        upsertChannelMessage(optimistic, fromHistory: false)
+        return await dispatchChannelMessage(optimistic, apiClient: apiClient, bearerToken: token)
+    }
+
+    /// Retries a previously failed optimistic message reusing the exact same `client_msg_id`
+    /// so the control plane handles the retry idempotently.
+    @discardableResult
+    public func retryChatMessage(clientMsgID: String, in channelID: String) async -> Bool {
+        guard let token = activeJoinToken, let apiClient else {
+            showToast("Rejoin channel to retry sending.", type: .error)
+            return false
+        }
+        let normalized = clientMsgID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let list = chatMessagesByChannel[channelID],
+              let idx = list.firstIndex(where: { $0.clientMsgID == normalized }),
+              list[idx].deliveryState == .failed else {
+            return false
+        }
+        let retrying = list[idx].withDeliveryState(.sending, failureReason: nil)
+        chatMessagesByChannel[channelID]?[idx] = retrying
+        return await dispatchChannelMessage(retrying, apiClient: apiClient, bearerToken: token)
+    }
+
+    private func dispatchChannelMessage(
+        _ optimistic: MumboChatMessage,
+        apiClient: MumboAPIClient,
+        bearerToken: String
+    ) async -> Bool {
+        let req = CreateMessageRequest(
+            clientMsgID: optimistic.clientMsgID,
+            senderIdentity: optimistic.senderID,
+            senderDisplayName: optimistic.senderName,
+            body: optimistic.body,
+            format: optimistic.format,
+            attachmentIDs: optimistic.attachmentIDs.isEmpty ? nil : optimistic.attachmentIDs
+        )
+        do {
+            let response = try await apiClient.sendChannelMessage(
+                channelID: optimistic.channelID,
+                request: req,
+                bearerToken: bearerToken
+            )
+            let reconciled = MumboChatMessage.fromServerMessage(
+                response.message,
+                defaultChannelID: optimistic.channelID
+            )
+            upsertChannelMessage(reconciled, fromHistory: false)
+            return true
+        } catch let MumboAPIError.httpError(statusCode, code, _)
+            where statusCode == 404
+                && code != "channel_not_found"
+                && optimistic.attachmentIDs.isEmpty
+                && activeChannelID == optimistic.channelID {
+            // Older server without #216 control-plane messaging: remove the pending
+            // HTTP placeholder and fall back cleanly to in-room LiveKit chat.
+            removeChannelMessage(clientMsgID: optimistic.clientMsgID, in: optimistic.channelID)
+            guard case .connected = connectionState else {
+                showToast("Not sent: join channel to send chat messages.", type: .error)
+                return false
+            }
+            do {
+                try await voiceTransport.sendChatMessage(optimistic.body)
+                return true
+            } catch {
+                showToast("Message failed: \(error.localizedDescription)", type: .error)
+                return false
+            }
+        } catch {
+            markChannelMessageFailed(
+                clientMsgID: optimistic.clientMsgID,
+                in: optimistic.channelID,
+                reason: "Not sent"
+            )
+            showToast("Not sent: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
+    private func removeChannelMessage(clientMsgID: String, in channelID: String) {
+        let normalized = clientMsgID.lowercased()
+        guard var list = chatMessagesByChannel[channelID],
+              let idx = list.firstIndex(where: { $0.clientMsgID == normalized }) else {
+            return
+        }
+        let removed = list.remove(at: idx)
+        chatMessagesByChannel[channelID] = list
+        let idKey = MumboChatMessage.makeDeduplicationKey(channelID: channelID, messageID: removed.id)
+        let clientKey = MumboChatMessage.makeClientMsgDeduplicationKey(channelID: channelID, clientMsgID: normalized)
+        seenMessageIDsByChannel[channelID]?.remove(idKey)
+        seenClientMsgKeysByChannel[channelID]?.remove(clientKey)
+    }
+
+    private func markChannelMessageFailed(clientMsgID: String, in channelID: String, reason: String) {
+        let normalized = clientMsgID.lowercased()
+        guard var list = chatMessagesByChannel[channelID],
+              let idx = list.firstIndex(where: { $0.clientMsgID == normalized }) else {
+            return
+        }
+        list[idx] = list[idx].withDeliveryState(.failed, failureReason: reason)
+        chatMessagesByChannel[channelID] = list
+    }
+
+    /// Loads cursor-paginated cross-channel direct message history with `peerIdentity`.
+    @discardableResult
+    public func loadDirectMessages(
+        peerIdentity: String,
+        loadMore: Bool = false,
+        limit: Int = 50
+    ) async -> Bool {
+        guard let apiClient, let token = activeJoinToken else { return false }
+        let peer = peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !peer.isEmpty else { return false }
+        let cursor = loadMore ? directHistoryCursorByPeer[peer] : nil
+        do {
+            let response = try await apiClient.listDirectMessages(
+                peerIdentity: peer,
+                before: cursor,
+                limit: limit,
+                bearerToken: token
+            )
+            let chronological = response.messages.reversed().map {
+                MumboChatMessage.fromServerMessage($0, defaultChannelID: activeChannelID ?? "root", recipientName: peer)
+            }
+            for msg in chronological {
+                upsertDirectMessage(msg, peerIdentity: peer, fromHistory: true)
+            }
+            if let nextCursor = response.nextCursor, !nextCursor.isEmpty {
+                directHistoryCursorByPeer[peer] = nextCursor
+            } else if !response.hasMore {
+                directHistoryCursorByPeer.removeValue(forKey: peer)
+            }
+            directHistoryHasMoreByPeer[peer] = response.hasMore
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Sends a cross-channel direct message with optimistic rendering and `client_msg_id`
+    /// deduplication so server echoes never duplicate the bubble.
+    @discardableResult
+    public func sendDirectMessage(
+        to peerIdentity: String,
+        displayName: String? = nil,
+        body: String,
+        attachmentIDs: [String] = [],
+        format: MumboMessageFormat = .plain
+    ) async -> Bool {
+        let trimmedPeer = peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPeer.isEmpty, (!trimmedBody.isEmpty || !attachmentIDs.isEmpty) else { return false }
+        guard let apiClient, let token = activeJoinToken else {
+            showToast("Join a channel to send direct messages.", type: .error)
+            return false
+        }
+        let clientUUID = UUID()
+        let clientMsgID = clientUUID.uuidString.lowercased()
+        let senderID = activeBookmark?.identity ?? "local"
+        let senderName = activeBookmark?.displayName ?? senderID
+        let peerLabel = (displayName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+            $0.isEmpty ? nil : $0
+        } ?? trimmedPeer
+        let optimistic = MumboChatMessage(
+            id: clientUUID,
+            clientMsgID: clientMsgID,
+            senderID: senderID,
+            senderName: senderName,
+            recipientID: trimmedPeer,
+            recipientName: peerLabel,
+            channelID: activeChannelID ?? "root",
+            body: trimmedBody,
+            format: format,
+            deliveryState: .sending,
+            kind: .directMessage,
+            attachmentIDs: attachmentIDs,
+            sentAt: Date()
+        )
+        upsertDirectMessage(optimistic, peerIdentity: trimmedPeer, fromHistory: false)
+        return await dispatchDirectMessage(optimistic, peerIdentity: trimmedPeer, apiClient: apiClient, bearerToken: token)
+    }
+
+    @discardableResult
+    public func retryDirectMessage(clientMsgID: String, peerIdentity: String) async -> Bool {
+        guard let apiClient, let token = activeJoinToken else { return false }
+        let normalized = clientMsgID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let list = directMessagesByPeer[peerIdentity],
+              let idx = list.firstIndex(where: { $0.clientMsgID == normalized }),
+              list[idx].deliveryState == .failed else {
+            return false
+        }
+        let retrying = list[idx].withDeliveryState(.sending, failureReason: nil)
+        directMessagesByPeer[peerIdentity]?[idx] = retrying
+        return await dispatchDirectMessage(retrying, peerIdentity: peerIdentity, apiClient: apiClient, bearerToken: token)
+    }
+
+    private func dispatchDirectMessage(
+        _ optimistic: MumboChatMessage,
+        peerIdentity: String,
+        apiClient: MumboAPIClient,
+        bearerToken: String
+    ) async -> Bool {
+        let req = CreateMessageRequest(
+            clientMsgID: optimistic.clientMsgID,
+            senderIdentity: optimistic.senderID,
+            senderDisplayName: optimistic.senderName,
+            body: optimistic.body,
+            format: optimistic.format,
+            attachmentIDs: optimistic.attachmentIDs.isEmpty ? nil : optimistic.attachmentIDs
+        )
+        do {
+            let response = try await apiClient.sendDirectMessage(
+                peerIdentity: peerIdentity,
+                request: req,
+                bearerToken: bearerToken
+            )
+            let reconciled = MumboChatMessage.fromServerMessage(
+                response.message,
+                defaultChannelID: optimistic.channelID,
+                recipientName: optimistic.recipientName
+            )
+            upsertDirectMessage(reconciled, peerIdentity: peerIdentity, fromHistory: false)
+            return true
+        } catch {
+            if var list = directMessagesByPeer[peerIdentity],
+               let idx = list.firstIndex(where: { $0.clientMsgID == optimistic.clientMsgID }) {
+                list[idx] = list[idx].withDeliveryState(.failed, failureReason: "Not sent")
+                directMessagesByPeer[peerIdentity] = list
+            }
+            showToast("Direct message not sent: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
+    /// Uploads a pre-compressed image via the authenticated attachment API (#315).
+    public func uploadImageAttachment(
+        data: Data,
+        mimeType: String,
+        filename: String,
+        channelID: String? = nil,
+        recipientIdentity: String? = nil
+    ) async throws -> MumboAttachment {
+        guard let apiClient, let token = activeJoinToken else {
+            throw MumboAPIError.httpError(
+                statusCode: 401,
+                code: "unauthorized",
+                message: "join a channel before uploading attachments"
+            )
+        }
+        let attachment = try await apiClient.uploadAttachment(
+            data: data,
+            mimeType: mimeType,
+            filename: filename,
+            channelID: recipientIdentity == nil ? (channelID ?? activeChannelID) : nil,
+            recipientIdentity: recipientIdentity,
+            bearerToken: token
+        )
+        attachmentsByID[attachment.id] = attachment
+        return attachment
+    }
+
+    /// Downloads an authenticated attachment (`thumb` or `original`) using in-memory LRU cache
+    /// scoped to `(serverKey, identity)` with ETag revalidation. Fails closed when no session
+    /// join token is active and never logs bearer JWTs.
+    public func loadAttachmentData(
+        id: String,
+        variant: MumboAttachmentVariant = .thumb
+    ) async throws -> Data {
+        guard let apiClient, let token = activeJoinToken else {
+            throw MumboAPIError.httpError(
+                statusCode: 401,
+                code: "unauthorized",
+                message: "join a channel to load attachments"
+            )
+        }
+        let serverKey = currentServerKey ?? ""
+        let identity = activeBookmark?.identity ?? ""
+        let cached = attachmentCache.get(id: id, variant: variant, serverKey: serverKey, identity: identity)
+        let result = try await apiClient.downloadAttachment(
+            id: id,
+            variant: variant,
+            bearerToken: token,
+            ifNoneMatch: cached?.eTag
+        )
+        switch result {
+        case .notModified:
+            if let cached { return cached.data }
+            throw MumboAPIError.invalidResponse
+        case let .data(data, mimeType, eTag):
+            attachmentCache.set(
+                id: id,
+                variant: variant,
+                data: data,
+                mimeType: mimeType,
+                eTag: eTag,
+                serverKey: serverKey,
+                identity: identity
+            )
+            return data
+        }
+    }
+
+    public func cleanupAttachmentPreviews() {
+        attachmentCache.cleanupTemporaryPreviews()
     }
 
     // MARK: - E2EE Controls (Redacted State, Zero Secret Retention)
@@ -2329,18 +2864,165 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     private func appendChatMessage(_ message: MumboChatMessage) {
+        upsertChannelMessage(message, fromHistory: false)
+    }
+
+    private func upsertChannelMessage(_ message: MumboChatMessage, fromHistory: Bool) {
         let targetChannelID = message.channelID.isEmpty ? (activeChannelID ?? "root") : message.channelID
-        let dedupKey = MumboChatMessage.makeDeduplicationKey(channelID: targetChannelID, messageID: message.id)
-        if seenMessageIDsByChannel[targetChannelID, default: []].contains(dedupKey) {
+        let idKey = MumboChatMessage.makeDeduplicationKey(channelID: targetChannelID, messageID: message.id)
+        let clientKey = MumboChatMessage.makeClientMsgDeduplicationKey(channelID: targetChannelID, clientMsgID: message.clientMsgID)
+        var list = chatMessagesByChannel[targetChannelID] ?? []
+
+        // Deduplicate & reconcile by client_msg_id, UUID, or serverMessageID.
+        if let existingIdx = list.firstIndex(where: {
+            $0.clientMsgID == message.clientMsgID
+                || $0.id == message.id
+                || (message.serverMessageID != nil && $0.serverMessageID == message.serverMessageID)
+        }) {
+            let existing = list[existingIdx]
+            if message.serverMessageID != nil && (existing.serverMessageID == nil || existing.deliveryState != .sent) {
+                let tsFormatter = ISO8601DateFormatter()
+                tsFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                list[existingIdx] = existing.reconciled(with: MumboMessage(
+                    id: message.serverMessageID!,
+                    seq: message.seq ?? existing.seq ?? 0,
+                    clientMsgID: message.clientMsgID,
+                    scope: message.kind == .treeBroadcast ? .tree : .channel,
+                    channelID: targetChannelID,
+                    senderIdentity: message.senderID,
+                    senderDisplayName: message.senderName,
+                    body: message.body,
+                    format: message.format,
+                    attachmentIDs: message.attachmentIDs.isEmpty ? nil : message.attachmentIDs,
+                    createdAt: tsFormatter.string(from: message.sentAt)
+                ))
+                chatMessagesByChannel[targetChannelID] = list
+            }
+            seenMessageIDsByChannel[targetChannelID, default: []].insert(idKey)
+            seenClientMsgKeysByChannel[targetChannelID, default: []].insert(clientKey)
             return
         }
-        seenMessageIDsByChannel[targetChannelID, default: []].insert(dedupKey)
-        chatMessagesByChannel[targetChannelID, default: []].append(message)
-        let localIdentity = activeBookmark?.identity
-        if message.senderID != localIdentity && message.senderID != "local" {
-            let sender = message.senderName.trimmingCharacters(in: .whitespacesAndNewlines)
-            let announcementText = sender.isEmpty ? message.body : "\(sender): \(message.body)"
-            ttsAnnouncer.announce(.chatMessageReceived, text: announcementText)
+        if seenMessageIDsByChannel[targetChannelID]?.contains(idKey) == true
+            || seenClientMsgKeysByChannel[targetChannelID]?.contains(clientKey) == true {
+            return
+        }
+
+        if message.kind == .systemEvent && MumboSystemEventSynthesizer.isAdjacentDuplicate(message, in: list) {
+            return
+        }
+
+        seenMessageIDsByChannel[targetChannelID, default: []].insert(idKey)
+        seenClientMsgKeysByChannel[targetChannelID, default: []].insert(clientKey)
+        if fromHistory {
+            list.append(message)
+            list.sort { lhs, rhs in
+                if lhs.sentAt != rhs.sentAt { return lhs.sentAt < rhs.sentAt }
+                if let lSeq = lhs.seq, let rSeq = rhs.seq, lSeq != rSeq { return lSeq < rSeq }
+                return lhs.clientMsgID < rhs.clientMsgID
+            }
+        } else {
+            list.append(message)
+        }
+        chatMessagesByChannel[targetChannelID] = list
+
+        if !fromHistory && message.kind != .systemEvent {
+            let isFromSelf = (message.senderID == activeBookmark?.identity)
+            let isFocused = (focusedChannelID == targetChannelID)
+            let isIgnored = ignoredParticipantIDs.contains(message.senderID)
+            unreadTracker.recordChannelMessage(
+                channelID: targetChannelID,
+                isFocused: isFocused,
+                isFromSelf: isFromSelf,
+                isIgnored: isIgnored
+            )
+            syncUnreadCounts()
+            if !isFromSelf && message.senderID != "local" && !isIgnored {
+                let sender = message.senderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let announcementText = sender.isEmpty ? message.body : "\(sender): \(message.body)"
+                ttsAnnouncer.announce(.chatMessageReceived, text: announcementText)
+            }
+        }
+    }
+
+    private func upsertDirectMessage(_ message: MumboChatMessage, peerIdentity: String, fromHistory: Bool) {
+        let clientKey = MumboChatMessage.makeClientMsgDeduplicationKey(channelID: "pm:\(peerIdentity)", clientMsgID: message.clientMsgID)
+        var list = directMessagesByPeer[peerIdentity] ?? []
+        if let existingIdx = list.firstIndex(where: {
+            $0.clientMsgID == message.clientMsgID
+                || $0.id == message.id
+                || (message.serverMessageID != nil && $0.serverMessageID == message.serverMessageID)
+        }) {
+            let existing = list[existingIdx]
+            if message.serverMessageID != nil && (existing.serverMessageID == nil || existing.deliveryState != .sent) {
+                let tsFormatter = ISO8601DateFormatter()
+                tsFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                list[existingIdx] = existing.reconciled(with: MumboMessage(
+                    id: message.serverMessageID!,
+                    seq: message.seq ?? existing.seq ?? 0,
+                    clientMsgID: message.clientMsgID,
+                    scope: .direct,
+                    senderIdentity: message.senderID,
+                    senderDisplayName: message.senderName,
+                    recipientIdentity: message.recipientID,
+                    body: message.body,
+                    format: message.format,
+                    attachmentIDs: message.attachmentIDs.isEmpty ? nil : message.attachmentIDs,
+                    createdAt: tsFormatter.string(from: message.sentAt)
+                ))
+                directMessagesByPeer[peerIdentity] = list
+            }
+            seenClientMsgKeysByPeer[peerIdentity, default: []].insert(clientKey)
+            return
+        }
+        if seenClientMsgKeysByPeer[peerIdentity]?.contains(clientKey) == true {
+            return
+        }
+        seenClientMsgKeysByPeer[peerIdentity, default: []].insert(clientKey)
+        list.append(message)
+        if fromHistory {
+            list.sort { lhs, rhs in
+                if lhs.sentAt != rhs.sentAt { return lhs.sentAt < rhs.sentAt }
+                if let lSeq = lhs.seq, let rSeq = rhs.seq, lSeq != rSeq { return lSeq < rSeq }
+                return lhs.clientMsgID < rhs.clientMsgID
+            }
+        }
+        directMessagesByPeer[peerIdentity] = list
+
+        if !fromHistory {
+            let isFromSelf = (message.senderID == activeBookmark?.identity)
+            let isFocused = (focusedDirectPeerID == peerIdentity)
+            let isIgnored = ignoredParticipantIDs.contains(message.senderID)
+            unreadTracker.recordDirectMessage(
+                peerID: peerIdentity,
+                isFocused: isFocused,
+                isFromSelf: isFromSelf,
+                isIgnored: isIgnored
+            )
+            syncUnreadCounts()
+            if !isFromSelf && message.senderID != "local" && !isIgnored {
+                let sender = message.senderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let announcementText = sender.isEmpty ? message.body : "\(sender): \(message.body)"
+                ttsAnnouncer.announce(.chatMessageReceived, text: announcementText)
+            }
+        }
+    }
+
+    private func updateServerParticipants(_ next: [PresenceParticipant]) {
+        let previous = serverParticipants
+        serverParticipants = next
+        guard hasLoadedInitialPresence else {
+            hasLoadedInitialPresence = true
+            return
+        }
+        let channelsByID = Dictionary(channels.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        let events = MumboSystemEventSynthesizer.diff(
+            previous: previous,
+            next: next,
+            channelsByID: channelsByID,
+            localIdentity: activeBookmark?.identity
+        )
+        for event in events {
+            upsertChannelMessage(event, fromHistory: false)
         }
     }
 
@@ -2352,6 +3034,9 @@ public final class MumboSessionStore: ObservableObject {
         }
         seenTextStreamKeysByChannel[targetChannelID, default: []].insert(dedupKey)
         textStreamEventsByChannel[targetChannelID, default: []].append(message)
+        if message.topic == MumboRealtimeTopics.textChat {
+            upsertChannelMessage(message.asChatMessage(), fromHistory: false)
+        }
     }
 
     private func appendByteStream(_ message: MumboByteStreamMessage) {
@@ -2590,6 +3275,9 @@ public final class MumboSessionStore: ObservableObject {
         outputDevices = voiceTransport.outputDevices
         selectedInputDeviceID = voiceTransport.selectedInputDeviceID
         selectedOutputDeviceID = voiceTransport.selectedOutputDeviceID
+        if selectedInputDeviceChannelCount > 0 {
+            preferences.clampInputChannelMapping(forDeviceChannelCount: selectedInputDeviceChannelCount)
+        }
         isRecording = voiceTransport.isRecording
         syncMediaFromTransport()
         syncE2EEFromTransport()
@@ -3019,9 +3707,15 @@ public final class MumboSessionStore: ObservableObject {
             }
         case "presence_updated":
             if let participants = event.participants {
-                serverParticipants = participants
+                updateServerParticipants(participants)
                 syncServerModerationFromPresence()
                 syncPrioritySpeakerOverridesToTransport()
+            }
+        case "message_created":
+            if let message = event.message, message.scope != .direct {
+                let targetChannelID = event.channelID ?? message.channelID ?? activeChannelID ?? "root"
+                let converted = MumboChatMessage.fromServerMessage(message, defaultChannelID: targetChannelID)
+                upsertChannelMessage(converted, fromHistory: false)
             }
         default:
             break
@@ -3037,7 +3731,7 @@ public final class MumboSessionStore: ObservableObject {
                 guard !Task.isCancelled, let self else { break }
                 guard let client = self.apiClient else { break }
                 if let fetched = try? await client.fetchPresence() {
-                    self.serverParticipants = fetched
+                    self.updateServerParticipants(fetched)
                     self.syncServerModerationFromPresence()
                     self.syncPrioritySpeakerOverridesToTransport()
                 }

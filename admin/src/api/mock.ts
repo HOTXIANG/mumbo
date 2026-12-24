@@ -44,15 +44,31 @@ import type {
   AuthState,
   Channel,
   ChannelListResponse,
+  ChannelRoleOverridesResponse,
+  CreateRBACRoleRequest,
+  CreateRegisteredUserRequest,
   DashboardSparklines,
+  DeleteRBACRoleResponse,
+  DeleteRegisteredUserResponse,
   DiagnosticEvent,
   EgressSnapshot,
   IngressSnapshot,
   MCPDiagnosticsResponse,
   MockScenario,
   PresenceFreshnessSource,
+  PutChannelRoleOverridesRequest,
+  PutChannelRoleOverridesResponse,
+  RBACRole,
+  RBACRoleListResponse,
+  RBACRoleMutationResponse,
   ReadinessResponse,
+  RegisteredUser,
+  RegisteredUserListQuery,
+  RegisteredUserListResponse,
+  RegisteredUserMutationResponse,
   UpdateChannelRequest,
+  UpdateRBACRoleRequest,
+  UpdateRegisteredUserRequest,
   WebhookDiagnosticsResponse,
 } from "./types.ts";
 
@@ -812,6 +828,106 @@ function buildInitialAgentDispatches(): AgentDispatchSnapshot[] {
   ];
 }
 
+function buildInitialRoles(): RBACRole[] {
+  return [
+    {
+      id: "owner",
+      name: "Owner",
+      description: "Full server ownership and administrative authority.",
+      rank: 100,
+      is_system: true,
+      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera", "write_acl"],
+      deny: [],
+      version: 1,
+      created_at: MOCK_REFERENCE_TIME,
+      updated_at: MOCK_REFERENCE_TIME,
+    },
+    {
+      id: "admin",
+      name: "Admin",
+      description: "Server administration, channel ACLs, and user management.",
+      rank: 80,
+      is_system: true,
+      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera", "write_acl"],
+      deny: [],
+      version: 1,
+      created_at: MOCK_REFERENCE_TIME,
+      updated_at: MOCK_REFERENCE_TIME,
+    },
+    {
+      id: "moderator",
+      name: "Moderator",
+      description: "Room moderation and full participation permissions.",
+      rank: 60,
+      is_system: true,
+      allow: ["traverse", "enter", "speak", "text_message", "screen_share", "screen_share_audio", "camera"],
+      deny: [],
+      version: 1,
+      created_at: MOCK_REFERENCE_TIME,
+      updated_at: MOCK_REFERENCE_TIME,
+    },
+    {
+      id: "member",
+      name: "Member",
+      description: "Standard registered server member.",
+      rank: 40,
+      is_system: true,
+      allow: ["traverse", "enter", "speak", "text_message"],
+      deny: [],
+      version: 1,
+      created_at: MOCK_REFERENCE_TIME,
+      updated_at: MOCK_REFERENCE_TIME,
+    },
+    {
+      id: "guest",
+      name: "Guest",
+      description: "Default low-privilege guest role.",
+      rank: 10,
+      is_system: true,
+      allow: ["traverse", "enter", "speak", "text_message"],
+      deny: [],
+      version: 1,
+      created_at: MOCK_REFERENCE_TIME,
+      updated_at: MOCK_REFERENCE_TIME,
+    },
+  ];
+}
+
+function buildInitialUsers(): RegisteredUser[] {
+  return [
+    {
+      id: "usr_001",
+      identity: "alice",
+      display_name: "Alice Chen",
+      roles: ["owner"],
+      status: "active",
+      version: 1,
+      created_at: "2026-12-20T09:00:00Z",
+      updated_at: "2026-12-20T09:00:00Z",
+    },
+    {
+      id: "usr_002",
+      identity: "bob",
+      display_name: "Bob Vance",
+      roles: ["moderator"],
+      status: "active",
+      version: 1,
+      created_at: "2026-12-21T14:30:00Z",
+      updated_at: "2026-12-21T14:30:00Z",
+    },
+    {
+      id: "usr_003",
+      identity: "carol",
+      display_name: "Carol Danvers",
+      roles: ["member"],
+      status: "active",
+      version: 1,
+      created_at: "2026-12-22T18:15:00Z",
+      updated_at: "2026-12-22T18:15:00Z",
+    },
+  ];
+}
+
 const ACTIVE_EGRESS_STATUSES = new Set(["EGRESS_STARTING", "EGRESS_ACTIVE", "EGRESS_ENDING"]);
 const VALID_EGRESS_FILE_TYPES = new Set(["", "DEFAULT", "DEFAULT_FILETYPE", "MP4", "OGG", "MP3"]);
 
@@ -836,6 +952,10 @@ export class MockOpsAPIClient implements OpsAPIClient {
   #nextEgressSeq = 3;
   #nextIngressSeq = 3;
   #nextDispatchSeq = 2;
+  #roles: RBACRole[] = buildInitialRoles();
+  #channelRoleOverrides: Record<string, ChannelRoleOverridesResponse> = {};
+  #users: RegisteredUser[] = buildInitialUsers();
+  #nextUserSeq = 4;
 
   constructor(options: MockOpsAPIClientOptions = {}) {
     this.#scenario = options.scenario ?? "healthy";
@@ -1881,6 +2001,244 @@ export class MockOpsAPIClient implements OpsAPIClient {
       current = this.#channels.find((c) => c.id === current!.parent_id);
     }
     return false;
+  }
+
+  async listRoles(): Promise<RBACRoleListResponse> {
+    this.#assertAuthorized();
+    const sorted = [...this.#roles].sort((a, b) => (b.rank - a.rank) || a.id.localeCompare(b.id));
+    return { roles: clone(sorted) };
+  }
+
+  async createRole(req: CreateRBACRoleRequest): Promise<RBACRole> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+    const id = req.id.trim().toLowerCase();
+    if (!id || !/^[a-z0-9_-]+$/.test(id)) {
+      throw new OpsAPIError(400, "invalid_rbac", "role id must contain only lowercase letters, digits, '-' or '_'");
+    }
+    if (this.#roles.some((r) => r.id === id)) {
+      throw new OpsAPIError(409, "role_already_exists", `role "${id}" already exists`);
+    }
+    const now = new Date().toISOString();
+    const created: RBACRole = {
+      id,
+      name: req.name.trim(),
+      description: req.description?.trim() ?? "",
+      rank: req.rank,
+      is_system: false,
+      allow: [...(req.allow ?? [])],
+      deny: [...(req.deny ?? [])],
+      version: 1,
+      created_at: now,
+      updated_at: now,
+    };
+    this.#roles.push(created);
+    return clone(created);
+  }
+
+  async updateRole(
+    roleId: string,
+    req: UpdateRBACRoleRequest,
+    expectedVersion?: number,
+  ): Promise<RBACRoleMutationResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+    const idx = this.#roles.findIndex((r) => r.id === roleId.trim().toLowerCase());
+    if (idx < 0) {
+      throw new OpsAPIError(404, "not_found", `role "${roleId}" not found`);
+    }
+    const existing = this.#roles[idx];
+    const ver = expectedVersion ?? req.version;
+    if (ver && ver !== existing.version) {
+      throw new OpsAPIError(409, "version_conflict", `expected version ${ver}, current version ${existing.version}`);
+    }
+    const updated: RBACRole = {
+      ...existing,
+      name: req.name !== undefined ? req.name.trim() : existing.name,
+      description: req.description !== undefined ? req.description.trim() : existing.description,
+      rank: req.rank !== undefined && !existing.is_system ? req.rank : existing.rank,
+      allow: req.allow !== undefined ? [...req.allow] : existing.allow,
+      deny: req.deny !== undefined ? [...req.deny] : existing.deny,
+      version: existing.version + 1,
+      updated_at: new Date().toISOString(),
+    };
+    this.#roles[idx] = updated;
+    return clone({ ...updated, synced_participants: 0, sync_errors: [] });
+  }
+
+  async deleteRole(roleId: string, expectedVersion?: number): Promise<DeleteRBACRoleResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+    const idx = this.#roles.findIndex((r) => r.id === roleId.trim().toLowerCase());
+    if (idx < 0) {
+      throw new OpsAPIError(404, "not_found", `role "${roleId}" not found`);
+    }
+    const existing = this.#roles[idx];
+    if (existing.is_system) {
+      throw new OpsAPIError(400, "system_role_protected", `built-in system role "${existing.id}" cannot be deleted`);
+    }
+    if (expectedVersion && expectedVersion !== existing.version) {
+      throw new OpsAPIError(409, "version_conflict", `expected version ${expectedVersion}, current version ${existing.version}`);
+    }
+    this.#roles.splice(idx, 1);
+    return { deleted: true, role_id: existing.id, synced_participants: 0, sync_errors: [] };
+  }
+
+  async getChannelRoleOverrides(channelId: string): Promise<ChannelRoleOverridesResponse> {
+    this.#assertAuthorized();
+    const existing = this.#channelRoleOverrides[channelId];
+    if (existing) {
+      return clone(existing);
+    }
+    return {
+      channel_id: channelId,
+      inherit_parent: true,
+      overrides: [],
+      inherited_overrides: [],
+      version: 0,
+      updated_at: MOCK_REFERENCE_TIME,
+    };
+  }
+
+  async putChannelRoleOverrides(
+    channelId: string,
+    req: PutChannelRoleOverridesRequest,
+    expectedVersion?: number,
+  ): Promise<PutChannelRoleOverridesResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+    const existing = this.#channelRoleOverrides[channelId];
+    const currentVersion = existing?.version ?? 0;
+    const ver = expectedVersion ?? req.version;
+    if (ver && ver !== currentVersion) {
+      throw new OpsAPIError(409, "version_conflict", `expected version ${ver}, current version ${currentVersion}`);
+    }
+    const saved: ChannelRoleOverridesResponse = {
+      channel_id: channelId,
+      inherit_parent: req.inherit_parent ?? true,
+      overrides: clone(req.overrides),
+      inherited_overrides: [],
+      version: currentVersion + 1,
+      updated_at: new Date().toISOString(),
+    };
+    this.#channelRoleOverrides[channelId] = saved;
+    return clone({
+      ...saved,
+      affected_channel_ids: [channelId],
+      synced_participants: 0,
+      sync_errors: [],
+    });
+  }
+
+  async listUsers(query?: RegisteredUserListQuery): Promise<RegisteredUserListResponse> {
+    this.#assertAuthorized();
+    let list = [...this.#users];
+    if (query?.status) {
+      list = list.filter((u) => u.status === query.status);
+    }
+    if (query?.role?.trim()) {
+      const r = query.role.trim().toLowerCase();
+      list = list.filter((u) => u.roles.includes(r));
+    }
+    if (query?.q?.trim()) {
+      const needle = query.q.trim().toLowerCase();
+      list = list.filter(
+        (u) =>
+          u.id.toLowerCase().includes(needle) ||
+          u.identity.toLowerCase().includes(needle) ||
+          u.display_name.toLowerCase().includes(needle),
+      );
+    }
+    list.sort((a, b) => a.identity.localeCompare(b.identity));
+    const total = list.length;
+    const offset = query?.offset ?? 0;
+    const limit = query?.limit ?? 50;
+    return { users: clone(list.slice(offset, offset + limit)), total };
+  }
+
+  async createUser(req: CreateRegisteredUserRequest): Promise<RegisteredUser> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+    const identity = req.identity.trim();
+    if (!identity) {
+      throw new OpsAPIError(400, "invalid_user", "identity is required");
+    }
+    if (this.#users.some((u) => u.identity.toLowerCase() === identity.toLowerCase())) {
+      throw new OpsAPIError(409, "user_already_exists", `identity "${identity}" already exists`);
+    }
+    const now = new Date().toISOString();
+    const created: RegisteredUser = {
+      id: req.id?.trim() || `usr_${String(this.#nextUserSeq++).padStart(3, "0")}`,
+      identity,
+      display_name: req.display_name?.trim() || identity,
+      roles: req.roles && req.roles.length > 0 ? [...req.roles] : ["member"],
+      status: "active",
+      version: 1,
+      created_at: now,
+      updated_at: now,
+    };
+    this.#users.push(created);
+    return clone(created);
+  }
+
+  async updateUser(
+    userId: string,
+    req: UpdateRegisteredUserRequest,
+    expectedVersion?: number,
+  ): Promise<RegisteredUserMutationResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+    const idx = this.#users.findIndex((u) => u.id === userId);
+    if (idx < 0) {
+      throw new OpsAPIError(404, "not_found", `user "${userId}" not found`);
+    }
+    const existing = this.#users[idx];
+    const ver = expectedVersion ?? req.version;
+    if (ver && ver !== existing.version) {
+      throw new OpsAPIError(409, "version_conflict", `expected version ${ver}, current version ${existing.version}`);
+    }
+    const updated: RegisteredUser = {
+      ...existing,
+      display_name: req.display_name !== undefined ? req.display_name.trim() : existing.display_name,
+      roles: req.roles !== undefined ? [...req.roles] : existing.roles,
+      status: req.status ?? existing.status,
+      version: existing.version + 1,
+      updated_at: new Date().toISOString(),
+    };
+    this.#users[idx] = updated;
+    const isDeactivating = updated.status === "deactivated";
+    return clone({
+      ...updated,
+      revoked_sessions: isDeactivating ? 1 : 0,
+      disconnected_rooms: [],
+      synced_rooms: isDeactivating ? 0 : 1,
+      sync_errors: [],
+    });
+  }
+
+  async deleteUser(
+    userId: string,
+    expectedVersion?: number,
+  ): Promise<DeleteRegisteredUserResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+    const idx = this.#users.findIndex((u) => u.id === userId);
+    if (idx < 0) {
+      throw new OpsAPIError(404, "not_found", `user "${userId}" not found`);
+    }
+    const existing = this.#users[idx];
+    if (expectedVersion && expectedVersion !== existing.version) {
+      throw new OpsAPIError(409, "version_conflict", `expected version ${expectedVersion}, current version ${existing.version}`);
+    }
+    this.#users.splice(idx, 1);
+    return {
+      deleted: true,
+      user_id: existing.id,
+      identity: existing.identity,
+      revoked_sessions: 1,
+      disconnected_rooms: [],
+      sync_errors: [],
+    };
   }
 
   #mockFreshness(): {

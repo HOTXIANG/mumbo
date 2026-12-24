@@ -26,6 +26,8 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
 	"github.com/HOTXIANG/mumbo/server/internal/profile"
+	"github.com/HOTXIANG/mumbo/server/internal/rbac"
+	"github.com/HOTXIANG/mumbo/server/internal/users"
 )
 
 const (
@@ -62,6 +64,9 @@ type Server struct {
 	adminUI                 http.Handler
 	policy                  policy.Store
 	acl                     acl.Store
+	rbac                    rbac.Store
+	users                   users.Store
+	sessionRevoker          users.SessionRevoker
 	disconnectHook          DisconnectHook
 	policyAuditHook         PolicyAuditHook
 	auditHook               AuditHook
@@ -81,6 +86,7 @@ type Server struct {
 	statusLimiter           *clientRateLimiter
 	loopbackLimiter         *clientRateLimiter
 	loopbackIdentityLimiter *clientRateLimiter
+	adminMutationLimiter    *clientRateLimiter
 	loopbackSessions        *loopbackSessionStore
 	logger                  *slog.Logger
 }
@@ -327,6 +333,12 @@ func NewHandlerWithOptions(
 	if s.acl == nil {
 		s.acl = acl.NewMemoryStore()
 	}
+	if s.rbac == nil {
+		s.rbac = rbac.NewMemoryStore()
+	}
+	if s.users == nil {
+		s.users = users.NewMemoryStore()
+	}
 	s.initAuthService()
 	if s.agents == nil && s.rooms != nil {
 		if ad, ok := s.rooms.(livekit.AgentDispatcher); ok {
@@ -365,6 +377,15 @@ func NewHandlerWithOptions(
 	}
 	if s.loopbackIdentityLimiter == nil {
 		s.loopbackIdentityLimiter = newClientRateLimiter(defaultLoopbackRateLimitPerMin, defaultRateLimitWindow, nil)
+	}
+	if s.adminMutationLimiter == nil {
+		limit := cfg.AdminMutationRateLimitPerMin
+		if limit == 0 {
+			limit = defaultAdminMutationRateLimitPerMin
+		}
+		if limit > 0 {
+			s.adminMutationLimiter = newClientRateLimiter(limit, defaultRateLimitWindow, nil)
+		}
 	}
 	if s.loopbackSessions == nil {
 		s.loopbackSessions = newLoopbackSessionStore(nil)
@@ -468,6 +489,8 @@ func NewHandlerWithOptions(
 		s.registerAdminRoutes(mux)
 		s.registerAdminPolicyRoutes(mux)
 		s.registerAdminACLRoutes(mux)
+		s.registerAdminRBACRoutes(mux)
+		s.registerAdminUserRoutes(mux)
 		s.registerAdminInviteRoutes(mux)
 		if cfg.AdminMountPath != "" {
 			s.mountAdminUI(mux, cfg.AdminMountPath)
@@ -688,14 +711,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListChannels(w http.ResponseWriter, r *http.Request) {
 	list := s.channels.List()
 	out := make([]channelWithPermissions, len(list))
-	subject := acl.Subject{Identity: callerIdentityFromPublicRequest(r)}
-	var allACLs map[string]acl.ChannelACL
-	if s.acl != nil {
-		if loaded, err := s.acl.List(r.Context()); err == nil {
-			allACLs = loaded
-		} else {
-			s.logger.Warn("failed to load channel ACLs for list response", "error", err)
-		}
+	identity := callerIdentityFromPublicRequest(r)
+	rbacSubj, _ := s.resolveRBACSubject(r.Context(), identity, nil, false)
+	rolesMap, overridesMap, allACLs, loadErr := s.loadPermissionState(r.Context())
+	if loadErr != nil {
+		s.logger.Warn("failed to load RBAC/ACL state for list response", "error", loadErr)
 	}
 	for i, ch := range list {
 		item := channelWithPermissions{Channel: ch}
@@ -703,7 +723,7 @@ func (s *Server) handleListChannels(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			path = []channel.Channel{ch}
 		}
-		perms := acl.Evaluate(path, allACLs, subject)
+		perms := rbac.Evaluate(path, rolesMap, overridesMap, allACLs, rbacSubj)
 		item.MyPermissions = &perms
 		out[i] = item
 	}
@@ -1092,6 +1112,17 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) enforceChannelEnterACL(w http.ResponseWriter, r *http.Request, channelID, identity string) (acl.EffectivePermissions, bool) {
+	if _, deactivated := s.resolveRBACSubject(r.Context(), identity, nil, false); deactivated {
+		if s.eventLog != nil {
+			s.eventLog.Record("token_denied", channelID, map[string]any{
+				"channel_id": channelID,
+				"identity":   identity,
+				"code":       "user_deactivated",
+			})
+		}
+		writeError(w, http.StatusForbidden, "user_deactivated", "user account is deactivated")
+		return acl.EffectivePermissions{}, false
+	}
 	perms, err := s.evaluateChannelPermissions(r.Context(), channelID, acl.Subject{Identity: identity})
 	if err != nil {
 		s.logger.Error("channel ACL evaluation failed", "channel_id", channelID, "error", err)

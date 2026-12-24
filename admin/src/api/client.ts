@@ -40,11 +40,27 @@ import type {
   AuthState,
   Channel,
   ChannelListResponse,
+  ChannelRoleOverridesResponse,
+  CreateRBACRoleRequest,
+  CreateRegisteredUserRequest,
+  DeleteRBACRoleResponse,
+  DeleteRegisteredUserResponse,
   ErrorResponse,
   IngressSnapshot,
   MCPDiagnosticsResponse,
+  PutChannelRoleOverridesRequest,
+  PutChannelRoleOverridesResponse,
+  RBACRole,
+  RBACRoleListResponse,
+  RBACRoleMutationResponse,
   ReadinessResponse,
+  RegisteredUser,
+  RegisteredUserListQuery,
+  RegisteredUserListResponse,
+  RegisteredUserMutationResponse,
   UpdateChannelRequest,
+  UpdateRBACRoleRequest,
+  UpdateRegisteredUserRequest,
   WebhookDiagnosticsResponse,
 } from "./types.ts";
 
@@ -138,6 +154,32 @@ export interface OpsAPIClient {
     channelId: string,
     dispatchId: string,
   ): Promise<AdminDeleteAgentDispatchResponse>;
+  listRoles(): Promise<RBACRoleListResponse>;
+  createRole(req: CreateRBACRoleRequest): Promise<RBACRole>;
+  updateRole(
+    roleId: string,
+    req: UpdateRBACRoleRequest,
+    expectedVersion?: number,
+  ): Promise<RBACRoleMutationResponse>;
+  deleteRole(roleId: string, expectedVersion?: number): Promise<DeleteRBACRoleResponse>;
+  getChannelRoleOverrides(channelId: string): Promise<ChannelRoleOverridesResponse>;
+  putChannelRoleOverrides(
+    channelId: string,
+    req: PutChannelRoleOverridesRequest,
+    expectedVersion?: number,
+  ): Promise<PutChannelRoleOverridesResponse>;
+  listUsers(query?: RegisteredUserListQuery): Promise<RegisteredUserListResponse>;
+  createUser(req: CreateRegisteredUserRequest): Promise<RegisteredUser>;
+  updateUser(
+    userId: string,
+    req: UpdateRegisteredUserRequest,
+    expectedVersion?: number,
+  ): Promise<RegisteredUserMutationResponse>;
+  deleteUser(
+    userId: string,
+    expectedVersion?: number,
+    reason?: string,
+  ): Promise<DeleteRegisteredUserResponse>;
   setBearerToken(token: string | null): void;
   setCsrfToken(token: string | null): void;
   getAuthState(): AuthState;
@@ -534,6 +576,108 @@ export class HttpOpsAPIClient implements OpsAPIClient {
       "DELETE",
       `/api/v1/admin/channels/${id}/agents/${disp}`,
     );
+  }
+
+  listRoles(): Promise<RBACRoleListResponse> {
+    return this.#request<RBACRoleListResponse>("GET", "/api/v1/admin/roles");
+  }
+
+  createRole(req: CreateRBACRoleRequest): Promise<RBACRole> {
+    return this.#request<RBACRole>("POST", "/api/v1/admin/roles", { body: req });
+  }
+
+  updateRole(
+    roleId: string,
+    req: UpdateRBACRoleRequest,
+    expectedVersion?: number,
+  ): Promise<RBACRoleMutationResponse> {
+    const id = encodeSegment(roleId, "roleId");
+    return this.#request<RBACRoleMutationResponse>("PATCH", `/api/v1/admin/roles/${id}`, {
+      body: req,
+      ifMatchVersion: expectedVersion ?? req.version,
+    });
+  }
+
+  deleteRole(roleId: string, expectedVersion?: number): Promise<DeleteRBACRoleResponse> {
+    const id = encodeSegment(roleId, "roleId");
+    const query = new URLSearchParams();
+    if (expectedVersion && expectedVersion > 0) {
+      query.set("version", String(Math.floor(expectedVersion)));
+    }
+    return this.#request<DeleteRBACRoleResponse>("DELETE", `/api/v1/admin/roles/${id}`, {
+      query: query.size > 0 ? query : undefined,
+      ifMatchVersion: expectedVersion,
+    });
+  }
+
+  getChannelRoleOverrides(channelId: string): Promise<ChannelRoleOverridesResponse> {
+    const id = encodeSegment(channelId, "channelId");
+    return this.#request<ChannelRoleOverridesResponse>(
+      "GET",
+      `/api/v1/admin/channels/${id}/role-overrides`,
+    );
+  }
+
+  putChannelRoleOverrides(
+    channelId: string,
+    req: PutChannelRoleOverridesRequest,
+    expectedVersion?: number,
+  ): Promise<PutChannelRoleOverridesResponse> {
+    const id = encodeSegment(channelId, "channelId");
+    return this.#request<PutChannelRoleOverridesResponse>(
+      "PUT",
+      `/api/v1/admin/channels/${id}/role-overrides`,
+      {
+        body: req,
+        ifMatchVersion: expectedVersion ?? req.version,
+      },
+    );
+  }
+
+  listUsers(query?: RegisteredUserListQuery): Promise<RegisteredUserListResponse> {
+    const params = new URLSearchParams();
+    if (query?.q?.trim()) params.set("q", query.q.trim());
+    if (query?.role?.trim()) params.set("role", query.role.trim());
+    if (query?.status) params.set("status", query.status);
+    if (query?.limit && query.limit > 0) params.set("limit", String(Math.floor(query.limit)));
+    if (query?.offset && query.offset > 0) params.set("offset", String(Math.floor(query.offset)));
+    return this.#request<RegisteredUserListResponse>("GET", "/api/v1/admin/users", {
+      query: params.size > 0 ? params : undefined,
+    });
+  }
+
+  createUser(req: CreateRegisteredUserRequest): Promise<RegisteredUser> {
+    return this.#request<RegisteredUser>("POST", "/api/v1/admin/users", { body: req });
+  }
+
+  updateUser(
+    userId: string,
+    req: UpdateRegisteredUserRequest,
+    expectedVersion?: number,
+  ): Promise<RegisteredUserMutationResponse> {
+    const id = encodeSegment(userId, "userId");
+    return this.#request<RegisteredUserMutationResponse>("PATCH", `/api/v1/admin/users/${id}`, {
+      body: req,
+      ifMatchVersion: expectedVersion ?? req.version,
+    });
+  }
+
+  deleteUser(
+    userId: string,
+    expectedVersion?: number,
+    reason?: string,
+  ): Promise<DeleteRegisteredUserResponse> {
+    const id = encodeSegment(userId, "userId");
+    const query = new URLSearchParams();
+    if (expectedVersion && expectedVersion > 0) {
+      query.set("version", String(Math.floor(expectedVersion)));
+    }
+    const body = reason?.trim() ? { reason: reason.trim() } : undefined;
+    return this.#request<DeleteRegisteredUserResponse>("DELETE", `/api/v1/admin/users/${id}`, {
+      body,
+      query: query.size > 0 ? query : undefined,
+      ifMatchVersion: expectedVersion,
+    });
   }
 
   async #request<T>(
