@@ -2123,6 +2123,8 @@ components:
           type: integer
           minimum: 0
           description: Maximum participants allowed (0 means unlimited)
+        audio_profile:
+          $ref: "#/components/schemas/ChannelAudioProfile"
         room_name:
           type: string
           description: Deterministic LiveKit room name mapped from this channel
@@ -2161,6 +2163,8 @@ components:
         max_users:
           type: integer
           minimum: 0
+        audio_profile:
+          $ref: "#/components/schemas/ChannelAudioProfile"
 
     CreateTokenRequest:
       type: object
@@ -2217,6 +2221,10 @@ components:
           type: string
         display_name:
           type: string
+        audio_profile:
+          $ref: "#/components/schemas/ChannelAudioProfile"
+        audio_preset:
+          $ref: "#/components/schemas/AudioProfilePreset"
         expires_at:
           type: string
           format: date-time
@@ -2895,6 +2903,70 @@ components:
         max_users:
           type: integer
           minimum: 0
+        audio_profile:
+          $ref: "#/components/schemas/ChannelAudioProfile"
+
+    ChannelAudioProfile:
+      type: string
+      enum:
+        - voice
+        - low_bandwidth
+        - music_hifi
+      default: voice
+      description: |
+        Channel-level audio quality and resilience preset:
+        - `voice` (default): 48 kHz mono Opus (32 kbps) with DTX, RED, in-band FEC, and recommended WebRTC AEC/NS/AGC.
+        - `low_bandwidth`: 48 kHz mono Opus (12 kbps) with DTX, RED, in-band FEC, and recommended WebRTC AEC/NS/AGC.
+        - `music_hifi`: 48 kHz stereo Opus (256 kbps, up to 510 kbps ceiling) with DTX disabled (`TF_NO_DTX`), RED, in-band FEC, and recommended NS/AGC off for DAW rack compatibility.
+        Note: Krisp NC/BVC is a LiveKit Cloud-only licensed feature and is not required by any preset.
+
+    AudioProfilePreset:
+      type: object
+      additionalProperties: false
+      required:
+        - profile
+        - max_bitrate_bps
+        - stereo
+        - dtx
+        - red
+        - in_band_fec
+        - sample_rate_hz
+        - recommended_aec
+        - recommended_ns
+        - recommended_agc
+        - noise_cancellation_mode
+      properties:
+        profile:
+          $ref: "#/components/schemas/ChannelAudioProfile"
+        max_bitrate_bps:
+          type: integer
+          minimum: 12000
+          maximum: 510000
+        stereo:
+          type: boolean
+        dtx:
+          type: boolean
+          description: When false, clients disable Opus DTX (LiveKit `TF_NO_DTX`).
+        red:
+          type: boolean
+          description: Enable Opus RED packet redundancy when supported by the SFU.
+        in_band_fec:
+          type: boolean
+        sample_rate_hz:
+          type: integer
+          enum: [48000]
+        recommended_aec:
+          type: boolean
+        recommended_ns:
+          type: boolean
+        recommended_agc:
+          type: boolean
+        noise_cancellation_mode:
+          type: string
+          enum:
+            - none
+            - webrtc_ns
+            - plugin_optional
 
     AdminRoomSummary:
       type: object

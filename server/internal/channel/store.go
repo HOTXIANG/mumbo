@@ -42,14 +42,15 @@ var (
 
 // Channel represents a node in Mumbo's hierarchical channel tree.
 type Channel struct {
-	ID          string    `json:"id"`
-	ParentID    *string   `json:"parent_id"`
-	Name        string    `json:"name"`
-	Description string    `json:"description"`
-	Position    int       `json:"position"`
-	MaxUsers    int       `json:"max_users"`
-	Room        string    `json:"room_name"`
-	CreatedAt   time.Time `json:"created_at"`
+	ID           string       `json:"id"`
+	ParentID     *string      `json:"parent_id"`
+	Name         string       `json:"name"`
+	Description  string       `json:"description"`
+	Position     int          `json:"position"`
+	MaxUsers     int          `json:"max_users"`
+	AudioProfile AudioProfile `json:"audio_profile,omitempty"`
+	Room         string       `json:"room_name"`
+	CreatedAt    time.Time    `json:"created_at"`
 }
 
 // RoomName returns the deterministic LiveKit room name mapped to this channel.
@@ -59,21 +60,23 @@ func (c Channel) RoomName() string {
 
 // CreateRequest describes parameters for creating a new channel.
 type CreateRequest struct {
-	ParentID    string `json:"parent_id"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Position    int    `json:"position"`
-	MaxUsers    int    `json:"max_users"`
+	ParentID     string `json:"parent_id"`
+	Name         string `json:"name"`
+	Description  string `json:"description"`
+	Position     int    `json:"position"`
+	MaxUsers     int    `json:"max_users"`
+	AudioProfile string `json:"audio_profile,omitempty"`
 }
 
 // UpdateRequest describes an atomic partial update to an existing channel.
 // Nil fields are left unchanged.
 type UpdateRequest struct {
-	ParentID    *string `json:"parent_id,omitempty"`
-	Name        *string `json:"name,omitempty"`
-	Description *string `json:"description,omitempty"`
-	Position    *int    `json:"position,omitempty"`
-	MaxUsers    *int    `json:"max_users,omitempty"`
+	ParentID     *string `json:"parent_id,omitempty"`
+	Name         *string `json:"name,omitempty"`
+	Description  *string `json:"description,omitempty"`
+	Position     *int    `json:"position,omitempty"`
+	MaxUsers     *int    `json:"max_users,omitempty"`
+	AudioProfile *string `json:"audio_profile,omitempty"`
 }
 
 // Store is a thread-safe hierarchical channel tree with optional persistence.
@@ -119,6 +122,11 @@ func NewPersistentStore(p Persistence) (*Store, error) {
 		if strings.TrimSpace(cloned.Room) == "" {
 			cloned.Room = DefaultRoomPrefix + id
 		}
+		profile, err := NormalizeAudioProfile(string(cloned.AudioProfile))
+		if err != nil {
+			return nil, fmt.Errorf("%w: persisted channel %q has invalid audio_profile", err, id)
+		}
+		cloned.AudioProfile = profile
 		channels[id] = cloned
 	}
 
@@ -135,14 +143,15 @@ func NewPersistentStore(p Persistence) (*Store, error) {
 
 func defaultRootChannel(createdAt time.Time) Channel {
 	return Channel{
-		ID:          RootChannelID,
-		ParentID:    nil,
-		Name:        "Root",
-		Description: "Default root channel",
-		Position:    0,
-		MaxUsers:    0,
-		Room:        DefaultRoomPrefix + RootChannelID,
-		CreatedAt:   createdAt,
+		ID:           RootChannelID,
+		ParentID:     nil,
+		Name:         "Root",
+		Description:  "Default root channel",
+		Position:     0,
+		MaxUsers:     0,
+		AudioProfile: AudioProfileVoice,
+		Room:         DefaultRoomPrefix + RootChannelID,
+		CreatedAt:    createdAt,
 	}
 }
 
@@ -242,6 +251,10 @@ func (s *Store) Create(req CreateRequest) (Channel, error) {
 	if req.MaxUsers < 0 {
 		return Channel{}, fmt.Errorf("%w: max_users must be non-negative", ErrInvalidInput)
 	}
+	audioProfile, err := NormalizeAudioProfile(req.AudioProfile)
+	if err != nil {
+		return Channel{}, err
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -262,14 +275,15 @@ func (s *Store) Create(req CreateRequest) (Channel, error) {
 
 	parentCopy := parentID
 	ch := Channel{
-		ID:          id,
-		ParentID:    &parentCopy,
-		Name:        name,
-		Description: description,
-		Position:    req.Position,
-		MaxUsers:    req.MaxUsers,
-		Room:        DefaultRoomPrefix + id,
-		CreatedAt:   s.now(),
+		ID:           id,
+		ParentID:     &parentCopy,
+		Name:         name,
+		Description:  description,
+		Position:     req.Position,
+		MaxUsers:     req.MaxUsers,
+		AudioProfile: audioProfile,
+		Room:         DefaultRoomPrefix + id,
+		CreatedAt:    s.now(),
 	}
 	s.channels[id] = ch
 	if s.persistence != nil {
@@ -345,6 +359,21 @@ func (s *Store) Update(id string, req UpdateRequest) (Channel, error) {
 		}
 		if *req.MaxUsers != prev.MaxUsers {
 			next.MaxUsers = *req.MaxUsers
+			changed = true
+		}
+	}
+
+	if req.AudioProfile != nil {
+		raw := strings.TrimSpace(*req.AudioProfile)
+		if raw == "" {
+			return Channel{}, fmt.Errorf("%w: audio_profile must not be empty", ErrInvalidInput)
+		}
+		profile, err := NormalizeAudioProfile(raw)
+		if err != nil {
+			return Channel{}, err
+		}
+		if profile != EffectiveAudioProfile(prev.AudioProfile) {
+			next.AudioProfile = profile
 			changed = true
 		}
 	}
@@ -455,18 +484,8 @@ func (s *Store) Delete(id string) error {
 func (s *Store) Reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	root := Channel{
-		ID:          RootChannelID,
-		ParentID:    nil,
-		Name:        "Root",
-		Description: "Default root channel",
-		Position:    0,
-		MaxUsers:    0,
-		Room:        DefaultRoomPrefix + RootChannelID,
-		CreatedAt:   s.now(),
-	}
 	s.channels = map[string]Channel{
-		RootChannelID: root,
+		RootChannelID: defaultRootChannel(s.now()),
 	}
 }
 

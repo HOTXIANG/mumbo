@@ -1,0 +1,134 @@
+import Foundation
+import LiveKit
+import MumboCore
+
+/// Stateless mapping from Mumbo's LiveKit-independent `AudioProcessingConfig`
+/// into LiveKit Swift SDK v2 audio capture, processing, publish, and room options.
+///
+/// OSS / Cloud Boundary:
+/// - Does NOT import or hard-depend on LiveKit Cloud Krisp / BVC.
+/// - `music_hifi` disables DTX (emitting LiveKit `TF_NO_DTX`), sets high-bitrate
+///   Opus encoding (`256 kbps`, ceiling `510 kbps`), enables RED, and bypasses
+///   voice NS/AGC to remain safe alongside a DAW AUv3 rack.
+public enum LiveKitAudioProfileMapper {
+    public static func makeAudioProcessingOptions(from config: AudioProcessingConfig) -> AudioProcessingOptions {
+        AudioProcessingOptions(
+            echoCancellation: config.echoCancellation,
+            autoGainControl: config.autoGainControl,
+            noiseSuppression: config.effectiveWebRTCNoiseSuppression,
+            highpassFilter: config.highpassFilter,
+            echoCancellationMode: .automatic,
+            autoGainControlMode: .automatic,
+            noiseSuppressionMode: .automatic,
+            highpassFilterMode: .automatic
+        )
+    }
+
+    public static func makeCaptureOptions(from config: AudioProcessingConfig) -> AudioCaptureOptions {
+        AudioCaptureOptions(
+            echoCancellation: config.echoCancellation,
+            autoGainControl: config.autoGainControl,
+            noiseSuppression: config.effectiveWebRTCNoiseSuppression,
+            highpassFilter: config.highpassFilter,
+            typingNoiseDetection: false,
+            echoCancellationMode: .automatic,
+            autoGainControlMode: .automatic,
+            noiseSuppressionMode: .automatic,
+            highpassFilterMode: .automatic
+        )
+    }
+
+    public static func makePublishOptions(
+        from config: AudioProcessingConfig,
+        streamName: String? = nil
+    ) -> AudioPublishOptions {
+        let clampedBitrate = max(
+            AudioProfilePreset.minOpusBitrateBps,
+            min(AudioProfilePreset.maxOpusBitrateBps, config.maxBitrateBps)
+        )
+        return AudioPublishOptions(
+            encoding: AudioEncoding(maxBitrate: clampedBitrate),
+            dtx: config.dtx,
+            red: config.red,
+            streamName: streamName
+        )
+    }
+
+    public static func makeRoomOptions(from config: AudioProcessingConfig) -> RoomOptions {
+        RoomOptions(
+            defaultAudioCaptureOptions: makeCaptureOptions(from: config),
+            defaultAudioPublishOptions: makePublishOptions(from: config)
+        )
+    }
+
+    public static func canAttachNoiseCancellationProvider(
+        _ provider: (any NoiseCancellationProvider)?,
+        for config: AudioProcessingConfig
+    ) -> Bool {
+        guard config.noiseCancellationMode == .pluginOptional,
+              let provider,
+              !provider.isCloudOnly,
+              provider.isAvailable else {
+            return false
+        }
+        return true
+    }
+}
+
+/// Composes an optional client-side `NoiseCancellationProvider` in front of any
+/// existing `AudioCustomProcessingDelegate` (such as `LiveKitAudioRackBridge`'s
+/// DAW AUv3 rack processor) without modifying `LiveKitAudioRackProcessor.swift`.
+public final class LiveKitNoiseCancellationProcessor: NSObject, AudioCustomProcessingDelegate, @unchecked Sendable {
+    public let provider: any NoiseCancellationProvider
+    public let downstream: (any AudioCustomProcessingDelegate)?
+
+    private var channelPointers: [UnsafeMutablePointer<Float>] = []
+
+    public init(
+        provider: any NoiseCancellationProvider,
+        downstream: (any AudioCustomProcessingDelegate)? = nil
+    ) {
+        self.provider = provider
+        self.downstream = downstream
+        super.init()
+    }
+
+    public var audioProcessingName: String {
+        "mumbo_nc_\(provider.providerID)"
+    }
+
+    public func audioProcessingInitialize(sampleRate sampleRateHz: Int, channels: Int) {
+        let clamped = max(1, min(2, channels))
+        channelPointers = []
+        channelPointers.reserveCapacity(clamped)
+        try? provider.prepare(sampleRateHz: sampleRateHz, channels: clamped)
+        downstream?.audioProcessingInitialize(sampleRate: sampleRateHz, channels: channels)
+    }
+
+    public func audioProcessingProcess(audioBuffer: LKAudioBuffer) {
+        let channels = audioBuffer.channels
+        let frames = audioBuffer.frames
+        guard channels > 0, frames > 0 else { return }
+
+        if channelPointers.count != channels {
+            channelPointers = (0..<channels).map { audioBuffer.rawBuffer(forChannel: $0) }
+        } else {
+            for ch in 0..<channels {
+                channelPointers[ch] = audioBuffer.rawBuffer(forChannel: ch)
+            }
+        }
+
+        channelPointers.withUnsafeBufferPointer { bufferPtr in
+            guard let base = bufferPtr.baseAddress else { return }
+            provider.processInPlace(channels: base, channelCount: channels, frameCount: frames)
+        }
+
+        downstream?.audioProcessingProcess(audioBuffer: audioBuffer)
+    }
+
+    public func audioProcessingRelease() {
+        channelPointers.removeAll()
+        provider.reset()
+        downstream?.audioProcessingRelease()
+    }
+}
