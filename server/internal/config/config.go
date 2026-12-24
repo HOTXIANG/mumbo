@@ -28,6 +28,14 @@ const (
 	DefaultTokenTTL = 2 * time.Hour
 	// DefaultDataPath is the default JSON file path for durable channel storage.
 	DefaultDataPath = "./data/channels.json"
+	// DefaultLiveKitRPCTimeout is the default HTTP timeout per LiveKit Twirp RPC call.
+	DefaultLiveKitRPCTimeout = 5 * time.Second
+	// DefaultLiveKitRPCMaxAttempts is the default maximum attempts per LiveKit Twirp RPC call.
+	DefaultLiveKitRPCMaxAttempts = 3
+	// DefaultLiveKitRPCRetryBaseDelay is the default initial exponential backoff delay.
+	DefaultLiveKitRPCRetryBaseDelay = 100 * time.Millisecond
+	// DefaultLiveKitRPCRetryMaxDelay is the default cap on exponential backoff delay.
+	DefaultLiveKitRPCRetryMaxDelay = 2 * time.Second
 	// DefaultMCPEnabled enables the native Streamable HTTP MCP endpoint by default.
 	DefaultMCPEnabled = true
 	// DefaultMCPPath is the default HTTP path for the Streamable HTTP MCP endpoint.
@@ -39,10 +47,14 @@ const (
 // Config holds runtime configuration for mumbo-server.
 type Config struct {
 	ListenAddr         string
-	LiveKitURL         string
-	LiveKitAPIKey      string
-	LiveKitAPISecret   string
-	DataPath           string
+	LiveKitURL               string
+	LiveKitAPIKey            string
+	LiveKitAPISecret         string
+	LiveKitRPCTimeout        time.Duration
+	LiveKitRPCMaxAttempts    int
+	LiveKitRPCRetryBaseDelay time.Duration
+	LiveKitRPCRetryMaxDelay  time.Duration
+	DataPath                 string
 	ServerName         string
 	ServerVersion      string
 	ProtocolVersion    string
@@ -68,10 +80,14 @@ func LoadFromEnv() (Config, error) {
 
 	cfg := Config{
 		ListenAddr:         envOrDefault("MUMBO_LISTEN_ADDR", DefaultListenAddr),
-		LiveKitURL:         envOrDefault("LIVEKIT_URL", DefaultLiveKitURL),
-		LiveKitAPIKey:      envOrDefault("LIVEKIT_API_KEY", DefaultLiveKitAPIKey),
-		LiveKitAPISecret:   envOrDefault("LIVEKIT_API_SECRET", DefaultLiveKitAPISecret),
-		DataPath:           dataPath,
+		LiveKitURL:               envOrDefault("LIVEKIT_URL", DefaultLiveKitURL),
+		LiveKitAPIKey:            envOrDefault("LIVEKIT_API_KEY", DefaultLiveKitAPIKey),
+		LiveKitAPISecret:         envOrDefault("LIVEKIT_API_SECRET", DefaultLiveKitAPISecret),
+		LiveKitRPCTimeout:        DefaultLiveKitRPCTimeout,
+		LiveKitRPCMaxAttempts:    DefaultLiveKitRPCMaxAttempts,
+		LiveKitRPCRetryBaseDelay: DefaultLiveKitRPCRetryBaseDelay,
+		LiveKitRPCRetryMaxDelay:  DefaultLiveKitRPCRetryMaxDelay,
+		DataPath:                 dataPath,
 		ServerName:         envOrDefault("MUMBO_SERVER_NAME", DefaultServerName),
 		ServerVersion:      envOrDefault("MUMBO_SERVER_VERSION", DefaultServerVersion),
 		ProtocolVersion:    DefaultProtocolVersion,
@@ -119,6 +135,38 @@ func LoadFromEnv() (Config, error) {
 		cfg.ShutdownTimeout = timeout
 	}
 
+	if raw := strings.TrimSpace(os.Getenv("LIVEKIT_RPC_TIMEOUT")); raw != "" {
+		timeout, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid LIVEKIT_RPC_TIMEOUT %q: %w", raw, err)
+		}
+		cfg.LiveKitRPCTimeout = timeout
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("LIVEKIT_RPC_MAX_ATTEMPTS")); raw != "" {
+		attempts, err := strconv.Atoi(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid LIVEKIT_RPC_MAX_ATTEMPTS %q: %w", raw, err)
+		}
+		cfg.LiveKitRPCMaxAttempts = attempts
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("LIVEKIT_RPC_RETRY_BASE_DELAY")); raw != "" {
+		delay, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid LIVEKIT_RPC_RETRY_BASE_DELAY %q: %w", raw, err)
+		}
+		cfg.LiveKitRPCRetryBaseDelay = delay
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("LIVEKIT_RPC_RETRY_MAX_DELAY")); raw != "" {
+		delay, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid LIVEKIT_RPC_RETRY_MAX_DELAY %q: %w", raw, err)
+		}
+		cfg.LiveKitRPCRetryMaxDelay = delay
+	}
+
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -144,6 +192,21 @@ func (c Config) Validate() error {
 	}
 	if c.ShutdownTimeout <= 0 {
 		return errors.New("shutdown timeout must be positive")
+	}
+	if c.LiveKitRPCTimeout <= 0 {
+		return errors.New("LIVEKIT_RPC_TIMEOUT must be positive")
+	}
+	if c.LiveKitRPCMaxAttempts <= 0 {
+		return errors.New("LIVEKIT_RPC_MAX_ATTEMPTS must be positive")
+	}
+	if c.LiveKitRPCRetryBaseDelay < 0 {
+		return errors.New("LIVEKIT_RPC_RETRY_BASE_DELAY must be non-negative")
+	}
+	if c.LiveKitRPCRetryMaxDelay < 0 {
+		return errors.New("LIVEKIT_RPC_RETRY_MAX_DELAY must be non-negative")
+	}
+	if c.LiveKitRPCRetryMaxDelay > 0 && c.LiveKitRPCRetryBaseDelay > c.LiveKitRPCRetryMaxDelay {
+		return errors.New("LIVEKIT_RPC_RETRY_MAX_DELAY must be >= LIVEKIT_RPC_RETRY_BASE_DELAY")
 	}
 	if c.MCPEnabled {
 		path := strings.TrimSpace(c.MCPPath)
