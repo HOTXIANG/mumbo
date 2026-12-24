@@ -63,7 +63,7 @@
   - 图片支持相册/粘贴/拖拽、缩略图缓存、全屏左右翻页画廊（iOS 手势缩放/下拉关；macOS QuickLook）
   - 富文本编辑器（描述/简介）提供 `Visual / Source` 双模式
 - **Preserve**：粘性分组阅读感、24pt 自动吸底阈值、`Cmd+Return` 换行、`Return` 发送、图片压缩反馈。
-- **Adapt（`#24`）**：淘汰 `MUMessagesDatabase` 临时库启动即删与内联 Base64 HTML，解决 `InfoViews` 无净化 XSS 风险；消息持久化、附件存储与富文本格式待 `#24` 决策。
+- **Adapt（`#24` / `#325` / `#358`）**：淘汰 `MUMessagesDatabase` 临时库启动即删与内联 Base64 HTML，解决 `InfoViews` 无净化 XSS 风险；Mumbo Apple 基准（PR `#357`）已落地控制面持久化历史（`Load earlier messages`）、跨频道紫色私信卡片、居中系统事件胶囊、原生 `AttributedString` 受限 Markdown（零 `WKWebView`，原始 HTML 转义、仅允许安全链接协议）、乐观发送 `Not sent` + `Retry` 与全屏缩放/翻页图片画廊（Light/Dark 参考截图见 `screenshots/macos-messages-chat-{light,dark}.png`、`screenshots/macos-messages-dm-{light,dark}.png` 与 `screenshots/macos-image-gallery-{light,dark}.png`，详细令牌见 [`README.md`](README.md) 第 9 节）。
 
 ## 6. User Audio Settings Popover & User Stats / Info
 
