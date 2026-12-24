@@ -307,6 +307,7 @@ export interface Channel {
   position: number;
   max_users: number;
   room_name: string;
+  e2ee_enabled?: boolean;
   created_at: string;
 }
 
@@ -397,4 +398,91 @@ export interface AdminModerationResponse {
   muted_track_sids?: string[];
   target_channel_id?: string;
   destination_room?: string;
+}
+
+export interface EgressSnapshot {
+  egress_id: string;
+  room_name: string;
+  status: string;
+  error?: string;
+  started_at?: string;
+  ended_at?: string;
+  updated_at?: string;
+}
+
+export interface AdminEgressListResponse {
+  items: EgressSnapshot[];
+}
+
+export interface AdminStartEgressRequest {
+  layout?: string;
+  audio_only?: boolean;
+  filepath?: string;
+  file_type?: string;
+  reason?: string;
+}
+
+export interface AdminEgressActionResponse {
+  egress: EgressSnapshot;
+  recording_notice: boolean;
+}
+
+export interface IngressSnapshot {
+  ingress_id: string;
+  name: string;
+  input_type: string;
+  url?: string;
+  room_name: string;
+  participant_identity: string;
+  participant_name?: string;
+  reusable: boolean;
+  enabled: boolean;
+  has_stream_key: boolean;
+  status?: string;
+  error?: string;
+}
+
+export interface AdminIngressListResponse {
+  items: IngressSnapshot[];
+}
+
+export interface AdminCreateIngressRequest {
+  input_type?: string;
+  name?: string;
+  room_name: string;
+  participant_identity: string;
+  participant_name?: string;
+  url?: string;
+  enable_transcoding?: boolean;
+  enabled?: boolean;
+  reason?: string;
+}
+
+export interface AgentDispatchSnapshot {
+  id: string;
+  agent_name: string;
+  room_name: string;
+  metadata?: string;
+  attributes?: Record<string, string>;
+  created_at?: string;
+  deleted_at?: string;
+}
+
+export interface AdminAgentDispatchListResponse {
+  channel_id: string;
+  room_name: string;
+  dispatches: AgentDispatchSnapshot[];
+}
+
+export interface AdminCreateAgentDispatchRequest {
+  agent_name: string;
+  metadata?: string;
+  attributes?: Record<string, string>;
+}
+
+export interface AdminDeleteAgentDispatchResponse {
+  channel_id: string;
+  room_name: string;
+  dispatch_id: string;
+  deleted: boolean;
 }

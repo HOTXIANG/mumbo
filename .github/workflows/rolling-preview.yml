@@ -41,8 +41,10 @@ jobs:
 
       - name: Build mumbo-core and mumbo-voice native libraries
         working-directory: core
+        shell: pwsh
         run: |
           cargo build --release -p mumbo-core
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
           cargo build --release -p mumbo-voice --features livekit
 
       - name: Build mumbo-server (windows/amd64)

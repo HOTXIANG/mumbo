@@ -21,6 +21,7 @@ security:
     auth: Optional Authorization Bearer token via MUMBO_MCP_AUTH_TOKEN.
     redaction: Never expose LIVEKIT_API_SECRET, MUMBO_MCP_AUTH_TOKEN, or raw minted JWTs in event logs.
     debug_tools_flag: MUMBO_MCP_DEBUG_TOOLS (defaults to true in local dev; set false in production).
+    admin_tools_flag: MUMBO_MCP_ADMIN_TOOLS (defaults to true in local dev; set false in production).
   client_debug_bridge:
     bind_policy: Strictly loopback only (127.0.0.1 / ::1 / localhost).
     origin_policy: Allow absent Origin or loopback origins only.
@@ -81,6 +82,18 @@ server:
           max_users:
             type: integer
             minimum: 0
+          audio_profile:
+            type: string
+            enum: [voice, low_bandwidth, music_hifi]
+          allow_screen_share:
+            type: boolean
+          allow_video:
+            type: boolean
+          e2ee_enabled:
+            type: boolean
+          e2ee_mode:
+            type: string
+            enum: [none, sframe_shared_key, sframe_ratchet]
     - name: delete_channel
       description: Delete a leaf channel by ID. The root channel and channels with children cannot be deleted.
       input_schema:
@@ -111,6 +124,10 @@ server:
           metadata:
             type: string
             maxLength: 2048
+          attributes:
+            type: object
+            additionalProperties:
+              type: string
     - name: list_events
       description: Query the recent control-plane diagnostic event ring buffer.
       input_schema:
@@ -162,6 +179,10 @@ server:
             type: object
             additionalProperties:
               type: string
+          attributes:
+            type: object
+            additionalProperties:
+              type: string
     - name: delete_agent_dispatch
       description: Cancel and delete an explicit LiveKit Agent dispatch from a channel.
       input_schema:
@@ -176,6 +197,148 @@ server:
             type: string
             minLength: 1
             maxLength: 128
+    - name: update_channel
+      admin_only: true
+      description: Partially update a channel's metadata, parent, position, capacity, audio profile, media ACLs, or E2EE setting.
+      input_schema:
+        type: object
+        required: [id]
+    - name: mint_privileged_token
+      admin_only: true
+      description: Mint a fine-grained LiveKit join token with explicit VideoGrant overrides (rejects agent/recorder on E2EE channels).
+      input_schema:
+        type: object
+        required: [channel_id, identity]
+    - name: list_rooms
+      admin_only: true
+      description: List configured channels combined with cached presence and live LiveKit room snapshots.
+      input_schema: { type: object, additionalProperties: false, properties: {} }
+    - name: list_room_participants
+      admin_only: true
+      description: List participants in a specific LiveKit room with moderation flags.
+      input_schema:
+        type: object
+        required: [room_name]
+    - name: kick_participant
+      admin_only: true
+      description: Kick a participant from a live LiveKit room.
+      input_schema:
+        type: object
+        required: [room_name, identity]
+    - name: mute_participant
+      admin_only: true
+      description: Server-mute or unmute a participant's published audio tracks (rejects unmuting a deafened participant).
+      input_schema:
+        type: object
+        required: [room_name, identity, muted]
+    - name: deafen_participant
+      admin_only: true
+      description: Server-deafen or undeafen a participant, preserving prior mute state for restoration.
+      input_schema:
+        type: object
+        required: [room_name, identity, deafened]
+    - name: move_participant
+      admin_only: true
+      description: Move a participant using SFU MoveParticipant, falling back to OSS PerformRpc fast channel switch.
+      input_schema:
+        type: object
+        required: [room_name, identity, target_channel_id]
+    - name: update_room_metadata
+      admin_only: true
+      description: Update LiveKit room metadata.
+      input_schema:
+        type: object
+        required: [room_name, metadata]
+    - name: update_participant_subscriptions
+      admin_only: true
+      description: Subscribe or unsubscribe a participant to/from specific track SIDs.
+      input_schema:
+        type: object
+        required: [room_name, identity, track_sids, subscribe]
+    - name: list_bans
+      admin_only: true
+      description: List identity and IP/CIDR ban rules.
+      input_schema: { type: object, additionalProperties: false, properties: { include_expired: { type: boolean } } }
+    - name: get_ban
+      admin_only: true
+      description: Get a single ban rule by ID.
+      input_schema: { type: object, required: [id] }
+    - name: create_ban
+      admin_only: true
+      description: Create an identity and/or IP/CIDR ban rule, optionally disconnecting active matching participants.
+      input_schema: { type: object }
+    - name: update_ban
+      admin_only: true
+      description: Update an existing ban rule with optional expected_version.
+      input_schema: { type: object, required: [id] }
+    - name: delete_ban
+      admin_only: true
+      description: Delete a ban rule by ID.
+      input_schema: { type: object, required: [id] }
+    - name: get_allowlist
+      admin_only: true
+      description: Get current allowlist enforcement mode and entries.
+      input_schema: { type: object, additionalProperties: false, properties: {} }
+    - name: set_allowlist_mode
+      admin_only: true
+      description: Set allowlist enforcement mode ('off' or 'enforce').
+      input_schema: { type: object, required: [mode] }
+    - name: upsert_allowlist_entry
+      admin_only: true
+      description: Add or update an identity on the allowlist.
+      input_schema: { type: object, required: [identity] }
+    - name: delete_allowlist_entry
+      admin_only: true
+      description: Remove an identity from the allowlist.
+      input_schema: { type: object, required: [identity] }
+    - name: list_egress
+      admin_only: true
+      description: List LiveKit Egress recording sessions.
+      input_schema: { type: object }
+    - name: start_egress
+      admin_only: true
+      description: Start a Room Composite Egress recording on a non-E2EE channel.
+      input_schema: { type: object, required: [room_name] }
+    - name: stop_egress
+      admin_only: true
+      description: Stop an active LiveKit Egress recording.
+      input_schema: { type: object, required: [egress_id] }
+    - name: list_ingress
+      admin_only: true
+      description: List LiveKit Ingress endpoints (stream keys redacted).
+      input_schema: { type: object }
+    - name: create_ingress
+      admin_only: true
+      description: Create a LiveKit Ingress endpoint (returns redacted metadata).
+      input_schema: { type: object, required: [room_name, participant_identity] }
+    - name: delete_ingress
+      admin_only: true
+      description: Delete a LiveKit Ingress endpoint by ID.
+      input_schema: { type: object, required: [ingress_id] }
+    - name: get_readiness
+      admin_only: true
+      description: Run redacted dependency readiness probes (/readyz equivalent).
+      input_schema: { type: object, additionalProperties: false, properties: {} }
+    - name: get_overview
+      admin_only: true
+      description: Return server runtime overview including uptime, Go stats, counts, readiness, and MCP summary.
+      input_schema: { type: object, additionalProperties: false, properties: {} }
+    - name: get_redacted_config
+      admin_only: true
+      description: Return allowlisted effective runtime configuration with secret values strictly redacted.
+      input_schema: { type: object, additionalProperties: false, properties: {} }
+    - name: list_audit_log
+      admin_only: true
+      description: Query the redacted control-plane audit log newest-first with optional filters and cursor pagination.
+      input_schema: { type: object }
+    - name: get_webhook_diagnostics
+      admin_only: true
+      description: Return LiveKit webhook verification counters and redacted failure summaries.
+      input_schema: { type: object, additionalProperties: false, properties: {} }
+    - name: get_mcp_diagnostics
+      admin_only: true
+      description: Return registered MCP capabilities and per-tool call/error counters.
+      input_schema: { type: object, additionalProperties: false, properties: {} }
     - name: simulate_webhook
       debug_only: true
       description: Inject a synthetic LiveKit webhook event into presence and event logs for offline debugging.
@@ -223,6 +386,26 @@ server:
       name: Control Plane Endpoints
       mime_type: application/json
       description: Summary of Mumbo HTTP control-plane endpoints and MCP interface.
+    - uri: mumbo://server/overview
+      name: Server Overview
+      mime_type: application/json
+      admin_only: true
+      description: Runtime overview, Go stats, counts, readiness, and MCP summary.
+    - uri: mumbo://server/config
+      name: Redacted Config
+      mime_type: application/json
+      admin_only: true
+      description: Allowlisted effective server configuration with all secrets redacted.
+    - uri: mumbo://server/audit
+      name: Audit Log
+      mime_type: application/json
+      admin_only: true
+      description: Recent redacted control-plane audit log entries.
+    - uri: mumbo://server/policy
+      name: Access Policy
+      mime_type: application/json
+      admin_only: true
+      description: Current allowlist mode/entries and active bans.
 
   prompts:
     - name: debug_channel_join
@@ -243,6 +426,12 @@ server:
         - name: room_name
           description: Optional room name to use during simulated webhook verification.
           required: false
+    - name: audit_access_policy
+      description: Audit active bans, allowlist enforcement mode, E2EE channel policies, and recent audit log entries.
+      arguments: []
+    - name: e2e_full_feature_verification
+      description: Run a complete AI-agent verification pass across channels, policy, tokens, rooms, E2EE fail-closed rules, diagnostics, and redaction.
+      arguments: []
 
 client:
   name: mumbo-client-debug-bridge

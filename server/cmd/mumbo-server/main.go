@@ -117,7 +117,19 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	defer stop()
 
 	if mcpStdio {
+		healthChecker := observability.NewChecker(observability.CheckerOptions{
+			DataPath:  cfg.DataPath,
+			RedisAddr: cfg.RedisAddr,
+		})
 		mcpServer := mcp.NewMumboServer(cfg, store, minter, eventLog, mcpPresence)
+		mcpServer.SetDependencies(mcp.Dependencies{
+			Policy:          policyStore,
+			Audit:           auditStore,
+			Health:          healthChecker,
+			PresenceTracker: tracker,
+			WebhookDiag:     func() any { return webhookDiag.Snapshot() },
+			StartedAt:       startedAt,
+		})
 		logger.Info("mumbo-server MCP stdio mode started", "version", cfg.ServerVersion)
 		return mcpServer.ServeStdio(ctx, os.Stdin, os.Stdout)
 	}
@@ -174,7 +186,18 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	var mcpServer *mcp.Server
 	if cfg.MCPEnabled {
 		mcpServer = mcp.NewMumboServer(cfg, store, minter, eventLog, mcpPresence)
-		mcpServer.SetAgentDispatcher(roomManager)
+		mcpServer.SetDependencies(mcp.Dependencies{
+			Rooms:           roomManager,
+			Egress:          roomManager,
+			Ingress:         roomManager,
+			Agents:          roomManager,
+			Policy:          policyStore,
+			Audit:           auditStore,
+			Health:          healthChecker,
+			PresenceTracker: tracker,
+			WebhookDiag:     func() any { return webhookDiag.Snapshot() },
+			StartedAt:       startedAt,
+		})
 	}
 
 	opts := []api.Option{

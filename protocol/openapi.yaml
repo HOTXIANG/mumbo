@@ -163,6 +163,18 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Per-IP channel creation rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying channel creation
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/channels/{id}:
     parameters:
@@ -286,6 +298,18 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
           description: Channel has reached its configured max_users capacity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Per-IP token minting rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying token creation
+              schema:
+                type: integer
+                minimum: 1
           content:
             application/json:
               schema:

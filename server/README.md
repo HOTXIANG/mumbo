@@ -26,6 +26,7 @@ Contract specification: [`../protocol/openapi.yaml`](../protocol/openapi.yaml).
 | `MUMBO_MCP_PATH` | `/mcp` | HTTP path for the MCP endpoint |
 | `MUMBO_MCP_AUTH_TOKEN` | _(empty)_ | Optional `Authorization: Bearer` token protecting `/mcp` |
 | `MUMBO_MCP_DEBUG_TOOLS` | `true` | Enable synthetic `simulate_webhook` and `reset_dev_state` tools (set `false` in production) |
+| `MUMBO_MCP_ADMIN_TOOLS` | `true` | Enable operator/admin MCP tools (moderation, bans, allowlist, Egress/Ingress, privileged tokens, readiness/overview/audit/config; set `false` in production) |
 | `MUMBO_MCP_STDIO` | `false` | Serve MCP over stdin/stdout (logs redirected to stderr) |
 
 ## Endpoints
