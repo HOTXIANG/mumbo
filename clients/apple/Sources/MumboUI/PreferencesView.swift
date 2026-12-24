@@ -62,7 +62,7 @@ public enum MumboNotificationAuthorizationState: String, Equatable, Sendable {
     }
 }
 
-/// Unified Preferences view (Audio, Audio Rack, Appearance, Notifications, Logging, About).
+/// Unified Preferences view (Audio, Audio Rack, Account, Appearance, Notifications, Logging, About).
 public struct PreferencesView: View {
     @ObservedObject var store: MumboSessionStore
     @ObservedObject var preferences: MumboPreferencesStore
@@ -72,6 +72,7 @@ public struct PreferencesView: View {
     @Environment(\.openURL) private var openURL
 
     @State private var showingMixer = false
+    @State private var showingLogoutConfirmation = false
     @State private var pendingVADToken: MumboAudioPreserveToken?
     @State private var notificationAuthState: MumboNotificationAuthorizationState = .notDetermined
     @State private var viewerMinLevel: MumboLogLevel = .verbose
@@ -135,6 +136,9 @@ public struct PreferencesView: View {
                 rackTab
                     .tabItem { Label(l10n("Audio Rack"), systemImage: "slider.horizontal.3") }
 
+                accountTab
+                    .tabItem { Label(l10n("Account"), systemImage: "person.crop.circle") }
+
                 appearanceTab
                     .tabItem { Label(l10n("Appearance"), systemImage: "paintbrush") }
 
@@ -161,6 +165,12 @@ public struct PreferencesView: View {
                         rackTab.navigationTitle(l10n("Audio Rack"))
                     } label: {
                         Label(l10n("Audio Rack"), systemImage: "slider.horizontal.3")
+                    }
+
+                    NavigationLink {
+                        accountTab.navigationTitle(l10n("Account"))
+                    } label: {
+                        Label(l10n("Account"), systemImage: "person.crop.circle")
                     }
 
                     NavigationLink {
@@ -200,6 +210,14 @@ public struct PreferencesView: View {
                 preferences: preferences,
                 preserveToken: token
             )
+        }
+        .alert(l10n("Log Out & Clear Credentials?"), isPresented: $showingLogoutConfirmation) {
+            Button(l10n("Log Out"), role: .destructive) {
+                Task { await store.logoutAndClearCredentials() }
+            }
+            Button(l10n("Cancel"), role: .cancel) {}
+        } message: {
+            Text(l10n("This revokes your active refresh token on the server and removes all stored Keychain credentials for this server."))
         }
         .fileExporter(
             isPresented: $showingLogExporter,
@@ -453,6 +471,106 @@ public struct PreferencesView: View {
                         Task { await rackManager.exitSafeMode() }
                     }
                 }
+            }
+        }
+        #if os(macOS)
+        .formStyle(.grouped)
+        #endif
+    }
+
+    // MARK: - Account & Secure Storage
+
+    private var accountTab: some View {
+        Form {
+            Section(l10n("Identity")) {
+                if let identity = store.resolvedIdentity {
+                    LabeledContent(l10n("Type")) {
+                        HStack(spacing: 6) {
+                            Text(l10n(identity.identityTypeLabel))
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(
+                                    (identity.isGuest ? Color.secondary : Color.accentColor).opacity(0.14),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(identity.isGuest ? Color.secondary : Color.accentColor)
+                            Text("(\(l10n(identity.providerLabel)))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    LabeledContent(l10n("User ID")) {
+                        Text(identity.userID)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                    }
+                    LabeledContent(l10n("Display Name")) {
+                        Text(identity.displayName)
+                    }
+                    if let username = identity.username, !username.isEmpty {
+                        LabeledContent(l10n("Username")) {
+                            Text("@\(username)")
+                                .font(.caption.monospaced())
+                        }
+                    }
+                    LabeledContent(l10n("Roles")) {
+                        if identity.roles.isEmpty {
+                            Text(l10n("None"))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            HStack(spacing: 4) {
+                                ForEach(identity.roles, id: \.self) { role in
+                                    Text(role)
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.secondary.opacity(0.14), in: Capsule())
+                                }
+                            }
+                        }
+                    }
+                    LabeledContent(l10n("Server Scope")) {
+                        Text(identity.canonicalServerURL)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                } else {
+                    Text(l10n("Connect to a server or sign in to inspect your resolved identity."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section(l10n("Secure Storage")) {
+                LabeledContent(l10n("Vault")) {
+                    Text(l10n("Keychain (This Device Only)"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                LabeledContent(l10n("Status")) {
+                    if store.isCredentialStoreLocked {
+                        Label(l10n("Locked — reconnect paused"), systemImage: "lock.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    } else if store.hasStoredAuthSession {
+                        Label(l10n("Credentials Stored"), systemImage: "checkmark.shield.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    } else {
+                        Text(l10n("No stored session"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Button(role: .destructive) {
+                    showingLogoutConfirmation = true
+                } label: {
+                    Label(l10n("Log Out & Clear Credentials"), systemImage: "rectangle.portrait.and.arrow.right")
+                }
+                .disabled(store.resolvedIdentity == nil && !store.isConnectedToServer)
             }
         }
         #if os(macOS)

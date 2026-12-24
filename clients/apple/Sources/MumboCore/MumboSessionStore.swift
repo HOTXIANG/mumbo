@@ -226,6 +226,7 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var selectedOutputDeviceID: String?
     @Published public private(set) var participantVolumes: [String: Double] = [:]
     @Published public private(set) var locallyMutedParticipantIDs: Set<String> = []
+    @Published public private(set) var participantSocialPreferences: [String: ParticipantSocialPreference] = [:]
     @Published public private(set) var pinnedChannelIDs: Set<String> = []
     @Published public private(set) var hiddenChannelIDs: Set<String> = []
     @Published public private(set) var showHiddenChannels: Bool = false
@@ -307,6 +308,12 @@ public final class MumboSessionStore: ObservableObject {
     @Published public var toast: MumboToast?
     @Published public private(set) var isLoading: Bool = false
     @Published public private(set) var serverLatencyMs: Int?
+    @Published public private(set) var resolvedIdentity: MumboResolvedIdentitySummary?
+    @Published public private(set) var isCredentialStoreLocked: Bool = false
+
+    public var hasStoredAuthSession: Bool {
+        resolvedIdentity?.hasStoredCredentials ?? false
+    }
 
     public var activeServerLatencyTier: MumboLatencyTier {
         if let activeID = activeBookmark?.id, pingTracker.activeGeneration(for: activeID) != nil || pingTracker.latencyMs(for: activeID) != nil || pingTracker.isFailed(for: activeID) {
@@ -419,6 +426,9 @@ public final class MumboSessionStore: ObservableObject {
     public let audioSessionCoordinator: MumboAudioSessionCoordinator
     public private(set) var preferences: MumboPreferencesStore
     private let userDefaults: UserDefaults
+    private let credentialStore: any MumboSecureCredentialStore
+    private var identityCache = MumboResolvedIdentityCache()
+    private var activeAuthSession: MumboStoredAuthSession?
     private let bookmarksStorageKey: String
     private let recentServersStorageKey: String
     private let apiClientFactory: @Sendable (URL) -> MumboAPIClient
@@ -457,6 +467,7 @@ public final class MumboSessionStore: ObservableObject {
         voiceTransport: VoiceTransport? = nil,
         audioSessionCoordinator: MumboAudioSessionCoordinator = MumboAudioSessionCoordinator(),
         userDefaults: UserDefaults = .standard,
+        credentialStore: (any MumboSecureCredentialStore)? = nil,
         preferences: MumboPreferencesStore? = nil,
         bookmarksStorageKey: String = MumboSessionStore.defaultBookmarksStorageKey,
         recentServersStorageKey: String = MumboSessionStore.defaultRecentServersStorageKey,
@@ -474,6 +485,7 @@ public final class MumboSessionStore: ObservableObject {
         self.voiceTransport = voiceTransport ?? MockVoiceTransport()
         self.audioSessionCoordinator = audioSessionCoordinator
         self.userDefaults = userDefaults
+        self.credentialStore = credentialStore ?? MumboKeychainCredentialStore()
         self.preferences = preferences ?? MumboPreferencesStore(userDefaults: userDefaults)
         self.bookmarksStorageKey = bookmarksStorageKey
         self.recentServersStorageKey = recentServersStorageKey
@@ -544,6 +556,7 @@ public final class MumboSessionStore: ObservableObject {
         observePreferences()
         syncPreferencesToTransport()
         if let serverKey = currentServerKey {
+            loadPersistedParticipantSocialPreferences(forServerKey: serverKey)
             loadPersistedParticipantAudio(forServerKey: serverKey)
             Task { [weak self] in
                 guard let self else { return }
@@ -564,6 +577,15 @@ public final class MumboSessionStore: ObservableObject {
                 self?.voiceTransport.setPrioritySpeakerDuckingConfig(
                     PrioritySpeakerDuckingConfig(isEnabled: enabled, duckFactor: factor)
                 )
+            }
+            .store(in: &preferencesCancellables)
+        preferences.$participantSocialPreferencesByServer
+            .sink { [weak self] allByServer in
+                guard let self, let serverKey = self.currentServerKey else { return }
+                let updated = allByServer[serverKey] ?? [:]
+                if self.participantSocialPreferences != updated {
+                    self.participantSocialPreferences = updated
+                }
             }
             .store(in: &preferencesCancellables)
         preferences.$globalOutputVolume
@@ -891,20 +913,14 @@ public final class MumboSessionStore: ObservableObject {
 
     public func chatMessages(for channelID: String) -> [MumboChatMessage] {
         let messages = chatMessagesByChannel[channelID] ?? []
-        if ignoredParticipantIDs.isEmpty {
-            return messages
-        }
         return messages.filter { message in
-            message.kind == .systemEvent || !ignoredParticipantIDs.contains(message.senderID)
+            message.kind == .systemEvent || !shouldSuppressMessage(from: message.senderID)
         }
     }
 
     public func directMessages(for peerIdentity: String) -> [MumboChatMessage] {
         let messages = directMessagesByPeer[peerIdentity] ?? []
-        if ignoredParticipantIDs.isEmpty {
-            return messages
-        }
-        return messages.filter { !ignoredParticipantIDs.contains($0.senderID) }
+        return messages.filter { !shouldSuppressMessage(from: $0.senderID) }
     }
 
     /// Returns merged chronological channel chat plus any cross-channel direct message cards
@@ -913,7 +929,7 @@ public final class MumboSessionStore: ObservableObject {
         let channelMsgs = chatMessages(for: channelID)
         let pmMsgs = directMessagesByPeer.values
             .flatMap { $0 }
-            .filter { ignoredParticipantIDs.isEmpty || !ignoredParticipantIDs.contains($0.senderID) }
+            .filter { !shouldSuppressMessage(from: $0.senderID) }
         if pmMsgs.isEmpty {
             return channelMsgs
         }
@@ -956,20 +972,36 @@ public final class MumboSessionStore: ObservableObject {
         }
     }
 
-    public func isParticipantIgnored(_ identity: String) -> Bool {
-        ignoredParticipantIDs.contains(identity)
-    }
-
     public func setParticipantIgnored(id: String, ignored: Bool) {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != activeBookmark?.identity else { return }
-        if ignored {
-            ignoredParticipantIDs.insert(trimmed)
-        } else {
-            ignoredParticipantIDs.remove(trimmed)
-        }
+        let effectiveMuted: Bool
         if let serverKey = currentServerKey {
-            preferences.setParticipantIgnored(serverKey: serverKey, identity: trimmed, ignored: ignored)
+            preferences.setParticipantIgnored(serverKey: serverKey, identity: trimmed, isIgnored: ignored)
+            participantSocialPreferences = preferences.participantSocialPreferences(forServerKey: serverKey)
+            ignoredParticipantIDs = preferences.ignoredParticipants(forServerKey: serverKey)
+            effectiveMuted = preferences.effectiveParticipantLocalMuted(serverKey: serverKey, identity: trimmed)
+        } else {
+            var current = participantSocialPreferences[trimmed] ?? .default
+            current.isIgnored = ignored
+            current.ignoreVoiceUnmuteOverride = false
+            updateInMemorySocialPreference(current, identity: trimmed)
+            if ignored {
+                ignoredParticipantIDs.insert(trimmed)
+            } else {
+                ignoredParticipantIDs.remove(trimmed)
+            }
+            effectiveMuted = ignored
+        }
+        if effectiveMuted {
+            locallyMutedParticipantIDs.insert(trimmed)
+        } else {
+            locallyMutedParticipantIDs.remove(trimmed)
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            await self.voiceTransport.setParticipantLocalMuted(id: trimmed, muted: effectiveMuted)
+            self.syncFromTransport()
         }
     }
 
@@ -986,11 +1018,140 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     public func textStreamEvents(for channelID: String) -> [MumboTextMessage] {
-        textStreamEventsByChannel[channelID] ?? []
+        (textStreamEventsByChannel[channelID] ?? []).filter { !shouldSuppressMessage(from: $0.senderID) }
     }
 
     public func byteStreams(for channelID: String) -> [MumboByteStreamMessage] {
         byteStreamsByChannel[channelID] ?? []
+    }
+
+    // MARK: - Local Friends, Ignore-with-Mute Linkage & User Notes
+
+    public func socialPreference(for identity: String) -> ParticipantSocialPreference {
+        let trimmed = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .default }
+        return participantSocialPreferences[trimmed] ?? .default
+    }
+
+    public func isParticipantFriend(_ identity: String) -> Bool {
+        socialPreference(for: identity).isFriend
+    }
+
+    public func isParticipantIgnored(_ identity: String) -> Bool {
+        let trimmed = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return socialPreference(for: trimmed).isIgnored || ignoredParticipantIDs.contains(trimmed)
+    }
+
+    public func participantNote(for identity: String) -> String? {
+        socialPreference(for: identity).note
+    }
+
+    public func displayLabel(for identity: String, serverDisplayName: String) -> String {
+        socialPreference(for: identity).resolvedDisplayLabel(serverDisplayName: serverDisplayName)
+    }
+
+    /// Returns `true` when chat/PM messages from `senderIdentity` should be suppressed locally.
+    /// Self messages are never suppressed.
+    public func shouldSuppressMessage(from senderIdentity: String) -> Bool {
+        let trimmed = senderIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if let localIdentity = activeBookmark?.identity.trimmingCharacters(in: .whitespacesAndNewlines),
+           !localIdentity.isEmpty,
+           trimmed == localIdentity {
+            return false
+        }
+        return isParticipantIgnored(trimmed)
+    }
+
+    public func filterVisibleChatMessages(_ messages: [MumboChatMessage]) -> [MumboChatMessage] {
+        messages.filter { !shouldSuppressMessage(from: $0.senderID) }
+    }
+
+    /// Filters control-plane channel, direct (PM), and tree messages, suppressing ignored senders.
+    public func filterVisibleMessages(_ messages: [MumboMessage]) -> [MumboMessage] {
+        messages.filter { !shouldSuppressMessage(from: $0.senderIdentity) }
+    }
+
+    public func setParticipantFriend(id: String, isFriend: Bool) {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != activeBookmark?.identity else { return }
+        if let serverKey = currentServerKey {
+            preferences.setParticipantFriend(serverKey: serverKey, identity: trimmed, isFriend: isFriend)
+            participantSocialPreferences = preferences.participantSocialPreferences(forServerKey: serverKey)
+        } else {
+            var current = participantSocialPreferences[trimmed] ?? .default
+            current.isFriend = isFriend
+            updateInMemorySocialPreference(current, identity: trimmed)
+        }
+    }
+
+    /// Ignores or un-ignores a participant by `(canonicalServerKey, userIdentity)`.
+    /// Ignoring suppresses channel/PM messages and defaults to local voice mute;
+    /// un-ignoring restores the participant's persisted non-ignore local audio mute state.
+    public func setParticipantIgnored(id: String, isIgnored: Bool) async {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != activeBookmark?.identity else { return }
+
+        let effectiveMuted: Bool
+        if let serverKey = currentServerKey {
+            preferences.setParticipantIgnored(serverKey: serverKey, identity: trimmed, isIgnored: isIgnored)
+            participantSocialPreferences = preferences.participantSocialPreferences(forServerKey: serverKey)
+            ignoredParticipantIDs = preferences.ignoredParticipants(forServerKey: serverKey)
+            effectiveMuted = preferences.effectiveParticipantLocalMuted(serverKey: serverKey, identity: trimmed)
+        } else {
+            var current = participantSocialPreferences[trimmed] ?? .default
+            current.isIgnored = isIgnored
+            current.ignoreVoiceUnmuteOverride = false
+            updateInMemorySocialPreference(current, identity: trimmed)
+            if isIgnored {
+                ignoredParticipantIDs.insert(trimmed)
+            } else {
+                ignoredParticipantIDs.remove(trimmed)
+            }
+            effectiveMuted = isIgnored
+        }
+
+        if effectiveMuted {
+            locallyMutedParticipantIDs.insert(trimmed)
+        } else {
+            locallyMutedParticipantIDs.remove(trimmed)
+        }
+        await voiceTransport.setParticipantLocalMuted(id: trimmed, muted: effectiveMuted)
+        syncFromTransport()
+    }
+
+    /// Sets or clears a custom local note for `(canonicalServerKey, userIdentity)`.
+    /// Clearing the note (`nil` or whitespace-only) reverts the displayed label back to the server display name.
+    @discardableResult
+    public func setParticipantNote(id: String, note: String?) -> String? {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = ParticipantSocialPreference.normalizeNote(note)
+        if let serverKey = currentServerKey {
+            let stored = preferences.setParticipantNote(serverKey: serverKey, identity: trimmed, note: normalized)
+            participantSocialPreferences = preferences.participantSocialPreferences(forServerKey: serverKey)
+            return stored
+        } else {
+            var current = participantSocialPreferences[trimmed] ?? .default
+            current.note = normalized
+            updateInMemorySocialPreference(current, identity: trimmed)
+            return normalized
+        }
+    }
+
+    private func updateInMemorySocialPreference(_ pref: ParticipantSocialPreference, identity: String) {
+        let normalized = ParticipantSocialPreference(
+            isFriend: pref.isFriend,
+            isIgnored: pref.isIgnored,
+            ignoreVoiceUnmuteOverride: pref.ignoreVoiceUnmuteOverride,
+            note: pref.note
+        )
+        if normalized.isDefault {
+            participantSocialPreferences.removeValue(forKey: identity)
+        } else {
+            participantSocialPreferences[identity] = normalized
+        }
     }
 
     public func hasSeenMessage(id: UUID, in channelID: String) -> Bool {
@@ -1209,10 +1370,12 @@ public final class MumboSessionStore: ObservableObject {
             hasLoadedInitialPresence = true
             syncServerModerationFromPresence()
             channelFilterText = ""
+            loadPersistedParticipantSocialPreferences(forServerKey: nextServerKey)
             loadPersistedParticipantAudio(forServerKey: nextServerKey)
             loadPersistedChannelDisplayPreferences(forServerURL: normalizedBookmark.baseURLString)
             ignoredParticipantIDs = preferences.ignoredParticipants(forServerKey: nextServerKey)
             showHiddenChannels = preferences.showHiddenChannels
+            syncIdentityForConnectedServer(normalizedBookmark)
             syncDuckingConfigToTransport()
             syncPrioritySpeakerOverridesToTransport()
             recordRecentServer(from: normalizedBookmark, serverName: info.name)
@@ -1324,6 +1487,7 @@ public final class MumboSessionStore: ObservableObject {
         seenTextStreamKeysByChannel = [:]
         participantVolumes = [:]
         locallyMutedParticipantIDs = []
+        participantSocialPreferences = [:]
         pinnedChannelIDs = []
         hiddenChannelIDs = []
         pendingPasswordPrompt = nil
@@ -1350,6 +1514,10 @@ public final class MumboSessionStore: ObservableObject {
         voiceTransport.setPrioritySpeakerOverrides([])
     }
 
+    private func loadPersistedParticipantSocialPreferences(forServerKey serverKey: String) {
+        participantSocialPreferences = preferences.participantSocialPreferences(forServerKey: serverKey)
+    }
+
     private func loadPersistedChannelDisplayPreferences(forServerURL baseURLString: String) {
         let saved = preferences.channelDisplayPreferences(forServerURL: baseURLString)
         pinnedChannelIDs = Set(saved.pinnedChannelIDs)
@@ -1365,6 +1533,14 @@ public final class MumboSessionStore: ObservableObject {
                 volumes[identity] = pref.volume
             }
             if pref.isLocallyMuted {
+                muted.insert(identity)
+            }
+        }
+        // Apply ignore-linked default local voice mute while honoring any independent unmute override.
+        for (identity, social) in participantSocialPreferences where social.isIgnored {
+            if social.ignoreVoiceUnmuteOverride {
+                muted.remove(identity)
+            } else {
                 muted.insert(identity)
             }
         }
@@ -1434,19 +1610,39 @@ public final class MumboSessionStore: ObservableObject {
             return false
         }
 
+        if isCredentialStoreLocked {
+            showToast(
+                "Secure storage is locked — unlock before joining to preserve your identity.",
+                type: .info,
+                cooldownKey: "credential-store-locked"
+            )
+            return false
+        }
+
         let previousLoading = isLoading
         isLoading = true
         defer { isLoading = previousLoading }
 
+        let trimmedPassword: String? = (password?.isEmpty == false) ? password : nil
+        let activeBearer: String? = {
+            guard let session = activeAuthSession,
+                  let token = session.accessToken,
+                  !token.isEmpty,
+                  let canonical = try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: activeBookmark.baseURLString),
+                  session.canonicalServerURL == canonical else {
+                return nil
+            }
+            return token
+        }()
         do {
-            let trimmedPassword: String? = (password?.isEmpty == false) ? password : nil
             let tokenResponse = try await apiClient.requestJoinToken(
                 channelID: channel.id,
                 request: JoinTokenRequest(
                     identity: activeBookmark.identity,
                     displayName: activeBookmark.displayName,
                     password: trimmedPassword
-                )
+                ),
+                bearerToken: activeBearer
             )
 
             let targetDeafened = isDeafened
@@ -2060,26 +2256,59 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     public func setParticipantLocalMuted(id: String, muted: Bool) async {
-        if let serverKey = currentServerKey {
-            preferences.setParticipantLocalMuted(serverKey: serverKey, identity: id, muted: muted)
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if isParticipantIgnored(trimmed) {
+            // Preserve ignore state while recording an independent manual per-user voice mute/unmute override.
+            if let serverKey = currentServerKey {
+                preferences.setParticipantIgnoreVoiceUnmuteOverride(
+                    serverKey: serverKey,
+                    identity: trimmed,
+                    unmutedOverride: !muted
+                )
+                if !muted {
+                    preferences.setParticipantLocalMuted(serverKey: serverKey, identity: trimmed, muted: false)
+                }
+                participantSocialPreferences = preferences.participantSocialPreferences(forServerKey: serverKey)
+            } else {
+                var current = participantSocialPreferences[trimmed] ?? .default
+                current.ignoreVoiceUnmuteOverride = !muted
+                updateInMemorySocialPreference(current, identity: trimmed)
+            }
+        } else if let serverKey = currentServerKey {
+            preferences.setParticipantLocalMuted(serverKey: serverKey, identity: trimmed, muted: muted)
         }
         if muted {
-            locallyMutedParticipantIDs.insert(id)
+            locallyMutedParticipantIDs.insert(trimmed)
         } else {
-            locallyMutedParticipantIDs.remove(id)
+            locallyMutedParticipantIDs.remove(trimmed)
         }
-        await voiceTransport.setParticipantLocalMuted(id: id, muted: muted)
+        await voiceTransport.setParticipantLocalMuted(id: trimmed, muted: muted)
         syncFromTransport()
     }
 
     public func resetParticipantAudio(id: String) async {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
         if let serverKey = currentServerKey {
-            preferences.resetParticipantAudioPreference(serverKey: serverKey, identity: id)
+            preferences.resetParticipantAudioPreference(serverKey: serverKey, identity: trimmed)
+            if isParticipantIgnored(trimmed) {
+                preferences.setParticipantIgnoreVoiceUnmuteOverride(
+                    serverKey: serverKey,
+                    identity: trimmed,
+                    unmutedOverride: true
+                )
+                participantSocialPreferences = preferences.participantSocialPreferences(forServerKey: serverKey)
+            }
+        } else if isParticipantIgnored(trimmed) {
+            var current = participantSocialPreferences[trimmed] ?? .default
+            current.ignoreVoiceUnmuteOverride = true
+            updateInMemorySocialPreference(current, identity: trimmed)
         }
-        participantVolumes.removeValue(forKey: id)
-        locallyMutedParticipantIDs.remove(id)
-        await voiceTransport.setParticipantVolume(id: id, volume: ParticipantAudioPreference.defaultVolume)
-        await voiceTransport.setParticipantLocalMuted(id: id, muted: false)
+        participantVolumes.removeValue(forKey: trimmed)
+        locallyMutedParticipantIDs.remove(trimmed)
+        await voiceTransport.setParticipantVolume(id: trimmed, volume: ParticipantAudioPreference.defaultVolume)
+        await voiceTransport.setParticipantLocalMuted(id: trimmed, muted: false)
         syncFromTransport()
     }
 
@@ -2497,6 +2726,10 @@ public final class MumboSessionStore: ObservableObject {
                     kdf: config.keyDerivationAlgorithm,
                     keyIndex: voiceTransport.e2eeKeyIndex,
                     epoch: voiceTransport.e2eeEpoch,
+                    epochID: voiceTransport.e2eeEpochID,
+                    forwardSecrecyFingerprint: voiceTransport.e2eeForwardSecrecyFingerprint,
+                    peerCount: voiceTransport.e2eePeerCount,
+                    lastRotationReason: voiceTransport.e2eeLastRotationReason,
                     errorCode: nil,
                     error: nil
                 )
@@ -2604,6 +2837,51 @@ public final class MumboSessionStore: ObservableObject {
         showToast("E2EE keys cleared", type: .info)
     }
 
+    /// Starts an automated Forward-Secrecy (`sframe_ratchet`) session with a freshly
+    /// generated in-memory 256-bit CSPRNG epoch key (never persisted to disk).
+    @discardableResult
+    public func enableForwardSecrecyEpoch(
+        keySize: MumboE2EEKeySize = .bits256,
+        epochTTLSeconds: TimeInterval = MumboE2EEConfiguration.defaultEpochTTLSeconds
+    ) async -> Bool {
+        let config = MumboE2EEConfiguration.forMode(
+            .sframeRatchet,
+            keySize: keySize,
+            sharedKeyMode: true,
+            epochTTLSeconds: epochTTLSeconds
+        )
+        do {
+            let initialKey = try MumboE2EEKeyMaterial.generate(
+                byteCount: keySize.byteCount,
+                keyIndex: 0,
+                epoch: 1,
+                mode: .sframeRatchet,
+                keyRingSize: config.keyRingSize
+            )
+            return await configureE2EE(config, initialKey: initialKey)
+        } catch {
+            setE2EEError(code: nil, message: error.localizedDescription)
+            showToast("Forward-Secrecy setup failed: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
+    /// Recovers from a `.keyMismatch` state by rotating to a fresh Forward-Secrecy epoch key
+    /// and distributing wrapped envelopes to connected peers (never persists raw keys).
+    @discardableResult
+    public func recoverE2EEKeyMismatch() async -> Bool {
+        do {
+            let event = try await voiceTransport.recoverE2EEKeyMismatch()
+            syncE2EEFromTransport(clearErrorOnActive: true)
+            showToast("E2EE epoch recovered (epoch \(event.epoch), slot \(event.keyIndex))", type: .success)
+            return true
+        } catch {
+            setE2EEError(code: nil, message: error.localizedDescription)
+            showToast("E2EE recovery failed: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
     @discardableResult
     public func recordE2EEPolicyConflict(code: String, message: String? = nil) -> String {
         let resolved = MumboE2EEPolicyError.message(forCode: code, fallback: message)
@@ -2621,6 +2899,10 @@ public final class MumboSessionStore: ObservableObject {
             kdf: config.keyDerivationAlgorithm,
             keyIndex: voiceTransport.e2eeKeyIndex,
             epoch: voiceTransport.e2eeEpoch,
+            epochID: voiceTransport.e2eeEpochID,
+            forwardSecrecyFingerprint: voiceTransport.e2eeForwardSecrecyFingerprint,
+            peerCount: voiceTransport.e2eePeerCount,
+            lastRotationReason: voiceTransport.e2eeLastRotationReason,
             errorCode: code,
             error: message
         )
@@ -2645,6 +2927,10 @@ public final class MumboSessionStore: ObservableObject {
             kdf: config.keyDerivationAlgorithm,
             keyIndex: voiceTransport.e2eeKeyIndex,
             epoch: voiceTransport.e2eeEpoch,
+            epochID: voiceTransport.e2eeEpochID,
+            forwardSecrecyFingerprint: voiceTransport.e2eeForwardSecrecyFingerprint,
+            peerCount: voiceTransport.e2eePeerCount,
+            lastRotationReason: voiceTransport.e2eeLastRotationReason,
             errorCode: preserveError ? e2eeStatus.errorCode : nil,
             error: preserveError ? e2eeStatus.error : nil
         )
@@ -3284,6 +3570,253 @@ public final class MumboSessionStore: ObservableObject {
             }
             if isRecording {
                 isRecording = false
+            }
+        }
+    }
+
+    // MARK: - Secure Credentials, Identity Cache & Logout Revocation
+
+    /// Persists an authenticated session response in platform secure storage (Keychain),
+    /// keyed strictly by canonical server URL (`scheme://host[:port][/path]`).
+    /// Never writes refresh tokens, access tokens, or passphrases to `UserDefaults` or logs.
+    @discardableResult
+    public func saveAuthenticatedSession(
+        _ response: AuthSessionResponse,
+        forServerURL serverURL: String,
+        roles: [String] = []
+    ) throws -> MumboResolvedIdentitySummary {
+        let stored = try MumboStoredAuthSession(
+            serverURL: serverURL,
+            response: response,
+            roles: roles
+        )
+        try credentialStore.saveAuthSession(stored)
+        let summary = stored.redactedSummary(
+            hasStoredCredentials: true,
+            isCredentialStoreLocked: false
+        )
+        identityCache.store(summary)
+        activeAuthSession = stored
+        resolvedIdentity = summary
+        isCredentialStoreLocked = false
+        return summary
+    }
+
+    /// Creates an auth session on the connected control plane and persists credentials in Keychain.
+    @discardableResult
+    public func authenticateSession(
+        request: AuthSessionRequest,
+        roles: [String] = []
+    ) async throws -> MumboResolvedIdentitySummary {
+        guard let apiClient, let activeBookmark else {
+            throw MumboAPIError.invalidURL("Not connected to a Mumbo server.")
+        }
+        let response = try await apiClient.createAuthSession(request)
+        return try saveAuthenticatedSession(
+            response,
+            forServerURL: activeBookmark.baseURLString,
+            roles: roles
+        )
+    }
+
+    /// Stores a server passphrase strictly in platform secure storage scoped by canonical URL.
+    public func saveServerPassphrase(_ passphrase: String, forServerURL serverURL: String) throws {
+        try credentialStore.saveServerPassphrase(passphrase, forServerURL: serverURL)
+    }
+
+    /// Loads a server passphrase from platform secure storage scoped by canonical URL.
+    public func loadServerPassphrase(forServerURL serverURL: String) throws -> String? {
+        try credentialStore.loadServerPassphrase(forServerURL: serverURL)
+    }
+
+    /// Returns the secret-free cached identity summary for `serverURL`, if available.
+    public func identitySummary(forServerURL serverURL: String) -> MumboResolvedIdentitySummary? {
+        identityCache.summary(forServerURL: serverURL)
+    }
+
+    /// Resolves stored credentials for `serverURL` during connect or background reconnect
+    /// without ever silently downgrading to anonymous when Keychain is locked.
+    @discardableResult
+    public func restoreSessionForReconnect(serverURL: String) -> MumboIdentityResolutionOutcome {
+        let outcome = identityCache.resolveForReconnect(
+            serverURL: serverURL,
+            store: credentialStore
+        )
+        switch outcome {
+        case let .resolved(session, summary):
+            activeAuthSession = session
+            resolvedIdentity = summary
+            isCredentialStoreLocked = false
+        case let .deferredKeychainLocked(cachedIdentity):
+            isCredentialStoreLocked = true
+            if let cachedIdentity {
+                resolvedIdentity = cachedIdentity
+            }
+        case let .preservedCachedIdentity(cached):
+            isCredentialStoreLocked = false
+            resolvedIdentity = cached
+        case .none:
+            isCredentialStoreLocked = false
+        case let .failed(_, cachedIdentity):
+            if let cachedIdentity {
+                resolvedIdentity = cachedIdentity
+            }
+        }
+        return outcome
+    }
+
+    /// Refreshes the stored auth session during background reconnect.
+    /// Pauses without downgrading to anonymous if Keychain returns `errSecInteractionNotAllowed`.
+    @discardableResult
+    public func refreshAuthenticatedSessionForReconnect(
+        serverURL: String? = nil
+    ) async -> MumboIdentityResolutionOutcome {
+        guard let targetURL = serverURL ?? activeBookmark?.baseURLString ?? resolvedIdentity?.canonicalServerURL else {
+            return .none
+        }
+        let initial = restoreSessionForReconnect(serverURL: targetURL)
+        guard case let .resolved(session, summary) = initial else {
+            if case .deferredKeychainLocked = initial {
+                showToast(
+                    "Waiting for secure storage to unlock before reconnecting.",
+                    type: .info,
+                    cooldownKey: "credential-store-locked"
+                )
+            }
+            return initial
+        }
+        guard let apiClient else {
+            return .preservedCachedIdentity(summary)
+        }
+        do {
+            let refreshed = try await apiClient.refreshAuthSession(
+                AuthRefreshRequest(refreshToken: session.refreshToken)
+            )
+            let updatedSummary = try saveAuthenticatedSession(
+                refreshed,
+                forServerURL: session.canonicalServerURL,
+                roles: session.roles
+            )
+            if let updated = activeAuthSession {
+                return .resolved(session: updated, summary: updatedSummary)
+            }
+            return .preservedCachedIdentity(updatedSummary)
+        } catch let error as MumboCredentialStoreError where error.isTransientLock {
+            identityCache.markCredentialStoreLocked(forServerURL: session.canonicalServerURL, locked: true)
+            isCredentialStoreLocked = true
+            let lockedSummary = summary.withCredentialStoreLocked(true)
+            resolvedIdentity = lockedSummary
+            showToast(
+                "Waiting for secure storage to unlock before reconnecting.",
+                type: .info,
+                cooldownKey: "credential-store-locked"
+            )
+            return .deferredKeychainLocked(cachedIdentity: lockedSummary)
+        } catch {
+            // Preserve the cached resolved identity on transient network or refresh failures.
+            return .preservedCachedIdentity(summary)
+        }
+    }
+
+    /// Revokes the active refresh token on the server (best-effort), wipes platform secure
+    /// storage entries for the canonical server URL, and clears the in-memory identity cache.
+    public func logoutAndClearCredentials(
+        forServerURL serverURL: String? = nil,
+        includePassphrase: Bool = true
+    ) async {
+        let targetURL = serverURL
+            ?? activeAuthSession?.canonicalServerURL
+            ?? resolvedIdentity?.canonicalServerURL
+            ?? activeBookmark?.baseURLString
+        let canonicalTarget = targetURL.flatMap { try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: $0) }
+
+        var accessTokenToRevoke: String?
+        var refreshTokenToRevoke: String?
+        if let active = activeAuthSession,
+           canonicalTarget == nil || active.canonicalServerURL == canonicalTarget {
+            accessTokenToRevoke = active.accessToken
+            refreshTokenToRevoke = active.refreshToken
+        }
+        if refreshTokenToRevoke == nil, let canonicalTarget {
+            if let stored = try? credentialStore.loadAuthSession(forServerURL: canonicalTarget) {
+                accessTokenToRevoke = accessTokenToRevoke ?? stored.accessToken
+                refreshTokenToRevoke = stored.refreshToken
+            }
+        }
+
+        if let apiClient, (refreshTokenToRevoke != nil || accessTokenToRevoke != nil) {
+            try? await apiClient.logoutAuthSession(
+                accessToken: accessTokenToRevoke,
+                refreshToken: refreshTokenToRevoke
+            )
+        }
+
+        var wipedLocked = false
+        if let canonicalTarget {
+            do {
+                if includePassphrase {
+                    try credentialStore.deleteAllSecrets(forServerURL: canonicalTarget)
+                } else {
+                    try credentialStore.deleteAuthSession(forServerURL: canonicalTarget)
+                }
+            } catch let error as MumboCredentialStoreError where error.isTransientLock {
+                wipedLocked = true
+            } catch {
+                // Best-effort local wipe; keep logout flow progressing.
+            }
+            identityCache.remove(forServerURL: canonicalTarget)
+            if activeAuthSession?.canonicalServerURL == canonicalTarget {
+                activeAuthSession = nil
+            }
+            if resolvedIdentity?.canonicalServerURL == canonicalTarget {
+                resolvedIdentity = nil
+            }
+        } else {
+            activeAuthSession = nil
+            resolvedIdentity = nil
+        }
+
+        isCredentialStoreLocked = wipedLocked
+
+        if isConnectedToServer,
+           let activeURL = activeBookmark?.baseURLString,
+           let activeCanonical = try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: activeURL),
+           canonicalTarget == nil || activeCanonical == canonicalTarget {
+            await disconnectFromServer()
+        }
+        if wipedLocked {
+            showToast("Signed out on server; local credential wipe pending unlock", type: .info)
+        } else {
+            showToast("Signed out and cleared stored credentials", type: .info)
+        }
+    }
+
+    private func syncIdentityForConnectedServer(_ bookmark: MumboServerBookmark) {
+        guard let canonical = try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: bookmark.baseURLString) else {
+            return
+        }
+        if activeAuthSession?.canonicalServerURL != canonical {
+            activeAuthSession = nil
+        }
+        let outcome = restoreSessionForReconnect(serverURL: canonical)
+        switch outcome {
+        case .resolved, .deferredKeychainLocked, .preservedCachedIdentity:
+            break
+        case .none:
+            let guest = MumboResolvedIdentitySummary.guestFallback(
+                canonicalServerURL: canonical,
+                identity: bookmark.identity,
+                displayName: bookmark.displayName
+            )
+            identityCache.store(guest)
+            resolvedIdentity = guest
+        case let .failed(_, cachedIdentity):
+            if cachedIdentity == nil {
+                resolvedIdentity = MumboResolvedIdentitySummary.guestFallback(
+                    canonicalServerURL: canonical,
+                    identity: bookmark.identity,
+                    displayName: bookmark.displayName
+                )
             }
         }
     }

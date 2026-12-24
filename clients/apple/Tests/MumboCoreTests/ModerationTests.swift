@@ -341,7 +341,7 @@ final class ModerationTests: XCTestCase {
             case ("GET", "/api/v1/server"):
                 return jsonResponse(for: request, json: #"{"name":"Test","version":"0.1.0","protocol_version":"1","livekit_url":"ws://localhost:7880","root_channel_id":"root","channel_count":1}"#)
             case ("GET", "/api/v1/channels"):
-                return jsonResponse(for: request, json: #"{"channels":[{"id":"root","name":"Root","room_name":"mumbo-root","description":"","position":0,"max_users":0}]}"#)
+                return jsonResponse(for: request, json: #"{"channels":[{"id":"root","name":"Root","room_name":"mumbo-root","description":"","position":0,"max_users":0,"created_at":"2026-12-24T00:00:00Z"}]}"#)
             case ("GET", "/api/v1/presence"):
                 return jsonResponse(for: request, json: #"{"participants":[]}"#)
             case ("GET", "/api/v1/admin/users"):
@@ -406,7 +406,7 @@ final class ModerationTests: XCTestCase {
             case ("GET", "/api/v1/server"):
                 return jsonResponse(for: request, json: #"{"name":"Test","version":"0.1.0","protocol_version":"1","livekit_url":"ws://localhost:7880","root_channel_id":"root","channel_count":1}"#)
             case ("GET", "/api/v1/channels"):
-                return jsonResponse(for: request, json: #"{"channels":[{"id":"root","name":"Root","room_name":"mumbo-root","description":"","position":0,"max_users":0}]}"#)
+                return jsonResponse(for: request, json: #"{"channels":[{"id":"root","name":"Root","room_name":"mumbo-root","description":"","position":0,"max_users":0,"created_at":"2026-12-24T00:00:00Z"}]}"#)
             case ("GET", "/api/v1/presence"):
                 return jsonResponse(for: request, json: #"{"participants":[]}"#)
             case ("POST", "/api/v1/admin/bans"):
@@ -440,7 +440,7 @@ final class ModerationTests: XCTestCase {
     }
 
     @MainActor
-    func testSessionStoreMoveTargetBarAndPrioritySpeakerToggle() async {
+    func testSessionStoreMoveTargetBarAndPrioritySpeakerToggle() async throws {
         let suiteName = "com.mumbo.mod.move.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -460,7 +460,7 @@ final class ModerationTests: XCTestCase {
             case ("GET", "/api/v1/server"):
                 return jsonResponse(for: request, json: #"{"name":"Test","version":"0.1.0","protocol_version":"1","livekit_url":"ws://localhost:7880","root_channel_id":"root","channel_count":2}"#)
             case ("GET", "/api/v1/channels"):
-                return jsonResponse(for: request, json: #"{"channels":[{"id":"root","name":"Root","room_name":"mumbo-root","description":"","position":0,"max_users":0},{"id":"ops","parent_id":"root","name":"Ops","room_name":"mumbo-ops","description":"","position":1,"max_users":0}]}"#)
+                return jsonResponse(for: request, json: #"{"channels":[{"id":"root","name":"Root","room_name":"mumbo-root","description":"","position":0,"max_users":0,"created_at":"2026-12-24T00:00:00Z"},{"id":"ops","parent_id":"root","name":"Ops","room_name":"mumbo-ops","description":"","position":1,"max_users":0,"created_at":"2026-12-24T00:00:00Z"}]}"#)
             case ("GET", "/api/v1/presence"):
                 return jsonResponse(for: request, json: #"{"participants":[{"identity":"bob","display_name":"Bob","channel_id":"root"}]}"#)
             case ("POST", "/api/v1/admin/rooms/mumbo-root/participants/bob/move"):
@@ -491,7 +491,7 @@ final class ModerationTests: XCTestCase {
 
         // Begin and confirm Move-to-Channel
         store.beginMoveParticipant(bob)
-        let ops = store.channels.first(where: { $0.id == "ops" })!
+        let ops = try XCTUnwrap(store.channels.first(where: { $0.id == "ops" }))
         let moved = await store.confirmMoveParticipant(to: ops)
         XCTAssertTrue(moved)
         XCTAssertNil(store.moveTargetParticipant)

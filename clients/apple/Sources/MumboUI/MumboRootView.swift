@@ -173,6 +173,7 @@ public struct MumboWorkspaceView: View {
     @State private var showingRegisteredUsers = false
     @State private var moderationTarget: ParticipantModerationTarget?
     @State private var participantPendingBioReset: MumboParticipant?
+    @State private var showingLogoutConfirmation = false
     @State private var directMessageTarget: MessagesView.DirectMessageTarget?
     private let onWindowReopened: (() -> Void)?
 
@@ -425,6 +426,17 @@ public struct MumboWorkspaceView: View {
             )
         }
         .alert(
+            "Log Out & Clear Credentials?",
+            isPresented: $showingLogoutConfirmation
+        ) {
+            Button("Log Out", role: .destructive) {
+                Task { await store.logoutAndClearCredentials() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This revokes your active refresh token on the server and removes all stored Keychain credentials for this server.")
+        }
+        .alert(
             "Delete Channel?",
             isPresented: Binding(
                 get: { channelPendingDelete != nil },
@@ -555,6 +567,16 @@ public struct MumboWorkspaceView: View {
                     onResetParticipantBio: { participant in
                         participantPendingBioReset = participant
                     },
+                    socialPreferences: store.participantSocialPreferences,
+                    onSetParticipantFriend: { id, isFriend in
+                        store.setParticipantFriend(id: id, isFriend: isFriend)
+                    },
+                    onSetParticipantIgnored: { id, isIgnored in
+                        Task { await store.setParticipantIgnored(id: id, isIgnored: isIgnored) }
+                    },
+                    onSetParticipantNote: { id, note in
+                        store.setParticipantNote(id: id, note: note)
+                    },
                     unreadCountsByChannel: store.unreadCountsByChannel,
                     onSendDirectMessage: { participant in
                         directMessageTarget = MessagesView.DirectMessageTarget(
@@ -566,7 +588,7 @@ public struct MumboWorkspaceView: View {
                     },
                     onToggleIgnoreParticipant: { participant in
                         let next = !store.isParticipantIgnored(participant.id)
-                        store.setParticipantIgnored(id: participant.id, ignored: next)
+                        Task { await store.setParticipantIgnored(id: participant.id, isIgnored: next) }
                     },
                     isParticipantIgnored: { id in
                         store.isParticipantIgnored(id)
@@ -814,6 +836,34 @@ public struct MumboWorkspaceView: View {
 
     private var sidebarFooter: some View {
         VStack(spacing: 6) {
+            if let identity = store.resolvedIdentity {
+                HStack(spacing: 6) {
+                    Image(systemName: store.isCredentialStoreLocked ? "lock.fill" : (identity.isGuest ? "person.crop.circle" : "checkmark.shield.fill"))
+                        .font(.caption2)
+                        .foregroundStyle(store.isCredentialStoreLocked ? Color.orange : (identity.isGuest ? Color.secondary : Color.accentColor))
+                    Text("\(identity.identityTypeLabel) · \(identity.userID)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if !identity.roles.isEmpty {
+                        Text(identity.roles.joined(separator: ","))
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Button {
+                        showingLogoutConfirmation = true
+                    } label: {
+                        Image(systemName: "rectangle.portrait.and.arrow.right")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Log out and clear stored credentials")
+                    .accessibilityLabel("Log out and clear stored credentials")
+                }
+            }
             if let activeChannel = store.activeChannel() {
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -878,6 +928,18 @@ public struct MumboWorkspaceView: View {
     @ViewBuilder
     private var detailView: some View {
         VStack(spacing: 0) {
+            if store.isCredentialStoreLocked {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.fill")
+                        .foregroundStyle(.orange)
+                    Text("Secure storage is locked — reconnect paused to preserve your identity.")
+                        .font(.caption)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.14))
+            }
             if store.loopbackMode.isActive {
                 MumboLoopbackBannerView(
                     mode: store.loopbackMode,
@@ -903,6 +965,7 @@ public struct MumboWorkspaceView: View {
                     messages: store.timelineMessages(for: channel.id),
                     isJoined: isJoined,
                     localIdentity: store.activeBookmark?.identity,
+                    socialPreferences: store.participantSocialPreferences,
                     hasMoreHistory: store.chatHistoryHasMoreByChannel[channel.id] ?? false,
                     isLoadingHistory: store.isLoadingChatHistoryByChannel.contains(channel.id),
                     attachmentsByID: store.attachmentsByID,
