@@ -242,7 +242,126 @@ public struct MumboAPIClient: Sendable {
         }
     }
 
+    // MARK: - Control-plane messaging & read cursors
+
+    public func listChannelMessages(
+        channelID: String,
+        before: String? = nil,
+        limit: Int = 50,
+        bearerToken: String? = nil
+    ) async throws -> MessageListResponse {
+        let encodedID = channelID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelID
+        let path = Self.appendPaginationQuery(path: "api/v1/channels/\(encodedID)/messages", before: before, limit: limit)
+        let data = try await perform(method: "GET", path: path, bearerToken: bearerToken)
+        return try decode(MessageListResponse.self, from: data)
+    }
+
+    public func sendChannelMessage(
+        channelID: String,
+        request: CreateMessageRequest,
+        bearerToken: String
+    ) async throws -> MessageMutationResponse {
+        let encodedID = channelID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelID
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/channels/\(encodedID)/messages",
+            bodyData: bodyData,
+            bearerToken: bearerToken
+        )
+        return try decode(MessageMutationResponse.self, from: data)
+    }
+
+    public func broadcastTreeMessage(
+        channelID: String,
+        request: CreateMessageRequest,
+        bearerToken: String
+    ) async throws -> TreeBroadcastResponse {
+        let encodedID = channelID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelID
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/channels/\(encodedID)/messages/tree",
+            bodyData: bodyData,
+            bearerToken: bearerToken
+        )
+        return try decode(TreeBroadcastResponse.self, from: data)
+    }
+
+    public func listDirectMessages(
+        peerIdentity: String,
+        before: String? = nil,
+        limit: Int = 50,
+        bearerToken: String
+    ) async throws -> MessageListResponse {
+        let encodedPeer = peerIdentity.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? peerIdentity
+        let path = Self.appendPaginationQuery(path: "api/v1/direct-messages/\(encodedPeer)", before: before, limit: limit)
+        let data = try await perform(
+            method: "GET",
+            path: path,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken
+        )
+        return try decode(MessageListResponse.self, from: data)
+    }
+
+    public func sendDirectMessage(
+        peerIdentity: String,
+        request: CreateMessageRequest,
+        bearerToken: String
+    ) async throws -> MessageMutationResponse {
+        let encodedPeer = peerIdentity.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? peerIdentity
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/direct-messages/\(encodedPeer)",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken
+        )
+        return try decode(MessageMutationResponse.self, from: data)
+    }
+
+    public func getReadCursor(
+        channelID: String,
+        bearerToken: String
+    ) async throws -> MumboReadCursor {
+        let encodedID = channelID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelID
+        let data = try await perform(
+            method: "GET",
+            path: "api/v1/channels/\(encodedID)/read-cursor",
+            bearerToken: bearerToken
+        )
+        return try decode(MumboReadCursor.self, from: data)
+    }
+
+    public func setReadCursor(
+        channelID: String,
+        request: SetReadCursorRequest,
+        bearerToken: String
+    ) async throws -> MumboReadCursor {
+        let encodedID = channelID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? channelID
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "PUT",
+            path: "api/v1/channels/\(encodedID)/read-cursor",
+            bodyData: bodyData,
+            bearerToken: bearerToken
+        )
+        return try decode(MumboReadCursor.self, from: data)
+    }
+
     // MARK: - Private helpers
+
+    private static func appendPaginationQuery(path: String, before: String?, limit: Int) -> String {
+        var items: [String] = ["limit=\(max(1, min(100, limit)))"]
+        if let before, !before.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = before.trimmingCharacters(in: .whitespacesAndNewlines)
+            let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
+            items.append("before=\(encoded)")
+        }
+        return "\(path)?\(items.joined(separator: "&"))"
+    }
 
     private func makeURL(path: String) throws -> URL {
         let trimmedBase = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -276,12 +395,20 @@ public struct MumboAPIClient: Sendable {
         method: String,
         path: String,
         bodyData: Data? = nil,
-        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy
+        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
+        bearerToken: String? = nil
     ) async throws -> Data {
         var request = URLRequest(url: try makeURL(path: path))
         request.httpMethod = method
         request.cachePolicy = cachePolicy
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let bearerToken {
+            let trimmed = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let value = trimmed.lowercased().hasPrefix("bearer ") ? trimmed : "Bearer \(trimmed)"
+                request.setValue(value, forHTTPHeaderField: "Authorization")
+            }
+        }
         if let bodyData {
             request.httpBody = bodyData
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")

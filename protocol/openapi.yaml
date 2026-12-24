@@ -549,6 +549,427 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/channels/{id}/messages:
+    get:
+      tags: [messages]
+      operationId: listChannelMessages
+      summary: List paginated channel message history (newest-first)
+      description: |
+        Returns paginated public message history (`scope` in `channel`, `tree`)
+        ordered newest-first by monotonic sequence number. Pass `before` with
+        the previous page's `next_cursor` to load older messages. When an
+        optional valid `Authorization: Bearer <join JWT>` header is provided,
+        the response also includes the caller's `read_cursor` and `unread_count`.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: before
+          in: query
+          description: Pagination cursor returned as `next_cursor` by the previous page (or positive integer sequence).
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        "200":
+          description: Paginated channel message history
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageListResponse"
+        "400":
+          description: Invalid pagination limit or cursor
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Supplied bearer join token is invalid or expired
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      tags: [messages]
+      operationId: sendChannelMessage
+      summary: Post a message to a channel (idempotent by client_msg_id)
+      description: |
+        Persists a sanitized message (`<= 4096` UTF-8 bytes, NUL/control characters
+        stripped, raw HTML and dangerous URI schemes rejected) and broadcasts a
+        `message_created` SSE event on `/api/v1/events`. Requires a valid
+        `Authorization: Bearer <join JWT>` token and enforces ban/allowlist policy.
+        Retrying with the same `client_msg_id` (UUID) for the same sender and
+        channel returns HTTP `200` with `deduplicated: true` without duplicating
+        storage or SSE emission.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateMessageRequest"
+      responses:
+        "200":
+          description: Deduplicated replay of an existing message matching `client_msg_id`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageMutationResponse"
+        "201":
+          description: Message created and broadcast
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageMutationResponse"
+        "400":
+          description: Invalid message payload, UUID, format, or disallowed raw HTML
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Spoofed sender identity or blocked by ban/allowlist policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: "`client_msg_id` was already used for a different sender, scope, or target"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Message body exceeds 4096 UTF-8 bytes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Message rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/channels/{id}/messages/tree:
+    post:
+      tags: [messages]
+      operationId: broadcastTreeMessage
+      summary: Broadcast a message to a channel and all descendant channels
+      description: |
+        Atomically posts a `scope=tree` message to the target channel and every
+        descendant channel in deterministic DFS order. Protected by a stricter
+        per-IP rate limit and a maximum fan-out cap (64 channels) to prevent
+        amplification attacks. Idempotent by `(sender_identity, root_channel_id, client_msg_id)`.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateMessageRequest"
+      responses:
+        "200":
+          description: Deduplicated replay of an existing tree broadcast
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TreeBroadcastResponse"
+        "201":
+          description: Tree broadcast created and emitted via SSE
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TreeBroadcastResponse"
+        "400":
+          description: Invalid message payload or disallowed raw HTML
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Spoofed sender identity or blocked by ban/allowlist policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Root channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: "`client_msg_id` conflict"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Message body exceeds 4096 bytes or subtree exceeds 64 channels
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Tree broadcast rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/channels/{id}/read-cursor:
+    get:
+      tags: [messages]
+      operationId: getChannelReadCursor
+      summary: Fetch caller's read cursor and unread count for a channel
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Current read cursor and unread count
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadCursor"
+        "401":
+          description: Missing, invalid, or expired bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Claimed identity does not match authenticated token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    put:
+      tags: [messages]
+      operationId: setChannelReadCursor
+      summary: Persist caller's last read message cursor for a channel
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetReadCursorRequest"
+      responses:
+        "200":
+          description: Updated read cursor and recomputed unread count
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadCursor"
+        "400":
+          description: Invalid request or empty `last_read_message_id`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Claimed identity does not match authenticated token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel or message not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/direct-messages/{identity}:
+    get:
+      tags: [messages]
+      operationId: listDirectMessages
+      summary: List paginated direct messages between caller and peer identity
+      description: |
+        Strict bidirectional authorization: requires a valid
+        `Authorization: Bearer <join JWT>`. Returns only messages exchanged
+        between the authenticated caller and `{identity}`. Third-party attempts
+        via mismatched query parameters or identity headers fail closed with
+        HTTP `403`. Direct messages are never published to `/api/v1/events`,
+        server logs, or unprivileged MCP tools.
+      parameters:
+        - name: identity
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: before
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        "200":
+          description: Paginated direct-message conversation history
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageListResponse"
+        "400":
+          description: Invalid pagination limit or cursor
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Third-party access attempt forbidden
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    post:
+      tags: [messages]
+      operationId: sendDirectMessage
+      summary: Send a cross-channel direct message to peer identity
+      description: |
+        Strict bidirectional authorization: requires a valid
+        `Authorization: Bearer <join JWT>` and enforces ban/allowlist policy.
+        Direct messages are persisted with `0600` file permissions and are never
+        emitted to public SSE streams, diagnostic logs, or unprivileged MCP tools.
+      parameters:
+        - name: identity
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateMessageRequest"
+      responses:
+        "200":
+          description: Deduplicated replay of an existing direct message
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageMutationResponse"
+        "201":
+          description: Direct message created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageMutationResponse"
+        "400":
+          description: Invalid message payload or disallowed raw HTML
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Spoofed sender identity, third-party access, or blocked by policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: "`client_msg_id` conflict"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Message body exceeds 4096 UTF-8 bytes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Message rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/presence:
     get:
       tags: [presence]
@@ -610,6 +1031,7 @@ paths:
                   - $ref: "#/components/schemas/ChannelUpdatedEvent"
                   - $ref: "#/components/schemas/ChannelDeletedEvent"
                   - $ref: "#/components/schemas/PresenceUpdatedEvent"
+                  - $ref: "#/components/schemas/MessageCreatedEvent"
                   - $ref: "#/components/schemas/SSELagPayload"
                 description: |
                   SSE frames formatted as `id: <uint64>\nevent: <type>\ndata: <JSON payload>\n\n`,
@@ -5384,6 +5806,175 @@ components:
         message:
           type: string
 
+    MessageScope:
+      type: string
+      enum: [channel, direct, tree]
+
+    MessageFormat:
+      type: string
+      enum: [plain, markdown]
+
+    Message:
+      type: object
+      required: [id, seq, client_msg_id, scope, sender_identity, body, format, created_at]
+      properties:
+        id:
+          type: string
+        seq:
+          type: integer
+          format: int64
+          minimum: 1
+        client_msg_id:
+          type: string
+          format: uuid
+        scope:
+          $ref: "#/components/schemas/MessageScope"
+        channel_id:
+          type: string
+        sender_identity:
+          type: string
+        sender_display_name:
+          type: string
+        recipient_identity:
+          type: string
+        body:
+          type: string
+          maxLength: 4096
+        format:
+          $ref: "#/components/schemas/MessageFormat"
+        reply_to_id:
+          type: string
+        tree_root_id:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+
+    CreateMessageRequest:
+      type: object
+      additionalProperties: false
+      required: [client_msg_id, body]
+      properties:
+        client_msg_id:
+          type: string
+          format: uuid
+          description: Client-generated idempotency UUID reused across optimistic retries and LiveKit `mumbo.chat` + SSE deduplication.
+        sender_identity:
+          type: string
+          maxLength: 128
+          description: Optional; if provided, must match the authenticated bearer JWT `sub` or HTTP 403 is returned.
+        sender_display_name:
+          type: string
+          maxLength: 128
+        body:
+          type: string
+          minLength: 1
+          maxLength: 4096
+        format:
+          $ref: "#/components/schemas/MessageFormat"
+          default: plain
+        reply_to_id:
+          type: string
+          maxLength: 128
+
+    MessageMutationResponse:
+      type: object
+      required: [message, deduplicated]
+      properties:
+        message:
+          $ref: "#/components/schemas/Message"
+        deduplicated:
+          type: boolean
+
+    TreeBroadcastResponse:
+      type: object
+      required: [root_channel_id, channel_ids, messages, count, deduplicated]
+      properties:
+        root_channel_id:
+          type: string
+        channel_ids:
+          type: array
+          items:
+            type: string
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/Message"
+        count:
+          type: integer
+          minimum: 0
+        deduplicated:
+          type: boolean
+
+    ReadCursor:
+      type: object
+      required: [identity, channel_id, last_read_message_id, unread_count, updated_at]
+      properties:
+        identity:
+          type: string
+        channel_id:
+          type: string
+        last_read_message_id:
+          type: string
+        unread_count:
+          type: integer
+          minimum: 0
+        updated_at:
+          type: string
+          format: date-time
+
+    SetReadCursorRequest:
+      type: object
+      additionalProperties: false
+      required: [last_read_message_id]
+      properties:
+        identity:
+          type: string
+          maxLength: 128
+        last_read_message_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    MessageListResponse:
+      type: object
+      required: [messages, has_more]
+      properties:
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/Message"
+        next_cursor:
+          type: string
+        has_more:
+          type: boolean
+        read_cursor:
+          $ref: "#/components/schemas/ReadCursor"
+
+    MessageCreatedEvent:
+      type: object
+      description: Public SSE event emitted on `/api/v1/events` for `channel` and `tree` messages only. Direct messages are never emitted.
+      required: [id, timestamp, type, channel_id, message]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        timestamp:
+          type: string
+          format: date-time
+        type:
+          type: string
+          enum: [message_created]
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        identity:
+          type: string
+        message:
+          $ref: "#/components/schemas/Message"
+
 x-mumbo-realtime-transport:
   payload_version: 1
   legacy_topics:
@@ -5408,9 +5999,17 @@ x-mumbo-realtime-transport:
     livekit_rpc: lk.rpc
   limits:
     max_text_bytes: 65536
+    max_control_plane_message_bytes: 4096
+    max_tree_broadcast_channels: 64
     max_byte_stream_bytes: 10485760
     max_data_track_frame_bytes: 16384
     max_rpc_payload_bytes: 65536
     max_concurrent_streams: 16
     default_rpc_timeout_seconds: 15
     data_nonce_bytes: 16
+  message_dedup:
+    idempotency_key: client_msg_id
+    idempotency_key_format: uuid
+    optimistic_send_window_seconds: 15
+    merge_sources: [mumbo.chat, mumbo.text.chat, "sse:message_created"]
+    retry_reuses_client_msg_id: true

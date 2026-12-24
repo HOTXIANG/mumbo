@@ -189,8 +189,8 @@ func TestAdminToolsDisabledGating(t *testing.T) {
 	raw, _ := json.Marshal(resp.Result)
 	var tl ToolsListResult
 	_ = json.Unmarshal(raw, &tl)
-	if len(tl.Tools) != 11 {
-		t.Fatalf("expected 11 core tools when admin & debug disabled, got %d", len(tl.Tools))
+	if len(tl.Tools) != 13 {
+		t.Fatalf("expected 13 core tools when admin & debug disabled, got %d", len(tl.Tools))
 	}
 
 	resp, _ = callRPC(t, srv, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_bans","arguments":{}}}`)

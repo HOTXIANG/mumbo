@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,6 +23,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/events"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/mcp"
+	"github.com/HOTXIANG/mumbo/server/internal/message"
 	"github.com/HOTXIANG/mumbo/server/internal/observability"
 	"github.com/HOTXIANG/mumbo/server/internal/policy"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
@@ -84,6 +86,23 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	mcpPresence := events.NewPresenceStoreWithBackend(tracker)
 	startedAt := time.Now().UTC()
 
+	var messageStore message.MessageStore
+	messagePath := strings.TrimSpace(cfg.MessagePath)
+	if messagePath == "" && cfg.DataPath != "" {
+		messagePath = filepath.Join(filepath.Dir(cfg.DataPath), "messages.json")
+	}
+	if messagePath != "" {
+		jsonMessages, err := message.NewJSONFileStore(messagePath)
+		if err != nil {
+			return err
+		}
+		messageStore = jsonMessages
+		logger.Info("message persistence enabled", "message_path", messagePath)
+	} else {
+		messageStore = message.NewMemoryStore()
+		logger.Info("message persistence disabled; using in-memory store")
+	}
+
 	var policyStore policy.Store
 	if cfg.PolicyPath != "" {
 		policyStore, err = policy.NewFileStore(cfg.PolicyPath)
@@ -125,6 +144,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 			Audit:           auditStore,
 			Health:          healthChecker,
 			PresenceTracker: tracker,
+			Messages:        messageStore,
 			WebhookDiag:     func() any { return webhookDiag.Snapshot() },
 			StartedAt:       startedAt,
 		})
@@ -215,6 +235,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 			Audit:           auditStore,
 			Health:          healthChecker,
 			PresenceTracker: tracker,
+			Messages:        messageStore,
 			WebhookDiag:     func() any { return webhookDiag.Snapshot() },
 			StartedAt:       startedAt,
 		})
@@ -222,6 +243,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 
 	opts := []api.Option{
 		api.WithChannelStore(store),
+		api.WithMessageStore(messageStore),
 		api.WithTokenMinter(minter),
 		api.WithRoomManager(roomManager),
 		api.WithAgentDispatcher(roomManager),
