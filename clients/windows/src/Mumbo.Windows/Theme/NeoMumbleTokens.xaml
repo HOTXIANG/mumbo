@@ -1,0 +1,428 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ResourceDictionary
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!--
+        NeoMumble Design Tokens & Layout Metrics for WinUI 3
+        Source reference: docs/ui-reference/neomumble/design-tokens.md
+        Follows Apple HIG / NeoMumble Liquid Glass visual hierarchy in Light & Dark themes.
+    -->
+
+    <ResourceDictionary.ThemeDictionaries>
+        <!-- =============================================================== -->
+        <!-- LIGHT THEME                                                     -->
+        <!-- =============================================================== -->
+        <ResourceDictionary x:Key="Light">
+            <!-- Window & Surface Backgrounds -->
+            <Color x:Key="NeoWindowBackgroundColor">#FFF5F5F7</Color>
+            <Color x:Key="NeoSecondarySystemBackgroundColor">#FFF2F2F7</Color>
+            <SolidColorBrush x:Key="NeoWindowBackgroundBrush" Color="{StaticResource NeoWindowBackgroundColor}" />
+            <SolidColorBrush x:Key="NeoSecondarySystemBackgroundBrush" Color="{StaticResource NeoSecondarySystemBackgroundColor}" />
+            <SolidColorBrush x:Key="NeoSidebarBackgroundBrush" Color="#E6F2F2F7" />
+            <SolidColorBrush x:Key="NeoHeaderBackgroundBrush" Color="#E6F5F5F7" />
+
+            <!-- Liquid Glass & Acrylic Card / Surface Brushes -->
+            <AcrylicBrush x:Key="NeoGlassCardAcrylicBrush"
+                          TintColor="#FFFFFFFF"
+                          TintOpacity="0.72"
+                          TintLuminosityOpacity="0.85"
+                          FallbackColor="#CCFFFFFF" />
+            <SolidColorBrush x:Key="NeoGlassCardBrush" Color="#CCFFFFFF" />
+
+            <AcrylicBrush x:Key="NeoClearGlassAcrylicBrush"
+                          TintColor="#FFFFFFFF"
+                          TintOpacity="0.58"
+                          TintLuminosityOpacity="0.75"
+                          FallbackColor="#CCFFFFFF" />
+            <SolidColorBrush x:Key="NeoClearGlassBrush" Color="#CCFFFFFF" />
+            <SolidColorBrush x:Key="NeoMixerPanelBrush" Color="#B8FFFFFF" />
+            <SolidColorBrush x:Key="NeoRedGlassCapsuleBrush" Color="#99FF3B30" />
+
+            <!-- Subtle Borders & Logo Glow Pairing -->
+            <SolidColorBrush x:Key="NeoGlassBorderBrush" Color="#1A000000" />
+            <SolidColorBrush x:Key="NeoSubtleBorderBrush" Color="#1F000000" />
+            <SolidColorBrush x:Key="NeoLogoBlockShadowBrush" Color="#38000000" />
+            <SolidColorBrush x:Key="NeoLogoOuterGlowBrush" Color="#298C80FF" />
+            <SolidColorBrush x:Key="NeoLogoInnerGlowBrush" Color="#4D8C80FF" />
+
+            <!-- Tinted Row Highlight & Pill Brushes -->
+            <SolidColorBrush x:Key="NeoTintedRowIdleBrush" Color="#0D000000" />
+            <SolidColorBrush x:Key="NeoTintedRowActiveChannelBrush" Color="#2934C759" />
+            <SolidColorBrush x:Key="NeoTintedRowActiveChannelBorderBrush" Color="#7334C759" />
+            <SolidColorBrush x:Key="NeoTintedRowSelectedBrush" Color="#29007AFF" />
+            <SolidColorBrush x:Key="NeoTintedRowSelectedBorderBrush" Color="#73007AFF" />
+            <SolidColorBrush x:Key="NeoTintedRowSelfUserBrush" Color="#295856D6" />
+            <SolidColorBrush x:Key="NeoCountPillBackgroundBrush" Color="#1F000000" />
+            <SolidColorBrush x:Key="NeoWarningPillBackgroundBrush" Color="#2EFF9500" />
+            <SolidColorBrush x:Key="NeoPmSelfBubbleBrush" Color="#B3AF52DE" />
+            <SolidColorBrush x:Key="NeoPmPeerBubbleBrush" Color="#40AF52DE" />
+            <SolidColorBrush x:Key="NeoPmBorderBrush" Color="#80AF52DE" />
+
+            <!-- Cross-Platform Neutral Grays (PlatformTypes.swift: systemGray..systemGray5) -->
+            <Color x:Key="NeoSystemGrayColor">#FF8E8E93</Color>
+            <Color x:Key="NeoSystemGray2Color">#A68E8E93</Color>
+            <Color x:Key="NeoSystemGray3Color">#808E8E93</Color>
+            <Color x:Key="NeoSystemGray4Color">#598E8E93</Color>
+            <Color x:Key="NeoSystemGray5Color">#338E8E93</Color>
+            <SolidColorBrush x:Key="NeoSystemGrayBrush" Color="{StaticResource NeoSystemGrayColor}" />
+            <SolidColorBrush x:Key="NeoSystemGray2Brush" Color="{StaticResource NeoSystemGray2Color}" />
+            <SolidColorBrush x:Key="NeoSystemGray3Brush" Color="{StaticResource NeoSystemGray3Color}" />
+            <SolidColorBrush x:Key="NeoSystemGray4Brush" Color="{StaticResource NeoSystemGray4Color}" />
+            <SolidColorBrush x:Key="NeoSystemGray5Brush" Color="{StaticResource NeoSystemGray5Color}" />
+
+            <!-- Typography Foreground Hierarchy -->
+            <SolidColorBrush x:Key="NeoPrimaryTextBrush" Color="#FF1C1C1E" />
+            <SolidColorBrush x:Key="NeoSecondaryTextBrush" Color="#993C3C43" />
+            <SolidColorBrush x:Key="NeoTertiaryTextBrush" Color="#4D3C3C43" />
+
+            <!-- Apple HIG Semantic Colors (Light) -->
+            <Color x:Key="NeoSemanticGreenColor">#FF34C759</Color>
+            <Color x:Key="NeoSemanticYellowColor">#FFFFCC00</Color>
+            <Color x:Key="NeoSemanticOrangeColor">#FFFF9500</Color>
+            <Color x:Key="NeoSemanticRedColor">#FFFF3B30</Color>
+            <Color x:Key="NeoSemanticBlueColor">#FF007AFF</Color>
+            <Color x:Key="NeoSemanticIndigoColor">#FF5856D6</Color>
+            <Color x:Key="NeoSemanticCyanColor">#FF32ADE6</Color>
+            <Color x:Key="NeoSemanticPurpleColor">#FFAF52DE</Color>
+
+            <SolidColorBrush x:Key="NeoSemanticGreenBrush" Color="{StaticResource NeoSemanticGreenColor}" />
+            <SolidColorBrush x:Key="NeoSemanticYellowBrush" Color="{StaticResource NeoSemanticYellowColor}" />
+            <SolidColorBrush x:Key="NeoSemanticOrangeBrush" Color="{StaticResource NeoSemanticOrangeColor}" />
+            <SolidColorBrush x:Key="NeoSemanticRedBrush" Color="{StaticResource NeoSemanticRedColor}" />
+            <SolidColorBrush x:Key="NeoSemanticBlueBrush" Color="{StaticResource NeoSemanticBlueColor}" />
+            <SolidColorBrush x:Key="NeoSemanticIndigoBrush" Color="{StaticResource NeoSemanticIndigoColor}" />
+            <SolidColorBrush x:Key="NeoSemanticCyanBrush" Color="{StaticResource NeoSemanticCyanColor}" />
+            <SolidColorBrush x:Key="NeoSemanticPurpleBrush" Color="{StaticResource NeoSemanticPurpleColor}" />
+
+            <!-- Domain Semantic Brushes: Voice, Channel, Latency, Toast, PTT -->
+            <SolidColorBrush x:Key="NeoCurrentChannelBrush" Color="{StaticResource NeoSemanticGreenColor}" />
+            <SolidColorBrush x:Key="NeoCurrentChannelGlowBrush" Color="#5934C759" />
+            <SolidColorBrush x:Key="NeoLatencyGoodBrush" Color="{StaticResource NeoSemanticGreenColor}" />
+            <SolidColorBrush x:Key="NeoLatencyFairBrush" Color="{StaticResource NeoSemanticYellowColor}" />
+            <SolidColorBrush x:Key="NeoLatencyPoorBrush" Color="{StaticResource NeoSemanticRedColor}" />
+            <SolidColorBrush x:Key="NeoChannelFullBrush" Color="{StaticResource NeoSemanticRedColor}" />
+
+            <SolidColorBrush x:Key="NeoDeafenBrush" Color="{StaticResource NeoSemanticRedColor}" />
+            <SolidColorBrush x:Key="NeoMuteBrush" Color="{StaticResource NeoSemanticOrangeColor}" />
+            <SolidColorBrush x:Key="NeoSpeakingBrush" Color="{StaticResource NeoSemanticGreenColor}" />
+            <SolidColorBrush x:Key="NeoVoiceIdleBrush" Color="#993C3C43" />
+            <SolidColorBrush x:Key="NeoVoiceDisconnectedBrush" Color="#4D3C3C43" />
+
+            <SolidColorBrush x:Key="NeoToastErrorBrush" Color="{StaticResource NeoSemanticRedColor}" />
+            <SolidColorBrush x:Key="NeoToastSuccessBrush" Color="{StaticResource NeoSemanticGreenColor}" />
+            <SolidColorBrush x:Key="NeoToastInfoBrush" Color="{StaticResource NeoSemanticBlueColor}" />
+
+            <SolidColorBrush x:Key="NeoPttIdleBrush" Color="{StaticResource NeoSemanticBlueColor}" />
+            <SolidColorBrush x:Key="NeoPttActiveBrush" Color="{StaticResource NeoSemanticRedColor}" />
+
+            <!-- VAD 3-Zone Audio Meter Brushes -->
+            <SolidColorBrush x:Key="NeoVadBorderBrush" Color="#333C3C43" />
+            <SolidColorBrush x:Key="NeoVadSilenceBgBrush" Color="#33FF3B30" />
+            <SolidColorBrush x:Key="NeoVadSilenceFgBrush" Color="{StaticResource NeoSemanticRedColor}" />
+            <SolidColorBrush x:Key="NeoVadHysteresisBgBrush" Color="#33FFCC00" />
+            <SolidColorBrush x:Key="NeoVadHysteresisFgBrush" Color="{StaticResource NeoSemanticYellowColor}" />
+            <SolidColorBrush x:Key="NeoVadSpeechBgBrush" Color="#3334C759" />
+            <SolidColorBrush x:Key="NeoVadSpeechFgBrush" Color="{StaticResource NeoSemanticGreenColor}" />
+            <SolidColorBrush x:Key="NeoVadThresholdMarkerBrush" Color="#801C1C1E" />
+
+            <!-- Brand Logo Asset URIs (Light Mode) -->
+            <x:String x:Key="NeoWelcomeLogoUri">ms-appx:///Assets/logo-purple-glass.png</x:String>
+            <x:String x:Key="NeoHeaderLogoUri">ms-appx:///Assets/logo-bright-glass.png</x:String>
+        </ResourceDictionary>
+
+        <!-- =============================================================== -->
+        <!-- DARK THEME                                                      -->
+        <!-- =============================================================== -->
+        <ResourceDictionary x:Key="Dark">
+            <!-- Window & Surface Backgrounds -->
+            <Color x:Key="NeoWindowBackgroundColor">#FF161618</Color>
+            <Color x:Key="NeoSecondarySystemBackgroundColor">#FF1C1C1E</Color>
+            <SolidColorBrush x:Key="NeoWindowBackgroundBrush" Color="{StaticResource NeoWindowBackgroundColor}" />
+            <SolidColorBrush x:Key="NeoSecondarySystemBackgroundBrush" Color="{StaticResource NeoSecondarySystemBackgroundColor}" />
+            <SolidColorBrush x:Key="NeoSidebarBackgroundBrush" Color="#CC1E1F22" />
+            <SolidColorBrush x:Key="NeoHeaderBackgroundBrush" Color="#E61B1C1F" />
+
+            <!-- Liquid Glass & Acrylic Card / Surface Brushes -->
+            <AcrylicBrush x:Key="NeoGlassCardAcrylicBrush"
+                          TintColor="#FF1E1E22"
+                          TintOpacity="0.70"
+                          TintLuminosityOpacity="0.80"
+                          FallbackColor="#B31E1E22" />
+            <SolidColorBrush x:Key="NeoGlassCardBrush" Color="#B31E1E22" />
+
+            <AcrylicBrush x:Key="NeoClearGlassAcrylicBrush"
+                          TintColor="#FF1E1E22"
+                          TintOpacity="0.52"
+                          TintLuminosityOpacity="0.70"
+                          FallbackColor="#991E1E22" />
+            <SolidColorBrush x:Key="NeoClearGlassBrush" Color="#991E1E22" />
+            <SolidColorBrush x:Key="NeoMixerPanelBrush" Color="#A61E1E22" />
+            <SolidColorBrush x:Key="NeoRedGlassCapsuleBrush" Color="#80FF453A" />
+
+            <!-- Subtle Borders & Logo Glow Pairing -->
+            <SolidColorBrush x:Key="NeoGlassBorderBrush" Color="#1FFFFFFF" />
+            <SolidColorBrush x:Key="NeoSubtleBorderBrush" Color="#26FFFFFF" />
+            <SolidColorBrush x:Key="NeoLogoBlockShadowBrush" Color="#38000000" />
+            <SolidColorBrush x:Key="NeoLogoOuterGlowBrush" Color="#2EFFFFFF" />
+            <SolidColorBrush x:Key="NeoLogoInnerGlowBrush" Color="#4DFFFFFF" />
+
+            <!-- Tinted Row Highlight & Pill Brushes -->
+            <SolidColorBrush x:Key="NeoTintedRowIdleBrush" Color="#00000000" />
+            <SolidColorBrush x:Key="NeoTintedRowActiveChannelBrush" Color="#2630D158" />
+            <SolidColorBrush x:Key="NeoTintedRowActiveChannelBorderBrush" Color="#8030D158" />
+            <SolidColorBrush x:Key="NeoTintedRowSelectedBrush" Color="#260A84FF" />
+            <SolidColorBrush x:Key="NeoTintedRowSelectedBorderBrush" Color="#800A84FF" />
+            <SolidColorBrush x:Key="NeoTintedRowSelfUserBrush" Color="#265E5CE6" />
+            <SolidColorBrush x:Key="NeoCountPillBackgroundBrush" Color="#1FFFFFFF" />
+            <SolidColorBrush x:Key="NeoWarningPillBackgroundBrush" Color="#2EFF9F0A" />
+            <SolidColorBrush x:Key="NeoPmSelfBubbleBrush" Color="#B3BF5AF2" />
+            <SolidColorBrush x:Key="NeoPmPeerBubbleBrush" Color="#40BF5AF2" />
+            <SolidColorBrush x:Key="NeoPmBorderBrush" Color="#80BF5AF2" />
+
+            <!-- Cross-Platform Neutral Grays (PlatformTypes.swift: systemGray..systemGray5) -->
+            <Color x:Key="NeoSystemGrayColor">#FF8E8E93</Color>
+            <Color x:Key="NeoSystemGray2Color">#A68E8E93</Color>
+            <Color x:Key="NeoSystemGray3Color">#808E8E93</Color>
+            <Color x:Key="NeoSystemGray4Color">#598E8E93</Color>
+            <Color x:Key="NeoSystemGray5Color">#338E8E93</Color>
+            <SolidColorBrush x:Key="NeoSystemGrayBrush" Color="{StaticResource NeoSystemGrayColor}" />
+            <SolidColorBrush x:Key="NeoSystemGray2Brush" Color="{StaticResource NeoSystemGray2Color}" />
+            <SolidColorBrush x:Key="NeoSystemGray3Brush" Color="{StaticResource NeoSystemGray3Color}" />
+            <SolidColorBrush x:Key="NeoSystemGray4Brush" Color="{StaticResource NeoSystemGray4Color}" />
+            <SolidColorBrush x:Key="NeoSystemGray5Brush" Color="{StaticResource NeoSystemGray5Color}" />
+
+            <!-- Typography Foreground Hierarchy -->
+            <SolidColorBrush x:Key="NeoPrimaryTextBrush" Color="#FFF5F5F7" />
+            <SolidColorBrush x:Key="NeoSecondaryTextBrush" Color="#99EBEBF5" />
+            <SolidColorBrush x:Key="NeoTertiaryTextBrush" Color="#4DEBEBF5" />
+
+            <!-- Apple HIG Semantic Colors (Dark) -->
+            <Color x:Key="NeoSemanticGreenColor">#FF30D158</Color>
+            <Color x:Key="NeoSemanticYellowColor">#FFFFD60A</Color>
+            <Color x:Key="NeoSemanticOrangeColor">#FFFF9F0A</Color>
+            <Color x:Key="NeoSemanticRedColor">#FFFF453A</Color>
+            <Color x:Key="NeoSemanticBlueColor">#FF0A84FF</Color>
+            <Color x:Key="NeoSemanticIndigoColor">#FF5E5CE6</Color>
+            <Color x:Key="NeoSemanticCyanColor">#FF64D2FF</Color>
+            <Color x:Key="NeoSemanticPurpleColor">#FFBF5AF2</Color>
+
+            <SolidColorBrush x:Key="NeoSemanticGreenBrush" Color="{StaticResource NeoSemanticGreenColor}" />
+            <SolidColorBrush x:Key="NeoSemanticYellowBrush" Color="{StaticResource NeoSemanticYellowColor}" />
+            <SolidColorBrush x:Key="NeoSemanticOrangeBrush" Color="{StaticResource NeoSemanticOrangeColor}" />
+            <SolidColorBrush x:Key="NeoSemanticRedBrush" Color="{StaticResource NeoSemanticRedColor}" />
+            <SolidColorBrush x:Key="NeoSemanticBlueBrush" Color="{StaticResource NeoSemanticBlueColor}" />
+            <SolidColorBrush x:Key="NeoSemanticIndigoBrush" Color="{StaticResource NeoSemanticIndigoColor}" />
+            <SolidColorBrush x:Key="NeoSemanticCyanBrush" Color="{StaticResource NeoSemanticCyanColor}" />
+            <SolidColorBrush x:Key="NeoSemanticPurpleBrush" Color="{StaticResource NeoSemanticPurpleColor}" />
+
+            <!-- Domain Semantic Brushes: Voice, Channel, Latency, Toast, PTT -->
+            <SolidColorBrush x:Key="NeoCurrentChannelBrush" Color="{StaticResource NeoSemanticGreenColor}" />
+            <SolidColorBrush x:Key="NeoCurrentChannelGlowBrush" Color="#5930D158" />
+            <SolidColorBrush x:Key="NeoLatencyGoodBrush" Color="{StaticResource NeoSemanticGreenColor}" />
+            <SolidColorBrush x:Key="NeoLatencyFairBrush" Color="{StaticResource NeoSemanticYellowColor}" />
+            <SolidColorBrush x:Key="NeoLatencyPoorBrush" Color="{StaticResource NeoSemanticRedColor}" />
+            <SolidColorBrush x:Key="NeoChannelFullBrush" Color="{StaticResource NeoSemanticRedColor}" />
+
+            <SolidColorBrush x:Key="NeoDeafenBrush" Color="{StaticResource NeoSemanticRedColor}" />
+            <SolidColorBrush x:Key="NeoMuteBrush" Color="{StaticResource NeoSemanticOrangeColor}" />
+            <SolidColorBrush x:Key="NeoSpeakingBrush" Color="{StaticResource NeoSemanticGreenColor}" />
+            <SolidColorBrush x:Key="NeoVoiceIdleBrush" Color="#99EBEBF5" />
+            <SolidColorBrush x:Key="NeoVoiceDisconnectedBrush" Color="#4DEBEBF5" />
+
+            <SolidColorBrush x:Key="NeoToastErrorBrush" Color="{StaticResource NeoSemanticRedColor}" />
+            <SolidColorBrush x:Key="NeoToastSuccessBrush" Color="{StaticResource NeoSemanticGreenColor}" />
+            <SolidColorBrush x:Key="NeoToastInfoBrush" Color="{StaticResource NeoSemanticBlueColor}" />
+
+            <SolidColorBrush x:Key="NeoPttIdleBrush" Color="{StaticResource NeoSemanticBlueColor}" />
+            <SolidColorBrush x:Key="NeoPttActiveBrush" Color="{StaticResource NeoSemanticRedColor}" />
+
+            <!-- VAD 3-Zone Audio Meter Brushes -->
+            <SolidColorBrush x:Key="NeoVadBorderBrush" Color="#33EBEBF5" />
+            <SolidColorBrush x:Key="NeoVadSilenceBgBrush" Color="#33FF453A" />
+            <SolidColorBrush x:Key="NeoVadSilenceFgBrush" Color="{StaticResource NeoSemanticRedColor}" />
+            <SolidColorBrush x:Key="NeoVadHysteresisBgBrush" Color="#33FFD60A" />
+            <SolidColorBrush x:Key="NeoVadHysteresisFgBrush" Color="{StaticResource NeoSemanticYellowColor}" />
+            <SolidColorBrush x:Key="NeoVadSpeechBgBrush" Color="#3330D158" />
+            <SolidColorBrush x:Key="NeoVadSpeechFgBrush" Color="{StaticResource NeoSemanticGreenColor}" />
+            <SolidColorBrush x:Key="NeoVadThresholdMarkerBrush" Color="#80FFFFFF" />
+
+            <!-- Brand Logo Asset URIs (Dark Mode) -->
+            <x:String x:Key="NeoWelcomeLogoUri">ms-appx:///Assets/logo-dark-glass.png</x:String>
+            <x:String x:Key="NeoHeaderLogoUri">ms-appx:///Assets/logo-dark-glass.png</x:String>
+        </ResourceDictionary>
+
+        <!-- =============================================================== -->
+        <!-- DEFAULT FALLBACK (mirrors Dark)                                 -->
+        <!-- =============================================================== -->
+        <ResourceDictionary x:Key="Default">
+            <Color x:Key="NeoWindowBackgroundColor">#FF161618</Color>
+            <Color x:Key="NeoSecondarySystemBackgroundColor">#FF1C1C1E</Color>
+            <SolidColorBrush x:Key="NeoWindowBackgroundBrush" Color="{StaticResource NeoWindowBackgroundColor}" />
+            <SolidColorBrush x:Key="NeoSecondarySystemBackgroundBrush" Color="{StaticResource NeoSecondarySystemBackgroundColor}" />
+            <SolidColorBrush x:Key="NeoSidebarBackgroundBrush" Color="#CC1E1F22" />
+            <SolidColorBrush x:Key="NeoHeaderBackgroundBrush" Color="#E61B1C1F" />
+
+            <AcrylicBrush x:Key="NeoGlassCardAcrylicBrush"
+                          TintColor="#FF1E1E22"
+                          TintOpacity="0.70"
+                          TintLuminosityOpacity="0.80"
+                          FallbackColor="#B31E1E22" />
+            <SolidColorBrush x:Key="NeoGlassCardBrush" Color="#B31E1E22" />
+
+            <AcrylicBrush x:Key="NeoClearGlassAcrylicBrush"
+                          TintColor="#FF1E1E22"
+                          TintOpacity="0.52"
+                          TintLuminosityOpacity="0.70"
+                          FallbackColor="#991E1E22" />
+            <SolidColorBrush x:Key="NeoClearGlassBrush" Color="#991E1E22" />
+            <SolidColorBrush x:Key="NeoMixerPanelBrush" Color="#A61E1E22" />
+            <SolidColorBrush x:Key="NeoRedGlassCapsuleBrush" Color="#80FF453A" />
+
+            <SolidColorBrush x:Key="NeoGlassBorderBrush" Color="#1FFFFFFF" />
+            <SolidColorBrush x:Key="NeoSubtleBorderBrush" Color="#26FFFFFF" />
+            <SolidColorBrush x:Key="NeoLogoBlockShadowBrush" Color="#38000000" />
+            <SolidColorBrush x:Key="NeoLogoOuterGlowBrush" Color="#2EFFFFFF" />
+            <SolidColorBrush x:Key="NeoLogoInnerGlowBrush" Color="#4DFFFFFF" />
+
+            <SolidColorBrush x:Key="NeoTintedRowIdleBrush" Color="#00000000" />
+            <SolidColorBrush x:Key="NeoTintedRowActiveChannelBrush" Color="#2630D158" />
+            <SolidColorBrush x:Key="NeoTintedRowActiveChannelBorderBrush" Color="#8030D158" />
+            <SolidColorBrush x:Key="NeoTintedRowSelectedBrush" Color="#260A84FF" />
+            <SolidColorBrush x:Key="NeoTintedRowSelectedBorderBrush" Color="#800A84FF" />
+            <SolidColorBrush x:Key="NeoTintedRowSelfUserBrush" Color="#265E5CE6" />
+            <SolidColorBrush x:Key="NeoCountPillBackgroundBrush" Color="#1FFFFFFF" />
+            <SolidColorBrush x:Key="NeoWarningPillBackgroundBrush" Color="#2EFF9F0A" />
+            <SolidColorBrush x:Key="NeoPmSelfBubbleBrush" Color="#B3BF5AF2" />
+            <SolidColorBrush x:Key="NeoPmPeerBubbleBrush" Color="#40BF5AF2" />
+            <SolidColorBrush x:Key="NeoPmBorderBrush" Color="#80BF5AF2" />
+
+            <Color x:Key="NeoSystemGrayColor">#FF8E8E93</Color>
+            <Color x:Key="NeoSystemGray2Color">#A68E8E93</Color>
+            <Color x:Key="NeoSystemGray3Color">#808E8E93</Color>
+            <Color x:Key="NeoSystemGray4Color">#598E8E93</Color>
+            <Color x:Key="NeoSystemGray5Color">#338E8E93</Color>
+            <SolidColorBrush x:Key="NeoSystemGrayBrush" Color="{StaticResource NeoSystemGrayColor}" />
+            <SolidColorBrush x:Key="NeoSystemGray2Brush" Color="{StaticResource NeoSystemGray2Color}" />
+            <SolidColorBrush x:Key="NeoSystemGray3Brush" Color="{StaticResource NeoSystemGray3Color}" />
+            <SolidColorBrush x:Key="NeoSystemGray4Brush" Color="{StaticResource NeoSystemGray4Color}" />
+            <SolidColorBrush x:Key="NeoSystemGray5Brush" Color="{StaticResource NeoSystemGray5Color}" />
+
+            <SolidColorBrush x:Key="NeoPrimaryTextBrush" Color="#FFF5F5F7" />
+            <SolidColorBrush x:Key="NeoSecondaryTextBrush" Color="#99EBEBF5" />
+            <SolidColorBrush x:Key="NeoTertiaryTextBrush" Color="#4DEBEBF5" />
+
+            <Color x:Key="NeoSemanticGreenColor">#FF30D158</Color>
+            <Color x:Key="NeoSemanticYellowColor">#FFFFD60A</Color>
+            <Color x:Key="NeoSemanticOrangeColor">#FFFF9F0A</Color>
+            <Color x:Key="NeoSemanticRedColor">#FFFF453A</Color>
+            <Color x:Key="NeoSemanticBlueColor">#FF0A84FF</Color>
+            <Color x:Key="NeoSemanticIndigoColor">#FF5E5CE6</Color>
+            <Color x:Key="NeoSemanticCyanColor">#FF64D2FF</Color>
+            <Color x:Key="NeoSemanticPurpleColor">#FFBF5AF2</Color>
+
+            <SolidColorBrush x:Key="NeoSemanticGreenBrush" Color="{StaticResource NeoSemanticGreenColor}" />
+            <SolidColorBrush x:Key="NeoSemanticYellowBrush" Color="{StaticResource NeoSemanticYellowColor}" />
+            <SolidColorBrush x:Key="NeoSemanticOrangeBrush" Color="{StaticResource NeoSemanticOrangeColor}" />
+            <SolidColorBrush x:Key="NeoSemanticRedBrush" Color="{StaticResource NeoSemanticRedColor}" />
+            <SolidColorBrush x:Key="NeoSemanticBlueBrush" Color="{StaticResource NeoSemanticBlueColor}" />
+            <SolidColorBrush x:Key="NeoSemanticIndigoBrush" Color="{StaticResource NeoSemanticIndigoColor}" />
+            <SolidColorBrush x:Key="NeoSemanticCyanBrush" Color="{StaticResource NeoSemanticCyanColor}" />
+            <SolidColorBrush x:Key="NeoSemanticPurpleBrush" Color="{StaticResource NeoSemanticPurpleColor}" />
+
+            <SolidColorBrush x:Key="NeoCurrentChannelBrush" Color="{StaticResource NeoSemanticGreenColor}" />
+            <SolidColorBrush x:Key="NeoCurrentChannelGlowBrush" Color="#5930D158" />
+            <SolidColorBrush x:Key="NeoLatencyGoodBrush" Color="{StaticResource NeoSemanticGreenColor}" />
+            <SolidColorBrush x:Key="NeoLatencyFairBrush" Color="{StaticResource NeoSemanticYellowColor}" />
+            <SolidColorBrush x:Key="NeoLatencyPoorBrush" Color="{StaticResource NeoSemanticRedColor}" />
+            <SolidColorBrush x:Key="NeoChannelFullBrush" Color="{StaticResource NeoSemanticRedColor}" />
+
+            <SolidColorBrush x:Key="NeoDeafenBrush" Color="{StaticResource NeoSemanticRedColor}" />
+            <SolidColorBrush x:Key="NeoMuteBrush" Color="{StaticResource NeoSemanticOrangeColor}" />
+            <SolidColorBrush x:Key="NeoSpeakingBrush" Color="{StaticResource NeoSemanticGreenColor}" />
+            <SolidColorBrush x:Key="NeoVoiceIdleBrush" Color="#99EBEBF5" />
+            <SolidColorBrush x:Key="NeoVoiceDisconnectedBrush" Color="#4DEBEBF5" />
+
+            <SolidColorBrush x:Key="NeoToastErrorBrush" Color="{StaticResource NeoSemanticRedColor}" />
+            <SolidColorBrush x:Key="NeoToastSuccessBrush" Color="{StaticResource NeoSemanticGreenColor}" />
+            <SolidColorBrush x:Key="NeoToastInfoBrush" Color="{StaticResource NeoSemanticBlueColor}" />
+
+            <SolidColorBrush x:Key="NeoPttIdleBrush" Color="{StaticResource NeoSemanticBlueColor}" />
+            <SolidColorBrush x:Key="NeoPttActiveBrush" Color="{StaticResource NeoSemanticRedColor}" />
+
+            <SolidColorBrush x:Key="NeoVadBorderBrush" Color="#33EBEBF5" />
+            <SolidColorBrush x:Key="NeoVadSilenceBgBrush" Color="#33FF453A" />
+            <SolidColorBrush x:Key="NeoVadSilenceFgBrush" Color="{StaticResource NeoSemanticRedColor}" />
+            <SolidColorBrush x:Key="NeoVadHysteresisBgBrush" Color="#33FFD60A" />
+            <SolidColorBrush x:Key="NeoVadHysteresisFgBrush" Color="{StaticResource NeoSemanticYellowColor}" />
+            <SolidColorBrush x:Key="NeoVadSpeechBgBrush" Color="#3330D158" />
+            <SolidColorBrush x:Key="NeoVadSpeechFgBrush" Color="{StaticResource NeoSemanticGreenColor}" />
+            <SolidColorBrush x:Key="NeoVadThresholdMarkerBrush" Color="#80FFFFFF" />
+
+            <x:String x:Key="NeoWelcomeLogoUri">ms-appx:///Assets/logo-dark-glass.png</x:String>
+            <x:String x:Key="NeoHeaderLogoUri">ms-appx:///Assets/logo-dark-glass.png</x:String>
+        </ResourceDictionary>
+    </ResourceDictionary.ThemeDictionaries>
+
+    <!-- =================================================================== -->
+    <!-- CORNER RADIUS TOKENS                                                -->
+    <!-- =================================================================== -->
+    <CornerRadius x:Key="NeoAudioBarCornerRadius">4</CornerRadius>
+    <CornerRadius x:Key="NeoInfoBoxCornerRadius">8</CornerRadius>
+    <CornerRadius x:Key="NeoGlassCornerRadius">12</CornerRadius>
+    <CornerRadius x:Key="NeoRowCornerRadius">12</CornerRadius>
+    <CornerRadius x:Key="NeoDropHighlightCornerRadius">12</CornerRadius>
+    <CornerRadius x:Key="NeoFavCardCornerRadius">18</CornerRadius>
+    <CornerRadius x:Key="NeoComposerCornerRadius">20</CornerRadius>
+    <CornerRadius x:Key="NeoToastCornerRadius">24</CornerRadius>
+    <CornerRadius x:Key="NeoWelcomeCardCornerRadius">27</CornerRadius>
+    <CornerRadius x:Key="NeoOnboardingCardCornerRadius">32</CornerRadius>
+    <CornerRadius x:Key="NeoCapsuleCornerRadius">999</CornerRadius>
+
+    <!-- =================================================================== -->
+    <!-- TYPOGRAPHY TOKENS (macOS Desktop UIConstants)                       -->
+    <!-- =================================================================== -->
+    <x:Double x:Key="NeoBodyFontSize">13</x:Double>
+    <x:Double x:Key="NeoIconFontSize">14</x:Double>
+    <x:Double x:Key="NeoSubtitleFontSize">12</x:Double>
+    <x:Double x:Key="NeoCaptionFontSize">11</x:Double>
+    <x:Double x:Key="NeoBadgeFontSize">10</x:Double>
+    <x:Double x:Key="NeoFavTitleFontSize">14</x:Double>
+    <x:Double x:Key="NeoFavHostFontSize">12</x:Double>
+    <x:Double x:Key="NeoFavUsernameFontSize">11</x:Double>
+    <x:Double x:Key="NeoFavPingFontSize">12</x:Double>
+    <x:Double x:Key="NeoFavUsersFontSize">11</x:Double>
+    <x:Double x:Key="NeoArrowIconFontSize">9</x:Double>
+    <x:Double x:Key="NeoChannelIconFontSize">10</x:Double>
+    <x:Double x:Key="NeoToolbarIconFontSize">18</x:Double>
+    <FontFamily x:Key="NeoMonoFontFamily">Cascadia Mono, Consolas</FontFamily>
+
+    <!-- =================================================================== -->
+    <!-- SPACING, PADDING & ROW METRICS (macOS Desktop UIConstants)          -->
+    <!-- =================================================================== -->
+    <x:Double x:Key="NeoPaneHorizontalPadding">16</x:Double>
+    <x:Double x:Key="NeoChannelRowHeight">24</x:Double>
+    <x:Double x:Key="NeoChannelRowSpacing">6</x:Double>
+    <x:Double x:Key="NeoChannelRowHSpacing">4</x:Double>
+    <x:Double x:Key="NeoChannelRowIndentUnit">12</x:Double>
+    <Thickness x:Key="NeoChannelRowPadding">8,4,8,4</Thickness>
+    <x:Double x:Key="NeoChannelArrowWidth">14</x:Double>
+    <x:Double x:Key="NeoChannelIconWidth">16</x:Double>
+    <x:Double x:Key="NeoSplitScrollTopInset">14</x:Double>
+
+    <x:Double x:Key="NeoFavRowHSpacing">10</x:Double>
+    <x:Double x:Key="NeoFavRowVSpacing">3</x:Double>
+    <Thickness x:Key="NeoFavRowPadding">16,10,16,10</Thickness>
+
+    <x:Double x:Key="NeoAudioBarHeight">24</x:Double>
+    <x:Double x:Key="NeoVadMarkerWidth">2</x:Double>
+    <x:Double x:Key="NeoCountPillMinHeight">20</x:Double>
+    <x:Double x:Key="NeoToastMaxWidth">620</x:Double>
+    <Thickness x:Key="NeoToastPadding">16,12,16,12</Thickness>
+    <Thickness x:Key="NeoToastMargin">16</Thickness>
+
+    <x:Double x:Key="NeoToolbarButtonWidth">40</x:Double>
+    <x:Double x:Key="NeoToolbarButtonHeight">28</x:Double>
+    <x:Double x:Key="NeoPttButtonSize">80</x:Double>
+    <x:Double x:Key="NeoHeaderLogoSize">120</x:Double>
+</ResourceDictionary>
