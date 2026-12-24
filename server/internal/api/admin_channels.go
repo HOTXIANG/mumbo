@@ -54,7 +54,7 @@ func (s *Server) handleAdminPatchChannel(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	changedFields := make([]string, 0, 6)
+	changedFields := make([]string, 0, 8)
 	if req.Name != nil {
 		changedFields = append(changedFields, "name")
 	}
@@ -72,6 +72,12 @@ func (s *Server) handleAdminPatchChannel(w http.ResponseWriter, r *http.Request)
 	}
 	if req.AudioProfile != nil {
 		changedFields = append(changedFields, "audio_profile")
+	}
+	if req.AllowScreenShare != nil {
+		changedFields = append(changedFields, "allow_screen_share")
+	}
+	if req.AllowVideo != nil {
+		changedFields = append(changedFields, "allow_video")
 	}
 
 	s.emitAudit(r.Context(), AuditEntry{

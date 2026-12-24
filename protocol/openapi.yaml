@@ -1263,8 +1263,9 @@ paths:
       summary: Atomically update channel metadata or parent
       description: |
         Requires `moderator` role or higher. Performs an atomic partial update on
-        `name`, `description`, `position`, `max_users`, and/or `parent_id`. Rejects
-        parent-child cycles and root channel rename/parent changes with `400`.
+        `name`, `description`, `position`, `max_users`, `parent_id`,
+        `allow_screen_share`, and/or `allow_video`. Rejects parent-child cycles
+        and root channel rename/parent changes with `400`.
       security:
         - adminSessionCookie: []
         - adminBearerAuth: []
@@ -2218,6 +2219,14 @@ components:
           description: Maximum participants allowed (0 means unlimited)
         audio_profile:
           $ref: "#/components/schemas/ChannelAudioProfile"
+        allow_screen_share:
+          type: boolean
+          default: false
+          description: Whether participants may publish `screen_share` and `screen_share_audio` tracks (default audio-only `false`)
+        allow_video:
+          type: boolean
+          default: false
+          description: Whether participants may publish `camera` video tracks (default audio-only `false`)
         room_name:
           type: string
           description: Deterministic LiveKit room name mapped from this channel
@@ -2264,6 +2273,14 @@ components:
           minimum: 0
         audio_profile:
           $ref: "#/components/schemas/ChannelAudioProfile"
+        allow_screen_share:
+          type: boolean
+          default: false
+          description: Optional flag enabling `screen_share` and `screen_share_audio` publishing (defaults to `false`)
+        allow_video:
+          type: boolean
+          default: false
+          description: Optional flag enabling `camera` publishing (defaults to `false`)
         e2ee_enabled:
           type: boolean
           default: false
@@ -2299,7 +2316,11 @@ components:
             over 128 bytes, or cumulative key+value sizes over 2048 UTF-8 bytes are
             rejected with `400 invalid_attributes`. Privileged `VideoGrant` fields
             (`agent`, `recorder`, `hidden`, `can_subscribe_metrics`,
-            `can_publish_sources`) are forbidden on this public endpoint.
+            `can_publish_sources`) are forbidden on this public endpoint. The
+            server always narrows `VideoGrant.canPublishSources` according to the
+            target channel's flags: `microphone` by default, plus `screen_share`
+            and `screen_share_audio` when `allow_screen_share` is `true`, and
+            `camera` when `allow_video` is `true`.
 
     JoinTokenResponse:
       type: object
@@ -3018,6 +3039,12 @@ components:
           minimum: 0
         audio_profile:
           $ref: "#/components/schemas/ChannelAudioProfile"
+        allow_screen_share:
+          type: boolean
+          description: Optional toggle enabling `screen_share` and `screen_share_audio` publishing
+        allow_video:
+          type: boolean
+          description: Optional toggle enabling `camera` publishing
 
     ChannelAudioProfile:
       type: string

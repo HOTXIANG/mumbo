@@ -54,6 +54,23 @@ Mumbo exposes optional per-channel `audio_profile` presets (defaulting to `voice
 - **DAW Rack Compatibility:** `music_hifi` disables DTX (`TF_NO_DTX`), enables stereo high-bitrate Opus, and recommends turning off voice NS/AGC so dynamic range and AUv3 DSP racks are preserved.
 - **OSS vs Cloud Boundary (Krisp NC / BVC):** Enhanced server-side/SDK Krisp Noise Cancellation (NC) and Background Voice Cancellation (BVC) are **LiveKit Cloud-only** licensed features and are **not** bundled with OSS self-hosted LiveKit SFU. Mumbo must never hard-depend on Krisp. OSS deployments rely on WebRTC AEC/NS/AGC plus the pluggable client-side `NoiseCancellationProvider` boundary (`none`, `webrtc_ns`, `plugin_optional`).
 
+## Optional Screen Sharing & Video Channels (ACL-Gated)
+
+Mumbo remains **audio-only by default**: newly created channels default to `allow_screen_share: false` and `allow_video: false`.
+
+- **SFU-enforced ACL (`VideoGrant.canPublishSources`):** When minting join tokens on `POST /api/v1/channels/{id}/token`, `mumbo-server` always narrows `canPublishSources` to `["microphone"]` by default. Enabling `allow_screen_share` adds `"screen_share"` and `"screen_share_audio"`; enabling `allow_video` adds `"camera"`.
+- **Optional video codecs & FlexFEC-03:** `livekit.prod.example.yaml` keeps the audio-only codec baseline active and includes commented entries for `video/vp8`, `video/vp9`, `video/h264`, `video/av1`, and optional `video/flexfec-03` weak-network FEC repair (LiveKit `v1.14.1+`).
+- **Bandwidth hygiene:** Video and screen-share publishers should enable Simulcast/SVC and Dynacast so streams pause automatically when no participant subscribes.
+- **Privacy invariant:** Screen sharing and camera capture must only start on explicit user action—never automatically on launch or room join.
+
+| Platform | Screen Capture Boundary | Notes |
+| --- | --- | --- |
+| macOS | ScreenCaptureKit | Native Swift SDK boundary (no Electron/WebView shell) |
+| iOS | ReplayKit | Broadcast Upload Extension boundary |
+| Android | MediaProjection | Contract-only in this milestone |
+| Linux | PipeWire | Contract-only in this milestone |
+| Web | `getDisplayMedia` | Contract-only in this milestone |
+
 ## Pre-Deployment Checklist
 
 1. Copy `livekit.prod.example.yaml` to a secret-managed path outside the repo (never commit live credentials).

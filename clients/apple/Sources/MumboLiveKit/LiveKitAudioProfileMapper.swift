@@ -38,6 +38,9 @@ public enum LiveKitAudioProfileMapper {
         )
     }
 
+    /// Note: LiveKit Swift SDK v2 `AudioPublishOptions` has no explicit `stereo`
+    /// parameter; actual stereo transmission depends on dual-channel capture and
+    /// Opus SDP (`stereo=1` / `sprop-stereo=1`) negotiation.
     public static func makePublishOptions(
         from config: AudioProcessingConfig,
         streamName: String? = nil

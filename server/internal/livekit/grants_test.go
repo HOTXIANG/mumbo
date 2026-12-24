@@ -108,6 +108,28 @@ func TestNormalizePublishSources(t *testing.T) {
 	}
 }
 
+func TestPublishSourcesForChannel(t *testing.T) {
+	cases := []struct {
+		name             string
+		allowScreenShare bool
+		allowVideo       bool
+		want             []string
+	}{
+		{"audio only default", false, false, []string{"microphone"}},
+		{"screen share only", true, false, []string{"microphone", "screen_share", "screen_share_audio"}},
+		{"video only", false, true, []string{"microphone", "camera"}},
+		{"screen share and video", true, true, []string{"microphone", "screen_share", "screen_share_audio", "camera"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := PublishSourcesForChannel(tc.allowScreenShare, tc.allowVideo)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("PublishSourcesForChannel(%v, %v): want %v, got %v", tc.allowScreenShare, tc.allowVideo, tc.want, got)
+			}
+		})
+	}
+}
+
 func TestMintJoinTokenFineGrainedGrantsAndAttributes(t *testing.T) {
 	const (
 		apiKey    = "devkey"
