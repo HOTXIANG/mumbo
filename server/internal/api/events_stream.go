@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
+	"github.com/HOTXIANG/mumbo/server/internal/livekit"
 	"github.com/HOTXIANG/mumbo/server/internal/presence"
 )
 
@@ -247,11 +248,16 @@ func (h *PublicEventHub) PublishChannelChange(ev channel.ChangeEvent) {
 
 // PublishPresenceChange converts a presence.ChangeEvent into a PublicEvent and broadcasts it.
 func (h *PublicEventHub) PublishPresenceChange(ev presence.ChangeEvent) {
-	if h == nil {
+	if h == nil || livekit.IsLoopbackRoom(ev.RoomName) {
 		return
 	}
-	list := make([]presence.Participant, len(ev.Participants))
-	copy(list, ev.Participants)
+	list := make([]presence.Participant, 0, len(ev.Participants))
+	for _, p := range ev.Participants {
+		if livekit.IsLoopbackRoom(p.RoomName) {
+			continue
+		}
+		list = append(list, p)
+	}
 	h.Publish(PublicEvent{
 		Type:         PublicEventPresenceUpdated,
 		Action:       ev.Action,

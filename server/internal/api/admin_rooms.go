@@ -161,6 +161,9 @@ func (s *Server) handleAdminListRooms(w http.ResponseWriter, r *http.Request) {
 	// Seed started_at and cached participant counts from the unified presence store.
 	if s.mcpPresence != nil {
 		for _, rp := range s.mcpPresence.Snapshot() {
+			if livekit.IsLoopbackRoom(rp.RoomName) {
+				continue
+			}
 			entry := ensureRoomEntry(byRoom, rp.RoomName)
 			entry.Active = true
 			entry.NumParticipants = len(rp.Participants)
@@ -194,7 +197,7 @@ func (s *Server) handleAdminListRooms(w http.ResponseWriter, r *http.Request) {
 			liveNames := make(map[string]struct{}, len(liveRooms))
 			for _, lr := range liveRooms {
 				rn := strings.TrimSpace(lr.Name)
-				if rn == "" {
+				if rn == "" || livekit.IsLoopbackRoom(rn) {
 					continue
 				}
 				liveNames[rn] = struct{}{}
@@ -244,6 +247,10 @@ func (s *Server) handleAdminListRoomParticipants(w http.ResponseWriter, r *http.
 	roomName := strings.TrimSpace(r.PathValue("roomName"))
 	if roomName == "" {
 		writeError(w, http.StatusBadRequest, "invalid_room_name", "room name is required")
+		return
+	}
+	if livekit.IsLoopbackRoom(roomName) {
+		writeError(w, http.StatusNotFound, "room_not_found", "room not found")
 		return
 	}
 
