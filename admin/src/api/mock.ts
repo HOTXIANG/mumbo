@@ -6,6 +6,7 @@ import type {
   EventStreamSubscription,
 } from "../features/events/sse.ts";
 import type {
+  AdminAgentDispatchListResponse,
   AdminAllowlistEntry,
   AdminAllowlistEntryResponse,
   AdminAllowlistState,
@@ -13,8 +14,14 @@ import type {
   AdminBan,
   AdminBanListResponse,
   AdminConfigResponse,
+  AdminCreateAgentDispatchRequest,
   AdminCreateBanRequest,
+  AdminCreateIngressRequest,
   AdminDeafenRequest,
+  AdminDeleteAgentDispatchResponse,
+  AdminEgressActionResponse,
+  AdminEgressListResponse,
+  AdminIngressListResponse,
   AdminKickRequest,
   AdminModerationResponse,
   AdminMoveRequest,
@@ -27,8 +34,10 @@ import type {
   AdminRoomsResponse,
   AdminSessionResponse,
   AdminSetAllowlistModeRequest,
+  AdminStartEgressRequest,
   AdminUpdateBanRequest,
   AdminUpsertAllowlistEntryRequest,
+  AgentDispatchSnapshot,
   AuditEntry,
   AuditPageResponse,
   AuditQueryParams,
@@ -37,6 +46,8 @@ import type {
   ChannelListResponse,
   DashboardSparklines,
   DiagnosticEvent,
+  EgressSnapshot,
+  IngressSnapshot,
   MCPDiagnosticsResponse,
   MockScenario,
   PresenceFreshnessSource,
@@ -604,10 +615,11 @@ function buildInitialChannels(): Channel[] {
       id: "ch-ops-warroom",
       parent_id: "ch-ops",
       name: "War Room",
-      description: "High-priority incident bridge (capacity capped)",
+      description: "High-priority incident bridge (capacity capped, E2EE enabled)",
       position: 0,
       max_users: 2,
       room_name: "mumbo-ch-ops-warroom",
+      e2ee_enabled: true,
       created_at: "2026-12-02T08:00:00Z",
     },
     {
@@ -736,6 +748,73 @@ function validateMockReason(reason?: string): string {
   return trimmed;
 }
 
+function buildInitialEgress(): EgressSnapshot[] {
+  return [
+    {
+      egress_id: "eg-mock-001",
+      room_name: "mumbo-ch-ops",
+      status: "EGRESS_ACTIVE",
+      started_at: "2026-12-24T11:40:00Z",
+      updated_at: MOCK_REFERENCE_TIME,
+    },
+    {
+      egress_id: "eg-mock-002",
+      room_name: "mumbo-ch-lobby",
+      status: "EGRESS_COMPLETE",
+      started_at: "2026-12-24T10:00:00Z",
+      ended_at: "2026-12-24T10:45:00Z",
+      updated_at: "2026-12-24T10:45:00Z",
+    },
+  ];
+}
+
+function buildInitialIngress(): IngressSnapshot[] {
+  return [
+    {
+      ingress_id: "in-mock-001",
+      name: "Studio RTMP Feed",
+      input_type: "RTMP_INPUT",
+      url: "rtmp://ingest.example.invalid/live",
+      room_name: "mumbo-ch-lobby",
+      participant_identity: "ingress-studio",
+      participant_name: "Studio Feed",
+      reusable: true,
+      enabled: true,
+      has_stream_key: true,
+      status: "ENDPOINT_INACTIVE",
+    },
+    {
+      ingress_id: "in-mock-002",
+      name: "Remote WHIP Relay",
+      input_type: "WHIP_INPUT",
+      url: "https://whip.example.invalid/ingest",
+      room_name: "mumbo-ch-ops",
+      participant_identity: "ingress-whip-ops",
+      participant_name: "WHIP Relay",
+      reusable: false,
+      enabled: true,
+      has_stream_key: false,
+      status: "ENDPOINT_BUFFERING",
+    },
+  ];
+}
+
+function buildInitialAgentDispatches(): AgentDispatchSnapshot[] {
+  return [
+    {
+      id: "ad-mock-001",
+      agent_name: "note-taker",
+      room_name: "mumbo-ch-ops",
+      metadata: "{\"lang\":\"en\"}",
+      attributes: { mode: "summary", tier: "standard" },
+      created_at: "2026-12-24T11:35:00Z",
+    },
+  ];
+}
+
+const ACTIVE_EGRESS_STATUSES = new Set(["EGRESS_STARTING", "EGRESS_ACTIVE", "EGRESS_ENDING"]);
+const VALID_EGRESS_FILE_TYPES = new Set(["", "DEFAULT", "DEFAULT_FILETYPE", "MP4", "OGG", "MP3"]);
+
 export class MockOpsAPIClient implements OpsAPIClient {
   #scenario: MockScenario;
   #role: AdminRole;
@@ -751,6 +830,12 @@ export class MockOpsAPIClient implements OpsAPIClient {
   #nextEventId = 106;
   #channels: Channel[];
   #participantsByRoom: Record<string, AdminParticipantSummary[]>;
+  #egress: EgressSnapshot[];
+  #ingress: IngressSnapshot[];
+  #agentDispatches: AgentDispatchSnapshot[];
+  #nextEgressSeq = 3;
+  #nextIngressSeq = 3;
+  #nextDispatchSeq = 2;
 
   constructor(options: MockOpsAPIClientOptions = {}) {
     this.#scenario = options.scenario ?? "healthy";
@@ -760,6 +845,9 @@ export class MockOpsAPIClient implements OpsAPIClient {
     this.#sseEmitIntervalMs = options.sseEmitIntervalMs ?? 3_500;
     this.#channels = buildInitialChannels();
     this.#participantsByRoom = buildInitialParticipants();
+    this.#egress = buildInitialEgress();
+    this.#ingress = buildInitialIngress();
+    this.#agentDispatches = buildInitialAgentDispatches();
   }
 
   get scenario(): MockScenario {
@@ -1530,6 +1618,244 @@ export class MockOpsAPIClient implements OpsAPIClient {
       target_channel_id: target.id,
       destination_room: target.room_name,
     });
+  }
+
+  async listEgress(
+    options: { roomName?: string; active?: boolean } = {},
+  ): Promise<AdminEgressListResponse> {
+    this.#assertAuthorized();
+    const roomFilter = options.roomName?.trim() ?? "";
+    const items = this.#egress.filter((item) => {
+      if (roomFilter && item.room_name !== roomFilter) return false;
+      if (options.active !== undefined) {
+        const isActive = ACTIVE_EGRESS_STATUSES.has(item.status.toUpperCase());
+        if (options.active !== isActive) return false;
+      }
+      return true;
+    });
+    return clone({ items });
+  }
+
+  async startEgress(
+    roomName: string,
+    req: AdminStartEgressRequest,
+  ): Promise<AdminEgressActionResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+    const room = roomName.trim();
+    if (!room) {
+      throw new OpsAPIError(400, "invalid_room_name", "room name is required");
+    }
+    const ch = this.#channels.find((c) => c.room_name === room);
+    if (ch?.e2ee_enabled) {
+      throw new OpsAPIError(
+        409,
+        "e2ee_recording_forbidden",
+        "cannot start egress recording on an E2EE-enabled channel",
+      );
+    }
+    const fileType = (req.file_type ?? "").trim().toUpperCase();
+    if (!VALID_EGRESS_FILE_TYPES.has(fileType)) {
+      throw new OpsAPIError(
+        400,
+        "invalid_egress_request",
+        `unsupported file_type "${req.file_type ?? ""}"`,
+      );
+    }
+    const snap: EgressSnapshot = {
+      egress_id: `eg-mock-${String(this.#nextEgressSeq++).padStart(3, "0")}`,
+      room_name: room,
+      status: "EGRESS_ACTIVE",
+      started_at: MOCK_REFERENCE_TIME,
+      updated_at: MOCK_REFERENCE_TIME,
+    };
+    this.#egress.unshift(snap);
+    return clone({ egress: snap, recording_notice: true });
+  }
+
+  async stopEgress(egressId: string): Promise<AdminEgressActionResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+    const id = egressId.trim();
+    if (!id) {
+      throw new OpsAPIError(400, "invalid_egress_id", "egress_id is required");
+    }
+    const target = this.#egress.find((item) => item.egress_id === id);
+    if (!target) {
+      throw new OpsAPIError(404, "egress_not_found", "egress session not found");
+    }
+    target.status = "EGRESS_COMPLETE";
+    target.ended_at = MOCK_REFERENCE_TIME;
+    target.updated_at = MOCK_REFERENCE_TIME;
+    return clone({ egress: target, recording_notice: true });
+  }
+
+  async listIngress(options: { roomName?: string } = {}): Promise<AdminIngressListResponse> {
+    this.#assertAuthorized();
+    const roomFilter = options.roomName?.trim() ?? "";
+    const items = roomFilter
+      ? this.#ingress.filter((item) => item.room_name === roomFilter)
+      : this.#ingress;
+    return clone({ items });
+  }
+
+  async createIngress(req: AdminCreateIngressRequest): Promise<IngressSnapshot> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+    const rawType = (req.input_type ?? "").trim().toUpperCase();
+    let inputType: string;
+    if (rawType === "" || rawType === "RTMP" || rawType === "RTMP_INPUT") {
+      inputType = "RTMP_INPUT";
+    } else if (rawType === "WHIP" || rawType === "WHIP_INPUT") {
+      inputType = "WHIP_INPUT";
+    } else if (rawType === "URL" || rawType === "URL_INPUT") {
+      inputType = "URL_INPUT";
+    } else {
+      throw new OpsAPIError(
+        400,
+        "invalid_ingress_request",
+        `unsupported input_type "${req.input_type ?? ""}"`,
+      );
+    }
+
+    const roomName = req.room_name.trim();
+    if (!roomName) {
+      throw new OpsAPIError(400, "invalid_ingress_request", "room name must not be empty");
+    }
+    const participantIdentity = req.participant_identity.trim();
+    if (!participantIdentity) {
+      throw new OpsAPIError(
+        400,
+        "invalid_ingress_request",
+        "participant identity must not be empty",
+      );
+    }
+    const sourceUrl = (req.url ?? "").trim();
+    if (inputType === "URL_INPUT" && !sourceUrl) {
+      throw new OpsAPIError(400, "invalid_ingress_request", "url is required for URL_INPUT");
+    }
+
+    const snap: IngressSnapshot = {
+      ingress_id: `in-mock-${String(this.#nextIngressSeq++).padStart(3, "0")}`,
+      name: (req.name ?? "").trim() || `${inputType} ${participantIdentity}`,
+      input_type: inputType,
+      url: sourceUrl || (inputType === "RTMP_INPUT" ? "rtmp://ingest.example.invalid/live" : undefined),
+      room_name: roomName,
+      participant_identity: participantIdentity,
+      participant_name: req.participant_name?.trim() || undefined,
+      reusable: inputType !== "URL_INPUT",
+      enabled: req.enabled ?? true,
+      has_stream_key: inputType === "RTMP_INPUT",
+      status: "ENDPOINT_INACTIVE",
+    };
+    this.#ingress.unshift(snap);
+    return clone(snap);
+  }
+
+  async deleteIngress(ingressId: string): Promise<IngressSnapshot> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+    const id = ingressId.trim();
+    if (!id) {
+      throw new OpsAPIError(400, "invalid_ingress_id", "ingress_id is required");
+    }
+    const idx = this.#ingress.findIndex((item) => item.ingress_id === id);
+    if (idx === -1) {
+      throw new OpsAPIError(404, "ingress_not_found", "ingress endpoint not found");
+    }
+    const [removed] = this.#ingress.splice(idx, 1);
+    return clone(removed);
+  }
+
+  async listAgentDispatches(channelId: string): Promise<AdminAgentDispatchListResponse> {
+    this.#assertAuthorized();
+    const ch = this.#findChannelOrThrow(channelId);
+    const dispatches = this.#agentDispatches.filter((d) => d.room_name === ch.room_name);
+    return clone({
+      channel_id: ch.id,
+      room_name: ch.room_name,
+      dispatches,
+    });
+  }
+
+  async createAgentDispatch(
+    channelId: string,
+    req: AdminCreateAgentDispatchRequest,
+  ): Promise<AgentDispatchSnapshot> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+    const ch = this.#findChannelOrThrow(channelId);
+    if (ch.e2ee_enabled) {
+      throw new OpsAPIError(
+        409,
+        "e2ee_agent_forbidden",
+        "agent dispatch is forbidden on E2EE-enabled channels",
+      );
+    }
+    const agentName = req.agent_name.trim();
+    if (!agentName || [...agentName].length > 128) {
+      throw new OpsAPIError(
+        400,
+        "invalid_agent_name",
+        "agent_name is required and must not exceed maximum length",
+      );
+    }
+    const metadata = req.metadata ?? "";
+    if (new TextEncoder().encode(metadata).byteLength > 2048) {
+      throw new OpsAPIError(400, "invalid_metadata", "metadata exceeds maximum byte length");
+    }
+    const snap: AgentDispatchSnapshot = {
+      id: `ad-mock-${String(this.#nextDispatchSeq++).padStart(3, "0")}`,
+      agent_name: agentName,
+      room_name: ch.room_name,
+      metadata: metadata || undefined,
+      attributes: req.attributes && Object.keys(req.attributes).length > 0 ? req.attributes : undefined,
+      created_at: MOCK_REFERENCE_TIME,
+    };
+    this.#agentDispatches.unshift(snap);
+    return clone(snap);
+  }
+
+  async deleteAgentDispatch(
+    channelId: string,
+    dispatchId: string,
+  ): Promise<AdminDeleteAgentDispatchResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+    const ch = this.#findChannelOrThrow(channelId);
+    const id = dispatchId.trim();
+    if (!id || [...id].length > 128) {
+      throw new OpsAPIError(
+        400,
+        "invalid_dispatch_id",
+        "dispatchId is required and must not exceed maximum length",
+      );
+    }
+    const idx = this.#agentDispatches.findIndex(
+      (item) => item.id === id && item.room_name === ch.room_name,
+    );
+    if (idx === -1) {
+      throw new OpsAPIError(404, "agent_dispatch_not_found", "agent dispatch not found");
+    }
+    this.#agentDispatches.splice(idx, 1);
+    return clone({
+      channel_id: ch.id,
+      room_name: ch.room_name,
+      dispatch_id: id,
+      deleted: true,
+    });
+  }
+
+  #findChannelOrThrow(channelId: string): Channel {
+    const id = channelId.trim();
+    if (!id) {
+      throw new OpsAPIError(400, "invalid_channel_id", "channel id is required");
+    }
+    const ch = this.#channels.find((c) => c.id === id);
+    if (!ch) {
+      throw new OpsAPIError(404, "channel_not_found", `channel "${id}" not found`);
+    }
+    return ch;
   }
 
   #findParticipantOrThrow(roomName: string, identity: string): AdminParticipantSummary {
