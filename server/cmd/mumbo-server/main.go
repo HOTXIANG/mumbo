@@ -136,6 +136,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	metrics := observability.NewMetrics(startedAt)
 
 	opts := []api.Option{
+		api.WithChannelStore(store),
 		api.WithRoomManager(roomManager),
 		api.WithPresenceTracker(tracker),
 		api.WithEventLog(eventLog),

@@ -68,6 +68,14 @@ func WithSharedAdminRoutes(enabled bool) Option {
 	}
 }
 
+// WithChannelStore wires a Channel Store (used by NewAdminHandlerWithOptions
+// so dedicated admin listeners expose accurate channel counts).
+func WithChannelStore(cs *channel.Store) Option {
+	return func(s *Server) {
+		s.channels = cs
+	}
+}
+
 // WithRoomManager wires a LiveKit RoomManager for best-effort room lifecycle calls.
 func WithRoomManager(rm livekit.RoomManager) Option {
 	return func(s *Server) {
@@ -279,7 +287,7 @@ func NewAdminHandlerWithOptions(cfg config.Config, svc *adminauth.Service, logge
 	if s.startedAt.IsZero() {
 		s.startedAt = time.Now().UTC()
 	}
-	if s.metrics != nil {
+	if s.metrics != nil && s.channels != nil {
 		s.metrics.SetSnapshotProvider(s.stateSnapshot)
 	}
 	mux := http.NewServeMux()

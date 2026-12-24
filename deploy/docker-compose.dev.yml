@@ -43,6 +43,7 @@ services:
       LIVEKIT_API_KEY: "devkey"
       LIVEKIT_API_SECRET: "secret"
       # Optional readiness & Prometheus metrics settings (disabled by default):
+      # MUMBO_REDIS_ADDR expects host:port without a redis:// scheme prefix.
       # MUMBO_REDIS_ADDR: "redis:6379"
       # MUMBO_METRICS_ADDR: "127.0.0.1:9090"
     ports:

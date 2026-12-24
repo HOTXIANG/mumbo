@@ -53,6 +53,7 @@ const (
 	// DefaultMetricsAddr keeps the dedicated Prometheus metrics listener disabled by default.
 	DefaultMetricsAddr = ""
 	// DefaultRedisAddr keeps the optional Redis readiness probe disabled by default.
+	// When set, expects a host:port TCP address without a redis:// scheme prefix.
 	DefaultRedisAddr = ""
 )
 

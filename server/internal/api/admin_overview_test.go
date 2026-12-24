@@ -277,11 +277,13 @@ func TestAdminOverviewAndMetricsRBAC(t *testing.T) {
 		t.Fatalf("expected MCP tool counters in metrics output:\n%s", metricsBody)
 	}
 
-	// Dedicated admin listener also serves /api/v1/admin/overview with shared deps.
+	// Dedicated admin listener also serves /api/v1/admin/overview and /metrics with shared deps.
 	dedicated := NewAdminHandlerWithOptions(
 		cfg,
 		adminSvc,
 		nil,
+		WithChannelStore(store),
+		WithPresenceTracker(tracker),
 		WithHealthChecker(hc),
 		WithMetrics(metrics),
 		WithEventLog(eventLog),
@@ -293,5 +295,33 @@ func TestAdminOverviewAndMetricsRBAC(t *testing.T) {
 	dedicated.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("dedicated admin overview: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var dedOV adminOverviewResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &dedOV); err != nil {
+		t.Fatalf("decode dedicated overview: %v", err)
+	}
+	if dedOV.Counts.Channels != 1 || dedOV.Counts.ActiveRooms != 1 || dedOV.Counts.ActiveParticipants != 1 {
+		t.Fatalf("unexpected dedicated overview counts: %+v", dedOV.Counts)
+	}
+
+	// Dedicated admin handler without WithChannelStore must not clobber the existing metrics snapshot provider.
+	_ = NewAdminHandlerWithOptions(cfg, adminSvc, nil, WithMetrics(metrics))
+
+	req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("Authorization", "Bearer "+bootstrapSecret)
+	rec = httptest.NewRecorder()
+	dedicated.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dedicated metrics: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	dedMetrics := rec.Body.String()
+	for _, want := range []string{
+		"mumbo_channels_total 1",
+		"mumbo_active_rooms 1",
+		"mumbo_active_participants 1",
+	} {
+		if !strings.Contains(dedMetrics, want) {
+			t.Fatalf("expected dedicated /metrics to contain %q\n%s", want, dedMetrics)
+		}
 	}
 }
