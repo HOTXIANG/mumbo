@@ -191,6 +191,9 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		api.WithMetrics(metrics),
 		api.WithStartedAt(startedAt),
 		api.WithPolicyStore(policyStore),
+		api.WithAuditHook(newAuditHook(auditStore, logger)),
+		api.WithPolicyAuditHook(newPolicyAuditHook(auditStore, logger)),
+		api.WithDisconnectHook(newBanDisconnectHook(roomManager, tracker, logger)),
 		api.WithSharedAdminRoutes(!useDedicatedAdmin),
 	}
 	if mcpServer != nil {
