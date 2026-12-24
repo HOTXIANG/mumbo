@@ -1933,6 +1933,218 @@ public sealed class MumboCoreTests
     }
 
     [Fact]
+    public void VadMeterZones_ComputesThreeBandsThresholdsAndClampsInvalidInputs()
+    {
+        VadMeterZones silent = VadMeterZones.Compute(0.0, 0.08, 0.25, 200.0);
+        Assert.Equal(16.0, silent.LowerX, 3);
+        Assert.Equal(50.0, silent.UpperX, 3);
+        Assert.Equal(0.0, silent.RedFillWidth, 3);
+        Assert.Equal(0.0, silent.YellowFillWidth, 3);
+        Assert.Equal(0.0, silent.GreenFillWidth, 3);
+        Assert.Equal(0, silent.Percentage);
+
+        VadMeterZones transition = VadMeterZones.Compute(0.15, 0.08, 0.25, 200.0);
+        Assert.Equal(16.0, transition.RedFillWidth, 3);
+        Assert.Equal(14.0, transition.YellowFillWidth, 3);
+        Assert.Equal(0.0, transition.GreenFillWidth, 3);
+        Assert.Equal(15, transition.Percentage);
+
+        VadMeterZones speaking = VadMeterZones.Compute(0.75, 0.08, 0.25, 200.0);
+        Assert.Equal(16.0, speaking.RedFillWidth, 3);
+        Assert.Equal(34.0, speaking.YellowFillWidth, 3);
+        Assert.Equal(100.0, speaking.GreenFillWidth, 3);
+        Assert.Equal(75, speaking.Percentage);
+
+        VadMeterZones clamped = VadMeterZones.Compute(2.5, double.NaN, double.PositiveInfinity, -10.0);
+        Assert.Equal(1.0, clamped.ClampedLevel, 3);
+        Assert.Equal(0.0, clamped.RedFillWidth, 3);
+        Assert.Equal(0.0, clamped.YellowFillWidth, 3);
+        Assert.Equal(0.0, clamped.GreenFillWidth, 3);
+        Assert.Equal(100, clamped.Percentage);
+
+        (float low, float high) = VadMeterZones.NormalizeThresholds(0.50f, 0.51f);
+        Assert.Equal(0.50f, low, 3);
+        Assert.Equal(0.55f, high, 3);
+
+        (float maxLow, float maxHigh) = VadMeterZones.NormalizeThresholds(1.0f, 1.0f);
+        Assert.Equal(0.95f, maxLow, 3);
+        Assert.Equal(1.0f, maxHigh, 3);
+    }
+
+    [Fact]
+    public void ParticipantAudioPreference_NormalizesAndMagneticallySnaps()
+    {
+        Assert.Equal(0.0, ParticipantAudioPreference.NormalizeVolume(-1.0));
+        Assert.Equal(3.0, ParticipantAudioPreference.NormalizeVolume(5.0));
+        Assert.Equal(1.0, ParticipantAudioPreference.NormalizeVolume(0.98));
+        Assert.Equal(1.0, ParticipantAudioPreference.NormalizeVolume(1.024));
+        Assert.Equal(1.0, ParticipantAudioPreference.NormalizeVolume(double.NaN));
+        Assert.Equal(1.0, ParticipantAudioPreference.NormalizeVolume(double.PositiveInfinity));
+        Assert.Equal(1.25, ParticipantAudioPreference.NormalizeVolume(1.25));
+        Assert.True(new ParticipantAudioPreference().IsDefault);
+        Assert.False(new ParticipantAudioPreference(Volume: 1.2).IsDefault);
+        Assert.False(new ParticipantAudioPreference(IsLocalMuted: true).IsDefault);
+    }
+
+    [Fact]
+    public void WorkspaceFormatting_FormatsLatencyPillsStatusAndDeleteRules()
+    {
+        Assert.Equal(LatencyTier.Unreachable, WorkspaceFormatting.GetLatencyTier(null));
+        Assert.Equal(LatencyTier.Unreachable, WorkspaceFormatting.GetLatencyTier(-5));
+        Assert.Equal(LatencyTier.Good, WorkspaceFormatting.GetLatencyTier(42));
+        Assert.Equal(LatencyTier.Good, WorkspaceFormatting.GetLatencyTier(125));
+        Assert.Equal(LatencyTier.Fair, WorkspaceFormatting.GetLatencyTier(126));
+        Assert.Equal(LatencyTier.Fair, WorkspaceFormatting.GetLatencyTier(250));
+        Assert.Equal(LatencyTier.Poor, WorkspaceFormatting.GetLatencyTier(251));
+        Assert.Equal("42 ms", WorkspaceFormatting.FormatLatencyLabel(42));
+        Assert.Equal("—", WorkspaceFormatting.FormatLatencyLabel(null));
+
+        Assert.Equal(string.Empty, WorkspaceFormatting.FormatUserCountPill(0, 0));
+        Assert.Equal("3", WorkspaceFormatting.FormatUserCountPill(3, 0));
+        Assert.Equal("2/8", WorkspaceFormatting.FormatUserCountPill(2, 8));
+        Assert.False(WorkspaceFormatting.IsChannelFull(2, 8));
+        Assert.True(WorkspaceFormatting.IsChannelFull(8, 8));
+        Assert.False(WorkspaceFormatting.IsChannelFull(5, 0));
+
+        Assert.Equal("A", WorkspaceFormatting.GetAvatarInitial("alice", "id-1"));
+        Assert.Equal("B", WorkspaceFormatting.GetAvatarInitial("  ", "bob"));
+        Assert.Equal("?", WorkspaceFormatting.GetAvatarInitial("", null));
+        Assert.Equal("150%", WorkspaceFormatting.FormatVolumePercent(1.5));
+
+        var speakingUser = new ParticipantState("alice", "Alice", true, false, false, true);
+        Assert.Equal("Alice (you, speaking)", WorkspaceFormatting.FormatParticipantStatusLabel(speakingUser));
+
+        var moderatedUser = new ParticipantState(
+            "bob",
+            "Bob",
+            IsSpeaking: true,
+            IsMuted: true,
+            IsDeafened: false,
+            IsLocal: false,
+            IsServerMuted: true,
+            IsServerDeafened: true,
+            LocalVolume: 0.5,
+            IsLocalMuted: true);
+        Assert.Equal("Bob (server deafened, server muted, locally muted)", WorkspaceFormatting.FormatParticipantStatusLabel(moderatedUser));
+
+        Channel root = SampleChannel("root", null, "Root", 0);
+        Channel leaf = SampleChannel("leaf", "root", "Leaf", 1) with { E2eeEnabled = true, E2eeMode = "sframe_shared_key" };
+        Assert.Equal("E2EE Off", WorkspaceFormatting.GetE2eeStatusLabel(root));
+        Assert.Equal("E2EE: sframe_shared_key", WorkspaceFormatting.GetE2eeStatusLabel(leaf));
+        Assert.False(WorkspaceFormatting.CanDeleteChannel(root, "root", 0, 0));
+        Assert.False(WorkspaceFormatting.CanDeleteChannel(leaf, "root", 1, 0));
+        Assert.False(WorkspaceFormatting.CanDeleteChannel(leaf, "root", 0, 1));
+        Assert.True(WorkspaceFormatting.CanDeleteChannel(leaf, "root", 0, 0));
+
+        Assert.Equal("#General", WorkspaceFormatting.GetChannelJoinStateLabel(VoiceConnectionState.Connected, "General"));
+        Assert.Equal("Not in a voice channel", WorkspaceFormatting.GetChannelJoinStateLabel(VoiceConnectionState.Disconnected, null));
+    }
+
+    [Fact]
+    public async Task SessionStore_WorkspaceChatMeterPreferencesModerationAndMediaAclWorkOffline()
+    {
+        var channels = new List<Channel>
+        {
+            SampleChannel("root", null, "Root", 0),
+            SampleChannel("lounge", "root", "Lounge", 1) with { AllowScreenShare = true, AllowVideo = false, MaxUsers = 4 },
+        };
+
+        var presence = new List<PresenceParticipant>
+        {
+            new("bob", "Bob", "lounge", "mumbo-lounge", IsMuted: false, JoinedAt: "2026-12-24T00:00:00Z", ServerMuted: true, ServerDeafened: false),
+        };
+
+        var handler = new StubHttpMessageHandler(request => (request.Method.Method, request.RequestUri?.AbsolutePath) switch
+        {
+            ("GET", "/healthz") => JsonResponse(HttpStatusCode.OK, new HealthResponse("ok")),
+            ("GET", "/api/v1/server") => JsonResponse(
+                HttpStatusCode.OK,
+                new ServerInfo("Mumbo", "0.1.0", "1", "ws://127.0.0.1:7880", "root", channels.Count)),
+            ("GET", "/api/v1/channels") => JsonResponse(HttpStatusCode.OK, new ChannelsResponse(channels)),
+            ("GET", "/api/v1/presence") => JsonResponse(HttpStatusCode.OK, new PresenceResponse(presence)),
+            ("POST", "/api/v1/channels/lounge/token") => JsonResponse(
+                HttpStatusCode.OK,
+                new JoinTokenResponse(
+                    Url: "ws://127.0.0.1:7880",
+                    Token: "fake-jwt",
+                    ChannelId: "lounge",
+                    RoomName: "mumbo-lounge",
+                    Identity: "alice",
+                    DisplayName: "Alice",
+                    ExpiresAt: "2026-12-25T00:00:00Z",
+                    AllowScreenShare: true,
+                    AllowVideo: false)),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound),
+        });
+
+        using var http = new HttpClient(handler);
+        var transport = new MockVoiceTransport();
+        using var session = new MumboSessionStore(
+            transport,
+            new InMemoryBookmarkStore(),
+            url => new MumboApiClient(url, http));
+
+        var changedProperties = new List<string?>();
+        session.PropertyChanged += (_, e) => changedProperties.Add(e.PropertyName);
+
+        // Sidebar collapse & VAD meter clamping.
+        session.IsSidebarCollapsed = true;
+        Assert.True(session.IsSidebarCollapsed);
+        Assert.Contains(nameof(MumboSessionStore.IsSidebarCollapsed), changedProperties);
+
+        session.SetLocalAudioLevel(1.4f);
+        Assert.Equal(1.0f, session.LocalAudioLevel, 3);
+        session.SetVadThresholds(0.30f, 0.31f);
+        Assert.Equal(0.30f, session.VadLowerThreshold, 3);
+        Assert.Equal(0.35f, session.VadUpperThreshold, 3);
+
+        await session.ConnectAsync(new ServerBookmark("dev", "Dev", "http://127.0.0.1:8080", "alice", "Alice"));
+        Assert.NotNull(session.LatencyMs);
+        Assert.True(session.LatencyMs >= 0);
+        Assert.Equal(WorkspaceFormatting.GetLatencyTier(session.LatencyMs), session.ActiveLatencyTier);
+        Assert.False(session.CanDeleteChannel("root"));
+        Assert.False(session.CanDeleteChannel("lounge")); // occupied by Bob
+
+        // Remote participant moderation flag and local audio preferences.
+        session.SetParticipantVolume("bob", 1.8);
+        session.SetParticipantLocalMuted("bob", true);
+        ParticipantState bob = session.GetParticipantsForChannel("lounge").Single(p => p.Identity == "bob");
+        Assert.True(bob.IsServerMuted);
+        Assert.Equal(1.8, bob.LocalVolume, 3);
+        Assert.True(bob.IsLocalMuted);
+
+        session.ResetParticipantAudio("bob");
+        bob = session.GetParticipantsForChannel("lounge").Single(p => p.Identity == "bob");
+        Assert.Equal(1.0, bob.LocalVolume, 3);
+        Assert.False(bob.IsLocalMuted);
+
+        // Cannot send chat before joining.
+        Assert.False(session.SendChatMessage("lounge", "hello"));
+        Assert.Empty(session.GetChatMessages("lounge"));
+
+        await session.JoinChannelAsync("lounge");
+        Assert.True(session.SendChatMessage("lounge", "  hello team  "));
+        IReadOnlyList<ChatMessage> messages = session.GetChatMessages("lounge");
+        Assert.Contains(messages, m => m.IsSystem && m.Body.Contains("Joined #Lounge"));
+        Assert.Contains(messages, m => !m.IsSystem && m.Body == "hello team" && m.SenderIdentity == "alice");
+
+        // Media ACL gating for Share vs Camera.
+        Assert.True(session.ToggleScreenShare());
+        Assert.True(session.IsScreenShareEnabled);
+        Assert.False(session.ToggleCamera());
+        Assert.False(session.IsCameraEnabled);
+
+        // Leaving resets media flags and audio level.
+        await session.LeaveChannelAsync();
+        Assert.False(session.IsScreenShareEnabled);
+        Assert.Equal(0f, session.LocalAudioLevel, 3);
+
+        // Disconnect clears chat history.
+        await session.DisconnectAsync();
+        Assert.Empty(session.GetChatMessages("lounge"));
+    }
+
+    [Fact]
     public void NativeVoiceTransport_DefaultPollInterval_IsAtLeastTwentyFps()
     {
         Assert.True(
