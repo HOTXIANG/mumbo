@@ -110,7 +110,7 @@ public struct AdminAuthSheet: View {
                 InteractionFeedback.action()
                 dismiss()
             } else {
-                localError = store.errorMessage ?? "Authentication failed."
+                localError = store.moderationError ?? "Authentication failed."
             }
         }
     }

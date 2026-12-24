@@ -385,6 +385,7 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var isLoadingRegisteredUsers: Bool = false
     @Published public private(set) var rbacRoles: [RBACRole] = []
     @Published public private(set) var isLoadingRoles: Bool = false
+    @Published public private(set) var moderationError: String?
     @Published public private(set) var moderatorPrioritySpeakerOverrides: [String: Bool] = [:]
     private var adminBearerToken: String?
 
@@ -1344,6 +1345,7 @@ public final class MumboSessionStore: ObservableObject {
         isLoadingRegisteredUsers = false
         rbacRoles = []
         isLoadingRoles = false
+        moderationError = nil
         moderatorPrioritySpeakerOverrides = [:]
         voiceTransport.setPrioritySpeakerOverrides([])
     }
@@ -3704,19 +3706,19 @@ public final class MumboSessionStore: ObservableObject {
     @discardableResult
     public func authenticateAdmin(token: String) async -> Bool {
         guard let apiClient else {
-            errorMessage = "Not connected to a server."
+            moderationError = "Not connected to a server."
             return false
         }
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            errorMessage = "Admin token cannot be empty."
+            moderationError = "Admin token cannot be empty."
             return false
         }
         do {
             let session = try await apiClient.adminLogin(token: trimmed)
             adminSession = session
             adminBearerToken = nil
-            errorMessage = nil
+            moderationError = nil
             showToast("Signed in as \(session.role.displayName)", type: .success)
             return true
         } catch {
@@ -3724,11 +3726,11 @@ public final class MumboSessionStore: ObservableObject {
                 let session = try await apiClient.adminSessionMe(bearerToken: trimmed)
                 adminSession = session
                 adminBearerToken = trimmed
-                errorMessage = nil
+                moderationError = nil
                 showToast("Signed in as \(session.role.displayName)", type: .success)
                 return true
             } catch let fallbackError {
-                errorMessage = "Operator authentication failed: \(fallbackError.localizedDescription)"
+                moderationError = "Operator authentication failed: \(fallbackError.localizedDescription)"
                 return false
             }
         }
@@ -3745,6 +3747,7 @@ public final class MumboSessionStore: ObservableObject {
         registeredUsers = []
         registeredUsersTotal = 0
         rbacRoles = []
+        moderationError = nil
         if let client {
             try? await client.adminLogout(bearerToken: bearer, csrfToken: csrf)
         }
@@ -3787,14 +3790,14 @@ public final class MumboSessionStore: ObservableObject {
         reason: String? = nil
     ) async -> Bool {
         guard let apiClient else {
-            errorMessage = "Not connected to a server."
+            moderationError = "Not connected to a server."
             return false
         }
         guard participant.channelID != targetChannel.id else {
             return true
         }
         guard let roomName = roomName(for: participant) else {
-            errorMessage = "Unable to resolve participant's current room."
+            moderationError = "Unable to resolve participant's current room."
             return false
         }
         do {
@@ -3810,7 +3813,7 @@ public final class MumboSessionStore: ObservableObject {
             showToast("Moved \(participant.displayName) to \(targetChannel.name)", type: .success)
             return true
         } catch {
-            errorMessage = "Move failed: \(error.localizedDescription)"
+            moderationError = "Move failed: \(error.localizedDescription)"
             showToast("Failed to move \(participant.displayName)", type: .error)
             return false
         }
@@ -3823,11 +3826,11 @@ public final class MumboSessionStore: ObservableObject {
         reason: String? = nil
     ) async -> Bool {
         guard let apiClient else {
-            errorMessage = "Not connected to a server."
+            moderationError = "Not connected to a server."
             return false
         }
         guard let roomName = roomName(for: participant) else {
-            errorMessage = "Unable to resolve participant's current room."
+            moderationError = "Unable to resolve participant's current room."
             return false
         }
         do {
@@ -3846,7 +3849,7 @@ public final class MumboSessionStore: ObservableObject {
             )
             return true
         } catch {
-            errorMessage = "Server mute failed: \(error.localizedDescription)"
+            moderationError = "Server mute failed: \(error.localizedDescription)"
             showToast("Failed to update server mute", type: .error)
             return false
         }
@@ -3859,11 +3862,11 @@ public final class MumboSessionStore: ObservableObject {
         reason: String? = nil
     ) async -> Bool {
         guard let apiClient else {
-            errorMessage = "Not connected to a server."
+            moderationError = "Not connected to a server."
             return false
         }
         guard let roomName = roomName(for: participant) else {
-            errorMessage = "Unable to resolve participant's current room."
+            moderationError = "Unable to resolve participant's current room."
             return false
         }
         do {
@@ -3885,7 +3888,7 @@ public final class MumboSessionStore: ObservableObject {
             }
             return true
         } catch {
-            errorMessage = "Server deafen failed: \(error.localizedDescription)"
+            moderationError = "Server deafen failed: \(error.localizedDescription)"
             showToast("Failed to update server deafen", type: .error)
             return false
         }
@@ -3911,11 +3914,11 @@ public final class MumboSessionStore: ObservableObject {
         reason: String? = nil
     ) async -> Bool {
         guard let apiClient else {
-            errorMessage = "Not connected to a server."
+            moderationError = "Not connected to a server."
             return false
         }
         guard let roomName = roomName(for: participant) else {
-            errorMessage = "Unable to resolve participant's current room."
+            moderationError = "Unable to resolve participant's current room."
             return false
         }
         do {
@@ -3930,7 +3933,7 @@ public final class MumboSessionStore: ObservableObject {
             showToast("Kicked \(participant.displayName)", type: .success)
             return true
         } catch {
-            errorMessage = "Kick failed: \(error.localizedDescription)"
+            moderationError = "Kick failed: \(error.localizedDescription)"
             showToast("Failed to kick \(participant.displayName)", type: .error)
             return false
         }
@@ -3956,7 +3959,7 @@ public final class MumboSessionStore: ObservableObject {
             showToast("Banned \(participant.displayName)", type: .success)
             return true
         case let .failure(err):
-            errorMessage = err.localizedDescription
+            moderationError = err.localizedDescription
             showToast("Failed to ban \(participant.displayName)", type: .error)
             return false
         }
@@ -3969,7 +3972,7 @@ public final class MumboSessionStore: ObservableObject {
         reason: String? = nil
     ) async -> Bool {
         guard let apiClient else {
-            errorMessage = "Not connected to a server."
+            moderationError = "Not connected to a server."
             return false
         }
         do {
@@ -3983,7 +3986,7 @@ public final class MumboSessionStore: ObservableObject {
             showToast("Reset bio for \(label)", type: .success)
             return true
         } catch {
-            errorMessage = "Reset bio failed: \(error.localizedDescription)"
+            moderationError = "Reset bio failed: \(error.localizedDescription)"
             showToast("Failed to reset user bio", type: .error)
             return false
         }
@@ -4001,7 +4004,7 @@ public final class MumboSessionStore: ObservableObject {
                 bearerToken: adminBearerToken
             )
         } catch {
-            errorMessage = "Failed to load bans: \(error.localizedDescription)"
+            moderationError = "Failed to load bans: \(error.localizedDescription)"
         }
     }
 
@@ -4128,7 +4131,7 @@ public final class MumboSessionStore: ObservableObject {
         do {
             rbacRoles = try await apiClient.adminListRoles(bearerToken: adminBearerToken)
         } catch {
-            errorMessage = "Failed to load RBAC roles: \(error.localizedDescription)"
+            moderationError = "Failed to load RBAC roles: \(error.localizedDescription)"
         }
     }
 
@@ -4150,7 +4153,7 @@ public final class MumboSessionStore: ObservableObject {
             registeredUsers = response.users
             registeredUsersTotal = response.total
         } catch {
-            errorMessage = "Failed to load registered users: \(error.localizedDescription)"
+            moderationError = "Failed to load registered users: \(error.localizedDescription)"
         }
     }
 
