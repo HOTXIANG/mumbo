@@ -30,6 +30,7 @@ jobs:
             .editorconfig
             .gitignore
             Makefile
+            docs/DEVELOPMENT_RULES.md
             docs/ARCHITECTURE.md
             docs/ROADMAP.md
             docs/LOCAL_DEV.md

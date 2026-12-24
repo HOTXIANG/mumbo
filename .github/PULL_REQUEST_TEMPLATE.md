@@ -34,6 +34,7 @@
 
 ## Checklist
 
+- [ ] An Issue was created before development and linked above; this PR will not be merged directly without review/approval.
 - [ ] Changes stay focused on the linked Issue; no unrelated edits or stray binaries.
 - [ ] API changes are reflected in `protocol/openapi.yaml` and aligned client/core models.
 - [ ] No real secrets, tokens, or private keys committed.

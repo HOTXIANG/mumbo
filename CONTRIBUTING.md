@@ -1,6 +1,16 @@
 # Contributing to Mumbo
 
-Thank you for contributing to Mumbo! Please read this guide before opening an issue or pull request.
+Thank you for contributing to Mumbo! Please read this guide and [`docs/DEVELOPMENT_RULES.md`](docs/DEVELOPMENT_RULES.md) before opening an issue or pull request.
+
+## Mandatory Development Rules
+
+All human contributors and automated agents **MUST** follow [`docs/DEVELOPMENT_RULES.md`](docs/DEVELOPMENT_RULES.md):
+
+1. **Mandatory Pre-Read (开发前必读):** Read [`AGENTS.md`](AGENTS.md) and [`docs/DEVELOPMENT_RULES.md`](docs/DEVELOPMENT_RULES.md) before starting any development, refactoring, bug fix, or documentation task.
+2. **Issue-First (先提 Issue 再开发):** Create a GitHub Issue (scope, acceptance criteria, labels) before writing code or editing docs.
+3. **Branch & PR Only (仅通过分支与 PR 提交):** Never commit, push, or force-push directly to `main`. Always branch from `origin/main` using Conventional branch names (`feat/...`, `fix/...`, `docs/...`, `chore/...`, `refactor/...`) and open a Pull Request linking the Issue (`Closes #<id>` or `Part of #<id>`).
+4. **No Direct Merge to `main` (禁止直接合并进主分支):** Automated agents must not merge PRs directly into `main`. Every PR must pass CI and wait for explicit maintainer/user review and merge approval.
+5. **Contract Sync & Verification (契约同步与验证):** Keep `protocol/openapi.yaml`, `server/`, `core/`, and affected clients synchronized; run relevant module checks and record concrete verification evidence in the PR body.
 
 ## Branch Naming
 

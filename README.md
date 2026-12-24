@@ -85,6 +85,7 @@ See [`docs/LOCAL_DEV.md`](docs/LOCAL_DEV.md) for full setup options including Do
 
 ## Documentation / 文档导航
 
+- [Development Rules (`docs/DEVELOPMENT_RULES.md`)](docs/DEVELOPMENT_RULES.md) — Mandatory pre-read, Issue-first, branch/PR-only, and no-direct-merge rules for contributors and agents.
 - [Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) — Control plane vs. SFU responsibilities, channel-tree-to-room mapping, ACLs, JWT flow, audio rack plan.
 - [NeoMumble UI Migration (`docs/architecture/neomumble-ui-migration.md`)](docs/architecture/neomumble-ui-migration.md) — SwiftUI module audit and migration targets from NeoMumble.
 - [Roadmap (`docs/ROADMAP.md`)](docs/ROADMAP.md) — Milestones M0–M5 and acceptance criteria.

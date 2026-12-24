@@ -2,6 +2,15 @@
 
 Concise guidance for automated coding agents working in `HOTXIANG/mumbo`.
 
+## Mandatory Development Rules (Read First!)
+
+Read [`docs/DEVELOPMENT_RULES.md`](docs/DEVELOPMENT_RULES.md) before starting any task. Summary of the mandatory rules:
+
+1. **Mandatory Pre-Read:** Read `AGENTS.md` and `docs/DEVELOPMENT_RULES.md` before starting any development, refactoring, bug fix, or documentation task.
+2. **Issue-First:** Create a GitHub Issue (scope, acceptance criteria, labels) before writing code or editing docs.
+3. **Branch & PR Only:** Never commit, push, or force-push directly to `main`. Always branch from `origin/main` using Conventional branch names (`feat/...`, `fix/...`, `docs/...`, `chore/...`) and open a Pull Request linking the Issue (`Closes #<id>` or `Part of #<id>`).
+4. **No Direct Merge to `main`:** Do NOT merge PRs directly into `main`. PRs must pass CI and wait for explicit maintainer/user review and merge approval.
+
 ## Repository Layout
 
 - `server/` — Go control plane (`github.com/HOTXIANG/mumbo/server`). Entrypoint: `cmd/mumbo-server`.
