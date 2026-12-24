@@ -171,6 +171,7 @@ pub enum DisconnectReason {
     UserInitiated,
     Kicked,
     TokenExpiredOrRevoked,
+    CredentialStoreLocked,
     InvalidConfiguration,
     ChannelFull,
     DuplicateIdentityRejected,
@@ -186,6 +187,12 @@ impl DisconnectReason {
                 | Self::ServerUnavailable
                 | Self::UnexpectedClose { .. }
         )
+    }
+
+    /// Returns `true` when reconnect must pause waiting for secure credential storage unlock
+    /// instead of downgrading to anonymous or switching identity.
+    pub fn is_deferred_for_credential_unlock(&self) -> bool {
+        matches!(self, Self::CredentialStoreLocked)
     }
 }
 
@@ -211,6 +218,9 @@ pub enum ConnectionLifecycleState {
     PausedOffline {
         generation: u64,
     },
+    PausedCredentialLocked {
+        generation: u64,
+    },
     Exhausted {
         last_reason: DisconnectReason,
         total_attempts: u32,
@@ -229,6 +239,7 @@ impl ConnectionLifecycleState {
 pub enum RecoveryEffect {
     None,
     CancelPendingRetry,
+    PauseForCredentialUnlock,
     ScheduleRetry {
         delay_ms: u64,
         attempt: u32,
@@ -251,6 +262,8 @@ pub struct ConnectionRecoveryMachine {
     current_generation: u64,
     attempts_used: u32,
     pending_offline_reason: Option<DisconnectReason>,
+    #[serde(default)]
+    pending_credential_lock_reason: Option<DisconnectReason>,
 }
 
 impl Default for ConnectionRecoveryMachine {
@@ -268,6 +281,7 @@ impl ConnectionRecoveryMachine {
             current_generation: 0,
             attempts_used: 0,
             pending_offline_reason: None,
+            pending_credential_lock_reason: None,
         }
     }
 
@@ -288,6 +302,7 @@ impl ConnectionRecoveryMachine {
         self.current_generation = self.current_generation.wrapping_add(1);
         self.attempts_used = 0;
         self.pending_offline_reason = None;
+        self.pending_credential_lock_reason = None;
         self.state = ConnectionLifecycleState::Connecting {
             attempt: 0,
             generation: self.current_generation,
@@ -311,6 +326,7 @@ impl ConnectionRecoveryMachine {
             ConnectionLifecycleState::Reconnecting { .. } => {
                 self.attempts_used = 0;
                 self.pending_offline_reason = None;
+                self.pending_credential_lock_reason = None;
                 self.state = ConnectionLifecycleState::Connected {
                     room_name: room_name.into(),
                     generation: self.current_generation,
@@ -319,9 +335,11 @@ impl ConnectionRecoveryMachine {
             }
             ConnectionLifecycleState::Connecting { .. }
             | ConnectionLifecycleState::Connected { .. }
-            | ConnectionLifecycleState::PausedOffline { .. } => {
+            | ConnectionLifecycleState::PausedOffline { .. }
+            | ConnectionLifecycleState::PausedCredentialLocked { .. } => {
                 self.attempts_used = 0;
                 self.pending_offline_reason = None;
+                self.pending_credential_lock_reason = None;
                 self.state = ConnectionLifecycleState::Connected {
                     room_name: room_name.into(),
                     generation: self.current_generation,
@@ -354,14 +372,29 @@ impl ConnectionRecoveryMachine {
             self.current_generation = self.current_generation.wrapping_add(1);
             self.attempts_used = 0;
             self.pending_offline_reason = None;
+            self.pending_credential_lock_reason = None;
             self.state = ConnectionLifecycleState::Idle;
             return RecoveryEffect::CancelPendingRetry;
+        }
+
+        if reason.is_deferred_for_credential_unlock() {
+            self.current_generation = self.current_generation.wrapping_add(1);
+            self.pending_credential_lock_reason = self
+                .pending_offline_reason
+                .take()
+                .or_else(|| self.pending_credential_lock_reason.take())
+                .or(Some(DisconnectReason::TokenExpiredOrRevoked));
+            self.state = ConnectionLifecycleState::PausedCredentialLocked {
+                generation: self.current_generation,
+            };
+            return RecoveryEffect::PauseForCredentialUnlock;
         }
 
         if !reason.is_retryable() {
             let total = self.attempts_used;
             self.current_generation = self.current_generation.wrapping_add(1);
             self.pending_offline_reason = None;
+            self.pending_credential_lock_reason = None;
             self.state = ConnectionLifecycleState::Exhausted {
                 last_reason: reason.clone(),
                 total_attempts: total,
@@ -508,6 +541,73 @@ impl ConnectionRecoveryMachine {
         }
     }
 
+    /// Resumes recovery after platform secure storage unlocks from
+    /// [`ConnectionLifecycleState::PausedCredentialLocked`] without downgrading identity.
+    pub fn credential_store_unlocked(
+        &mut self,
+        is_network_available: bool,
+        jitter_unit: f64,
+    ) -> RecoveryEffect {
+        if !matches!(
+            self.state,
+            ConnectionLifecycleState::PausedCredentialLocked { .. }
+        ) {
+            return RecoveryEffect::None;
+        }
+
+        let reason = self
+            .pending_credential_lock_reason
+            .take()
+            .unwrap_or(DisconnectReason::TokenExpiredOrRevoked);
+        self.current_generation = self.current_generation.wrapping_add(1);
+
+        if !is_network_available {
+            self.pending_offline_reason = Some(if reason.is_retryable() {
+                reason
+            } else {
+                DisconnectReason::NetworkLoss
+            });
+            self.state = ConnectionLifecycleState::PausedOffline {
+                generation: self.current_generation,
+            };
+            return RecoveryEffect::CancelPendingRetry;
+        }
+
+        if reason == DisconnectReason::TokenExpiredOrRevoked {
+            self.state = ConnectionLifecycleState::Connecting {
+                attempt: self.attempts_used,
+                generation: self.current_generation,
+            };
+            return RecoveryEffect::AttemptConnect {
+                attempt: self.attempts_used,
+                generation: self.current_generation,
+            };
+        }
+
+        let next_attempt = self.attempts_used.saturating_add(1);
+        if next_attempt > self.policy.max_attempts || self.policy.max_attempts == 0 {
+            let total = self.attempts_used;
+            self.state = ConnectionLifecycleState::Exhausted {
+                last_reason: reason.clone(),
+                total_attempts: total,
+            };
+            return RecoveryEffect::SurfaceTerminalFailure { reason };
+        }
+
+        let delay_ms = self.policy.delay_ms(next_attempt, jitter_unit);
+        self.state = ConnectionLifecycleState::Reconnecting {
+            attempt: next_attempt,
+            next_delay_ms: delay_ms,
+            reason,
+            generation: self.current_generation,
+        };
+        RecoveryEffect::ScheduleRetry {
+            delay_ms,
+            attempt: next_attempt,
+            generation: self.current_generation,
+        }
+    }
+
     /// Cancels active or pending recovery due to explicit user action.
     pub fn cancel_by_user(&mut self) -> RecoveryEffect {
         let should_emit_cancel = match self.state {
@@ -516,12 +616,14 @@ impl ConnectionRecoveryMachine {
             ConnectionLifecycleState::Connecting { .. }
             | ConnectionLifecycleState::Connected { .. }
             | ConnectionLifecycleState::Reconnecting { .. }
-            | ConnectionLifecycleState::PausedOffline { .. } => true,
+            | ConnectionLifecycleState::PausedOffline { .. }
+            | ConnectionLifecycleState::PausedCredentialLocked { .. } => true,
         };
 
         self.current_generation = self.current_generation.wrapping_add(1);
         self.attempts_used = 0;
         self.pending_offline_reason = None;
+        self.pending_credential_lock_reason = None;
         self.state = ConnectionLifecycleState::Idle;
         if should_emit_cancel {
             RecoveryEffect::CancelPendingRetry
@@ -624,6 +726,12 @@ fn compute_plane_disconnect(
     if reason == DisconnectReason::UserInitiated {
         *plane = ConnectionLifecycleState::Idle;
         return RecoveryEffect::CancelPendingRetry;
+    }
+    if reason.is_deferred_for_credential_unlock() {
+        *plane = ConnectionLifecycleState::PausedCredentialLocked {
+            generation: generation.wrapping_add(1),
+        };
+        return RecoveryEffect::PauseForCredentialUnlock;
     }
     if !reason.is_retryable() {
         *plane = ConnectionLifecycleState::Exhausted {
@@ -879,5 +987,54 @@ mod tests {
                 reason: DisconnectReason::NetworkLoss,
             }
         );
+    }
+
+    #[test]
+    fn credential_store_locked_pauses_and_resumes_without_exhausting() {
+        assert!(!DisconnectReason::CredentialStoreLocked.is_retryable());
+        assert!(DisconnectReason::CredentialStoreLocked.is_deferred_for_credential_unlock());
+
+        let policy = ReconnectPolicy::new(500.0, 2.0, 5_000.0, 3, 0.0);
+        let mut machine = ConnectionRecoveryMachine::new(policy.clone());
+        let g1 = match machine.begin_connect() {
+            RecoveryEffect::AttemptConnect { generation, .. } => generation,
+            other => panic!("expected AttemptConnect, got {other:?}"),
+        };
+        machine.did_connect("mumbo-root", g1);
+
+        let paused = machine.did_disconnect(
+            DisconnectReason::CredentialStoreLocked,
+            machine.current_generation(),
+            true,
+            0.5,
+        );
+        assert_eq!(paused, RecoveryEffect::PauseForCredentialUnlock);
+        assert_eq!(
+            machine.state(),
+            &ConnectionLifecycleState::PausedCredentialLocked {
+                generation: machine.current_generation(),
+            }
+        );
+
+        let resumed = machine.credential_store_unlocked(true, 0.5);
+        assert!(matches!(resumed, RecoveryEffect::AttemptConnect { .. }));
+
+        let mut dual = DualPlaneState {
+            control_state: ConnectionLifecycleState::Connected {
+                room_name: "ctrl".into(),
+                generation: 1,
+            },
+            media_state: ConnectionLifecycleState::Connected {
+                room_name: "mumbo-root".into(),
+                generation: 2,
+            },
+        };
+        let effect =
+            dual.on_media_disconnect(&policy, DisconnectReason::CredentialStoreLocked, 0, 2, 0.5);
+        assert_eq!(effect, RecoveryEffect::PauseForCredentialUnlock);
+        assert!(matches!(
+            dual.media_state,
+            ConnectionLifecycleState::PausedCredentialLocked { .. }
+        ));
     }
 }

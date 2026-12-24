@@ -307,6 +307,12 @@ public final class MumboSessionStore: ObservableObject {
     @Published public var toast: MumboToast?
     @Published public private(set) var isLoading: Bool = false
     @Published public private(set) var serverLatencyMs: Int?
+    @Published public private(set) var resolvedIdentity: MumboResolvedIdentitySummary?
+    @Published public private(set) var isCredentialStoreLocked: Bool = false
+
+    public var hasStoredAuthSession: Bool {
+        resolvedIdentity?.hasStoredCredentials ?? false
+    }
 
     public var activeServerLatencyTier: MumboLatencyTier {
         if let activeID = activeBookmark?.id, pingTracker.activeGeneration(for: activeID) != nil || pingTracker.latencyMs(for: activeID) != nil || pingTracker.isFailed(for: activeID) {
@@ -380,6 +386,9 @@ public final class MumboSessionStore: ObservableObject {
     public let audioSessionCoordinator: MumboAudioSessionCoordinator
     public private(set) var preferences: MumboPreferencesStore
     private let userDefaults: UserDefaults
+    private let credentialStore: any MumboSecureCredentialStore
+    private var identityCache = MumboResolvedIdentityCache()
+    private var activeAuthSession: MumboStoredAuthSession?
     private let bookmarksStorageKey: String
     private let recentServersStorageKey: String
     private let apiClientFactory: @Sendable (URL) -> MumboAPIClient
@@ -418,6 +427,7 @@ public final class MumboSessionStore: ObservableObject {
         voiceTransport: VoiceTransport? = nil,
         audioSessionCoordinator: MumboAudioSessionCoordinator = MumboAudioSessionCoordinator(),
         userDefaults: UserDefaults = .standard,
+        credentialStore: (any MumboSecureCredentialStore)? = nil,
         preferences: MumboPreferencesStore? = nil,
         bookmarksStorageKey: String = MumboSessionStore.defaultBookmarksStorageKey,
         recentServersStorageKey: String = MumboSessionStore.defaultRecentServersStorageKey,
@@ -435,6 +445,7 @@ public final class MumboSessionStore: ObservableObject {
         self.voiceTransport = voiceTransport ?? MockVoiceTransport()
         self.audioSessionCoordinator = audioSessionCoordinator
         self.userDefaults = userDefaults
+        self.credentialStore = credentialStore ?? MumboKeychainCredentialStore()
         self.preferences = preferences ?? MumboPreferencesStore(userDefaults: userDefaults)
         self.bookmarksStorageKey = bookmarksStorageKey
         self.recentServersStorageKey = recentServersStorageKey
@@ -1166,6 +1177,7 @@ public final class MumboSessionStore: ObservableObject {
             loadPersistedChannelDisplayPreferences(forServerURL: normalizedBookmark.baseURLString)
             ignoredParticipantIDs = preferences.ignoredParticipants(forServerKey: nextServerKey)
             showHiddenChannels = preferences.showHiddenChannels
+            syncIdentityForConnectedServer(normalizedBookmark)
             syncDuckingConfigToTransport()
             syncPrioritySpeakerOverridesToTransport()
             recordRecentServer(from: normalizedBookmark, serverName: info.name)
@@ -1375,19 +1387,39 @@ public final class MumboSessionStore: ObservableObject {
             return false
         }
 
+        if isCredentialStoreLocked {
+            showToast(
+                "Secure storage is locked — unlock before joining to preserve your identity.",
+                type: .info,
+                cooldownKey: "credential-store-locked"
+            )
+            return false
+        }
+
         let previousLoading = isLoading
         isLoading = true
         defer { isLoading = previousLoading }
 
+        let trimmedPassword: String? = (password?.isEmpty == false) ? password : nil
+        let activeBearer: String? = {
+            guard let session = activeAuthSession,
+                  let token = session.accessToken,
+                  !token.isEmpty,
+                  let canonical = try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: activeBookmark.baseURLString),
+                  session.canonicalServerURL == canonical else {
+                return nil
+            }
+            return token
+        }()
         do {
-            let trimmedPassword: String? = (password?.isEmpty == false) ? password : nil
             let tokenResponse = try await apiClient.requestJoinToken(
                 channelID: channel.id,
                 request: JoinTokenRequest(
                     identity: activeBookmark.identity,
                     displayName: activeBookmark.displayName,
                     password: trimmedPassword
-                )
+                ),
+                bearerToken: activeBearer
             )
 
             let targetDeafened = isDeafened
@@ -3282,6 +3314,253 @@ public final class MumboSessionStore: ObservableObject {
             }
             if isRecording {
                 isRecording = false
+            }
+        }
+    }
+
+    // MARK: - Secure Credentials, Identity Cache & Logout Revocation
+
+    /// Persists an authenticated session response in platform secure storage (Keychain),
+    /// keyed strictly by canonical server URL (`scheme://host[:port][/path]`).
+    /// Never writes refresh tokens, access tokens, or passphrases to `UserDefaults` or logs.
+    @discardableResult
+    public func saveAuthenticatedSession(
+        _ response: AuthSessionResponse,
+        forServerURL serverURL: String,
+        roles: [String] = []
+    ) throws -> MumboResolvedIdentitySummary {
+        let stored = try MumboStoredAuthSession(
+            serverURL: serverURL,
+            response: response,
+            roles: roles
+        )
+        try credentialStore.saveAuthSession(stored)
+        let summary = stored.redactedSummary(
+            hasStoredCredentials: true,
+            isCredentialStoreLocked: false
+        )
+        identityCache.store(summary)
+        activeAuthSession = stored
+        resolvedIdentity = summary
+        isCredentialStoreLocked = false
+        return summary
+    }
+
+    /// Creates an auth session on the connected control plane and persists credentials in Keychain.
+    @discardableResult
+    public func authenticateSession(
+        request: AuthSessionRequest,
+        roles: [String] = []
+    ) async throws -> MumboResolvedIdentitySummary {
+        guard let apiClient, let activeBookmark else {
+            throw MumboAPIError.invalidURL("Not connected to a Mumbo server.")
+        }
+        let response = try await apiClient.createAuthSession(request)
+        return try saveAuthenticatedSession(
+            response,
+            forServerURL: activeBookmark.baseURLString,
+            roles: roles
+        )
+    }
+
+    /// Stores a server passphrase strictly in platform secure storage scoped by canonical URL.
+    public func saveServerPassphrase(_ passphrase: String, forServerURL serverURL: String) throws {
+        try credentialStore.saveServerPassphrase(passphrase, forServerURL: serverURL)
+    }
+
+    /// Loads a server passphrase from platform secure storage scoped by canonical URL.
+    public func loadServerPassphrase(forServerURL serverURL: String) throws -> String? {
+        try credentialStore.loadServerPassphrase(forServerURL: serverURL)
+    }
+
+    /// Returns the secret-free cached identity summary for `serverURL`, if available.
+    public func identitySummary(forServerURL serverURL: String) -> MumboResolvedIdentitySummary? {
+        identityCache.summary(forServerURL: serverURL)
+    }
+
+    /// Resolves stored credentials for `serverURL` during connect or background reconnect
+    /// without ever silently downgrading to anonymous when Keychain is locked.
+    @discardableResult
+    public func restoreSessionForReconnect(serverURL: String) -> MumboIdentityResolutionOutcome {
+        let outcome = identityCache.resolveForReconnect(
+            serverURL: serverURL,
+            store: credentialStore
+        )
+        switch outcome {
+        case let .resolved(session, summary):
+            activeAuthSession = session
+            resolvedIdentity = summary
+            isCredentialStoreLocked = false
+        case let .deferredKeychainLocked(cachedIdentity):
+            isCredentialStoreLocked = true
+            if let cachedIdentity {
+                resolvedIdentity = cachedIdentity
+            }
+        case let .preservedCachedIdentity(cached):
+            isCredentialStoreLocked = false
+            resolvedIdentity = cached
+        case .none:
+            isCredentialStoreLocked = false
+        case let .failed(_, cachedIdentity):
+            if let cachedIdentity {
+                resolvedIdentity = cachedIdentity
+            }
+        }
+        return outcome
+    }
+
+    /// Refreshes the stored auth session during background reconnect.
+    /// Pauses without downgrading to anonymous if Keychain returns `errSecInteractionNotAllowed`.
+    @discardableResult
+    public func refreshAuthenticatedSessionForReconnect(
+        serverURL: String? = nil
+    ) async -> MumboIdentityResolutionOutcome {
+        guard let targetURL = serverURL ?? activeBookmark?.baseURLString ?? resolvedIdentity?.canonicalServerURL else {
+            return .none
+        }
+        let initial = restoreSessionForReconnect(serverURL: targetURL)
+        guard case let .resolved(session, summary) = initial else {
+            if case .deferredKeychainLocked = initial {
+                showToast(
+                    "Waiting for secure storage to unlock before reconnecting.",
+                    type: .info,
+                    cooldownKey: "credential-store-locked"
+                )
+            }
+            return initial
+        }
+        guard let apiClient else {
+            return .preservedCachedIdentity(summary)
+        }
+        do {
+            let refreshed = try await apiClient.refreshAuthSession(
+                AuthRefreshRequest(refreshToken: session.refreshToken)
+            )
+            let updatedSummary = try saveAuthenticatedSession(
+                refreshed,
+                forServerURL: session.canonicalServerURL,
+                roles: session.roles
+            )
+            if let updated = activeAuthSession {
+                return .resolved(session: updated, summary: updatedSummary)
+            }
+            return .preservedCachedIdentity(updatedSummary)
+        } catch let error as MumboCredentialStoreError where error.isTransientLock {
+            identityCache.markCredentialStoreLocked(forServerURL: session.canonicalServerURL, locked: true)
+            isCredentialStoreLocked = true
+            let lockedSummary = summary.withCredentialStoreLocked(true)
+            resolvedIdentity = lockedSummary
+            showToast(
+                "Waiting for secure storage to unlock before reconnecting.",
+                type: .info,
+                cooldownKey: "credential-store-locked"
+            )
+            return .deferredKeychainLocked(cachedIdentity: lockedSummary)
+        } catch {
+            // Preserve the cached resolved identity on transient network or refresh failures.
+            return .preservedCachedIdentity(summary)
+        }
+    }
+
+    /// Revokes the active refresh token on the server (best-effort), wipes platform secure
+    /// storage entries for the canonical server URL, and clears the in-memory identity cache.
+    public func logoutAndClearCredentials(
+        forServerURL serverURL: String? = nil,
+        includePassphrase: Bool = true
+    ) async {
+        let targetURL = serverURL
+            ?? activeAuthSession?.canonicalServerURL
+            ?? resolvedIdentity?.canonicalServerURL
+            ?? activeBookmark?.baseURLString
+        let canonicalTarget = targetURL.flatMap { try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: $0) }
+
+        var accessTokenToRevoke: String?
+        var refreshTokenToRevoke: String?
+        if let active = activeAuthSession,
+           canonicalTarget == nil || active.canonicalServerURL == canonicalTarget {
+            accessTokenToRevoke = active.accessToken
+            refreshTokenToRevoke = active.refreshToken
+        }
+        if refreshTokenToRevoke == nil, let canonicalTarget {
+            if let stored = try? credentialStore.loadAuthSession(forServerURL: canonicalTarget) {
+                accessTokenToRevoke = accessTokenToRevoke ?? stored.accessToken
+                refreshTokenToRevoke = stored.refreshToken
+            }
+        }
+
+        if let apiClient, (refreshTokenToRevoke != nil || accessTokenToRevoke != nil) {
+            try? await apiClient.logoutAuthSession(
+                accessToken: accessTokenToRevoke,
+                refreshToken: refreshTokenToRevoke
+            )
+        }
+
+        var wipedLocked = false
+        if let canonicalTarget {
+            do {
+                if includePassphrase {
+                    try credentialStore.deleteAllSecrets(forServerURL: canonicalTarget)
+                } else {
+                    try credentialStore.deleteAuthSession(forServerURL: canonicalTarget)
+                }
+            } catch let error as MumboCredentialStoreError where error.isTransientLock {
+                wipedLocked = true
+            } catch {
+                // Best-effort local wipe; keep logout flow progressing.
+            }
+            identityCache.remove(forServerURL: canonicalTarget)
+            if activeAuthSession?.canonicalServerURL == canonicalTarget {
+                activeAuthSession = nil
+            }
+            if resolvedIdentity?.canonicalServerURL == canonicalTarget {
+                resolvedIdentity = nil
+            }
+        } else {
+            activeAuthSession = nil
+            resolvedIdentity = nil
+        }
+
+        isCredentialStoreLocked = wipedLocked
+
+        if isConnectedToServer,
+           let activeURL = activeBookmark?.baseURLString,
+           let activeCanonical = try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: activeURL),
+           canonicalTarget == nil || activeCanonical == canonicalTarget {
+            await disconnectFromServer()
+        }
+        if wipedLocked {
+            showToast("Signed out on server; local credential wipe pending unlock", type: .info)
+        } else {
+            showToast("Signed out and cleared stored credentials", type: .info)
+        }
+    }
+
+    private func syncIdentityForConnectedServer(_ bookmark: MumboServerBookmark) {
+        guard let canonical = try? MumboServerURLNormalizer.credentialScopeKey(baseURLString: bookmark.baseURLString) else {
+            return
+        }
+        if activeAuthSession?.canonicalServerURL != canonical {
+            activeAuthSession = nil
+        }
+        let outcome = restoreSessionForReconnect(serverURL: canonical)
+        switch outcome {
+        case .resolved, .deferredKeychainLocked, .preservedCachedIdentity:
+            break
+        case .none:
+            let guest = MumboResolvedIdentitySummary.guestFallback(
+                canonicalServerURL: canonical,
+                identity: bookmark.identity,
+                displayName: bookmark.displayName
+            )
+            identityCache.store(guest)
+            resolvedIdentity = guest
+        case let .failed(_, cachedIdentity):
+            if cachedIdentity == nil {
+                resolvedIdentity = MumboResolvedIdentitySummary.guestFallback(
+                    canonicalServerURL: canonical,
+                    identity: bookmark.identity,
+                    displayName: bookmark.displayName
+                )
             }
         }
     }
