@@ -121,6 +121,35 @@
 
 ---
 
+## 9. Mumbo Persistent Chat, Direct Message Cards & Image Gallery（`#325` / PR `#357` / `#358`）
+
+> **Stage 2 Apple Reference Capture** — `clients/apple/Sources/MumboUI/MessagesView.swift` 与 `ImageAttachmentSupport.swift`（macOS 14+ / iOS 17+，纯合成演示数据，由真实 `MumboUI` 视图离屏 2× Retina 渲染，零生产代码改动）。  
+> 注：`macos-messages-chat-*` 中 `Maya` 的粉色描边气泡、爱心图标与 `Mix Lead` 备注胶囊同时体现了已合入的本地好友/备注功能（`#349`，见 [`../social-lists/README.md`](../social-lists/README.md)）；`FullScreenImageGalleryView` 设计上采用沉浸式纯黑灯箱背景（与系统 QuickLook / Photos 一致），因此 Light 与 Dark 两张画廊截图视觉一致。
+
+| 视图 / 状态 | Light Mode | Dark Mode | 尺寸 (px, 2×) |
+| --- | :---: | :---: | :---: |
+| 持久化频道聊天（受限 Markdown、安全外链、HTML 转义、系统事件胶囊、图片缩略图） | ![Persistent Chat Light](screenshots/macos-messages-chat-light.png) | ![Persistent Chat Dark](screenshots/macos-messages-chat-dark.png) | `1160 × 1280` |
+| 私信卡片（`PM from` / `PM to` 紫色卡片、附件缩略图、失败态 `Not sent` + `Retry`、紫色输入提示条） | ![Direct Message Light](screenshots/macos-messages-dm-light.png) | ![Direct Message Dark](screenshots/macos-messages-dm-dark.png) | `1160 × 1100` |
+| 全屏图片画廊（`FullScreenImageGalleryView`：`2 / 3`、左右翻页、缩放与元数据底栏） | ![Image Gallery Light](screenshots/macos-image-gallery-light.png) | ![Image Gallery Dark](screenshots/macos-image-gallery-dark.png) | `1400 × 1000` |
+
+### 布局尺寸与设计令牌（摘自 `MessagesView.swift` / `ImageAttachmentSupport.swift`）
+
+| 组件 / 元素 | 尺寸 / 圆角 / 间距 | 材质 / 语义色 / 行为 |
+| --- | --- | --- |
+| 时间线 `LazyVStack` | 组间距 `10pt`，内边距 `16h / 12v`，`pinnedViews: [.sectionHeaders]` | 自动吸底阈值 **`24.0pt`**；离底且有新消息时浮现 `New messages` 胶囊按钮 |
+| 粘性分组头 (`stickyGroupHeader`) | `padding 8h / 3v`，头像圆点 `18×18pt`，组内消息间距 `4pt` | `.ultraThinMaterial` 胶囊；本地消息右对齐，私信统一左对齐并标注 `PM from` / `PM to`（`.purple`） |
+| 消息气泡 (`messageRow`) | `RoundedRectangle(cornerRadius: 14, continuous)`，`padding 12h / 8v`，对侧留白 `minLength: 48pt` | 我方 `accentColor@0.20`；他人 `systemGray5`；私信 `purple@0.16` + `1pt purple@0.40` 描边；好友（非私信/非失败）`pink@0.12` + `1pt pink@0.28`；失败态 `red@0.12` + `1pt red@0.45` |
+| 系统事件胶囊 (`systemEventPill`) | `padding 10h / 4v`，垂直外边距 `2pt` | `.ultraThinMaterial` 胶囊 + `1pt primary@0.06` 描边；图标按前缀映射 `join:` → `person.badge.plus`、`leave:` → `person.badge.minus`、其余 `arrow.left.arrow.right` |
+| 受限 Markdown (`RestrictedMessageBodyView`) | 块间距 `4pt`，引用条宽 `2.5pt` 圆角 `1.5pt` | 原生 `AttributedString`（零 `WKWebView` / 零 HTML 解析）；支持 `**bold**`、`*italic*`、`` `code` ``、`~~strike~~`、标题、列表、引用与安全自动链接（`http`/`https`/`mailto`/`mumbo`）；原始 HTML 标签（如 `<b>literal</b>`）按字面转义显示 |
+| 附件缩略图卡片 (`ImageAttachmentCardView`) | **`220 × 150pt`**，`cornerRadius: 12`（continuous） | 底色 `systemGray5`，`1pt primary@0.10` 描边；点击打开全屏画廊；失败显示 `photo.badge.exclamationmark` |
+| 输入区 (`composerArea`) | `padding: 12pt`，`.ultraThinMaterial`，文本框 `1...5` 行 | 私信目标条 `purple@0.12` 胶囊；待上传缩略图 `56×56pt`（`cornerRadius: 8`）；`Return` 发送、`Shift/Option+Return` 换行；支持选择文件、剪贴板粘贴与拖拽上传 |
+| 全屏图片画廊 (`FullScreenImageGalleryView`) | macOS 最小窗口 **`680 × 500pt`**；顶栏 `16pt` 内边距；关闭按钮 `32×32pt`；翻页按钮 `40×40pt` | 纯黑沉浸灯箱（下拉关闭时 `opacity = max(0.35, 1.0 - |Δy|/360)`）；双击切换 `1×/2×`、捏合 `1×–4×`、下拉 `>120pt` 关闭、横滑 `>60pt` 或 `←`/`→` 切图、`Esc` 关闭；底栏展示 `<width> × <height> · <size>` |
+
+### 跨端复刻要点
+- 对应功能主单 `#325` / PR `#357`，补图归档单 `#358`；Android（Jetpack Compose）、Windows（WinUI 3）、Linux（GTK4/libadwaita）与 Web 复刻持久化聊天、私信卡片、系统事件胶囊及图片画廊时，应严格对齐上述圆角、语义色、安全转义与手势/键盘交互规范（详见 [`docs/UI_DESIGN_RULES.md`](../../UI_DESIGN_RULES.md)）。
+
+---
+
 ## 使用约束
 
 1. 截图均为 NeoMumble 实机/模拟器合成演示数据，不包含个人凭据或私有地址。

@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Globalization;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Mumbo.Core.Models;
@@ -90,6 +91,7 @@ public sealed partial class ConnectionStatsDialog : ContentDialog
     private readonly SolidColorBrush _neutralBorderBrush =
         new(global::Windows.UI.Color.FromArgb(0x4D, 0x8E, 0x8E, 0x93));
 
+    private readonly DispatcherQueue? _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
     private MumboSessionStore? _boundStore;
     private ConnectionStatsSnapshot _currentSnapshot;
 
@@ -132,7 +134,7 @@ public sealed partial class ConnectionStatsDialog : ContentDialog
     public void UpdateSnapshot(ConnectionStatsSnapshot snapshot)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
-        if (DispatcherQueue is { HasThreadAccess: false } dispatcher)
+        if (_dispatcherQueue is { HasThreadAccess: false } dispatcher)
         {
             dispatcher.TryEnqueue(() => ApplySnapshot(snapshot));
             return;
@@ -260,28 +262,36 @@ public sealed partial class ConnectionStatsDialog : ContentDialog
 
     private void BoundStore_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (_boundStore is null)
+        MumboSessionStore? store = _boundStore;
+        if (store is null)
         {
             return;
         }
 
-        if (string.Equals(e.PropertyName, nameof(MumboSessionStore.LatencyMs), StringComparison.Ordinal) ||
-            string.Equals(e.PropertyName, nameof(MumboSessionStore.ActiveChannel), StringComparison.Ordinal) ||
-            string.Equals(e.PropertyName, nameof(MumboSessionStore.ActiveChannelId), StringComparison.Ordinal) ||
-            string.Equals(e.PropertyName, nameof(MumboSessionStore.Participants), StringComparison.Ordinal) ||
-            string.Equals(e.PropertyName, nameof(MumboSessionStore.VoiceState), StringComparison.Ordinal) ||
-            string.Equals(e.PropertyName, nameof(MumboSessionStore.ServerInfo), StringComparison.Ordinal))
+        try
         {
-            UpdateSnapshot(ConnectionStatsSnapshot.FromStore(
-                _boundStore,
-                jitterMs: _currentSnapshot.JitterMs,
-                packetLossPercent: _currentSnapshot.PacketLossPercent,
-                bitrateKbps: _currentSnapshot.BitrateKbps,
-                audioCodec: _currentSnapshot.AudioCodec));
+            if (string.Equals(e.PropertyName, nameof(MumboSessionStore.LatencyMs), StringComparison.Ordinal) ||
+                string.Equals(e.PropertyName, nameof(MumboSessionStore.ActiveChannel), StringComparison.Ordinal) ||
+                string.Equals(e.PropertyName, nameof(MumboSessionStore.ActiveChannelId), StringComparison.Ordinal) ||
+                string.Equals(e.PropertyName, nameof(MumboSessionStore.Participants), StringComparison.Ordinal) ||
+                string.Equals(e.PropertyName, nameof(MumboSessionStore.VoiceState), StringComparison.Ordinal) ||
+                string.Equals(e.PropertyName, nameof(MumboSessionStore.ServerInfo), StringComparison.Ordinal))
+            {
+                UpdateSnapshot(ConnectionStatsSnapshot.FromStore(
+                    store,
+                    jitterMs: _currentSnapshot.JitterMs,
+                    packetLossPercent: _currentSnapshot.PacketLossPercent,
+                    bitrateKbps: _currentSnapshot.BitrateKbps,
+                    audioCodec: _currentSnapshot.AudioCodec));
+            }
+        }
+        catch
+        {
+            // Swallow transient teardown/cross-thread errors from background notifications.
         }
     }
 
-    private void UnbindStore()
+    public void UnbindStore()
     {
         if (_boundStore is not null)
         {

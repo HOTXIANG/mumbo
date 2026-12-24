@@ -72,6 +72,7 @@ public struct PreferencesView: View {
     @Environment(\.openURL) private var openURL
 
     @State private var showingMixer = false
+    @State private var showingTTSSettings = false
     @State private var showingLogoutConfirmation = false
     @State private var pendingVADToken: MumboAudioPreserveToken?
     @State private var notificationAuthState: MumboNotificationAuthorizationState = .notDetermined
@@ -130,6 +131,9 @@ public struct PreferencesView: View {
         Group {
             #if os(macOS)
             TabView {
+                profileTab
+                    .tabItem { Label(l10n("Profile"), systemImage: "person.crop.circle") }
+
                 audioTab
                     .tabItem { Label(l10n("Audio"), systemImage: "waveform") }
 
@@ -155,6 +159,12 @@ public struct PreferencesView: View {
             #else
             NavigationStack {
                 List {
+                    NavigationLink {
+                        profileTab.navigationTitle(l10n("Profile"))
+                    } label: {
+                        Label(l10n("Profile"), systemImage: "person.crop.circle")
+                    }
+
                     NavigationLink {
                         audioTab.navigationTitle(l10n("Audio"))
                     } label: {
@@ -254,6 +264,12 @@ public struct PreferencesView: View {
             get: { Double(preferences.vadSilenceHoldMs) },
             set: { preferences.vadSilenceHoldMs = MumboVADConfiguration.snapSilenceHoldMs(Int($0.rounded())) }
         )
+    }
+
+    // MARK: - Profile
+
+    private var profileTab: some View {
+        SelfProfilePreferencesSection(store: store)
     }
 
     // MARK: - Audio
@@ -420,6 +436,27 @@ public struct PreferencesView: View {
 
             Section(l10n("Audio Loopback Test")) {
                 AudioLoopbackSectionView(store: store, preferences: preferences)
+            }
+
+            Section("Experimental") {
+                DisclosureGroup("TTS Voice Announcements", isExpanded: $showingTTSSettings) {
+                    Toggle("Enable TTS Voice Announcements", isOn: $preferences.ttsEnabled)
+                    Text("Experimental and off by default. Uses Apple Speech Synthesizer with audio-session safety; never activates the audio session while idle.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    if preferences.ttsEnabled {
+                        Toggle("Auto-Detect Language", isOn: $preferences.ttsAutoDetectLanguage)
+                        ForEach(TTSEvent.allCases) { event in
+                            Toggle(
+                                event.displayName,
+                                isOn: Binding(
+                                    get: { preferences.isTTSEventEnabled(event) },
+                                    set: { preferences.setTTSEvent(event, enabled: $0) }
+                                )
+                            )
+                        }
+                    }
+                }
             }
         }
         #if os(macOS)

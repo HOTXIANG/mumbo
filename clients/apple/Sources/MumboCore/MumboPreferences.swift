@@ -441,6 +441,9 @@ public final class MumboPreferencesStore: ObservableObject {
         static let transmitMode = "mumbo.prefs.transmitMode"
         static let prioritySpeakerDuckingEnabled = "mumbo.prefs.prioritySpeakerDuckingEnabled"
         static let prioritySpeakerDuckFactor = "mumbo.prefs.prioritySpeakerDuckFactor"
+        static let ttsEnabled = "mumbo.prefs.ttsEnabled"
+        static let ttsEnabledEvents = "mumbo.prefs.ttsEnabledEvents.v1"
+        static let ttsAutoDetectLanguage = "mumbo.prefs.ttsAutoDetectLanguage"
         static let globalOutputVolume = "mumbo.prefs.globalOutputVolume"
         static let speakerOutputPreferred = "mumbo.prefs.speakerOutputPreferred"
         static let showHiddenChannels = "mumbo.prefs.showHiddenChannels"
@@ -630,6 +633,42 @@ public final class MumboPreferencesStore: ObservableObject {
         }
     }
 
+    /// Experimental opt-in TTS voice announcements master switch (default `false`, `#30-D4=B`).
+    @Published public var ttsEnabled: Bool {
+        didSet { userDefaults.set(ttsEnabled, forKey: Keys.ttsEnabled) }
+    }
+
+    /// Granular event filter for experimental TTS voice announcements (11 events).
+    @Published public var ttsEnabledEvents: Set<TTSEvent> {
+        didSet { persistTTSEnabledEvents() }
+    }
+
+    /// Whether TTS detects utterance language automatically via `NaturalLanguage` / script fallback.
+    @Published public var ttsAutoDetectLanguage: Bool {
+        didSet { userDefaults.set(ttsAutoDetectLanguage, forKey: Keys.ttsAutoDetectLanguage) }
+    }
+
+    /// Current derived TTS announcement configuration.
+    public var ttsConfiguration: TTSConfiguration {
+        TTSConfiguration(
+            isEnabled: ttsEnabled,
+            enabledEvents: ttsEnabledEvents,
+            autoDetectLanguage: ttsAutoDetectLanguage
+        )
+    }
+
+    public func isTTSEventEnabled(_ event: TTSEvent) -> Bool {
+        ttsEnabledEvents.contains(event)
+    }
+
+    public func setTTSEvent(_ event: TTSEvent, enabled: Bool) {
+        if enabled {
+            ttsEnabledEvents.insert(event)
+        } else {
+            ttsEnabledEvents.remove(event)
+        }
+    }
+
     @Published public var notificationsEnabled: Bool {
         didSet { userDefaults.set(notificationsEnabled, forKey: Keys.notificationsEnabled) }
     }
@@ -762,6 +801,10 @@ public final class MumboPreferencesStore: ObservableObject {
             return 0.25
         }()
         self.prioritySpeakerDuckFactor = Self.clampDuckFactor(savedDuckFactor)
+
+        self.ttsEnabled = userDefaults.object(forKey: Keys.ttsEnabled) as? Bool ?? false
+        self.ttsEnabledEvents = Self.loadTTSEnabledEvents(from: userDefaults, key: Keys.ttsEnabledEvents)
+        self.ttsAutoDetectLanguage = userDefaults.object(forKey: Keys.ttsAutoDetectLanguage) as? Bool ?? true
 
         self.notificationsEnabled = userDefaults.object(forKey: Keys.notificationsEnabled) as? Bool ?? false
         self.notificationPreferences = Self.loadNotificationPreferences(from: userDefaults)
@@ -1137,6 +1180,24 @@ public final class MumboPreferencesStore: ObservableObject {
         if let data = try? JSONEncoder().encode(participantAudioPreferencesByServer) {
             userDefaults.set(data, forKey: participantAudioStorageKey)
         }
+    }
+
+    private func persistTTSEnabledEvents() {
+        let sortedRaw = ttsEnabledEvents.map(\.rawValue).sorted()
+        if let data = try? JSONEncoder().encode(sortedRaw) {
+            userDefaults.set(data, forKey: Keys.ttsEnabledEvents)
+        }
+    }
+
+    private static func loadTTSEnabledEvents(
+        from userDefaults: UserDefaults,
+        key: String
+    ) -> Set<TTSEvent> {
+        guard let data = userDefaults.data(forKey: key),
+              let rawArray = try? JSONDecoder().decode([String].self, from: data) else {
+            return Set(TTSEvent.allCases)
+        }
+        return Set(rawArray.compactMap(TTSEvent.init(rawValue:)))
     }
 
     private static func normalizedComponent(_ raw: String) -> String? {

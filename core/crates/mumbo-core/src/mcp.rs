@@ -17,8 +17,13 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const JSONRPC_VERSION: &str = "2.0";
 
 const MAX_EVENT_LOG_CAPACITY: usize = 256;
+const MAX_DIAGNOSTICS_LOG_CAPACITY: usize = 512;
 const MAX_CHAT_HISTORY: usize = 256;
 const DEFAULT_EVENT_LIMIT: usize = 50;
+const AUDIO_HEALTH_BUCKET_COUNT: usize = 32;
+const DEFAULT_WATCHDOG_STALL_THRESHOLD_MS: u64 = 5_000;
+const REDACTED_VALUE: &str = "<redacted>";
+const REDACTED_IP: &str = "<redacted-ip>";
 const MUMBO_RPC_PREFIX: &str = "mumbo.rpc.";
 const RESERVED_LK_RPC_PREFIX: &str = "lk.rpc";
 
@@ -166,6 +171,640 @@ pub struct MediaQoSSnapshot {
     pub updated_at: String,
 }
 
+/// 32-bucket logarithmic callback latency histogram snapshot.
+/// Contains only aggregate counts and microsecond durations — never audio samples.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioLatencyHistogramSnapshot {
+    pub sample_count: u64,
+    pub avg_us: f64,
+    pub max_us: f64,
+    pub p95_us: f64,
+    pub p99_us: f64,
+    pub buckets: Vec<u64>,
+}
+
+impl Default for AudioLatencyHistogramSnapshot {
+    fn default() -> Self {
+        Self {
+            sample_count: 0,
+            avg_us: 0.0,
+            max_us: 0.0,
+            p95_us: 0.0,
+            p99_us: 0.0,
+            buckets: vec![0; AUDIO_HEALTH_BUCKET_COUNT],
+        }
+    }
+}
+
+/// 5s bidirectional audio callback watchdog snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioWatchdogSnapshot {
+    pub is_active: bool,
+    pub is_monitoring: bool,
+    pub stall_threshold_ms: u64,
+    pub stalled_directions: Vec<String>,
+    pub backoff_attempt: u32,
+    pub next_recovery_allowed_in_ms: u64,
+    pub alert_emitted: bool,
+    pub input_ms_since_last_callback: Option<u64>,
+    pub output_ms_since_last_callback: Option<u64>,
+}
+
+impl Default for AudioWatchdogSnapshot {
+    fn default() -> Self {
+        Self {
+            is_active: false,
+            is_monitoring: false,
+            stall_threshold_ms: DEFAULT_WATCHDOG_STALL_THRESHOLD_MS,
+            stalled_directions: Vec::new(),
+            backoff_attempt: 0,
+            next_recovery_allowed_in_ms: 0,
+            alert_emitted: false,
+            input_ms_since_last_callback: None,
+            output_ms_since_last_callback: None,
+        }
+    }
+}
+
+/// Strictly redacted audio health snapshot exposed by `get_audio_health` and
+/// `mumbo-client://audio-health`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioHealthSnapshot {
+    pub watchdog: AudioWatchdogSnapshot,
+    pub input_latency: AudioLatencyHistogramSnapshot,
+    pub output_latency: AudioLatencyHistogramSnapshot,
+    pub updated_at: String,
+}
+
+/// Severity levels for structured diagnostics logs, ordered least-to-most severe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiagnosticsLogLevel {
+    Verbose,
+    Debug,
+    Info,
+    Warning,
+    Error,
+}
+
+impl DiagnosticsLogLevel {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "verbose" => Some(Self::Verbose),
+            "debug" => Some(Self::Debug),
+            "info" => Some(Self::Info),
+            "warning" => Some(Self::Warning),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Verbose => "verbose",
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Functional categories for structured diagnostics logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiagnosticsLogCategory {
+    Session,
+    Transport,
+    Audio,
+    Rack,
+    Network,
+    Ui,
+    Mcp,
+    Security,
+}
+
+impl DiagnosticsLogCategory {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "session" => Some(Self::Session),
+            "transport" => Some(Self::Transport),
+            "audio" => Some(Self::Audio),
+            "rack" => Some(Self::Rack),
+            "network" => Some(Self::Network),
+            "ui" => Some(Self::Ui),
+            "mcp" => Some(Self::Mcp),
+            "security" => Some(Self::Security),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Transport => "transport",
+            Self::Audio => "audio",
+            Self::Rack => "rack",
+            Self::Network => "network",
+            Self::Ui => "ui",
+            Self::Mcp => "mcp",
+            Self::Security => "security",
+        }
+    }
+}
+
+/// A single structured, strictly redacted diagnostics log record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticsLogEntry {
+    pub sequence_id: u64,
+    pub timestamp: String,
+    pub level: DiagnosticsLogLevel,
+    pub category: DiagnosticsLogCategory,
+    pub message: String,
+    pub metadata: std::collections::BTreeMap<String, String>,
+}
+
+fn sanitize_non_negative_f64(v: f64) -> f64 {
+    if v.is_finite() && v >= 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_latency_histogram(
+    mut h: AudioLatencyHistogramSnapshot,
+) -> AudioLatencyHistogramSnapshot {
+    h.avg_us = sanitize_non_negative_f64(h.avg_us);
+    h.max_us = sanitize_non_negative_f64(h.max_us);
+    h.p95_us = sanitize_non_negative_f64(h.p95_us);
+    h.p99_us = sanitize_non_negative_f64(h.p99_us).max(h.p95_us);
+    h.buckets.truncate(AUDIO_HEALTH_BUCKET_COUNT);
+    if h.buckets.len() < AUDIO_HEALTH_BUCKET_COUNT {
+        h.buckets.resize(AUDIO_HEALTH_BUCKET_COUNT, 0);
+    }
+    h
+}
+
+fn sanitize_audio_health(mut snapshot: AudioHealthSnapshot) -> AudioHealthSnapshot {
+    let mut dirs: Vec<String> = snapshot
+        .watchdog
+        .stalled_directions
+        .into_iter()
+        .filter(|d| d == "input" || d == "output")
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    snapshot.watchdog.stalled_directions = dirs;
+    if snapshot.watchdog.stall_threshold_ms == 0 {
+        snapshot.watchdog.stall_threshold_ms = DEFAULT_WATCHDOG_STALL_THRESHOLD_MS;
+    }
+    snapshot.input_latency = sanitize_latency_histogram(snapshot.input_latency);
+    snapshot.output_latency = sanitize_latency_histogram(snapshot.output_latency);
+    if snapshot.updated_at.trim().is_empty() {
+        snapshot.updated_at = format_utc_rfc3339_millis(SystemTime::now());
+    }
+    snapshot
+}
+
+fn is_sensitive_diagnostics_key(key: &str) -> bool {
+    let normalized = key.trim().to_ascii_lowercase().replace('-', "_");
+    matches!(
+        normalized.as_str(),
+        "token"
+            | "jwt"
+            | "password"
+            | "secret"
+            | "authorization"
+            | "api_key"
+            | "apikey"
+            | "access_token"
+            | "refresh_token"
+            | "livekit_api_secret"
+            | "mumbo_mcp_auth_token"
+            | "pcm"
+            | "audio_samples"
+            | "samples"
+            | "raw_audio"
+            | "ip"
+            | "client_ip"
+            | "remote_ip"
+            | "candidate_ip"
+            | "turn_credential"
+    )
+}
+
+fn is_secret_delim(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b',' | b';' | b'"' | b'\'' | b'<' | b'>' | b']' | b')' | b'&' | b'}'
+        )
+}
+
+fn is_word_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_jwt_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=')
+}
+
+fn redact_bearer_and_kv(input: &str) -> String {
+    const KV_KEYS: &[&str] = &[
+        "livekit_api_secret",
+        "livekit-api-secret",
+        "mumbo_mcp_auth_token",
+        "mumbo-mcp-auth-token",
+        "access_token",
+        "access-token",
+        "refresh_token",
+        "refresh-token",
+        "turn_credential",
+        "turn-credential",
+        "audio_samples",
+        "audio-samples",
+        "raw_audio",
+        "raw-audio",
+        "api_key",
+        "api-key",
+        "apikey",
+        "password",
+        "secret",
+        "token",
+        "jwt",
+        "pcm",
+    ];
+
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Bearer <token>
+        let prev_is_word = i > 0 && is_word_char(bytes[i - 1]);
+        if !prev_is_word && lower_bytes[i..].starts_with(b"bearer") {
+            let mut j = i + 6;
+            if j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && !is_secret_delim(bytes[j]) {
+                    out.push_str(&input[i..j]);
+                    while j < bytes.len() && !is_secret_delim(bytes[j]) {
+                        j += 1;
+                    }
+                    out.push_str(REDACTED_VALUE);
+                    i = j;
+                    continue;
+                }
+            }
+        }
+
+        // key=value or key: value (optionally quoted key; supports bracketed array values like audio_samples=[...]).
+        let mut matched_kv = false;
+        if !prev_is_word {
+            let (quote_offset, key_quote) = if bytes[i] == b'"' || bytes[i] == b'\'' {
+                (1, Some(bytes[i]))
+            } else {
+                (0, None)
+            };
+            let key_start = i + quote_offset;
+            for key in KV_KEYS {
+                if lower_bytes[key_start..].starts_with(key.as_bytes()) {
+                    let key_end = key_start + key.len();
+                    let sep_start = match key_quote {
+                        Some(q) if key_end < bytes.len() && bytes[key_end] == q => key_end + 1,
+                        Some(_) => continue,
+                        None => key_end,
+                    };
+                    if sep_start < bytes.len() && is_word_char(bytes[sep_start]) {
+                        continue;
+                    }
+                    let mut p = sep_start;
+                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                    if p >= bytes.len() || (bytes[p] != b'=' && bytes[p] != b':') {
+                        continue;
+                    }
+                    p += 1;
+                    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                    if p >= bytes.len() {
+                        continue;
+                    }
+                    out.push_str(&input[i..p]);
+                    if bytes[p] == b'"' || bytes[p] == b'\'' {
+                        let q = bytes[p];
+                        let mut end = p + 1;
+                        while end < bytes.len() && bytes[end] != q {
+                            end += 1;
+                        }
+                        if end < bytes.len() {
+                            end += 1;
+                        }
+                        out.push(q as char);
+                        out.push_str(REDACTED_VALUE);
+                        out.push(q as char);
+                        i = end;
+                    } else if bytes[p] == b'[' {
+                        let mut end = p + 1;
+                        while end < bytes.len() && bytes[end] != b']' {
+                            end += 1;
+                        }
+                        if end < bytes.len() {
+                            end += 1;
+                        }
+                        out.push_str(REDACTED_VALUE);
+                        i = end;
+                    } else {
+                        let mut end = p;
+                        while end < bytes.len() && !is_secret_delim(bytes[end]) {
+                            end += 1;
+                        }
+                        out.push_str(REDACTED_VALUE);
+                        i = end;
+                    }
+                    matched_kv = true;
+                    break;
+                }
+            }
+        }
+        if matched_kv {
+            continue;
+        }
+
+        // Preserve UTF-8 character boundaries safely.
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn match_ipv4_prefix(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut pos = 0;
+    for part in 0..4 {
+        let start = pos;
+        let mut val: u16 = 0;
+        let mut digits = 0;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() && digits < 3 {
+            val = val * 10 + (bytes[pos] - b'0') as u16;
+            pos += 1;
+            digits += 1;
+        }
+        if digits == 0 || val > 255 {
+            return None;
+        }
+        // Disallow leading zeros like "01" (except "0").
+        if digits > 1 && bytes[start] == b'0' {
+            return None;
+        }
+        if part < 3 {
+            if pos >= bytes.len() || bytes[pos] != b'.' {
+                return None;
+            }
+            pos += 1;
+        }
+    }
+    if pos < bytes.len() && (bytes[pos].is_ascii_digit() || bytes[pos] == b'.') {
+        return None;
+    }
+    Some(pos)
+}
+
+fn match_jwt_prefix(s: &str) -> Option<usize> {
+    if !s.starts_with("eyJ") {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut pos = 0;
+    for seg in 0..3 {
+        let start = pos;
+        while pos < bytes.len() && is_jwt_char(bytes[pos]) {
+            pos += 1;
+        }
+        if pos == start {
+            return None;
+        }
+        if seg < 2 {
+            if pos >= bytes.len() || bytes[pos] != b'.' {
+                return None;
+            }
+            pos += 1;
+        }
+    }
+    if pos < bytes.len() && is_jwt_char(bytes[pos]) {
+        return None;
+    }
+    Some(pos)
+}
+
+fn is_valid_ipv6_core(core: &str) -> bool {
+    if core.is_empty()
+        || core
+            .bytes()
+            .any(|b| !(b.is_ascii_hexdigit() || b == b':' || b == b'.'))
+    {
+        return false;
+    }
+    if core.matches("::").count() > 1 {
+        return false;
+    }
+    let has_double_colon = core.contains("::");
+    let has_embedded_ipv4 = core.contains('.');
+    if has_embedded_ipv4 {
+        let Some((prefix, ipv4_part)) = core.rsplit_once(':') else {
+            return false;
+        };
+        if match_ipv4_prefix(ipv4_part) != Some(ipv4_part.len()) {
+            return false;
+        }
+        let prefix = prefix.strip_suffix(':').unwrap_or(prefix);
+        if has_double_colon {
+            let trimmed = prefix.trim_matches(':');
+            if trimmed.is_empty() {
+                return true;
+            }
+            let groups: Vec<&str> = prefix.split(':').filter(|g| !g.is_empty()).collect();
+            groups.len() <= 5
+                && groups
+                    .iter()
+                    .all(|g| g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+        } else {
+            let groups: Vec<&str> = prefix.split(':').collect();
+            groups.len() == 6
+                && groups.iter().all(|g| {
+                    !g.is_empty() && g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+        }
+    } else if has_double_colon {
+        // Require at least one hex digit so bare "::" is never redacted.
+        if !core.bytes().any(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let parts: Vec<&str> = core.split("::").collect();
+        let left: Vec<&str> = if parts[0].is_empty() {
+            Vec::new()
+        } else {
+            parts[0].split(':').collect()
+        };
+        let right: Vec<&str> = if parts[1].is_empty() {
+            Vec::new()
+        } else {
+            parts[1].split(':').collect()
+        };
+        left.len() + right.len() <= 7
+            && left
+                .iter()
+                .chain(right.iter())
+                .all(|g| !g.is_empty() && g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+    } else {
+        let groups: Vec<&str> = core.split(':').collect();
+        groups.len() == 8
+            && groups
+                .iter()
+                .all(|g| !g.is_empty() && g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+}
+
+fn match_ipv6_prefix(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut end = 0;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_hexdigit() || bytes[end] == b':' || bytes[end] == b'.')
+    {
+        end += 1;
+    }
+    if end < 3 {
+        return None;
+    }
+    let mut core_end = end;
+    while core_end > 0 && bytes[core_end - 1] == b'.' {
+        core_end -= 1;
+    }
+    let core = &s[..core_end];
+    if !is_valid_ipv6_core(core) {
+        return None;
+    }
+    // Check optional RFC 6874/4007 zone ID like `%en0` or `%eth0.1`.
+    let mut final_end = core_end;
+    if final_end < bytes.len() && bytes[final_end] == b'%' {
+        let z_start = final_end + 1;
+        let mut z_end = z_start;
+        while z_end < bytes.len()
+            && (bytes[z_end].is_ascii_alphanumeric() || matches!(bytes[z_end], b'_' | b'-' | b'.'))
+        {
+            z_end += 1;
+        }
+        if z_end > z_start {
+            final_end = z_end;
+        }
+    }
+    if final_end < bytes.len()
+        && (bytes[final_end].is_ascii_alphanumeric() || bytes[final_end] == b':')
+    {
+        return None;
+    }
+    Some(final_end)
+}
+
+fn redact_jwts_and_ips(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let rest = &input[i..];
+
+        // 1. JWT substring scan (word boundary on left).
+        let prev_is_jwt = i > 0 && is_jwt_char(bytes[i - 1]);
+        if !prev_is_jwt {
+            if let Some(len) = match_jwt_prefix(rest) {
+                out.push_str(REDACTED_VALUE);
+                i += len;
+                continue;
+            }
+        }
+
+        // 2. IPv6 / IPv4-mapped IPv6 / zone-qualified IPv6 scan (run before IPv4).
+        let prev_is_ipv6_char =
+            i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b':');
+        if !prev_is_ipv6_char && (bytes[i].is_ascii_hexdigit() || bytes[i] == b':') {
+            if let Some(len) = match_ipv6_prefix(rest) {
+                out.push_str(REDACTED_IP);
+                i += len;
+                continue;
+            }
+        }
+
+        // 3. IPv4 substring scan (handles URLs, ports, brackets, CIDRs, key:ip).
+        let prev_is_ipv4_char = i > 0 && (bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b'.');
+        if !prev_is_ipv4_char && bytes[i].is_ascii_digit() {
+            if let Some(len) = match_ipv4_prefix(rest) {
+                out.push_str(REDACTED_IP);
+                i += len;
+                continue;
+            }
+        }
+
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn redact_diagnostics_text(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let stage1 = redact_bearer_and_kv(input);
+    redact_jwts_and_ips(&stage1)
+}
+
+fn redact_diagnostics_metadata(
+    metadata: &std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    metadata
+        .iter()
+        .map(|(k, v)| {
+            let sanitized = if is_sensitive_diagnostics_key(k) {
+                REDACTED_VALUE.to_string()
+            } else {
+                redact_diagnostics_text(v)
+            };
+            (k.clone(), sanitized)
+        })
+        .collect()
+}
+
+fn infer_log_category(event_type: &str) -> DiagnosticsLogCategory {
+    if event_type.starts_with("audio_")
+        || event_type == "transmit_mode_changed"
+        || event_type.starts_with("loopback_")
+        || event_type == "participant_audio_updated"
+    {
+        DiagnosticsLogCategory::Audio
+    } else if event_type == "connected"
+        || event_type == "disconnected"
+        || event_type == "rpc_simulated"
+    {
+        DiagnosticsLogCategory::Transport
+    } else if event_type.starts_with("mcp_") || event_type == "session_initialized" {
+        DiagnosticsLogCategory::Mcp
+    } else {
+        DiagnosticsLogCategory::Session
+    }
+}
+
 /// Snapshot of client session state exposed through `client_get_state` and `mumbo-client://state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientDebugState {
@@ -286,8 +925,11 @@ pub struct ClientMcpServer {
     bookmarks: Vec<ClientBookmark>,
     rpc_history: Vec<SimulatedRpcEvent>,
     events: Vec<ClientDebugEvent>,
+    diagnostics_logs: Vec<DiagnosticsLogEntry>,
     media_qos: Option<MediaQoSSnapshot>,
+    audio_health: Option<AudioHealthSnapshot>,
     next_event_id: u64,
+    next_diagnostics_log_id: u64,
     next_chat_id: u64,
     handler: Box<dyn ClientActionHandler>,
 }
@@ -346,8 +988,11 @@ impl ClientMcpServer {
             bookmarks: Vec::new(),
             rpc_history: Vec::new(),
             events: Vec::new(),
+            diagnostics_logs: Vec::new(),
             media_qos: None,
+            audio_health: None,
             next_event_id: 1,
+            next_diagnostics_log_id: 1,
             next_chat_id: 1,
             handler,
         };
@@ -369,6 +1014,67 @@ impl ClientMcpServer {
     /// Returns the currently cached [`MediaQoSSnapshot`], if available.
     pub fn media_qos(&self) -> Option<&MediaQoSSnapshot> {
         self.media_qos.as_ref()
+    }
+
+    /// Updates the cached sanitized [`AudioHealthSnapshot`] served by `get_audio_health`
+    /// and `mumbo-client://audio-health`.
+    pub fn set_audio_health(&mut self, snapshot: Option<AudioHealthSnapshot>) {
+        self.audio_health = snapshot.map(sanitize_audio_health);
+    }
+
+    /// Returns the currently cached [`AudioHealthSnapshot`], if available.
+    pub fn audio_health(&self) -> Option<&AudioHealthSnapshot> {
+        self.audio_health.as_ref()
+    }
+
+    /// Appends a strictly redacted structured log record to the bounded diagnostics ring buffer.
+    pub fn record_diagnostics_log(
+        &mut self,
+        level: DiagnosticsLogLevel,
+        category: DiagnosticsLogCategory,
+        message: &str,
+        metadata: std::collections::BTreeMap<String, String>,
+    ) -> DiagnosticsLogEntry {
+        let entry = DiagnosticsLogEntry {
+            sequence_id: self.next_diagnostics_log_id,
+            timestamp: format_utc_rfc3339_millis(SystemTime::now()),
+            level,
+            category,
+            message: redact_diagnostics_text(message),
+            metadata: redact_diagnostics_metadata(&metadata),
+        };
+        self.next_diagnostics_log_id += 1;
+        if self.diagnostics_logs.len() >= MAX_DIAGNOSTICS_LOG_CAPACITY {
+            self.diagnostics_logs.remove(0);
+        }
+        self.diagnostics_logs.push(entry.clone());
+        entry
+    }
+
+    fn audio_health_payload(&self) -> Value {
+        if let Some(ref snap) = self.audio_health {
+            json!({
+                "available": true,
+                "connection_state": self.connection_state,
+                "watchdog": snap.watchdog,
+                "latency": {
+                    "input": snap.input_latency,
+                    "output": snap.output_latency,
+                },
+                "updated_at": snap.updated_at,
+            })
+        } else {
+            json!({
+                "available": false,
+                "connection_state": self.connection_state,
+                "watchdog": AudioWatchdogSnapshot::default(),
+                "latency": {
+                    "input": AudioLatencyHistogramSnapshot::default(),
+                    "output": AudioLatencyHistogramSnapshot::default(),
+                },
+                "updated_at": format_utc_rfc3339_millis(SystemTime::now()),
+            })
+        }
     }
 
     /// Returns a serializable snapshot of the current client debug state.
@@ -394,6 +1100,23 @@ impl ClientMcpServer {
     /// Appends a diagnostic event to the bounded ring buffer.
     pub fn record_event(&mut self, event_type: &str, summary: &str, data: Option<Value>) {
         let timestamp = format_utc_rfc3339_millis(SystemTime::now());
+        let mut metadata = std::collections::BTreeMap::new();
+        if let Some(Value::Object(ref map)) = data {
+            for (k, v) in map {
+                match v {
+                    Value::String(s) => {
+                        metadata.insert(k.clone(), s.clone());
+                    }
+                    Value::Number(n) => {
+                        metadata.insert(k.clone(), n.to_string());
+                    }
+                    Value::Bool(b) => {
+                        metadata.insert(k.clone(), b.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
         let ev = ClientDebugEvent {
             id: self.next_event_id,
             timestamp,
@@ -406,6 +1129,12 @@ impl ClientMcpServer {
             self.events.remove(0);
         }
         self.events.push(ev);
+        let _ = self.record_diagnostics_log(
+            DiagnosticsLogLevel::Info,
+            infer_log_category(event_type),
+            &format!("{event_type}: {summary}"),
+            metadata,
+        );
     }
 
     /// Processes a single JSON-RPC 2.0 request, notification, or batch JSON string.
@@ -653,6 +1382,7 @@ impl ClientMcpServer {
             "client_disconnect" => {
                 self.connection_state = VoiceConnectionState::Disconnected;
                 self.media_qos = None;
+                self.audio_health = None;
                 self.handler.on_disconnect();
                 self.record_event("disconnected", "voice transport disconnected", None);
                 Ok(serde_json::to_value(self.state_snapshot()).unwrap_or(Value::Null))
@@ -826,6 +1556,81 @@ impl ClientMcpServer {
                 "connection_state": self.connection_state,
                 "qos": self.media_qos,
             })),
+
+            "get_audio_health" => Ok(self.audio_health_payload()),
+
+            "query_diagnostics_logs" => {
+                let min_level = match args.get("level").and_then(Value::as_str) {
+                    Some(raw) if !raw.trim().is_empty() => match DiagnosticsLogLevel::parse(raw) {
+                        Some(l) => Some(l),
+                        None => {
+                            return Ok(tool_error(
+                                "invalid level: expected one of verbose, debug, info, warning, error",
+                            ));
+                        }
+                    },
+                    _ => None,
+                };
+                let category = match args.get("category").and_then(Value::as_str) {
+                    Some(raw) if !raw.trim().is_empty() => {
+                        match DiagnosticsLogCategory::parse(raw) {
+                            Some(c) => Some(c),
+                            None => {
+                                return Ok(tool_error(
+                                    "invalid category: expected one of session, transport, audio, rack, network, ui, mcp, security",
+                                ));
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(DEFAULT_EVENT_LIMIT)
+                    .clamp(1, MAX_EVENT_LOG_CAPACITY);
+                let matched: Vec<DiagnosticsLogEntry> = self
+                    .diagnostics_logs
+                    .iter()
+                    .filter(|entry| {
+                        if let Some(min) = min_level {
+                            if entry.level < min {
+                                return false;
+                            }
+                        }
+                        if let Some(cat) = category {
+                            if entry.category != cat {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .cloned()
+                    .collect();
+                let start = matched.len().saturating_sub(limit);
+                let entries: Vec<DiagnosticsLogEntry> = matched[start..]
+                    .iter()
+                    .map(|entry| DiagnosticsLogEntry {
+                        sequence_id: entry.sequence_id,
+                        timestamp: entry.timestamp.clone(),
+                        level: entry.level,
+                        category: entry.category,
+                        message: redact_diagnostics_text(&entry.message),
+                        metadata: redact_diagnostics_metadata(&entry.metadata),
+                    })
+                    .collect();
+                Ok(json!({
+                    "count": entries.len(),
+                    "total_buffered": self.diagnostics_logs.len(),
+                    "filters": {
+                        "level": min_level.map(DiagnosticsLogLevel::as_str),
+                        "category": category.map(DiagnosticsLogCategory::as_str),
+                        "limit": limit,
+                    },
+                    "entries": entries,
+                }))
+            }
 
             "client_set_transmit_mode" => {
                 let mode = args
@@ -1231,6 +2036,7 @@ impl ClientMcpServer {
                 "selected_output_device_id": self.selected_output_device_id,
                 "participant_audio": self.participant_audio,
             }),
+            "mumbo-client://audio-health" => self.audio_health_payload(),
             _ => return Err((ERR_INVALID_PARAMS, format!("unknown resource: {uri}"))),
         };
         serde_json::to_string_pretty(&value)
@@ -1501,6 +2307,24 @@ fn tool_definitions() -> Value {
                     "target_channel_id": { "type": "string" }
                 }
             }
+        },
+        {
+            "name": "get_audio_health",
+            "description": "Read the client's strictly redacted audio health snapshot (5s watchdog stall state, recovery backoff status, and bidirectional input/output callback latency histogram with P95/P99 microseconds). Read-only, loopback/debug-only, and strictly redacted: never exposes raw IPs, JWTs, passwords, secrets, or audio samples.",
+            "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+        },
+        {
+            "name": "query_diagnostics_logs",
+            "description": "Query the client's bounded, strictly redacted structured diagnostics log ring buffer. Supports filtering by minimum level, category, and limit (clamped 1..256, default 50). Never exposes raw IPs, JWTs, passwords, secrets, Bearer tokens, or audio samples.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "level": { "type": "string", "enum": ["verbose", "debug", "info", "warning", "error"] },
+                    "category": { "type": "string", "enum": ["session", "transport", "audio", "rack", "network", "ui", "mcp", "security"] },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 256, "default": 50 }
+                }
+            }
         }
     ])
 }
@@ -1518,7 +2342,13 @@ fn resource_definitions() -> Value {
             "description": "Aggregated client media QoS snapshot without candidate IPs, TURN credentials, or room JWTs."
         },
         { "uri": "mumbo-client://chat", "name": "Client Chat Messages", "mimeType": "application/json" },
-        { "uri": "mumbo-client://audio", "name": "Client Audio Devices & Mode", "mimeType": "application/json" }
+        { "uri": "mumbo-client://audio", "name": "Client Audio Devices & Mode", "mimeType": "application/json" },
+        {
+            "uri": "mumbo-client://audio-health",
+            "name": "Client Audio Health",
+            "mimeType": "application/json",
+            "description": "Redacted 5s audio watchdog state and bidirectional P95/P99 callback latency histogram without raw IPs, JWTs, passwords, secrets, or audio samples."
+        }
     ])
 }
 
@@ -1604,7 +2434,7 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
         )
         .expect("tools/list");
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 19);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 21);
 
         // Disconnected get_media_qos reports unavailable with null payload.
         let qos_empty = rpc(
@@ -1891,7 +2721,7 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 12, "method": "resources/list" }),
         )
         .unwrap();
-        assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 7);
+        assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 8);
         for uri in [
             "mumbo-client://state",
             "mumbo-client://channels",
@@ -1900,6 +2730,7 @@ mod tests {
             "mumbo-client://media-qos",
             "mumbo-client://chat",
             "mumbo-client://audio",
+            "mumbo-client://audio-health",
         ] {
             let rr = rpc(
                 &mut srv,
@@ -2084,7 +2915,7 @@ mod tests {
             json!(["string", "null"])
         );
 
-        // resources/list includes description on mumbo-client://media-qos.
+        // resources/list includes description on mumbo-client://media-qos and mumbo-client://audio-health.
         let res_resp = rpc(
             &mut srv,
             json!({ "jsonrpc": "2.0", "id": 8, "method": "resources/list" }),
@@ -2097,6 +2928,197 @@ mod tests {
             .find(|r| r["uri"] == "mumbo-client://media-qos")
             .unwrap();
         assert!(!media_qos_res["description"].as_str().unwrap().is_empty());
+        let audio_health_res = res_resp["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["uri"] == "mumbo-client://audio-health")
+            .unwrap();
+        assert!(!audio_health_res["description"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn audio_health_and_diagnostics_logs_filter_and_redact() {
+        let mut srv = ClientMcpServer::new("desktop");
+
+        let empty = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "get_audio_health", "arguments": {} }
+            }),
+        )
+        .unwrap();
+        let empty_sc = &empty["result"]["structuredContent"];
+        assert_eq!(empty_sc["available"], false);
+        assert_eq!(empty_sc["watchdog"]["stall_threshold_ms"], 5000);
+        assert_eq!(
+            empty_sc["latency"]["input"]["buckets"]
+                .as_array()
+                .unwrap()
+                .len(),
+            32
+        );
+        assert_eq!(
+            empty_sc["latency"]["output"]["buckets"]
+                .as_array()
+                .unwrap()
+                .len(),
+            32
+        );
+
+        srv.set_audio_health(Some(AudioHealthSnapshot {
+            watchdog: AudioWatchdogSnapshot {
+                is_active: true,
+                is_monitoring: true,
+                stall_threshold_ms: 5000,
+                stalled_directions: vec![
+                    "output".to_string(),
+                    "input".to_string(),
+                    "input".to_string(),
+                ],
+                backoff_attempt: 1,
+                next_recovery_allowed_in_ms: 1000,
+                alert_emitted: true,
+                input_ms_since_last_callback: Some(5300),
+                output_ms_since_last_callback: Some(5100),
+            },
+            input_latency: AudioLatencyHistogramSnapshot {
+                sample_count: 16,
+                avg_us: 100.0,
+                max_us: 800.0,
+                p95_us: 512.0,
+                p99_us: 128.0, // clamped to >= p95
+                buckets: vec![0, 2, 14],
+            },
+            output_latency: AudioLatencyHistogramSnapshot::default(),
+            updated_at: "2026-12-24T22:50:00.000Z".to_string(),
+        }));
+
+        let live = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "get_audio_health", "arguments": {} }
+            }),
+        )
+        .unwrap();
+        let live_sc = &live["result"]["structuredContent"];
+        assert_eq!(live_sc["available"], true);
+        assert_eq!(
+            live_sc["watchdog"]["stalled_directions"],
+            json!(["input", "output"])
+        );
+        assert_eq!(live_sc["latency"]["input"]["p95_us"], 512.0);
+        assert_eq!(live_sc["latency"]["input"]["p99_us"], 512.0);
+        assert_eq!(
+            live_sc["latency"]["input"]["buckets"]
+                .as_array()
+                .unwrap()
+                .len(),
+            32
+        );
+
+        let fake_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.secretSignatureXYZ";
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert("token".to_string(), "raw-tok-123".to_string());
+        meta.insert("password".to_string(), "raw-pw-456".to_string());
+        meta.insert("client_ip".to_string(), "203.0.113.9".to_string());
+        meta.insert("audio_samples".to_string(), "[0.1, -0.2]".to_string());
+        meta.insert("room".to_string(), "mumbo-lab".to_string());
+        srv.record_diagnostics_log(
+            DiagnosticsLogLevel::Warning,
+            DiagnosticsLogCategory::Audio,
+            &format!("stall from ws://192.168.42.99:7880 http://203.0.113.7:8080/rtc ws://[2001:db8::1]:7880 192.168.42.99/32 peer:192.168.42.98 [192.168.42.97] fe80::1%en0 ::ffff:192.0.2.1 Bearer my-bearer-secret password=\"my-pass\" secret=top-secret turn_credential=turn-secret-1 audio_samples=[0.1, -0.2, 0.3] jwt={fake_jwt}"),
+            meta,
+        );
+        srv.record_diagnostics_log(
+            DiagnosticsLogLevel::Error,
+            DiagnosticsLogCategory::Security,
+            "auth failed from 10.20.30.40",
+            std::collections::BTreeMap::new(),
+        );
+        // Ensure non-IP tokens remain intact (timestamps, semver, Rust paths).
+        let benign = redact_diagnostics_text(
+            "at 2026-12-24T22:50:00.123Z v1.2.3 std::vec::Vec foo::bar 12:34:56",
+        );
+        assert_eq!(
+            benign,
+            "at 2026-12-24T22:50:00.123Z v1.2.3 std::vec::Vec foo::bar 12:34:56"
+        );
+        assert!(!redact_diagnostics_text("::ffff:192.0.2.1").contains("::ffff:"));
+
+        let logs = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "query_diagnostics_logs", "arguments": { "level": "warning", "category": "audio", "limit": 9999 } }
+            }),
+        )
+        .unwrap();
+        let raw_text = logs.to_string();
+        for leaked in [
+            "192.168.42.99",
+            "192.168.42.98",
+            "192.168.42.97",
+            "2001:db8::1",
+            "fe80::1",
+            "%en0",
+            "::ffff:",
+            "192.0.2.1",
+            "203.0.113.9",
+            "203.0.113.7",
+            "10.20.30.40",
+            "my-bearer-secret",
+            "my-pass",
+            "top-secret",
+            "turn-secret-1",
+            "0.1, -0.2, 0.3",
+            fake_jwt,
+            "raw-tok-123",
+            "raw-pw-456",
+            "[0.1, -0.2]",
+        ] {
+            assert!(
+                !raw_text.contains(leaked),
+                "leaked sensitive value: {leaked}"
+            );
+        }
+        let sc = &logs["result"]["structuredContent"];
+        assert_eq!(sc["count"], 1);
+        assert_eq!(sc["filters"]["limit"], 256);
+        assert_eq!(sc["entries"][0]["metadata"]["room"], "mumbo-lab");
+        assert_eq!(sc["entries"][0]["metadata"]["audio_samples"], "<redacted>");
+
+        let bad_level = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "query_diagnostics_logs", "arguments": { "level": "panic" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_level["result"]["isError"], true);
+
+        let _ = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "client_disconnect", "arguments": {} }
+            }),
+        );
+        let after_disc = rpc(
+            &mut srv,
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "get_audio_health", "arguments": {} }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            after_disc["result"]["structuredContent"]["available"],
+            false
+        );
     }
 
     #[test]

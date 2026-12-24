@@ -244,11 +244,15 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var focusedChannelID: String?
     @Published public private(set) var focusedDirectPeerID: String?
     @Published public private(set) var attachmentsByID: [String: MumboAttachment] = [:]
+    @Published public private(set) var userProfilesByID: [String: MumboUserProfile] = [:]
+    @Published public private(set) var avatarVersionsByID: [String: String] = [:]
+    @Published public private(set) var sessionScopeGeneration: UInt64 = 0
     @Published public private(set) var textStreamEventsByChannel: [String: [MumboTextMessage]] = [:]
     @Published public private(set) var byteStreamsByChannel: [String: [MumboByteStreamMessage]] = [:]
     @Published public private(set) var byteTransferProgress: [MumboByteTransferProgress] = []
     @Published public private(set) var seenMessageIDsByChannel: [String: Set<String>] = [:]
     public let attachmentCache = MumboAttachmentCache()
+    public let avatarCache: MumboAvatarCache
     private var seenClientMsgKeysByChannel: [String: Set<String>] = [:]
     private var seenClientMsgKeysByPeer: [String: Set<String>] = [:]
     private var seenTextStreamKeysByChannel: [String: Set<String>] = [:]
@@ -424,6 +428,7 @@ public final class MumboSessionStore: ObservableObject {
 
     public let voiceTransport: VoiceTransport
     public let audioSessionCoordinator: MumboAudioSessionCoordinator
+    public let ttsAnnouncer: TTSAnnouncer
     public private(set) var preferences: MumboPreferencesStore
     private let userDefaults: UserDefaults
     private let credentialStore: any MumboSecureCredentialStore
@@ -445,6 +450,9 @@ public final class MumboSessionStore: ObservableObject {
     private var loopbackOperationGeneration: UInt64 = 0
     private var toastDismissTask: Task<Void, Never>?
     private var toastCooldown = MumboToastCooldown(cooldownSeconds: 4.0)
+    private var previousTTSChannelID: String?
+    private var previousRemoteLiveParticipantIDs: Set<String> = []
+    private var previousRemoteParticipantNames: [String: String] = [:]
 
     public var currentServerKey: String? {
         guard let activeBookmark else { return nil }
@@ -466,6 +474,7 @@ public final class MumboSessionStore: ObservableObject {
     public init(
         voiceTransport: VoiceTransport? = nil,
         audioSessionCoordinator: MumboAudioSessionCoordinator = MumboAudioSessionCoordinator(),
+        ttsAnnouncer: TTSAnnouncer? = nil,
         userDefaults: UserDefaults = .standard,
         credentialStore: (any MumboSecureCredentialStore)? = nil,
         preferences: MumboPreferencesStore? = nil,
@@ -480,13 +489,16 @@ public final class MumboSessionStore: ObservableObject {
             jitterFraction: 0.2
         ),
         eventStreamFactory: (@Sendable (MumboAPIClient, String?) -> AsyncThrowingStream<MumboServerEvent, Error>)? = nil,
-        apiClientFactory: @escaping @Sendable (URL) -> MumboAPIClient = { MumboAPIClient(baseURL: $0) }
+        apiClientFactory: @escaping @Sendable (URL) -> MumboAPIClient = { MumboAPIClient(baseURL: $0) },
+        avatarCache: MumboAvatarCache = MumboAvatarCache()
     ) {
         self.voiceTransport = voiceTransport ?? MockVoiceTransport()
         self.audioSessionCoordinator = audioSessionCoordinator
+        let resolvedPreferences = preferences ?? MumboPreferencesStore(userDefaults: userDefaults)
         self.userDefaults = userDefaults
         self.credentialStore = credentialStore ?? MumboKeychainCredentialStore()
-        self.preferences = preferences ?? MumboPreferencesStore(userDefaults: userDefaults)
+        self.preferences = resolvedPreferences
+        self.ttsAnnouncer = ttsAnnouncer ?? TTSAnnouncer(configuration: resolvedPreferences.ttsConfiguration)
         self.bookmarksStorageKey = bookmarksStorageKey
         self.recentServersStorageKey = recentServersStorageKey
         self.presencePollInterval = presencePollInterval
@@ -495,6 +507,7 @@ public final class MumboSessionStore: ObservableObject {
             client.streamEvents(lastEventID: lastID)
         }
         self.apiClientFactory = apiClientFactory
+        self.avatarCache = avatarCache
         self.bookmarks = Self.loadBookmarks(from: userDefaults, key: bookmarksStorageKey)
         self.recentServers = Self.loadRecentServers(from: userDefaults, key: recentServersStorageKey)
 
@@ -536,9 +549,25 @@ public final class MumboSessionStore: ObservableObject {
             guard let self else { return }
             self.loopbackTelemetry = telemetry
         }
+        if ttsAnnouncer == nil {
+            self.ttsAnnouncer.setSessionStateProvider { [weak self] in
+                guard let self else { return .idle }
+                return self.currentTTSSessionState()
+            }
+        }
         observePreferences()
         syncPreferencesToTransport()
         syncFromTransport()
+    }
+
+    private func currentTTSSessionState() -> TTSAudioSessionState {
+        let mode = audioSessionCoordinator.currentMode
+        return TTSAudioSessionState(
+            categoryMode: mode,
+            isPlayAndRecordActive: mode != .idleAmbient,
+            isLocalDeafened: isDeafened || isServerDeafened,
+            isLocalMuted: isMuted || isServerMuted
+        )
     }
 
     deinit {
@@ -644,10 +673,24 @@ public final class MumboSessionStore: ObservableObject {
                 self.transmitMode = mode
             }
             .store(in: &preferencesCancellables)
+
+        preferences.$ttsEnabled
+            .combineLatest(preferences.$ttsEnabledEvents, preferences.$ttsAutoDetectLanguage)
+            .sink { [weak self] enabled, events, autoDetect in
+                self?.ttsAnnouncer.updateConfiguration(
+                    TTSConfiguration(
+                        isEnabled: enabled,
+                        enabledEvents: events,
+                        autoDetectLanguage: autoDetect
+                    )
+                )
+            }
+            .store(in: &preferencesCancellables)
     }
 
     private func syncPreferencesToTransport() {
         syncDuckingConfigToTransport()
+        ttsAnnouncer.updateConfiguration(preferences.ttsConfiguration)
         voiceTransport.setVADConfiguration(preferences.vadConfiguration)
         voiceTransport.setInputMicGain(preferences.inputMicGain)
         voiceTransport.setInputChannelMapping(preferences.inputChannelMapping)
@@ -1384,8 +1427,10 @@ public final class MumboSessionStore: ObservableObject {
 
             if autoJoinRoot,
                let rootChannel = fetchedChannels.first(where: { $0.id == info.rootChannelID }) ?? fetchedChannels.first {
+                ttsAnnouncer.announce(.serverConnected, text: "Connected to \(info.name)")
                 await joinChannel(rootChannel, isUserInitiated: false)
             } else {
+                ttsAnnouncer.announce(.serverConnected, text: "Connected to \(info.name)")
                 showToast("Connected to \(info.name)", type: .success)
             }
         } catch {
@@ -1457,6 +1502,7 @@ public final class MumboSessionStore: ObservableObject {
         mediaPlaneState = .disconnected
         channelFilterText = ""
         clearServerScopedState()
+        ttsAnnouncer.announce(.serverDisconnected, text: "Disconnected from server")
         showToast("Disconnected from server", type: .info)
     }
 
@@ -1476,6 +1522,10 @@ public final class MumboSessionStore: ObservableObject {
         focusedDirectPeerID = nil
         attachmentsByID = [:]
         attachmentCache.clearAll()
+        userProfilesByID = [:]
+        avatarVersionsByID = [:]
+        avatarCache.clearAll()
+        sessionScopeGeneration &+= 1
         hasLoadedInitialPresence = false
         activeJoinToken = nil
         textStreamEventsByChannel = [:]
@@ -1689,6 +1739,7 @@ public final class MumboSessionStore: ObservableObject {
             }
             syncFromTransport()
             await refreshChannelsAndPresence()
+            ttsAnnouncer.announce(.channelJoined, text: "Joined \(channel.name)")
             showToast("Joined \(channel.name)", type: .success)
             return true
         } catch let MumboAPIError.httpError(statusCode, code, message) where statusCode == 409 && MumboE2EEPolicyError.allConflictCodes.contains(code) {
@@ -1746,6 +1797,7 @@ public final class MumboSessionStore: ObservableObject {
         activeChannelID = nil
         syncFromTransport()
         await refreshChannelsAndPresence()
+        ttsAnnouncer.announce(.channelLeft, text: "Left voice channel")
         showToast("Left voice channel", type: .info)
     }
 
@@ -2141,6 +2193,12 @@ public final class MumboSessionStore: ObservableObject {
             previousMuted: previousMuted,
             previousDeafened: previousDeafened
         )
+        if isMuted != previousMuted {
+            ttsAnnouncer.announce(
+                isMuted ? .selfMuted : .selfUnmuted,
+                text: isMuted ? "Microphone muted" : "Microphone unmuted"
+            )
+        }
     }
 
     public func toggleDeafen() async {
@@ -2162,6 +2220,12 @@ public final class MumboSessionStore: ObservableObject {
             previousMuted: previousMuted,
             previousDeafened: previousDeafened
         )
+        if isDeafened != previousDeafened {
+            ttsAnnouncer.announce(
+                isDeafened ? .selfDeafened : .selfUndeafened,
+                text: isDeafened ? "Audio deafened" : "Audio undeafened"
+            )
+        }
     }
 
     public func setPushToTalkTransmitting(_ transmitting: Bool) async {
@@ -2704,6 +2768,262 @@ public final class MumboSessionStore: ObservableObject {
         attachmentCache.cleanupTemporaryPreviews()
     }
 
+    // MARK: - User Profiles, Avatars & Moderator Bio Reset (#327 / #350)
+
+    /// Fetches a user profile from `GET /api/v1/users/{id}/profile`.
+    /// Validates `(serverKey, identity, activeJoinToken)` remain unchanged on return so
+    /// switching servers or identities mid-flight never poisons cached state.
+    public func fetchUserProfile(
+        userID: String,
+        forceRefresh: Bool = false
+    ) async throws -> MumboUserProfile {
+        let validatedID = try MumboProfileValidation.validateUserID(userID)
+        if !forceRefresh, let existing = userProfilesByID[validatedID] {
+            return existing
+        }
+        guard let apiClient, let token = activeJoinToken else {
+            throw MumboAPIError.httpError(
+                statusCode: 401,
+                code: "unauthorized",
+                message: "join a channel to load user profiles"
+            )
+        }
+        let serverKey = currentServerKey ?? ""
+        let identity = activeBookmark?.identity ?? ""
+        let profile = try await apiClient.fetchUserProfile(userID: validatedID, bearerToken: token)
+
+        guard currentServerKey ?? "" == serverKey,
+              activeBookmark?.identity ?? "" == identity,
+              activeJoinToken == token else {
+            return profile
+        }
+        userProfilesByID[validatedID] = profile
+        if !profile.hasAvatar {
+            avatarCache.invalidate(targetUserID: validatedID, serverKey: serverKey, identity: identity)
+            avatarVersionsByID.removeValue(forKey: validatedID)
+        } else if let eTag = MumboAvatarCache.formatStrongETag(profile.avatarETag) {
+            avatarVersionsByID[validatedID] = eTag
+        }
+        return profile
+    }
+
+    /// Updates the signed-in user's own profile (`display_name` and/or `bio`).
+    public func updateSelfProfile(
+        displayName: String? = nil,
+        bio: String? = nil
+    ) async throws -> MumboUserProfile {
+        guard let apiClient, let token = activeJoinToken, let selfID = activeBookmark?.identity, !selfID.isEmpty else {
+            throw MumboAPIError.httpError(
+                statusCode: 401,
+                code: "unauthorized",
+                message: "join a channel to update your profile"
+            )
+        }
+        let cleanedDisplayName = try displayName.map(MumboProfileValidation.validateDisplayName)
+        let cleanedBio = try bio.map(MumboProfileValidation.validateBio)
+        guard cleanedDisplayName != nil || cleanedBio != nil else {
+            throw MumboProfileValidationError.emptyUpdate
+        }
+        let serverKey = currentServerKey ?? ""
+        let updated = try await apiClient.updateUserProfile(
+            userID: selfID,
+            request: MumboUpdateUserProfileRequest(displayName: cleanedDisplayName, bio: cleanedBio),
+            bearerToken: token
+        )
+        guard currentServerKey ?? "" == serverKey,
+              activeBookmark?.identity ?? "" == selfID,
+              activeJoinToken == token else {
+            return updated
+        }
+        userProfilesByID[selfID] = updated
+        showToast("Profile updated", type: .success)
+        return updated
+    }
+
+    /// Uploads the signed-in user's own avatar and updates the scoped ETag cache.
+    public func uploadSelfAvatar(
+        data: Data,
+        contentType: String
+    ) async throws -> MumboAvatarUploadResponse {
+        guard let apiClient, let token = activeJoinToken, let selfID = activeBookmark?.identity, !selfID.isEmpty else {
+            throw MumboAPIError.httpError(
+                statusCode: 401,
+                code: "unauthorized",
+                message: "join a channel to upload an avatar"
+            )
+        }
+        let safeMIME = try MumboProfileValidation.validateAvatarUpload(data: data, contentType: contentType)
+        let serverKey = currentServerKey ?? ""
+        let response = try await apiClient.uploadUserAvatar(
+            userID: selfID,
+            data: data,
+            contentType: safeMIME,
+            bearerToken: token
+        )
+        guard currentServerKey ?? "" == serverKey,
+              activeBookmark?.identity ?? "" == selfID,
+              activeJoinToken == token else {
+            return response
+        }
+        let formattedETag = MumboAvatarCache.formatStrongETag(response.eTag)
+        avatarCache.set(
+            targetUserID: selfID,
+            data: data,
+            mimeType: response.contentType,
+            eTag: formattedETag,
+            serverKey: serverKey,
+            identity: selfID
+        )
+        if let formattedETag {
+            avatarVersionsByID[selfID] = formattedETag
+        }
+        let existing = userProfilesByID[selfID]
+        userProfilesByID[selfID] = MumboUserProfile(
+            userID: selfID,
+            displayName: existing?.displayName ?? activeBookmark?.displayName,
+            bio: existing?.bio ?? "",
+            hasAvatar: true,
+            avatarETag: MumboAvatarCache.normalizeETag(response.eTag),
+            avatarMIMEType: response.contentType,
+            avatarSizeBytes: response.sizeBytes,
+            updatedAt: response.updatedAt
+        )
+        showToast("Avatar updated", type: .success)
+        return response
+    }
+
+    /// Deletes the signed-in user's own avatar and clears its scoped cache entry.
+    public func deleteSelfAvatar() async throws {
+        guard let apiClient, let token = activeJoinToken, let selfID = activeBookmark?.identity, !selfID.isEmpty else {
+            throw MumboAPIError.httpError(
+                statusCode: 401,
+                code: "unauthorized",
+                message: "join a channel to delete your avatar"
+            )
+        }
+        let serverKey = currentServerKey ?? ""
+        try await apiClient.deleteUserAvatar(userID: selfID, bearerToken: token)
+        guard currentServerKey ?? "" == serverKey,
+              activeBookmark?.identity ?? "" == selfID,
+              activeJoinToken == token else {
+            return
+        }
+        avatarCache.invalidate(targetUserID: selfID, serverKey: serverKey, identity: selfID)
+        avatarVersionsByID.removeValue(forKey: selfID)
+        if let existing = userProfilesByID[selfID] {
+            userProfilesByID[selfID] = MumboUserProfile(
+                userID: selfID,
+                displayName: existing.displayName,
+                bio: existing.bio,
+                hasAvatar: false,
+                avatarETag: nil,
+                avatarMIMEType: nil,
+                avatarSizeBytes: nil,
+                updatedAt: existing.updatedAt
+            )
+        }
+        showToast("Avatar removed", type: .info)
+    }
+
+    /// Loads a user's avatar bytes using the `(serverKey, identity, targetUserID)`-scoped
+    /// memory + disk ETag cache. Returns `nil` if the user has no avatar (HTTP 404).
+    public func loadUserAvatarData(
+        userID: String,
+        knownETag: String? = nil
+    ) async throws -> Data? {
+        let validatedID = try MumboProfileValidation.validateUserID(userID)
+        guard let apiClient, let token = activeJoinToken else {
+            throw MumboAPIError.httpError(
+                statusCode: 401,
+                code: "unauthorized",
+                message: "join a channel to load avatars"
+            )
+        }
+        let serverKey = currentServerKey ?? ""
+        let identity = activeBookmark?.identity ?? ""
+        let cached = avatarCache.get(targetUserID: validatedID, serverKey: serverKey, identity: identity)
+        if let cached,
+           let knownETag,
+           MumboAvatarCache.etagsMatch(cached.eTag, knownETag) {
+            return cached.data
+        }
+        do {
+            let result = try await apiClient.downloadUserAvatar(
+                userID: validatedID,
+                bearerToken: token,
+                ifNoneMatch: cached?.eTag
+            )
+            switch result {
+            case .notModified:
+                guard currentServerKey ?? "" == serverKey,
+                      activeBookmark?.identity ?? "" == identity,
+                      activeJoinToken == token else {
+                    return nil
+                }
+                if let cached { return cached.data }
+                throw MumboAPIError.invalidResponse
+            case let .data(data, mimeType, eTag):
+                guard currentServerKey ?? "" == serverKey,
+                      activeBookmark?.identity ?? "" == identity,
+                      activeJoinToken == token else {
+                    return nil
+                }
+                let formattedETag = MumboAvatarCache.formatStrongETag(eTag)
+                avatarCache.set(
+                    targetUserID: validatedID,
+                    data: data,
+                    mimeType: mimeType,
+                    eTag: formattedETag,
+                    serverKey: serverKey,
+                    identity: identity
+                )
+                if let formattedETag {
+                    avatarVersionsByID[validatedID] = formattedETag
+                }
+                return data
+            }
+        } catch let MumboAPIError.httpError(statusCode, _, _) where statusCode == 404 {
+            if currentServerKey ?? "" == serverKey,
+               activeBookmark?.identity ?? "" == identity,
+               activeJoinToken == token {
+                avatarCache.invalidate(targetUserID: validatedID, serverKey: serverKey, identity: identity)
+                avatarVersionsByID.removeValue(forKey: validatedID)
+            }
+            return nil
+        }
+    }
+
+    /// Moderator/admin reset of a target user's bio. Requires an explicit in-memory
+    /// moderator/admin bearer token and never modifies the caller's own profile unless
+    /// `userID` explicitly matches the caller.
+    public func resetUserBioAsModerator(
+        userID: String,
+        reason: String? = nil,
+        adminBearerToken: String
+    ) async throws -> MumboAdminResetUserBioResponse {
+        let validatedID = try MumboProfileValidation.validateUserID(userID)
+        guard let apiClient else {
+            throw MumboAPIError.httpError(
+                statusCode: 401,
+                code: "unauthorized",
+                message: "connect to a server before moderating user profiles"
+            )
+        }
+        let serverKey = currentServerKey ?? ""
+        let identity = activeBookmark?.identity ?? ""
+        let response = try await apiClient.adminResetUserBio(
+            userID: validatedID,
+            reason: reason,
+            adminBearerToken: adminBearerToken
+        )
+        if currentServerKey ?? "" == serverKey,
+           activeBookmark?.identity ?? "" == identity {
+            userProfilesByID[validatedID] = response.profile
+        }
+        showToast("Reset bio for \(validatedID)", type: .info)
+        return response
+    }
+
     // MARK: - E2EE Controls (Redacted State, Zero Secret Retention)
 
     @discardableResult
@@ -3193,7 +3513,6 @@ public final class MumboSessionStore: ObservableObject {
             seenClientMsgKeysByChannel[targetChannelID, default: []].insert(clientKey)
             return
         }
-
         if seenMessageIDsByChannel[targetChannelID]?.contains(idKey) == true
             || seenClientMsgKeysByChannel[targetChannelID]?.contains(clientKey) == true {
             return
@@ -3228,6 +3547,11 @@ public final class MumboSessionStore: ObservableObject {
                 isIgnored: isIgnored
             )
             syncUnreadCounts()
+            if !isFromSelf && message.senderID != "local" && !isIgnored {
+                let sender = message.senderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let announcementText = sender.isEmpty ? message.body : "\(sender): \(message.body)"
+                ttsAnnouncer.announce(.chatMessageReceived, text: announcementText)
+            }
         }
     }
 
@@ -3286,6 +3610,11 @@ public final class MumboSessionStore: ObservableObject {
                 isIgnored: isIgnored
             )
             syncUnreadCounts()
+            if !isFromSelf && message.senderID != "local" && !isIgnored {
+                let sender = message.senderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let announcementText = sender.isEmpty ? message.body : "\(sender): \(message.body)"
+                ttsAnnouncer.announce(.chatMessageReceived, text: announcementText)
+            }
         }
     }
 
@@ -3572,6 +3901,48 @@ public final class MumboSessionStore: ObservableObject {
                 isRecording = false
             }
         }
+        announceParticipantPresenceDelta()
+    }
+
+    private func announceParticipantPresenceDelta() {
+        guard case .connected = connectionState, let activeChannelID else {
+            previousTTSChannelID = nil
+            previousRemoteLiveParticipantIDs = []
+            previousRemoteParticipantNames = [:]
+            return
+        }
+
+        let localIdentity = activeBookmark?.identity
+        let remoteParticipants = liveParticipants.filter { !$0.isSelf && $0.id != localIdentity }
+        let currentIDs = Set(remoteParticipants.map(\.id))
+        var currentNames: [String: String] = [:]
+        currentNames.reserveCapacity(remoteParticipants.count)
+        for participant in remoteParticipants {
+            let trimmed = participant.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            currentNames[participant.id] = trimmed.isEmpty ? participant.id : trimmed
+        }
+
+        if previousTTSChannelID != activeChannelID {
+            previousTTSChannelID = activeChannelID
+            previousRemoteLiveParticipantIDs = currentIDs
+            previousRemoteParticipantNames = currentNames
+            return
+        }
+
+        let joinedIDs = currentIDs.subtracting(previousRemoteLiveParticipantIDs).sorted()
+        let leftIDs = previousRemoteLiveParticipantIDs.subtracting(currentIDs).sorted()
+
+        for id in joinedIDs {
+            let name = currentNames[id] ?? id
+            ttsAnnouncer.announce(.userJoinedChannel, text: "\(name) joined")
+        }
+        for id in leftIDs {
+            let name = previousRemoteParticipantNames[id] ?? id
+            ttsAnnouncer.announce(.userLeftChannel, text: "\(name) left")
+        }
+
+        previousRemoteLiveParticipantIDs = currentIDs
+        previousRemoteParticipantNames = currentNames
     }
 
     // MARK: - Secure Credentials, Identity Cache & Logout Revocation

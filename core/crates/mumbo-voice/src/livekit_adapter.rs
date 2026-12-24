@@ -47,7 +47,7 @@ use livekit::options::AudioEncoding;
 use livekit::prelude::{
     AudioProcessingOptions, LocalAudioTrack, LocalTrack, LocalTrackPublication, Participant,
     PerformRpcData, PlatformAudio, RemoteAudioTrack, RemoteTrack, Room, RoomEvent, RoomOptions,
-    RpcError, RpcInvocationData, TrackKind, TrackPublishOptions, TrackSource,
+    RpcError, RpcInvocationData, RtcAudioSource, TrackKind, TrackPublishOptions, TrackSource,
 };
 use livekit::rtc_engine::SessionStats;
 use livekit::webrtc::audio_stream::native::{NativeAudioStream, NativeAudioStreamOptions};
@@ -905,8 +905,6 @@ pub struct LiveKitVoiceAdapter {
     local_audio_track: Arc<Mutex<Option<LocalAudioTrack>>>,
     local_meter: Arc<AtomicAudioMeter>,
     local_meter_suppressed: Arc<AtomicBool>,
-    local_meter_cancel_tx: Option<watch::Sender<bool>>,
-    local_meter_task: Option<JoinHandle<()>>,
     e2ee_key_provider: Option<KeyProvider>,
     loopback: LoopbackRuntime,
 }
@@ -1011,8 +1009,6 @@ impl LiveKitVoiceAdapter {
             local_audio_track: Arc::new(Mutex::new(None)),
             local_meter: Arc::new(AtomicAudioMeter::new()),
             local_meter_suppressed: Arc::new(AtomicBool::new(true)),
-            local_meter_cancel_tx: None,
-            local_meter_task: None,
             e2ee_key_provider: None,
             loopback: LoopbackRuntime::new(),
         }
@@ -1098,15 +1094,9 @@ impl LiveKitVoiceAdapter {
         }
     }
 
-    fn stop_local_audio_meter(&mut self) {
+    fn stop_local_audio_meter(&self) {
         self.local_meter_suppressed.store(true, Ordering::Release);
         self.local_meter.reset();
-        if let Some(tx) = self.local_meter_cancel_tx.take() {
-            let _ = tx.send(true);
-        }
-        if let Some(task) = self.local_meter_task.take() {
-            task.abort();
-        }
     }
 
     /// Returns a strictly redacted snapshot of the active loopback state.
@@ -1207,30 +1197,34 @@ impl LiveKitVoiceAdapter {
         self.loopback.uplink_paused = true;
         self.loopback.active.store(true, Ordering::Release);
 
-        // If a local microphone track is already available, attach a real-time
-        // NativeAudioStream pump feeding `push_local_loopback_pcm` -> SPSC ring ->
-        // `pop_local_loopback_pcm` (scaled by `gain_bits`, gated by `deafened`).
+        // Only attach a NativeAudioStream sink when the local track is backed by
+        // `RtcAudioSource::Native`. `RtcAudioSource::Device` tracks use WebRTC's
+        // LocalAudioSource, whose `AddSink` receives no Platform ADM capture PCM
+        // and risks a null AudioTrack handle dereference in `webrtc-sys` if track
+        // creation failed.
         if let Some(track) = self.local_audio_track.lock().ok().and_then(|g| g.clone()) {
-            let (cancel_tx, cancel_rx) = watch::channel(false);
-            let stream = NativeAudioStream::with_options(
-                track.rtc_track(),
-                REMOTE_AUDIO_SAMPLE_RATE_HZ,
-                REMOTE_AUDIO_CHANNELS,
-                NativeAudioStreamOptions {
-                    queue_size_frames: Some(REMOTE_AUDIO_QUEUE_FRAMES),
-                },
-            );
-            let task = tokio::spawn(run_local_loopback_monitor_task(
-                stream,
-                cancel_rx,
-                Arc::clone(&self.loopback.active),
-                Arc::clone(&self.loopback.deafened),
-                Arc::clone(&self.loopback.gain_bits),
-                Arc::clone(&self.loopback.meter),
-                self.loopback.meter_origin,
-            ));
-            self.loopback.cancel_tx = Some(cancel_tx);
-            self.loopback.tasks = vec![task];
+            if matches!(track.rtc_source(), RtcAudioSource::Native(_)) {
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                let stream = NativeAudioStream::with_options(
+                    track.rtc_track(),
+                    REMOTE_AUDIO_SAMPLE_RATE_HZ,
+                    REMOTE_AUDIO_CHANNELS,
+                    NativeAudioStreamOptions {
+                        queue_size_frames: Some(REMOTE_AUDIO_QUEUE_FRAMES),
+                    },
+                );
+                let task = tokio::spawn(run_local_loopback_monitor_task(
+                    stream,
+                    cancel_rx,
+                    Arc::clone(&self.loopback.active),
+                    Arc::clone(&self.loopback.deafened),
+                    Arc::clone(&self.loopback.gain_bits),
+                    Arc::clone(&self.loopback.meter),
+                    self.loopback.meter_origin,
+                ));
+                self.loopback.cancel_tx = Some(cancel_tx);
+                self.loopback.tasks = vec![task];
+            }
         }
         Ok(())
     }
@@ -2209,11 +2203,16 @@ impl LiveKitVoiceAdapter {
             preferred_input.as_deref(),
             preferred_output.as_deref(),
         )?;
-        let _ = audio.configure_audio_processing(AudioProcessingOptions {
+        let audio_for_apm = audio.clone();
+        let apm_opts = AudioProcessingOptions {
             echo_cancellation: options.echo_cancellation,
             noise_suppression: options.noise_suppression,
             auto_gain_control: options.auto_gain_control,
             prefer_hardware_processing: false,
+        };
+        let _ = run_on_mta_audio_thread("configure_audio_processing", move || {
+            let _ = audio_for_apm.configure_audio_processing(apm_opts);
+            Ok(())
         });
 
         let track = LocalAudioTrack::create_audio_track("microphone", audio.rtc_source());
@@ -2226,33 +2225,14 @@ impl LiveKitVoiceAdapter {
             .await
             .map_err(|e| VoiceError::Transport(format!("publish_track failed: {e}")))?;
         if let Ok(mut slot) = self.local_audio_track.lock() {
-            *slot = Some(track_for_stats.clone());
+            *slot = Some(track_for_stats);
         }
-        if self.local_meter_task.is_none() {
-            let meter_origin = self
-                .shared
-                .lock()
-                .map(|s| s.meter_origin)
-                .unwrap_or_else(|_| Instant::now());
-            let (cancel_tx, cancel_rx) = watch::channel(false);
-            let stream = NativeAudioStream::with_options(
-                track_for_stats.rtc_track(),
-                REMOTE_AUDIO_SAMPLE_RATE_HZ,
-                REMOTE_AUDIO_CHANNELS,
-                NativeAudioStreamOptions {
-                    queue_size_frames: Some(REMOTE_AUDIO_QUEUE_FRAMES),
-                },
-            );
-            let task = tokio::spawn(run_local_audio_meter_task(
-                stream,
-                cancel_rx,
-                Arc::clone(&self.local_meter_suppressed),
-                Arc::clone(&self.local_meter),
-                meter_origin,
-            ));
-            self.local_meter_cancel_tx = Some(cancel_tx);
-            self.local_meter_task = Some(task);
-        }
+        // Do NOT attach `NativeAudioStream` to an `RtcAudioSource::Device` local
+        // audio track: in `webrtc-sys` v0.4.2, `create_device_audio_track` uses
+        // WebRTC's `LocalAudioSource`, whose `AddSink` never receives Platform ADM
+        // capture PCM frames (and risks a null `AudioTrack` AV if creation failed).
+        // `local_meter` remains active for future direct-capture PCM feeding and
+        // falls back cleanly to `ActiveSpeakersChanged` when no PCM is observed.
         self.local_audio_pub = Some(pub_track);
         Ok(())
     }
@@ -2971,40 +2951,6 @@ fn subscribe_livekit_audio_track(
             ))
         },
     );
-}
-
-async fn run_local_audio_meter_task(
-    mut stream: NativeAudioStream,
-    mut cancel_rx: watch::Receiver<bool>,
-    suppressed: Arc<AtomicBool>,
-    meter: Arc<AtomicAudioMeter>,
-    meter_origin: Instant,
-) {
-    loop {
-        if *cancel_rx.borrow() {
-            break;
-        }
-        tokio::select! {
-            biased;
-            changed = cancel_rx.changed() => {
-                if changed.is_err() || *cancel_rx.borrow() {
-                    break;
-                }
-            }
-            maybe_frame = poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)) => {
-                let Some(frame) = maybe_frame else {
-                    break;
-                };
-                if suppressed.load(Ordering::Acquire) {
-                    meter.reset();
-                    continue;
-                }
-                meter.observe_pcm_i16(&frame.data, meter_now_ms(meter_origin));
-            }
-        }
-    }
-    meter.reset();
-    stream.close();
 }
 
 async fn run_remote_audio_stream_task(

@@ -512,8 +512,26 @@ def run_client_battery(
         assert_true(ok_rpc["structuredContent"]["accepted"] is True, f"{label}: expected mumbo.rpc.ping accepted")
 
         assert_true(not cli.call_tool("get_media_qos").get("isError"), f"{label}: get_media_qos failed")
+        audio_health = cli.call_tool("get_audio_health")
+        assert_true(not audio_health.get("isError"), f"{label}: get_audio_health failed")
+        ah_sc = audio_health["structuredContent"]
+        assert_true(ah_sc["watchdog"]["stall_threshold_ms"] == 5000, f"{label}: unexpected stall_threshold_ms")
+        assert_true(len(ah_sc["latency"]["input"]["buckets"]) == 32, f"{label}: expected 32 input latency buckets")
+        assert_true(len(ah_sc["latency"]["output"]["buckets"]) == 32, f"{label}: expected 32 output latency buckets")
+        check_no_secrets(f"{label}:get_audio_health", json.dumps(audio_health), [minted_token, "127.0.0.1"])
+
+        diag_logs = cli.call_tool("query_diagnostics_logs", {"level": "info", "category": "audio", "limit": 9999})
+        assert_true(not diag_logs.get("isError"), f"{label}: query_diagnostics_logs failed")
+        dl_sc = diag_logs["structuredContent"]
+        assert_true(dl_sc["filters"]["limit"] == 256, f"{label}: expected limit clamped to 256")
+        assert_true(dl_sc["count"] >= 1, f"{label}: expected >= 1 audio diagnostics log entry")
+        check_no_secrets(f"{label}:query_diagnostics_logs", json.dumps(diag_logs), [minted_token, "127.0.0.1", "password", "secret"])
+
+        bad_diag = cli.call_tool("query_diagnostics_logs", {"level": "invalid"})
+        assert_true(bad_diag.get("isError") is True, f"{label}: expected invalid level error")
+
         assert_true(not cli.call_tool("client_get_state").get("isError"), f"{label}: client_get_state failed")
-        checks += 14
+        checks += 17
 
         for uri in sorted(expected_res):
             rr = cli.rpc("resources/read", {"uri": uri})
