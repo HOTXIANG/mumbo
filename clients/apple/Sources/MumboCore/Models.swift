@@ -1467,6 +1467,20 @@ public final class MumboAttachmentCache: @unchecked Sendable {
         totalBytes += data.count
     }
 
+    public func remove(
+        id: String,
+        variant: MumboAttachmentVariant,
+        serverKey: String = "",
+        identity: String = ""
+    ) {
+        let key = Self.cacheKey(id: id, variant: variant, serverKey: serverKey, identity: identity)
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = entries.removeValue(forKey: key) {
+            totalBytes -= existing.data.count
+        }
+    }
+
     public func cachedByteCount() -> Int {
         lock.lock()
         defer { lock.unlock() }
@@ -4525,5 +4539,509 @@ public struct MumboLoopbackStatus: Equatable, Sendable, CustomStringConvertible,
             ],
             displayStyle: .struct
         )
+    }
+}
+
+// MARK: - User Profiles & Avatar ETag Cache (#327 / #350)
+
+public enum MumboProfileLimits {
+    public static let maxUserIDLength = 128
+    public static let maxDisplayNameLength = 128
+    public static let maxBioBytes = 2048
+    public static let defaultMaxAvatarBytes = 2 * 1024 * 1024
+    public static let maxAvatarDimension = 512
+    public static let supportedAvatarMIMETypes: Set<String> = [
+        "image/png",
+        "image/jpeg",
+        "image/webp"
+    ]
+}
+
+public struct MumboUserProfile: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { userID }
+    public let userID: String
+    public let displayName: String?
+    public let bio: String
+    public let hasAvatar: Bool
+    public let avatarETag: String?
+    public let avatarMIMEType: String?
+    public let avatarSizeBytes: Int64?
+    public let updatedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case userID = "user_id"
+        case displayName = "display_name"
+        case bio
+        case hasAvatar = "has_avatar"
+        case avatarETag = "avatar_etag"
+        case avatarMIMEType = "avatar_mime_type"
+        case avatarSizeBytes = "avatar_size_bytes"
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        userID: String,
+        displayName: String? = nil,
+        bio: String = "",
+        hasAvatar: Bool = false,
+        avatarETag: String? = nil,
+        avatarMIMEType: String? = nil,
+        avatarSizeBytes: Int64? = nil,
+        updatedAt: String? = nil
+    ) {
+        self.userID = userID
+        self.displayName = displayName
+        self.bio = bio
+        self.hasAvatar = hasAvatar
+        self.avatarETag = avatarETag
+        self.avatarMIMEType = avatarMIMEType
+        self.avatarSizeBytes = avatarSizeBytes
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct MumboUpdateUserProfileRequest: Codable, Equatable, Sendable {
+    public let displayName: String?
+    public let bio: String?
+
+    enum CodingKeys: String, CodingKey {
+        case displayName = "display_name"
+        case bio
+    }
+
+    public init(displayName: String? = nil, bio: String? = nil) {
+        self.displayName = displayName
+        self.bio = bio
+    }
+}
+
+public struct MumboAvatarUploadResponse: Codable, Equatable, Sendable {
+    public let userID: String
+    public let contentType: String
+    public let eTag: String
+    public let sizeBytes: Int64
+    public let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case userID = "user_id"
+        case contentType = "content_type"
+        case eTag = "etag"
+        case sizeBytes = "size_bytes"
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        userID: String,
+        contentType: String,
+        eTag: String,
+        sizeBytes: Int64,
+        updatedAt: String
+    ) {
+        self.userID = userID
+        self.contentType = contentType
+        self.eTag = eTag
+        self.sizeBytes = sizeBytes
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct MumboAdminResetUserBioRequest: Codable, Equatable, Sendable {
+    public let reason: String?
+
+    public init(reason: String? = nil) {
+        self.reason = reason
+    }
+}
+
+public struct MumboAdminResetUserBioResponse: Codable, Equatable, Sendable {
+    public let userID: String
+    public let hadBio: Bool
+    public let profile: MumboUserProfile
+
+    enum CodingKeys: String, CodingKey {
+        case userID = "user_id"
+        case hadBio = "had_bio"
+        case profile
+    }
+
+    public init(userID: String, hadBio: Bool, profile: MumboUserProfile) {
+        self.userID = userID
+        self.hadBio = hadBio
+        self.profile = profile
+    }
+}
+
+public enum MumboAvatarDownloadResult: Equatable, Sendable {
+    case data(Data, mimeType: String, eTag: String?)
+    case notModified
+}
+
+public enum MumboProfileValidationError: Error, Equatable, LocalizedError, Sendable {
+    case invalidUserID(String)
+    case displayNameTooLong(maxCharacters: Int)
+    case bioTooLarge(maxBytes: Int, actualBytes: Int)
+    case disallowedRawHTML(field: String)
+    case disallowedURIScheme(field: String)
+    case emptyUpdate
+    case invalidAvatarData
+    case avatarTooLarge(maxBytes: Int, actualBytes: Int)
+    case unsupportedAvatarMIMEType(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .invalidUserID(reason):
+            return "Invalid user ID: \(reason)"
+        case let .displayNameTooLong(maxCharacters):
+            return "Display name must be \(maxCharacters) characters or fewer."
+        case let .bioTooLarge(maxBytes, actualBytes):
+            return "Bio exceeds the \(maxBytes)-byte limit (\(actualBytes) bytes)."
+        case let .disallowedRawHTML(field):
+            return "Raw HTML tags are not permitted in \(field)."
+        case let .disallowedURIScheme(field):
+            return "Unsafe URI scheme is not permitted in \(field)."
+        case .emptyUpdate:
+            return "No profile changes to save."
+        case .invalidAvatarData:
+            return "Avatar image data must not be empty."
+        case let .avatarTooLarge(maxBytes, actualBytes):
+            let maxMB = String(format: "%.1f", Double(maxBytes) / 1_048_576.0)
+            let actualMB = String(format: "%.1f", Double(actualBytes) / 1_048_576.0)
+            return "Avatar exceeds \(maxMB) MB (\(actualMB) MB)."
+        case let .unsupportedAvatarMIMEType(mimeType):
+            return "Unsupported avatar image type: \(mimeType). Use PNG, JPEG, or WebP."
+        }
+    }
+}
+
+public enum MumboProfileValidation {
+    private static let rawHTMLTagRegex = try? NSRegularExpression(
+        pattern: #"(?i)</?[a-z][a-z0-9-]*(?:[\s/][^>]*)?/?>|<!--|<!doctype\b"#,
+        options: []
+    )
+    private static let dangerousSchemeRegex = try? NSRegularExpression(
+        pattern: #"(?i)\b(?:javascript|vbscript)\s*:|\bdata\s*:\s*text/html\b"#,
+        options: []
+    )
+
+    public static func validateUserID(_ raw: String) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw MumboProfileValidationError.invalidUserID("user id is required")
+        }
+        guard trimmed.count <= MumboProfileLimits.maxUserIDLength else {
+            throw MumboProfileValidationError.invalidUserID("exceeds \(MumboProfileLimits.maxUserIDLength) characters")
+        }
+        guard trimmed != "." && trimmed != ".." else {
+            throw MumboProfileValidationError.invalidUserID("disallowed path segment")
+        }
+        for scalar in trimmed.unicodeScalars {
+            if CharacterSet.controlCharacters.contains(scalar) || scalar == "/" || scalar == "\\" {
+                throw MumboProfileValidationError.invalidUserID("contains disallowed characters")
+            }
+        }
+        return trimmed
+    }
+
+    public static func validateDisplayName(_ raw: String) throws -> String {
+        let cleaned = raw
+            .unicodeScalars
+            .filter { !CharacterSet.controlCharacters.contains($0) }
+            .map(String.init)
+            .joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleaned.count <= MumboProfileLimits.maxDisplayNameLength else {
+            throw MumboProfileValidationError.displayNameTooLong(maxCharacters: MumboProfileLimits.maxDisplayNameLength)
+        }
+        if containsRawHTML(cleaned) {
+            throw MumboProfileValidationError.disallowedRawHTML(field: "display name")
+        }
+        if containsDangerousScheme(cleaned) {
+            throw MumboProfileValidationError.disallowedURIScheme(field: "display name")
+        }
+        return cleaned
+    }
+
+    public static func validateBio(_ raw: String) throws -> String {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let byteCount = normalized.utf8.count
+        guard byteCount <= MumboProfileLimits.maxBioBytes else {
+            throw MumboProfileValidationError.bioTooLarge(
+                maxBytes: MumboProfileLimits.maxBioBytes,
+                actualBytes: byteCount
+            )
+        }
+        if containsRawHTML(normalized) {
+            throw MumboProfileValidationError.disallowedRawHTML(field: "bio")
+        }
+        if containsDangerousScheme(normalized) {
+            throw MumboProfileValidationError.disallowedURIScheme(field: "bio")
+        }
+        return normalized
+    }
+
+    public static func validateAvatarUpload(
+        data: Data,
+        contentType: String,
+        maxBytes: Int = MumboProfileLimits.defaultMaxAvatarBytes
+    ) throws -> String {
+        guard !data.isEmpty else {
+            throw MumboProfileValidationError.invalidAvatarData
+        }
+        guard data.count <= maxBytes else {
+            throw MumboProfileValidationError.avatarTooLarge(maxBytes: maxBytes, actualBytes: data.count)
+        }
+        let cleanedMIME = contentType
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .split(separator: ";", maxSplits: 1)
+            .first
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+        guard MumboProfileLimits.supportedAvatarMIMETypes.contains(cleanedMIME) else {
+            throw MumboProfileValidationError.unsupportedAvatarMIMEType(cleanedMIME.isEmpty ? "empty" : cleanedMIME)
+        }
+        return cleanedMIME
+    }
+
+    public static func containsRawHTML(_ text: String) -> Bool {
+        guard let regex = rawHTMLTagRegex else { return false }
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        return regex.firstMatch(in: text, options: [], range: range) != nil
+    }
+
+    public static func containsDangerousScheme(_ text: String) -> Bool {
+        guard let regex = dangerousSchemeRegex else { return false }
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        return regex.firstMatch(in: text, options: [], range: range) != nil
+    }
+}
+
+/// Memory + optional disk ETag cache for user avatars, reusing `MumboAttachmentCache`
+/// for bounded in-memory LRU eviction and isolating every entry by a length-prefixed
+/// SHA-256 key over `(serverKey, identity, targetUserID)`.
+/// Never stores bearer JWTs, raw server URLs, or raw usernames in cache filenames.
+public final class MumboAvatarCache: @unchecked Sendable {
+    private struct DiskMetadata: Codable {
+        let mimeType: String
+        let eTag: String?
+        let cachedAtEpochMs: Int64
+    }
+
+    private let memoryCache: MumboAttachmentCache
+    private let diskDirectory: URL?
+    private let maxDiskBytes: Int
+    private let diskLock = NSLock()
+
+    public init(
+        maxMemoryBytes: Int = 16 * 1024 * 1024,
+        maxDiskBytes: Int = 24 * 1024 * 1024,
+        diskDirectory: URL? = MumboAvatarCache.defaultDiskDirectory()
+    ) {
+        self.memoryCache = MumboAttachmentCache(maxTotalBytes: maxMemoryBytes)
+        self.maxDiskBytes = max(1024 * 1024, maxDiskBytes)
+        self.diskDirectory = diskDirectory
+    }
+
+    public static func defaultDiskDirectory() -> URL? {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("cn.hotxiang.mumbo/avatar-cache", isDirectory: true)
+    }
+
+    /// Length-prefixed SHA-256 digest preventing delimiter-collision attacks across
+    /// `(serverKey, identity, targetUserID)`.
+    public static func scopedDigest(
+        serverKey: String,
+        identity: String,
+        targetUserID: String
+    ) -> String {
+        let payload = "\(serverKey.utf8.count):\(serverKey)|\(identity.utf8.count):\(identity)|\(targetUserID.utf8.count):\(targetUserID)"
+        let digest = SHA256.hash(data: Data(payload.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func normalizeETag(_ raw: String?) -> String? {
+        guard var trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.hasPrefix("W/") || trimmed.hasPrefix("w/") {
+            trimmed = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        trimmed = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    public static func formatStrongETag(_ raw: String?) -> String? {
+        guard let normalized = normalizeETag(raw) else { return nil }
+        return "\"\(normalized)\""
+    }
+
+    public static func etagsMatch(_ lhs: String?, _ rhs: String?) -> Bool {
+        guard let a = normalizeETag(lhs), let b = normalizeETag(rhs) else { return false }
+        return a == b
+    }
+
+    public func get(
+        targetUserID: String,
+        serverKey: String = "",
+        identity: String = ""
+    ) -> (data: Data, mimeType: String, eTag: String?)? {
+        let digest = Self.scopedDigest(serverKey: serverKey, identity: identity, targetUserID: targetUserID)
+        let memID = "avatar:\(digest)"
+        if let hit = memoryCache.get(id: memID, variant: .original, serverKey: "", identity: "") {
+            return hit
+        }
+        guard let diskDirectory else { return nil }
+        let imgURL = diskDirectory.appendingPathComponent("\(digest).img")
+        let metaURL = diskDirectory.appendingPathComponent("\(digest).json")
+        diskLock.lock()
+        let loaded: (Data, DiskMetadata)? = {
+            guard let data = try? Data(contentsOf: imgURL),
+                  let metaData = try? Data(contentsOf: metaURL),
+                  let meta = try? JSONDecoder().decode(DiskMetadata.self, from: metaData) else {
+                return nil
+            }
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: imgURL.path)
+            return (data, meta)
+        }()
+        diskLock.unlock()
+
+        guard let (data, meta) = loaded else { return nil }
+        memoryCache.set(
+            id: memID,
+            variant: .original,
+            data: data,
+            mimeType: meta.mimeType,
+            eTag: meta.eTag,
+            serverKey: "",
+            identity: ""
+        )
+        return (data, meta.mimeType, meta.eTag)
+    }
+
+    public func set(
+        targetUserID: String,
+        data: Data,
+        mimeType: String,
+        eTag: String? = nil,
+        serverKey: String = "",
+        identity: String = ""
+    ) {
+        let digest = Self.scopedDigest(serverKey: serverKey, identity: identity, targetUserID: targetUserID)
+        let memID = "avatar:\(digest)"
+        let formattedETag = Self.formatStrongETag(eTag)
+        memoryCache.set(
+            id: memID,
+            variant: .original,
+            data: data,
+            mimeType: mimeType,
+            eTag: formattedETag,
+            serverKey: "",
+            identity: ""
+        )
+
+        guard let diskDirectory, data.count <= maxDiskBytes else { return }
+        let imgURL = diskDirectory.appendingPathComponent("\(digest).img")
+        let metaURL = diskDirectory.appendingPathComponent("\(digest).json")
+        let meta = DiskMetadata(
+            mimeType: mimeType,
+            eTag: formattedETag,
+            cachedAtEpochMs: Int64((Date().timeIntervalSince1970 * 1000).rounded())
+        )
+        guard let metaData = try? JSONEncoder().encode(meta) else { return }
+
+        diskLock.lock()
+        defer { diskLock.unlock() }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
+        try? data.write(to: imgURL, options: .atomic)
+        try? metaData.write(to: metaURL, options: .atomic)
+        pruneDiskIfNeeded(fm: fm, directory: diskDirectory)
+    }
+
+    public func invalidate(
+        targetUserID: String,
+        serverKey: String = "",
+        identity: String = ""
+    ) {
+        let digest = Self.scopedDigest(serverKey: serverKey, identity: identity, targetUserID: targetUserID)
+        let memID = "avatar:\(digest)"
+        memoryCache.remove(id: memID, variant: .original, serverKey: "", identity: "")
+        guard let diskDirectory else { return }
+        let imgURL = diskDirectory.appendingPathComponent("\(digest).img")
+        let metaURL = diskDirectory.appendingPathComponent("\(digest).json")
+        diskLock.lock()
+        defer { diskLock.unlock() }
+        try? FileManager.default.removeItem(at: imgURL)
+        try? FileManager.default.removeItem(at: metaURL)
+    }
+
+    public func clearMemoryOnly() {
+        memoryCache.clearAll()
+    }
+
+    public func clearAll() {
+        memoryCache.clearAll()
+        guard let diskDirectory else { return }
+        diskLock.lock()
+        defer { diskLock.unlock() }
+        let fm = FileManager.default
+        if let contents = try? fm.contentsOfDirectory(at: diskDirectory, includingPropertiesForKeys: nil) {
+            for url in contents {
+                try? fm.removeItem(at: url)
+            }
+        }
+    }
+
+    public func cachedMemoryByteCount() -> Int {
+        memoryCache.cachedByteCount()
+    }
+
+    public func cachedDiskByteCount() -> Int {
+        guard let diskDirectory else { return 0 }
+        diskLock.lock()
+        defer { diskLock.unlock() }
+        let fm = FileManager.default
+        guard let contents = try? fm.contentsOfDirectory(
+            at: diskDirectory,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        return contents
+            .filter { $0.pathExtension == "img" }
+            .reduce(0) { sum, url in
+                sum + ((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            }
+    }
+
+    private func pruneDiskIfNeeded(fm: FileManager, directory: URL) {
+        guard let contents = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        var imageEntries: [(url: URL, size: Int, mtime: Date)] = []
+        var totalSize = 0
+        for url in contents where url.pathExtension == "img" {
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = values?.fileSize ?? 0
+            let mtime = values?.contentModificationDate ?? .distantPast
+            imageEntries.append((url, size, mtime))
+            totalSize += size
+        }
+        guard totalSize > maxDiskBytes else { return }
+        imageEntries.sort { $0.mtime < $1.mtime }
+        for entry in imageEntries {
+            if totalSize <= maxDiskBytes { break }
+            try? fm.removeItem(at: entry.url)
+            let metaURL = entry.url.deletingPathExtension().appendingPathExtension("json")
+            try? fm.removeItem(at: metaURL)
+            totalSize -= entry.size
+        }
     }
 }

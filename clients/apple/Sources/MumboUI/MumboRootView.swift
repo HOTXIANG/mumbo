@@ -458,7 +458,22 @@ public struct MumboWorkspaceView: View {
                     },
                     isPriorityDuckingEnabled: preferences.prioritySpeakerDuckingEnabled,
                     serverLatencyMs: store.serverLatencyMs,
-                    serverLatencyTier: store.activeServerLatencyTier
+                    serverLatencyTier: store.activeServerLatencyTier,
+                    userProfilesByID: store.userProfilesByID,
+                    avatarVersionsByID: store.avatarVersionsByID,
+                    onLoadUserProfile: { userID in
+                        try await store.fetchUserProfile(userID: userID)
+                    },
+                    onLoadUserAvatar: { userID, knownETag in
+                        try await store.loadUserAvatarData(userID: userID, knownETag: knownETag)
+                    },
+                    onResetUserBio: { userID, reason, adminToken in
+                        try await store.resetUserBioAsModerator(
+                            userID: userID,
+                            reason: reason,
+                            adminBearerToken: adminToken
+                        )
+                    }
                 )
                 Divider()
                 sidebarFooter

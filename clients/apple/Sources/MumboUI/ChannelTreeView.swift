@@ -32,9 +32,15 @@ public struct ChannelTreeView: View {
     public let isPriorityDuckingEnabled: Bool
     public let serverLatencyMs: Int?
     public let serverLatencyTier: MumboLatencyTier
+    public let userProfilesByID: [String: MumboUserProfile]
+    public let avatarVersionsByID: [String: String]
+    public let onLoadUserProfile: ((String) async throws -> MumboUserProfile)?
+    public let onLoadUserAvatar: ((String, String?) async throws -> Data?)?
+    public let onResetUserBio: ((String, String?, String) async throws -> MumboAdminResetUserBioResponse)?
 
     @State private var collapsedChannelIDs: Set<String> = []
     @State private var popoverParticipantID: String?
+    @State private var profilePopoverParticipantID: String?
 
     public init(
         nodes: [MumboChannelNode],
@@ -65,7 +71,12 @@ public struct ChannelTreeView: View {
         isParticipantIgnored: ((String) -> Bool)? = nil,
         isPriorityDuckingEnabled: Bool = true,
         serverLatencyMs: Int? = nil,
-        serverLatencyTier: MumboLatencyTier = .unreachable
+        serverLatencyTier: MumboLatencyTier = .unreachable,
+        userProfilesByID: [String: MumboUserProfile] = [:],
+        avatarVersionsByID: [String: String] = [:],
+        onLoadUserProfile: ((String) async throws -> MumboUserProfile)? = nil,
+        onLoadUserAvatar: ((String, String?) async throws -> Data?)? = nil,
+        onResetUserBio: ((String, String?, String) async throws -> MumboAdminResetUserBioResponse)? = nil
     ) {
         self.nodes = nodes
         self.pinnedChannels = pinnedChannels
@@ -96,6 +107,11 @@ public struct ChannelTreeView: View {
         self.isPriorityDuckingEnabled = isPriorityDuckingEnabled
         self.serverLatencyMs = serverLatencyMs
         self.serverLatencyTier = serverLatencyTier
+        self.userProfilesByID = userProfilesByID
+        self.avatarVersionsByID = avatarVersionsByID
+        self.onLoadUserProfile = onLoadUserProfile
+        self.onLoadUserAvatar = onLoadUserAvatar
+        self.onResetUserBio = onResetUserBio
     }
 
     public var body: some View {
@@ -146,6 +162,7 @@ public struct ChannelTreeView: View {
                             participants: participants,
                             deletable: deletable,
                             popoverParticipantID: $popoverParticipantID,
+                            profilePopoverParticipantID: $profilePopoverParticipantID,
                             onToggleCollapse: {},
                             onSelect: { onSelectChannel(channel) },
                             onJoin: { (onJoinChannel ?? onSelectChannel)(channel) },
@@ -164,7 +181,12 @@ public struct ChannelTreeView: View {
                             onSendDirectMessage: onSendDirectMessage,
                             onToggleIgnoreParticipant: onToggleIgnoreParticipant,
                             isParticipantIgnored: isParticipantIgnored,
-                            isPriorityDuckingEnabled: isPriorityDuckingEnabled
+                            isPriorityDuckingEnabled: isPriorityDuckingEnabled,
+                            userProfilesByID: userProfilesByID,
+                            avatarVersionsByID: avatarVersionsByID,
+                            onLoadUserProfile: onLoadUserProfile,
+                            onLoadUserAvatar: onLoadUserAvatar,
+                            onResetUserBio: onResetUserBio
                         )
                     }
 
@@ -195,6 +217,7 @@ public struct ChannelTreeView: View {
                         participants: participants,
                         deletable: deletable,
                         popoverParticipantID: $popoverParticipantID,
+                        profilePopoverParticipantID: $profilePopoverParticipantID,
                         onToggleCollapse: {
                             withAnimation(.easeInOut(duration: 0.16)) {
                                 toggleCollapse(entry.node.id)
@@ -235,7 +258,12 @@ public struct ChannelTreeView: View {
                         onSendDirectMessage: onSendDirectMessage,
                         onToggleIgnoreParticipant: onToggleIgnoreParticipant,
                         isParticipantIgnored: isParticipantIgnored,
-                        isPriorityDuckingEnabled: isPriorityDuckingEnabled
+                        isPriorityDuckingEnabled: isPriorityDuckingEnabled,
+                        userProfilesByID: userProfilesByID,
+                        avatarVersionsByID: avatarVersionsByID,
+                        onLoadUserProfile: onLoadUserProfile,
+                        onLoadUserAvatar: onLoadUserAvatar,
+                        onResetUserBio: onResetUserBio
                     )
                 }
             }
@@ -289,6 +317,7 @@ private struct ChannelRowView: View {
     let participants: [MumboParticipant]
     let deletable: Bool
     @Binding var popoverParticipantID: String?
+    @Binding var profilePopoverParticipantID: String?
     let onToggleCollapse: () -> Void
     let onSelect: () -> Void
     let onJoin: () -> Void
@@ -308,6 +337,11 @@ private struct ChannelRowView: View {
     let onToggleIgnoreParticipant: ((MumboParticipant) -> Void)?
     let isParticipantIgnored: ((String) -> Bool)?
     let isPriorityDuckingEnabled: Bool
+    let userProfilesByID: [String: MumboUserProfile]
+    let avatarVersionsByID: [String: String]
+    let onLoadUserProfile: ((String) async throws -> MumboUserProfile)?
+    let onLoadUserAvatar: ((String, String?) async throws -> Data?)?
+    let onResetUserBio: ((String, String?, String) async throws -> MumboAdminResetUserBioResponse)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -505,6 +539,21 @@ private struct ChannelRowView: View {
                             }
                         }
                     ),
+                    isShowingProfilePopover: Binding(
+                        get: { profilePopoverParticipantID == participant.id },
+                        set: { showing in
+                            if showing {
+                                profilePopoverParticipantID = participant.id
+                            } else if profilePopoverParticipantID == participant.id {
+                                profilePopoverParticipantID = nil
+                            }
+                        }
+                    ),
+                    userProfile: userProfilesByID[participant.id],
+                    avatarVersionKey: avatarVersionsByID[participant.id],
+                    onLoadUserProfile: onLoadUserProfile,
+                    onLoadUserAvatar: onLoadUserAvatar,
+                    onResetUserBio: onResetUserBio,
                     onSetVolume: onSetParticipantVolume.map { handler in
                         { volume in handler(participant.id, volume) }
                     },
@@ -535,6 +584,12 @@ private struct UserRowView: View {
     let participant: MumboParticipant
     let depth: Int
     @Binding var isShowingAudioPopover: Bool
+    @Binding var isShowingProfilePopover: Bool
+    let userProfile: MumboUserProfile?
+    let avatarVersionKey: String?
+    let onLoadUserProfile: ((String) async throws -> MumboUserProfile)?
+    let onLoadUserAvatar: ((String, String?) async throws -> Data?)?
+    let onResetUserBio: ((String, String?, String) async throws -> MumboAdminResetUserBioResponse)?
     let onSetVolume: ((Double) -> Void)?
     let onSetLocalMuted: ((Bool) -> Void)?
     let onResetAudio: (() -> Void)?
@@ -552,12 +607,20 @@ private struct UserRowView: View {
         !participant.isSelf && (onSetVolume != nil || onSetLocalMuted != nil || onOpenAudioMixer != nil)
     }
 
+    private var hasProfileInspector: Bool {
+        onLoadUserProfile != nil || onLoadUserAvatar != nil
+    }
+
     var body: some View {
         HStack(spacing: 6) {
             Spacer().frame(width: indentWidth)
 
             TalkingAvatarView(
-                isTalking: participant.effectiveIsTalking
+                userID: participant.id,
+                displayName: participant.displayName,
+                isTalking: participant.effectiveIsTalking,
+                avatarVersionKey: avatarVersionKey,
+                loadAvatar: onLoadUserAvatar
             )
 
             Text(participant.displayName)
@@ -610,7 +673,29 @@ private struct UserRowView: View {
         .onTapGesture {
             if hasAudioControls {
                 isShowingAudioPopover = true
+            } else if hasProfileInspector {
+                isShowingProfilePopover = true
             }
+        }
+        .popover(isPresented: $isShowingProfilePopover) {
+            UserProfileInspectorPopover(
+                participant: participant,
+                initialProfile: userProfile,
+                avatarVersionKey: avatarVersionKey,
+                onLoadProfile: onLoadUserProfile,
+                onLoadAvatar: onLoadUserAvatar,
+                onSendDirectMessage: onSendDirectMessage.map { handler in
+                    {
+                        isShowingProfilePopover = false
+                        handler()
+                    }
+                },
+                onOpenAudioSettings: hasAudioControls ? {
+                    isShowingProfilePopover = false
+                    isShowingAudioPopover = true
+                } : nil,
+                onResetUserBio: onResetUserBio
+            )
         }
         .popover(isPresented: $isShowingAudioPopover) {
             UserAudioSettingsPopover(
@@ -631,10 +716,21 @@ private struct UserRowView: View {
                         isShowingAudioPopover = false
                         handler()
                     }
-                }
+                },
+                onOpenProfile: hasProfileInspector ? {
+                    isShowingAudioPopover = false
+                    isShowingProfilePopover = true
+                } : nil
             )
         }
         .contextMenu {
+            if hasProfileInspector {
+                Button {
+                    isShowingProfilePopover = true
+                } label: {
+                    Label("Profile…", systemImage: "person.crop.circle")
+                }
+            }
             if !participant.isSelf, let onSendDirectMessage {
                 Button {
                     onSendDirectMessage()
@@ -727,21 +823,37 @@ private struct UserRowView: View {
 }
 
 private struct TalkingAvatarView: View {
+    let userID: String
+    let displayName: String
     let isTalking: Bool
+    let avatarVersionKey: String?
+    let loadAvatar: ((String, String?) async throws -> Data?)?
 
     var body: some View {
-        ZStack {
-            Circle()
-                .fill(isTalking ? Color.green.opacity(0.22) : .clear)
-            Circle()
-                .strokeBorder(isTalking ? Color.green : .clear, lineWidth: 1.75)
-            Image(systemName: "person.fill")
-                .font(.system(size: MumboChannelMetrics.iconSize))
-                .foregroundStyle(isTalking ? Color.green : .gray)
+        if let loadAvatar {
+            MumboAvatarView(
+                userID: userID,
+                displayName: displayName,
+                size: MumboChannelMetrics.contentHeight,
+                versionKey: avatarVersionKey,
+                isTalking: isTalking,
+                loadAvatar: loadAvatar
+            )
+            .animation(.easeOut(duration: 0.10), value: isTalking)
+        } else {
+            ZStack {
+                Circle()
+                    .fill(isTalking ? Color.green.opacity(0.22) : .clear)
+                Circle()
+                    .strokeBorder(isTalking ? Color.green : .clear, lineWidth: 1.75)
+                Image(systemName: "person.fill")
+                    .font(.system(size: MumboChannelMetrics.iconSize))
+                    .foregroundStyle(isTalking ? Color.green : .gray)
+            }
+            .shadow(color: isTalking ? Color.green.opacity(0.72) : .clear, radius: isTalking ? 5 : 0)
+            .frame(width: MumboChannelMetrics.contentHeight, height: MumboChannelMetrics.contentHeight, alignment: .center)
+            .animation(.easeOut(duration: 0.10), value: isTalking)
         }
-        .shadow(color: isTalking ? Color.green.opacity(0.72) : .clear, radius: isTalking ? 5 : 0)
-        .frame(width: MumboChannelMetrics.contentHeight, height: MumboChannelMetrics.contentHeight, alignment: .center)
-        .animation(.easeOut(duration: 0.10), value: isTalking)
     }
 }
 
@@ -752,6 +864,7 @@ private struct UserAudioSettingsPopover: View {
     let onSetLocalMuted: (Bool) -> Void
     let onResetAudio: () -> Void
     let onOpenAudioMixer: (() -> Void)?
+    let onOpenProfile: (() -> Void)?
 
     @State private var volume: Double
     @State private var isLocalMuted: Bool
@@ -762,7 +875,8 @@ private struct UserAudioSettingsPopover: View {
         onSetVolume: @escaping (Double) -> Void,
         onSetLocalMuted: @escaping (Bool) -> Void,
         onResetAudio: @escaping () -> Void = {},
-        onOpenAudioMixer: (() -> Void)? = nil
+        onOpenAudioMixer: (() -> Void)? = nil,
+        onOpenProfile: (() -> Void)? = nil
     ) {
         self.participant = participant
         self.isPriorityDuckingEnabled = isPriorityDuckingEnabled
@@ -770,6 +884,7 @@ private struct UserAudioSettingsPopover: View {
         self.onSetLocalMuted = onSetLocalMuted
         self.onResetAudio = onResetAudio
         self.onOpenAudioMixer = onOpenAudioMixer
+        self.onOpenProfile = onOpenProfile
         _volume = State(initialValue: ParticipantAudioPreference.clampVolume(participant.localVolume))
         _isLocalMuted = State(initialValue: participant.isLocalMuted)
     }
@@ -861,6 +976,13 @@ private struct UserAudioSettingsPopover: View {
             }
 
             HStack {
+                if let onOpenProfile {
+                    Button(action: onOpenProfile) {
+                        Label("Profile…", systemImage: "person.crop.circle")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
                 Spacer()
                 Button("Reset 100%") {
                     volume = ParticipantAudioPreference.defaultVolume
