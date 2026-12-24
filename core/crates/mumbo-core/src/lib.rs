@@ -159,7 +159,7 @@ pub struct FlatChannelEntry {
     pub depth: usize,
 }
 
-/// Builds a deterministic hierarchical channel tree sorted by `(position, name)`.
+/// Builds a deterministic hierarchical channel tree sorted by `(position, name, id)`.
 /// Channels whose `parent_id` is `None` or missing from `channels` become top-level roots.
 pub fn build_channel_tree(channels: &[Channel]) -> Vec<ChannelNode> {
     let known_ids: HashSet<&str> = channels.iter().map(|c| c.id.as_str()).collect();
@@ -173,9 +173,10 @@ pub fn build_channel_tree(channels: &[Channel]) -> Vec<ChannelNode> {
         grouped.entry(parent_key).or_default().push(channel);
     }
 
-    fn build_children(
+    fn build_children<'a>(
         parent_id: Option<&str>,
-        grouped: &HashMap<Option<&str>, Vec<&Channel>>,
+        grouped: &HashMap<Option<&'a str>, Vec<&'a Channel>>,
+        visiting: &mut HashSet<&'a str>,
     ) -> Vec<ChannelNode> {
         let Some(items) = grouped.get(&parent_id) else {
             return Vec::new();
@@ -187,18 +188,78 @@ pub fn build_channel_tree(channels: &[Channel]) -> Vec<ChannelNode> {
                 .cmp(&b.position)
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
                 .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
         });
 
-        sorted
-            .into_iter()
-            .map(|ch| ChannelNode {
+        let mut nodes = Vec::with_capacity(sorted.len());
+        for ch in sorted {
+            if !visiting.insert(ch.id.as_str()) {
+                continue;
+            }
+            let children = build_children(Some(ch.id.as_str()), grouped, visiting);
+            visiting.remove(ch.id.as_str());
+            nodes.push(ChannelNode {
                 channel: ch.clone(),
-                children: build_children(Some(ch.id.as_str()), grouped),
-            })
-            .collect()
+                children,
+            });
+        }
+        nodes
     }
 
-    build_children(None, &grouped)
+    let mut visiting = HashSet::new();
+    build_children(None, &grouped, &mut visiting)
+}
+
+/// Filters a channel tree case-insensitively by channel name, description, or
+/// participant terms keyed by channel id.
+/// Ancestor channels are preserved whenever any descendant channel or participant matches.
+/// Returns a cloned copy of `nodes` unchanged when `query` is empty or whitespace-only.
+pub fn filter_channel_tree(
+    nodes: &[ChannelNode],
+    query: &str,
+    participant_terms_by_channel: &HashMap<String, Vec<String>>,
+) -> Vec<ChannelNode> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return nodes.to_vec();
+    }
+    let needle = trimmed.to_lowercase();
+
+    fn filter_node(
+        node: &ChannelNode,
+        needle: &str,
+        participant_terms_by_channel: &HashMap<String, Vec<String>>,
+    ) -> Option<ChannelNode> {
+        let filtered_children: Vec<ChannelNode> = node
+            .children
+            .iter()
+            .filter_map(|child| filter_node(child, needle, participant_terms_by_channel))
+            .collect();
+
+        let channel_matches = node.channel.name.to_lowercase().contains(needle)
+            || node.channel.description.to_lowercase().contains(needle);
+        let participant_matches = participant_terms_by_channel
+            .get(&node.channel.id)
+            .is_some_and(|terms| {
+                terms
+                    .iter()
+                    .any(|term| term.to_lowercase().contains(needle))
+            });
+
+        if channel_matches || participant_matches || !filtered_children.is_empty() {
+            Some(ChannelNode {
+                channel: node.channel.clone(),
+                children: filtered_children,
+            })
+        } else {
+            None
+        }
+    }
+
+    nodes
+        .iter()
+        .filter_map(|node| filter_node(node, &needle, participant_terms_by_channel))
+        .collect()
 }
 
 /// Flattens a channel tree in pre-order traversal with depth information.
@@ -293,6 +354,70 @@ pub mod ffi {
         let tree = build_channel_tree(&payload.channels);
         let flat = flatten_channel_tree(&tree);
         into_raw_json(&flat)
+    }
+
+    /// Parses a JSON [`ChannelsResponse`] string, builds the hierarchical tree,
+    /// filters it case-insensitively by channel name, description, or participant
+    /// terms (preserving matching ancestor paths), and returns a heap-allocated
+    /// JSON array of [`ChannelNode`] objects.
+    ///
+    /// Null or empty `query_utf8` returns the full tree. Null or empty
+    /// `participant_terms_json` treats the participant map as empty; otherwise it
+    /// must be a JSON object mapping channel IDs to string arrays.
+    ///
+    /// Returns null on null/invalid `channels_response_json`, invalid UTF-8 in
+    /// any argument, or malformed JSON. Free non-null results with
+    /// [`mumbo_core_free_string`].
+    ///
+    /// # Safety
+    ///
+    /// Each non-null pointer argument must be a valid pointer to a NUL-terminated
+    /// C string for the duration of the call.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_filter_channel_tree_json(
+        channels_response_json: *const c_char,
+        query_utf8: *const c_char,
+        participant_terms_json: *const c_char,
+    ) -> *mut c_char {
+        if channels_response_json.is_null() {
+            return std::ptr::null_mut();
+        }
+        let Ok(raw_channels) = CStr::from_ptr(channels_response_json).to_str() else {
+            return std::ptr::null_mut();
+        };
+        let Ok(payload) = serde_json::from_str::<ChannelsResponse>(raw_channels) else {
+            return std::ptr::null_mut();
+        };
+
+        let query = if query_utf8.is_null() {
+            ""
+        } else {
+            let Ok(raw_query) = CStr::from_ptr(query_utf8).to_str() else {
+                return std::ptr::null_mut();
+            };
+            raw_query
+        };
+
+        let participant_terms: HashMap<String, Vec<String>> = if participant_terms_json.is_null() {
+            HashMap::new()
+        } else {
+            let Ok(raw_terms) = CStr::from_ptr(participant_terms_json).to_str() else {
+                return std::ptr::null_mut();
+            };
+            if raw_terms.trim().is_empty() {
+                HashMap::new()
+            } else {
+                let Ok(parsed) = serde_json::from_str::<HashMap<String, Vec<String>>>(raw_terms)
+                else {
+                    return std::ptr::null_mut();
+                };
+                parsed
+            }
+        };
+
+        let tree = build_channel_tree(&payload.channels);
+        let filtered = filter_channel_tree(&tree, query, &participant_terms);
+        into_raw_json(&filtered)
     }
 
     /// Frees a string previously returned by a `mumbo_core_*` function.
@@ -498,6 +623,171 @@ mod tests {
                 ("orphan", 0),
             ]
         );
+    }
+
+    #[test]
+    fn build_channel_tree_breaks_ties_by_id_deterministically() {
+        let channels = vec![
+            sample_channel("root", None, "Root", 0),
+            sample_channel("z", Some("root"), "Zulu", 1),
+            sample_channel("b", Some("root"), "alpha", 1),
+            sample_channel("a", Some("root"), "Alpha", 1),
+            sample_channel("dup-2", Some("root"), "Alpha", 1),
+            sample_channel("dup-1", Some("root"), "Alpha", 1),
+            sample_channel("first", Some("root"), "Lobby", 0),
+        ];
+
+        let tree = build_channel_tree(&channels);
+        let root_children: Vec<&str> = tree[0]
+            .children
+            .iter()
+            .map(|n| n.channel.id.as_str())
+            .collect();
+        assert_eq!(
+            root_children,
+            vec!["first", "a", "dup-1", "dup-2", "b", "z"]
+        );
+    }
+
+    #[test]
+    fn build_channel_tree_guards_against_self_and_cyclic_parents() {
+        let self_cycle = vec![sample_channel("self", Some("self"), "Self", 0)];
+        assert!(build_channel_tree(&self_cycle).is_empty());
+
+        let pure_cycle = vec![
+            sample_channel("c1", Some("c2"), "One", 0),
+            sample_channel("c2", Some("c1"), "Two", 0),
+        ];
+        assert!(build_channel_tree(&pure_cycle).is_empty());
+
+        let reachable_cycle = vec![
+            sample_channel("root", None, "Root", 0),
+            sample_channel("a", Some("root"), "A", 0),
+            sample_channel("b", Some("a"), "B", 0),
+            sample_channel("a", Some("b"), "A-dup", 1),
+        ];
+        let tree = build_channel_tree(&reachable_cycle);
+        let flat = flatten_channel_tree(&tree);
+        let pairs: Vec<(&str, usize)> = flat
+            .iter()
+            .map(|e| (e.channel.id.as_str(), e.depth))
+            .collect();
+        assert_eq!(pairs, vec![("root", 0), ("a", 1), ("b", 2)]);
+    }
+
+    #[test]
+    fn filter_channel_tree_matches_channel_description_participants_and_ancestors() {
+        let mut games = sample_channel("games", Some("root"), "Games", 0);
+        games.description = "Casual evening play".to_string();
+
+        let tree = build_channel_tree(&[
+            sample_channel("root", None, "Root", 0),
+            games,
+            sample_channel("raid", Some("games"), "Raid Night", 0),
+            sample_channel("work", Some("root"), "Work", 1),
+        ]);
+        let empty_terms = HashMap::new();
+
+        assert_eq!(filter_channel_tree(&tree, "", &empty_terms), tree);
+        assert_eq!(filter_channel_tree(&tree, "   \t  ", &empty_terms), tree);
+
+        let flat_ids = |nodes: &[ChannelNode]| -> Vec<String> {
+            flatten_channel_tree(nodes)
+                .into_iter()
+                .map(|e| e.channel.id)
+                .collect()
+        };
+
+        let by_name = filter_channel_tree(&tree, "RAID", &empty_terms);
+        assert_eq!(flat_ids(&by_name), vec!["root", "games", "raid"]);
+
+        let by_desc = filter_channel_tree(&tree, "evening", &empty_terms);
+        assert_eq!(flat_ids(&by_desc), vec!["root", "games"]);
+
+        let mut terms = HashMap::new();
+        terms.insert(
+            "work".to_string(),
+            vec!["Alice Smith".to_string(), "alice".to_string()],
+        );
+        let by_participant = filter_channel_tree(&tree, "  AlIcE  ", &terms);
+        assert_eq!(flat_ids(&by_participant), vec!["root", "work"]);
+
+        assert!(filter_channel_tree(&tree, "nonexistent", &terms).is_empty());
+    }
+
+    #[test]
+    fn ffi_filter_channel_tree_roundtrip_and_error_handling() {
+        let mut games = sample_channel("games", Some("root"), "Games", 0);
+        games.description = "Casual play".to_string();
+        let payload = ChannelsResponse {
+            channels: vec![
+                sample_channel("root", None, "Root", 0),
+                games,
+                sample_channel("raid", Some("games"), "Raid Night", 0),
+                sample_channel("work", Some("root"), "Work", 1),
+            ],
+        };
+        let input = CString::new(serde_json::to_string(&payload).unwrap()).unwrap();
+        let empty = CString::new("").unwrap();
+        let bad_json = CString::new("{invalid").unwrap();
+        let bad_utf8 = CString::new(vec![0xff, 0xfe]).unwrap();
+        let query_raid = CString::new("raid").unwrap();
+        let query_alice = CString::new("alice").unwrap();
+        let terms_json = CString::new(r#"{"work":["Alice Smith","alice"]}"#).unwrap();
+
+        unsafe {
+            let call_and_parse = |channels: *const c_char,
+                                  query: *const c_char,
+                                  terms: *const c_char|
+             -> Option<Vec<ChannelNode>> {
+                let ptr = ffi::mumbo_core_filter_channel_tree_json(channels, query, terms);
+                if ptr.is_null() {
+                    return None;
+                }
+                let s = CStr::from_ptr(ptr).to_str().unwrap().to_owned();
+                ffi::mumbo_core_free_string(ptr);
+                Some(serde_json::from_str(&s).unwrap())
+            };
+
+            // Null / invalid required channels_response_json.
+            assert!(call_and_parse(std::ptr::null(), std::ptr::null(), std::ptr::null()).is_none());
+            assert!(
+                call_and_parse(bad_json.as_ptr(), std::ptr::null(), std::ptr::null()).is_none()
+            );
+            assert!(
+                call_and_parse(bad_utf8.as_ptr(), std::ptr::null(), std::ptr::null()).is_none()
+            );
+
+            // Invalid UTF-8 in optional args and malformed participant_terms_json.
+            assert!(call_and_parse(input.as_ptr(), bad_utf8.as_ptr(), std::ptr::null()).is_none());
+            assert!(call_and_parse(input.as_ptr(), std::ptr::null(), bad_utf8.as_ptr()).is_none());
+            assert!(call_and_parse(input.as_ptr(), std::ptr::null(), bad_json.as_ptr()).is_none());
+
+            let flat_ids = |nodes: &[ChannelNode]| -> Vec<String> {
+                flatten_channel_tree(nodes)
+                    .into_iter()
+                    .map(|e| e.channel.id)
+                    .collect()
+            };
+
+            // Null or empty optional args return full tree.
+            let full_null =
+                call_and_parse(input.as_ptr(), std::ptr::null(), std::ptr::null()).unwrap();
+            let full_empty =
+                call_and_parse(input.as_ptr(), empty.as_ptr(), empty.as_ptr()).unwrap();
+            assert_eq!(full_null, full_empty);
+            assert_eq!(flat_ids(&full_null), vec!["root", "games", "raid", "work"]);
+
+            // Filter by channel name with null participant terms.
+            let filtered_name =
+                call_and_parse(input.as_ptr(), query_raid.as_ptr(), std::ptr::null()).unwrap();
+            assert_eq!(flat_ids(&filtered_name), vec!["root", "games", "raid"]);
+
+            // Filter by participant terms JSON.
+            let filtered_participant =
+                call_and_parse(input.as_ptr(), query_alice.as_ptr(), terms_json.as_ptr()).unwrap();
+            assert_eq!(flat_ids(&filtered_participant), vec!["root", "work"]);
+        }
     }
 
     #[test]

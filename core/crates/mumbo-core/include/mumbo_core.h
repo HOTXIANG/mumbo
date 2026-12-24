@@ -7,8 +7,9 @@
  * Ownership rules:
  * - mumbo_core_version() returns a static NUL-terminated UTF-8 string; DO NOT free it.
  * - All other non-null char* return values (mumbo_core_build_channel_tree_json,
- *   mumbo_core_flatten_channel_tree_json, mumbo_core_mcp_handle_json) are
- *   heap-allocated by Rust and MUST be released with mumbo_core_free_string().
+ *   mumbo_core_flatten_channel_tree_json, mumbo_core_filter_channel_tree_json,
+ *   mumbo_core_mcp_handle_json) are heap-allocated by Rust and MUST be released
+ *   with mumbo_core_free_string().
  * - Opaque ClientMcpHandle* pointers returned by mumbo_core_mcp_create() MUST
  *   be released with mumbo_core_mcp_destroy().
  *
@@ -30,7 +31,7 @@ const char *mumbo_core_version(void);
 
 /**
  * Parses a JSON ChannelsResponse string, builds the deterministic hierarchical
- * channel tree sorted by (position, name), and returns a heap-allocated JSON
+ * channel tree sorted by (position, name, id), and returns a heap-allocated JSON
  * array of ChannelNode objects.
  *
  * Returns NULL on null input, invalid UTF-8, or malformed JSON.
@@ -47,6 +48,28 @@ char *mumbo_core_build_channel_tree_json(const char *channels_response_json);
  * Free non-null results with mumbo_core_free_string().
  */
 char *mumbo_core_flatten_channel_tree_json(const char *channels_response_json);
+
+/**
+ * Parses a JSON ChannelsResponse string, builds the deterministic hierarchical
+ * channel tree sorted by (position, name, id), filters it case-insensitively
+ * by channel name, description, or participant terms (preserving matching
+ * ancestor paths), and returns a heap-allocated JSON array of ChannelNode
+ * objects.
+ *
+ * Passing NULL or an empty string for query_utf8 returns the full tree.
+ * Passing NULL or an empty string for participant_terms_json treats the
+ * participant map as empty; otherwise it must be a JSON object mapping channel
+ * IDs to string arrays.
+ *
+ * Returns NULL on null/invalid channels_response_json, invalid UTF-8 in any
+ * argument, or malformed JSON.
+ * Free non-null results with mumbo_core_free_string().
+ */
+char *mumbo_core_filter_channel_tree_json(
+    const char *channels_response_json,
+    const char *query_utf8,
+    const char *participant_terms_json
+);
 
 /**
  * Frees a string previously returned by an allocating mumbo_core_* function.
