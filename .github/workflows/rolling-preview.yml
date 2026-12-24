@@ -186,7 +186,11 @@ jobs:
               codesign --force --deep --sign - "${fw}"
             done
             for bundle in "${APP}/Contents/Resources/"*.bundle; do
-              codesign --force --deep --sign - "${bundle}"
+              if [[ -f "${bundle}/Contents/Info.plist" ]]; then
+                codesign --force --deep --sign - "${bundle}"
+              else
+                echo "Skipping standalone codesign for flat resource bundle: ${bundle}"
+              fi
             done
             shopt -u nullglob
             codesign --force --deep --sign - "${APP}"
