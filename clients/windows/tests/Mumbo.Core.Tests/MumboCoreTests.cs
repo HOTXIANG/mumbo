@@ -539,6 +539,327 @@ public sealed class MumboCoreTests
             JsonSerializer.Serialize(MumboSessionStore.BuildChannelTreeManaged(cyclic)));
     }
 
+    [Fact]
+    public async Task SessionStore_VoiceActivity_StartsTransmittingOnJoinAndRespectsMuteDeafen()
+    {
+        using var http = CreateSessionHttpClient();
+        var transport = new RecordingVoiceTransport();
+        using var session = new MumboSessionStore(
+            transport,
+            new InMemoryBookmarkStore(),
+            url => new MumboApiClient(url, http));
+
+        Assert.Equal(TransmitMode.VoiceActivity, session.TransmitMode);
+
+        var bookmark = new ServerBookmark("dev", "Dev", "http://127.0.0.1:8080", "alice", "Alice");
+        await session.ConnectAsync(bookmark);
+
+        await session.JoinChannelAsync("general");
+        Assert.Equal(VoiceConnectionState.Connected, session.VoiceState);
+        Assert.True(session.IsTransmitting);
+        Assert.True(session.Participants[0].IsSpeaking);
+        Assert.Equal("Joined channel", session.LatestToast?.Title);
+        Assert.Equal(ToastSeverity.Success, session.LatestToast?.Severity);
+
+        // Muting disables transmitting; unmuting in VoiceActivity resumes transmitting.
+        await session.ToggleMuteAsync();
+        Assert.True(session.IsMuted);
+        Assert.False(session.IsTransmitting);
+        Assert.False(session.Participants[0].IsSpeaking);
+
+        await session.ToggleMuteAsync();
+        Assert.False(session.IsMuted);
+        Assert.True(session.IsTransmitting);
+
+        // Deafening implies muted and disables transmitting; ToggleMuteAsync cannot unmute while deafened.
+        await session.ToggleDeafenAsync();
+        Assert.True(session.IsDeafened);
+        Assert.True(session.IsMuted);
+        Assert.False(session.IsTransmitting);
+
+        await session.ToggleMuteAsync();
+        Assert.True(session.IsDeafened);
+        Assert.True(session.IsMuted);
+        Assert.False(session.IsTransmitting);
+
+        // Rejoining while deafened keeps transmitting off.
+        await session.LeaveChannelAsync();
+        transport.TransmitCalls.Clear();
+        await session.JoinChannelAsync("general");
+        Assert.False(session.IsTransmitting);
+        Assert.Empty(transport.TransmitCalls);
+
+        // Undeafen (remains muted) -> rejoin still keeps transmitting off.
+        await session.ToggleDeafenAsync();
+        Assert.False(session.IsDeafened);
+        Assert.True(session.IsMuted);
+        await session.LeaveChannelAsync();
+        transport.TransmitCalls.Clear();
+        await session.JoinChannelAsync("general");
+        Assert.False(session.IsTransmitting);
+        Assert.Empty(transport.TransmitCalls);
+    }
+
+    [Fact]
+    public async Task SessionStore_PushToTalk_StaysSilentOnJoinAndReleasesOnDisconnect()
+    {
+        using var http = CreateSessionHttpClient();
+        var transport = new RecordingVoiceTransport();
+        using var session = new MumboSessionStore(
+            transport,
+            new InMemoryBookmarkStore(),
+            url => new MumboApiClient(url, http));
+
+        session.TransmitMode = TransmitMode.PushToTalk;
+        var bookmark = new ServerBookmark("dev", "Dev", "http://127.0.0.1:8080", "alice", "Alice");
+        await session.ConnectAsync(bookmark);
+
+        await session.JoinChannelAsync("general");
+        Assert.Equal(VoiceConnectionState.Connected, session.VoiceState);
+        Assert.False(session.IsTransmitting);
+        Assert.False(session.Participants[0].IsSpeaking);
+        Assert.Empty(transport.TransmitCalls);
+
+        await session.SetPushToTalkActiveAsync(true);
+        Assert.True(session.IsTransmitting);
+        Assert.True(session.Participants[0].IsSpeaking);
+
+        await session.SetPushToTalkActiveAsync(false);
+        Assert.False(session.IsTransmitting);
+        Assert.False(session.Participants[0].IsSpeaking);
+
+        // Holding PTT across disconnect automatically clears transmitting; subsequent release/press are safe no-ops.
+        await session.SetPushToTalkActiveAsync(true);
+        Assert.True(session.IsTransmitting);
+        await session.LeaveChannelAsync();
+        Assert.Equal(VoiceConnectionState.Disconnected, session.VoiceState);
+        Assert.False(session.IsTransmitting);
+
+        transport.TransmitCalls.Clear();
+        await session.SetPushToTalkActiveAsync(false);
+        await session.SetPushToTalkActiveAsync(true);
+        Assert.False(session.IsTransmitting);
+        Assert.Empty(transport.TransmitCalls);
+
+        // Rejoining while transport was still marked transmitting forces transmitting back off in PushToTalk mode.
+        transport.ForceTransmittingOnConnect = true;
+        await session.JoinChannelAsync("general");
+        Assert.False(session.IsTransmitting);
+        Assert.Equal([false], transport.TransmitCalls);
+        transport.ForceTransmittingOnConnect = false;
+
+        // Muted or deafened PTT press must not activate transmission.
+        transport.TransmitCalls.Clear();
+        await session.ToggleMuteAsync();
+        await session.SetPushToTalkActiveAsync(true);
+        Assert.False(session.IsTransmitting);
+        Assert.Empty(transport.TransmitCalls);
+
+        await session.ToggleDeafenAsync();
+        await session.SetPushToTalkActiveAsync(true);
+        Assert.True(session.IsDeafened);
+        Assert.True(session.IsMuted);
+        Assert.False(session.IsTransmitting);
+        Assert.Empty(transport.TransmitCalls);
+    }
+
+    [Fact]
+    public async Task SessionStore_LiveTransmitModeSwitch_UpdatesTransmittingImmediately()
+    {
+        using var http = CreateSessionHttpClient();
+        var transport = new RecordingVoiceTransport();
+        using var session = new MumboSessionStore(
+            transport,
+            new InMemoryBookmarkStore(),
+            url => new MumboApiClient(url, http));
+
+        var bookmark = new ServerBookmark("dev", "Dev", "http://127.0.0.1:8080", "alice", "Alice");
+        await session.ConnectAsync(bookmark);
+        await session.JoinChannelAsync("general");
+        Assert.True(session.IsTransmitting);
+
+        // Property setter switches immediately while connected.
+        session.TransmitMode = TransmitMode.PushToTalk;
+        Assert.False(session.IsTransmitting);
+
+        // Redundant SetTransmitModeAsync with same mode does not cut off an active PTT press.
+        await session.SetPushToTalkActiveAsync(true);
+        Assert.True(session.IsTransmitting);
+        await session.SetTransmitModeAsync(TransmitMode.PushToTalk);
+        Assert.True(session.IsTransmitting);
+
+        await session.SetPushToTalkActiveAsync(false);
+        Assert.False(session.IsTransmitting);
+
+        // Switching back to VoiceActivity resumes transmitting when unmuted and undeafened.
+        await session.SetTransmitModeAsync(TransmitMode.VoiceActivity);
+        Assert.True(session.IsTransmitting);
+
+        // Switching modes while muted or deafened never turns transmission on.
+        await session.ToggleMuteAsync();
+        await session.SetTransmitModeAsync(TransmitMode.PushToTalk);
+        await session.SetTransmitModeAsync(TransmitMode.VoiceActivity);
+        Assert.True(session.IsMuted);
+        Assert.False(session.IsTransmitting);
+
+        await session.ToggleDeafenAsync();
+        await session.SetTransmitModeAsync(TransmitMode.PushToTalk);
+        await session.SetTransmitModeAsync(TransmitMode.VoiceActivity);
+        Assert.True(session.IsDeafened);
+        Assert.True(session.IsMuted);
+        Assert.False(session.IsTransmitting);
+    }
+
+    [Fact]
+    public async Task SessionStore_MicrophoneFailure_SurfacesErrorToastWithoutCrashing()
+    {
+        using var http = CreateSessionHttpClient();
+        var transport = new RecordingVoiceTransport
+        {
+            TransmitException = new InvalidOperationException("No microphone capture device"),
+        };
+        using var session = new MumboSessionStore(
+            transport,
+            new InMemoryBookmarkStore(),
+            url => new MumboApiClient(url, http));
+
+        var bookmark = new ServerBookmark("dev", "Dev", "http://127.0.0.1:8080", "alice", "Alice");
+        await session.ConnectAsync(bookmark);
+
+        // Join in VoiceActivity stays connected but surfaces microphone error toast instead of success toast.
+        await session.JoinChannelAsync("general");
+        Assert.Equal(VoiceConnectionState.Connected, session.VoiceState);
+        Assert.False(session.IsTransmitting);
+        Assert.NotNull(session.LatestToast);
+        Assert.Equal("Microphone error", session.LatestToast.Title);
+        Assert.Equal(ToastSeverity.Error, session.LatestToast.Severity);
+        Assert.Contains("No microphone capture device", session.LatestToast.Message);
+
+        // Switching to PushToTalk and back to VoiceActivity surfaces error without throwing.
+        session.DismissToast();
+        await session.SetTransmitModeAsync(TransmitMode.PushToTalk);
+        await session.SetTransmitModeAsync(TransmitMode.VoiceActivity);
+        Assert.False(session.IsTransmitting);
+        Assert.Equal(ToastSeverity.Error, session.LatestToast?.Severity);
+        Assert.Contains("No microphone capture device", session.LatestToast?.Message);
+
+        // PTT activation failure surfaces error without throwing.
+        session.DismissToast();
+        await session.SetTransmitModeAsync(TransmitMode.PushToTalk);
+        transport.TransmitException = new UnauthorizedAccessException("Microphone permission denied");
+        await session.SetPushToTalkActiveAsync(true);
+        Assert.False(session.IsTransmitting);
+        Assert.Equal("Microphone error", session.LatestToast?.Title);
+        Assert.Equal(ToastSeverity.Error, session.LatestToast?.Severity);
+        Assert.Contains("Microphone permission denied", session.LatestToast?.Message);
+
+        // Unmuting in VoiceActivity with mic failure surfaces error without throwing.
+        await session.SetTransmitModeAsync(TransmitMode.VoiceActivity);
+        await session.ToggleMuteAsync();
+        Assert.True(session.IsMuted);
+        session.DismissToast();
+        await session.ToggleMuteAsync();
+        Assert.False(session.IsMuted);
+        Assert.False(session.IsTransmitting);
+        Assert.Equal(ToastSeverity.Error, session.LatestToast?.Severity);
+        Assert.Contains("Microphone permission denied", session.LatestToast?.Message);
+    }
+
+    private static HttpClient CreateSessionHttpClient()
+    {
+        var channels = new List<Channel>
+        {
+            SampleChannel("root", null, "Root", 0),
+            SampleChannel("general", "root", "General", 1),
+        };
+
+        var handler = new StubHttpMessageHandler(request =>
+        {
+            return (request.Method.Method, request.RequestUri?.AbsolutePath) switch
+            {
+                ("GET", "/healthz") => JsonResponse(HttpStatusCode.OK, new HealthResponse("ok")),
+                ("GET", "/api/v1/server") => JsonResponse(
+                    HttpStatusCode.OK,
+                    new ServerInfo("Mumbo", "0.1.0", "1", "ws://127.0.0.1:7880", "root", channels.Count)),
+                ("GET", "/api/v1/channels") => JsonResponse(HttpStatusCode.OK, new ChannelsResponse(channels)),
+                ("POST", "/api/v1/channels/general/token") => JsonResponse(
+                    HttpStatusCode.OK,
+                    new JoinTokenResponse(
+                        Url: "ws://127.0.0.1:7880",
+                        Token: "fake-jwt",
+                        ChannelId: "general",
+                        RoomName: "mumbo-general",
+                        Identity: "alice",
+                        DisplayName: "Alice",
+                        ExpiresAt: "2026-12-25T00:00:00Z")),
+                _ => new HttpResponseMessage(HttpStatusCode.NotFound),
+            };
+        });
+
+        return new HttpClient(handler);
+    }
+
+    private sealed class RecordingVoiceTransport : IVoiceTransport
+    {
+        private readonly MockVoiceTransport _inner = new();
+
+        public RecordingVoiceTransport()
+        {
+            _inner.StateChanged += (sender, args) => StateChanged?.Invoke(sender, args);
+        }
+
+        public List<bool> TransmitCalls { get; } = [];
+
+        public Exception? TransmitException { get; set; }
+
+        public bool ForceTransmittingOnConnect { get; set; }
+
+        public VoiceConnectionState ConnectionState => _inner.ConnectionState;
+
+        public string? ActiveChannelId => _inner.ActiveChannelId;
+
+        public string? ActiveRoomName => _inner.ActiveRoomName;
+
+        public bool IsMuted => _inner.IsMuted;
+
+        public bool IsDeafened => _inner.IsDeafened;
+
+        public bool IsTransmitting => _inner.IsTransmitting;
+
+        public IReadOnlyList<ParticipantState> Participants => _inner.Participants;
+
+        public event EventHandler? StateChanged;
+
+        public async Task ConnectAsync(JoinTokenResponse token, CancellationToken cancellationToken = default)
+        {
+            await _inner.ConnectAsync(token, cancellationToken);
+            if (ForceTransmittingOnConnect)
+            {
+                await _inner.SetTransmittingAsync(true, cancellationToken);
+            }
+        }
+
+        public Task DisconnectAsync(CancellationToken cancellationToken = default) =>
+            _inner.DisconnectAsync(cancellationToken);
+
+        public Task SetMutedAsync(bool muted, CancellationToken cancellationToken = default) =>
+            _inner.SetMutedAsync(muted, cancellationToken);
+
+        public Task SetDeafenedAsync(bool deafened, CancellationToken cancellationToken = default) =>
+            _inner.SetDeafenedAsync(deafened, cancellationToken);
+
+        public Task SetTransmittingAsync(bool transmitting, CancellationToken cancellationToken = default)
+        {
+            TransmitCalls.Add(transmitting);
+            if (transmitting && TransmitException is not null)
+            {
+                return Task.FromException(TransmitException);
+            }
+
+            return _inner.SetTransmittingAsync(transmitting, cancellationToken);
+        }
+    }
+
     private static HttpResponseMessage JsonResponse<T>(HttpStatusCode statusCode, T payload) =>
         new(statusCode)
         {

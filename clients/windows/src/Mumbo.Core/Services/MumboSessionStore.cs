@@ -139,7 +139,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     public TransmitMode TransmitMode
     {
         get => _transmitMode;
-        set => SetProperty(ref _transmitMode, value);
+        set
+        {
+            if (SetProperty(ref _transmitMode, value))
+            {
+                _ = SyncTransmitModeSafeAsync(value);
+            }
+        }
     }
 
     public ToastMessage? LatestToast
@@ -326,7 +332,25 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 .ConfigureAwait(false);
             await _transport.ConnectAsync(token, cancellationToken).ConfigureAwait(false);
             SelectedChannelId = channelId;
-            PushToast("Joined channel", $"Joined {token.RoomName}.", ToastSeverity.Success);
+            if (_transmitMode == TransmitMode.VoiceActivity && !_transport.IsMuted && !_transport.IsDeafened)
+            {
+                if (await TrySetTransmittingAsync(
+                        true,
+                        cancellationToken,
+                        context: $"Joined {token.RoomName}.").ConfigureAwait(false))
+                {
+                    PushToast("Joined channel", $"Joined {token.RoomName}.", ToastSeverity.Success);
+                }
+            }
+            else
+            {
+                if (_transmitMode == TransmitMode.PushToTalk && _transport.IsTransmitting)
+                {
+                    await TrySetTransmittingAsync(false, cancellationToken).ConfigureAwait(false);
+                }
+
+                PushToast("Joined channel", $"Joined {token.RoomName}.", ToastSeverity.Success);
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -342,14 +366,49 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     public Task LeaveChannelAsync(CancellationToken cancellationToken = default) =>
         _transport.DisconnectAsync(cancellationToken);
 
-    public Task ToggleMuteAsync(CancellationToken cancellationToken = default) =>
-        _transport.SetMutedAsync(!_transport.IsMuted, cancellationToken);
+    public async Task SetTransmitModeAsync(TransmitMode mode, CancellationToken cancellationToken = default)
+    {
+        if (SetProperty(ref _transmitMode, mode))
+        {
+            await SyncTransmitModeAsync(mode, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    public async Task ToggleMuteAsync(CancellationToken cancellationToken = default)
+    {
+        if (_transport.IsDeafened)
+        {
+            return;
+        }
+
+        bool targetMuted = !_transport.IsMuted;
+        await _transport.SetMutedAsync(targetMuted, cancellationToken).ConfigureAwait(false);
+        if (!targetMuted
+            && !_transport.IsDeafened
+            && _transmitMode == TransmitMode.VoiceActivity
+            && _transport.ConnectionState == VoiceConnectionState.Connected)
+        {
+            await TrySetTransmittingAsync(true, cancellationToken).ConfigureAwait(false);
+        }
+    }
 
     public Task ToggleDeafenAsync(CancellationToken cancellationToken = default) =>
         _transport.SetDeafenedAsync(!_transport.IsDeafened, cancellationToken);
 
-    public Task SetPushToTalkActiveAsync(bool active, CancellationToken cancellationToken = default) =>
-        _transport.SetTransmittingAsync(active, cancellationToken);
+    public async Task SetPushToTalkActiveAsync(bool active, CancellationToken cancellationToken = default)
+    {
+        if (_transport.ConnectionState != VoiceConnectionState.Connected)
+        {
+            return;
+        }
+
+        if (active && (_transport.IsMuted || _transport.IsDeafened))
+        {
+            return;
+        }
+
+        await TrySetTransmittingAsync(active, cancellationToken).ConfigureAwait(false);
+    }
 
     public void DismissToast() => LatestToast = null;
 
@@ -558,6 +617,52 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     private MumboApiClient RequireClient() =>
         _apiClient ?? throw new InvalidOperationException("Not connected to a Mumbo server.");
+
+    private async Task SyncTransmitModeSafeAsync(TransmitMode mode)
+    {
+        try
+        {
+            await SyncTransmitModeAsync(mode, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Ignore cancellation triggered by unawaited mode switch.
+        }
+    }
+
+    private async Task SyncTransmitModeAsync(TransmitMode mode, CancellationToken cancellationToken)
+    {
+        if (_transmitMode != mode || _transport.ConnectionState != VoiceConnectionState.Connected)
+        {
+            return;
+        }
+
+        bool shouldTransmit = mode == TransmitMode.VoiceActivity
+            && !_transport.IsMuted
+            && !_transport.IsDeafened;
+        await TrySetTransmittingAsync(shouldTransmit, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<bool> TrySetTransmittingAsync(
+        bool transmitting,
+        CancellationToken cancellationToken = default,
+        string? context = null)
+    {
+        try
+        {
+            await _transport.SetTransmittingAsync(transmitting, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            string action = transmitting ? "start microphone transmission" : "stop microphone transmission";
+            string message = string.IsNullOrWhiteSpace(context)
+                ? $"Failed to {action}: {ex.Message}"
+                : $"{context} Failed to {action}: {ex.Message}";
+            PushToast("Microphone error", message, ToastSeverity.Error);
+            return false;
+        }
+    }
 
     private void PushToast(string title, string message, ToastSeverity severity) =>
         LatestToast = new ToastMessage(title, message, severity);
