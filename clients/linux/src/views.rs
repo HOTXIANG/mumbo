@@ -1643,6 +1643,7 @@ fn present_preferences_window(ctx: &Rc<UiContext>) {
     let input_ids = Rc::new(RefCell::new(Vec::<Option<String>>::new()));
     let output_ids = Rc::new(RefCell::new(Vec::<Option<String>>::new()));
 
+    let syncing_devices = Rc::new(Cell::new(false));
     let input_row = adw::ComboRow::builder().title("Microphone").build();
     populate_device_combo(
         &input_row,
@@ -1650,10 +1651,15 @@ fn present_preferences_window(ctx: &Rc<UiContext>) {
         AudioDeviceKind::Input,
         settings.selected_input_id.as_deref(),
         &input_ids,
+        &syncing_devices,
     );
     let ctx_in = Rc::clone(ctx);
     let input_ids_cb = Rc::clone(&input_ids);
+    let sync_in = Rc::clone(&syncing_devices);
     input_row.connect_selected_notify(move |row| {
+        if sync_in.get() {
+            return;
+        }
         let id = input_ids_cb
             .borrow()
             .get(row.selected() as usize)
@@ -1675,10 +1681,15 @@ fn present_preferences_window(ctx: &Rc<UiContext>) {
         AudioDeviceKind::Output,
         settings.selected_output_id.as_deref(),
         &output_ids,
+        &syncing_devices,
     );
     let ctx_out = Rc::clone(ctx);
     let output_ids_cb = Rc::clone(&output_ids);
+    let sync_out = Rc::clone(&syncing_devices);
     output_row.connect_selected_notify(move |row| {
+        if sync_out.get() {
+            return;
+        }
         let id = output_ids_cb
             .borrow()
             .get(row.selected() as usize)
@@ -1702,6 +1713,7 @@ fn present_preferences_window(ctx: &Rc<UiContext>) {
     let out_row_ref = output_row.clone();
     let in_ids_ref = Rc::clone(&input_ids);
     let out_ids_ref = Rc::clone(&output_ids);
+    let sync_ref = Rc::clone(&syncing_devices);
     refresh_devices_btn.connect_clicked(move |_| {
         if let Ok(guard) = ctx_ref.session.lock() {
             let list = guard.list_audio_devices();
@@ -1714,6 +1726,7 @@ fn present_preferences_window(ctx: &Rc<UiContext>) {
                 AudioDeviceKind::Input,
                 sel_in.as_deref(),
                 &in_ids_ref,
+                &sync_ref,
             );
             populate_device_combo(
                 &out_row_ref,
@@ -1721,6 +1734,7 @@ fn present_preferences_window(ctx: &Rc<UiContext>) {
                 AudioDeviceKind::Output,
                 sel_out.as_deref(),
                 &out_ids_ref,
+                &sync_ref,
             );
         }
     });
@@ -1759,7 +1773,7 @@ fn present_preferences_window(ctx: &Rc<UiContext>) {
 
     let mode_row = adw::ComboRow::builder()
         .title("Transmission Method")
-        .subtitle(&format!("PTT shortcut: {}", settings.ptt_shortcut))
+        .subtitle(format!("PTT shortcut: {}", settings.ptt_shortcut))
         .build();
     mode_row.set_model(Some(&gtk::StringList::new(&[
         "Voice Activated",
@@ -1950,6 +1964,7 @@ fn populate_device_combo(
     _kind: AudioDeviceKind,
     selected_id: Option<&str>,
     ids_slot: &Rc<RefCell<Vec<Option<String>>>>,
+    syncing: &Rc<Cell<bool>>,
 ) {
     let mut labels = vec!["Follow System Default".to_string()];
     let mut ids: Vec<Option<String>> = vec![None];
@@ -1969,9 +1984,11 @@ fn populate_device_combo(
     }
 
     let str_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    *ids_slot.borrow_mut() = ids;
+    let prev = syncing.replace(true);
     row.set_model(Some(&gtk::StringList::new(&str_refs)));
     row.set_selected(selected_idx);
-    *ids_slot.borrow_mut() = ids;
+    syncing.set(prev);
 }
 
 /// Renders the NeoMumble 3-zone VAD audio bar (`24px` height, `4px` radius):
