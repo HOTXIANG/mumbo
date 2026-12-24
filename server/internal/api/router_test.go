@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -326,6 +327,68 @@ func TestCreateToken(t *testing.T) {
 	}
 	if claims.Identity != "alice" || claims.Name != "Alice" || claims.Video == nil || claims.Video.Room != "mumbo-root" || !claims.Video.RoomJoin {
 		t.Fatalf("unexpected claims: %+v", claims)
+	}
+	if !slices.Equal(claims.Video.CanPublishSources, []string{"microphone"}) {
+		t.Fatalf("expected audio-only canPublishSources [microphone] on root, got %v", claims.Video.CanPublishSources)
+	}
+}
+
+func TestCreateTokenChannelMediaACL(t *testing.T) {
+	h := newTestHandler(t)
+
+	cases := []struct {
+		name             string
+		allowScreenShare bool
+		allowVideo       bool
+		wantSources      []string
+	}{
+		{"audio only", false, false, []string{"microphone"}},
+		{"screen share only", true, false, []string{"microphone", "screen_share", "screen_share_audio"}},
+		{"video only", false, true, []string{"microphone", "camera"}},
+		{"both enabled", true, true, []string{"microphone", "screen_share", "screen_share_audio", "camera"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			createRec := doJSON(t, h, http.MethodPost, "/api/v1/channels", map[string]any{
+				"parent_id":          "root",
+				"name":               "ACL " + tc.name,
+				"allow_screen_share": tc.allowScreenShare,
+				"allow_video":        tc.allowVideo,
+			})
+			if createRec.Code != http.StatusCreated {
+				t.Fatalf("create channel: want 201, got %d (%s)", createRec.Code, createRec.Body.String())
+			}
+			var ch channel.Channel
+			if err := json.Unmarshal(createRec.Body.Bytes(), &ch); err != nil {
+				t.Fatalf("decode channel: %v", err)
+			}
+			if ch.AllowScreenShare != tc.allowScreenShare || ch.AllowVideo != tc.allowVideo {
+				t.Fatalf("channel flags mismatch: want (%v,%v), got (%v,%v)", tc.allowScreenShare, tc.allowVideo, ch.AllowScreenShare, ch.AllowVideo)
+			}
+
+			tokRec := doJSON(t, h, http.MethodPost, "/api/v1/channels/"+ch.ID+"/token", map[string]any{
+				"identity": "alice",
+			})
+			if tokRec.Code != http.StatusOK {
+				t.Fatalf("create token: want 200, got %d (%s)", tokRec.Code, tokRec.Body.String())
+			}
+			var tok joinTokenResponse
+			if err := json.Unmarshal(tokRec.Body.Bytes(), &tok); err != nil {
+				t.Fatalf("decode token: %v", err)
+			}
+			verifier, err := auth.ParseAPIToken(tok.Token)
+			if err != nil {
+				t.Fatalf("ParseAPIToken: %v", err)
+			}
+			_, claims, err := verifier.Verify(testAPISecret)
+			if err != nil {
+				t.Fatalf("Verify: %v", err)
+			}
+			if !slices.Equal(claims.Video.CanPublishSources, tc.wantSources) {
+				t.Fatalf("canPublishSources: want %v, got %v", tc.wantSources, claims.Video.CanPublishSources)
+			}
+		})
 	}
 }
 

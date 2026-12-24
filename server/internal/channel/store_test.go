@@ -23,6 +23,46 @@ func TestStoreInitializesRoot(t *testing.T) {
 	if root.RoomName() != "mumbo-root" {
 		t.Fatalf("expected RoomName mumbo-root, got %q", root.RoomName())
 	}
+	if root.AllowScreenShare || root.AllowVideo {
+		t.Fatalf("expected root channel to default to audio-only, got screen_share=%v video=%v", root.AllowScreenShare, root.AllowVideo)
+	}
+}
+
+func TestStoreMediaFlagsCreateAndUpdate(t *testing.T) {
+	store := NewStore()
+
+	defCh, err := store.Create(CreateRequest{Name: "Voice Only"})
+	if err != nil {
+		t.Fatalf("Create default: %v", err)
+	}
+	if defCh.AllowScreenShare || defCh.AllowVideo {
+		t.Fatalf("expected default channel to be audio-only, got %+v", defCh)
+	}
+
+	mediaCh, err := store.Create(CreateRequest{
+		Name:             "Stage",
+		AllowScreenShare: true,
+		AllowVideo:       true,
+	})
+	if err != nil {
+		t.Fatalf("Create media channel: %v", err)
+	}
+	if !mediaCh.AllowScreenShare || !mediaCh.AllowVideo {
+		t.Fatalf("expected media flags true, got %+v", mediaCh)
+	}
+
+	allowScreen := true
+	allowVideo := false
+	updated, err := store.Update(defCh.ID, UpdateRequest{
+		AllowScreenShare: &allowScreen,
+		AllowVideo:       &allowVideo,
+	})
+	if err != nil {
+		t.Fatalf("Update media flags: %v", err)
+	}
+	if !updated.AllowScreenShare || updated.AllowVideo {
+		t.Fatalf("unexpected updated media flags: %+v", updated)
+	}
 }
 
 func TestStoreCreateListOrderAndDelete(t *testing.T) {

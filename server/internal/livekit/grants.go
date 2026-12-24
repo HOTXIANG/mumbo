@@ -94,6 +94,22 @@ func IsValidPublishSource(s string) bool {
 	return ok
 }
 
+// PublishSourcesForChannel returns the SFU-enforced VideoGrant.canPublishSources
+// slice derived from a channel's media ACL flags. By default (audio-only), only
+// "microphone" is permitted; "screen_share" and "screen_share_audio" require
+// allowScreenShare, and "camera" requires allowVideo.
+func PublishSourcesForChannel(allowScreenShare, allowVideo bool) []string {
+	sources := make([]string, 0, 4)
+	sources = append(sources, "microphone")
+	if allowScreenShare {
+		sources = append(sources, "screen_share", "screen_share_audio")
+	}
+	if allowVideo {
+		sources = append(sources, "camera")
+	}
+	return sources
+}
+
 // NormalizePublishSources validates, lowercases, and deduplicates publish sources
 // while preserving first-seen order. An empty slice returns nil, nil.
 func NormalizePublishSources(sources []string) ([]string, error) {
