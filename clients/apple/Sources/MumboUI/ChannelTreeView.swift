@@ -25,6 +25,17 @@ public struct ChannelTreeView: View {
     public let onSetParticipantLocalMuted: ((String, Bool) -> Void)?
     public let onResetParticipantAudio: ((String) -> Void)?
     public let onOpenAudioMixer: ((MumboParticipant) -> Void)?
+    public let canModerate: Bool
+    public let movingParticipant: MumboParticipant?
+    public let onBeginMoveParticipant: ((MumboParticipant) -> Void)?
+    public let onCancelMoveParticipant: (() -> Void)?
+    public let onMoveParticipantToChannel: ((MumboParticipant, MumboChannel) -> Void)?
+    public let onToggleServerMute: ((MumboParticipant) -> Void)?
+    public let onToggleServerDeafen: ((MumboParticipant) -> Void)?
+    public let onTogglePrioritySpeaker: ((MumboParticipant) -> Void)?
+    public let onKickParticipant: ((MumboParticipant) -> Void)?
+    public let onBanParticipant: ((MumboParticipant) -> Void)?
+    public let onResetParticipantBio: ((MumboParticipant) -> Void)?
     public let socialPreferences: [String: ParticipantSocialPreference]
     public let onSetParticipantFriend: ((String, Bool) -> Void)?
     public let onSetParticipantIgnored: ((String, Bool) -> Void)?
@@ -71,6 +82,17 @@ public struct ChannelTreeView: View {
         onSetParticipantLocalMuted: ((String, Bool) -> Void)? = nil,
         onResetParticipantAudio: ((String) -> Void)? = nil,
         onOpenAudioMixer: ((MumboParticipant) -> Void)? = nil,
+        canModerate: Bool = false,
+        movingParticipant: MumboParticipant? = nil,
+        onBeginMoveParticipant: ((MumboParticipant) -> Void)? = nil,
+        onCancelMoveParticipant: (() -> Void)? = nil,
+        onMoveParticipantToChannel: ((MumboParticipant, MumboChannel) -> Void)? = nil,
+        onToggleServerMute: ((MumboParticipant) -> Void)? = nil,
+        onToggleServerDeafen: ((MumboParticipant) -> Void)? = nil,
+        onTogglePrioritySpeaker: ((MumboParticipant) -> Void)? = nil,
+        onKickParticipant: ((MumboParticipant) -> Void)? = nil,
+        onBanParticipant: ((MumboParticipant) -> Void)? = nil,
+        onResetParticipantBio: ((MumboParticipant) -> Void)? = nil,
         socialPreferences: [String: ParticipantSocialPreference] = [:],
         onSetParticipantFriend: ((String, Bool) -> Void)? = nil,
         onSetParticipantIgnored: ((String, Bool) -> Void)? = nil,
@@ -113,6 +135,17 @@ public struct ChannelTreeView: View {
         self.onSetParticipantLocalMuted = onSetParticipantLocalMuted
         self.onResetParticipantAudio = onResetParticipantAudio
         self.onOpenAudioMixer = onOpenAudioMixer
+        self.canModerate = canModerate
+        self.movingParticipant = movingParticipant
+        self.onBeginMoveParticipant = onBeginMoveParticipant
+        self.onCancelMoveParticipant = onCancelMoveParticipant
+        self.onMoveParticipantToChannel = onMoveParticipantToChannel
+        self.onToggleServerMute = onToggleServerMute
+        self.onToggleServerDeafen = onToggleServerDeafen
+        self.onTogglePrioritySpeaker = onTogglePrioritySpeaker
+        self.onKickParticipant = onKickParticipant
+        self.onBanParticipant = onBanParticipant
+        self.onResetParticipantBio = onResetParticipantBio
         self.socialPreferences = socialPreferences
         self.onSetParticipantFriend = onSetParticipantFriend
         self.onSetParticipantIgnored = onSetParticipantIgnored
@@ -135,72 +168,186 @@ public struct ChannelTreeView: View {
     }
 
     public var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: MumboChannelMetrics.rowSpacing) {
-                if let serverLatencyMs {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(Self.latencyTierColor(serverLatencyTier))
-                            .frame(width: 6, height: 6)
-                        Text("RTT \(serverLatencyMs) ms")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        Spacer()
+        ZStack(alignment: .bottom) {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: MumboChannelMetrics.rowSpacing) {
+                    if let serverLatencyMs {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(Self.latencyTierColor(serverLatencyTier))
+                                .frame(width: 6, height: 6)
+                            Text("RTT \(serverLatencyMs) ms")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
+                        .padding(.bottom, 2)
                     }
-                    .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
-                    .padding(.bottom, 2)
-                }
 
-                if !pinnedChannels.isEmpty {
-                    HStack(spacing: 4) {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        Text("PINNED")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
+                    if !pinnedChannels.isEmpty {
+                        HStack(spacing: 4) {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Text("PINNED")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
+                        .padding(.top, 2)
+
+                        ForEach(pinnedChannels) { channel in
+                            let node = MumboChannelNode(channel: channel)
+                            let participants = participantsByChannel[channel.id] ?? []
+                            let deletable = canDeleteChannel?(channel) ?? (
+                                channel.id != rootChannelID && participants.isEmpty
+                            )
+                            let isMoveTarget = movingParticipant != nil && movingParticipant?.channelID != channel.id
+                            ChannelRowView(
+                                node: node,
+                                depth: 0,
+                                isActive: channel.id == activeChannelID,
+                                isSelected: channel.id == selectedChannelID,
+                                isMoveTarget: isMoveTarget,
+                                isCollapsed: false,
+                                isPinned: true,
+                                isHidden: hiddenChannelIDs.contains(channel.id),
+                                isRoot: channel.id == rootChannelID,
+                                participants: participants,
+                                deletable: deletable,
+                                activeUserPopover: $activeUserPopover,
+                                onToggleCollapse: {},
+                                onSelect: {
+                                    if let moving = movingParticipant, moving.channelID != channel.id {
+                                        onMoveParticipantToChannel?(moving, channel)
+                                    } else {
+                                        onSelectChannel(channel)
+                                    }
+                                },
+                                onJoin: { (onJoinChannel ?? onSelectChannel)(channel) },
+                                onCreateSubchannel: onCreateSubchannel.map { handler in { handler(channel) } },
+                                onCopyChannelLink: onCopyChannelLink.map { handler in { handler(channel) } },
+                                onEdit: onEditChannel.map { handler in { handler(channel) } },
+                                onShowInfo: onShowChannelInfo.map { handler in { handler(channel) } },
+                                onTogglePin: onTogglePinChannel.map { handler in { handler(channel) } },
+                                onToggleHide: onToggleHideChannel.map { handler in { handler(channel) } },
+                                onDelete: onDeleteChannel.map { handler in { handler(channel) } },
+                                onSetParticipantVolume: onSetParticipantVolume,
+                                onSetParticipantLocalMuted: onSetParticipantLocalMuted,
+                                onResetParticipantAudio: onResetParticipantAudio,
+                                onOpenAudioMixer: onOpenAudioMixer,
+                                canModerate: canModerate,
+                                onBeginMoveParticipant: onBeginMoveParticipant,
+                                onToggleServerMute: onToggleServerMute,
+                                onToggleServerDeafen: onToggleServerDeafen,
+                                onTogglePrioritySpeaker: onTogglePrioritySpeaker,
+                                onKickParticipant: onKickParticipant,
+                                onBanParticipant: onBanParticipant,
+                                onResetParticipantBio: onResetParticipantBio,
+                                socialPreferences: socialPreferences,
+                                onSetParticipantFriend: onSetParticipantFriend,
+                                onSetParticipantIgnored: onSetParticipantIgnored,
+                                onSetParticipantNote: onSetParticipantNote,
+                                unreadCount: unreadCountsByChannel[channel.id] ?? 0,
+                                onSendDirectMessage: onSendDirectMessage,
+                                onToggleIgnoreParticipant: onToggleIgnoreParticipant,
+                                isParticipantIgnored: isParticipantIgnored,
+                                isPriorityDuckingEnabled: isPriorityDuckingEnabled,
+                                avatarServerKey: avatarServerKey,
+                                avatarIdentity: avatarIdentity,
+                                sessionScopeGeneration: sessionScopeGeneration,
+                                userProfilesByID: userProfilesByID,
+                                avatarVersionsByID: avatarVersionsByID,
+                                onLoadUserProfile: onLoadUserProfile,
+                                onLoadUserAvatar: onLoadUserAvatar,
+                                onResetUserBio: onResetUserBio
+                            )
+                        }
+
+                        if !nodes.isEmpty {
+                            Divider()
+                                .padding(.vertical, 4)
+                        }
                     }
-                    .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
-                    .padding(.top, 2)
 
-                    ForEach(pinnedChannels) { channel in
-                        let node = MumboChannelNode(channel: channel)
-                        let participants = participantsByChannel[channel.id] ?? []
+                    ForEach(visibleNodes(from: nodes, depth: 0), id: \.node.id) { entry in
+                        let channel = entry.node.channel
+                        let participants = participantsByChannel[entry.node.id] ?? []
                         let deletable = canDeleteChannel?(channel) ?? (
-                            channel.id != rootChannelID && participants.isEmpty
+                            channel.id != rootChannelID
+                                && entry.node.children.isEmpty
+                                && participants.isEmpty
                         )
+                        let isMoveTarget = movingParticipant != nil && movingParticipant?.channelID != channel.id
+
                         ChannelRowView(
-                            node: node,
-                            depth: 0,
-                            isActive: channel.id == activeChannelID,
-                            isSelected: channel.id == selectedChannelID,
-                            isCollapsed: false,
-                            isPinned: true,
-                            isHidden: hiddenChannelIDs.contains(channel.id),
-                            isRoot: channel.id == rootChannelID,
+                            node: entry.node,
+                            depth: entry.depth,
+                            isActive: entry.node.id == activeChannelID,
+                            isSelected: entry.node.id == selectedChannelID,
+                            isMoveTarget: isMoveTarget,
+                            isCollapsed: collapsedChannelIDs.contains(entry.node.id),
+                            isPinned: pinnedChannelIDs.contains(entry.node.id),
+                            isHidden: hiddenChannelIDs.contains(entry.node.id),
+                            isRoot: entry.node.id == rootChannelID,
                             participants: participants,
                             deletable: deletable,
                             activeUserPopover: $activeUserPopover,
-                            onToggleCollapse: {},
-                            onSelect: { onSelectChannel(channel) },
-                            onJoin: { (onJoinChannel ?? onSelectChannel)(channel) },
-                            onCreateSubchannel: onCreateSubchannel.map { handler in { handler(channel) } },
-                            onCopyChannelLink: onCopyChannelLink.map { handler in { handler(channel) } },
-                            onEdit: onEditChannel.map { handler in { handler(channel) } },
-                            onShowInfo: onShowChannelInfo.map { handler in { handler(channel) } },
-                            onTogglePin: onTogglePinChannel.map { handler in { handler(channel) } },
-                            onToggleHide: onToggleHideChannel.map { handler in { handler(channel) } },
-                            onDelete: onDeleteChannel.map { handler in { handler(channel) } },
+                            onToggleCollapse: {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    toggleCollapse(entry.node.id)
+                                }
+                            },
+                            onSelect: {
+                                if let moving = movingParticipant, moving.channelID != channel.id {
+                                    onMoveParticipantToChannel?(moving, channel)
+                                } else {
+                                    onSelectChannel(channel)
+                                }
+                            },
+                            onJoin: {
+                                (onJoinChannel ?? onSelectChannel)(channel)
+                            },
+                            onCreateSubchannel: onCreateSubchannel.map { handler in
+                                { handler(channel) }
+                            },
+                            onCopyChannelLink: onCopyChannelLink.map { handler in
+                                { handler(channel) }
+                            },
+                            onEdit: onEditChannel.map { handler in
+                                { handler(channel) }
+                            },
+                            onShowInfo: onShowChannelInfo.map { handler in
+                                { handler(channel) }
+                            },
+                            onTogglePin: onTogglePinChannel.map { handler in
+                                { handler(channel) }
+                            },
+                            onToggleHide: onToggleHideChannel.map { handler in
+                                { handler(channel) }
+                            },
+                            onDelete: onDeleteChannel.map { handler in
+                                { handler(channel) }
+                            },
                             onSetParticipantVolume: onSetParticipantVolume,
                             onSetParticipantLocalMuted: onSetParticipantLocalMuted,
                             onResetParticipantAudio: onResetParticipantAudio,
                             onOpenAudioMixer: onOpenAudioMixer,
+                            canModerate: canModerate,
+                            onBeginMoveParticipant: onBeginMoveParticipant,
+                            onToggleServerMute: onToggleServerMute,
+                            onToggleServerDeafen: onToggleServerDeafen,
+                            onTogglePrioritySpeaker: onTogglePrioritySpeaker,
+                            onKickParticipant: onKickParticipant,
+                            onBanParticipant: onBanParticipant,
+                            onResetParticipantBio: onResetParticipantBio,
                             socialPreferences: socialPreferences,
                             onSetParticipantFriend: onSetParticipantFriend,
                             onSetParticipantIgnored: onSetParticipantIgnored,
                             onSetParticipantNote: onSetParticipantNote,
-                            unreadCount: unreadCountsByChannel[channel.id] ?? 0,
+                            unreadCount: unreadCountsByChannel[entry.node.id] ?? 0,
                             onSendDirectMessage: onSendDirectMessage,
                             onToggleIgnoreParticipant: onToggleIgnoreParticipant,
                             isParticipantIgnored: isParticipantIgnored,
@@ -215,94 +362,27 @@ public struct ChannelTreeView: View {
                             onResetUserBio: onResetUserBio
                         )
                     }
-
-                    if !nodes.isEmpty {
-                        Divider()
-                            .padding(.vertical, 4)
-                    }
                 }
-
-                ForEach(visibleNodes(from: nodes, depth: 0), id: \.node.id) { entry in
-                    let channel = entry.node.channel
-                    let participants = participantsByChannel[entry.node.id] ?? []
-                    let deletable = canDeleteChannel?(channel) ?? (
-                        channel.id != rootChannelID
-                            && entry.node.children.isEmpty
-                            && participants.isEmpty
-                    )
-
-                    ChannelRowView(
-                        node: entry.node,
-                        depth: entry.depth,
-                        isActive: entry.node.id == activeChannelID,
-                        isSelected: entry.node.id == selectedChannelID,
-                        isCollapsed: collapsedChannelIDs.contains(entry.node.id),
-                        isPinned: pinnedChannelIDs.contains(entry.node.id),
-                        isHidden: hiddenChannelIDs.contains(entry.node.id),
-                        isRoot: entry.node.id == rootChannelID,
-                        participants: participants,
-                        deletable: deletable,
-                        activeUserPopover: $activeUserPopover,
-                        onToggleCollapse: {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                toggleCollapse(entry.node.id)
-                            }
-                        },
-                        onSelect: {
-                            onSelectChannel(channel)
-                        },
-                        onJoin: {
-                            (onJoinChannel ?? onSelectChannel)(channel)
-                        },
-                        onCreateSubchannel: onCreateSubchannel.map { handler in
-                            { handler(channel) }
-                        },
-                        onCopyChannelLink: onCopyChannelLink.map { handler in
-                            { handler(channel) }
-                        },
-                        onEdit: onEditChannel.map { handler in
-                            { handler(channel) }
-                        },
-                        onShowInfo: onShowChannelInfo.map { handler in
-                            { handler(channel) }
-                        },
-                        onTogglePin: onTogglePinChannel.map { handler in
-                            { handler(channel) }
-                        },
-                        onToggleHide: onToggleHideChannel.map { handler in
-                            { handler(channel) }
-                        },
-                        onDelete: onDeleteChannel.map { handler in
-                            { handler(channel) }
-                        },
-                        onSetParticipantVolume: onSetParticipantVolume,
-                        onSetParticipantLocalMuted: onSetParticipantLocalMuted,
-                        onResetParticipantAudio: onResetParticipantAudio,
-                        onOpenAudioMixer: onOpenAudioMixer,
-                        socialPreferences: socialPreferences,
-                        onSetParticipantFriend: onSetParticipantFriend,
-                        onSetParticipantIgnored: onSetParticipantIgnored,
-                        onSetParticipantNote: onSetParticipantNote,
-                        unreadCount: unreadCountsByChannel[entry.node.id] ?? 0,
-                        onSendDirectMessage: onSendDirectMessage,
-                        onToggleIgnoreParticipant: onToggleIgnoreParticipant,
-                        isParticipantIgnored: isParticipantIgnored,
-                        isPriorityDuckingEnabled: isPriorityDuckingEnabled,
-                        avatarServerKey: avatarServerKey,
-                        avatarIdentity: avatarIdentity,
-                        sessionScopeGeneration: sessionScopeGeneration,
-                        userProfilesByID: userProfilesByID,
-                        avatarVersionsByID: avatarVersionsByID,
-                        onLoadUserProfile: onLoadUserProfile,
-                        onLoadUserAvatar: onLoadUserAvatar,
-                        onResetUserBio: onResetUserBio
-                    )
-                }
+                .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
+                .padding(.vertical, MumboChannelMetrics.rowPaddingVertical)
+                .padding(.bottom, movingParticipant == nil ? 0 : 64)
             }
-            .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
-            .padding(.vertical, MumboChannelMetrics.rowPaddingVertical)
+            .modifier(ChannelTopScrollEdgeModifier(hasContent: !nodes.isEmpty || !pinnedChannels.isEmpty))
+
+            if let movingParticipant {
+                MoveParticipantTargetBar(
+                    participant: movingParticipant,
+                    onCancel: {
+                        InteractionFeedback.cancel()
+                        onCancelMoveParticipant?()
+                    }
+                )
+                .padding(.horizontal, 10)
+                .padding(.bottom, 10)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
-        .modifier(ChannelTopScrollEdgeModifier(hasContent: !nodes.isEmpty || !pinnedChannels.isEmpty))
+        .animation(.spring(response: 0.25, dampingFraction: 0.86), value: movingParticipant?.id)
     }
 
     public static func latencyTierColor(_ tier: MumboLatencyTier) -> Color {
@@ -337,6 +417,41 @@ public struct ChannelTreeView: View {
     }
 }
 
+private struct MoveParticipantTargetBar: View {
+    let participant: MumboParticipant
+    let onCancel: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.right.arrow.left.circle.fill")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Move \(participant.displayName)")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Text("Tap a destination channel")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button("Cancel", action: onCancel)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityLabel("Cancel moving \(participant.displayName)")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .modifier(GlassEffectModifier(cornerRadius: 14))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Move \(participant.displayName). Tap a destination channel or cancel.")
+    }
+}
+
 private enum UserRowPopoverKind: String, Identifiable, Equatable {
     case audio
     case note
@@ -357,6 +472,7 @@ private struct ChannelRowView: View {
     let depth: Int
     let isActive: Bool
     let isSelected: Bool
+    let isMoveTarget: Bool
     let isCollapsed: Bool
     let isPinned: Bool
     let isHidden: Bool
@@ -378,6 +494,14 @@ private struct ChannelRowView: View {
     let onSetParticipantLocalMuted: ((String, Bool) -> Void)?
     let onResetParticipantAudio: ((String) -> Void)?
     let onOpenAudioMixer: ((MumboParticipant) -> Void)?
+    let canModerate: Bool
+    let onBeginMoveParticipant: ((MumboParticipant) -> Void)?
+    let onToggleServerMute: ((MumboParticipant) -> Void)?
+    let onToggleServerDeafen: ((MumboParticipant) -> Void)?
+    let onTogglePrioritySpeaker: ((MumboParticipant) -> Void)?
+    let onKickParticipant: ((MumboParticipant) -> Void)?
+    let onBanParticipant: ((MumboParticipant) -> Void)?
+    let onResetParticipantBio: ((MumboParticipant) -> Void)?
     let socialPreferences: [String: ParticipantSocialPreference]
     let onSetParticipantFriend: ((String, Bool) -> Void)?
     let onSetParticipantIgnored: ((String, Bool) -> Void)?
@@ -523,9 +647,13 @@ private struct ChannelRowView: View {
             .frame(minHeight: MumboChannelMetrics.contentHeight)
             .modifier(
                 TintedGlassRowModifier(
-                    isHighlighted: isActive || isSelected,
-                    highlightColor: isActive ? .blue : .gray
+                    isHighlighted: isActive || isSelected || isMoveTarget,
+                    highlightColor: isMoveTarget ? .accentColor : (isActive ? .blue : .gray)
                 )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(isMoveTarget ? Color.accentColor.opacity(0.65) : .clear, style: StrokeStyle(lineWidth: 1.25, dash: [5, 3]))
             )
             .contentShape(Rectangle())
             .opacity(isHidden ? 0.55 : 1.0)
@@ -618,6 +746,28 @@ private struct ChannelRowView: View {
                     onOpenAudioMixer: onOpenAudioMixer.map { handler in
                         { handler(participant) }
                     },
+                    canModerate: canModerate,
+                    onBeginMove: onBeginMoveParticipant.map { handler in
+                        { handler(participant) }
+                    },
+                    onToggleServerMute: onToggleServerMute.map { handler in
+                        { handler(participant) }
+                    },
+                    onToggleServerDeafen: onToggleServerDeafen.map { handler in
+                        { handler(participant) }
+                    },
+                    onTogglePrioritySpeaker: onTogglePrioritySpeaker.map { handler in
+                        { handler(participant) }
+                    },
+                    onKick: onKickParticipant.map { handler in
+                        { handler(participant) }
+                    },
+                    onBan: onBanParticipant.map { handler in
+                        { handler(participant) }
+                    },
+                    onResetBio: onResetParticipantBio.map { handler in
+                        { handler(participant) }
+                    },
                     onSetFriend: onSetParticipantFriend.map { handler in
                         { isFriend in handler(participant.id, isFriend) }
                     },
@@ -658,6 +808,14 @@ private struct UserRowView: View {
     let onSetLocalMuted: ((Bool) -> Void)?
     let onResetAudio: (() -> Void)?
     let onOpenAudioMixer: (() -> Void)?
+    let canModerate: Bool
+    let onBeginMove: (() -> Void)?
+    let onToggleServerMute: (() -> Void)?
+    let onToggleServerDeafen: (() -> Void)?
+    let onTogglePrioritySpeaker: (() -> Void)?
+    let onKick: (() -> Void)?
+    let onBan: (() -> Void)?
+    let onResetBio: (() -> Void)?
     let onSetFriend: ((Bool) -> Void)?
     let onSetIgnored: ((Bool) -> Void)?
     let onSetNote: ((String?) -> Void)?
@@ -975,6 +1133,61 @@ private struct UserRowView: View {
                     activePopoverKind = .audio
                 } label: {
                     Label("Audio Settings…", systemImage: "slider.horizontal.3")
+                }
+            }
+            if canModerate {
+                if hasAudioControls {
+                    Divider()
+                }
+                if !participant.isSelf, let onBeginMove {
+                    Button(action: onBeginMove) {
+                        Label("Move to Channel…", systemImage: "arrow.right.arrow.left")
+                    }
+                }
+                if !participant.isSelf, let onToggleServerMute {
+                    Button(action: onToggleServerMute) {
+                        Label(
+                            participant.isServerDeafened
+                                ? "Server Muted (Deafened)"
+                                : (participant.isServerMuted ? "Remove Server Mute" : "Server Mute"),
+                            systemImage: participant.isServerMuted ? "mic.fill" : "mic.slash.fill"
+                        )
+                    }
+                    .disabled(participant.isServerDeafened)
+                }
+                if !participant.isSelf, let onToggleServerDeafen {
+                    Button(action: onToggleServerDeafen) {
+                        Label(
+                            participant.isServerDeafened ? "Remove Server Deafen" : "Server Deafen",
+                            systemImage: participant.isServerDeafened ? "speaker.wave.2.fill" : "speaker.slash.fill"
+                        )
+                    }
+                }
+                if let onTogglePrioritySpeaker {
+                    Button(action: onTogglePrioritySpeaker) {
+                        Label(
+                            participant.isPrioritySpeaker ? "Remove Priority Speaker" : "Grant Priority Speaker",
+                            systemImage: participant.isPrioritySpeaker ? "star.slash" : "star.fill"
+                        )
+                    }
+                }
+                if !participant.isSelf {
+                    Divider()
+                    if let onResetBio {
+                        Button(role: .destructive, action: onResetBio) {
+                            Label("Reset User Bio…", systemImage: "text.badge.xmark")
+                        }
+                    }
+                    if let onKick {
+                        Button(role: .destructive, action: onKick) {
+                            Label("Kick Participant…", systemImage: "person.fill.xmark")
+                        }
+                    }
+                    if let onBan {
+                        Button(role: .destructive, action: onBan) {
+                            Label("Ban Participant…", systemImage: "hand.raised.slash.fill")
+                        }
+                    }
                 }
             }
         }
