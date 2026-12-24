@@ -395,6 +395,131 @@ public sealed class MumboCoreTests
         Assert.Null(transport.GetNativeStateJson());
     }
 
+    [Fact]
+    public void SessionStore_ManagedFallback_HandlesLoadErrorsSortingOrphansAndCycles()
+    {
+        Channel[] channels =
+        [
+            SampleChannel("zeta", "root", "zeta", 1),
+            SampleChannel("dup-b", "root", "Alpha", 1),
+            SampleChannel("dup-a", "root", "Alpha", 1),
+            SampleChannel("alpha-lower", "root", "alpha", 1),
+            SampleChannel("underscore", "root", "_meta", 1),
+            SampleChannel("root", null, "Root", 0),
+            SampleChannel("orphan-b", "missing-2", "Orphan B", 2),
+            SampleChannel("orphan-a", "missing-1", "Orphan A", 2),
+            SampleChannel("child", "orphan-a", "Child", 0),
+        ];
+
+        string[] expectedRootIds = ["root", "orphan-a", "orphan-b"];
+        string[] expectedRootChildrenIds = ["underscore", "dup-a", "dup-b", "alpha-lower", "zeta"];
+        (string Id, int Depth)[] expectedFlat =
+        [
+            ("root", 0),
+            ("underscore", 1),
+            ("dup-a", 1),
+            ("dup-b", 1),
+            ("alpha-lower", 1),
+            ("zeta", 1),
+            ("orphan-a", 0),
+            ("child", 1),
+            ("orphan-b", 0),
+        ];
+
+        var (dllTree, dllFlat) = MumboSessionStore.BuildAndFlattenChannels(
+            channels,
+            _ => throw new DllNotFoundException("mumbo_core missing"),
+            _ => throw new DllNotFoundException("mumbo_core missing"));
+        Assert.Equal(expectedRootIds, dllTree.Select(n => n.Channel.Id).ToArray());
+        Assert.Equal(expectedRootChildrenIds, dllTree[0].Children.Select(n => n.Channel.Id).ToArray());
+        Assert.Equal(expectedFlat, dllFlat.Select(e => (e.Channel.Id, e.Depth)).ToArray());
+
+        var (archTree, archFlat) = MumboSessionStore.BuildAndFlattenChannels(
+            channels,
+            MumboSessionStore.BuildChannelTreeManaged,
+            _ => throw new BadImageFormatException("mumbo_core arch mismatch"));
+        Assert.Equal(expectedRootIds, archTree.Select(n => n.Channel.Id).ToArray());
+        Assert.Equal(expectedFlat, archFlat.Select(e => (e.Channel.Id, e.Depth)).ToArray());
+
+        Channel[] cyclic =
+        [
+            SampleChannel("a", "b", "A", 0),
+            SampleChannel("b", "a", "B", 0),
+        ];
+        IReadOnlyList<ChannelNode> cyclicTree = MumboSessionStore.BuildChannelTreeManaged(cyclic);
+        Assert.Empty(cyclicTree);
+
+        Channel[] mixedRootAndCycle =
+        [
+            SampleChannel("root", null, "Root", 0),
+            SampleChannel("a", "root", "A", 0),
+            SampleChannel("b", "a", "B", 0),
+            SampleChannel("c", "b", "C", 0),
+        ];
+        mixedRootAndCycle[1] = mixedRootAndCycle[1] with { ParentId = "c" };
+        IReadOnlyList<ChannelNode> mixedTree = MumboSessionStore.BuildChannelTreeManaged(mixedRootAndCycle);
+        Assert.Equal(["root"], mixedTree.Select(n => n.Channel.Id).ToArray());
+        Assert.Empty(mixedTree[0].Children);
+    }
+
+    [Fact]
+    public void SessionStore_BuildAndFlattenChannels_UsesNativeAndDoesNotMaskUnrelatedErrors()
+    {
+        Channel[] channels = [SampleChannel("root", null, "Root", 0)];
+        var sentinelTree = new[] { new ChannelNode(channels[0], []) };
+        var sentinelFlat = new[] { new FlatChannelEntry(channels[0], 0) };
+
+        var (tree, flat) = MumboSessionStore.BuildAndFlattenChannels(
+            channels,
+            _ => sentinelTree,
+            _ => sentinelFlat);
+        Assert.Same(sentinelTree, tree);
+        Assert.Same(sentinelFlat, flat);
+
+        Assert.Throws<InvalidOperationException>(() =>
+            MumboSessionStore.BuildAndFlattenChannels(
+                channels,
+                _ => throw new InvalidOperationException("boom"),
+                _ => sentinelFlat));
+
+        Assert.Throws<InvalidOperationException>(() =>
+            MumboSessionStore.BuildAndFlattenChannels(
+                channels,
+                _ => sentinelTree,
+                _ => throw new InvalidOperationException("flatten boom")));
+    }
+
+    [Fact]
+    public void NativeFfi_ManagedTreeFallbackMatchesNativeOrdering()
+    {
+        Channel[] channels =
+        [
+            SampleChannel("zeta", "root", "zeta", 1),
+            SampleChannel("dup-b", "root", "Alpha", 1),
+            SampleChannel("dup-a", "root", "Alpha", 1),
+            SampleChannel("alpha-lower", "root", "alpha", 1),
+            SampleChannel("underscore", "root", "_meta", 1),
+            SampleChannel("music", "root", "Music", 2),
+            SampleChannel("lofi", "music", "Lo-Fi", 0),
+            SampleChannel("root", null, "Root", 0),
+            SampleChannel("orphan-b", "missing-2", "Orphan B", 2),
+            SampleChannel("orphan-a", "missing-1", "Orphan A", 2),
+            SampleChannel("child", "orphan-a", "Child", 0),
+        ];
+
+        IReadOnlyList<ChannelNode> nativeTree = MumboCoreNative.BuildChannelTree(channels);
+        IReadOnlyList<ChannelNode> managedTree = MumboSessionStore.BuildChannelTreeManaged(channels);
+        Assert.Equal(
+            JsonSerializer.Serialize(nativeTree),
+            JsonSerializer.Serialize(managedTree));
+
+        IReadOnlyList<FlatChannelEntry> nativeFlat = MumboCoreNative.FlattenChannelTree(channels);
+        IReadOnlyList<FlatChannelEntry> managedFlat = MumboSessionStore.FlattenChannelTreeManaged(managedTree);
+        Assert.Equal(
+            JsonSerializer.Serialize(nativeFlat),
+            JsonSerializer.Serialize(managedFlat));
+    }
+
     private static HttpResponseMessage JsonResponse<T>(HttpStatusCode statusCode, T payload) =>
         new(statusCode)
         {

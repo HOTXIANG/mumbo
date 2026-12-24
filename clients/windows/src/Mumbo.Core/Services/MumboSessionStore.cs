@@ -4,6 +4,8 @@ using System.Runtime.CompilerServices;
 using Mumbo.Core.Interop;
 using Mumbo.Core.Models;
 
+[assembly: InternalsVisibleTo("Mumbo.Core.Tests")]
+
 namespace Mumbo.Core.Services;
 
 /// <summary>
@@ -372,8 +374,139 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
 
         IReadOnlyList<Channel> filtered = FilterChannels(_channels, _searchQuery);
-        ChannelTree = MumboCoreNative.BuildChannelTree(filtered);
-        FlatChannels = MumboCoreNative.FlattenChannelTree(filtered);
+        (IReadOnlyList<ChannelNode> tree, IReadOnlyList<FlatChannelEntry> flat) = BuildAndFlattenChannels(
+            filtered,
+            MumboCoreNative.BuildChannelTree,
+            MumboCoreNative.FlattenChannelTree);
+        ChannelTree = tree;
+        FlatChannels = flat;
+    }
+
+    internal static (IReadOnlyList<ChannelNode> Tree, IReadOnlyList<FlatChannelEntry> Flat) BuildAndFlattenChannels(
+        IReadOnlyList<Channel> channels,
+        Func<IReadOnlyList<Channel>, IReadOnlyList<ChannelNode>> buildNative,
+        Func<IReadOnlyList<Channel>, IReadOnlyList<FlatChannelEntry>> flattenNative)
+    {
+        ArgumentNullException.ThrowIfNull(channels);
+        ArgumentNullException.ThrowIfNull(buildNative);
+        ArgumentNullException.ThrowIfNull(flattenNative);
+
+        try
+        {
+            IReadOnlyList<ChannelNode> nativeTree = buildNative(channels);
+            IReadOnlyList<FlatChannelEntry> nativeFlat = flattenNative(channels);
+            return (nativeTree, nativeFlat);
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException)
+        {
+            IReadOnlyList<ChannelNode> fallbackTree = BuildChannelTreeManaged(channels);
+            IReadOnlyList<FlatChannelEntry> fallbackFlat = FlattenChannelTreeManaged(fallbackTree);
+            return (fallbackTree, fallbackFlat);
+        }
+    }
+
+    /// <summary>
+    /// Managed fallback matching <c>mumbo-core</c> <c>build_channel_tree</c>:
+    /// orphans become roots, siblings sort by <c>(position, lower(name), name, id)</c>,
+    /// and cycles are broken via a per-path visiting set.
+    /// </summary>
+    internal static IReadOnlyList<ChannelNode> BuildChannelTreeManaged(IReadOnlyList<Channel> channels)
+    {
+        ArgumentNullException.ThrowIfNull(channels);
+        var knownIds = new HashSet<string>(channels.Select(c => c.Id), StringComparer.Ordinal);
+        var roots = new List<Channel>();
+        var byParent = new Dictionary<string, List<Channel>>(StringComparer.Ordinal);
+
+        foreach (Channel channel in channels)
+        {
+            if (channel.ParentId is { } parentId && knownIds.Contains(parentId))
+            {
+                if (!byParent.TryGetValue(parentId, out List<Channel>? list))
+                {
+                    list = [];
+                    byParent[parentId] = list;
+                }
+
+                list.Add(channel);
+            }
+            else
+            {
+                roots.Add(channel);
+            }
+        }
+
+        var visiting = new HashSet<string>(StringComparer.Ordinal);
+        return BuildChildren(roots, byParent, visiting);
+    }
+
+    /// <summary>
+    /// Managed fallback matching <c>mumbo-core</c> <c>flatten_channel_tree</c>
+    /// pre-order traversal with depth information.
+    /// </summary>
+    internal static IReadOnlyList<FlatChannelEntry> FlattenChannelTreeManaged(IReadOnlyList<ChannelNode> nodes)
+    {
+        ArgumentNullException.ThrowIfNull(nodes);
+        var output = new List<FlatChannelEntry>();
+        Walk(nodes, depth: 0, output);
+        return output;
+
+        static void Walk(IReadOnlyList<ChannelNode> current, int depth, List<FlatChannelEntry> output)
+        {
+            foreach (ChannelNode node in current)
+            {
+                output.Add(new FlatChannelEntry(node.Channel, depth));
+                Walk(node.Children, depth + 1, output);
+            }
+        }
+    }
+
+    private static List<ChannelNode> BuildChildren(
+        List<Channel> items,
+        Dictionary<string, List<Channel>> byParent,
+        HashSet<string> visiting)
+    {
+        var sorted = new List<Channel>(items);
+        sorted.Sort(CompareChannels);
+
+        var nodes = new List<ChannelNode>(sorted.Count);
+        foreach (Channel channel in sorted)
+        {
+            if (!visiting.Add(channel.Id))
+            {
+                continue;
+            }
+
+            IReadOnlyList<ChannelNode> children = byParent.TryGetValue(channel.Id, out List<Channel>? childItems)
+                ? BuildChildren(childItems, byParent, visiting)
+                : [];
+            visiting.Remove(channel.Id);
+            nodes.Add(new ChannelNode(channel, children));
+        }
+
+        return nodes;
+    }
+
+    private static int CompareChannels(Channel a, Channel b)
+    {
+        int byPosition = a.Position.CompareTo(b.Position);
+        if (byPosition != 0)
+        {
+            return byPosition;
+        }
+
+        int byLowerName = string.CompareOrdinal(a.Name.ToLowerInvariant(), b.Name.ToLowerInvariant());
+        if (byLowerName != 0)
+        {
+            return byLowerName;
+        }
+
+        int byName = string.CompareOrdinal(a.Name, b.Name);
+        if (byName != 0)
+        {
+            return byName;
+        }
+
+        return string.CompareOrdinal(a.Id, b.Id);
     }
 
     private static IReadOnlyList<Channel> FilterChannels(IReadOnlyList<Channel> channels, string query)

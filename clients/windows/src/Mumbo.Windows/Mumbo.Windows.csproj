@@ -36,4 +36,10 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
   </ItemGroup>
+
+  <ItemGroup Condition="Exists('$(MumboCoreNativeDir)\mumbo_voice.dll')">
+    <Content Include="$(MumboCoreNativeDir)\mumbo_voice.dll" Link="mumbo_voice.dll">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
 </Project>
