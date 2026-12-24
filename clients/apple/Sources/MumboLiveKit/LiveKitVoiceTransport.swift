@@ -1,6 +1,9 @@
 import Foundation
 import LiveKit
 import MumboCore
+#if os(iOS)
+import AVFAudio
+#endif
 
 /// `VoiceTransport` implementation backed by `livekit/client-sdk-swift` v2.
 ///
@@ -65,7 +68,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public var onE2EEStateChange: ((MumboE2EEState) -> Void)?
     public var onE2EEKeyRotation: ((MumboE2EEKeyRotationEvent) -> Void)?
     public var onE2EEDecryptionFailure: ((MumboE2EEDecryptionFailureEvent) -> Void)?
+    public var onAudioHealthWarning: ((String) -> Void)?
     public var chatTransportMode: MumboChatTransportMode = .textStream
+    public let audioSessionCoordinator: MumboAudioSessionCoordinator
+    public var inStreamAudioGatingEnabled: Bool = true
+    public var hardwareMutePolicy: MumboHardwareMutePolicy = .default
 
     private var room: Room?
     private var delegateProxy: RoomDelegateProxy?
@@ -74,6 +81,13 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var e2eeParticipantIDsWithKeys: Set<String> = []
     private var hasStagedE2EEKey: Bool = false
     private var meteringTask: Task<Void, Never>?
+    private var healthWatchdogTask: Task<Void, Never>?
+    private var healthWatchdog = MumboAudioHealthWatchdog()
+    private var bluetoothMuteLock = MumboBluetoothMuteIntentLock()
+    private var currentTransmitMode: MumboTransmitMode = .vad
+    #if os(iOS)
+    private var routeChangeObserver: NSObjectProtocol?
+    #endif
     private var qosSamplingTask: Task<Void, Never>?
     private var lastQoSSampleUptime: UInt64 = 0
     private var switchTask: Task<Void, Never>?
@@ -99,8 +113,16 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
-    public init(connectionOptions: VoiceConnectionOptions = .default) {
+    public init(
+        connectionOptions: VoiceConnectionOptions = .default,
+        audioSessionCoordinator: MumboAudioSessionCoordinator? = nil
+    ) {
         self.connectionOptions = connectionOptions
+        #if os(iOS)
+        self.audioSessionCoordinator = audioSessionCoordinator ?? MumboAudioSessionCoordinator(driver: IOSAVAudioSessionDriver())
+        #else
+        self.audioSessionCoordinator = audioSessionCoordinator ?? MumboAudioSessionCoordinator()
+        #endif
     }
 
     public func connect(using joinToken: JoinTokenResponse) async throws {
@@ -125,6 +147,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         let previousParticipantIDs = e2eeParticipantIDsWithKeys
         detachNoiseCancellationProcessor()
         LiveKitAudioRackBridge.shared.detachProcessors()
+        stopHealthWatchdog()
+        stopObservingRouteChanges()
         stopQoSSamplingLoop()
         stopMeteringLoop()
         resetRemoteVolumeQueue()
@@ -230,6 +254,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         refreshAudioDevices()
 
         do {
+            // 4-whitelist serial ownership handoff: reclaim any local monitor engine BEFORE LiveKit owns AudioManager.
+            try audioSessionCoordinator.acquire(.activeCall)
+
             try await newRoom.registerRpcMethod(Self.channelSwitchRPCMethod) { [weak self, weak sourceRoom = newRoom] data in
                 guard let self else {
                     return Self.rejectedAckJSON(requestID: data.requestId, errorCode: "transport_released", message: "Transport released")
@@ -254,10 +281,13 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
             try await registerStructuredHandlers(on: newRoom)
             LiveKitAudioRackBridge.shared.attachProcessors()
+            syncInputGateState()
             attachNoiseCancellationProcessorIfNeeded()
             applyAllRemoteAudioPlayoutVolumes(in: newRoom)
 
-            let shouldEnableMic = !isMuted && !isDeafened
+            let shouldEnableMic = inStreamAudioGatingEnabled
+                ? !isDeafened
+                : (!isMuted && !isDeafened)
             try await newRoom.localParticipant.setMicrophone(
                 enabled: shouldEnableMic,
                 captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: effectiveConfig),
@@ -268,6 +298,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             guard expectedGeneration == connectionGeneration, self.room === newRoom else {
                 await cleanupStructuredHandlers(on: newRoom)
                 LiveKitAudioRackBridge.shared.detachProcessors()
+                stopHealthWatchdog()
+                stopObservingRouteChanges()
+                audioSessionCoordinator.release(.activeCall)
                 newRoom.remove(delegate: proxy)
                 await newRoom.unregisterRpcMethod(Self.channelSwitchRPCMethod)
                 await newRoom.disconnect()
@@ -286,6 +319,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             }
             sfuChannelMediaACL = Self.channelMediaACL(from: newRoom.localParticipant.permissions)
             refreshAudioDevices()
+            startObservingRouteChanges()
+            startHealthWatchdog()
             startMeteringLoop()
             startQoSSamplingLoop()
             rebuildParticipants()
@@ -302,6 +337,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
             detachNoiseCancellationProcessor()
             LiveKitAudioRackBridge.shared.detachProcessors()
+            stopHealthWatchdog()
+            stopObservingRouteChanges()
+            audioSessionCoordinator.release(.activeCall)
             stopQoSSamplingLoop()
             stopMeteringLoop()
             stopObservingAudioDevices()
@@ -333,6 +371,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         switchTask = nil
         detachNoiseCancellationProcessor()
         LiveKitAudioRackBridge.shared.detachProcessors()
+        stopHealthWatchdog()
+        stopObservingRouteChanges()
+        LiveKitAudioRackBridge.shared.inputGate.setSelfMuted(true)
+        audioSessionCoordinator.release(.activeCall)
         stopQoSSamplingLoop()
         stopMeteringLoop()
         stopObservingAudioDevices()
@@ -620,17 +662,22 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     public func setMuted(_ muted: Bool) async throws {
         isMuted = muted
+        bluetoothMuteLock.userExplicitlySetMute(muted)
         if muted {
             localAudioLevel = 0.0
         }
+        LiveKitAudioRackBridge.shared.inputGate.setSelfMuted(muted)
         if let room, case .connected = connectionState {
-            let shouldEnableMic = !muted && !isDeafened
-            try await room.localParticipant.setMicrophone(
-                enabled: shouldEnableMic,
-                captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
-                publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig)
-            )
-            lastPublishedAudioConfig = audioProcessingConfig
+            let shouldUpdateHardware = !inStreamAudioGatingEnabled || hardwareMutePolicy.muteHardwareOnExplicitMute
+            if shouldUpdateHardware {
+                let shouldEnableMic = !muted && !isDeafened
+                try await room.localParticipant.setMicrophone(
+                    enabled: shouldEnableMic,
+                    captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
+                    publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig)
+                )
+                lastPublishedAudioConfig = audioProcessingConfig
+            }
         }
         rebuildParticipants()
     }
@@ -641,10 +688,15 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             isMuted = true
             localAudioLevel = 0.0
         }
+        bluetoothMuteLock.userExplicitlySetMute(isMuted)
+        LiveKitAudioRackBridge.shared.inputGate.setDeafened(deafened)
+        if !deafened {
+            LiveKitAudioRackBridge.shared.inputGate.setSelfMuted(isMuted)
+        }
         if let room {
             applyAllRemoteAudioPlayoutVolumes(in: room)
             if case .connected = connectionState {
-                let shouldEnableMic = !isMuted && !deafened
+                let shouldEnableMic = inStreamAudioGatingEnabled ? !deafened : (!isMuted && !deafened)
                 try await room.localParticipant.setMicrophone(
                     enabled: shouldEnableMic,
                     captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
@@ -654,6 +706,168 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             }
         }
         rebuildParticipants()
+    }
+
+    /// Zero-glitch hot-mic PTT gate toggle: never calls `setMicrophone(enabled:)` so
+    /// the WebRTC capture track remains warm with zero first-syllable clipping.
+    public func setPushToTalkActive(_ active: Bool) async {
+        guard currentTransmitMode == .ptt else { return }
+        if active && isDeafened { return }
+        let nextMuted = !active
+        isMuted = nextMuted
+        bluetoothMuteLock.userExplicitlySetMute(nextMuted)
+        if nextMuted {
+            localAudioLevel = 0.0
+        }
+        let gate = LiveKitAudioRackBridge.shared.inputGate
+        gate.setSelfMuted(nextMuted)
+        gate.setPTTActive(active)
+        if !inStreamAudioGatingEnabled, let room, case .connected = connectionState {
+            try? await room.localParticipant.setMicrophone(
+                enabled: active && !isDeafened,
+                captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
+                publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig)
+            )
+            lastPublishedAudioConfig = audioProcessingConfig
+        }
+        rebuildParticipants()
+    }
+
+    public func setTransmitMode(_ mode: MumboTransmitMode) {
+        currentTransmitMode = mode
+        LiveKitAudioRackBridge.shared.inputGate.setMode(
+            MumboInStreamTransmitMode(transmitMode: mode),
+            blankingSeconds: hardwareMutePolicy.modeSwitchBlankingSeconds
+        )
+    }
+
+    public func setVADConfiguration(_ configuration: MumboVADConfiguration) {
+        LiveKitAudioRackBridge.shared.inputGate.updateVADConfiguration(configuration)
+    }
+
+    /// Filters system-initiated mute callbacks through the `1.5s` Bluetooth route-change lock.
+    /// Returns `true` if accepted, or `false` if rejected to preserve the user's mute intent.
+    @discardableResult
+    public func handleSystemMuteStateUpdate(_ systemMuted: Bool) -> Bool {
+        bluetoothMuteLock.shouldAcceptSystemMuteCallback(
+            systemMuted: systemMuted,
+            nowUptimeNs: mumboMonotonicNowNs()
+        )
+    }
+
+    private func syncInputGateState() {
+        let gate = LiveKitAudioRackBridge.shared.inputGate
+        gate.setMode(
+            MumboInStreamTransmitMode(transmitMode: currentTransmitMode),
+            blankingSeconds: hardwareMutePolicy.modeSwitchBlankingSeconds
+        )
+        gate.setDeafened(isDeafened)
+        if !isDeafened {
+            gate.setSelfMuted(isMuted)
+        }
+        gate.setPTTActive(false)
+    }
+
+    // MARK: - 5s Bidirectional Callback Health Watchdog & iOS Route-Change Lock
+
+    private func startHealthWatchdog() {
+        stopHealthWatchdog()
+        guard !LiveKitAudioRackBridge.shared.isSafeModeEnabled else { return }
+        LiveKitAudioRackBridge.shared.healthTracker.beginMonitoring()
+        healthWatchdog.setActiveCall(true)
+
+        healthWatchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled,
+                      let self,
+                      let activeRoom = self.room,
+                      case .connected = self.connectionState
+                else {
+                    break
+                }
+                let now = mumboMonotonicNowNs()
+                let snapshot = LiveKitAudioRackBridge.shared.healthTracker.snapshot()
+                let decision = self.healthWatchdog.evaluate(snapshot: snapshot, nowUptimeNs: now)
+                if case let .triggerRecovery(directions, attempt, _, notifyUser) = decision {
+                    if notifyUser {
+                        let dirList = directions.map(\.rawValue).sorted().joined(separator: ", ")
+                        self.onAudioHealthWarning?(
+                            "Audio callback stalled (\(dirList)). Attempting recovery #\(attempt)…"
+                        )
+                    }
+                    await self.attemptAudioRecovery(in: activeRoom)
+                }
+
+                // Optional prolonged-silence hardware mute fallback (disabled when nil).
+                if self.inStreamAudioGatingEnabled,
+                   !self.isDeafened,
+                   LiveKitAudioRackBridge.shared.inputGate.shouldHardwareMuteForProlongedSilence(
+                       policy: self.hardwareMutePolicy,
+                       nowUptimeNs: now
+                   ),
+                   activeRoom.localParticipant.isMicrophoneEnabled()
+                {
+                    try? await activeRoom.localParticipant.setMicrophone(enabled: false)
+                }
+            }
+        }
+    }
+
+    private func stopHealthWatchdog() {
+        healthWatchdogTask?.cancel()
+        healthWatchdogTask = nil
+        healthWatchdog.setActiveCall(false)
+        LiveKitAudioRackBridge.shared.healthTracker.stopMonitoring()
+    }
+
+    private func attemptAudioRecovery(in activeRoom: Room) async {
+        guard self.room === activeRoom, case .connected = connectionState else { return }
+        LiveKitAudioRackBridge.shared.detachProcessors()
+        LiveKitAudioRackBridge.shared.attachProcessors()
+        let shouldEnableMic = inStreamAudioGatingEnabled ? !isDeafened : (!isMuted && !isDeafened)
+        if shouldEnableMic {
+            try? await activeRoom.localParticipant.setMicrophone(
+                enabled: true,
+                captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
+                publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig)
+            )
+            lastPublishedAudioConfig = audioProcessingConfig
+        }
+    }
+
+    private func startObservingRouteChanges() {
+        #if os(iOS)
+        stopObservingRouteChanges()
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            guard let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason),
+                  reason == .newDeviceAvailable
+            else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.bluetoothMuteLock.lock(
+                    savedMuted: self.isMuted,
+                    nowUptimeNs: mumboMonotonicNowNs()
+                )
+            }
+        }
+        #endif
+    }
+
+    private func stopObservingRouteChanges() {
+        #if os(iOS)
+        if let observer = routeChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+            routeChangeObserver = nil
+        }
+        #endif
     }
 
     // MARK: - ACL-Gated Screen Sharing & Optional Video
@@ -1687,6 +1901,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         localDataTracksByName.removeAll()
         detachNoiseCancellationProcessor()
         LiveKitAudioRackBridge.shared.detachProcessors()
+        stopHealthWatchdog()
+        stopObservingRouteChanges()
+        LiveKitAudioRackBridge.shared.inputGate.setSelfMuted(true)
+        audioSessionCoordinator.release(.activeCall)
         stopQoSSamplingLoop()
         stopMeteringLoop()
         stopObservingAudioDevices()
@@ -2348,3 +2566,49 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
         }
     }
 }
+
+#if os(iOS)
+private final class IOSAVAudioSessionDriver: MumboAudioSessionDriver, @unchecked Sendable {
+    func startLocalMonitor() throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(
+            .playAndRecord,
+            mode: .voiceChat,
+            options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
+        )
+        try session.setActive(true)
+    }
+
+    func stopLocalMonitor() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    func enterActiveCallMode() throws {
+        // LiveKit AudioManager takes over active voice session after local monitor stops.
+    }
+
+    func leaveActiveCallMode() {
+        // Hand control back to coordinator reconciliation.
+    }
+
+    func deactivateToAmbient() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
+        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    func currentPermissionStatus() -> MumboAudioPermissionStatus {
+        switch AVAudioApplication.shared.recordPermission {
+        case .granted: return .granted
+        case .denied: return .denied
+        case .undetermined: return .undetermined
+        @unknown default: return .denied
+        }
+    }
+
+    func requestMicrophonePermission() async -> Bool {
+        await AVAudioApplication.requestRecordPermission()
+    }
+}
+#endif

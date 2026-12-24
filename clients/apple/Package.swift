@@ -34,8 +34,13 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CMumboAtomics",
+            dependencies: [],
+            publicHeadersPath: "include"
+        ),
+        .target(
             name: "MumboCore",
-            dependencies: []
+            dependencies: ["CMumboAtomics"]
         ),
         .target(
             name: "MumboUI",

@@ -7,12 +7,24 @@ import MumboCore
 public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDelegate, @unchecked Sendable {
     public let trackKey: String
     public let chain: MumboAudioUnitDSPChain
+    public let audioGate: MumboInStreamAudioGate?
+    public let healthTracker: MumboAudioCallbackHealthTracker?
 
+    private let isInputTrack: Bool
+    private var sampleRateHz: Int = 48_000
     private var channelPointers: [UnsafeMutablePointer<Float>] = []
 
-    public init(trackKey: String, chain: MumboAudioUnitDSPChain) {
+    public init(
+        trackKey: String,
+        chain: MumboAudioUnitDSPChain,
+        audioGate: MumboInStreamAudioGate? = nil,
+        healthTracker: MumboAudioCallbackHealthTracker? = nil
+    ) {
         self.trackKey = trackKey
         self.chain = chain
+        self.audioGate = audioGate
+        self.healthTracker = healthTracker
+        self.isInputTrack = (trackKey == MumboTrackKey.input.rawKey)
         super.init()
     }
 
@@ -22,12 +34,25 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
 
     public func audioProcessingInitialize(sampleRate sampleRateHz: Int, channels: Int) {
         let clamped = max(1, min(2, channels))
+        self.sampleRateHz = max(8_000, sampleRateHz)
         channelPointers = []
         channelPointers.reserveCapacity(clamped)
         chain.configure(sampleRate: sampleRateHz, channels: clamped, maxFrames: max(1_024, sampleRateHz / 25))
     }
 
     public func audioProcessingProcess(audioBuffer: LKAudioBuffer) {
+        defer {
+            // Lock-free, zero-allocation, zero-ObjC timestamp stamp.
+            // Silent frames also update health timestamps so silence is never mistaken for a stall.
+            if let healthTracker {
+                if isInputTrack {
+                    healthTracker.recordInputCallback()
+                } else {
+                    healthTracker.recordOutputCallback()
+                }
+            }
+        }
+
         let channels = audioBuffer.channels
         let frames = audioBuffer.frames
         guard channels > 0, frames > 0 else { return }
@@ -43,6 +68,15 @@ public final class LiveKitAudioRackProcessor: NSObject, AudioCustomProcessingDel
         channelPointers.withUnsafeBufferPointer { bufferPtr in
             guard let base = bufferPtr.baseAddress else { return }
             chain.processInPlace(channels: base, channelCount: channels, frameCount: frames)
+            if isInputTrack, let audioGate {
+                audioGate.processInPlace(
+                    channels: base,
+                    channelCount: channels,
+                    frameCount: frames,
+                    sampleRateHz: sampleRateHz,
+                    sampleScale: 1.0 / 32_768.0
+                )
+            }
         }
     }
 
@@ -58,14 +92,20 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
 
     public let inputChain = MumboAudioUnitDSPChain(trackKey: MumboTrackKey.input.rawKey)
     public let masterBusChain = MumboAudioUnitDSPChain(trackKey: MumboTrackKey.masterBus.rawKey)
+    public let inputGate = MumboInStreamAudioGate(mode: .vad)
+    public let healthTracker = MumboAudioCallbackHealthTracker()
 
     private lazy var inputProcessor = LiveKitAudioRackProcessor(
         trackKey: MumboTrackKey.input.rawKey,
-        chain: inputChain
+        chain: inputChain,
+        audioGate: inputGate,
+        healthTracker: healthTracker
     )
     private lazy var masterBusProcessor = LiveKitAudioRackProcessor(
         trackKey: MumboTrackKey.masterBus.rawKey,
-        chain: masterBusChain
+        chain: masterBusChain,
+        audioGate: nil,
+        healthTracker: healthTracker
     )
 
     private let lock = NSLock()

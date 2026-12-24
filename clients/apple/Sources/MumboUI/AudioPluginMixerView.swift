@@ -139,6 +139,12 @@ public struct AudioPluginMixerView: View {
                 try? await Task.sleep(for: .milliseconds(80))
             }
         }
+        .onAppear {
+            try? store.acquireAudioLease(.audioMixer)
+        }
+        .onDisappear {
+            store.releaseAudioLease(.audioMixer)
+        }
     }
 
     private var safeModeBanner: some View {
