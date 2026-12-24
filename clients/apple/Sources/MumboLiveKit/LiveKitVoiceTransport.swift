@@ -83,6 +83,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public private(set) var e2eeConfiguration: MumboE2EEConfiguration = .disabled
     public private(set) var e2eeKeyIndex: Int32 = 0
     public private(set) var e2eeEpoch: UInt64 = 0
+    public private(set) var e2eeEpochID: String?
+    public private(set) var e2eeForwardSecrecyFingerprint: String?
+    public private(set) var e2eePeerCount: Int = 0
+    public private(set) var e2eeLastRotationReason: E2EEKeyEnvelope.RotationReason?
     public var onStateChange: (() -> Void)?
     public var onMediaStateChange: (() -> Void)?
     public var onRecordingStateChange: ((Bool) -> Void)?
@@ -116,6 +120,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var activeE2EEKeyMaterial: MumboE2EEKeyMaterial?
     private var e2eeParticipantIDsWithKeys: Set<String> = []
     private var hasStagedE2EEKey: Bool = false
+    private let e2eeEpochController = MumboE2EEEpochController()
+    private var e2eeEpochRotationTask: Task<Void, Never>?
     private var meteringTask: Task<Void, Never>?
     private var localLevelSmoother = MumboAudioLevelSmoother(ballistics: .local)
     private var remoteLevelSmoothers: [String: MumboAudioLevelSmoother] = [:]
@@ -328,6 +334,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         if let previousKeyProvider {
             Self.zeroizeProvider(previousKeyProvider, participantIDs: previousParticipantIDs)
         }
+        stopE2EEEpochRotationLoop()
         e2eeParticipantIDsWithKeys.removeAll()
         e2eeKeyProvider = nil
 
@@ -341,6 +348,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         let preparedKeyProvider: BaseKeyProvider?
         if effectiveE2EE.enabled {
             let provider = BaseKeyProvider(options: Self.makeKeyProviderOptions(from: effectiveE2EE))
+            e2eeEpochController.startSession(
+                roomName: joinToken.roomName,
+                localIdentity: joinToken.identity,
+                configuration: effectiveE2EE,
+                initialKey: activeE2EEKeyMaterial
+            )
             if let material = activeE2EEKeyMaterial, !material.isZeroized {
                 applyKeyMaterial(
                     material,
@@ -354,9 +367,13 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 e2eeKeyIndex = 0
                 e2eeEpoch = 0
             }
+            syncE2EEEpochMetadata()
             preparedKeyProvider = provider
             encryptionOptions = EncryptionOptions(keyProvider: provider, encryptionType: .gcm)
         } else {
+            stopE2EEEpochRotationLoop()
+            e2eeEpochController.reset()
+            syncE2EEEpochMetadata()
             preparedKeyProvider = nil
             encryptionOptions = nil
             e2eeKeyIndex = 0
@@ -495,6 +512,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     e2eeState = .active
                 } else {
                     e2eeState = .keyMismatch
+                }
+                if effectiveE2EE.mode == .sframeRatchet {
+                    startE2EEEpochRotationLoop(expectedGeneration: expectedGeneration)
                 }
             } else {
                 e2eeState = .disabled
@@ -663,9 +683,27 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         e2eeConfiguration = normalized
         if let room, case .connected = connectionState {
             hasStagedE2EEKey = false
+            if let material = activeE2EEKeyMaterial, !material.isZeroized {
+                if e2eeEpochController.localPublicKeyData == nil {
+                    e2eeEpochController.startSession(
+                        roomName: activeRoomName,
+                        localIdentity: room.localParticipant.identity?.stringValue ?? lastIdentity,
+                        configuration: normalized,
+                        initialKey: material
+                    )
+                } else {
+                    e2eeEpochController.syncKeyMaterial(material, reason: .initial)
+                }
+            }
+            syncE2EEEpochMetadata()
             let hasKey = activeE2EEKeyMaterial.map { !$0.isZeroized } ?? false
             room.setE2EEEnabled(true)
             e2eeState = hasKey ? .active : .keyMismatch
+            if normalized.mode == .sframeRatchet {
+                startE2EEEpochRotationLoop(expectedGeneration: connectionGeneration)
+            } else {
+                stopE2EEEpochRotationLoop()
+            }
         } else {
             e2eeState = .disabled
         }
@@ -711,6 +749,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             applyKeyMaterial(nextMaterial, to: provider, config: config, participantID: participantID)
             e2eeKeyIndex = provider.getCurrentKeyIndex()
         }
+        e2eeEpochController.syncKeyMaterial(nextMaterial, reason: .manual)
+        syncE2EEEpochMetadata()
 
         if case .connected = connectionState {
             e2eeState = .active
@@ -718,8 +758,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         let event = MumboE2EEKeyRotationEvent(
             keyIndex: e2eeKeyIndex,
             epoch: e2eeEpoch,
+            epochID: e2eeEpochID,
             mode: config.mode,
-            participantIdentity: localIdentity
+            reason: .manual,
+            participantIdentity: localIdentity,
+            forwardSecrecyFingerprint: e2eeForwardSecrecyFingerprint
         )
         onE2EEKeyRotation?(event)
         return event
@@ -752,6 +795,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 )
                 e2eeKeyIndex = result.keyIndex
                 e2eeEpoch = result.epoch
+                e2eeEpochController.syncKeyMaterial(existing, reason: .manual)
             } else {
                 e2eeKeyIndex = targetIndex
                 e2eeEpoch &+= 1
@@ -760,11 +804,13 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 e2eeParticipantIDsWithKeys.insert(effectiveParticipantID)
             }
         } else if let material = activeE2EEKeyMaterial, !material.isZeroized {
-            e2eeEpoch = try material.ratchetForward()
+            e2eeEpoch = try material.ratchetForward(salt: Data(config.ratchetSalt.utf8))
             e2eeKeyIndex = targetIndex
+            e2eeEpochController.syncKeyMaterial(material, reason: .manual)
         } else {
             throw MumboE2EEError.missingKeyMaterial
         }
+        syncE2EEEpochMetadata()
 
         if case .connected = connectionState {
             e2eeState = .active
@@ -772,11 +818,34 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         let event = MumboE2EEKeyRotationEvent(
             keyIndex: e2eeKeyIndex,
             epoch: e2eeEpoch,
+            epochID: e2eeEpochID,
             mode: config.mode,
-            participantIdentity: effectiveParticipantID
+            reason: .manual,
+            participantIdentity: effectiveParticipantID,
+            forwardSecrecyFingerprint: e2eeForwardSecrecyFingerprint
         )
         onE2EEKeyRotation?(event)
         return event
+    }
+
+    @discardableResult
+    public func recoverE2EEKeyMismatch() async throws -> MumboE2EEKeyRotationEvent {
+        let config = e2eeConfiguration.normalized()
+        guard config.enabled else {
+            throw MumboE2EEError.notEnabled
+        }
+        if e2eeEpochController.localPublicKeyData == nil {
+            e2eeEpochController.startSession(
+                roomName: activeRoomName,
+                localIdentity: room?.localParticipant.identity?.stringValue ?? lastIdentity,
+                configuration: config,
+                initialKey: activeE2EEKeyMaterial
+            )
+        }
+        let transition = try e2eeEpochController.recoverFromKeyMismatch()
+        installEpochTransition(transition, config: config)
+        await dispatchE2EEEnvelopes(transition.envelopes)
+        return transition.event
     }
 
     public func clearE2EEKeys() async {
@@ -784,6 +853,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     private func clearE2EEKeysSync(nextState: MumboE2EEState = .disabled) {
+        stopE2EEEpochRotationLoop()
+        e2eeEpochController.reset()
         if let provider = e2eeKeyProvider {
             Self.zeroizeProvider(provider, participantIDs: e2eeParticipantIDsWithKeys)
         }
@@ -796,7 +867,232 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         e2eeConfiguration = .disabled
         e2eeKeyIndex = 0
         e2eeEpoch = 0
+        e2eeEpochID = nil
+        e2eeForwardSecrecyFingerprint = nil
+        e2eePeerCount = 0
+        e2eeLastRotationReason = nil
         e2eeState = nextState
+    }
+
+    private func syncE2EEEpochMetadata() {
+        e2eeEpochID = e2eeEpochController.epochID
+        e2eeForwardSecrecyFingerprint = e2eeEpochController.forwardSecrecyFingerprint
+        e2eePeerCount = e2eeEpochController.peerCount
+        e2eeLastRotationReason = e2eeEpochController.lastRotationReason
+    }
+
+    private func installEpochTransition(_ transition: MumboE2EEEpochTransition, config: MumboE2EEConfiguration) {
+        activeE2EEKeyMaterial = transition.keyMaterial
+        let localIdentity = room?.localParticipant.identity?.stringValue ?? (lastIdentity.isEmpty ? nil : lastIdentity)
+        if let provider = e2eeKeyProvider {
+            let participantID = config.sharedKeyMode ? nil : localIdentity
+            applyKeyMaterial(transition.keyMaterial, to: provider, config: config, participantID: participantID)
+            e2eeKeyIndex = provider.getCurrentKeyIndex()
+        } else {
+            e2eeKeyIndex = transition.event.keyIndex
+        }
+        e2eeEpoch = transition.event.epoch
+        syncE2EEEpochMetadata()
+        if case .connected = connectionState {
+            room?.setE2EEEnabled(true)
+            e2eeState = .active
+        }
+        onE2EEKeyRotation?(transition.event)
+    }
+
+    private func startE2EEEpochRotationLoop(expectedGeneration: UInt64) {
+        stopE2EEEpochRotationLoop()
+        let ttl = e2eeConfiguration.epochTTLSeconds
+        let pollSeconds = max(5.0, min(30.0, ttl / 4.0))
+        e2eeEpochRotationTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(pollSeconds))
+                guard !Task.isCancelled, let self else { break }
+                guard self.connectionGeneration == expectedGeneration,
+                      case .connected = self.connectionState,
+                      self.e2eeConfiguration.enabled,
+                      self.e2eeConfiguration.mode == .sframeRatchet else {
+                    break
+                }
+                if let transition = try? self.e2eeEpochController.rotateIfTTLExpired() {
+                    self.installEpochTransition(transition, config: self.e2eeConfiguration)
+                    await self.dispatchE2EEEnvelopes(transition.envelopes)
+                }
+            }
+        }
+    }
+
+    private func stopE2EEEpochRotationLoop() {
+        e2eeEpochRotationTask?.cancel()
+        e2eeEpochRotationTask = nil
+    }
+
+    private func dispatchE2EEEnvelopes(_ envelopes: [E2EEKeyEnvelope]) async {
+        guard let room, case .connected = connectionState else { return }
+        for envelope in envelopes {
+            guard let recipient = envelope.recipientIdentity, !recipient.isEmpty else { continue }
+            guard let payload = try? MumboE2EEEnvelopeWireCodec.encode(envelope, encoder: encoder) else { continue }
+            _ = try? await room.localParticipant.performRpc(
+                destinationIdentity: Participant.Identity(from: recipient),
+                method: MumboRealtimeTopics.rpcE2EEKeyExchange,
+                payload: payload,
+                responseTimeout: MumboStreamLimits.defaultRPCTimeoutSeconds,
+                maxRoundTripLatency: MumboStreamLimits.defaultRPCMaxRoundTripLatencySeconds
+            )
+        }
+    }
+
+    private func announceLocalE2EEPublicKey(to recipientIdentity: String) async {
+        guard let room,
+              case .connected = connectionState,
+              e2eeConfiguration.enabled,
+              e2eeConfiguration.mode == .sframeRatchet,
+              let pubKeyB64 = e2eeEpochController.localPublicKeyB64 else {
+            return
+        }
+        let localID = room.localParticipant.identity?.stringValue ?? lastIdentity
+        guard !localID.isEmpty, recipientIdentity != localID else { return }
+        let announcement = MumboE2EEPublicKeyAnnouncement(
+            participantIdentity: localID,
+            publicKeyB64: pubKeyB64,
+            epoch: e2eeEpoch
+        )
+        guard let payload = try? announcement.encodedPayload(encoder: encoder) else { return }
+        _ = try? await room.localParticipant.performRpc(
+            destinationIdentity: Participant.Identity(from: recipientIdentity),
+            method: MumboRealtimeTopics.rpcE2EEPublicKey,
+            payload: payload,
+            responseTimeout: MumboStreamLimits.defaultRPCTimeoutSeconds,
+            maxRoundTripLatency: MumboStreamLimits.defaultRPCMaxRoundTripLatencySeconds
+        )
+    }
+
+    private func handleIncomingE2EEPublicKeyRPC(
+        payload: String,
+        callerIdentity: String,
+        sourceRoom: Room?
+    ) async -> String {
+        guard let room, let sourceRoom, sourceRoom === room,
+              e2eeConfiguration.enabled,
+              e2eeConfiguration.mode == .sframeRatchet else {
+            return "{\"accepted\":false}"
+        }
+        let localID = room.localParticipant.identity?.stringValue ?? lastIdentity
+        switch MumboE2EEPublicKeyAnnouncement.decodeRemote(
+            payload: payload,
+            callerIdentity: callerIdentity,
+            localIdentity: localID,
+            decoder: decoder
+        ) {
+        case .failure:
+            return "{\"accepted\":false}"
+        case let .success(announcement):
+            guard let pubData = Data(base64Encoded: announcement.publicKeyB64) else {
+                return "{\"accepted\":false}"
+            }
+            if activeE2EEKeyMaterial != nil {
+                if let transition = try? e2eeEpochController.handleParticipantJoined(
+                    announcement.participantIdentity,
+                    publicKeyData: pubData
+                ) {
+                    installEpochTransition(transition, config: e2eeConfiguration)
+                    await dispatchE2EEEnvelopes(transition.envelopes)
+                }
+            } else {
+                try? e2eeEpochController.registerPeerPublicKey(
+                    pubData,
+                    participantIdentity: announcement.participantIdentity
+                )
+                syncE2EEEpochMetadata()
+            }
+            return "{\"accepted\":true}"
+        }
+    }
+
+    private func handleIncomingE2EEKeyExchangeRPC(
+        payload: String,
+        callerIdentity: String,
+        sourceRoom: Room?
+    ) async -> String {
+        guard let room, let sourceRoom, sourceRoom === room,
+              e2eeConfiguration.enabled else {
+            return "{\"accepted\":false}"
+        }
+        let localID = room.localParticipant.identity?.stringValue ?? lastIdentity
+        switch MumboE2EEEnvelopeWireCodec.decodeRemote(
+            payload: payload,
+            callerIdentity: callerIdentity,
+            localIdentity: localID,
+            decoder: decoder
+        ) {
+        case .failure:
+            return "{\"accepted\":false}"
+        case let .success(envelope):
+            do {
+                let transition = try e2eeEpochController.applyIncomingEnvelope(
+                    envelope,
+                    verifiedSenderIdentity: callerIdentity,
+                    allowRecovery: e2eeState == .keyMismatch
+                )
+                installEpochTransition(transition, config: e2eeConfiguration)
+                return "{\"accepted\":true}"
+            } catch {
+                e2eeState = .keyMismatch
+                onE2EEDecryptionFailure?(
+                    MumboE2EEDecryptionFailureEvent(
+                        participantIdentity: callerIdentity,
+                        trackSID: nil,
+                        source: .dataChannel,
+                        reason: "envelope_open_failed"
+                    )
+                )
+                return "{\"accepted\":false}"
+            }
+        }
+    }
+
+    fileprivate func handleRemoteParticipantConnected(
+        participantIdentity: String,
+        sourceRoom: Room?
+    ) {
+        guard let room, let sourceRoom, sourceRoom === room else { return }
+        rebuildParticipants()
+        guard e2eeConfiguration.enabled, e2eeConfiguration.mode == .sframeRatchet else { return }
+        let expectedGeneration = connectionGeneration
+        Task { [weak self] in
+            guard let self, self.connectionGeneration == expectedGeneration else { return }
+            await self.announceLocalE2EEPublicKey(to: participantIdentity)
+            guard self.connectionGeneration == expectedGeneration,
+                  let material = self.activeE2EEKeyMaterial, !material.isZeroized else {
+                return
+            }
+            if let transition = try? self.e2eeEpochController.handleParticipantJoined(participantIdentity) {
+                self.installEpochTransition(transition, config: self.e2eeConfiguration)
+                await self.dispatchE2EEEnvelopes(transition.envelopes)
+            }
+        }
+    }
+
+    fileprivate func handleRemoteParticipantDisconnected(
+        participantIdentity: String,
+        sourceRoom: Room?
+    ) {
+        guard let room, let sourceRoom, sourceRoom === room else { return }
+        rebuildParticipants()
+        guard e2eeConfiguration.enabled,
+              e2eeConfiguration.mode == .sframeRatchet,
+              let material = activeE2EEKeyMaterial,
+              !material.isZeroized else {
+            return
+        }
+        let expectedGeneration = connectionGeneration
+        Task { [weak self] in
+            guard let self, self.connectionGeneration == expectedGeneration else { return }
+            if let transition = try? self.e2eeEpochController.handleParticipantLeft(participantIdentity) {
+                self.installEpochTransition(transition, config: self.e2eeConfiguration)
+                await self.dispatchE2EEEnvelopes(transition.envelopes)
+            }
+        }
     }
 
     private static func zeroizeProvider(_ provider: BaseKeyProvider, participantIDs: Set<String>) {
@@ -854,6 +1150,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         let keySize: KeySize = (config.keySize == .bits128) ? .bits128 : .bits256
         return KeyProviderOptions(
             sharedKey: config.sharedKeyMode,
+            ratchetSalt: Data(config.ratchetSalt.utf8),
             ratchetWindowSize: config.ratchetWindowSize,
             failureTolerance: config.failureTolerance,
             keyRingSize: config.keyRingSize,
@@ -3496,6 +3793,22 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 )
             }
         }
+        try await targetRoom.registerRpcMethod(MumboRealtimeTopics.rpcE2EEPublicKey) { [weak self, weak sourceRoom = targetRoom] data in
+            guard let self else { return "{\"accepted\":false}" }
+            return await self.handleIncomingE2EEPublicKeyRPC(
+                payload: data.payload,
+                callerIdentity: data.callerIdentity.stringValue,
+                sourceRoom: sourceRoom
+            )
+        }
+        try await targetRoom.registerRpcMethod(MumboRealtimeTopics.rpcE2EEKeyExchange) { [weak self, weak sourceRoom = targetRoom] data in
+            guard let self else { return "{\"accepted\":false}" }
+            return await self.handleIncomingE2EEKeyExchangeRPC(
+                payload: data.payload,
+                callerIdentity: data.callerIdentity.stringValue,
+                sourceRoom: sourceRoom
+            )
+        }
         for (method, handler) in pendingRPCHandlers {
             await targetRoom.unregisterRpcMethod(method)
             try await targetRoom.registerRpcMethod(method) { invocation in
@@ -3529,6 +3842,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         for topic in MumboRealtimeTopics.defaultByteTopics {
             await targetRoom.unregisterByteStreamHandler(for: topic)
         }
+        await targetRoom.unregisterRpcMethod(MumboRealtimeTopics.rpcE2EEPublicKey)
+        await targetRoom.unregisterRpcMethod(MumboRealtimeTopics.rpcE2EEKeyExchange)
         for method in pendingRPCHandlers.keys {
             await targetRoom.unregisterRpcMethod(method)
         }
@@ -4142,11 +4457,23 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
     }
 
     func room(_ room: Room, participantDidConnect participant: RemoteParticipant) {
-        notifyParticipantsChanged(from: room)
+        let identity = participant.identity?.stringValue ?? ""
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleRemoteParticipantConnected(
+                participantIdentity: identity,
+                sourceRoom: sourceRoom
+            )
+        }
     }
 
     func room(_ room: Room, participantDidDisconnect participant: RemoteParticipant) {
-        notifyParticipantsChanged(from: room)
+        let identity = participant.identity?.stringValue ?? ""
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleRemoteParticipantDisconnected(
+                participantIdentity: identity,
+                sourceRoom: sourceRoom
+            )
+        }
     }
 
     func room(_ room: Room, didUpdateSpeakingParticipants participants: [Participant]) {

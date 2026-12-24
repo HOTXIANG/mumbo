@@ -2199,7 +2199,7 @@ public enum MumboE2EEState: String, Codable, CaseIterable, Equatable, Sendable {
 }
 
 /// Redacted UI-safe snapshot of SFrame E2EE status for a session.
-/// Strictly excludes raw key bytes, passphrases, and safety numbers.
+/// Strictly excludes raw key bytes, passphrases, ephemeral private keys, and safety numbers.
 public struct MumboE2EEStatus: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public let enabled: Bool
     public let state: MumboE2EEState
@@ -2207,6 +2207,10 @@ public struct MumboE2EEStatus: Equatable, Sendable, CustomStringConvertible, Cus
     public let kdf: MumboE2EEKDF
     public let keyIndex: Int32
     public let epoch: UInt64
+    public let epochID: String?
+    public let forwardSecrecyFingerprint: String?
+    public let peerCount: Int
+    public let lastRotationReason: E2EEKeyEnvelope.RotationReason?
     public let errorCode: String?
     public let error: String?
 
@@ -2217,6 +2221,10 @@ public struct MumboE2EEStatus: Equatable, Sendable, CustomStringConvertible, Cus
         kdf: .hkdf,
         keyIndex: 0,
         epoch: 0,
+        epochID: nil,
+        forwardSecrecyFingerprint: nil,
+        peerCount: 0,
+        lastRotationReason: nil,
         errorCode: nil,
         error: nil
     )
@@ -2228,6 +2236,10 @@ public struct MumboE2EEStatus: Equatable, Sendable, CustomStringConvertible, Cus
         kdf: MumboE2EEKDF = .pbkdf2,
         keyIndex: Int32 = 0,
         epoch: UInt64 = 0,
+        epochID: String? = nil,
+        forwardSecrecyFingerprint: String? = nil,
+        peerCount: Int = 0,
+        lastRotationReason: E2EEKeyEnvelope.RotationReason? = nil,
         errorCode: String? = nil,
         error: String? = nil
     ) {
@@ -2237,12 +2249,16 @@ public struct MumboE2EEStatus: Equatable, Sendable, CustomStringConvertible, Cus
         self.kdf = kdf
         self.keyIndex = keyIndex
         self.epoch = epoch
+        self.epochID = epochID
+        self.forwardSecrecyFingerprint = forwardSecrecyFingerprint
+        self.peerCount = max(0, peerCount)
+        self.lastRotationReason = lastRotationReason
         self.errorCode = errorCode
         self.error = error
     }
 
     public var description: String {
-        "MumboE2EEStatus(enabled: \(enabled), state: \(state.rawValue), mode: \(mode.rawValue), kdf: \(kdf.rawValue), keyIndex: \(keyIndex), epoch: \(epoch), errorCode: \(errorCode ?? "none"))"
+        "MumboE2EEStatus(enabled: \(enabled), state: \(state.rawValue), mode: \(mode.rawValue), kdf: \(kdf.rawValue), keyIndex: \(keyIndex), epoch: \(epoch), epochID: \(epochID ?? "none"), fingerprint: \(forwardSecrecyFingerprint ?? "none"), peers: \(peerCount), reason: \(lastRotationReason?.rawValue ?? "none"), errorCode: \(errorCode ?? "none"))"
     }
 
     public var debugDescription: String { description }
@@ -2257,6 +2273,10 @@ public struct MumboE2EEStatus: Equatable, Sendable, CustomStringConvertible, Cus
                 "kdf": kdf.rawValue,
                 "keyIndex": keyIndex,
                 "epoch": epoch,
+                "epochID": epochID ?? "",
+                "forwardSecrecyFingerprint": forwardSecrecyFingerprint ?? "",
+                "peerCount": peerCount,
+                "lastRotationReason": lastRotationReason?.rawValue ?? "",
                 "errorCode": errorCode ?? "",
                 "error": error ?? ""
             ],
@@ -2374,12 +2394,16 @@ public enum MumboE2EEKeySize: Int, Codable, CaseIterable, Equatable, Sendable {
 }
 
 /// Non-secret configuration governing client-side SFrame E2EE behavior.
+/// Constants are aligned with Rust `mumbo-voice` (`E2eeConfig`) and LiveKit SDKs.
 public struct MumboE2EEConfiguration: Equatable, Sendable {
+    public static let defaultRatchetSalt: String = "LKFrameEncryptionKey"
     public static let defaultKeyRingSize: Int32 = 16
     public static let defaultRatchetWindowSize: Int32 = 16
+    public static let defaultEpochTTLSeconds: TimeInterval = 300
 
     public let enabled: Bool
     public let mode: E2EEMode
+    public let ratchetSalt: String
     public let keyRingSize: Int32
     public let ratchetWindowSize: Int32
     public let discardFrameWhenCryptorNotReady: Bool
@@ -2387,32 +2411,39 @@ public struct MumboE2EEConfiguration: Equatable, Sendable {
     public let keySize: MumboE2EEKeySize
     public let failureTolerance: Int32
     public let sharedKeyMode: Bool
+    public let epochTTLSeconds: TimeInterval
 
     public static let disabled = MumboE2EEConfiguration(
         enabled: false,
         mode: .none,
+        ratchetSalt: defaultRatchetSalt,
         keyRingSize: defaultKeyRingSize,
         ratchetWindowSize: 0,
         discardFrameWhenCryptorNotReady: true,
         keyDerivationAlgorithm: .hkdf,
         keySize: .bits256,
         failureTolerance: -1,
-        sharedKeyMode: true
+        sharedKeyMode: true,
+        epochTTLSeconds: defaultEpochTTLSeconds
     )
 
     public init(
         enabled: Bool,
         mode: E2EEMode,
+        ratchetSalt: String = defaultRatchetSalt,
         keyRingSize: Int32 = defaultKeyRingSize,
         ratchetWindowSize: Int32 = 0,
         discardFrameWhenCryptorNotReady: Bool = true,
         keyDerivationAlgorithm: MumboE2EEKDF = .hkdf,
         keySize: MumboE2EEKeySize = .bits256,
         failureTolerance: Int32 = -1,
-        sharedKeyMode: Bool = true
+        sharedKeyMode: Bool = true,
+        epochTTLSeconds: TimeInterval = defaultEpochTTLSeconds
     ) {
         self.enabled = enabled
         self.mode = mode
+        let trimmedSalt = ratchetSalt.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.ratchetSalt = trimmedSalt.isEmpty ? Self.defaultRatchetSalt : trimmedSalt
         self.keyRingSize = max(1, keyRingSize)
         self.ratchetWindowSize = max(0, ratchetWindowSize)
         self.discardFrameWhenCryptorNotReady = discardFrameWhenCryptorNotReady
@@ -2420,12 +2451,16 @@ public struct MumboE2EEConfiguration: Equatable, Sendable {
         self.keySize = keySize
         self.failureTolerance = failureTolerance
         self.sharedKeyMode = sharedKeyMode
+        self.epochTTLSeconds = (epochTTLSeconds.isFinite && epochTTLSeconds >= 10)
+            ? epochTTLSeconds
+            : Self.defaultEpochTTLSeconds
     }
 
     public static func forMode(
         _ mode: E2EEMode,
         keySize: MumboE2EEKeySize = .bits256,
-        sharedKeyMode: Bool = true
+        sharedKeyMode: Bool = true,
+        epochTTLSeconds: TimeInterval = defaultEpochTTLSeconds
     ) -> MumboE2EEConfiguration {
         switch mode {
         case .none:
@@ -2434,25 +2469,29 @@ public struct MumboE2EEConfiguration: Equatable, Sendable {
             return MumboE2EEConfiguration(
                 enabled: true,
                 mode: .sframeSharedKey,
+                ratchetSalt: defaultRatchetSalt,
                 keyRingSize: defaultKeyRingSize,
                 ratchetWindowSize: 0,
                 discardFrameWhenCryptorNotReady: true,
                 keyDerivationAlgorithm: .pbkdf2,
                 keySize: keySize,
                 failureTolerance: -1,
-                sharedKeyMode: sharedKeyMode
+                sharedKeyMode: sharedKeyMode,
+                epochTTLSeconds: epochTTLSeconds
             )
         case .sframeRatchet:
             return MumboE2EEConfiguration(
                 enabled: true,
                 mode: .sframeRatchet,
+                ratchetSalt: defaultRatchetSalt,
                 keyRingSize: defaultKeyRingSize,
                 ratchetWindowSize: defaultRatchetWindowSize,
                 discardFrameWhenCryptorNotReady: true,
                 keyDerivationAlgorithm: .hkdf,
                 keySize: keySize,
                 failureTolerance: -1,
-                sharedKeyMode: sharedKeyMode
+                sharedKeyMode: sharedKeyMode,
+                epochTTLSeconds: epochTTLSeconds
             )
         }
     }
@@ -2470,13 +2509,15 @@ public struct MumboE2EEConfiguration: Equatable, Sendable {
         return MumboE2EEConfiguration(
             enabled: true,
             mode: resolvedMode,
+            ratchetSalt: ratchetSalt,
             keyRingSize: max(1, keyRingSize),
             ratchetWindowSize: max(0, ratchetWindowSize),
             discardFrameWhenCryptorNotReady: discardFrameWhenCryptorNotReady,
             keyDerivationAlgorithm: keyDerivationAlgorithm,
             keySize: keySize,
             failureTolerance: failureTolerance,
-            sharedKeyMode: sharedKeyMode
+            sharedKeyMode: sharedKeyMode,
+            epochTTLSeconds: epochTTLSeconds
         )
     }
 }
@@ -2529,48 +2570,77 @@ public enum MumboE2EEError: Error, LocalizedError, Equatable, Sendable {
 public struct E2EEKeyEnvelope: Codable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public static let currentVersion = 1
 
+    public enum RotationReason: String, Codable, CaseIterable, Equatable, Sendable {
+        case initial
+        case participantJoined = "participant_joined"
+        case participantLeft = "participant_left"
+        case ttlExpired = "ttl_expired"
+        case manual
+        case recovery
+    }
+
     public let version: Int
     public let keyIndex: Int32
+    public let epoch: UInt64?
+    public let epochID: String?
     public let mode: E2EEMode
+    public let rotationReason: RotationReason?
     public let senderIdentity: String
     public let recipientIdentity: String?
     public let senderPublicKeyB64: String?
     public let ciphertextB64: String
     public let nonceB64: String?
+    public let keyFingerprint: String?
+    public let issuedAt: String?
 
     enum CodingKeys: String, CodingKey {
         case version
         case keyIndex = "key_index"
+        case epoch
+        case epochID = "epoch_id"
         case mode
+        case rotationReason = "rotation_reason"
         case senderIdentity = "sender_identity"
         case recipientIdentity = "recipient_identity"
         case senderPublicKeyB64 = "sender_public_key_b64"
         case ciphertextB64 = "ciphertext_b64"
         case nonceB64 = "nonce_b64"
+        case keyFingerprint = "key_fingerprint"
+        case issuedAt = "issued_at"
     }
 
     public init(
         version: Int = currentVersion,
         keyIndex: Int32,
+        epoch: UInt64? = nil,
+        epochID: String? = nil,
         mode: E2EEMode,
+        rotationReason: RotationReason? = nil,
         senderIdentity: String,
         recipientIdentity: String? = nil,
         senderPublicKeyB64: String? = nil,
         ciphertextB64: String,
-        nonceB64: String? = nil
+        nonceB64: String? = nil,
+        keyFingerprint: String? = nil,
+        issuedAt: String? = nil
     ) {
         self.version = version
         self.keyIndex = keyIndex
+        self.epoch = epoch
+        self.epochID = epochID
         self.mode = mode
+        self.rotationReason = rotationReason
         self.senderIdentity = senderIdentity
         self.recipientIdentity = recipientIdentity
         self.senderPublicKeyB64 = senderPublicKeyB64
         self.ciphertextB64 = ciphertextB64
         self.nonceB64 = nonceB64
+        self.keyFingerprint = keyFingerprint
+        self.issuedAt = issuedAt
     }
 
     public var description: String {
-        "E2EEKeyEnvelope(version: \(version), keyIndex: \(keyIndex), mode: \(mode.rawValue), senderIdentity: \(senderIdentity), recipientIdentity: \(recipientIdentity ?? "broadcast"), ciphertext: <redacted>, nonce: <redacted>, senderPublicKey: <redacted>)"
+        "E2EEKeyEnvelope(version: \(version), keyIndex: \(keyIndex), epoch: \(epoch.map(String.init) ?? "none"), epochID: \(epochID ?? "none"), mode: \(mode.rawValue), reason: \(rotationReason?.rawValue ?? "none"), senderIdentity: \(senderIdentity), recipientIdentity: \(recipientIdentity ?? "broadcast"), ciphertext: <redacted>, nonce: <redacted>, senderPublicKey: <redacted>)"
     }
 
     public var debugDescription: String {
@@ -2583,7 +2653,10 @@ public struct E2EEKeyEnvelope: Codable, Equatable, Sendable, CustomStringConvert
             children: [
                 "version": version,
                 "keyIndex": keyIndex,
+                "epoch": epoch ?? 0,
+                "epochID": epochID ?? "",
                 "mode": mode.rawValue,
+                "rotationReason": rotationReason?.rawValue ?? "",
                 "senderIdentity": senderIdentity,
                 "recipientIdentity": recipientIdentity ?? "",
                 "ciphertextB64": "<redacted>",
@@ -2600,21 +2673,30 @@ public struct E2EEKeyEnvelope: Codable, Equatable, Sendable, CustomStringConvert
 public struct MumboE2EEKeyRotationEvent: Equatable, Sendable {
     public let keyIndex: Int32
     public let epoch: UInt64
+    public let epochID: String?
     public let mode: E2EEMode
+    public let reason: E2EEKeyEnvelope.RotationReason?
     public let participantIdentity: String?
+    public let forwardSecrecyFingerprint: String?
     public let rotatedAt: Date
 
     public init(
         keyIndex: Int32,
         epoch: UInt64,
+        epochID: String? = nil,
         mode: E2EEMode,
+        reason: E2EEKeyEnvelope.RotationReason? = nil,
         participantIdentity: String? = nil,
+        forwardSecrecyFingerprint: String? = nil,
         rotatedAt: Date = Date()
     ) {
         self.keyIndex = keyIndex
         self.epoch = epoch
+        self.epochID = epochID
         self.mode = mode
+        self.reason = reason
         self.participantIdentity = participantIdentity
+        self.forwardSecrecyFingerprint = forwardSecrecyFingerprint
         self.rotatedAt = rotatedAt
     }
 }
@@ -2655,7 +2737,7 @@ public struct MumboE2EEDecryptionFailureEvent: Equatable, Sendable {
 public final class MumboE2EEKeyMaterial: @unchecked Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public static let minimumKeyByteCount = 16
     public static let defaultKeyByteCount = 32
-    public static let defaultRatchetSalt = Data("MumboSFrameRatchet".utf8)
+    public static let defaultRatchetSalt = Data(MumboE2EEConfiguration.defaultRatchetSalt.utf8)
 
     private let lock = NSLock()
     private var storage: [UInt8]
@@ -2988,7 +3070,12 @@ public enum MumboE2EEKeyExchange {
         senderIdentity: String,
         recipientIdentity: String,
         senderPrivateKey: Curve25519.KeyAgreement.PrivateKey = Curve25519.KeyAgreement.PrivateKey(),
-        recipientPublicKey: Curve25519.KeyAgreement.PublicKey
+        recipientPublicKey: Curve25519.KeyAgreement.PublicKey,
+        epoch: UInt64? = nil,
+        epochID: String? = nil,
+        rotationReason: E2EEKeyEnvelope.RotationReason? = nil,
+        keyFingerprint: String? = nil,
+        issuedAt: String? = nil
     ) throws -> E2EEKeyEnvelope {
         let senderID = senderIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
         let recipientID = recipientIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3015,12 +3102,17 @@ public enum MumboE2EEKeyExchange {
         return E2EEKeyEnvelope(
             version: E2EEKeyEnvelope.currentVersion,
             keyIndex: keyIndex,
+            epoch: epoch ?? keyMaterial.epoch,
+            epochID: epochID,
             mode: mode,
+            rotationReason: rotationReason,
             senderIdentity: senderID,
             recipientIdentity: recipientID,
             senderPublicKeyB64: senderPrivateKey.publicKey.rawRepresentation.base64EncodedString(),
             ciphertextB64: ciphertextWithTag.base64EncodedString(),
-            nonceB64: Data(sealedBox.nonce).base64EncodedString()
+            nonceB64: Data(sealedBox.nonce).base64EncodedString(),
+            keyFingerprint: keyFingerprint,
+            issuedAt: issuedAt
         )
     }
 
@@ -3090,6 +3182,549 @@ public enum MumboE2EEKeyExchange {
     }
 }
 #endif
+
+/// Cross-platform Forward-Secrecy SFrame epoch derivation & verification fingerprint helpers
+/// aligned byte-for-byte with Rust `mumbo-voice` (`derive_sframe_epoch_key`,
+/// `compute_fs_epoch_fingerprint`, `format_fs_epoch_id`).
+public enum MumboE2EEForwardSecrecy {
+    public static let epochInfoPrefix = "mumbo-e2ee-epoch-"
+    public static let fingerprintDomain = Data("mumbo-fs-epoch-fp-v1\0".utf8)
+
+    public static func deriveEpochKey(
+        from inputKey: Data,
+        epoch: UInt64,
+        keyIndex: Int32,
+        ratchetSalt: Data = MumboE2EEKeyMaterial.defaultRatchetSalt,
+        outputByteCount: Int = MumboE2EEKeySize.bits256.byteCount
+    ) throws -> Data {
+        guard inputKey.count >= MumboE2EEKeyMaterial.minimumKeyByteCount else {
+            throw MumboE2EEError.invalidKeyLength(
+                expectedMinimum: MumboE2EEKeyMaterial.minimumKeyByteCount,
+                actual: inputKey.count
+            )
+        }
+        guard outputByteCount == MumboE2EEKeySize.bits128.byteCount || outputByteCount == MumboE2EEKeySize.bits256.byteCount else {
+            throw MumboE2EEError.invalidKeyLength(expectedMinimum: MumboE2EEKeySize.bits128.byteCount, actual: outputByteCount)
+        }
+        guard keyIndex >= 0 && keyIndex < 256 else {
+            throw MumboE2EEError.configurationMismatch("E2EE keyIndex must be in 0..<256")
+        }
+        #if canImport(CryptoKit)
+        let info = Data("\(epochInfoPrefix)\(epoch)-index-\(keyIndex)".utf8)
+        let derived = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: inputKey),
+            salt: ratchetSalt,
+            info: info,
+            outputByteCount: outputByteCount
+        )
+        return derived.withUnsafeBytes { Data($0) }
+        #else
+        throw MumboE2EEError.keyRotationFailed("CryptoKit unavailable on this platform")
+        #endif
+    }
+
+    /// Computes a deterministic, order-independent SHA-256 Forward-Secrecy verification
+    /// fingerprint formatted as 8 uppercase 4-hex groups (`XXXX-XXXX-...`).
+    /// Never accepts or exposes raw symmetric key bytes.
+    public static func computeEpochFingerprint(
+        roomName: String,
+        epoch: UInt64,
+        keyIndex: Int32,
+        participants: [(identity: String, publicKey: Data)]
+    ) -> String {
+        let ordered = participants.sorted { lhs, rhs in
+            if lhs.identity != rhs.identity {
+                return lhs.identity < rhs.identity
+            }
+            return lhs.publicKey.lexicographicallyPrecedes(rhs.publicKey)
+        }
+
+        var material = fingerprintDomain
+        let roomData = Data(roomName.utf8)
+        var roomLen = UInt32(roomData.count).bigEndian
+        material.append(Data(bytes: &roomLen, count: MemoryLayout<UInt32>.size))
+        material.append(roomData)
+
+        var epochBE = epoch.bigEndian
+        material.append(Data(bytes: &epochBE, count: MemoryLayout<UInt64>.size))
+
+        var keyIndexBE = UInt32(bitPattern: keyIndex).bigEndian
+        material.append(Data(bytes: &keyIndexBE, count: MemoryLayout<UInt32>.size))
+
+        for entry in ordered {
+            let idData = Data(entry.identity.utf8)
+            var idLen = UInt32(idData.count).bigEndian
+            material.append(Data(bytes: &idLen, count: MemoryLayout<UInt32>.size))
+            material.append(idData)
+            var keyLen = UInt32(entry.publicKey.count).bigEndian
+            material.append(Data(bytes: &keyLen, count: MemoryLayout<UInt32>.size))
+            material.append(entry.publicKey)
+        }
+
+        #if canImport(CryptoKit)
+        let digest = Array(SHA256.hash(data: material))
+        var groups: [String] = []
+        groups.reserveCapacity(8)
+        for index in stride(from: 0, to: 16, by: 2) {
+            groups.append(String(format: "%02X%02X", digest[index], digest[index + 1]))
+        }
+        return groups.joined(separator: "-")
+        #else
+        return ""
+        #endif
+    }
+
+    /// Formats an opaque non-secret epoch identifier (`ep-<epoch>-k<keyIndex>-<prefix>`).
+    public static func formatEpochID(epoch: UInt64, keyIndex: Int32, fingerprint: String) -> String {
+        let prefix = String(fingerprint.filter { $0 != "-" }.prefix(8))
+        return prefix.isEmpty ? "ep-\(epoch)-k\(keyIndex)" : "ep-\(epoch)-k\(keyIndex)-\(prefix)"
+    }
+}
+
+/// Output of a Forward-Secrecy epoch transition containing the newly derived in-memory
+/// key material, pairwise sealed opaque envelopes for peers, and non-secret metadata.
+public struct MumboE2EEEpochTransition: Sendable {
+    public let keyMaterial: MumboE2EEKeyMaterial
+    public let envelopes: [E2EEKeyEnvelope]
+    public let event: MumboE2EEKeyRotationEvent
+
+    public init(
+        keyMaterial: MumboE2EEKeyMaterial,
+        envelopes: [E2EEKeyEnvelope],
+        event: MumboE2EEKeyRotationEvent
+    ) {
+        self.keyMaterial = keyMaterial
+        self.envelopes = envelopes
+        self.event = event
+    }
+}
+
+/// Ephemeral X25519 + HKDF-SHA256 Forward-Secrecy epoch state machine for `sframe_ratchet`.
+///
+/// Security invariants:
+/// - Ephemeral X25519 private keys and symmetric epoch keys live strictly in RAM (never persisted).
+/// - Previous epoch keys are zeroized immediately on ratchet/rotate/reset/deinit.
+/// - Every membership join, leave, TTL expiration, or recovery advances the epoch and seals
+///   opaque `E2EEKeyEnvelope` payloads for peer distribution over LiveKit RPC / Byte Streams.
+public final class MumboE2EEEpochController: @unchecked Sendable {
+    private let lock = NSLock()
+    private var roomName: String = ""
+    private var localIdentity: String = ""
+    private var configuration: MumboE2EEConfiguration = .disabled
+    private var activeKeyMaterial: MumboE2EEKeyMaterial?
+    private var peerPublicKeys: [String: Data] = [:]
+    private var _epoch: UInt64 = 0
+    private var _keyIndex: Int32 = 0
+    private var _epochID: String?
+    private var _fingerprint: String?
+    private var _lastRotationReason: E2EEKeyEnvelope.RotationReason?
+    private var _lastRotatedAt: Date?
+    #if canImport(CryptoKit)
+    private var ephemeralPrivateKey: Curve25519.KeyAgreement.PrivateKey?
+    #endif
+
+    public init() {}
+
+    deinit {
+        reset()
+    }
+
+    public var epoch: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _epoch
+    }
+
+    public var keyIndex: Int32 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _keyIndex
+    }
+
+    public var epochID: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _epochID
+    }
+
+    public var forwardSecrecyFingerprint: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _fingerprint
+    }
+
+    public var lastRotationReason: E2EEKeyEnvelope.RotationReason? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastRotationReason
+    }
+
+    public var peerCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return peerPublicKeys.count
+    }
+
+    public var localPublicKeyData: Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        #if canImport(CryptoKit)
+        return ephemeralPrivateKey?.publicKey.rawRepresentation
+        #else
+        return nil
+        #endif
+    }
+
+    public var localPublicKeyB64: String? {
+        localPublicKeyData?.base64EncodedString()
+    }
+
+    /// Initializes a new ephemeral X25519 session for `roomName` and `localIdentity`.
+    /// When `initialKey` is supplied, installs it as the initial epoch key; otherwise leaves
+    /// key material empty until configured, received via envelope, or generated via recovery.
+    public func startSession(
+        roomName: String,
+        localIdentity: String,
+        configuration: MumboE2EEConfiguration,
+        initialKey: MumboE2EEKeyMaterial? = nil,
+        now: Date = Date()
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        if activeKeyMaterial === initialKey {
+            activeKeyMaterial = nil
+        }
+        resetLocked()
+        let normalized = configuration.normalized()
+        self.roomName = roomName
+        self.localIdentity = localIdentity
+        self.configuration = normalized
+        guard normalized.enabled else { return }
+
+        #if canImport(CryptoKit)
+        self.ephemeralPrivateKey = MumboE2EEKeyExchange.generateEphemeralKeyPair()
+        #endif
+
+        if let initialKey, !initialKey.isZeroized {
+            self.activeKeyMaterial = initialKey
+            self._epoch = initialKey.epoch
+            self._keyIndex = MumboE2EEKeyMaterial.normalizedIndex(initialKey.keyIndex, ringSize: normalized.keyRingSize)
+            self._lastRotationReason = .initial
+            self._lastRotatedAt = now
+            recomputeIdentifiersLocked()
+        }
+    }
+
+    /// Updates the controller with an externally installed/rotated key without wiping the
+    /// session's ephemeral X25519 keypair or peer directory.
+    public func syncKeyMaterial(
+        _ material: MumboE2EEKeyMaterial,
+        reason: E2EEKeyEnvelope.RotationReason = .manual,
+        now: Date = Date()
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard configuration.enabled, !material.isZeroized else { return }
+        if activeKeyMaterial !== material {
+            activeKeyMaterial?.zeroize()
+            activeKeyMaterial = material
+        }
+        _epoch = material.epoch
+        _keyIndex = MumboE2EEKeyMaterial.normalizedIndex(material.keyIndex, ringSize: configuration.keyRingSize)
+        _lastRotationReason = reason
+        _lastRotatedAt = now
+        recomputeIdentifiersLocked()
+    }
+
+    /// Records a peer's 32-byte X25519 ephemeral public key bound to an SFU-verified identity.
+    public func registerPeerPublicKey(_ publicKeyData: Data, participantIdentity: String) throws {
+        let trimmed = participantIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, publicKeyData.count == 32 else {
+            throw MumboE2EEError.invalidEnvelope("peer identity and 32-byte X25519 public key are required")
+        }
+        #if canImport(CryptoKit)
+        _ = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: publicKeyData)
+        #endif
+        lock.lock()
+        defer { lock.unlock() }
+        guard trimmed != localIdentity else { return }
+        peerPublicKeys[trimmed] = publicKeyData
+        if activeKeyMaterial != nil {
+            recomputeIdentifiersLocked()
+        }
+    }
+
+    /// Ratchets the active epoch forward when a participant joins, sealing pairwise
+    /// `E2EEKeyEnvelope` payloads for all peers with registered ephemeral public keys.
+    public func handleParticipantJoined(
+        _ participantIdentity: String,
+        publicKeyData: Data? = nil,
+        now: Date = Date()
+    ) throws -> MumboE2EEEpochTransition {
+        if let publicKeyData {
+            try registerPeerPublicKey(publicKeyData, participantIdentity: participantIdentity)
+        }
+        return try advanceEpoch(
+            reason: .participantJoined,
+            mixFreshEntropy: false,
+            advanceKeyIndex: false,
+            now: now
+        )
+    }
+
+    /// Removes the departed participant's public key, mixes fresh CSPRNG entropy into the
+    /// HKDF ratchet (Post-Compromise / Backward Secrecy), advances `keyIndex`, and seals
+    /// new envelopes for all remaining peers.
+    public func handleParticipantLeft(
+        _ participantIdentity: String,
+        now: Date = Date()
+    ) throws -> MumboE2EEEpochTransition {
+        lock.lock()
+        peerPublicKeys.removeValue(forKey: participantIdentity)
+        lock.unlock()
+        return try advanceEpoch(
+            reason: .participantLeft,
+            mixFreshEntropy: true,
+            advanceKeyIndex: true,
+            now: now
+        )
+    }
+
+    /// Rotates the epoch key if `epochTTLSeconds` has elapsed since the last rotation.
+    /// Returns `nil` if the TTL has not yet expired.
+    public func rotateIfTTLExpired(now: Date = Date()) throws -> MumboE2EEEpochTransition? {
+        lock.lock()
+        let shouldRotate: Bool
+        if configuration.enabled,
+           configuration.mode == .sframeRatchet,
+           let material = activeKeyMaterial,
+           !material.isZeroized,
+           let last = _lastRotatedAt {
+            shouldRotate = now.timeIntervalSince(last) >= configuration.epochTTLSeconds
+        } else {
+            shouldRotate = false
+        }
+        lock.unlock()
+        guard shouldRotate else { return nil }
+        return try advanceEpoch(
+            reason: .ttlExpired,
+            mixFreshEntropy: false,
+            advanceKeyIndex: true,
+            now: now
+        )
+    }
+
+    /// Recovers from a `.keyMismatch` state by generating fresh CSPRNG entropy, advancing
+    /// the epoch and key ring slot, and sealing envelopes for all known peers.
+    public func recoverFromKeyMismatch(now: Date = Date()) throws -> MumboE2EEEpochTransition {
+        return try advanceEpoch(
+            reason: .recovery,
+            mixFreshEntropy: true,
+            advanceKeyIndex: true,
+            now: now
+        )
+    }
+
+    /// Opens an incoming opaque `E2EEKeyEnvelope` from an SFU-verified sender using this
+    /// session's ephemeral X25519 private key, rejects stale epochs unless `allowRecovery`
+    /// is true, and installs the unwrapped epoch symmetric key.
+    public func applyIncomingEnvelope(
+        _ envelope: E2EEKeyEnvelope,
+        verifiedSenderIdentity: String,
+        allowRecovery: Bool = false,
+        now: Date = Date()
+    ) throws -> MumboE2EEEpochTransition {
+        let sender = verifiedSenderIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sender.isEmpty, envelope.senderIdentity == sender else {
+            throw MumboE2EEError.invalidEnvelope("sender identity mismatch")
+        }
+        #if canImport(CryptoKit)
+        lock.lock()
+        defer { lock.unlock() }
+        guard configuration.enabled else {
+            throw MumboE2EEError.notEnabled
+        }
+        guard let privateKey = ephemeralPrivateKey else {
+            throw MumboE2EEError.missingKeyMaterial
+        }
+        let incomingEpoch = envelope.epoch ?? (_epoch &+ 1)
+        if !allowRecovery, activeKeyMaterial != nil, incomingEpoch < _epoch {
+            throw MumboE2EEError.invalidEnvelope("stale epoch \(incomingEpoch) < active epoch \(_epoch)")
+        }
+        let opened = try MumboE2EEKeyExchange.openEnvelope(
+            envelope,
+            recipientIdentity: localIdentity,
+            recipientPrivateKey: privateKey,
+            epoch: incomingEpoch,
+            keyRingSize: configuration.keyRingSize
+        )
+        if let senderPubB64 = envelope.senderPublicKeyB64,
+           let senderPubData = Data(base64Encoded: senderPubB64),
+           senderPubData.count == 32,
+           sender != localIdentity {
+            peerPublicKeys[sender] = senderPubData
+        }
+        activeKeyMaterial?.zeroize()
+        activeKeyMaterial = opened
+        _epoch = opened.epoch
+        _keyIndex = opened.keyIndex
+        _lastRotationReason = envelope.rotationReason ?? .manual
+        _lastRotatedAt = now
+        recomputeIdentifiersLocked()
+
+        let event = MumboE2EEKeyRotationEvent(
+            keyIndex: _keyIndex,
+            epoch: _epoch,
+            epochID: _epochID,
+            mode: configuration.mode,
+            reason: _lastRotationReason,
+            participantIdentity: sender,
+            forwardSecrecyFingerprint: _fingerprint,
+            rotatedAt: now
+        )
+        return MumboE2EEEpochTransition(keyMaterial: opened, envelopes: [], event: event)
+        #else
+        throw MumboE2EEError.keyRotationFailed("CryptoKit unavailable on this platform")
+        #endif
+    }
+
+    /// Deterministically wipes all in-memory symmetric keys, ephemeral private keys, and peer state.
+    public func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        resetLocked()
+    }
+
+    private func advanceEpoch(
+        reason: E2EEKeyEnvelope.RotationReason,
+        mixFreshEntropy: Bool,
+        advanceKeyIndex: Bool,
+        now: Date
+    ) throws -> MumboE2EEEpochTransition {
+        lock.lock()
+        defer { lock.unlock() }
+        guard configuration.enabled else {
+            throw MumboE2EEError.notEnabled
+        }
+        let nextEpoch = _epoch &+ 1
+        let nextKeyIndex = advanceKeyIndex
+            ? MumboE2EEKeyMaterial.normalizedIndex(_keyIndex &+ 1, ringSize: configuration.keyRingSize)
+            : MumboE2EEKeyMaterial.normalizedIndex(_keyIndex, ringSize: configuration.keyRingSize)
+        let targetByteCount = configuration.keySize.byteCount
+        let salt = Data(configuration.ratchetSalt.utf8)
+
+        var seedInput = Data()
+        defer { MumboE2EEKeyMaterial.secureZero(&seedInput) }
+
+        if let existing = activeKeyMaterial, !existing.isZeroized, var existingData = existing.copyKeyData() {
+            defer { MumboE2EEKeyMaterial.secureZero(&existingData) }
+            seedInput.append(existingData)
+        }
+        if mixFreshEntropy || seedInput.isEmpty {
+            var fresh = try MumboE2EEKeyMaterial.generateRandomKeyBytes(byteCount: targetByteCount)
+            defer { MumboE2EEKeyMaterial.secureZero(&fresh) }
+            seedInput.append(contentsOf: fresh)
+        }
+
+        var derivedKey = try MumboE2EEForwardSecrecy.deriveEpochKey(
+            from: seedInput,
+            epoch: nextEpoch,
+            keyIndex: nextKeyIndex,
+            ratchetSalt: salt,
+            outputByteCount: targetByteCount
+        )
+        defer { MumboE2EEKeyMaterial.secureZero(&derivedKey) }
+
+        let nextMaterial = try MumboE2EEKeyMaterial(
+            keyData: derivedKey,
+            keyIndex: nextKeyIndex,
+            epoch: nextEpoch,
+            mode: configuration.mode,
+            keyRingSize: configuration.keyRingSize
+        )
+        activeKeyMaterial?.zeroize()
+        activeKeyMaterial = nextMaterial
+        _epoch = nextEpoch
+        _keyIndex = nextKeyIndex
+        _lastRotationReason = reason
+        _lastRotatedAt = now
+        recomputeIdentifiersLocked()
+
+        var envelopes: [E2EEKeyEnvelope] = []
+        #if canImport(CryptoKit)
+        if let privateKey = ephemeralPrivateKey, !localIdentity.isEmpty {
+            let issuedAt = MediaQoSSnapshot.iso8601Now()
+            for (peerID, peerPubData) in peerPublicKeys.sorted(by: { $0.key < $1.key }) {
+                if let peerPubKey = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerPubData) {
+                    let env = try MumboE2EEKeyExchange.sealEnvelope(
+                        keyMaterial: nextMaterial,
+                        senderIdentity: localIdentity,
+                        recipientIdentity: peerID,
+                        senderPrivateKey: privateKey,
+                        recipientPublicKey: peerPubKey,
+                        epoch: _epoch,
+                        epochID: _epochID,
+                        rotationReason: reason,
+                        keyFingerprint: _fingerprint,
+                        issuedAt: issuedAt
+                    )
+                    envelopes.append(env)
+                }
+            }
+        }
+        #endif
+
+        let event = MumboE2EEKeyRotationEvent(
+            keyIndex: _keyIndex,
+            epoch: _epoch,
+            epochID: _epochID,
+            mode: configuration.mode,
+            reason: reason,
+            participantIdentity: localIdentity.isEmpty ? nil : localIdentity,
+            forwardSecrecyFingerprint: _fingerprint,
+            rotatedAt: now
+        )
+        return MumboE2EEEpochTransition(keyMaterial: nextMaterial, envelopes: envelopes, event: event)
+    }
+
+    private func recomputeIdentifiersLocked() {
+        var entries: [(identity: String, publicKey: Data)] = []
+        #if canImport(CryptoKit)
+        if let pub = ephemeralPrivateKey?.publicKey.rawRepresentation, !localIdentity.isEmpty {
+            entries.append((identity: localIdentity, publicKey: pub))
+        }
+        #endif
+        for (peerID, pub) in peerPublicKeys {
+            entries.append((identity: peerID, publicKey: pub))
+        }
+        let fp = MumboE2EEForwardSecrecy.computeEpochFingerprint(
+            roomName: roomName,
+            epoch: _epoch,
+            keyIndex: _keyIndex,
+            participants: entries
+        )
+        _fingerprint = fp.isEmpty ? nil : fp
+        _epochID = MumboE2EEForwardSecrecy.formatEpochID(epoch: _epoch, keyIndex: _keyIndex, fingerprint: fp)
+    }
+
+    private func resetLocked() {
+        activeKeyMaterial?.zeroize()
+        activeKeyMaterial = nil
+        #if canImport(CryptoKit)
+        ephemeralPrivateKey = nil
+        #endif
+        peerPublicKeys.removeAll()
+        roomName = ""
+        localIdentity = ""
+        configuration = .disabled
+        _epoch = 0
+        _keyIndex = 0
+        _epochID = nil
+        _fingerprint = nil
+        _lastRotationReason = nil
+        _lastRotatedAt = nil
+    }
+}
 
 // MARK: - Audio Loopback Monitoring Models (aligned with protocol/openapi.yaml #260)
 

@@ -60,7 +60,8 @@ use tokio_stream::Stream;
 
 use crate::{
     aggregate_audio_qos_sample, channel_switch_rpc_error_code, clamp_loopback_gain,
-    compute_audio_qos_stats, format_audio_device_error, format_audio_device_not_found_error,
+    compute_audio_qos_stats, compute_fs_epoch_fingerprint, derive_sframe_epoch_key,
+    format_audio_device_error, format_audio_device_not_found_error, format_fs_epoch_id,
     match_audio_device_index, normalize_audio_device_id, sanitize_audio_level,
     validate_server_loopback_params, zeroize_bytes, zeroize_string, AtomicAudioMeter,
     AudioDeviceInfo, AudioDeviceKind, AudioDeviceList, AudioPublishParams, AudioQoSStats,
@@ -69,8 +70,9 @@ use crate::{
     E2eeSessionController, LockFreeSpscRingBuffer, LoopbackMode, LoopbackState, LoopbackTelemetry,
     ParticipantState, ReconnectPolicy, RtcStatsSample, ServerLoopbackParams, VadConfig,
     VoiceConnectionState, VoiceError, VoiceJoinParams, VoiceMediaOptions, VoiceTransport,
-    CHANNEL_SWITCH_RPC_METHOD, E2EE_MAX_KEY_RING_SIZE, LOOPBACK_DEFAULT_GAIN, MAX_OPUS_BITRATE_BPS,
-    MIN_OPUS_BITRATE_BPS,
+    CHANNEL_SWITCH_RPC_METHOD, E2EE_DEFAULT_KEY_RING_SIZE, E2EE_DEFAULT_RATCHET_SALT,
+    E2EE_DEFAULT_RATCHET_WINDOW_SIZE, E2EE_KEY_SIZE_128_BYTES, E2EE_KEY_SIZE_256_BYTES,
+    E2EE_MAX_KEY_RING_SIZE, LOOPBACK_DEFAULT_GAIN, MAX_OPUS_BITRATE_BPS, MIN_OPUS_BITRATE_BPS,
 };
 
 fn meter_now_ms(origin: Instant) -> u64 {
@@ -169,20 +171,29 @@ pub fn map_key_derivation_algorithm(kdf: E2eeKeyDerivation) -> KeyDerivationAlgo
     }
 }
 
+/// Builds LiveKit [`KeyProviderOptions`] from a validated [`E2eeConfig`],
+/// guaranteeing cross-platform alignment of `ratchetSalt`, `ratchetWindowSize`,
+/// `keyRingSize`, `failureTolerance`, and `keyDerivationAlgorithm` with Apple.
+pub fn build_livekit_key_provider_options(
+    config: &E2eeConfig,
+) -> Result<KeyProviderOptions, VoiceError> {
+    config.validate()?;
+    Ok(KeyProviderOptions {
+        ratchet_window_size: config.ratchet_window_size,
+        ratchet_salt: config.ratchet_salt.as_bytes().to_vec(),
+        failure_tolerance: config.failure_tolerance,
+        key_ring_size: config.key_ring_size,
+        key_derivation_algorithm: map_key_derivation_algorithm(config.key_derivation),
+    })
+}
+
 /// Builds a LiveKit [`KeyProvider`] from a validated [`E2eeConfig`] and loaded
 /// key material. Fails closed if `config` is invalid or required key material is missing.
 pub fn build_livekit_key_provider(
     config: &E2eeConfig,
     e2ee: &E2eeSessionController,
 ) -> Result<KeyProvider, VoiceError> {
-    config.validate()?;
-    let options = KeyProviderOptions {
-        ratchet_window_size: config.ratchet_window_size,
-        ratchet_salt: config.ratchet_salt.as_bytes().to_vec(),
-        failure_tolerance: config.failure_tolerance,
-        key_ring_size: config.key_ring_size,
-        key_derivation_algorithm: map_key_derivation_algorithm(config.key_derivation),
-    };
+    let options = build_livekit_key_provider_options(config)?;
 
     if config.shared_key_mode {
         let material = e2ee.shared_key().ok_or_else(|| {
@@ -4093,5 +4104,44 @@ mod tests {
         adapter.disconnect_async().await.expect("disconnect");
         assert_eq!(adapter.local_audio_level(), 0.0);
         assert!(adapter.participants().is_empty());
+    }
+
+    #[test]
+    fn livekit_sframe_forward_secrecy_options_and_golden_vectors_match_apple() {
+        let cfg = E2eeConfig::for_mode("sframe_ratchet").expect("sframe_ratchet preset");
+        let opts = build_livekit_key_provider_options(&cfg).expect("key provider options");
+        assert_eq!(opts.ratchet_salt, E2EE_DEFAULT_RATCHET_SALT.as_bytes());
+        assert_eq!(opts.ratchet_window_size, E2EE_DEFAULT_RATCHET_WINDOW_SIZE);
+        assert_eq!(opts.key_ring_size, E2EE_DEFAULT_KEY_RING_SIZE);
+        assert_eq!(cfg.key_size_bytes, E2EE_KEY_SIZE_256_BYTES);
+        assert_eq!(opts.key_derivation_algorithm, KeyDerivationAlgorithm::HKDF);
+
+        let to_hex = |bytes: &[u8]| -> String {
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        let ikm: Vec<u8> = (0x00u8..0x20u8).collect();
+        let mut e1 =
+            derive_sframe_epoch_key(&ikm, 1, 0, &opts.ratchet_salt, E2EE_KEY_SIZE_256_BYTES)
+                .expect("epoch 1");
+        assert_eq!(
+            to_hex(&e1),
+            "566234adbc42097e7466b6568c1cbfa7772ea689293227ab4cc647a501c906a8"
+        );
+        let mut e1_128 =
+            derive_sframe_epoch_key(&ikm, 1, 0, &opts.ratchet_salt, E2EE_KEY_SIZE_128_BYTES)
+                .expect("epoch 1 128-bit");
+        assert_eq!(to_hex(&e1_128), "566234adbc42097e7466b6568c1cbfa7");
+
+        let fp = compute_fs_epoch_fingerprint(
+            "mumbo-vault",
+            1,
+            0,
+            &[("alice", &[0x11u8; 32]), ("bob", &[0x22u8; 32])],
+        );
+        assert_eq!(fp, "E43C-51B6-D2FE-31D2-1EAE-19B5-F6BE-F70C");
+        assert_eq!(format_fs_epoch_id(1, 0, &fp), "ep-1-k0-E43C51B6");
+
+        zeroize_bytes(&mut e1);
+        zeroize_bytes(&mut e1_128);
     }
 }

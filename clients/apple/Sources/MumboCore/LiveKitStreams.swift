@@ -13,11 +13,12 @@ public enum MumboRealtimeTopics {
     public static let textCaption = "mumbo.text.caption"
     public static let defaultTextTopics: [String] = [textChat, textTyping, textCaption]
 
-    // Byte Streams (temporary attachments, DAW preset JSON sync)
+    // Byte Streams (temporary attachments, DAW preset JSON sync, opaque E2EE envelopes)
     public static let bytesPrefix = "mumbo.bytes."
     public static let bytesAttachment = "mumbo.bytes.attachment"
     public static let bytesPreset = "mumbo.bytes.preset"
-    public static let defaultByteTopics: [String] = [bytesAttachment, bytesPreset]
+    public static let bytesE2EEEnvelope = "mumbo.bytes.e2ee_envelope"
+    public static let defaultByteTopics: [String] = [bytesAttachment, bytesPreset, bytesE2EEEnvelope]
 
     // Data Tracks (low-latency, lossy telemetry; never for reliable commands)
     public static let telemetryPrefix = "mumbo.telemetry."
@@ -30,6 +31,8 @@ public enum MumboRealtimeTopics {
     public static let rpcPing = "mumbo.rpc.ping"
     public static let rpcChannelSync = "mumbo.rpc.channel_sync"
     public static let rpcPresetRequest = "mumbo.rpc.preset_request"
+    public static let rpcE2EEPublicKey = "mumbo.rpc.e2ee_public_key"
+    public static let rpcE2EEKeyExchange = "mumbo.rpc.e2ee_key_exchange"
 
     /// Reserved prefix used internally by LiveKit SDK RPC v2 data streams.
     public static let reservedLiveKitRPCPrefix = "lk.rpc"
@@ -604,3 +607,147 @@ public struct MumboRPCInvocation: Equatable, Sendable {
 }
 
 public typealias MumboRPCHandler = @Sendable (MumboRPCInvocation) async throws -> String
+
+// MARK: - Zero-Knowledge E2EE Key Exchange Wire Payloads (LiveKit RPC / Byte Stream)
+
+/// Non-secret ephemeral public key announcement exchanged peer-to-peer over
+/// `mumbo.rpc.e2ee_public_key`. Never carries private or symmetric keys.
+public struct MumboE2EEPublicKeyAnnouncement: Codable, Equatable, Sendable {
+    public let version: Int
+    public let participantIdentity: String
+    public let publicKeyB64: String
+    public let epoch: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case participantIdentity = "participant_identity"
+        case publicKeyB64 = "public_key_b64"
+        case epoch
+    }
+
+    public init(
+        version: Int = MumboStreamLimits.payloadVersion,
+        participantIdentity: String,
+        publicKeyB64: String,
+        epoch: UInt64 = 0
+    ) {
+        self.version = version
+        self.participantIdentity = participantIdentity
+        self.publicKeyB64 = publicKeyB64
+        self.epoch = epoch
+    }
+
+    public func encodedPayload(
+        maxBytes: Int = MumboStreamLimits.maxRPCPayloadBytes,
+        encoder: JSONEncoder = JSONEncoder()
+    ) throws -> String {
+        let data = try encoder.encode(self)
+        guard data.count <= maxBytes else {
+            throw MumboStreamError.payloadTooLarge(limit: maxBytes, actual: data.count)
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw MumboStreamError.invalidPayload("failed to encode UTF-8 JSON")
+        }
+        return text
+    }
+
+    /// Decodes a remote public-key announcement and enforces SFU-verified caller identity.
+    public static func decodeRemote(
+        payload: String,
+        callerIdentity: String?,
+        localIdentity: String? = nil,
+        maxBytes: Int = MumboStreamLimits.maxRPCPayloadBytes,
+        decoder: JSONDecoder = JSONDecoder()
+    ) -> Result<MumboE2EEPublicKeyAnnouncement, MumboStreamError> {
+        let byteCount = payload.utf8.count
+        guard byteCount <= maxBytes else {
+            return .failure(.payloadTooLarge(limit: maxBytes, actual: byteCount))
+        }
+        let verifiedCaller = callerIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !verifiedCaller.isEmpty else {
+            return .failure(.unverifiedSender)
+        }
+        if let local = localIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !local.isEmpty,
+           verifiedCaller == local {
+            return .failure(.selfSenderIgnored)
+        }
+        guard let data = payload.data(using: .utf8) else {
+            return .failure(.invalidPayload("invalid UTF-8"))
+        }
+        let decoded: MumboE2EEPublicKeyAnnouncement
+        do {
+            decoded = try decoder.decode(MumboE2EEPublicKeyAnnouncement.self, from: data)
+        } catch {
+            return .failure(.invalidPayload(error.localizedDescription))
+        }
+        guard decoded.version == MumboStreamLimits.payloadVersion else {
+            return .failure(.unsupportedVersion(decoded.version))
+        }
+        guard decoded.participantIdentity == verifiedCaller else {
+            return .failure(.invalidPayload("announcement participant_identity does not match SFU caller"))
+        }
+        guard let rawKey = Data(base64Encoded: decoded.publicKeyB64), rawKey.count == 32 else {
+            return .failure(.invalidPayload("public_key_b64 must decode to 32-byte X25519 public key"))
+        }
+        return .success(decoded)
+    }
+}
+
+/// Wire codec for opaque `E2EEKeyEnvelope` payloads carried over LiveKit RPC
+/// (`mumbo.rpc.e2ee_key_exchange`) or Byte Streams (`mumbo.bytes.e2ee_envelope`).
+/// Strictly binds `sender_identity` to the SFU-verified caller identity.
+public enum MumboE2EEEnvelopeWireCodec {
+    public static func encode(
+        _ envelope: E2EEKeyEnvelope,
+        maxBytes: Int = MumboStreamLimits.maxRPCPayloadBytes,
+        encoder: JSONEncoder = JSONEncoder()
+    ) throws -> String {
+        let data = try encoder.encode(envelope)
+        guard data.count <= maxBytes else {
+            throw MumboStreamError.payloadTooLarge(limit: maxBytes, actual: data.count)
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw MumboStreamError.invalidPayload("failed to encode E2EEKeyEnvelope UTF-8 JSON")
+        }
+        return text
+    }
+
+    public static func decodeRemote(
+        payload: String,
+        callerIdentity: String?,
+        localIdentity: String? = nil,
+        maxBytes: Int = MumboStreamLimits.maxRPCPayloadBytes,
+        decoder: JSONDecoder = JSONDecoder()
+    ) -> Result<E2EEKeyEnvelope, MumboStreamError> {
+        let byteCount = payload.utf8.count
+        guard byteCount <= maxBytes else {
+            return .failure(.payloadTooLarge(limit: maxBytes, actual: byteCount))
+        }
+        let verifiedCaller = callerIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !verifiedCaller.isEmpty else {
+            return .failure(.unverifiedSender)
+        }
+        if let local = localIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !local.isEmpty,
+           verifiedCaller == local {
+            return .failure(.selfSenderIgnored)
+        }
+        guard let data = payload.data(using: .utf8) else {
+            return .failure(.invalidPayload("invalid UTF-8"))
+        }
+        let envelope: E2EEKeyEnvelope
+        do {
+            envelope = try decoder.decode(E2EEKeyEnvelope.self, from: data)
+        } catch {
+            return .failure(.invalidPayload(error.localizedDescription))
+        }
+        guard envelope.version == E2EEKeyEnvelope.currentVersion else {
+            return .failure(.unsupportedVersion(envelope.version))
+        }
+        guard envelope.senderIdentity == verifiedCaller else {
+            return .failure(.invalidPayload("envelope sender_identity does not match SFU caller"))
+        }
+        return .success(envelope)
+    }
+}

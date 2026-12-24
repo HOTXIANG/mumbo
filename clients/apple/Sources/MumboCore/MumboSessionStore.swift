@@ -1903,6 +1903,10 @@ public final class MumboSessionStore: ObservableObject {
                     kdf: config.keyDerivationAlgorithm,
                     keyIndex: voiceTransport.e2eeKeyIndex,
                     epoch: voiceTransport.e2eeEpoch,
+                    epochID: voiceTransport.e2eeEpochID,
+                    forwardSecrecyFingerprint: voiceTransport.e2eeForwardSecrecyFingerprint,
+                    peerCount: voiceTransport.e2eePeerCount,
+                    lastRotationReason: voiceTransport.e2eeLastRotationReason,
                     errorCode: nil,
                     error: nil
                 )
@@ -2010,6 +2014,51 @@ public final class MumboSessionStore: ObservableObject {
         showToast("E2EE keys cleared", type: .info)
     }
 
+    /// Starts an automated Forward-Secrecy (`sframe_ratchet`) session with a freshly
+    /// generated in-memory 256-bit CSPRNG epoch key (never persisted to disk).
+    @discardableResult
+    public func enableForwardSecrecyEpoch(
+        keySize: MumboE2EEKeySize = .bits256,
+        epochTTLSeconds: TimeInterval = MumboE2EEConfiguration.defaultEpochTTLSeconds
+    ) async -> Bool {
+        let config = MumboE2EEConfiguration.forMode(
+            .sframeRatchet,
+            keySize: keySize,
+            sharedKeyMode: true,
+            epochTTLSeconds: epochTTLSeconds
+        )
+        do {
+            let initialKey = try MumboE2EEKeyMaterial.generate(
+                byteCount: keySize.byteCount,
+                keyIndex: 0,
+                epoch: 1,
+                mode: .sframeRatchet,
+                keyRingSize: config.keyRingSize
+            )
+            return await configureE2EE(config, initialKey: initialKey)
+        } catch {
+            setE2EEError(code: nil, message: error.localizedDescription)
+            showToast("Forward-Secrecy setup failed: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
+    /// Recovers from a `.keyMismatch` state by rotating to a fresh Forward-Secrecy epoch key
+    /// and distributing wrapped envelopes to connected peers (never persists raw keys).
+    @discardableResult
+    public func recoverE2EEKeyMismatch() async -> Bool {
+        do {
+            let event = try await voiceTransport.recoverE2EEKeyMismatch()
+            syncE2EEFromTransport(clearErrorOnActive: true)
+            showToast("E2EE epoch recovered (epoch \(event.epoch), slot \(event.keyIndex))", type: .success)
+            return true
+        } catch {
+            setE2EEError(code: nil, message: error.localizedDescription)
+            showToast("E2EE recovery failed: \(error.localizedDescription)", type: .error)
+            return false
+        }
+    }
+
     @discardableResult
     public func recordE2EEPolicyConflict(code: String, message: String? = nil) -> String {
         let resolved = MumboE2EEPolicyError.message(forCode: code, fallback: message)
@@ -2027,6 +2076,10 @@ public final class MumboSessionStore: ObservableObject {
             kdf: config.keyDerivationAlgorithm,
             keyIndex: voiceTransport.e2eeKeyIndex,
             epoch: voiceTransport.e2eeEpoch,
+            epochID: voiceTransport.e2eeEpochID,
+            forwardSecrecyFingerprint: voiceTransport.e2eeForwardSecrecyFingerprint,
+            peerCount: voiceTransport.e2eePeerCount,
+            lastRotationReason: voiceTransport.e2eeLastRotationReason,
             errorCode: code,
             error: message
         )
@@ -2051,6 +2104,10 @@ public final class MumboSessionStore: ObservableObject {
             kdf: config.keyDerivationAlgorithm,
             keyIndex: voiceTransport.e2eeKeyIndex,
             epoch: voiceTransport.e2eeEpoch,
+            epochID: voiceTransport.e2eeEpochID,
+            forwardSecrecyFingerprint: voiceTransport.e2eeForwardSecrecyFingerprint,
+            peerCount: voiceTransport.e2eePeerCount,
+            lastRotationReason: voiceTransport.e2eeLastRotationReason,
             errorCode: preserveError ? e2eeStatus.errorCode : nil,
             error: preserveError ? e2eeStatus.error : nil
         )
