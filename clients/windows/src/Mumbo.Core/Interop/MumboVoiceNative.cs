@@ -102,6 +102,18 @@ public static partial class MumboVoiceNative
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_poll_channel_switch_json")]
     private static partial nint mumbo_voice_poll_channel_switch_json(nint handle);
 
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_set_loopback_local")]
+    private static partial int mumbo_voice_set_loopback_local(nint handle, [MarshalAs(UnmanagedType.I1)] bool enabled);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_start_server_loopback")]
+    private static partial int mumbo_voice_start_server_loopback(nint handle, nint paramsJsonUtf8);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_stop_loopback")]
+    private static partial int mumbo_voice_stop_loopback(nint handle);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_set_loopback_gain")]
+    private static partial int mumbo_voice_set_loopback_gain(nint handle, float gain);
+
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_free_string")]
     private static partial void mumbo_voice_free_string(nint ptr);
 
@@ -422,6 +434,42 @@ public static partial class MumboVoiceNative
     /// <summary>Pops and returns the next validated inbound <c>mumbo.channel.switch</c> command JSON, or null if empty.</summary>
     public static string? PollChannelSwitchJson(nint handle) =>
         ReadAndFreeNativeString(handle == nint.Zero ? nint.Zero : mumbo_voice_poll_channel_switch_json(handle));
+
+    /// <summary>Enables or disables local SPSC ring-buffer loopback monitoring.</summary>
+    public static int SetLoopbackLocal(nint handle, bool enabled) =>
+        handle == nint.Zero ? -1 : mumbo_voice_set_loopback_local(handle, enabled);
+
+    /// <summary>Starts dual-identity LiveKit SFU server loopback monitoring.</summary>
+    public static int StartServerLoopback(nint handle, string paramsJson)
+    {
+        ArgumentNullException.ThrowIfNull(paramsJson);
+        if (handle == nint.Zero)
+        {
+            return -1;
+        }
+
+        byte[] utf8 = Encoding.UTF8.GetBytes(paramsJson);
+        nint inputPtr = Marshal.AllocHGlobal(utf8.Length + 1);
+        try
+        {
+            Marshal.Copy(utf8, 0, inputPtr, utf8.Length);
+            Marshal.WriteByte(inputPtr, utf8.Length, 0);
+            return mumbo_voice_start_server_loopback(handle, inputPtr);
+        }
+        finally
+        {
+            ZeroAndFreeHGlobal(inputPtr, utf8.Length + 1);
+            Array.Clear(utf8, 0, utf8.Length);
+        }
+    }
+
+    /// <summary>Stops any active local or server audio loopback monitoring session.</summary>
+    public static int StopLoopback(nint handle) =>
+        handle == nint.Zero ? -1 : mumbo_voice_stop_loopback(handle);
+
+    /// <summary>Sets loopback monitoring playback gain in [0.0, 1.0].</summary>
+    public static int SetLoopbackGain(nint handle, float gain) =>
+        handle == nint.Zero ? -1 : mumbo_voice_set_loopback_gain(handle, gain);
 
     private static string? ReadAndFreeNativeString(nint ptr)
     {

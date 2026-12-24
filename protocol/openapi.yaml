@@ -6,6 +6,23 @@ info:
   description: |
     Defines server discovery, hierarchical channel management, LiveKit join token
     issuance, and LiveKit webhook ingestion for the Mumbo voice platform.
+
+    ## Deep Link / Invite URL Contract (Dual-Track)
+
+    Clients accept both custom-scheme deep links and Universal/App Links:
+    - `mumbo://join?server=<url>&channel=<id>&invite=<code>` (also accepts `connect`/`open` action hosts and shorthand `mumbo://<host>[:<port>][/<path>]`)
+    - `https://<host>[:<port>][/<prefix>]/join?channel=<id>&invite=<code>` (and `http://` for local development; `server` defaults to the URL origin plus any prefix before `/join` when omitted)
+
+    Query parameters:
+    - `server`: Control-plane base URL (`http` or `https`, normalized to lowercase scheme/host without default ports `80`/`443` or trailing slashes).
+    - `channel`: Target channel ID (canonical). Backward-compatible alias: `channel_id`.
+    - `channel_path`: Optional slash-delimited channel path.
+    - `invite`: Optional opaque invite code.
+    - `display_name` (or alias `name` on Web): Optional suggested display name.
+
+    Security rules (enforced strictly on Apple, Rust `mumbo-core`, and Web):
+    - Embedded URL userinfo (`user:pass@`, `user@`, `:pass@`, `@`) is strictly rejected in both outer and nested `server` URLs.
+    - Credential query/fragment parameters (`password`, `token`, `jwt`, `secret`, `api_key`, `api_secret`, `access_token`, `refresh_token`, `id_token`, `client_secret`) are strictly rejected (case-insensitive, including nested `server` URLs, percent-encoded keys, semicolon delimiters, and hash-router fragments).
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0.html
@@ -110,8 +127,10 @@ paths:
       description: |
         Anonymous latency-friendly status probe replacing Murmur UDP ping for
         favourite server lists. Never exposes secrets, internal topology IPs,
-        participant lists, or private keys. `active_users` is omitted when
-        `MUMBO_PUBLIC_STATS_ENABLED=false`. Protected by lightweight per-IP rate limiting.
+        participant lists, or private keys. `active_users` and `max_users` are
+        both omitted when `MUMBO_STATUS_EXPOSE_COUNTS=false` (default `true`).
+        `active_users` is also omitted when `MUMBO_PUBLIC_STATS_ENABLED=false`.
+        Protected by lightweight per-IP rate limiting.
       responses:
         "200":
           description: Compact server status snapshot
@@ -5090,7 +5109,6 @@ components:
         - status
         - version
         - channel_count
-        - max_users
         - allow_anonymous
         - server_time
       properties:
@@ -5105,11 +5123,11 @@ components:
         active_users:
           type: integer
           minimum: 0
-          description: Present only when `MUMBO_PUBLIC_STATS_ENABLED=true`.
+          description: Present only when `MUMBO_STATUS_EXPOSE_COUNTS=true` and `MUMBO_PUBLIC_STATS_ENABLED=true`.
         max_users:
           type: integer
           minimum: 0
-          description: Aggregated channel capacity across rooms; `0` means unlimited.
+          description: Present only when `MUMBO_STATUS_EXPOSE_COUNTS=true`. Aggregated channel capacity across rooms; `0` means unlimited.
         allow_anonymous:
           type: boolean
         server_loopback_enabled:

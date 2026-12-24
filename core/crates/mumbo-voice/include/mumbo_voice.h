@@ -209,6 +209,38 @@ int32_t mumbo_voice_handle_channel_switch_rpc(
 char *mumbo_voice_poll_channel_switch_json(MumboVoiceHandle *handle);
 
 /**
+ * Enables or disables local SPSC ring-buffer audio loopback monitoring.
+ * Works both offline and online. Entering local loopback immediately pauses
+ * normal channel uplink. Safe to call with NULL handle.
+ * Returns 0 on success, non-zero on error.
+ */
+int32_t mumbo_voice_set_loopback_local(MumboVoiceHandle *handle, bool enabled);
+
+/**
+ * Starts dual-identity LiveKit SFU server audio loopback using a UTF-8 JSON
+ * payload describing ServerLoopbackParams (session_id, room_name, url,
+ * publisher_token, subscriber_token, publisher_identity, subscriber_identity,
+ * optional audio_profile). Immediately pauses normal channel uplink.
+ * Raw tokens and room_name are never echoed in state JSON or error logs.
+ * Returns 0 on success, non-zero on error.
+ */
+int32_t mumbo_voice_start_server_loopback(MumboVoiceHandle *handle, const char *params_json);
+
+/**
+ * Stops any active local or server audio loopback monitoring session and
+ * resumes normal channel uplink gating. Idempotent and safe to call with NULL.
+ * Returns 0 on success, non-zero on error.
+ */
+int32_t mumbo_voice_stop_loopback(MumboVoiceHandle *handle);
+
+/**
+ * Sets loopback monitoring playback gain in [0.0, 1.0].
+ * Out-of-range values are clamped; NaN falls back to 0.8 (80%).
+ * Returns 0 on success, non-zero on error.
+ */
+int32_t mumbo_voice_set_loopback_gain(MumboVoiceHandle *handle, float gain);
+
+/**
  * Frees a string returned by mumbo_voice_state_json, mumbo_voice_qos_json,
  * mumbo_voice_list_audio_devices_json, mumbo_voice_poll_channel_switch_json,
  * or mumbo_voice_handle_channel_switch_rpc.

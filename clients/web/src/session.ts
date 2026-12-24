@@ -66,24 +66,33 @@ export const DEFAULT_RECONNECT_POLICY: Readonly<ReconnectPolicy> = Object.freeze
 export interface MumboInviteTarget {
   server: string;
   channel: string;
+  invite?: string;
+  channel_path?: string;
   name?: string;
 }
 
 const MAX_CHANNEL_LENGTH = 128;
+const MAX_INVITE_CODE_LENGTH = 256;
 const MAX_INVITE_NAME_LENGTH = 128;
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 const USERINFO_IN_AUTHORITY_RE = /:\/\/[^/?#]*@/;
+const MUMBO_ACTION_HOSTS = new Set(["connect", "open", "join"]);
 const JWT_TOKEN_RE =
   /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*(?=$|[^A-Za-z0-9_-])/g;
 const BEARER_TOKEN_RE = /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi;
 const TOKEN_KV_RE =
   /((?:^|[\s?&;,{"'(])["']?(?:access_token|refresh_token|id_token|client_secret|api_secret|api_key|token|jwt|secret|password)["']?\s*[:=]\s*["']?)([^\s&"',;})]+)/gi;
 const FORBIDDEN_INVITE_PARAMS = new Set([
+  "password",
   "token",
-  "access_token",
   "jwt",
-  "api_secret",
   "secret",
+  "api_key",
+  "api_secret",
+  "access_token",
+  "refresh_token",
+  "id_token",
+  "client_secret",
 ]);
 
 function cloneConnectionState(state: WebConnectionState): WebConnectionState {
@@ -472,8 +481,7 @@ function hasForbiddenKeyInDelimitedParams(raw: string): boolean {
   for (const part of raw.split(/[?&;]/)) {
     if (part.length === 0) continue;
     const eqIdx = part.indexOf("=");
-    if (eqIdx <= 0) continue;
-    const rawKey = part.slice(0, eqIdx).trim();
+    const rawKey = (eqIdx >= 0 ? part.slice(0, eqIdx) : part).trim();
     if (rawKey.length === 0) continue;
     let decodedKey = rawKey;
     try {
@@ -498,6 +506,19 @@ function hasForbiddenQueryOrHashParam(parsed: URL): boolean {
     return true;
   }
   if (parsed.hash.length > 1 && hasForbiddenKeyInDelimitedParams(parsed.hash.slice(1))) {
+    return true;
+  }
+  return false;
+}
+
+function hasForbiddenParamsInRawUrl(raw: string): boolean {
+  const hashIdx = raw.indexOf("#");
+  if (hashIdx >= 0 && hasForbiddenKeyInDelimitedParams(raw.slice(hashIdx + 1))) {
+    return true;
+  }
+  const withoutHash = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
+  const queryIdx = withoutHash.indexOf("?");
+  if (queryIdx >= 0 && hasForbiddenKeyInDelimitedParams(withoutHash.slice(queryIdx + 1))) {
     return true;
   }
   return false;
@@ -528,6 +549,9 @@ function normalizeServerOrigin(rawServer: string): string | null {
   if (hasEmbeddedCredentials(trimmed, parsed)) {
     return null;
   }
+  if (hasForbiddenQueryOrHashParam(parsed)) {
+    return null;
+  }
   if (!parsed.hostname || parsed.search.length > 0 || parsed.hash.length > 0) {
     return null;
   }
@@ -547,6 +571,20 @@ function normalizeChannelId(rawChannel: string): string | null {
   return trimmed;
 }
 
+function normalizeOptionalInvite(rawInvite: string | undefined): { valid: boolean; value?: string } {
+  if (rawInvite === undefined) {
+    return { valid: true };
+  }
+  const trimmed = rawInvite.trim();
+  if (trimmed.length === 0) {
+    return { valid: true };
+  }
+  if (trimmed.length > MAX_INVITE_CODE_LENGTH || CONTROL_CHAR_RE.test(trimmed)) {
+    return { valid: false };
+  }
+  return { valid: true, value: trimmed };
+}
+
 function normalizeOptionalName(rawName: string | undefined): { valid: boolean; value?: string } {
   if (rawName === undefined) {
     return { valid: true };
@@ -561,61 +599,181 @@ function normalizeOptionalName(rawName: string | undefined): { valid: boolean; v
   return { valid: true, value: trimmed };
 }
 
+function splitRawCustomSchemeParts(
+  raw: string,
+): { scheme: string; authority: string; path: string; query: string; hash: string } | null {
+  const sep = raw.indexOf("://");
+  if (sep <= 0) return null;
+  const scheme = raw.slice(0, sep).toLowerCase();
+  const rest = raw.slice(sep + 3);
+  const hashIdx = rest.indexOf("#");
+  const withoutHash = hashIdx >= 0 ? rest.slice(0, hashIdx) : rest;
+  const hash = hashIdx >= 0 ? rest.slice(hashIdx + 1) : "";
+  const queryIdx = withoutHash.indexOf("?");
+  const withoutQuery = queryIdx >= 0 ? withoutHash.slice(0, queryIdx) : withoutHash;
+  const query = queryIdx >= 0 ? withoutHash.slice(queryIdx + 1) : "";
+  const slashIdx = withoutQuery.indexOf("/");
+  const authority = slashIdx >= 0 ? withoutQuery.slice(0, slashIdx) : withoutQuery;
+  const path = slashIdx >= 0 ? withoutQuery.slice(slashIdx) : "";
+  return { scheme, authority, path, query, hash };
+}
+
+function deriveUniversalJoinServer(parsed: URL): string | null {
+  const trimmedPath = parsed.pathname.replace(/\/+$/, "");
+  if (!trimmedPath.toLowerCase().endsWith("/join")) {
+    return null;
+  }
+  const prefix = trimmedPath.slice(0, -5);
+  return `${parsed.origin}${prefix}`;
+}
+
+function getAllCaseInsensitive(params: URLSearchParams, name: string): string[] {
+  const target = name.toLowerCase();
+  const values: string[] = [];
+  for (const [k, v] of params.entries()) {
+    if (k.toLowerCase() === target) {
+      values.push(v);
+    }
+  }
+  return values;
+}
+
 /**
- * Safely parses a Mumbo browser invite / join URL (`?server=...&channel=...&name=...`).
+ * Safely parses a dual-track Mumbo deep link / invite URL:
+ * - `mumbo://join?server=<url>&channel=<id>[&invite=<code>]` (plus `connect`/`open` and shorthand `mumbo://<host>[:<port>][/<path>]`)
+ * - `https://<host>[:<port>][/<prefix>]/join?channel=<id>[&invite=<code>]` (and `http://`; `server` defaults to URL origin + prefix)
  *
- * Returns `null` when the invite URL or `server` parameter uses a non-`http(s)`
- * scheme, embeds URL credentials, omits `server`/`channel`, contains duplicate
- * parameters, or includes any token/secret query or fragment parameter.
+ * Accepts canonical `channel` and backward-compatible alias `channel_id`.
+ * Returns `null` when the URL or `server` parameter uses an unsupported scheme,
+ * embeds URL credentials, omits required parameters, contains duplicate parameters,
+ * or includes any forbidden credential query/fragment parameter.
  */
 export function parseMumboInviteUrl(rawUrl: string): MumboInviteTarget | null {
   if (typeof rawUrl !== "string") {
     return null;
   }
   const trimmed = rawUrl.trim();
-  if (trimmed.length === 0) {
+  if (trimmed.length === 0 || CONTROL_CHAR_RE.test(trimmed)) {
     return null;
   }
 
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
+  const rawParts = splitRawCustomSchemeParts(trimmed);
+  if (!rawParts) {
     return null;
   }
 
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+  const isMumboScheme = rawParts.scheme === "mumbo";
+  const isHttpScheme = rawParts.scheme === "http" || rawParts.scheme === "https";
+  if (!isMumboScheme && !isHttpScheme) {
     return null;
   }
-  if (hasEmbeddedCredentials(trimmed, parsed)) {
+  if (rawParts.authority.includes("@") || USERINFO_IN_AUTHORITY_RE.test(trimmed)) {
     return null;
   }
-  if (hasForbiddenQueryOrHashParam(parsed)) {
-    return null;
-  }
-
-  const servers = parsed.searchParams.getAll("server");
-  const channels = parsed.searchParams.getAll("channel");
-  const names = parsed.searchParams.getAll("name");
-  if (servers.length !== 1 || channels.length !== 1 || names.length > 1) {
+  if (hasForbiddenParamsInRawUrl(trimmed)) {
     return null;
   }
 
-  const server = normalizeServerOrigin(servers[0]);
-  const channel = normalizeChannelId(channels[0]);
+  let searchParams: URLSearchParams;
+  let rawServerCandidate: string | null = null;
+
+  if (isMumboScheme) {
+    searchParams = new URLSearchParams(rawParts.query);
+    const servers = getAllCaseInsensitive(searchParams, "server");
+    if (servers.length > 1) {
+      return null;
+    }
+    if (servers.length === 1 && servers[0].trim().length > 0) {
+      rawServerCandidate = servers[0];
+    } else {
+      const authority = rawParts.authority.trim();
+      if (!authority) {
+        return null;
+      }
+      const lowerAuthority = authority.toLowerCase();
+      if (
+        MUMBO_ACTION_HOSTS.has(lowerAuthority) &&
+        (rawParts.path === "" || rawParts.path === "/")
+      ) {
+        return null;
+      }
+      rawServerCandidate = `https://${authority}${rawParts.path}`;
+    }
+  } else {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    if (hasEmbeddedCredentials(trimmed, parsed) || hasForbiddenQueryOrHashParam(parsed)) {
+      return null;
+    }
+    searchParams = parsed.searchParams;
+    const servers = getAllCaseInsensitive(searchParams, "server");
+    if (servers.length > 1) {
+      return null;
+    }
+    if (servers.length === 1 && servers[0].trim().length > 0) {
+      rawServerCandidate = servers[0];
+    } else {
+      rawServerCandidate = deriveUniversalJoinServer(parsed);
+    }
+  }
+
+  if (!rawServerCandidate) {
+    return null;
+  }
+
+  const channelValues = getAllCaseInsensitive(searchParams, "channel");
+  const channelAliasValues = getAllCaseInsensitive(searchParams, "channel_id");
+  if (channelValues.length > 1 || channelAliasValues.length > 1) {
+    return null;
+  }
+  const rawChannel = channelValues[0] ?? channelAliasValues[0];
+  if (rawChannel === undefined) {
+    return null;
+  }
+
+  const invites = getAllCaseInsensitive(searchParams, "invite");
+  const channelPaths = getAllCaseInsensitive(searchParams, "channel_path");
+  const names = getAllCaseInsensitive(searchParams, "name");
+  const displayNames = getAllCaseInsensitive(searchParams, "display_name");
+  if (invites.length > 1 || channelPaths.length > 1 || names.length > 1 || displayNames.length > 1) {
+    return null;
+  }
+
+  const server = normalizeServerOrigin(rawServerCandidate);
+  const channel = normalizeChannelId(rawChannel);
   if (!server || !channel) {
     return null;
   }
 
-  const nameResult = normalizeOptionalName(names[0]);
-  if (!nameResult.valid) {
+  const inviteResult = normalizeOptionalInvite(invites[0]);
+  const channelPathResult = normalizeOptionalName(channelPaths[0]);
+  const nameResult = normalizeOptionalName(displayNames[0] ?? names[0]);
+  if (!inviteResult.valid || !channelPathResult.valid || !nameResult.valid) {
     return null;
   }
 
-  return nameResult.value !== undefined
-    ? { server, channel, name: nameResult.value }
-    : { server, channel };
+  const result: MumboInviteTarget = { server, channel };
+  if (inviteResult.value !== undefined) {
+    result.invite = inviteResult.value;
+  }
+  if (channelPathResult.value !== undefined) {
+    result.channel_path = channelPathResult.value;
+  }
+  if (nameResult.value !== undefined) {
+    result.name = nameResult.value;
+  }
+  return result;
 }
+
+/** Alias aligned with the unified cross-platform deep link naming. */
+export const parseInviteUrl = parseMumboInviteUrl;
 
 /**
  * Builds a safe Mumbo browser invite / join URL without embedding tokens or
@@ -652,6 +810,14 @@ export function buildMumboInviteUrl(baseUrl: string, target: MumboInviteTarget):
   if (!channel) {
     throw new Error("target.channel must be a non-empty channel identifier");
   }
+  const inviteResult = normalizeOptionalInvite(target.invite);
+  if (!inviteResult.valid) {
+    throw new Error("target.invite is invalid");
+  }
+  const channelPathResult = normalizeOptionalName(target.channel_path);
+  if (!channelPathResult.valid) {
+    throw new Error("target.channel_path is invalid");
+  }
   const nameResult = normalizeOptionalName(target.name);
   if (!nameResult.valid) {
     throw new Error("target.name is invalid");
@@ -659,6 +825,16 @@ export function buildMumboInviteUrl(baseUrl: string, target: MumboInviteTarget):
 
   parsed.searchParams.set("server", server);
   parsed.searchParams.set("channel", channel);
+  if (inviteResult.value !== undefined) {
+    parsed.searchParams.set("invite", inviteResult.value);
+  } else {
+    parsed.searchParams.delete("invite");
+  }
+  if (channelPathResult.value !== undefined) {
+    parsed.searchParams.set("channel_path", channelPathResult.value);
+  } else {
+    parsed.searchParams.delete("channel_path");
+  }
   if (nameResult.value !== undefined) {
     parsed.searchParams.set("name", nameResult.value);
   } else {

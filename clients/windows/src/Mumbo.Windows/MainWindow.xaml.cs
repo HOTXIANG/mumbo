@@ -56,6 +56,7 @@ public sealed partial class MainWindow : Window
     private bool _isHotKeyPttActive;
     private bool _isEnforcingMinSize;
     private bool _isClosed;
+    private bool _syncingLoopbackGain;
     private long _lastMeterTickMs;
     private string? _lastMessagesChannelId;
     private int _lastMessagesCount = -1;
@@ -271,6 +272,11 @@ public sealed partial class MainWindow : Window
         {
             _hotKeyService.ForceRelease(PttReleaseReason.Teardown);
             _ = _session.SetPushToTalkActiveAsync(false);
+        }
+
+        if (_session.LoopbackMode != LoopbackMode.Off)
+        {
+            _ = _session.StopLoopbackAsync();
         }
 
         if (_preferencesWindow is not null)
@@ -519,6 +525,7 @@ public sealed partial class MainWindow : Window
         NewChannelButton.IsEnabled = connected && !_session.IsBusy;
 
         UpdateToolbarState(connected);
+        UpdateLoopbackUi();
         ApplyWorkspaceSplitLayout();
 
         if (!connected)
@@ -982,6 +989,176 @@ public sealed partial class MainWindow : Window
 
     private void PreferencesButton_Click(object sender, RoutedEventArgs e) =>
         OpenPreferencesWindow(PreferencesTab.Input);
+
+    private void LoopbackToggleButton_Click(object sender, RoutedEventArgs e)
+    {
+        bool show = LoopbackToggleButton.IsChecked == true;
+        LoopbackTestCard.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        if (show)
+        {
+            UpdateLoopbackUi();
+        }
+    }
+
+    private void LoopbackCloseButton_Click(object sender, RoutedEventArgs e)
+    {
+        LoopbackToggleButton.IsChecked = false;
+        LoopbackTestCard.Visibility = Visibility.Collapsed;
+    }
+
+    private async void LoopbackOffButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_session is null || _isClosed) return;
+        await _session.SetLoopbackModeAsync(LoopbackMode.Off);
+    }
+
+    private async void LoopbackLocalButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_session is null || _isClosed) return;
+        await _session.SetLoopbackModeAsync(LoopbackMode.Local);
+    }
+
+    private async void LoopbackServerButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_session is null || _isClosed) return;
+        await _session.SetLoopbackModeAsync(LoopbackMode.Server);
+    }
+
+    private async void LoopbackStopButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_session is null || _isClosed) return;
+        await _session.StopLoopbackAsync();
+    }
+
+    private async void LoopbackGainSlider_ValueChanged(
+        object sender,
+        Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
+    {
+        if (_session is null || _syncingLoopbackGain || _isClosed)
+        {
+            return;
+        }
+
+        await _session.SetLoopbackGainAsync(e.NewValue);
+    }
+
+    private Brush ResolveThemeBrush(string key, global::Windows.UI.Color fallback)
+    {
+        if (RootGrid?.Resources.TryGetValue(key, out object? localObj) == true && localObj is Brush localBrush)
+        {
+            return localBrush;
+        }
+
+        if (Application.Current?.Resources.TryGetValue(key, out object? appObj) == true && appObj is Brush appBrush)
+        {
+            return appBrush;
+        }
+
+        return new SolidColorBrush(fallback);
+    }
+
+    private void UpdateLoopbackUi()
+    {
+        LoopbackMode mode = _session.LoopbackMode;
+        bool isActive = mode != LoopbackMode.Off;
+        bool isServer = mode == LoopbackMode.Server;
+        bool isDeafened = _session.IsDeafened;
+        string? disabledReason = _session.LoopbackServerDisabledReason;
+
+        LoopbackActiveBanner.Visibility = isActive ? Visibility.Visible : Visibility.Collapsed;
+        LoopbackPausedRow.Visibility = isActive ? Visibility.Visible : Visibility.Collapsed;
+        LoopbackTelemetryCard.Visibility = isServer ? Visibility.Visible : Visibility.Collapsed;
+        LoopbackDeafenWarningText.Visibility = isDeafened ? Visibility.Visible : Visibility.Collapsed;
+
+        if (isActive)
+        {
+            var tealStart = global::Windows.UI.Color.FromArgb(0xF2, 0x00, 0x89, 0x7B);
+            var tealEnd = global::Windows.UI.Color.FromArgb(0xDB, 0x00, 0x7A, 0xFF);
+            var indigoStart = global::Windows.UI.Color.FromArgb(0xF2, 0x58, 0x56, 0xD6);
+            var indigoEnd = global::Windows.UI.Color.FromArgb(0xE0, 0xAF, 0x52, 0xDE);
+            LoopbackBannerGradStart.Color = isServer ? indigoStart : tealStart;
+            LoopbackBannerGradEnd.Color = isServer ? indigoEnd : tealEnd;
+            LoopbackBannerTitle.Text = isServer ? "Server Audio Loopback Active" : "Local Audio Loopback Active";
+            LoopbackBannerSubtitle.Text = isServer
+                ? "Not transmitting to channel · Private SFU round-trip"
+                : "Not transmitting to channel · Local device monitor";
+            LoopbackBannerStopButton.Foreground = new SolidColorBrush(isServer ? indigoStart : tealStart);
+            LoopbackBannerRttPill.Visibility = isServer ? Visibility.Visible : Visibility.Collapsed;
+            LoopbackBannerRttText.Text = _session.LoopbackTelemetry?.RttMs is uint rtt ? $"{rtt} ms RTT" : "— ms RTT";
+        }
+
+        LoopbackServerButton.IsEnabled = disabledReason is null;
+        LoopbackDisabledReasonText.Visibility = disabledReason is null ? Visibility.Collapsed : Visibility.Visible;
+        LoopbackDisabledReasonText.Text = disabledReason ?? string.Empty;
+
+        var white = new SolidColorBrush(Microsoft.UI.Colors.White);
+        var clear = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        LoopbackOffButton.Background = mode == LoopbackMode.Off
+            ? new SolidColorBrush(global::Windows.UI.Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF))
+            : clear;
+        LoopbackLocalButton.Background = mode == LoopbackMode.Local
+            ? new SolidColorBrush(global::Windows.UI.Color.FromArgb(0xFF, 0x00, 0x89, 0x7B))
+            : clear;
+        Brush primaryBrush = ResolveThemeBrush(
+            "NeoPrimaryTextBrush",
+            global::Windows.UI.Color.FromArgb(0xFF, 0xF5, 0xF5, 0xF7));
+        Brush secondaryBrush = ResolveThemeBrush(
+            "NeoSecondaryTextBrush",
+            global::Windows.UI.Color.FromArgb(0xA6, 0x8E, 0x8E, 0x93));
+        LoopbackLocalButton.Foreground = mode == LoopbackMode.Local ? white : primaryBrush;
+        LoopbackServerButton.Background = isServer
+            ? new SolidColorBrush(global::Windows.UI.Color.FromArgb(0xFF, 0x58, 0x56, 0xD6))
+            : clear;
+        LoopbackServerButton.Foreground = isServer ? white : primaryBrush;
+
+        _syncingLoopbackGain = true;
+        try
+        {
+            double gain = LoopbackDefaults.ClampGain(_session.LoopbackGain);
+            LoopbackGainSlider.Value = gain;
+            LoopbackGainValueText.Text = $"{(int)Math.Round(gain * 100)}%";
+        }
+        finally
+        {
+            _syncingLoopbackGain = false;
+        }
+
+        LoopbackVolumeIcon.Glyph = isDeafened ? "\uE74F" : "\uE767";
+        LoopbackVolumeIcon.Foreground = isDeafened
+            ? new SolidColorBrush(global::Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x45, 0x3A))
+            : secondaryBrush;
+
+        float level = isDeafened || !isActive ? 0f : _session.LoopbackAudioLevel;
+        float lower = _session.VadLowerThreshold;
+        float upper = _session.VadUpperThreshold;
+        AudioMeterZone zone = isDeafened || !isActive
+            ? AudioMeterZone.Muted
+            : level >= upper
+                ? AudioMeterZone.Speaking
+                : level >= lower
+                    ? AudioMeterZone.Hold
+                    : AudioMeterZone.BelowLower;
+        int pct = (int)Math.Round(Math.Clamp(level, 0f, 1f) * 100);
+        LoopbackAudioBar.ApplySnapshot(new AudioMeterSnapshot(
+            Level: level,
+            PeakLevel: level,
+            LowerThreshold: lower,
+            UpperThreshold: upper,
+            ActiveZone: zone,
+            IsSuppressed: isDeafened || !isActive,
+            IsAboveOpenThreshold: level >= upper,
+            IsAboveCloseThreshold: level >= lower,
+            Percentage: pct));
+        LoopbackLevelPercentText.Text = $"{pct}%";
+
+        if (isServer && _session.LoopbackTelemetry is LoopbackTelemetry tel)
+        {
+            LoopbackRttText.Text = tel.RttMs is uint rttMs ? $"{rttMs} ms" : "—";
+            LoopbackJitterText.Text = tel.JitterMs is float jit ? $"{jit:F1} ms" : "—";
+            LoopbackLossText.Text = tel.PacketLossPct is float loss ? $"{loss:F1}%" : "—";
+            LoopbackCodecText.Text = string.IsNullOrWhiteSpace(tel.AudioCodec) ? "opus" : tel.AudioCodec;
+        }
+    }
 
     private async void DisconnectButton_Click(object sender, RoutedEventArgs e)
     {
