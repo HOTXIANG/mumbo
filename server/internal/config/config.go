@@ -43,6 +43,20 @@ const (
 	DefaultMessageRateLimitPerMin = 60
 	// DefaultTreeBroadcastRateLimitPerMin is the default per-IP rate limit for tree broadcasts.
 	DefaultTreeBroadcastRateLimitPerMin = 6
+	// DefaultAttachmentDir keeps attachment storage derived from DataPath (or memory when DataPath is empty).
+	DefaultAttachmentDir = ""
+	// DefaultAttachmentMaxBytes is the default maximum size for uploaded image attachments (10 MiB).
+	DefaultAttachmentMaxBytes int64 = 10 << 20
+	// DefaultAttachmentOrphanTTL is the default lifetime for unreferenced attachment uploads.
+	DefaultAttachmentOrphanTTL = time.Hour
+	// DefaultAttachmentRetentionTTL keeps referenced attachments indefinitely when 0.
+	DefaultAttachmentRetentionTTL = time.Duration(0)
+	// DefaultAttachmentCleanupInterval is the default interval between orphan cleanup sweeps.
+	DefaultAttachmentCleanupInterval = 5 * time.Minute
+	// DefaultAttachmentUploadRateLimitPerMin is the default per-IP rate limit for attachment uploads.
+	DefaultAttachmentUploadRateLimitPerMin = 20
+	// DefaultAttachmentThumbMaxDim is the default maximum width/height for generated thumbnails.
+	DefaultAttachmentThumbMaxDim = 320
 	// DefaultLiveKitRPCTimeout is the default HTTP timeout per LiveKit Twirp RPC call.
 	DefaultLiveKitRPCTimeout = 5 * time.Second
 	// DefaultLiveKitRPCMaxAttempts is the default maximum attempts per LiveKit Twirp RPC call.
@@ -126,8 +140,19 @@ type Config struct {
 	DataPath                      string
 	PolicyPath                    string
 	ACLPath                       string
-	AuditPath                     string
-	MessagePath                   string
+	AuditPath                       string
+	MessagePath                     string
+	AttachmentDir                   string
+	AttachmentS3Bucket              string
+	AttachmentS3Endpoint            string
+	AttachmentS3Region              string
+	AttachmentS3Prefix              string
+	AttachmentMaxBytes              int64
+	AttachmentOrphanTTL             time.Duration
+	AttachmentRetentionTTL          time.Duration
+	AttachmentCleanupInterval       time.Duration
+	AttachmentUploadRateLimitPerMin int
+	AttachmentThumbMaxDim           int
 	ServerName                    string
 	ServerVersion                 string
 	ProtocolVersion               string
@@ -254,6 +279,13 @@ func LoadFromEnv() (Config, error) {
 		sources["MUMBO_MESSAGE_PATH"] = "env"
 	}
 
+	attachmentDir := DefaultAttachmentDir
+	sources["MUMBO_ATTACHMENT_DIR"] = "default"
+	if raw, ok := os.LookupEnv("MUMBO_ATTACHMENT_DIR"); ok {
+		attachmentDir = strings.TrimSpace(raw)
+		sources["MUMBO_ATTACHMENT_DIR"] = "env"
+	}
+
 	adminListenAddr := DefaultAdminListenAddr
 	sources["MUMBO_ADMIN_LISTEN_ADDR"] = "default"
 	if raw, ok := os.LookupEnv("MUMBO_ADMIN_LISTEN_ADDR"); ok {
@@ -282,8 +314,19 @@ func LoadFromEnv() (Config, error) {
 		DataPath:                      dataPath,
 		PolicyPath:                    policyPath,
 		ACLPath:                       aclPath,
-		AuditPath:                     auditPath,
-		MessagePath:                   messagePath,
+		AuditPath:                       auditPath,
+		MessagePath:                     messagePath,
+		AttachmentDir:                   attachmentDir,
+		AttachmentS3Bucket:              getStr("MUMBO_ATTACHMENT_S3_BUCKET", ""),
+		AttachmentS3Endpoint:            getStr("MUMBO_ATTACHMENT_S3_ENDPOINT", ""),
+		AttachmentS3Region:              getStr("MUMBO_ATTACHMENT_S3_REGION", ""),
+		AttachmentS3Prefix:              getStr("MUMBO_ATTACHMENT_S3_PREFIX", ""),
+		AttachmentMaxBytes:              DefaultAttachmentMaxBytes,
+		AttachmentOrphanTTL:             DefaultAttachmentOrphanTTL,
+		AttachmentRetentionTTL:          DefaultAttachmentRetentionTTL,
+		AttachmentCleanupInterval:       DefaultAttachmentCleanupInterval,
+		AttachmentUploadRateLimitPerMin: DefaultAttachmentUploadRateLimitPerMin,
+		AttachmentThumbMaxDim:           DefaultAttachmentThumbMaxDim,
 		ServerName:                    getStr("MUMBO_SERVER_NAME", DefaultServerName),
 		ServerVersion:                 getStr("MUMBO_SERVER_VERSION", DefaultServerVersion),
 		ProtocolVersion:               DefaultProtocolVersion,
@@ -319,6 +362,66 @@ func LoadFromEnv() (Config, error) {
 	}
 	sources["MUMBO_TEMP_CHANNEL_GRACE_PERIOD"] = "default"
 	sources["MUMBO_IDENTITY_CONFLICT_POLICY"] = "default"
+	sources["MUMBO_ATTACHMENT_MAX_BYTES"] = "default"
+	sources["MUMBO_ATTACHMENT_ORPHAN_TTL"] = "default"
+	sources["MUMBO_ATTACHMENT_RETENTION_TTL"] = "default"
+	sources["MUMBO_ATTACHMENT_CLEANUP_INTERVAL"] = "default"
+	sources["MUMBO_ATTACHMENT_UPLOAD_RATE_LIMIT_PER_MIN"] = "default"
+	sources["MUMBO_ATTACHMENT_THUMB_MAX_DIM"] = "default"
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_ATTACHMENT_MAX_BYTES")); raw != "" {
+		maxBytes, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_ATTACHMENT_MAX_BYTES %q: %w", raw, err)
+		}
+		cfg.AttachmentMaxBytes = maxBytes
+		sources["MUMBO_ATTACHMENT_MAX_BYTES"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_ATTACHMENT_ORPHAN_TTL")); raw != "" {
+		ttl, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_ATTACHMENT_ORPHAN_TTL %q: %w", raw, err)
+		}
+		cfg.AttachmentOrphanTTL = ttl
+		sources["MUMBO_ATTACHMENT_ORPHAN_TTL"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_ATTACHMENT_RETENTION_TTL")); raw != "" {
+		ttl, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_ATTACHMENT_RETENTION_TTL %q: %w", raw, err)
+		}
+		cfg.AttachmentRetentionTTL = ttl
+		sources["MUMBO_ATTACHMENT_RETENTION_TTL"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_ATTACHMENT_CLEANUP_INTERVAL")); raw != "" {
+		interval, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_ATTACHMENT_CLEANUP_INTERVAL %q: %w", raw, err)
+		}
+		cfg.AttachmentCleanupInterval = interval
+		sources["MUMBO_ATTACHMENT_CLEANUP_INTERVAL"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_ATTACHMENT_UPLOAD_RATE_LIMIT_PER_MIN")); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_ATTACHMENT_UPLOAD_RATE_LIMIT_PER_MIN %q: %w", raw, err)
+		}
+		cfg.AttachmentUploadRateLimitPerMin = limit
+		sources["MUMBO_ATTACHMENT_UPLOAD_RATE_LIMIT_PER_MIN"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_ATTACHMENT_THUMB_MAX_DIM")); raw != "" {
+		dim, err := strconv.Atoi(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_ATTACHMENT_THUMB_MAX_DIM %q: %w", raw, err)
+		}
+		cfg.AttachmentThumbMaxDim = dim
+		sources["MUMBO_ATTACHMENT_THUMB_MAX_DIM"] = "env"
+	}
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_MCP_ENABLED")); raw != "" {
 		enabled, err := strconv.ParseBool(raw)
@@ -637,6 +740,24 @@ func (c Config) Validate() error {
 	}
 	if c.TreeBroadcastRateLimitPerMin < 0 {
 		return errors.New("MUMBO_TREE_BROADCAST_RATE_LIMIT_PER_MIN must be non-negative")
+	}
+	if c.AttachmentMaxBytes < 0 {
+		return errors.New("MUMBO_ATTACHMENT_MAX_BYTES must be non-negative")
+	}
+	if c.AttachmentOrphanTTL < 0 {
+		return errors.New("MUMBO_ATTACHMENT_ORPHAN_TTL must be non-negative")
+	}
+	if c.AttachmentRetentionTTL < 0 {
+		return errors.New("MUMBO_ATTACHMENT_RETENTION_TTL must be non-negative")
+	}
+	if c.AttachmentCleanupInterval < 0 {
+		return errors.New("MUMBO_ATTACHMENT_CLEANUP_INTERVAL must be non-negative")
+	}
+	if c.AttachmentUploadRateLimitPerMin < 0 {
+		return errors.New("MUMBO_ATTACHMENT_UPLOAD_RATE_LIMIT_PER_MIN must be non-negative")
+	}
+	if c.AttachmentThumbMaxDim < 0 {
+		return errors.New("MUMBO_ATTACHMENT_THUMB_MAX_DIM must be non-negative")
 	}
 	if c.StatusRateLimitPerMin < 0 {
 		return errors.New("MUMBO_STATUS_RATE_LIMIT_PER_MIN must be non-negative")
