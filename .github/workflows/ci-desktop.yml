@@ -39,3 +39,32 @@ jobs:
       - name: Run tests
         working-directory: core
         run: cargo test
+
+  windows-client:
+    name: Windows WinUI 3 Client
+    runs-on: windows-latest
+    needs: rust-core
+    steps:
+      - name: Configure LF line endings on Windows
+        run: git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build mumbo-core native library
+        working-directory: core
+        run: cargo build --release -p mumbo-core
+
+      - name: Run Mumbo.Core.Tests
+        run: dotnet test clients/windows/tests/Mumbo.Core.Tests/Mumbo.Core.Tests.csproj --configuration Release
+
+      - name: Build Mumbo.Windows (WinUI 3)
+        run: dotnet build clients/windows/src/Mumbo.Windows/Mumbo.Windows.csproj --configuration Release -p:Platform=x64

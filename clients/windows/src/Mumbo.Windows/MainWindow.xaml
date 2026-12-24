@@ -1,0 +1,212 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="Mumbo.Windows.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="Mumbo">
+
+    <Grid x:Name="RootGrid" RowSpacing="0">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Header Bar -->
+        <Border Grid.Row="0"
+                Padding="16,12"
+                BorderThickness="0,0,0,1"
+                BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
+            <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <FontIcon Glyph="&#xE720;" FontSize="18" />
+                    <TextBlock Text="Mumbo" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                    <TextBlock x:Name="CoreVersionText"
+                               Opacity="0.65"
+                               VerticalAlignment="Center"
+                               Style="{ThemeResource CaptionTextBlockStyle}" />
+                </StackPanel>
+
+                <TextBlock x:Name="ConnectionStatusText"
+                           Grid.Column="1"
+                           Text="Disconnected"
+                           VerticalAlignment="Center"
+                           HorizontalAlignment="Center"
+                           Style="{ThemeResource BodyTextBlockStyle}" />
+
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="RefreshButton"
+                            Content="Refresh"
+                            IsEnabled="False"
+                            Click="RefreshButton_Click" />
+                    <Button x:Name="NewChannelButton"
+                            Content="New Channel"
+                            IsEnabled="False"
+                            Click="NewChannelButton_Click" />
+                    <Button x:Name="DisconnectButton"
+                            Content="Disconnect"
+                            Visibility="Collapsed"
+                            Click="DisconnectButton_Click" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Toast / InfoBar -->
+        <InfoBar x:Name="StatusInfoBar"
+                 Grid.Row="1"
+                 Margin="16,8,16,0"
+                 IsOpen="False"
+                 IsClosable="True"
+                 Closed="StatusInfoBar_Closed" />
+
+        <!-- Main Workspace -->
+        <Grid Grid.Row="2" Padding="16" ColumnSpacing="16">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="320" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Left Pane: Channel Tree -->
+            <Border Grid.Column="0"
+                    CornerRadius="8"
+                    Padding="12"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1">
+                <Grid RowSpacing="8">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <TextBox x:Name="SearchBox"
+                             Grid.Row="0"
+                             PlaceholderText="Filter channels..."
+                             TextChanged="SearchBox_TextChanged" />
+
+                    <TreeView x:Name="ChannelTreeView"
+                              Grid.Row="1"
+                              SelectionMode="Single"
+                              ItemInvoked="ChannelTreeView_ItemInvoked" />
+                </Grid>
+            </Border>
+
+            <!-- Right Pane: Welcome / Bookmarks or Channel Details -->
+            <Border Grid.Column="1"
+                    CornerRadius="8"
+                    Padding="20"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1">
+                <Grid>
+                    <!-- Disconnected: Server Bookmarks -->
+                    <StackPanel x:Name="WelcomePanel" Spacing="12" MaxWidth="460" VerticalAlignment="Center">
+                        <TextBlock Text="Connect to a Mumbo Server"
+                                   Style="{ThemeResource TitleTextBlockStyle}" />
+                        <TextBlock Text="Enter your Mumbo control-plane URL and identity. Channel trees are built by the shared Rust core (mumbo-core) over C ABI FFI."
+                                   TextWrapping="Wrap"
+                                   Opacity="0.8" />
+                        <TextBox x:Name="ServerUrlBox"
+                                 Header="Server URL"
+                                 PlaceholderText="http://127.0.0.1:8080" />
+                        <TextBox x:Name="IdentityBox"
+                                 Header="Identity"
+                                 PlaceholderText="alice" />
+                        <TextBox x:Name="DisplayNameBox"
+                                 Header="Display Name"
+                                 PlaceholderText="Alice" />
+                        <Button x:Name="ConnectButton"
+                                Content="Connect"
+                                Style="{ThemeResource AccentButtonStyle}"
+                                Click="ConnectButton_Click" />
+                    </StackPanel>
+
+                    <!-- Connected: Selected Channel & Participants -->
+                    <Grid x:Name="DetailsPanel" Visibility="Collapsed" RowSpacing="16">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+
+                        <StackPanel Grid.Row="0" Spacing="4">
+                            <TextBlock x:Name="SelectedChannelNameText"
+                                       Style="{ThemeResource TitleTextBlockStyle}" />
+                            <TextBlock x:Name="SelectedChannelMetaText"
+                                       Opacity="0.7"
+                                       Style="{ThemeResource CaptionTextBlockStyle}" />
+                            <TextBlock x:Name="SelectedChannelDescText"
+                                       TextWrapping="Wrap"
+                                       Opacity="0.85" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="8">
+                            <Button x:Name="JoinChannelButton"
+                                    Content="Join Channel"
+                                    Style="{ThemeResource AccentButtonStyle}"
+                                    Click="JoinChannelButton_Click" />
+                            <Button x:Name="DeleteChannelButton"
+                                    Content="Delete Channel"
+                                    Click="DeleteChannelButton_Click" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Row="2" Spacing="8">
+                            <TextBlock Text="Participants"
+                                       Style="{ThemeResource SubtitleTextBlockStyle}" />
+                            <ListView x:Name="ParticipantsListView"
+                                      SelectionMode="None" />
+                        </StackPanel>
+                    </Grid>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- Bottom Audio Control Bar -->
+        <Border Grid.Row="3"
+                Padding="16,10"
+                BorderThickness="0,1,0,0"
+                BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
+            <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8">
+                    <ToggleButton x:Name="MuteButton"
+                                  Content="Mute"
+                                  Click="MuteButton_Click" />
+                    <ToggleButton x:Name="DeafenButton"
+                                  Content="Deafen"
+                                  Click="DeafenButton_Click" />
+                    <Button x:Name="PttButton"
+                            Content="Push to Talk"
+                            PointerPressed="PttButton_PointerPressed"
+                            PointerReleased="PttButton_PointerReleased" />
+                </StackPanel>
+
+                <TextBlock x:Name="VoiceStateText"
+                           Grid.Column="1"
+                           Text="Voice: Disconnected"
+                           VerticalAlignment="Center"
+                           HorizontalAlignment="Center"
+                           Opacity="0.75"
+                           Style="{ThemeResource CaptionTextBlockStyle}" />
+
+                <Button x:Name="LeaveChannelButton"
+                        Grid.Column="2"
+                        Content="Leave Channel"
+                        IsEnabled="False"
+                        Click="LeaveChannelButton_Click" />
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

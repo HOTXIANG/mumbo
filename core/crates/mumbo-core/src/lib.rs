@@ -238,6 +238,35 @@ pub mod ffi {
         into_raw_json(&tree)
     }
 
+    /// Parses a JSON [`ChannelsResponse`] string, builds the hierarchical tree,
+    /// flattens it in pre-order traversal with depth information, and returns a
+    /// heap-allocated JSON array of [`FlatChannelEntry`] objects.
+    ///
+    /// Returns null on invalid UTF-8 or malformed JSON. Free non-null results
+    /// with [`mumbo_core_free_string`].
+    ///
+    /// # Safety
+    ///
+    /// `channels_response_json` must be either null or a valid pointer to a
+    /// NUL-terminated UTF-8 C string for the duration of the call.
+    #[no_mangle]
+    pub unsafe extern "C" fn mumbo_core_flatten_channel_tree_json(
+        channels_response_json: *const c_char,
+    ) -> *mut c_char {
+        if channels_response_json.is_null() {
+            return std::ptr::null_mut();
+        }
+        let Ok(raw) = CStr::from_ptr(channels_response_json).to_str() else {
+            return std::ptr::null_mut();
+        };
+        let Ok(payload) = serde_json::from_str::<ChannelsResponse>(raw) else {
+            return std::ptr::null_mut();
+        };
+        let tree = build_channel_tree(&payload.channels);
+        let flat = flatten_channel_tree(&tree);
+        into_raw_json(&flat)
+    }
+
     /// Frees a string previously returned by a `mumbo_core_*` function.
     ///
     /// # Safety
@@ -464,6 +493,22 @@ mod tests {
 
             let version = CStr::from_ptr(ffi::mumbo_core_version()).to_str().unwrap();
             assert_eq!(version, "0.1.0");
+
+            assert!(ffi::mumbo_core_flatten_channel_tree_json(std::ptr::null()).is_null());
+            let bad_json = CString::new("{invalid").unwrap();
+            assert!(ffi::mumbo_core_flatten_channel_tree_json(bad_json.as_ptr()).is_null());
+
+            let flat_ptr = ffi::mumbo_core_flatten_channel_tree_json(input.as_ptr());
+            assert!(!flat_ptr.is_null());
+            let flat_str = CStr::from_ptr(flat_ptr).to_str().unwrap().to_owned();
+            ffi::mumbo_core_free_string(flat_ptr);
+
+            let flat_entries: Vec<FlatChannelEntry> = serde_json::from_str(&flat_str).unwrap();
+            assert_eq!(flat_entries.len(), 2);
+            assert_eq!(flat_entries[0].channel.id, "root");
+            assert_eq!(flat_entries[0].depth, 0);
+            assert_eq!(flat_entries[1].channel.id, "general");
+            assert_eq!(flat_entries[1].depth, 1);
         }
     }
 
