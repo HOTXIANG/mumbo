@@ -11,8 +11,9 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AudioQoSStats, ParticipantState, VadConfig, VoiceConnectionState, VoiceJoinParams,
-    VoiceMediaOptions,
+    zeroize_string, AudioProfile, AudioQoSStats, ChannelSwitchAck, ChannelSwitchInbox,
+    ChannelSwitchValidator, E2eeConfig, E2eeKeyInputMode, E2eeKeyStatus, E2eeSessionController,
+    ParticipantState, VadConfig, VoiceConnectionState, VoiceJoinParams, VoiceMediaOptions,
 };
 
 #[cfg(not(feature = "livekit"))]
@@ -36,6 +37,10 @@ pub const MUMBO_VOICE_ERR_JSON: i32 = -3;
 pub const MUMBO_VOICE_ERR_TRANSPORT: i32 = -4;
 /// Return code indicating an internal mutex poisoning failure.
 pub const MUMBO_VOICE_ERR_INTERNAL: i32 = -5;
+/// Return code indicating an invalid argument (e.g., unsupported E2EE input mode).
+pub const MUMBO_VOICE_ERR_INVALID_ARG: i32 = -6;
+/// Return code indicating an inbound `mumbo.channel.switch` RPC was rejected.
+pub const MUMBO_VOICE_ERR_RPC_REJECTED: i32 = -7;
 
 static VERSION_CSTR: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
 
@@ -64,6 +69,8 @@ struct FfiStateSnapshot {
     transmitting: bool,
     ptt_active: bool,
     vad_config: VadConfig,
+    audio_profile: AudioProfile,
+    e2ee: E2eeKeyStatus,
     room_name: Option<String>,
     channel_id: Option<String>,
     identity: Option<String>,
@@ -84,7 +91,25 @@ struct VoiceSession {
     active_room: Option<String>,
     active_channel_id: Option<String>,
     active_identity: Option<String>,
+    #[cfg(not(feature = "livekit"))]
+    active_url: Option<String>,
+    #[cfg(not(feature = "livekit"))]
+    e2ee: E2eeSessionController,
+    #[cfg(not(feature = "livekit"))]
+    channel_switch_validator: ChannelSwitchValidator,
+    #[cfg(not(feature = "livekit"))]
+    channel_switch_inbox: ChannelSwitchInbox,
     last_error: Option<String>,
+}
+
+impl Drop for VoiceSession {
+    fn drop(&mut self) {
+        #[cfg(not(feature = "livekit"))]
+        {
+            self.e2ee.clear_and_zeroize();
+            self.channel_switch_inbox.clear();
+        }
+    }
 }
 
 impl VoiceSession {
@@ -99,6 +124,10 @@ impl VoiceSession {
             active_room: None,
             active_channel_id: None,
             active_identity: None,
+            active_url: None,
+            e2ee: E2eeSessionController::new(),
+            channel_switch_validator: ChannelSwitchValidator::default(),
+            channel_switch_inbox: ChannelSwitchInbox::default(),
             last_error: None,
         }
     }
@@ -127,6 +156,10 @@ impl VoiceSession {
         let transmitting = self.transport.is_transmitting();
         #[cfg(not(feature = "livekit"))]
         let transmitting = self.transmitting;
+        #[cfg(feature = "livekit")]
+        let e2ee = self.transport.e2ee_status();
+        #[cfg(not(feature = "livekit"))]
+        let e2ee = self.e2ee.status();
 
         FfiStateSnapshot {
             backend: self.backend,
@@ -137,6 +170,8 @@ impl VoiceSession {
             transmitting,
             ptt_active: self.ptt_active,
             vad_config: self.vad_config,
+            audio_profile: options.audio_profile,
+            e2ee,
             room_name: self.active_room.clone(),
             channel_id: self.active_channel_id.clone(),
             identity: self.active_identity.clone(),
@@ -238,7 +273,7 @@ pub unsafe extern "C" fn mumbo_voice_connect(
         Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
     };
 
-    let req: FfiConnectRequest = match serde_json::from_str(raw) {
+    let mut req: FfiConnectRequest = match serde_json::from_str(raw) {
         Ok(req) => req,
         Err(err) => {
             session.last_error = Some(err.to_string());
@@ -246,10 +281,29 @@ pub unsafe extern "C" fn mumbo_voice_connect(
         }
     };
 
+    let options = req.options.take().unwrap_or_default();
+    let e2ee_cfg = match E2eeConfig::from_media_options(&options) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            zeroize_string(&mut req.token);
+            session.last_error = Some(err.to_string());
+            return MUMBO_VOICE_ERR_TRANSPORT;
+        }
+    };
+    #[cfg(not(feature = "livekit"))]
+    if let Err(err) = session.e2ee.configure(e2ee_cfg) {
+        zeroize_string(&mut req.token);
+        session.last_error = Some(err.to_string());
+        return MUMBO_VOICE_ERR_TRANSPORT;
+    }
+    #[cfg(feature = "livekit")]
+    let _ = e2ee_cfg;
+
     let room_name = req.room_name.clone();
     let channel_id = req.channel_id.clone();
     let identity = req.identity.clone();
-    let params = VoiceJoinParams {
+    let url = req.url.clone();
+    let mut params = VoiceJoinParams {
         url: req.url,
         token: req.token,
         channel_id: req.channel_id,
@@ -257,13 +311,23 @@ pub unsafe extern "C" fn mumbo_voice_connect(
         identity: req.identity,
         display_name: req.display_name,
     };
-    let options = req.options.unwrap_or_default();
 
-    match session.transport.connect(params, options) {
+    let connect_res = session.transport.connect(params.clone(), options);
+    zeroize_string(&mut params.token);
+
+    match connect_res {
         Ok(()) => {
             session.active_room = Some(room_name);
             session.active_channel_id = Some(channel_id);
             session.active_identity = Some(identity);
+            #[cfg(not(feature = "livekit"))]
+            {
+                session.active_url = Some(url);
+                session.channel_switch_validator.reset();
+                session.channel_switch_inbox.clear();
+            }
+            #[cfg(feature = "livekit")]
+            let _ = url;
             session.transmitting = false;
             session.ptt_active = false;
             session.last_error = None;
@@ -299,6 +363,13 @@ pub unsafe extern "C" fn mumbo_voice_disconnect(handle: *mut MumboVoiceHandle) -
             session.active_room = None;
             session.active_channel_id = None;
             session.active_identity = None;
+            #[cfg(not(feature = "livekit"))]
+            {
+                session.active_url = None;
+                session.e2ee.clear_and_zeroize();
+                session.channel_switch_validator.reset();
+                session.channel_switch_inbox.clear();
+            }
             session.last_error = None;
             MUMBO_VOICE_OK
         }
@@ -549,12 +620,14 @@ pub unsafe extern "C" fn mumbo_voice_state_json(handle: *mut MumboVoiceHandle) -
     }
 }
 
-/// Frees a string returned by [`mumbo_voice_state_json`]. Safe to call with NULL.
+/// Frees a string returned by [`mumbo_voice_state_json`], [`mumbo_voice_qos_json`],
+/// [`mumbo_voice_poll_channel_switch_json`], or `out_ack_json` from
+/// [`mumbo_voice_handle_channel_switch_rpc`]. Safe to call with NULL.
 ///
 /// # Safety
 ///
-/// `ptr` must be either NULL or a pointer previously returned by
-/// [`mumbo_voice_state_json`] that has not yet been freed.
+/// `ptr` must be either NULL or a pointer previously returned by one of the
+/// allocating `mumbo_voice_*` functions that has not yet been freed.
 #[no_mangle]
 pub unsafe extern "C" fn mumbo_voice_free_string(ptr: *mut c_char) {
     if ptr.is_null() {
@@ -562,6 +635,442 @@ pub unsafe extern "C" fn mumbo_voice_free_string(ptr: *mut c_char) {
     }
     // SAFETY: Caller guarantees `ptr` came from `CString::into_raw` and is freed once.
     drop(unsafe { CString::from_raw(ptr) });
+}
+
+/// Installs E2EE key material for either the shared slot (`participant_id` NULL or empty)
+/// or a specific participant. `input_mode`: `0` = passphrase (`PBKDF2`), `1` = raw bytes (`HKDF`).
+/// Key bytes are copied and immediately zeroized on error or clear.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+/// `participant_id` must be NULL or a valid NUL-terminated UTF-8 string.
+/// `key_ptr` must be valid for reads of `key_len` bytes when non-NULL.
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_set_e2ee_key(
+    handle: *mut MumboVoiceHandle,
+    participant_id: *const c_char,
+    key_index: i32,
+    key_ptr: *const u8,
+    key_len: usize,
+    input_mode: i32,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || key_ptr.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        if key_len == 0 {
+            return MUMBO_VOICE_ERR_INVALID_ARG;
+        }
+        let parsed_mode = match E2eeKeyInputMode::from_abi_code(input_mode) {
+            Ok(mode) => mode,
+            Err(_) => return MUMBO_VOICE_ERR_INVALID_ARG,
+        };
+        let pid = if participant_id.is_null() {
+            None
+        } else {
+            // SAFETY: non-null C string guaranteed by caller.
+            match unsafe { CStr::from_ptr(participant_id) }.to_str() {
+                Ok(s) => Some(s),
+                Err(_) => return MUMBO_VOICE_ERR_UTF8,
+            }
+        };
+        // SAFETY: `key_ptr` is non-null and valid for `key_len` bytes.
+        let key_bytes = unsafe { std::slice::from_raw_parts(key_ptr, key_len) }.to_vec();
+
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+
+        #[cfg(feature = "livekit")]
+        let res = session
+            .transport
+            .set_e2ee_key(pid, key_index, key_bytes, parsed_mode);
+        #[cfg(not(feature = "livekit"))]
+        let res = session.e2ee.set_key(pid, key_index, key_bytes, parsed_mode);
+
+        match res {
+            Ok(()) => {
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Rotates E2EE key material. Pass `key_index < 0` to auto-advance `(current + 1) % key_ring_size`.
+/// `input_mode`: `0` = passphrase (`PBKDF2`), `1` = raw bytes (`HKDF`).
+///
+/// # Safety
+///
+/// Same pointer validity requirements as [`mumbo_voice_set_e2ee_key`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_rotate_e2ee_key(
+    handle: *mut MumboVoiceHandle,
+    participant_id: *const c_char,
+    key_index: i32,
+    key_ptr: *const u8,
+    key_len: usize,
+    input_mode: i32,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || key_ptr.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        if key_len == 0 {
+            return MUMBO_VOICE_ERR_INVALID_ARG;
+        }
+        let parsed_mode = match E2eeKeyInputMode::from_abi_code(input_mode) {
+            Ok(mode) => mode,
+            Err(_) => return MUMBO_VOICE_ERR_INVALID_ARG,
+        };
+        let pid = if participant_id.is_null() {
+            None
+        } else {
+            // SAFETY: non-null C string guaranteed by caller.
+            match unsafe { CStr::from_ptr(participant_id) }.to_str() {
+                Ok(s) => Some(s),
+                Err(_) => return MUMBO_VOICE_ERR_UTF8,
+            }
+        };
+        let target_index = if key_index < 0 { None } else { Some(key_index) };
+        // SAFETY: `key_ptr` is non-null and valid for `key_len` bytes.
+        let key_bytes = unsafe { std::slice::from_raw_parts(key_ptr, key_len) }.to_vec();
+
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+
+        #[cfg(feature = "livekit")]
+        let res = session
+            .transport
+            .rotate_e2ee_key(pid, target_index, key_bytes, parsed_mode);
+        #[cfg(not(feature = "livekit"))]
+        let res = session
+            .e2ee
+            .rotate_key(pid, target_index, key_bytes, parsed_mode);
+
+        match res {
+            Ok(_) => {
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Advances the SFrame ratchet for the shared slot or `participant_id`.
+/// Pass `key_index < 0` to ratchet the currently active key index.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+/// `participant_id` must be NULL or a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_ratchet_e2ee_key(
+    handle: *mut MumboVoiceHandle,
+    participant_id: *const c_char,
+    key_index: i32,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        let pid = if participant_id.is_null() {
+            None
+        } else {
+            // SAFETY: non-null C string guaranteed by caller.
+            match unsafe { CStr::from_ptr(participant_id) }.to_str() {
+                Ok(s) => Some(s),
+                Err(_) => return MUMBO_VOICE_ERR_UTF8,
+            }
+        };
+        let target_index = if key_index < 0 { None } else { Some(key_index) };
+
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+
+        #[cfg(feature = "livekit")]
+        let res = session.transport.ratchet_e2ee_key(pid, target_index);
+        #[cfg(not(feature = "livekit"))]
+        let res = session.e2ee.record_ratchet(pid, target_index);
+
+        match res {
+            Ok(_) => {
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Clears and volatile-zeroizes all held E2EE key material on `handle`.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_clear_e2ee_keys(handle: *mut MumboVoiceHandle) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        #[cfg(feature = "livekit")]
+        session.transport.clear_e2ee_keys();
+        #[cfg(not(feature = "livekit"))]
+        session.e2ee.clear_and_zeroize();
+        session.last_error = None;
+        MUMBO_VOICE_OK
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Returns a heap-allocated JSON snapshot of the latest [`AudioQoSStats`],
+/// or NULL if `handle` is NULL or no QoS sample is available.
+/// Caller must release with [`mumbo_voice_free_string`].
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_qos_json(handle: *mut MumboVoiceHandle) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return ptr::null_mut(),
+        };
+        let Some(qos) = session.transport.qos_stats() else {
+            return ptr::null_mut();
+        };
+        let Ok(json) = serde_json::to_string(&qos) else {
+            return ptr::null_mut();
+        };
+        CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut())
+    }));
+    result.unwrap_or(ptr::null_mut())
+}
+
+/// Validates an inbound `mumbo.channel.switch` RPC payload using `#219`'s
+/// `ChannelSwitchValidator`, enqueuing accepted commands for
+/// [`mumbo_voice_poll_channel_switch_json`].
+/// When `out_ack_json` is non-NULL, writes a heap-allocated redacted `ChannelSwitchAck`
+/// JSON string (caller must free via [`mumbo_voice_free_string`]).
+///
+/// # Safety
+///
+/// All non-NULL string pointers must be valid NUL-terminated UTF-8 C strings.
+/// `out_ack_json` may be NULL or point to writable `char *` storage.
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_handle_channel_switch_rpc(
+    handle: *mut MumboVoiceHandle,
+    caller_identity: *const c_char,
+    rpc_request_id: *const c_char,
+    payload_json: *const c_char,
+    now_unix_ms: i64,
+    out_ack_json: *mut *mut c_char,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !out_ack_json.is_null() {
+            // SAFETY: caller guarantees writable storage when non-null.
+            unsafe { *out_ack_json = ptr::null_mut() };
+        }
+        if handle.is_null()
+            || caller_identity.is_null()
+            || rpc_request_id.is_null()
+            || payload_json.is_null()
+        {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        let caller = match unsafe { CStr::from_ptr(caller_identity) }.to_str() {
+            Ok(s) => s,
+            Err(_) => return MUMBO_VOICE_ERR_UTF8,
+        };
+        let req_id = match unsafe { CStr::from_ptr(rpc_request_id) }.to_str() {
+            Ok(s) => s,
+            Err(_) => return MUMBO_VOICE_ERR_UTF8,
+        };
+        let payload = match unsafe { CStr::from_ptr(payload_json) }.to_str() {
+            Ok(s) => s,
+            Err(_) => return MUMBO_VOICE_ERR_UTF8,
+        };
+
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+
+        #[cfg(feature = "livekit")]
+        let outcome =
+            session
+                .transport
+                .handle_channel_switch_rpc(caller, req_id, payload, now_unix_ms);
+
+        #[cfg(not(feature = "livekit"))]
+        let outcome: Result<String, (u32, String, Option<String>)> = {
+            let Some(active_room) = session.active_room.clone() else {
+                let ack = ChannelSwitchAck {
+                    accepted: false,
+                    request_id: req_id.to_string(),
+                    target_channel_id: None,
+                    target_room_name: None,
+                    error_code: Some("not_connected".to_string()),
+                    message: Some("Channel switch RPC received while disconnected".to_string()),
+                };
+                if !out_ack_json.is_null() {
+                    if let Ok(json) = serde_json::to_string(&ack) {
+                        if let Ok(cstr) = CString::new(json) {
+                            unsafe { *out_ack_json = cstr.into_raw() };
+                        }
+                    }
+                }
+                return MUMBO_VOICE_ERR_TRANSPORT;
+            };
+            let local_id = session.active_identity.clone();
+            let active_url = session.active_url.clone();
+            let remote_ids: std::collections::HashSet<String> = session
+                .transport
+                .participants()
+                .into_iter()
+                .map(|p| p.identity)
+                .filter(|id| local_id.as_deref() != Some(id.as_str()))
+                .collect();
+            match session.channel_switch_validator.validate_rpc(
+                payload,
+                caller,
+                req_id,
+                &active_room,
+                active_url.as_deref(),
+                local_id.as_deref(),
+                &remote_ids,
+                now_unix_ms,
+            ) {
+                Ok(cmd) => {
+                    let ack = ChannelSwitchAck::accepted(&cmd);
+                    session.channel_switch_inbox.push(cmd);
+                    Ok(serde_json::to_string(&ack).unwrap_or_default())
+                }
+                Err(err) => {
+                    let ack = ChannelSwitchAck::rejected(req_id, &err);
+                    Err((
+                        crate::channel_switch_rpc_error_code(&err),
+                        err.to_string(),
+                        serde_json::to_string(&ack).ok(),
+                    ))
+                }
+            }
+        };
+
+        match outcome {
+            Ok(ack_json) => {
+                if !out_ack_json.is_null() {
+                    if let Ok(cstr) = CString::new(ack_json) {
+                        unsafe { *out_ack_json = cstr.into_raw() };
+                    }
+                }
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            #[cfg(feature = "livekit")]
+            Err(rpc_err) => {
+                if !out_ack_json.is_null() {
+                    if let Some(data) = rpc_err.data {
+                        if let Ok(cstr) = CString::new(data) {
+                            unsafe { *out_ack_json = cstr.into_raw() };
+                        }
+                    }
+                }
+                session.last_error = Some(rpc_err.message);
+                MUMBO_VOICE_ERR_RPC_REJECTED
+            }
+            #[cfg(not(feature = "livekit"))]
+            Err((_code, message, ack_opt)) => {
+                if !out_ack_json.is_null() {
+                    if let Some(ack_json) = ack_opt {
+                        if let Ok(cstr) = CString::new(ack_json) {
+                            unsafe { *out_ack_json = cstr.into_raw() };
+                        }
+                    }
+                }
+                session.last_error = Some(message);
+                MUMBO_VOICE_ERR_RPC_REJECTED
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Pops and returns the next validated inbound `mumbo.channel.switch` command as
+/// heap-allocated UTF-8 JSON, zeroizing the internal copy immediately.
+/// Returns NULL if `handle` is NULL or no validated command is pending.
+/// Caller must release with [`mumbo_voice_free_string`].
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_poll_channel_switch_json(
+    handle: *mut MumboVoiceHandle,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return ptr::null_mut(),
+        };
+        #[cfg(feature = "livekit")]
+        let cmd_opt = session.transport.poll_channel_switch();
+        #[cfg(not(feature = "livekit"))]
+        let cmd_opt = session.channel_switch_inbox.pop();
+
+        let Some(mut cmd) = cmd_opt else {
+            return ptr::null_mut();
+        };
+        let serialized = serde_json::to_string(&cmd);
+        zeroize_string(&mut cmd.token);
+        match serialized {
+            Ok(json) => CString::new(json)
+                .map(CString::into_raw)
+                .unwrap_or(ptr::null_mut()),
+            Err(_) => ptr::null_mut(),
+        }
+    }));
+    result.unwrap_or(ptr::null_mut())
 }
 
 #[cfg(test)]
@@ -610,6 +1119,35 @@ mod tests {
                 MUMBO_VOICE_ERR_NULL
             );
             assert!(mumbo_voice_state_json(ptr::null_mut()).is_null());
+            assert!(mumbo_voice_qos_json(ptr::null_mut()).is_null());
+            assert!(mumbo_voice_poll_channel_switch_json(ptr::null_mut()).is_null());
+            assert_eq!(
+                mumbo_voice_set_e2ee_key(ptr::null_mut(), ptr::null(), 0, ptr::null(), 0, 0),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_rotate_e2ee_key(ptr::null_mut(), ptr::null(), 0, ptr::null(), 0, 0),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_ratchet_e2ee_key(ptr::null_mut(), ptr::null(), 0),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_clear_e2ee_keys(ptr::null_mut()),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_handle_channel_switch_rpc(
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    ptr::null_mut()
+                ),
+                MUMBO_VOICE_ERR_NULL
+            );
             mumbo_voice_free_string(ptr::null_mut());
             mumbo_voice_destroy(ptr::null_mut());
         }
@@ -755,6 +1293,255 @@ mod tests {
             assert_eq!(state["transmitting"], false);
             assert_eq!(state["ptt_active"], false);
             assert!(state["room_name"].is_null());
+
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[cfg(not(feature = "livekit"))]
+    #[test]
+    fn ffi_e2ee_lifecycle_qos_and_channel_switch_rpc_redaction() {
+        let handle = mumbo_voice_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            // Invalid e2ee_mode fails closed on connect.
+            let bad_e2ee = CString::new(
+                serde_json::json!({
+                    "url": "wss://livekit.example.com",
+                    "token": "secret-jwt-should-not-leak",
+                    "channel_id": "general",
+                    "room_name": "mumbo-general",
+                    "identity": "alice",
+                    "display_name": "Alice",
+                    "options": {
+                        "muted": false,
+                        "deafened": false,
+                        "echo_cancellation": true,
+                        "noise_suppression": true,
+                        "auto_gain_control": true,
+                        "e2ee_enabled": true,
+                        "e2ee_mode": "invalid_mode",
+                        "allow_screen_share": false,
+                        "allow_video": false
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_connect(handle, bad_e2ee.as_ptr()),
+                MUMBO_VOICE_ERR_TRANSPORT
+            );
+            let err_state = read_and_free(mumbo_voice_state_json(handle));
+            let err_text = serde_json::to_string(&err_state).unwrap();
+            assert!(!err_text.contains("secret-jwt-should-not-leak"));
+
+            // Connect with sframe_ratchet (HKDF) and music_hifi profile.
+            let connect_json = CString::new(
+                serde_json::json!({
+                    "url": "wss://livekit.example.com",
+                    "token": "join-jwt-never-expose",
+                    "channel_id": "music",
+                    "room_name": "mumbo-music",
+                    "identity": "alice",
+                    "display_name": "Alice",
+                    "options": {
+                        "muted": false,
+                        "deafened": false,
+                        "echo_cancellation": false,
+                        "noise_suppression": false,
+                        "auto_gain_control": false,
+                        "e2ee_enabled": true,
+                        "e2ee_mode": "sframe_ratchet",
+                        "audio_profile": "music_hifi",
+                        "allow_screen_share": false,
+                        "allow_video": false
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_connect(handle, connect_json.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+
+            let state = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(state["audio_profile"], "music_hifi");
+            assert_eq!(state["e2ee"]["state"], "key_mismatch");
+            assert_eq!(state["e2ee"]["key_derivation"], "hkdf");
+            assert_eq!(state["e2ee"]["ratchet_salt"], "LKFrameEncryptionKey");
+            assert_eq!(state["e2ee"]["ratchet_window_size"], 16);
+            assert!(!serde_json::to_string(&state)
+                .unwrap()
+                .contains("join-jwt-never-expose"));
+
+            // Reject invalid input_mode code.
+            let raw_key = [0xAB_u8; 32];
+            assert_eq!(
+                mumbo_voice_set_e2ee_key(
+                    handle,
+                    ptr::null(),
+                    0,
+                    raw_key.as_ptr(),
+                    raw_key.len(),
+                    9
+                ),
+                MUMBO_VOICE_ERR_INVALID_ARG
+            );
+            // Reject PBKDF2 passphrase mode when session expects HKDF.
+            assert_eq!(
+                mumbo_voice_set_e2ee_key(
+                    handle,
+                    ptr::null(),
+                    0,
+                    raw_key.as_ptr(),
+                    raw_key.len(),
+                    0
+                ),
+                MUMBO_VOICE_ERR_TRANSPORT
+            );
+            // Install valid raw HKDF key.
+            assert_eq!(
+                mumbo_voice_set_e2ee_key(
+                    handle,
+                    ptr::null(),
+                    1,
+                    raw_key.as_ptr(),
+                    raw_key.len(),
+                    1
+                ),
+                MUMBO_VOICE_OK
+            );
+            // Rotate auto-advances index 1 -> 2, epoch 0 -> 1.
+            let rotated_key = [0xCD_u8; 32];
+            assert_eq!(
+                mumbo_voice_rotate_e2ee_key(
+                    handle,
+                    ptr::null(),
+                    -1,
+                    rotated_key.as_ptr(),
+                    rotated_key.len(),
+                    1
+                ),
+                MUMBO_VOICE_OK
+            );
+            assert_eq!(
+                mumbo_voice_ratchet_e2ee_key(handle, ptr::null(), -1),
+                MUMBO_VOICE_OK
+            );
+            let state = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(state["e2ee"]["state"], "active");
+            assert_eq!(state["e2ee"]["key_index"], 2);
+            assert_eq!(state["e2ee"]["epoch"], 1);
+            assert_eq!(state["e2ee"]["ratchet_count"], 1);
+            assert_eq!(state["e2ee"]["has_key"], true);
+
+            // QoS endpoint returns sanitized stats.
+            let qos = read_and_free(mumbo_voice_qos_json(handle));
+            assert!(qos.get("rtt_ms").is_some());
+            assert!(qos.get("jitter_ms").is_some());
+            assert!(qos.get("packet_loss_pct").is_some());
+            assert!(qos.get("bitrate_kbps").is_some());
+            assert!(qos.get("frames_lost").is_some());
+
+            // Inbound mumbo.channel.switch RPC validation + replay rejection + polling.
+            let rpc_uuid = CString::new("550e8400-e29b-41d4-a716-446655440000").unwrap();
+            let switch_payload = CString::new(
+                serde_json::json!({
+                    "request_id": "sw-1",
+                    "source_room": "mumbo-music",
+                    "target_channel_id": "lobby",
+                    "target_room_name": "mumbo-lobby",
+                    "url": "wss://livekit.example.com",
+                    "token": "switch-jwt-secret-value",
+                    "issued_at": "2026-12-24T19:00:00Z",
+                    "expires_at": "2026-12-24T19:00:45Z"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let now_ms = 1_798_138_810_000_i64; // 2026-12-24T19:00:10Z
+
+            // Untrusted caller rejected with redacted ack.
+            let bad_caller = CString::new("eve").unwrap();
+            let mut ack_ptr: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                mumbo_voice_handle_channel_switch_rpc(
+                    handle,
+                    bad_caller.as_ptr(),
+                    rpc_uuid.as_ptr(),
+                    switch_payload.as_ptr(),
+                    now_ms,
+                    &mut ack_ptr
+                ),
+                MUMBO_VOICE_ERR_RPC_REJECTED
+            );
+            let rej_ack = read_and_free(ack_ptr);
+            assert_eq!(rej_ack["accepted"], false);
+            assert_eq!(rej_ack["error_code"], "untrusted_caller");
+            assert!(!serde_json::to_string(&rej_ack)
+                .unwrap()
+                .contains("switch-jwt-secret-value"));
+
+            // Valid server-originated RPC accepted and queued.
+            let mut ack_ptr: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                mumbo_voice_handle_channel_switch_rpc(
+                    handle,
+                    rpc_uuid.as_ptr(),
+                    rpc_uuid.as_ptr(),
+                    switch_payload.as_ptr(),
+                    now_ms,
+                    &mut ack_ptr
+                ),
+                MUMBO_VOICE_OK
+            );
+            let ok_ack = read_and_free(ack_ptr);
+            assert_eq!(ok_ack["accepted"], true);
+            assert_eq!(ok_ack["request_id"], "sw-1");
+            assert!(!serde_json::to_string(&ok_ack)
+                .unwrap()
+                .contains("switch-jwt-secret-value"));
+
+            // State snapshot must NEVER contain switch JWT.
+            let state_after_rpc = read_and_free(mumbo_voice_state_json(handle));
+            assert!(!serde_json::to_string(&state_after_rpc)
+                .unwrap()
+                .contains("switch-jwt-secret-value"));
+
+            // Replay rejected.
+            let mut ack_ptr: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                mumbo_voice_handle_channel_switch_rpc(
+                    handle,
+                    rpc_uuid.as_ptr(),
+                    rpc_uuid.as_ptr(),
+                    switch_payload.as_ptr(),
+                    now_ms,
+                    &mut ack_ptr
+                ),
+                MUMBO_VOICE_ERR_RPC_REJECTED
+            );
+            let dup_ack = read_and_free(ack_ptr);
+            assert_eq!(dup_ack["error_code"], "duplicate_request");
+
+            // Poll consumes command once.
+            let cmd = read_and_free(mumbo_voice_poll_channel_switch_json(handle));
+            assert_eq!(cmd["request_id"], "sw-1");
+            assert_eq!(cmd["target_room_name"], "mumbo-lobby");
+            assert!(mumbo_voice_poll_channel_switch_json(handle).is_null());
+
+            // Clear E2EE keys zeroizes state.
+            assert_eq!(mumbo_voice_clear_e2ee_keys(handle), MUMBO_VOICE_OK);
+            let cleared = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(cleared["e2ee"]["has_key"], false);
+            assert_eq!(cleared["e2ee"]["state"], "key_mismatch");
+
+            // Disconnect also zeroizes and clears QoS.
+            assert_eq!(mumbo_voice_disconnect(handle), MUMBO_VOICE_OK);
+            assert!(mumbo_voice_qos_json(handle).is_null());
 
             mumbo_voice_destroy(handle);
         }
