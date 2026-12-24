@@ -92,6 +92,12 @@ func NewAdminHandlerWithOptions(
 	if s.eventLog == nil {
 		s.eventLog = events.NewLog(events.DefaultLogCapacity)
 	}
+	if s.presence != nil && s.mcpPresence == nil {
+		s.mcpPresence = events.NewPresenceStoreWithBackend(s.presence)
+	}
+	if s.mcpPresence == nil {
+		s.mcpPresence = events.NewPresenceStore()
+	}
 	if s.auditStore == nil {
 		s.auditStore = audit.NewMemoryStore()
 	}

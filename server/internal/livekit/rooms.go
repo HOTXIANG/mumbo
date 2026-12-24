@@ -46,21 +46,36 @@ type RoomSnapshot struct {
 	MaxParticipants uint32
 }
 
-// ParticipantSnapshot captures minimal live participant state from LiveKit.
-type ParticipantSnapshot struct {
-	Identity string
-	Name     string
-	RoomName string
-	IsMuted  bool
-	JoinedAt time.Time
+// TrackSnapshot captures minimal live track state from LiveKit.
+type TrackSnapshot struct {
+	SID   string
+	Type  string
+	Muted bool
 }
 
-// RoomManager manages LiveKit room lifecycle and queries live room state.
+// ParticipantSnapshot captures minimal live participant state from LiveKit.
+type ParticipantSnapshot struct {
+	Identity     string
+	Name         string
+	RoomName     string
+	IsMuted      bool
+	CanSubscribe bool
+	CanPublish   bool
+	AudioTracks  []TrackSnapshot
+	JoinedAt     time.Time
+}
+
+// RoomManager manages LiveKit room lifecycle, queries live room state, and
+// performs room moderation actions via LiveKit RoomService RPCs.
 type RoomManager interface {
 	EnsureRoom(ctx context.Context, roomName string, maxUsers int) error
 	DeleteRoom(ctx context.Context, roomName string) error
 	ListRooms(ctx context.Context) ([]RoomSnapshot, error)
 	ListParticipants(ctx context.Context, roomName string) ([]ParticipantSnapshot, error)
+	RemoveParticipant(ctx context.Context, roomName, identity string) error
+	MutePublishedTrack(ctx context.Context, roomName, identity, trackSID string, muted bool) error
+	UpdateParticipant(ctx context.Context, req UpdateParticipantRequest) (*ParticipantSnapshot, error)
+	MoveParticipant(ctx context.Context, roomName, identity, destinationRoom string) error
 }
 
 // RoomManagerOption configures a TwirpRoomManager.
@@ -323,17 +338,7 @@ func (m *TwirpRoomManager) ListParticipants(ctx context.Context, roomName string
 			if p == nil || strings.TrimSpace(p.GetIdentity()) == "" {
 				continue
 			}
-			displayName := strings.TrimSpace(p.GetName())
-			if displayName == "" {
-				displayName = p.GetIdentity()
-			}
-			snapshots = append(snapshots, ParticipantSnapshot{
-				Identity: p.GetIdentity(),
-				Name:     displayName,
-				RoomName: roomName,
-				IsMuted:  participantAudioMuted(p),
-				JoinedAt: participantJoinedAt(p),
-			})
+			snapshots = append(snapshots, participantSnapshotFromProto(roomName, p))
 		}
 		return nil
 	})
