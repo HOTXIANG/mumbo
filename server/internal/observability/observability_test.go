@@ -222,6 +222,10 @@ func TestMetricsPrometheusFormatAndCardinalityGuards(t *testing.T) {
 	m.RecordModerationAction("update_metadata")
 	m.RecordModerationAction("update_subscriptions")
 	m.RecordModerationAction("unknown-action-xyz")
+	m.RecordPresenceReconcile("ok", 2, 1, 25*time.Millisecond)
+	m.RecordPresenceReconcile("error", 0, 0, 50*time.Millisecond)
+	m.RecordPresenceReconcile("skipped", 0, 0, 0)
+	m.RecordPresenceReconcile("attacker-label-value", 0, 0, time.Millisecond)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
@@ -243,6 +247,7 @@ func TestMetricsPrometheusFormatAndCardinalityGuards(t *testing.T) {
 		"secret-raw-id-123",
 		"arbitrary-attacker-event-999",
 		"unknown-action-xyz",
+		"attacker-label-value",
 	} {
 		if strings.Contains(body, forbidden) {
 			t.Fatalf("metrics output leaked unbounded label %q", forbidden)
@@ -282,6 +287,14 @@ func TestMetricsPrometheusFormatAndCardinalityGuards(t *testing.T) {
 		`mumbo_moderation_actions_total{action="update_metadata"} 1`,
 		`mumbo_moderation_actions_total{action="update_subscriptions"} 1`,
 		`mumbo_moderation_actions_total{action="other"} 1`,
+		`mumbo_presence_reconcile_runs_total{result="ok"} 1`,
+		`mumbo_presence_reconcile_runs_total{result="error"} 1`,
+		`mumbo_presence_reconcile_runs_total{result="skipped"} 1`,
+		`mumbo_presence_reconcile_runs_total{result="other"} 1`,
+		`mumbo_presence_reconcile_ghosts_removed_total 2`,
+		`mumbo_presence_reconcile_missing_added_total 1`,
+		`mumbo_presence_reconcile_duration_seconds_bucket{le="+Inf"} 3`,
+		`mumbo_presence_reconcile_duration_seconds_count 3`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("expected metrics output to contain %q\n--- body ---\n%s", want, body)
@@ -302,6 +315,7 @@ func TestMetricsConcurrency(t *testing.T) {
 				m.RecordWebhookEvent("room_started", true)
 				m.RecordMCPToolCall(false)
 				m.RecordModerationAction("mute")
+				m.RecordPresenceReconcile("ok", 1, 1, time.Millisecond)
 				_ = m.Render()
 			}
 		}()

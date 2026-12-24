@@ -404,3 +404,78 @@ func TestRevokeParticipantTokens(t *testing.T) {
 		t.Fatalf("expected ErrInvalidRevokeTokenTs, got %v", err)
 	}
 }
+
+func TestIsUncreatedRoomErrorAndListParticipants(t *testing.T) {
+	if !IsUncreatedRoomError(ErrRoomNotFound) {
+		t.Fatal("expected ErrRoomNotFound to match IsUncreatedRoomError")
+	}
+	if !IsUncreatedRoomError(twirp.NewError(twirp.NotFound, "room does not exist")) {
+		t.Fatal("expected twirp.NotFound to match IsUncreatedRoomError")
+	}
+	if !IsUncreatedRoomError(twirp.NewError(twirp.Unavailable, "  No response from servers  ")) {
+		t.Fatal("expected LiveKit v1.14.1 ErrNoResponse to match IsUncreatedRoomError")
+	}
+	if IsUncreatedRoomError(twirp.NewError(twirp.Unavailable, "service unavailable")) {
+		t.Fatal("generic twirp.Unavailable must not match IsUncreatedRoomError")
+	}
+	if IsUncreatedRoomError(twirp.NewError(twirp.Internal, "no response from servers")) {
+		t.Fatal("non-unavailable twirp error must not match IsUncreatedRoomError")
+	}
+	if IsUncreatedRoomError(nil) {
+		t.Fatal("nil error must not match IsUncreatedRoomError")
+	}
+
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/twirp/livekit.RoomService/ListParticipants" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		attempts.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		var req lkproto.ListParticipantsRequest
+		if err := proto.Unmarshal(body, &req); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if req.Room == "mumbo-uncreated" {
+			w.WriteHeader(twirp.ServerHTTPStatusFromErrorCode(twirp.Unavailable))
+			_, _ = w.Write([]byte(`{"code":"unavailable","msg":"no response from servers"}`))
+			return
+		}
+		w.WriteHeader(twirp.ServerHTTPStatusFromErrorCode(twirp.Unavailable))
+		_, _ = w.Write([]byte(`{"code":"unavailable","msg":"upstream down"}`))
+	}))
+	defer srv.Close()
+
+	mgr, err := NewTwirpRoomManager(
+		"ws://"+strings.TrimPrefix(srv.URL, "http://"),
+		"devkey",
+		"super-secret-dev-key-at-least-32-bytes",
+		WithMaxAttempts(3),
+		WithRetryBaseDelay(time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("NewTwirpRoomManager: %v", err)
+	}
+
+	// Uncreated room returns empty slice in a single attempt (no retry storm).
+	list, err := mgr.ListParticipants(context.Background(), "mumbo-uncreated")
+	if err != nil {
+		t.Fatalf("ListParticipants uncreated: unexpected err %v", err)
+	}
+	if len(list) != 0 {
+		t.Fatalf("expected empty list, got %+v", list)
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("expected 1 attempt for uncreated room, got %d", got)
+	}
+
+	// Generic unavailable still retries and surfaces an error.
+	attempts.Store(0)
+	if _, err := mgr.ListParticipants(context.Background(), "mumbo-broken"); err == nil {
+		t.Fatal("expected error for generic unavailable")
+	}
+	if got := attempts.Load(); got != 3 {
+		t.Fatalf("expected 3 attempts for generic unavailable, got %d", got)
+	}
+}
