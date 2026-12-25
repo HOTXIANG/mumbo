@@ -1,0 +1,1027 @@
+//! Headless image attachment DTOs, validators, multipart encoder, and bounded
+//! in-memory LRU cache for the Mumbo Linux client (`protocol/openapi.yaml`).
+//!
+//! This module contains zero GTK/GLib dependencies so all logic and unit tests
+//! run offline with `--no-default-features`.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+/// Maximum image upload size enforced by the server (`10 MiB`).
+pub const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum binary download cap for attachment payloads (`12 MiB`).
+pub const MAX_ATTACHMENT_DOWNLOAD_BYTES: usize = 12 * 1024 * 1024;
+/// Maximum width or height (px) after client-side downscaling.
+pub const MAX_IMAGE_DIMENSION: u32 = 2048;
+/// Default JPEG quality for client-side re-encoding / metadata stripping.
+pub const DEFAULT_JPEG_QUALITY: u8 = 82;
+/// Minimum JPEG quality used when iteratively stepping down to stay `<= 10 MiB`.
+pub const MIN_JPEG_QUALITY: u8 = 35;
+/// Maximum number of attachments permitted per message (`protocol/openapi.yaml`).
+pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
+/// Default bounded byte budget for [`AttachmentCache`] (`32 MiB`).
+pub const DEFAULT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Default bounded entry budget for [`AttachmentCache`].
+pub const DEFAULT_CACHE_MAX_ENTRIES: usize = 128;
+
+/// Allowlisted raster image MIME types (SVG and HTML are strictly excluded).
+pub const ALLOWED_IMAGE_MIME_TYPES: &[&str] =
+    &["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Attachment download variant (`GET /api/v1/attachments/{id}?variant=...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachmentVariant {
+    Original,
+    Thumb,
+}
+
+impl AttachmentVariant {
+    /// Returns the query string value expected by the control plane.
+    pub const fn as_query_value(self) -> &'static str {
+        match self {
+            Self::Original => "original",
+            Self::Thumb => "thumb",
+        }
+    }
+}
+
+/// Response payload returned by `POST /api/v1/attachments` (`201 Created`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentResponse {
+    pub id: String,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: u64,
+    pub url: String,
+    pub thumb_url: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+/// Result returned by `GET /api/v1/attachments/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachmentDownloadResult {
+    Data {
+        bytes: Vec<u8>,
+        mime_type: String,
+        etag: Option<String>,
+    },
+    NotModified,
+}
+
+/// Message body format matching `protocol/openapi.yaml` (`MessageFormat`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageFormat {
+    #[default]
+    Plain,
+    Markdown,
+}
+
+/// Message scope matching `protocol/openapi.yaml` (`MessageScope`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageScope {
+    Channel,
+    Direct,
+    Tree,
+}
+
+/// Request payload for `POST /api/v1/channels/{id}/messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateMessageRequest {
+    pub client_msg_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_display_name: Option<String>,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub format: MessageFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<String>,
+}
+
+/// Message DTO matching `protocol/openapi.yaml` (`Message`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageDto {
+    pub id: String,
+    pub seq: i64,
+    pub client_msg_id: String,
+    pub scope: MessageScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    pub sender_identity: String,
+    #[serde(default)]
+    pub sender_display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_identity: Option<String>,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub format: MessageFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_root_id: Option<String>,
+    #[serde(default)]
+    pub attachment_ids: Vec<String>,
+    pub created_at: String,
+}
+
+/// Response payload for `POST /api/v1/channels/{id}/messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageMutationResponse {
+    pub message: MessageDto,
+    pub deduplicated: bool,
+}
+
+/// Optional read cursor included on authenticated `GET /api/v1/channels/{id}/messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadCursorDto {
+    pub identity: String,
+    pub channel_id: String,
+    pub last_read_message_id: String,
+    pub unread_count: i64,
+    pub updated_at: String,
+}
+
+/// Response payload for `GET /api/v1/channels/{id}/messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageListResponse {
+    pub messages: Vec<MessageDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_cursor: Option<ReadCursorDto>,
+}
+
+/// Sanitized, downscaled image payload produced off the GTK main thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompressedImage {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+    pub filename: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Lifecycle state for an item in the composer's pending-attachment queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingAttachmentStatus {
+    Preparing,
+    Uploading,
+    Ready { attachment_id: String },
+    Failed { error: String },
+}
+
+/// Single queued image attachment shown in the composer's `56 × 56` strip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAttachmentItem {
+    pub local_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub compressed_bytes: Vec<u8>,
+    pub status: PendingAttachmentStatus,
+}
+
+impl PendingAttachmentItem {
+    /// Creates a new item in the [`PendingAttachmentStatus::Preparing`] state.
+    pub fn preparing(local_id: impl Into<String>, filename: impl Into<String>) -> Self {
+        Self {
+            local_id: local_id.into(),
+            filename: filename.into(),
+            mime_type: String::new(),
+            size_bytes: 0,
+            width: 0,
+            height: 0,
+            compressed_bytes: Vec::new(),
+            status: PendingAttachmentStatus::Preparing,
+        }
+    }
+
+    /// Returns the server attachment ID when this item finished uploading.
+    pub fn ready_attachment_id(&self) -> Option<&str> {
+        match &self.status {
+            PendingAttachmentStatus::Ready { attachment_id } => Some(attachment_id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` while preparing or uploading.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.status,
+            PendingAttachmentStatus::Preparing | PendingAttachmentStatus::Uploading
+        )
+    }
+
+    /// Returns `true` when the item failed and can be retried if bytes exist.
+    pub fn can_retry(&self) -> bool {
+        matches!(self.status, PendingAttachmentStatus::Failed { .. })
+            && !self.compressed_bytes.is_empty()
+    }
+}
+
+/// Encoded `multipart/form-data` request body for `POST /api/v1/attachments`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultipartUpload {
+    pub boundary: String,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+/// Validates an attachment identifier strictly against `^att_[0-9a-f]{32}$`.
+pub fn is_valid_attachment_id(id: &str) -> bool {
+    let Some(hex) = id.strip_prefix("att_") else {
+        return false;
+    };
+    hex.len() == 32
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Normalizes a `Content-Type` header value to one of the four allowed raster
+/// image MIME types, returning `None` for SVG, HTML, or unsupported types.
+pub fn normalize_image_mime_type(raw: &str) -> Option<&'static str> {
+    let media_type = raw.split(';').next().unwrap_or(raw).trim();
+    ALLOWED_IMAGE_MIME_TYPES
+        .iter()
+        .copied()
+        .find(|allowed| media_type.eq_ignore_ascii_case(allowed))
+}
+
+/// Returns `true` if `raw` matches an allowlisted image MIME type.
+pub fn is_allowed_image_mime_type(raw: &str) -> bool {
+    normalize_image_mime_type(raw).is_some()
+}
+
+/// Sniffs the raster image MIME type strictly from leading magic bytes.
+/// Rejects SVG, XML, HTML, scripts, and non-image payloads.
+pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+/// Infers an allowlisted image MIME type from a filename extension.
+pub fn infer_image_mime_from_filename(filename: &str) -> Option<&'static str> {
+    let ext = filename.rsplit_once('.')?.1.trim();
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+/// Detects whether `bytes` is a multi-frame animated GIF by walking the logical
+/// screen descriptor, global color table, extension sub-blocks, and image descriptors.
+pub fn is_animated_gif(bytes: &[u8]) -> bool {
+    if bytes.len() < 14 || (&bytes[..6] != b"GIF87a" && &bytes[..6] != b"GIF89a") {
+        return false;
+    }
+    let packed = bytes[10];
+    let mut pos = 13usize;
+    if packed & 0x80 != 0 {
+        let gct_entries = 1usize << ((packed & 0x07) + 1);
+        pos = match pos.checked_add(gct_entries * 3) {
+            Some(next) if next <= bytes.len() => next,
+            _ => return false,
+        };
+    }
+
+    let mut frame_count = 0usize;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            // Trailer
+            0x3B => break,
+            // Extension block
+            0x21 => {
+                if pos + 2 > bytes.len() {
+                    break;
+                }
+                pos += 2; // introducer + label
+                while pos < bytes.len() {
+                    let sub_len = bytes[pos] as usize;
+                    pos += 1;
+                    if sub_len == 0 {
+                        break;
+                    }
+                    pos = match pos.checked_add(sub_len) {
+                        Some(next) if next <= bytes.len() => next,
+                        _ => return frame_count > 1,
+                    };
+                }
+            }
+            // Image descriptor
+            0x2C => {
+                if pos + 10 > bytes.len() {
+                    break;
+                }
+                frame_count += 1;
+                if frame_count > 1 {
+                    return true;
+                }
+                let local_packed = bytes[pos + 9];
+                pos += 10;
+                if local_packed & 0x80 != 0 {
+                    let lct_entries = 1usize << ((local_packed & 0x07) + 1);
+                    pos = match pos.checked_add(lct_entries * 3) {
+                        Some(next) if next <= bytes.len() => next,
+                        _ => return false,
+                    };
+                }
+                if pos >= bytes.len() {
+                    break;
+                }
+                // LZW minimum code size
+                pos += 1;
+                while pos < bytes.len() {
+                    let sub_len = bytes[pos] as usize;
+                    pos += 1;
+                    if sub_len == 0 {
+                        break;
+                    }
+                    pos = match pos.checked_add(sub_len) {
+                        Some(next) if next <= bytes.len() => next,
+                        _ => return false,
+                    };
+                }
+            }
+            _ => break,
+        }
+    }
+    frame_count > 1
+}
+
+/// Computes aspect-preserving target dimensions bounded by `max_dim`.
+pub fn compute_scaled_dimensions(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
+    let w = width.max(1);
+    let h = height.max(1);
+    let bound = max_dim.max(64);
+    let longest = w.max(h);
+    if longest <= bound {
+        return (w, h);
+    }
+    let scale = f64::from(bound) / f64::from(longest);
+    let nw = ((f64::from(w) * scale).round() as u32).max(1).min(bound);
+    let nh = ((f64::from(h) * scale).round() as u32).max(1).min(bound);
+    (nw, nh)
+}
+
+/// Formats a byte count matching Apple's bottom bar (`"1.4 MB"`, `"512 KB"`, `"840 B"`).
+pub fn format_byte_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= MB {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else if bytes as f64 >= KB {
+        format!("{} KB", (bytes as f64 / KB).round() as u64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Sanitizes a filename stem and replaces its extension with `ext`.
+/// Strips path components, quotes, CR/LF, NUL, and control characters so it is
+/// safe inside `multipart/form-data` `Content-Disposition` headers.
+pub fn sanitize_filename_with_ext(raw: &str, ext: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let stem = match base.rsplit_once('.') {
+        Some((s, _)) if !s.is_empty() => s,
+        _ => base,
+    };
+    let clean_stem = sanitize_header_filename_component(stem, 64);
+    let clean_ext = ext
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let final_stem = if clean_stem.is_empty() {
+        "image"
+    } else {
+        clean_stem.as_str()
+    };
+    if clean_ext.is_empty() {
+        final_stem.to_string()
+    } else {
+        format!("{final_stem}.{clean_ext}")
+    }
+}
+
+/// Sanitizes an arbitrary upload filename for safe placement in `Content-Disposition`.
+pub fn sanitize_upload_filename(raw: &str, mime_type: &str) -> String {
+    let default_ext = match normalize_image_mime_type(mime_type) {
+        Some("image/png") => "png",
+        Some("image/jpeg") => "jpg",
+        Some("image/webp") => "webp",
+        Some("image/gif") => "gif",
+        _ => "bin",
+    };
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let (stem, ext) = match base.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, e),
+        _ => (base, default_ext),
+    };
+    let clean_stem = sanitize_header_filename_component(stem, 64);
+    let clean_ext = ext
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let final_stem = if clean_stem.is_empty() {
+        "image"
+    } else {
+        clean_stem.as_str()
+    };
+    let final_ext = if clean_ext.is_empty() {
+        default_ext
+    } else {
+        clean_ext.as_str()
+    };
+    format!("{final_stem}.{final_ext}")
+}
+
+fn sanitize_header_filename_component(s: &str, max_chars: usize) -> String {
+    s.trim()
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"' && *c != '\\' && *c != '/')
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(max_chars)
+        .collect::<String>()
+        .trim_matches([' ', '.'])
+        .to_string()
+}
+
+/// Generates a unique UUIDv4-formatted `client_msg_id` without extra crates.
+pub fn generate_client_msg_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    let hi = splitmix64(nanos ^ (pid.rotate_left(21)) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let lo = splitmix64(hi ^ seq.rotate_left(17) ^ (!nanos));
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&hi.to_be_bytes());
+    b[8..].copy_from_slice(&lo.to_be_bytes());
+    // RFC 4122 version 4 and variant 10xx.
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+/// Generates an ASCII-safe random-ish `multipart/form-data` boundary.
+pub fn generate_multipart_boundary() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    let a = splitmix64(nanos ^ pid.rotate_left(13) ^ seq);
+    let b = splitmix64(a ^ seq.rotate_left(29));
+    format!("mumbo-{a:016x}{b:016x}")
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Encodes a `multipart/form-data` payload containing `file` and optional `channel_id`.
+///
+/// Validates MIME type, upload byte bounds, and sanitizes header values to
+/// prevent CRLF or quote injection.
+pub fn build_multipart_upload_body(
+    bytes: &[u8],
+    filename: &str,
+    mime_type: &str,
+    channel_id: Option<&str>,
+    boundary: &str,
+) -> Result<MultipartUpload, String> {
+    if bytes.is_empty() {
+        return Err("image payload must not be empty".to_string());
+    }
+    if bytes.len() > MAX_UPLOAD_BYTES {
+        return Err(format!(
+            "image payload exceeds maximum upload size ({})",
+            format_byte_size(MAX_UPLOAD_BYTES as u64)
+        ));
+    }
+    let canonical_mime = normalize_image_mime_type(mime_type)
+        .ok_or_else(|| "unsupported image MIME type".to_string())?;
+    if boundary.is_empty()
+        || boundary.len() > 70
+        || !boundary
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("invalid multipart boundary".to_string());
+    }
+    let safe_filename = sanitize_upload_filename(filename, canonical_mime);
+
+    let mut body = Vec::with_capacity(bytes.len() + 256);
+    if let Some(ch_id) = channel_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if ch_id.chars().any(|c| c.is_control()) {
+            return Err("channel_id must not contain control characters".to_string());
+        }
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(b"Content-Disposition: form-data; name=\"channel_id\"\r\n\r\n");
+        body.extend_from_slice(ch_id.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!("Content-Disposition: form-data; name=\"file\"; filename=\"{safe_filename}\"\r\n")
+            .as_bytes(),
+    );
+    body.extend_from_slice(format!("Content-Type: {canonical_mime}\r\n\r\n").as_bytes());
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    Ok(MultipartUpload {
+        content_type: format!("multipart/form-data; boundary={boundary}"),
+        boundary: boundary.to_string(),
+        body,
+    })
+}
+
+/// Cached attachment entry stored in [`AttachmentCache`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedAttachment {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+    pub etag: Option<String>,
+}
+
+type CacheKey = (String, AttachmentVariant);
+
+struct CacheInner {
+    entries: HashMap<CacheKey, CachedAttachment>,
+    order: VecDeque<CacheKey>,
+    total_bytes: usize,
+    max_bytes: usize,
+    max_entries: usize,
+}
+
+impl CacheInner {
+    fn touch(&mut self, key: &CacheKey) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+    }
+
+    fn remove_key(&mut self, key: &CacheKey) -> Option<CachedAttachment> {
+        let removed = self.entries.remove(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        Some(removed)
+    }
+
+    fn evict_to_budget(&mut self) {
+        while self.entries.len() > self.max_entries || self.total_bytes > self.max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes.len());
+            }
+        }
+    }
+}
+
+/// Thread-safe, bounded LRU in-memory attachment cache keyed strictly by
+/// `(attachment_id, variant)` — never by bearer tokens.
+pub struct AttachmentCache {
+    inner: Mutex<CacheInner>,
+}
+
+impl Default for AttachmentCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_CACHE_MAX_BYTES, DEFAULT_CACHE_MAX_ENTRIES)
+    }
+}
+
+impl AttachmentCache {
+    /// Creates an empty cache capped at `max_bytes` total payload bytes and
+    /// `max_entries` items.
+    pub fn new(max_bytes: usize, max_entries: usize) -> Self {
+        Self {
+            inner: Mutex::new(CacheInner {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+                total_bytes: 0,
+                max_bytes,
+                max_entries,
+            }),
+        }
+    }
+
+    /// Returns a cached attachment entry and promotes it to MRU.
+    pub fn get(&self, id: &str, variant: AttachmentVariant) -> Option<CachedAttachment> {
+        if !is_valid_attachment_id(id) {
+            return None;
+        }
+        let key = (id.to_string(), variant);
+        let mut inner = self.inner.lock().ok()?;
+        let entry = inner.entries.get(&key)?.clone();
+        inner.touch(&key);
+        Some(entry)
+    }
+
+    /// Returns the stored `ETag` for `(id, variant)` without cloning image bytes.
+    pub fn etag(&self, id: &str, variant: AttachmentVariant) -> Option<String> {
+        if !is_valid_attachment_id(id) {
+            return None;
+        }
+        let key = (id.to_string(), variant);
+        let inner = self.inner.lock().ok()?;
+        inner.entries.get(&key)?.etag.clone()
+    }
+
+    /// Inserts or replaces `(id, variant)` and evicts LRU entries to stay within budget.
+    /// Silently ignores invalid IDs or single items larger than `max_bytes`.
+    pub fn insert(
+        &self,
+        id: &str,
+        variant: AttachmentVariant,
+        bytes: Vec<u8>,
+        mime_type: String,
+        etag: Option<String>,
+    ) {
+        if !is_valid_attachment_id(id) || bytes.is_empty() {
+            return;
+        }
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        if inner.max_entries == 0 || bytes.len() > inner.max_bytes {
+            return;
+        }
+        let key = (id.to_string(), variant);
+        let _ = inner.remove_key(&key);
+        inner.total_bytes = inner.total_bytes.saturating_add(bytes.len());
+        inner.entries.insert(
+            key.clone(),
+            CachedAttachment {
+                bytes,
+                mime_type,
+                etag,
+            },
+        );
+        inner.order.push_back(key);
+        inner.evict_to_budget();
+    }
+
+    /// Removes `(id, variant)` from the cache if present.
+    pub fn remove(&self, id: &str, variant: AttachmentVariant) {
+        let key = (id.to_string(), variant);
+        if let Ok(mut inner) = self.inner.lock() {
+            let _ = inner.remove_key(&key);
+        }
+    }
+
+    /// Clears all cached entries (e.g., on disconnect or server switch).
+    pub fn clear(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.entries.clear();
+            inner.order.clear();
+            inner.total_bytes = 0;
+        }
+    }
+
+    /// Returns the number of cached entries.
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|i| i.entries.len()).unwrap_or(0)
+    }
+
+    /// Returns `true` when no entries are cached.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the total byte size of cached payloads.
+    pub fn total_bytes(&self) -> usize {
+        self.inner.lock().map(|i| i.total_bytes).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VALID_ID_1: &str = "att_0123456789abcdef0123456789abcdef";
+    const VALID_ID_2: &str = "att_fedcba9876543210fedcba9876543210";
+    const VALID_ID_3: &str = "att_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn validates_attachment_ids_strictly() {
+        assert!(is_valid_attachment_id(VALID_ID_1));
+        assert!(is_valid_attachment_id(VALID_ID_2));
+        assert!(!is_valid_attachment_id(""));
+        assert!(!is_valid_attachment_id(
+            "att_0123456789ABCDEF0123456789ABCDEF"
+        ));
+        assert!(!is_valid_attachment_id("att_0123456789abcdef"));
+        assert!(!is_valid_attachment_id(
+            "att_0123456789abcdef0123456789abcdef0"
+        ));
+        assert!(!is_valid_attachment_id(
+            "msg_0123456789abcdef0123456789abcdef"
+        ));
+        assert!(!is_valid_attachment_id(
+            "../att_0123456789abcdef0123456789abcdef"
+        ));
+        assert!(!is_valid_attachment_id(
+            "att_0123456789abcdef0123456789abcdeg"
+        ));
+    }
+
+    #[test]
+    fn validates_and_sniffs_image_mime_types_rejecting_svg_and_html() {
+        assert_eq!(
+            normalize_image_mime_type("image/png; charset=binary"),
+            Some("image/png")
+        );
+        assert_eq!(normalize_image_mime_type("IMAGE/JPEG"), Some("image/jpeg"));
+        assert_eq!(normalize_image_mime_type("image/webp"), Some("image/webp"));
+        assert_eq!(normalize_image_mime_type("image/gif"), Some("image/gif"));
+        assert_eq!(normalize_image_mime_type("image/svg+xml"), None);
+        assert_eq!(normalize_image_mime_type("text/html"), None);
+        assert!(!is_allowed_image_mime_type("application/octet-stream"));
+
+        assert_eq!(
+            sniff_image_mime(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0]),
+            Some("image/png")
+        );
+        assert_eq!(
+            sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(sniff_image_mime(b"GIF89a\x01\x00"), Some("image/gif"));
+        assert_eq!(
+            sniff_image_mime(b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+            Some("image/webp")
+        );
+        assert_eq!(
+            sniff_image_mime(b"<svg xmlns='http://www.w3.org/2000/svg'>"),
+            None
+        );
+        assert_eq!(sniff_image_mime(b"<!DOCTYPE html><html>"), None);
+    }
+
+    #[test]
+    fn detects_animated_vs_static_gif() {
+        // Minimal 1-frame GIF89a.
+        let static_gif = [
+            b'G', b'I', b'F', b'8', b'9', b'a', 1, 0, 1, 0, 0x00, 0, 0, // header + LSD
+            0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0x00, // image descriptor 1
+            2, 2, 0x4C, 0x01, 0x00, // LZW min + 1 sub-block + terminator
+            0x3B, // trailer
+        ];
+        assert!(!is_animated_gif(&static_gif));
+
+        // Minimal 2-frame GIF89a with a Graphic Control Extension before each frame.
+        let animated_gif = [
+            b'G', b'I', b'F', b'8', b'9', b'a', 1, 0, 1, 0, 0x00, 0, 0, // header + LSD
+            0x21, 0xF9, 4, 0, 10, 0, 0, 0, // GCE
+            0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0x00, // frame 1
+            2, 2, 0x4C, 0x01, 0x00, // data
+            0x21, 0xF9, 4, 0, 10, 0, 0, 0, // GCE 2
+            0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0x00, // frame 2
+            2, 2, 0x4C, 0x01, 0x00, // data
+            0x3B, // trailer
+        ];
+        assert!(is_animated_gif(&animated_gif));
+        assert!(!is_animated_gif(b"GIF89a"));
+    }
+
+    #[test]
+    fn sanitizes_filenames_and_builds_multipart_body() {
+        assert_eq!(
+            sanitize_filename_with_ext("/tmp/evil\"name\r\n.png", "jpg"),
+            "evilname.jpg"
+        );
+        assert_eq!(
+            sanitize_upload_filename("../../../weird/photo\"1.JPEG", "image/jpeg"),
+            "photo1.jpeg"
+        );
+        assert_eq!(sanitize_upload_filename("////", "image/png"), "image.png");
+
+        let payload = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let upload = build_multipart_upload_body(
+            &payload,
+            "dir/snap\"shot\r\n.png",
+            "image/png",
+            Some("chan-1"),
+            "test-boundary-123",
+        )
+        .expect("multipart");
+        assert_eq!(
+            upload.content_type,
+            "multipart/form-data; boundary=test-boundary-123"
+        );
+        let text = String::from_utf8_lossy(&upload.body);
+        assert!(text.contains("--test-boundary-123\r\n"));
+        assert!(text.contains("name=\"channel_id\"\r\n\r\nchan-1\r\n"));
+        assert!(text.contains("name=\"file\"; filename=\"snapshot.png\"\r\n"));
+        assert!(text.contains("Content-Type: image/png\r\n\r\n"));
+        assert!(text.ends_with("\r\n--test-boundary-123--\r\n"));
+
+        // Rejects SVG, empty, oversized, and header injection in channel_id/boundary.
+        assert!(
+            build_multipart_upload_body(&payload, "x.svg", "image/svg+xml", None, "b").is_err()
+        );
+        assert!(build_multipart_upload_body(&[], "x.png", "image/png", None, "b").is_err());
+        assert!(build_multipart_upload_body(
+            &payload,
+            "x.png",
+            "image/png",
+            Some("c\r\nX: 1"),
+            "b"
+        )
+        .is_err());
+        assert!(
+            build_multipart_upload_body(&payload, "x.png", "image/png", None, "b\r\n").is_err()
+        );
+    }
+
+    #[test]
+    fn computes_scaled_dimensions_and_formats_sizes() {
+        assert_eq!(compute_scaled_dimensions(800, 600, 2048), (800, 600));
+        assert_eq!(compute_scaled_dimensions(4096, 2048, 2048), (2048, 1024));
+        assert_eq!(compute_scaled_dimensions(1000, 4000, 2048), (512, 2048));
+        assert_eq!(compute_scaled_dimensions(0, 0, 2048), (1, 1));
+        assert_eq!(format_byte_size(840), "840 B");
+        assert_eq!(format_byte_size(512 * 1024), "512 KB");
+        assert_eq!(format_byte_size(1_468_006), "1.4 MB");
+    }
+
+    #[test]
+    fn cache_evicts_lru_by_entry_count_and_byte_budget() {
+        let cache = AttachmentCache::new(10, 2);
+        cache.insert(
+            VALID_ID_1,
+            AttachmentVariant::Thumb,
+            vec![1, 2, 3, 4],
+            "image/png".to_string(),
+            Some("\"etag-1\"".to_string()),
+        );
+        cache.insert(
+            VALID_ID_2,
+            AttachmentVariant::Thumb,
+            vec![5, 6, 7, 8],
+            "image/jpeg".to_string(),
+            Some("\"etag-2\"".to_string()),
+        );
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 8);
+        assert_eq!(
+            cache.etag(VALID_ID_1, AttachmentVariant::Thumb).as_deref(),
+            Some("\"etag-1\"")
+        );
+
+        // Promote VALID_ID_1 so VALID_ID_2 becomes LRU.
+        assert!(cache.get(VALID_ID_1, AttachmentVariant::Thumb).is_some());
+        cache.insert(
+            VALID_ID_3,
+            AttachmentVariant::Thumb,
+            vec![9, 10, 11, 12],
+            "image/webp".to_string(),
+            None,
+        );
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(VALID_ID_2, AttachmentVariant::Thumb).is_none());
+        assert!(cache.get(VALID_ID_1, AttachmentVariant::Thumb).is_some());
+        assert!(cache.get(VALID_ID_3, AttachmentVariant::Thumb).is_some());
+
+        // Oversized single entry and invalid IDs are rejected without wiping cache.
+        cache.insert(
+            VALID_ID_2,
+            AttachmentVariant::Original,
+            vec![0; 11],
+            "image/png".to_string(),
+            None,
+        );
+        cache.insert(
+            "bad-id",
+            AttachmentVariant::Thumb,
+            vec![1],
+            "image/png".to_string(),
+            None,
+        );
+        assert_eq!(cache.len(), 2);
+
+        // Byte-budget eviction removes oldest until within 10 bytes.
+        cache.insert(
+            VALID_ID_2,
+            AttachmentVariant::Original,
+            vec![7; 8],
+            "image/png".to_string(),
+            None,
+        );
+        assert!(cache.total_bytes() <= 10);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get(VALID_ID_2, AttachmentVariant::Original).is_some());
+
+        cache.clear();
+        assert!(cache.is_empty());
+        assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn dtos_round_trip_openapi_json_shapes() {
+        let att_json = r#"{
+            "id":"att_0123456789abcdef0123456789abcdef",
+            "mime_type":"image/jpeg",
+            "width":1600,
+            "height":1000,
+            "size_bytes":1468006,
+            "url":"/api/v1/attachments/att_0123456789abcdef0123456789abcdef?variant=original",
+            "thumb_url":"/api/v1/attachments/att_0123456789abcdef0123456789abcdef?variant=thumb",
+            "created_at":"2026-12-25T00:00:00Z"
+        }"#;
+        let att: AttachmentResponse = serde_json::from_str(att_json).expect("decode attachment");
+        assert_eq!(att.id, VALID_ID_1);
+        assert_eq!(att.width, 1600);
+        assert_eq!(att.expires_at, None);
+
+        let list_json = r#"{
+            "messages":[{
+                "id":"m1",
+                "seq":42,
+                "client_msg_id":"11111111-2222-4333-8444-555555555555",
+                "scope":"channel",
+                "channel_id":"root",
+                "sender_identity":"alice",
+                "sender_display_name":"Alice",
+                "body":"",
+                "format":"plain",
+                "attachment_ids":["att_0123456789abcdef0123456789abcdef"],
+                "created_at":"2026-12-25T00:00:00Z"
+            }],
+            "has_more":false
+        }"#;
+        let list: MessageListResponse = serde_json::from_str(list_json).expect("decode list");
+        assert_eq!(list.messages.len(), 1);
+        assert_eq!(
+            list.messages[0].attachment_ids,
+            vec![VALID_ID_1.to_string()]
+        );
+        assert!(!list.has_more);
+
+        let id_a = generate_client_msg_id();
+        let id_b = generate_client_msg_id();
+        assert_ne!(id_a, id_b);
+        assert_eq!(id_a.len(), 36);
+        assert_eq!(&id_a[14..15], "4");
+    }
+}

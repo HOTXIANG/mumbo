@@ -1,0 +1,718 @@
+//! GTK4 / gdk-pixbuf image compression helper and modal lightbox gallery
+//! replicating Apple's `FullScreenImageGalleryView`
+//! (`docs/ui-reference/neomumble/README.md` §9 and
+//! `docs/ui-reference/neomumble/screenshots/macos-image-gallery-{light,dark}.png`).
+//!
+//! All network downloads and `gdk-pixbuf` decoding/resizing/JPEG re-encoding
+//! execute off the GTK main thread. Because `gdk_pixbuf::Pixbuf` is not `Send`,
+//! worker threads exchange only owned `Vec<u8>` payloads and typed metadata
+//! back to the main thread via `std::sync::mpsc` polled on `glib::timeout_add_local`.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+use gtk4 as gtk;
+use gtk4::prelude::*;
+use gtk4::{gdk, gdk_pixbuf, glib};
+
+use crate::api::MumboApiClient;
+use crate::attachments::{
+    compute_scaled_dimensions, format_byte_size, is_animated_gif, is_valid_attachment_id,
+    sanitize_filename_with_ext, sniff_image_mime, AttachmentCache, AttachmentDownloadResult,
+    AttachmentResponse, AttachmentVariant, CompressedImage, DEFAULT_JPEG_QUALITY,
+    MAX_IMAGE_DIMENSION, MAX_UPLOAD_BYTES, MIN_JPEG_QUALITY,
+};
+
+const MIN_GALLERY_WIDTH: i32 = 680;
+const MIN_GALLERY_HEIGHT: i32 = 500;
+const DEFAULT_GALLERY_WIDTH: i32 = 900;
+const DEFAULT_GALLERY_HEIGHT: i32 = 640;
+const MIN_ZOOM: f64 = 1.0;
+const MAX_ZOOM: f64 = 4.0;
+const DOUBLE_CLICK_ZOOM: f64 = 2.0;
+
+/// Compresses, EXIF-orients, downscales (`<= 2048 px`), and strips metadata
+/// from raw raster image bytes using `gdk-pixbuf`.
+///
+/// Animated GIFs within [`MAX_UPLOAD_BYTES`] pass through untouched. SVG, HTML,
+/// and non-image payloads are strictly rejected.
+pub fn compress_image_bytes(bytes: &[u8], filename: &str) -> Result<CompressedImage, String> {
+    if bytes.is_empty() {
+        return Err("Selected image file is empty.".to_string());
+    }
+    let mime = sniff_image_mime(bytes).ok_or_else(|| {
+        "Selected file is not a supported image (PNG, JPEG, WebP, GIF).".to_string()
+    })?;
+
+    if mime == "image/gif" && is_animated_gif(bytes) && bytes.len() <= MAX_UPLOAD_BYTES {
+        let (width, height) = probe_dimensions(bytes, mime).unwrap_or((1, 1));
+        return Ok(CompressedImage {
+            bytes: bytes.to_vec(),
+            mime_type: "image/gif".to_string(),
+            filename: sanitize_filename_with_ext(filename, "gif"),
+            width,
+            height,
+        });
+    }
+
+    let pixbuf = decode_pixbuf(bytes, Some(mime))?;
+    let oriented = pixbuf.apply_embedded_orientation().unwrap_or(pixbuf);
+    let orig_w = oriented.width().max(1) as u32;
+    let orig_h = oriented.height().max(1) as u32;
+    let (target_w, target_h) = compute_scaled_dimensions(orig_w, orig_h, MAX_IMAGE_DIMENSION);
+
+    let scaled = if (target_w, target_h) != (orig_w, orig_h) {
+        oriented
+            .scale_simple(
+                target_w as i32,
+                target_h as i32,
+                gdk_pixbuf::InterpType::Bilinear,
+            )
+            .ok_or_else(|| "Failed to resize image.".to_string())?
+    } else {
+        oriented
+    };
+
+    let out_w = scaled.width().max(1) as u32;
+    let out_h = scaled.height().max(1) as u32;
+    let mut quality = DEFAULT_JPEG_QUALITY;
+    let mut encoded: Option<Vec<u8>> = None;
+
+    // Step JPEG quality downward from 82 toward 35 if needed to stay <= 10 MiB.
+    for _ in 0..4 {
+        let quality_str = quality.to_string();
+        let out = scaled
+            .save_to_bufferv("jpeg", &[("quality", quality_str.as_str())])
+            .map_err(|err| format!("Failed to encode image as JPEG: {err}"))?;
+        let fits = out.len() <= MAX_UPLOAD_BYTES;
+        encoded = Some(out);
+        if fits {
+            break;
+        }
+        quality = quality.saturating_sub(15).max(MIN_JPEG_QUALITY);
+    }
+
+    let final_bytes = encoded.ok_or_else(|| "Failed to encode image as JPEG.".to_string())?;
+    if final_bytes.len() > MAX_UPLOAD_BYTES {
+        return Err(format!(
+            "Image is too large ({}; max {}).",
+            format_byte_size(final_bytes.len() as u64),
+            format_byte_size(MAX_UPLOAD_BYTES as u64)
+        ));
+    }
+
+    Ok(CompressedImage {
+        bytes: final_bytes,
+        mime_type: "image/jpeg".to_string(),
+        filename: sanitize_filename_with_ext(filename, "jpg"),
+        width: out_w,
+        height: out_h,
+    })
+}
+
+/// Runs [`compress_image_bytes`] on a background thread and invokes `on_done`
+/// on the GTK main loop without blocking UI rendering.
+pub fn compress_image_async<F>(bytes: Vec<u8>, filename: String, on_done: F)
+where
+    F: FnOnce(Result<CompressedImage, String>) + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = compress_image_bytes(&bytes, &filename);
+        let _ = tx.send(result);
+    });
+    let mut callback = Some(on_done);
+    glib::timeout_add_local(Duration::from_millis(16), move || match rx.try_recv() {
+        Ok(res) => {
+            if let Some(cb) = callback.take() {
+                cb(res);
+            }
+            glib::ControlFlow::Break
+        }
+        Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+        Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+    });
+}
+
+/// Decodes raw sanitized image bytes into a [`gdk::Texture`] on the GTK thread.
+pub fn texture_from_bytes(bytes: &[u8], mime_type: Option<&str>) -> Option<gdk::Texture> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let gbytes = glib::Bytes::from_owned(bytes.to_vec());
+    if let Ok(tex) = gdk::Texture::from_bytes(&gbytes) {
+        return Some(tex);
+    }
+    let pixbuf = decode_pixbuf(bytes, mime_type).ok()?;
+    Some(gdk::Texture::for_pixbuf(&pixbuf))
+}
+
+fn decode_pixbuf(bytes: &[u8], mime_type: Option<&str>) -> Result<gdk_pixbuf::Pixbuf, String> {
+    let loader = match mime_type {
+        Some(mime) => gdk_pixbuf::PixbufLoader::with_mime_type(mime)
+            .unwrap_or_else(|_| gdk_pixbuf::PixbufLoader::new()),
+        None => gdk_pixbuf::PixbufLoader::new(),
+    };
+    loader
+        .write(bytes)
+        .map_err(|err| format!("Failed to decode image bytes: {err}"))?;
+    loader
+        .close()
+        .map_err(|err| format!("Failed to finalize image decode: {err}"))?;
+    loader
+        .pixbuf()
+        .ok_or_else(|| "Image decoder returned no pixel data.".to_string())
+}
+
+fn probe_dimensions(bytes: &[u8], mime_type: &str) -> Option<(u32, u32)> {
+    let pixbuf = decode_pixbuf(bytes, Some(mime_type)).ok()?;
+    Some((pixbuf.width().max(1) as u32, pixbuf.height().max(1) as u32))
+}
+
+/// Fetches an attachment variant off the main thread using `cache` and optional
+/// `ETag` revalidation, invoking `on_done` on the GTK main loop.
+pub fn fetch_attachment_async<F>(
+    attachment_id: String,
+    variant: AttachmentVariant,
+    cache: Arc<AttachmentCache>,
+    api_client: Option<MumboApiClient>,
+    bearer_token: Option<String>,
+    on_done: F,
+) where
+    F: FnOnce(Result<(Vec<u8>, String), String>) + 'static,
+{
+    if let Some(cached) = cache.get(&attachment_id, variant) {
+        on_done(Ok((cached.bytes, cached.mime_type)));
+        return;
+    }
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = (|| -> Result<(Vec<u8>, String), String> {
+            if !is_valid_attachment_id(&attachment_id) {
+                return Err("Invalid attachment identifier.".to_string());
+            }
+            let client = api_client
+                .as_ref()
+                .ok_or_else(|| "Not connected to a server.".to_string())?;
+            let token = bearer_token
+                .as_deref()
+                .ok_or_else(|| "Join a channel to view authenticated images.".to_string())?;
+            let existing_etag = cache.etag(&attachment_id, variant);
+            match client.download_attachment(
+                token,
+                &attachment_id,
+                variant,
+                existing_etag.as_deref(),
+            ) {
+                Ok(AttachmentDownloadResult::Data {
+                    bytes,
+                    mime_type,
+                    etag,
+                }) => {
+                    cache.insert(
+                        &attachment_id,
+                        variant,
+                        bytes.clone(),
+                        mime_type.clone(),
+                        etag,
+                    );
+                    Ok((bytes, mime_type))
+                }
+                Ok(AttachmentDownloadResult::NotModified) => cache
+                    .get(&attachment_id, variant)
+                    .map(|c| (c.bytes, c.mime_type))
+                    .ok_or_else(|| "Cached attachment expired.".to_string()),
+                Err(err) => Err(err.to_string()),
+            }
+        })();
+        let _ = tx.send(res);
+    });
+
+    let mut callback = Some(on_done);
+    glib::timeout_add_local(Duration::from_millis(16), move || match rx.try_recv() {
+        Ok(res) => {
+            if let Some(cb) = callback.take() {
+                cb(res);
+            }
+            glib::ControlFlow::Break
+        }
+        Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+        Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+    });
+}
+
+/// Configuration for presenting the modal lightbox image gallery.
+pub struct GalleryOptions {
+    pub attachment_ids: Vec<String>,
+    pub initial_index: usize,
+    pub metadata: HashMap<String, AttachmentResponse>,
+    pub cache: Arc<AttachmentCache>,
+    pub api_client: Option<MumboApiClient>,
+    pub bearer_token: Option<String>,
+}
+
+struct GalleryState {
+    attachment_ids: Vec<String>,
+    current_index: Cell<usize>,
+    zoom: Cell<f64>,
+    pinch_base_zoom: Cell<f64>,
+    metadata: HashMap<String, AttachmentResponse>,
+    textures: RefCell<HashMap<String, gdk::Texture>>,
+    failed_ids: RefCell<HashSet<String>>,
+    loading_ids: RefCell<HashSet<String>>,
+    closed: Cell<bool>,
+    cache: Arc<AttachmentCache>,
+    api_client: Option<MumboApiClient>,
+    bearer_token: Option<String>,
+    window: gtk::Window,
+    counter_label: gtk::Label,
+    meta_label: gtk::Label,
+    picture: gtk::Picture,
+    scroller: gtk::ScrolledWindow,
+    spinner: gtk::Spinner,
+    error_box: gtk::Box,
+    prev_button: gtk::Button,
+    next_button: gtk::Button,
+}
+
+/// Opens a modal lightbox gallery window replicating Apple's
+/// `FullScreenImageGalleryView` (`macos-image-gallery-{light,dark}.png`).
+pub fn present_gallery<W, F>(parent: &W, opts: GalleryOptions, on_cleanup: F)
+where
+    W: IsA<gtk::Window>,
+    F: Fn() + 'static,
+{
+    let valid_ids: Vec<String> = opts
+        .attachment_ids
+        .into_iter()
+        .filter(|id| is_valid_attachment_id(id))
+        .collect();
+    if valid_ids.is_empty() {
+        return;
+    }
+    let start_index = opts.initial_index.min(valid_ids.len() - 1);
+
+    let window = gtk::Window::new();
+    window.set_title(Some("Image Gallery"));
+    window.set_modal(true);
+    window.set_transient_for(Some(parent));
+    window.set_default_size(DEFAULT_GALLERY_WIDTH, DEFAULT_GALLERY_HEIGHT);
+    window.set_size_request(MIN_GALLERY_WIDTH, MIN_GALLERY_HEIGHT);
+    window.add_css_class("mumbo-gallery-backdrop");
+
+    // Top bar: `N / M` capsule pill + `32×32` circular close button.
+    let counter_label = gtk::Label::new(None);
+    counter_label.add_css_class("mumbo-gallery-pill");
+    counter_label.set_halign(gtk::Align::Start);
+
+    let close_button = gtk::Button::from_icon_name("window-close-symbolic");
+    close_button.add_css_class("mumbo-gallery-close-btn");
+    close_button.set_size_request(32, 32);
+    close_button.set_tooltip_text(Some("Close gallery (Esc)"));
+    close_button.set_halign(gtk::Align::End);
+
+    let top_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    top_spacer.set_hexpand(true);
+
+    let top_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    top_bar.set_margin_start(16);
+    top_bar.set_margin_end(16);
+    top_bar.set_margin_top(16);
+    top_bar.set_margin_bottom(8);
+    top_bar.append(&counter_label);
+    top_bar.append(&top_spacer);
+    top_bar.append(&close_button);
+
+    // Center stage: scrollable zoomable image + spinner + error/retry + prev/next pills.
+    let picture = gtk::Picture::new();
+    picture.set_content_fit(gtk::ContentFit::Contain);
+    picture.set_can_shrink(true);
+    picture.set_hexpand(true);
+    picture.set_vexpand(true);
+    picture.set_halign(gtk::Align::Center);
+    picture.set_valign(gtk::Align::Center);
+    picture.set_alternative_text(Some("Image attachment"));
+
+    let scroller = gtk::ScrolledWindow::new();
+    scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
+    scroller.set_hexpand(true);
+    scroller.set_vexpand(true);
+    scroller.set_child(Some(&picture));
+
+    let spinner = gtk::Spinner::new();
+    spinner.set_halign(gtk::Align::Center);
+    spinner.set_valign(gtk::Align::Center);
+    spinner.set_size_request(36, 36);
+    spinner.set_visible(false);
+
+    let err_icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
+    err_icon.set_pixel_size(40);
+    err_icon.add_css_class("mumbo-gallery-muted");
+
+    let err_label = gtk::Label::new(Some("Unable to load full-resolution image"));
+    err_label.add_css_class("mumbo-gallery-meta");
+
+    let retry_button = gtk::Button::with_label("Retry");
+    retry_button.add_css_class("suggested-action");
+
+    let error_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    error_box.set_halign(gtk::Align::Center);
+    error_box.set_valign(gtk::Align::Center);
+    error_box.set_visible(false);
+    error_box.append(&err_icon);
+    error_box.append(&err_label);
+    error_box.append(&retry_button);
+
+    let prev_button = gtk::Button::from_icon_name("go-previous-symbolic");
+    prev_button.add_css_class("mumbo-gallery-nav-btn");
+    prev_button.set_size_request(40, 40);
+    prev_button.set_halign(gtk::Align::Start);
+    prev_button.set_valign(gtk::Align::Center);
+    prev_button.set_margin_start(16);
+    prev_button.set_tooltip_text(Some("Previous image (Left)"));
+
+    let next_button = gtk::Button::from_icon_name("go-next-symbolic");
+    next_button.add_css_class("mumbo-gallery-nav-btn");
+    next_button.set_size_request(40, 40);
+    next_button.set_halign(gtk::Align::End);
+    next_button.set_valign(gtk::Align::Center);
+    next_button.set_margin_end(16);
+    next_button.set_tooltip_text(Some("Next image (Right)"));
+
+    let has_multiple = valid_ids.len() > 1;
+    prev_button.set_visible(has_multiple);
+    next_button.set_visible(has_multiple);
+
+    let stage_overlay = gtk::Overlay::new();
+    stage_overlay.set_vexpand(true);
+    stage_overlay.set_hexpand(true);
+    stage_overlay.set_child(Some(&scroller));
+    stage_overlay.add_overlay(&spinner);
+    stage_overlay.add_overlay(&error_box);
+    stage_overlay.add_overlay(&prev_button);
+    stage_overlay.add_overlay(&next_button);
+
+    // Bottom bar: `<width> × <height> · <size>` + hint.
+    let meta_label = gtk::Label::new(None);
+    meta_label.add_css_class("mumbo-gallery-meta");
+    meta_label.set_halign(gtk::Align::Start);
+
+    let bottom_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    bottom_spacer.set_hexpand(true);
+
+    let hint_label = gtk::Label::new(Some("Double-click to zoom · Esc to close"));
+    hint_label.add_css_class("mumbo-gallery-hint");
+    hint_label.set_halign(gtk::Align::End);
+
+    let bottom_bar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    bottom_bar.set_margin_start(16);
+    bottom_bar.set_margin_end(16);
+    bottom_bar.set_margin_top(10);
+    bottom_bar.set_margin_bottom(12);
+    bottom_bar.append(&meta_label);
+    bottom_bar.append(&bottom_spacer);
+    bottom_bar.append(&hint_label);
+
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    root.add_css_class("mumbo-gallery-backdrop");
+    root.append(&top_bar);
+    root.append(&stage_overlay);
+    root.append(&bottom_bar);
+    window.set_child(Some(&root));
+
+    let state = Rc::new(GalleryState {
+        attachment_ids: valid_ids,
+        current_index: Cell::new(start_index),
+        zoom: Cell::new(MIN_ZOOM),
+        pinch_base_zoom: Cell::new(MIN_ZOOM),
+        metadata: opts.metadata,
+        textures: RefCell::new(HashMap::new()),
+        failed_ids: RefCell::new(HashSet::new()),
+        loading_ids: RefCell::new(HashSet::new()),
+        closed: Cell::new(false),
+        cache: opts.cache,
+        api_client: opts.api_client,
+        bearer_token: opts.bearer_token,
+        window: window.clone(),
+        counter_label,
+        meta_label,
+        picture: picture.clone(),
+        scroller: scroller.clone(),
+        spinner,
+        error_box,
+        prev_button: prev_button.clone(),
+        next_button: next_button.clone(),
+    });
+
+    // Close button & cleanup handler.
+    let cleanup = Rc::new(on_cleanup);
+    let win_close = window.clone();
+    close_button.connect_clicked(move |_| {
+        win_close.close();
+    });
+
+    let st_close = Rc::clone(&state);
+    let cleanup_close = Rc::clone(&cleanup);
+    window.connect_close_request(move |_| {
+        if !st_close.closed.replace(true) {
+            st_close.textures.borrow_mut().clear();
+            st_close.loading_ids.borrow_mut().clear();
+            st_close.failed_ids.borrow_mut().clear();
+            cleanup_close();
+        }
+        glib::Propagation::Proceed
+    });
+
+    // Prev / Next navigation.
+    let st_prev = Rc::clone(&state);
+    prev_button.connect_clicked(move |_| {
+        step_gallery(&st_prev, -1);
+    });
+    let st_next = Rc::clone(&state);
+    next_button.connect_clicked(move |_| {
+        step_gallery(&st_next, 1);
+    });
+
+    // Retry button.
+    let st_retry = Rc::clone(&state);
+    retry_button.connect_clicked(move |_| {
+        if let Some(id) = current_id(&st_retry) {
+            st_retry.failed_ids.borrow_mut().remove(&id);
+            ensure_current_loaded(&st_retry);
+        }
+    });
+
+    // Double-click toggles 1× / 2× zoom.
+    let click = gtk::GestureClick::new();
+    let st_click = Rc::clone(&state);
+    click.connect_pressed(move |_, n_press, _, _| {
+        if n_press == 2 {
+            let next_zoom = if st_click.zoom.get() > 1.05 {
+                MIN_ZOOM
+            } else {
+                DOUBLE_CLICK_ZOOM
+            };
+            apply_zoom(&st_click, next_zoom);
+        }
+    });
+    picture.add_controller(click);
+
+    // Pinch-to-zoom (`1×–4×`).
+    let pinch = gtk::GestureZoom::new();
+    let st_pinch_begin = Rc::clone(&state);
+    pinch.connect_begin(move |_, _| {
+        st_pinch_begin
+            .pinch_base_zoom
+            .set(st_pinch_begin.zoom.get());
+    });
+    let st_pinch = Rc::clone(&state);
+    pinch.connect_scale_changed(move |_, scale| {
+        let target = (st_pinch.pinch_base_zoom.get() * scale).clamp(MIN_ZOOM, MAX_ZOOM);
+        apply_zoom(&st_pinch, target);
+    });
+    scroller.add_controller(pinch);
+
+    // Ctrl + scroll wheel zoom (`1×–4×`).
+    let scroll_ctrl = gtk::EventControllerScroll::new(
+        gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE,
+    );
+    let st_scroll = Rc::clone(&state);
+    scroll_ctrl.connect_scroll(move |ctrl, _dx, dy| {
+        if !ctrl
+            .current_event_state()
+            .contains(gdk::ModifierType::CONTROL_MASK)
+        {
+            return glib::Propagation::Proceed;
+        }
+        let delta = if dy < 0.0 { 0.25 } else { -0.25 };
+        let next = (st_scroll.zoom.get() + delta).clamp(MIN_ZOOM, MAX_ZOOM);
+        apply_zoom(&st_scroll, next);
+        glib::Propagation::Stop
+    });
+    scroller.add_controller(scroll_ctrl);
+
+    // Keyboard shortcuts: Left / Right / Esc.
+    let key_ctrl = gtk::EventControllerKey::new();
+    let st_key = Rc::clone(&state);
+    key_ctrl.connect_key_pressed(move |_, key, _, _| match key {
+        gdk::Key::Left => {
+            step_gallery(&st_key, -1);
+            glib::Propagation::Stop
+        }
+        gdk::Key::Right => {
+            step_gallery(&st_key, 1);
+            glib::Propagation::Stop
+        }
+        gdk::Key::Escape => {
+            st_key.window.close();
+            glib::Propagation::Stop
+        }
+        _ => glib::Propagation::Proceed,
+    });
+    window.add_controller(key_ctrl);
+
+    refresh_gallery_view(&state);
+    ensure_current_loaded(&state);
+    window.present();
+}
+
+fn current_id(state: &GalleryState) -> Option<String> {
+    state.attachment_ids.get(state.current_index.get()).cloned()
+}
+
+fn step_gallery(state: &Rc<GalleryState>, delta: isize) {
+    let len = state.attachment_ids.len() as isize;
+    if len == 0 {
+        return;
+    }
+    let next = state.current_index.get() as isize + delta;
+    if next < 0 || next >= len {
+        return;
+    }
+    state.current_index.set(next as usize);
+    state.zoom.set(MIN_ZOOM);
+    refresh_gallery_view(state);
+    ensure_current_loaded(state);
+}
+
+fn apply_zoom(state: &GalleryState, zoom: f64) {
+    let clamped = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+    state.zoom.set(clamped);
+    if clamped <= 1.01 {
+        state
+            .scroller
+            .set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
+        state.picture.set_hexpand(true);
+        state.picture.set_vexpand(true);
+        state.picture.set_size_request(-1, -1);
+        return;
+    }
+
+    state
+        .scroller
+        .set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+    state.picture.set_hexpand(false);
+    state.picture.set_vexpand(false);
+
+    let view_w = f64::from(state.scroller.width().max(MIN_GALLERY_WIDTH - 32));
+    let view_h = f64::from(state.scroller.height().max(MIN_GALLERY_HEIGHT - 120));
+    let (nat_w, nat_h) = current_id(state)
+        .and_then(|id| state.textures.borrow().get(&id).cloned())
+        .map(|t| (f64::from(t.width().max(1)), f64::from(t.height().max(1))))
+        .unwrap_or((view_w, view_h));
+
+    let fit_scale = (view_w / nat_w).min(view_h / nat_h).min(1.0);
+    let target_w = (nat_w * fit_scale * clamped).round().max(1.0) as i32;
+    let target_h = (nat_h * fit_scale * clamped).round().max(1.0) as i32;
+    state.picture.set_size_request(target_w, target_h);
+}
+
+fn refresh_gallery_view(state: &GalleryState) {
+    let total = state.attachment_ids.len();
+    let idx = state.current_index.get().min(total.saturating_sub(1));
+    state
+        .counter_label
+        .set_text(&format!("{} / {}", idx + 1, total));
+
+    let at_start = idx == 0;
+    let at_end = idx + 1 >= total;
+    state.prev_button.set_sensitive(!at_start);
+    state
+        .prev_button
+        .set_opacity(if at_start { 0.25 } else { 0.90 });
+    state.next_button.set_sensitive(!at_end);
+    state
+        .next_button
+        .set_opacity(if at_end { 0.25 } else { 0.90 });
+
+    let Some(id) = current_id(state) else {
+        return;
+    };
+
+    if let Some(meta) = state.metadata.get(&id) {
+        state.meta_label.set_text(&format!(
+            "{} × {} · {}",
+            meta.width,
+            meta.height,
+            format_byte_size(meta.size_bytes)
+        ));
+    } else if let Some(tex) = state.textures.borrow().get(&id) {
+        state
+            .meta_label
+            .set_text(&format!("{} × {}", tex.width(), tex.height()));
+    } else {
+        state.meta_label.set_text("");
+    }
+
+    if let Some(tex) = state.textures.borrow().get(&id).cloned() {
+        state.picture.set_paintable(Some(&tex));
+        state.picture.set_visible(true);
+        state.spinner.stop();
+        state.spinner.set_visible(false);
+        state.error_box.set_visible(false);
+        apply_zoom(state, state.zoom.get());
+    } else if state.failed_ids.borrow().contains(&id) {
+        state.picture.set_paintable(None::<&gdk::Texture>);
+        state.picture.set_visible(false);
+        state.spinner.stop();
+        state.spinner.set_visible(false);
+        state.error_box.set_visible(true);
+    } else {
+        state.picture.set_paintable(None::<&gdk::Texture>);
+        state.picture.set_visible(false);
+        state.error_box.set_visible(false);
+        state.spinner.set_visible(true);
+        state.spinner.start();
+    }
+}
+
+fn ensure_current_loaded(state: &Rc<GalleryState>) {
+    let Some(id) = current_id(state) else {
+        return;
+    };
+    if state.closed.get()
+        || state.textures.borrow().contains_key(&id)
+        || state.failed_ids.borrow().contains(&id)
+        || !state.loading_ids.borrow_mut().insert(id.clone())
+    {
+        refresh_gallery_view(state);
+        return;
+    }
+
+    refresh_gallery_view(state);
+    let st_done = Rc::clone(state);
+    let loaded_id = id.clone();
+    fetch_attachment_async(
+        id,
+        AttachmentVariant::Original,
+        Arc::clone(&state.cache),
+        state.api_client.clone(),
+        state.bearer_token.clone(),
+        move |res| {
+            if st_done.closed.get() {
+                return;
+            }
+            st_done.loading_ids.borrow_mut().remove(&loaded_id);
+            match res {
+                Ok((bytes, mime)) => {
+                    if let Some(tex) = texture_from_bytes(&bytes, Some(&mime)) {
+                        st_done.textures.borrow_mut().insert(loaded_id.clone(), tex);
+                        st_done.failed_ids.borrow_mut().remove(&loaded_id);
+                    } else {
+                        st_done.failed_ids.borrow_mut().insert(loaded_id.clone());
+                    }
+                }
+                Err(_) => {
+                    st_done.failed_ids.borrow_mut().insert(loaded_id.clone());
+                }
+            }
+            if current_id(&st_done).as_deref() == Some(loaded_id.as_str()) {
+                refresh_gallery_view(&st_done);
+            }
+        },
+    );
+}

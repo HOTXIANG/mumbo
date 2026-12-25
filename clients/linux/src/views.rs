@@ -47,7 +47,16 @@ use mumbo_core::{CreateChannelRequest, JoinTokenRequest};
 use mumbo_voice::AudioDeviceKind;
 
 use crate::api::{should_clear_last_event_id, DecodedSseEvent, MumboApiClient, StdSseTransport};
+use crate::attachments::{
+    generate_client_msg_id, is_valid_attachment_id, AttachmentCache, AttachmentVariant,
+    CreateMessageRequest, MessageFormat, PendingAttachmentItem, PendingAttachmentStatus,
+    ALLOWED_IMAGE_MIME_TYPES, MAX_ATTACHMENTS_PER_MESSAGE, MAX_UPLOAD_BYTES,
+};
 use crate::hotkey::{PttReleaseReason, PttSource};
+use crate::image_gallery::{
+    compress_image_async, fetch_attachment_async, present_gallery, texture_from_bytes,
+    GalleryOptions,
+};
 use crate::state::{
     derive_tray_menu_state, format_user_count, format_volume_percent, ping_quality_class,
     should_show_message_header, AppearanceMode, ChannelMessage, MumboSessionState, PreferencesTab,
@@ -305,6 +314,109 @@ const NEOMUMBLE_CSS: &str = r#"
 .mumbo-light .mumbo-composer-capsule {
     background-color: rgba(255, 255, 255, 0.88);
     border: 1px solid rgba(0, 0, 0, 0.10);
+}
+.mumbo-drop-active {
+    border: 1.5px solid #0a84ff;
+    background-color: rgba(10, 132, 255, 0.08);
+}
+.mumbo-attach-card {
+    border-radius: 12px;
+    padding: 0;
+    min-width: 220px;
+    min-height: 150px;
+    overflow: hidden;
+}
+.mumbo-dark .mumbo-attach-card {
+    background-color: rgba(58, 58, 60, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+}
+.mumbo-light .mumbo-attach-card {
+    background-color: rgba(229, 229, 234, 0.95);
+    border: 1px solid rgba(0, 0, 0, 0.10);
+}
+.mumbo-pending-strip {
+    padding: 4px 0;
+}
+.mumbo-pending-thumb {
+    border-radius: 8px;
+    min-width: 56px;
+    min-height: 56px;
+    overflow: hidden;
+}
+.mumbo-dark .mumbo-pending-thumb {
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+}
+.mumbo-light .mumbo-pending-thumb {
+    background-color: rgba(0, 0, 0, 0.06);
+    border: 1px solid rgba(0, 0, 0, 0.12);
+}
+.mumbo-pending-scrim {
+    background-color: rgba(0, 0, 0, 0.45);
+    border-radius: 8px;
+}
+.mumbo-pending-remove {
+    border-radius: 999px;
+    min-width: 18px;
+    min-height: 18px;
+    padding: 0;
+    background-color: rgba(0, 0, 0, 0.68);
+    color: #ffffff;
+}
+.mumbo-pending-retry {
+    border-radius: 999px;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0;
+    background-color: rgba(255, 59, 48, 0.85);
+    color: #ffffff;
+}
+.mumbo-gallery-backdrop {
+    background-color: #000000;
+    color: #f5f5f7;
+}
+.mumbo-gallery-pill {
+    border-radius: 999px;
+    padding: 6px 12px;
+    font-size: 13px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    background-color: rgba(255, 255, 255, 0.14);
+    color: rgba(255, 255, 255, 0.92);
+}
+.mumbo-gallery-close-btn {
+    border-radius: 999px;
+    min-width: 32px;
+    min-height: 32px;
+    padding: 0;
+    background-color: rgba(255, 255, 255, 0.16);
+    color: #ffffff;
+}
+.mumbo-gallery-close-btn:hover {
+    background-color: rgba(255, 255, 255, 0.28);
+}
+.mumbo-gallery-nav-btn {
+    border-radius: 999px;
+    min-width: 40px;
+    min-height: 40px;
+    padding: 0;
+    background-color: rgba(0, 0, 0, 0.48);
+    color: #ffffff;
+}
+.mumbo-gallery-nav-btn:hover {
+    background-color: rgba(0, 0, 0, 0.72);
+}
+.mumbo-gallery-meta {
+    font-size: 12px;
+    color: rgba(255, 255, 255, 0.80);
+    font-variant-numeric: tabular-nums;
+}
+.mumbo-gallery-hint {
+    font-size: 11px;
+    color: rgba(255, 255, 255, 0.55);
+}
+.mumbo-gallery-muted {
+    color: rgba(255, 255, 255, 0.65);
 }
 .mumbo-voice-banner {
     padding: 6px 14px;
@@ -660,6 +772,10 @@ struct Widgets {
     channel_badges_box: gtk::Box,
     messages_box: gtk::Box,
     messages_scroll: gtk::ScrolledWindow,
+    pending_attachments_box: gtk::Box,
+    pending_attachments_scroll: gtk::ScrolledWindow,
+    composer_capsule: gtk::Box,
+    attach_button: gtk::Button,
     message_entry: gtk::Entry,
     message_send_button: gtk::Button,
     new_channel_entry: gtk::Entry,
@@ -704,6 +820,10 @@ struct UiContext {
     tray: RefCell<Option<StatusNotifierHost>>,
     last_message_count: Cell<usize>,
     last_rendered_channel_id: RefCell<Option<String>>,
+    attachment_cache: Arc<AttachmentCache>,
+    next_pending_id: Cell<u64>,
+    last_rendered_msg_sig: RefCell<String>,
+    last_rendered_pending_sig: RefCell<String>,
     #[cfg(debug_assertions)]
     _mcp_bridge: RefCell<Option<mumbo_core::mcp_http::McpHttpBridgeHandle>>,
 }
@@ -998,6 +1118,22 @@ pub fn build_main_window(app: &adw::Application) {
     messages_scroll.set_vexpand(true);
     messages_scroll.set_child(Some(&messages_box));
 
+    let pending_attachments_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    pending_attachments_box.add_css_class("mumbo-pending-strip");
+    pending_attachments_box.set_margin_start(16);
+    pending_attachments_box.set_margin_end(16);
+
+    let pending_attachments_scroll = gtk::ScrolledWindow::new();
+    pending_attachments_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
+    pending_attachments_scroll.set_min_content_height(68);
+    pending_attachments_scroll.set_child(Some(&pending_attachments_box));
+    pending_attachments_scroll.set_visible(false);
+
+    let attach_button = gtk::Button::from_icon_name("image-x-generic-symbolic");
+    attach_button.set_tooltip_text(Some("Attach image (PNG, JPEG, WebP, GIF)"));
+    attach_button.add_css_class("flat");
+    attach_button.add_css_class("circular");
+
     let message_entry = gtk::Entry::new();
     message_entry.set_placeholder_text(Some("Type a message…"));
     message_entry.set_hexpand(true);
@@ -1014,6 +1150,7 @@ pub fn build_main_window(app: &adw::Application) {
     composer_capsule.set_margin_end(16);
     composer_capsule.set_margin_top(6);
     composer_capsule.set_margin_bottom(8);
+    composer_capsule.append(&attach_button);
     composer_capsule.append(&message_entry);
     composer_capsule.append(&message_send_button);
 
@@ -1032,6 +1169,7 @@ pub fn build_main_window(app: &adw::Application) {
     detail_pane.append(&channel_strip);
     detail_pane.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     detail_pane.append(&messages_scroll);
+    detail_pane.append(&pending_attachments_scroll);
     detail_pane.append(&composer_capsule);
     detail_pane.append(&voice_banner);
 
@@ -1231,6 +1369,10 @@ pub fn build_main_window(app: &adw::Application) {
         channel_badges_box,
         messages_box,
         messages_scroll,
+        pending_attachments_box,
+        pending_attachments_scroll,
+        composer_capsule,
+        attach_button,
         message_entry,
         message_send_button,
         new_channel_entry,
@@ -1273,6 +1415,10 @@ pub fn build_main_window(app: &adw::Application) {
         tray: RefCell::new(None),
         last_message_count: Cell::new(0),
         last_rendered_channel_id: RefCell::new(None),
+        attachment_cache: Arc::new(AttachmentCache::default()),
+        next_pending_id: Cell::new(1),
+        last_rendered_msg_sig: RefCell::new(String::new()),
+        last_rendered_pending_sig: RefCell::new(String::new()),
         #[cfg(debug_assertions)]
         _mcp_bridge: RefCell::new(mcp_bridge),
     });
@@ -1982,26 +2128,117 @@ fn wire_signals(
     });
     ctx.widgets.ptt_button.add_controller(ptt_gesture);
 
-    // Send local chat message (button + Enter).
+    // Image picker (`gtk4::FileDialog` with raster image filters).
+    let ctx_attach = Rc::clone(ctx);
+    ctx.widgets.attach_button.connect_clicked(move |_| {
+        open_image_file_dialog(&ctx_attach);
+    });
+
+    // Clipboard Ctrl+V image / file paste (capture phase so plain text paste still works).
+    let paste_ctrl = gtk::EventControllerKey::new();
+    paste_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let ctx_paste = Rc::clone(ctx);
+    paste_ctrl.connect_key_pressed(move |_, key, _, mods| {
+        if mods.contains(gdk::ModifierType::CONTROL_MASK)
+            && (key == gdk::Key::v || key == gdk::Key::V)
+            && try_paste_clipboard_images(&ctx_paste)
+        {
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    ctx.widgets.message_entry.add_controller(paste_ctrl);
+
+    // Drag-and-drop image files onto composer capsule and messages timeline.
+    install_image_drop_target(ctx, &ctx.widgets.composer_capsule);
+    install_image_drop_target(ctx, &ctx.widgets.messages_scroll);
+
+    // Send chat message with optional image attachments (button + Enter).
     let ctx_send = Rc::clone(ctx);
     let send_fn = move || {
         let text = ctx_send.widgets.message_entry.text().to_string();
-        if text.trim().is_empty() {
+        let (has_busy, has_failed, attachment_ids, ch_id) = match ctx_send.session.lock() {
+            Ok(guard) => {
+                let pending = guard.pending_attachments();
+                let busy = pending.iter().any(|item| item.is_busy());
+                let failed = pending
+                    .iter()
+                    .any(|item| matches!(item.status, PendingAttachmentStatus::Failed { .. }));
+                let ids = guard.ready_pending_attachment_ids();
+                let ch = guard.selected_channel_id().map(str::to_string);
+                (busy, failed, ids, ch)
+            }
+            Err(_) => return,
+        };
+        if has_busy {
+            show_attachment_toast(
+                &ctx_send,
+                "Upload in progress",
+                "Wait for images to finish uploading before sending.",
+            );
             return;
         }
-        let channel_id = ctx_send
-            .latest_snapshot
-            .borrow()
-            .selected_channel_id
-            .clone();
-        if let Some(ch_id) = channel_id {
-            ctx_send.widgets.message_entry.set_text("");
-            if let Ok(mut state) = ctx_send.session.lock() {
-                state.send_local_message(&ch_id, text);
-                let snapshot = state.snapshot();
-                drop(state);
-                apply_snapshot(&ctx_send, snapshot);
+        if has_failed {
+            show_attachment_toast(
+                &ctx_send,
+                "Attachment failed",
+                "Retry or remove failed images before sending.",
+            );
+            return;
+        }
+        if text.trim().is_empty() && attachment_ids.is_empty() {
+            return;
+        }
+        let Some(ch_id) = ch_id else {
+            return;
+        };
+
+        ctx_send.widgets.message_entry.set_text("");
+        let (api_client, bearer_token, next_snap) = match ctx_send.session.lock() {
+            Ok(mut state) => {
+                let _ = state.send_local_message_with_attachments(
+                    &ch_id,
+                    text.clone(),
+                    attachment_ids.clone(),
+                );
+                state.clear_pending_attachments();
+                (
+                    state.api_client(),
+                    state.active_join_token().map(str::to_string),
+                    state.snapshot(),
+                )
             }
+            Err(_) => return,
+        };
+        apply_snapshot(&ctx_send, next_snap);
+
+        if let (Some(client), Some(token)) = (api_client, bearer_token) {
+            let body_text = text.trim().to_string();
+            let req = CreateMessageRequest {
+                client_msg_id: generate_client_msg_id(),
+                sender_identity: None,
+                sender_display_name: None,
+                body: body_text,
+                format: MessageFormat::Plain,
+                reply_to_id: None,
+                attachment_ids,
+            };
+            let tx = ctx_send.tx.clone();
+            let session = Arc::clone(&ctx_send.session);
+            std::thread::spawn(move || {
+                if let Err(err) = client.send_channel_message(&token, &ch_id, &req) {
+                    if let Ok(guard) = session.lock() {
+                        let _ = tx.send(UiUpdate {
+                            snapshot: guard.snapshot(),
+                            toast: Some(ToastMessage {
+                                title: "Message sync failed".to_string(),
+                                message: err.to_string(),
+                                severity: ToastSeverity::Error,
+                            }),
+                        });
+                    }
+                }
+            });
         }
     };
     let send_btn_cb = send_fn.clone();
@@ -3287,6 +3524,11 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
             .set_text("Microphone is idle on cold start. Click Join Voice to connect audio.");
     }
 
+    if !snapshot.is_connected {
+        ctx.attachment_cache.clear();
+    }
+
+    rebuild_pending_attachments(ctx);
     rebuild_messages(ctx, &snapshot);
 }
 
@@ -3694,6 +3936,17 @@ fn build_user_audio_popover(
 }
 
 fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
+    let has_join_token = ctx
+        .session
+        .lock()
+        .map(|g| g.active_join_token().is_some())
+        .unwrap_or(false);
+    let msg_sig = compute_messages_signature(snapshot, has_join_token);
+    if *ctx.last_rendered_msg_sig.borrow() == msg_sig {
+        return;
+    }
+    *ctx.last_rendered_msg_sig.borrow_mut() = msg_sig;
+
     while let Some(child) = ctx.widgets.messages_box.first_child() {
         ctx.widgets.messages_box.remove(&child);
     }
@@ -3718,7 +3971,7 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
             }
 
             let show_header = should_show_message_header(prev, msg);
-            let group = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            let group = gtk::Box::new(gtk::Orientation::Vertical, 4);
             group.set_halign(if msg.is_local {
                 gtk::Align::End
             } else {
@@ -3736,15 +3989,34 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                 group.append(&header);
             }
 
-            let bubble = gtk::Label::new(Some(&msg.body));
-            bubble.set_wrap(true);
-            bubble.set_xalign(0.0);
-            bubble.add_css_class(if msg.is_local {
-                "mumbo-msg-outgoing"
-            } else {
-                "mumbo-msg-incoming"
-            });
-            group.append(&bubble);
+            if !msg.body.is_empty() {
+                let bubble = gtk::Label::new(Some(&msg.body));
+                bubble.set_wrap(true);
+                bubble.set_xalign(0.0);
+                bubble.add_css_class(if msg.is_local {
+                    "mumbo-msg-outgoing"
+                } else {
+                    "mumbo-msg-incoming"
+                });
+                group.append(&bubble);
+            }
+
+            let valid_ids: Vec<String> = msg
+                .attachment_ids
+                .iter()
+                .filter(|id| is_valid_attachment_id(id))
+                .cloned()
+                .collect();
+            for (idx, att_id) in valid_ids.iter().enumerate() {
+                let card = build_attachment_card(ctx, att_id, &valid_ids, idx);
+                card.set_halign(if msg.is_local {
+                    gtk::Align::End
+                } else {
+                    gtk::Align::Start
+                });
+                group.append(&card);
+            }
+
             ctx.widgets.messages_box.append(&group);
             prev = Some(msg);
         }
@@ -3763,6 +4035,582 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
             adj.set_value(adj.upper());
         });
     }
+}
+
+fn compute_messages_signature(snapshot: &SessionSnapshot, has_join_token: bool) -> String {
+    let mut sig = format!(
+        "{:?}|{}|{}|",
+        snapshot.selected_channel_id,
+        has_join_token,
+        snapshot.messages.len()
+    );
+    for msg in &snapshot.messages {
+        sig.push_str(&msg.id.to_string());
+        sig.push(':');
+        sig.push_str(&msg.attachment_ids.len().to_string());
+        sig.push(',');
+    }
+    sig
+}
+
+fn compute_pending_signature(items: &[PendingAttachmentItem]) -> String {
+    let mut sig = format!("{}|", items.len());
+    for item in items {
+        sig.push_str(&item.local_id);
+        sig.push(':');
+        let code = match &item.status {
+            PendingAttachmentStatus::Preparing => "P",
+            PendingAttachmentStatus::Uploading => "U",
+            PendingAttachmentStatus::Ready { .. } => "R",
+            PendingAttachmentStatus::Failed { .. } => "F",
+        };
+        sig.push_str(code);
+        sig.push(':');
+        sig.push_str(&item.compressed_bytes.len().to_string());
+        sig.push(',');
+    }
+    sig
+}
+
+fn show_attachment_toast(ctx: &Rc<UiContext>, title: &str, message: &str) {
+    let text = format!("{title}: {message}");
+    let widget = adw::Toast::builder().title(&text).use_markup(false).build();
+    ctx.widgets.toast_overlay.add_toast(widget);
+}
+
+fn build_attachment_card(
+    ctx: &Rc<UiContext>,
+    attachment_id: &str,
+    gallery_ids: &[String],
+    initial_index: usize,
+) -> gtk::Button {
+    let button = gtk::Button::new();
+    button.add_css_class("mumbo-attach-card");
+    button.add_css_class("flat");
+    button.set_size_request(220, 150);
+    button.set_overflow(gtk::Overflow::Hidden);
+    button.set_tooltip_text(Some("Click to open full-screen gallery"));
+
+    let overlay = gtk::Overlay::new();
+    overlay.set_size_request(220, 150);
+
+    let picture = gtk::Picture::new();
+    picture.set_content_fit(gtk::ContentFit::Cover);
+    picture.set_can_shrink(true);
+    picture.set_size_request(220, 150);
+    picture.set_visible(false);
+    overlay.set_child(Some(&picture));
+
+    let spinner = gtk::Spinner::new();
+    spinner.set_halign(gtk::Align::Center);
+    spinner.set_valign(gtk::Align::Center);
+    spinner.set_visible(true);
+    spinner.start();
+    overlay.add_overlay(&spinner);
+
+    let fail_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    fail_box.set_halign(gtk::Align::Center);
+    fail_box.set_valign(gtk::Align::Center);
+    fail_box.set_visible(false);
+    let fail_icon = gtk::Image::from_icon_name("image-missing-symbolic");
+    fail_icon.set_pixel_size(24);
+    fail_icon.add_css_class("dim-label");
+    let fail_label = gtk::Label::new(Some("Failed to load"));
+    fail_label.add_css_class("caption");
+    fail_label.add_css_class("dim-label");
+    fail_box.append(&fail_icon);
+    fail_box.append(&fail_label);
+    overlay.add_overlay(&fail_box);
+
+    button.set_child(Some(&overlay));
+
+    let (api_client, bearer_token) = match ctx.session.lock() {
+        Ok(guard) => (
+            guard.api_client(),
+            guard.active_join_token().map(str::to_string),
+        ),
+        Err(_) => (None, None),
+    };
+
+    let pic_done = picture.clone();
+    let spin_done = spinner.clone();
+    let fail_done = fail_box.clone();
+    fetch_attachment_async(
+        attachment_id.to_string(),
+        AttachmentVariant::Thumb,
+        Arc::clone(&ctx.attachment_cache),
+        api_client,
+        bearer_token,
+        move |res| {
+            spin_done.stop();
+            spin_done.set_visible(false);
+            match res {
+                Ok((bytes, mime)) => {
+                    if let Some(tex) = texture_from_bytes(&bytes, Some(&mime)) {
+                        pic_done.set_paintable(Some(&tex));
+                        pic_done.set_visible(true);
+                        fail_done.set_visible(false);
+                    } else {
+                        fail_done.set_visible(true);
+                    }
+                }
+                Err(_) => {
+                    fail_done.set_visible(true);
+                }
+            }
+        },
+    );
+
+    let ctx_open = Rc::clone(ctx);
+    let ids_open = gallery_ids.to_vec();
+    button.connect_clicked(move |_| {
+        let (api_client, bearer_token, metadata) = match ctx_open.session.lock() {
+            Ok(guard) => (
+                guard.api_client(),
+                guard.active_join_token().map(str::to_string),
+                guard.attachment_metadata_map(),
+            ),
+            Err(_) => return,
+        };
+        present_gallery(
+            &ctx_open.widgets.window,
+            GalleryOptions {
+                attachment_ids: ids_open.clone(),
+                initial_index,
+                metadata,
+                cache: Arc::clone(&ctx_open.attachment_cache),
+                api_client,
+                bearer_token,
+            },
+            || {},
+        );
+    });
+
+    button
+}
+
+fn rebuild_pending_attachments(ctx: &Rc<UiContext>) {
+    let pending_sig = match ctx.session.lock() {
+        Ok(guard) => compute_pending_signature(guard.pending_attachments()),
+        Err(_) => return,
+    };
+    if *ctx.last_rendered_pending_sig.borrow() == pending_sig {
+        return;
+    }
+    *ctx.last_rendered_pending_sig.borrow_mut() = pending_sig;
+
+    let items: Vec<PendingAttachmentItem> = match ctx.session.lock() {
+        Ok(guard) => guard.pending_attachments().to_vec(),
+        Err(_) => return,
+    };
+
+    while let Some(child) = ctx.widgets.pending_attachments_box.first_child() {
+        ctx.widgets.pending_attachments_box.remove(&child);
+    }
+
+    if items.is_empty() {
+        ctx.widgets.pending_attachments_scroll.set_visible(false);
+        return;
+    }
+
+    ctx.widgets.pending_attachments_scroll.set_visible(true);
+    for item in &items {
+        let overlay = gtk::Overlay::new();
+        overlay.add_css_class("mumbo-pending-thumb");
+        overlay.set_size_request(56, 56);
+        overlay.set_overflow(gtk::Overflow::Hidden);
+        overlay.set_tooltip_text(Some(&item.filename));
+
+        let thumb = gtk::Picture::new();
+        thumb.set_content_fit(gtk::ContentFit::Cover);
+        thumb.set_can_shrink(true);
+        thumb.set_size_request(56, 56);
+        if !item.compressed_bytes.is_empty() {
+            if let Some(tex) = texture_from_bytes(&item.compressed_bytes, Some(&item.mime_type)) {
+                thumb.set_paintable(Some(&tex));
+            }
+        }
+        overlay.set_child(Some(&thumb));
+
+        match &item.status {
+            PendingAttachmentStatus::Preparing | PendingAttachmentStatus::Uploading => {
+                let scrim = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                scrim.add_css_class("mumbo-pending-scrim");
+                scrim.set_halign(gtk::Align::Fill);
+                scrim.set_valign(gtk::Align::Fill);
+                let sp = gtk::Spinner::new();
+                sp.set_halign(gtk::Align::Center);
+                sp.set_valign(gtk::Align::Center);
+                sp.set_vexpand(true);
+                sp.start();
+                scrim.append(&sp);
+                overlay.add_overlay(&scrim);
+            }
+            PendingAttachmentStatus::Failed { error } => {
+                overlay.set_tooltip_text(Some(error));
+                let scrim = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                scrim.add_css_class("mumbo-pending-scrim");
+                scrim.set_halign(gtk::Align::Fill);
+                scrim.set_valign(gtk::Align::Fill);
+                if item.can_retry() {
+                    let retry_btn = gtk::Button::from_icon_name("view-refresh-symbolic");
+                    retry_btn.add_css_class("mumbo-pending-retry");
+                    retry_btn.set_halign(gtk::Align::Center);
+                    retry_btn.set_valign(gtk::Align::Center);
+                    retry_btn.set_vexpand(true);
+                    retry_btn.set_tooltip_text(Some("Retry upload"));
+                    let ctx_retry = Rc::clone(ctx);
+                    let lid_retry = item.local_id.clone();
+                    retry_btn.connect_clicked(move |_| {
+                        retry_pending_attachment_upload(&ctx_retry, &lid_retry);
+                    });
+                    scrim.append(&retry_btn);
+                }
+                overlay.add_overlay(&scrim);
+            }
+            PendingAttachmentStatus::Ready { .. } => {}
+        }
+
+        let remove_btn = gtk::Button::from_icon_name("window-close-symbolic");
+        remove_btn.add_css_class("mumbo-pending-remove");
+        remove_btn.set_halign(gtk::Align::End);
+        remove_btn.set_valign(gtk::Align::Start);
+        remove_btn.set_margin_top(2);
+        remove_btn.set_margin_end(2);
+        remove_btn.set_tooltip_text(Some("Remove image"));
+        let ctx_rm = Rc::clone(ctx);
+        let lid_rm = item.local_id.clone();
+        remove_btn.connect_clicked(move |_| {
+            if let Ok(mut guard) = ctx_rm.session.lock() {
+                guard.remove_pending_attachment(&lid_rm);
+                let snap = guard.snapshot();
+                drop(guard);
+                apply_snapshot(&ctx_rm, snap);
+            }
+        });
+        overlay.add_overlay(&remove_btn);
+
+        ctx.widgets.pending_attachments_box.append(&overlay);
+    }
+}
+
+fn open_image_file_dialog(ctx: &Rc<UiContext>) {
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some("Images (PNG, JPEG, WebP, GIF)"));
+    for mime in ALLOWED_IMAGE_MIME_TYPES {
+        filter.add_mime_type(mime);
+    }
+    for ext in ["png", "jpg", "jpeg", "webp", "gif"] {
+        filter.add_suffix(ext);
+    }
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&filter);
+
+    let dialog = gtk::FileDialog::new();
+    dialog.set_title("Attach Images");
+    dialog.set_filters(Some(&filters));
+    dialog.set_default_filter(Some(&filter));
+
+    let ctx_done = Rc::clone(ctx);
+    dialog.open_multiple(
+        Some(&ctx.widgets.window),
+        None::<&gio::Cancellable>,
+        move |res| {
+            let Ok(model) = res else {
+                return;
+            };
+            let mut files = Vec::new();
+            for idx in 0..model.n_items() {
+                if let Some(obj) = model.item(idx) {
+                    if let Ok(file) = obj.downcast::<gio::File>() {
+                        files.push(file);
+                    }
+                }
+            }
+            handle_selected_image_files(&ctx_done, files);
+        },
+    );
+}
+
+fn install_image_drop_target<W: IsA<gtk::Widget>>(ctx: &Rc<UiContext>, widget: &W) {
+    let drop_target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+    let w_enter = widget.clone();
+    drop_target.connect_enter(move |_, _, _| {
+        w_enter.add_css_class("mumbo-drop-active");
+        gdk::DragAction::COPY
+    });
+    let w_leave = widget.clone();
+    drop_target.connect_leave(move |_| {
+        w_leave.remove_css_class("mumbo-drop-active");
+    });
+    let ctx_drop = Rc::clone(ctx);
+    let w_drop = widget.clone();
+    drop_target.connect_drop(move |_, value, _, _| {
+        w_drop.remove_css_class("mumbo-drop-active");
+        let Ok(file_list) = value.get::<gdk::FileList>() else {
+            return false;
+        };
+        let files = file_list.files();
+        if files.is_empty() {
+            return false;
+        }
+        handle_selected_image_files(&ctx_drop, files);
+        true
+    });
+    widget.add_controller(drop_target);
+}
+
+fn try_paste_clipboard_images(ctx: &Rc<UiContext>) -> bool {
+    let clipboard = ctx.widgets.message_entry.clipboard();
+    let formats = clipboard.formats();
+    let has_files = formats.contains_type(gdk::FileList::static_type());
+    let has_image_mime = ALLOWED_IMAGE_MIME_TYPES
+        .iter()
+        .any(|mime| formats.contain_mime_type(mime));
+    if !has_files && !has_image_mime {
+        return false;
+    }
+
+    if has_image_mime {
+        let ctx_tex = Rc::clone(ctx);
+        clipboard.read_texture_async(None::<&gio::Cancellable>, move |res| {
+            if let Ok(Some(texture)) = res {
+                let png_bytes = texture.save_to_png_bytes();
+                enqueue_raw_image_bytes(
+                    &ctx_tex,
+                    png_bytes.as_ref().to_vec(),
+                    "pasted-image.png".to_string(),
+                );
+            }
+        });
+        return true;
+    }
+
+    let ctx_files = Rc::clone(ctx);
+    clipboard.read_value_async(
+        gdk::FileList::static_type(),
+        glib::Priority::DEFAULT,
+        None::<&gio::Cancellable>,
+        move |res| {
+            if let Ok(val) = res {
+                if let Ok(file_list) = val.get::<gdk::FileList>() {
+                    handle_selected_image_files(&ctx_files, file_list.files());
+                }
+            }
+        },
+    );
+    true
+}
+
+fn handle_selected_image_files(ctx: &Rc<UiContext>, files: Vec<gio::File>) {
+    let max_source_bytes = MAX_UPLOAD_BYTES.saturating_mul(2);
+    for file in files {
+        let filename = file
+            .basename()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "image.png".to_string());
+
+        if let Some(path) = file.path() {
+            let ctx_read = Rc::clone(ctx);
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let res = (|| -> Result<Vec<u8>, String> {
+                    let fh = std::fs::File::open(&path)
+                        .map_err(|err| format!("Failed to open image file: {err}"))?;
+                    let mut buf = Vec::new();
+                    fh.take((max_source_bytes + 1) as u64)
+                        .read_to_end(&mut buf)
+                        .map_err(|err| format!("Failed to read image file: {err}"))?;
+                    if buf.len() > max_source_bytes {
+                        return Err(
+                            "Selected image exceeds maximum source size (20 MiB).".to_string()
+                        );
+                    }
+                    Ok(buf)
+                })();
+                let _ = tx.send(res);
+            });
+            let fname = filename.clone();
+            glib::timeout_add_local(Duration::from_millis(16), move || match rx.try_recv() {
+                Ok(Ok(bytes)) => {
+                    enqueue_raw_image_bytes(&ctx_read, bytes, fname.clone());
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(err)) => {
+                    show_attachment_toast(&ctx_read, "Image rejected", &err);
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+            });
+        } else {
+            let ctx_load = Rc::clone(ctx);
+            let fname = filename.clone();
+            file.load_bytes_async(None::<&gio::Cancellable>, move |res| match res {
+                Ok((bytes, _)) => {
+                    if bytes.len() > max_source_bytes {
+                        show_attachment_toast(
+                            &ctx_load,
+                            "Image rejected",
+                            "Selected image exceeds maximum source size (20 MiB).",
+                        );
+                        return;
+                    }
+                    enqueue_raw_image_bytes(&ctx_load, bytes.as_ref().to_vec(), fname);
+                }
+                Err(err) => {
+                    show_attachment_toast(&ctx_load, "Image rejected", &err.to_string());
+                }
+            });
+        }
+    }
+}
+
+fn enqueue_raw_image_bytes(ctx: &Rc<UiContext>, raw_bytes: Vec<u8>, filename: String) {
+    let seq = ctx.next_pending_id.get();
+    ctx.next_pending_id.set(seq.wrapping_add(1));
+    let local_id = format!("pending-{seq}");
+
+    let snap = match ctx.session.lock() {
+        Ok(mut guard) => {
+            if let Err(err) = guard.enqueue_pending_attachment(PendingAttachmentItem::preparing(
+                local_id.clone(),
+                filename.clone(),
+            )) {
+                show_attachment_toast(ctx, "Attachment limit", &err);
+                return;
+            }
+            guard.snapshot()
+        }
+        Err(_) => return,
+    };
+    apply_snapshot(ctx, snap);
+
+    let ctx_comp = Rc::clone(ctx);
+    let lid_comp = local_id.clone();
+    compress_image_async(raw_bytes, filename, move |res| match res {
+        Ok(compressed) => {
+            let snap = match ctx_comp.session.lock() {
+                Ok(mut guard) => {
+                    if guard.pending_attachment(&lid_comp).is_none() {
+                        return;
+                    }
+                    guard.set_pending_attachment_compressed(&lid_comp, compressed);
+                    guard.snapshot()
+                }
+                Err(_) => return,
+            };
+            apply_snapshot(&ctx_comp, snap);
+            start_pending_attachment_upload(&ctx_comp, &lid_comp);
+        }
+        Err(err) => {
+            let snap = match ctx_comp.session.lock() {
+                Ok(mut guard) => {
+                    guard.set_pending_attachment_status(
+                        &lid_comp,
+                        PendingAttachmentStatus::Failed { error: err },
+                    );
+                    guard.snapshot()
+                }
+                Err(_) => return,
+            };
+            apply_snapshot(&ctx_comp, snap);
+        }
+    });
+}
+
+fn retry_pending_attachment_upload(ctx: &Rc<UiContext>, local_id: &str) {
+    let snap = match ctx.session.lock() {
+        Ok(mut guard) => {
+            if guard.pending_attachment(local_id).is_none() {
+                return;
+            }
+            guard.set_pending_attachment_status(local_id, PendingAttachmentStatus::Uploading);
+            guard.snapshot()
+        }
+        Err(_) => return,
+    };
+    apply_snapshot(ctx, snap);
+    start_pending_attachment_upload(ctx, local_id);
+}
+
+fn start_pending_attachment_upload(ctx: &Rc<UiContext>, local_id: &str) {
+    let (api_client, bearer_token, channel_id, item) = match ctx.session.lock() {
+        Ok(guard) => (
+            guard.api_client(),
+            guard.active_join_token().map(str::to_string),
+            guard.selected_channel_id().map(str::to_string),
+            guard.pending_attachment(local_id).cloned(),
+        ),
+        Err(_) => return,
+    };
+
+    let Some(item) = item else {
+        return;
+    };
+    let (Some(client), Some(token)) = (api_client, bearer_token) else {
+        let msg = format!(
+            "Join a channel to upload images (max {MAX_ATTACHMENTS_PER_MESSAGE} per message)."
+        );
+        if let Ok(mut guard) = ctx.session.lock() {
+            guard.set_pending_attachment_status(
+                local_id,
+                PendingAttachmentStatus::Failed { error: msg },
+            );
+            let snap = guard.snapshot();
+            drop(guard);
+            apply_snapshot(ctx, snap);
+        }
+        return;
+    };
+
+    let session = Arc::clone(&ctx.session);
+    let tx = ctx.tx.clone();
+    let lid = local_id.to_string();
+    std::thread::spawn(move || {
+        let result = client.upload_attachment(
+            &token,
+            &item.compressed_bytes,
+            &item.filename,
+            &item.mime_type,
+            channel_id.as_deref(),
+        );
+        let (snapshot, toast) = match session.lock() {
+            Ok(mut guard) => {
+                if guard.pending_attachment(&lid).is_none() {
+                    return;
+                }
+                let toast = match result {
+                    Ok(resp) => {
+                        guard.record_attachment_metadata(resp.clone());
+                        guard.set_pending_attachment_status(
+                            &lid,
+                            PendingAttachmentStatus::Ready {
+                                attachment_id: resp.id,
+                            },
+                        );
+                        None
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        guard.set_pending_attachment_status(
+                            &lid,
+                            PendingAttachmentStatus::Failed { error: msg.clone() },
+                        );
+                        Some(ToastMessage {
+                            title: "Upload failed".to_string(),
+                            message: msg,
+                            severity: ToastSeverity::Error,
+                        })
+                    }
+                };
+                (guard.snapshot(), toast)
+            }
+            Err(_) => return,
+        };
+        let _ = tx.send(UiUpdate { snapshot, toast });
+    });
 }
 
 fn stop_active_sse(slot: &SseStopSlot) {

@@ -20,6 +20,10 @@ use crate::api::{
     ApiError, CreateLoopbackSessionRequest, DecodedSseEvent, HttpTransport, MumboApiClient,
 };
 pub use crate::api::{ChannelCapabilities, ServerCapabilities};
+use crate::attachments::{
+    is_valid_attachment_id, AttachmentResponse, CompressedImage, PendingAttachmentItem,
+    PendingAttachmentStatus, MAX_ATTACHMENTS_PER_MESSAGE,
+};
 use crate::hotkey::{
     probe_current_ptt_backend, GlobalHotkeyBinding, PttAction, PttBackend, PttHotkeyController,
     PttReleaseReason, PttSource,
@@ -352,6 +356,7 @@ pub struct ChannelMessage {
     pub is_system: bool,
     pub is_direct: bool,
     pub direct_peer: Option<String>,
+    pub attachment_ids: Vec<String>,
 }
 
 /// Determines whether `current` should display a sender header above its bubble
@@ -720,6 +725,12 @@ pub struct MumboSessionState {
     user_audio_settings: HashMap<String, UserAudioSetting>,
     messages_by_channel: HashMap<String, Vec<ChannelMessage>>,
     next_message_id: u64,
+    /// Active LiveKit join JWT held strictly in memory for authenticated
+    /// attachment/message API calls. Never logged, persisted, or included in
+    /// snapshots or cache keys.
+    active_join_token: Option<String>,
+    pending_attachments: Vec<PendingAttachmentItem>,
+    attachment_metadata: HashMap<String, AttachmentResponse>,
     ptt_controller: PttHotkeyController,
     latest_toast: Option<ToastMessage>,
     connection_epoch: u64,
@@ -771,6 +782,9 @@ impl MumboSessionState {
             user_audio_settings: HashMap::new(),
             messages_by_channel: HashMap::new(),
             next_message_id: 1,
+            active_join_token: None,
+            pending_attachments: Vec::new(),
+            attachment_metadata: HashMap::new(),
             ptt_controller: PttHotkeyController::default(),
             latest_toast: None,
             connection_epoch: 0,
@@ -1294,6 +1308,7 @@ impl MumboSessionState {
             is_system: true,
             is_direct: false,
             direct_peer: None,
+            attachment_ids: Vec::new(),
         });
     }
 
@@ -1303,9 +1318,25 @@ impl MumboSessionState {
         channel_id: &str,
         body: impl Into<String>,
     ) -> Option<ChannelMessage> {
+        self.send_local_message_with_attachments(channel_id, body, Vec::new())
+    }
+
+    /// Sends an optimistic local message with optional validated attachment IDs
+    /// (allowing an empty text body when at least one attachment is present).
+    pub fn send_local_message_with_attachments(
+        &mut self,
+        channel_id: &str,
+        body: impl Into<String>,
+        attachment_ids: Vec<String>,
+    ) -> Option<ChannelMessage> {
         let text = body.into();
         let trimmed = text.trim();
-        if trimmed.is_empty() || channel_id.is_empty() {
+        let valid_attachments: Vec<String> = attachment_ids
+            .into_iter()
+            .filter(|id| is_valid_attachment_id(id))
+            .take(MAX_ATTACHMENTS_PER_MESSAGE)
+            .collect();
+        if (trimmed.is_empty() && valid_attachments.is_empty()) || channel_id.is_empty() {
             return None;
         }
         let (identity, display_name) = match &self.active_bookmark {
@@ -1332,12 +1363,118 @@ impl MumboSessionState {
             is_system: false,
             is_direct: false,
             direct_peer: None,
+            attachment_ids: valid_attachments,
         };
         self.messages_by_channel
             .entry(channel_id.to_string())
             .or_default()
             .push(msg.clone());
         Some(msg)
+    }
+
+    /// Returns the active join JWT held strictly in memory (never logged/persisted).
+    pub fn active_join_token(&self) -> Option<&str> {
+        self.active_join_token.as_deref()
+    }
+
+    /// Returns the current composer pending attachment queue.
+    pub fn pending_attachments(&self) -> &[PendingAttachmentItem] {
+        &self.pending_attachments
+    }
+
+    /// Returns a specific pending attachment item by `local_id`.
+    pub fn pending_attachment(&self, local_id: &str) -> Option<&PendingAttachmentItem> {
+        self.pending_attachments
+            .iter()
+            .find(|item| item.local_id == local_id)
+    }
+
+    /// Enqueues a pending image attachment up to [`MAX_ATTACHMENTS_PER_MESSAGE`].
+    pub fn enqueue_pending_attachment(
+        &mut self,
+        item: PendingAttachmentItem,
+    ) -> Result<(), String> {
+        if self.pending_attachments.len() >= MAX_ATTACHMENTS_PER_MESSAGE {
+            return Err(format!(
+                "You can attach up to {MAX_ATTACHMENTS_PER_MESSAGE} images per message."
+            ));
+        }
+        self.pending_attachments.push(item);
+        Ok(())
+    }
+
+    /// Updates a pending item's status by `local_id`.
+    pub fn set_pending_attachment_status(
+        &mut self,
+        local_id: &str,
+        status: PendingAttachmentStatus,
+    ) {
+        if let Some(item) = self
+            .pending_attachments
+            .iter_mut()
+            .find(|i| i.local_id == local_id)
+        {
+            item.status = status;
+        }
+    }
+
+    /// Stores compressed image bytes/metadata on a pending item and marks it uploading.
+    pub fn set_pending_attachment_compressed(
+        &mut self,
+        local_id: &str,
+        compressed: CompressedImage,
+    ) {
+        if let Some(item) = self
+            .pending_attachments
+            .iter_mut()
+            .find(|i| i.local_id == local_id)
+        {
+            item.filename = compressed.filename;
+            item.mime_type = compressed.mime_type;
+            item.size_bytes = compressed.bytes.len() as u64;
+            item.width = compressed.width;
+            item.height = compressed.height;
+            item.compressed_bytes = compressed.bytes;
+            item.status = PendingAttachmentStatus::Uploading;
+        }
+    }
+
+    /// Removes a pending attachment item by `local_id`.
+    pub fn remove_pending_attachment(&mut self, local_id: &str) -> bool {
+        let before = self.pending_attachments.len();
+        self.pending_attachments
+            .retain(|item| item.local_id != local_id);
+        before != self.pending_attachments.len()
+    }
+
+    /// Clears all pending attachments from the composer queue.
+    pub fn clear_pending_attachments(&mut self) {
+        self.pending_attachments.clear();
+    }
+
+    /// Returns uploaded attachment IDs ready to attach to the outgoing message.
+    pub fn ready_pending_attachment_ids(&self) -> Vec<String> {
+        self.pending_attachments
+            .iter()
+            .filter_map(|item| item.ready_attachment_id().map(str::to_string))
+            .collect()
+    }
+
+    /// Records server attachment metadata (dimensions, byte size) for gallery display.
+    pub fn record_attachment_metadata(&mut self, meta: AttachmentResponse) {
+        if is_valid_attachment_id(&meta.id) {
+            self.attachment_metadata.insert(meta.id.clone(), meta);
+        }
+    }
+
+    /// Returns recorded server metadata for `attachment_id`, if available.
+    pub fn attachment_metadata(&self, attachment_id: &str) -> Option<&AttachmentResponse> {
+        self.attachment_metadata.get(attachment_id)
+    }
+
+    /// Returns a cloned copy of all recorded attachment metadata (for gallery display).
+    pub fn attachment_metadata_map(&self) -> HashMap<String, AttachmentResponse> {
+        self.attachment_metadata.clone()
     }
 
     pub fn messages_for_channel(&self, channel_id: &str) -> &[ChannelMessage] {
@@ -1524,6 +1661,7 @@ impl MumboSessionState {
         let server_name = info.name.clone();
 
         self.voice.disconnect()?;
+        self.active_join_token = None;
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
         self.record_recent_bookmark(bookmark.clone());
         self.last_ping_ms
@@ -1535,6 +1673,8 @@ impl MumboSessionState {
         self.latency_ms = Some(elapsed_ms);
         self.is_connected = true;
         self.messages_by_channel.clear();
+        self.pending_attachments.clear();
+        self.attachment_metadata.clear();
         self.apply_channels(channels);
         self.selected_channel_id = Some(root_id.clone());
         self.append_system_message(&root_id, format!("Connected to {server_name}"));
@@ -1584,6 +1724,7 @@ impl MumboSessionState {
                 if self.voice.active_channel_id() == Some(channel_id.as_str()) {
                     let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
                     let _ = self.voice.disconnect();
+                    self.active_join_token = None;
                 }
                 if self.selected_channel_id.as_deref() == Some(channel_id.as_str()) {
                     self.selected_channel_id =
@@ -1653,6 +1794,7 @@ impl MumboSessionState {
     ) -> Result<(), SessionError> {
         if self.voice.active_channel_id() == Some(channel_id) {
             let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
+            self.active_join_token = None;
             self.voice.disconnect()?;
         }
         if self.selected_channel_id.as_deref() == Some(channel_id) {
@@ -1675,8 +1817,11 @@ impl MumboSessionState {
     ) -> Result<(), SessionError> {
         self.stop_loopback()?;
         self.force_stop_local_mic_preview();
+        // Clear any previous channel's JWT before attempting to connect.
+        self.active_join_token = None;
         let room_name = token.room_name.clone();
         self.voice.connect(token)?;
+        self.active_join_token = Some(token.token.clone());
         self.sync_local_speaking_context();
         self.selected_channel_id = Some(channel_id.to_string());
         self.push_toast(
@@ -1691,6 +1836,7 @@ impl MumboSessionState {
     pub fn disconnect(&mut self) -> Result<(), SessionError> {
         let _ = self.stop_loopback();
         let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
+        self.active_join_token = None;
         self.voice.disconnect()?;
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
         self.api_client = None;
@@ -1704,6 +1850,8 @@ impl MumboSessionState {
         self.selected_channel_id = None;
         self.channel_capabilities.clear();
         self.messages_by_channel.clear();
+        self.pending_attachments.clear();
+        self.attachment_metadata.clear();
         self.apply_channels(Vec::new());
         self.push_toast(
             "Disconnected",
@@ -1752,6 +1900,7 @@ impl MumboSessionState {
         client.delete_channel(channel_id)?;
         if self.voice.active_channel_id() == Some(channel_id) {
             let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
+            self.active_join_token = None;
             self.voice.disconnect()?;
         }
         if self.selected_channel_id.as_deref() == Some(channel_id) {
@@ -1790,7 +1939,9 @@ impl MumboSessionState {
         )?;
         let room_name = token.room_name.clone();
         self.force_stop_local_mic_preview();
+        self.active_join_token = None;
         self.voice.connect(&token)?;
+        self.active_join_token = Some(token.token.clone());
         self.sync_local_speaking_context();
         self.selected_channel_id = Some(channel_id.to_string());
         self.append_system_message(channel_id, format!("Joined voice ({room_name})"));
@@ -1805,6 +1956,7 @@ impl MumboSessionState {
     pub fn leave_channel(&mut self) -> Result<(), SessionError> {
         let _ = self.stop_loopback();
         let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
+        self.active_join_token = None;
         if let Some(ch) = self.voice.active_channel_id().map(str::to_string) {
             self.append_system_message(&ch, "Left voice");
         }
@@ -2050,6 +2202,7 @@ mod tests {
     fn json_resp(status: u16, body: &str) -> HttpResponse {
         HttpResponse {
             status,
+            headers: vec![("Content-Type".to_string(), "application/json".to_string())],
             body: body.as_bytes().to_vec(),
         }
     }
@@ -2094,6 +2247,7 @@ mod tests {
             // delete_channel("lofi"): DELETE + refresh GET
             HttpResponse {
                 status: 204,
+                headers: Vec::new(),
                 body: Vec::new(),
             },
             json_resp(
@@ -2431,6 +2585,7 @@ mod tests {
                     }
                     return Ok(HttpResponse {
                         status: 204,
+                        headers: Vec::new(),
                         body: Vec::new(),
                     });
                 }
@@ -2907,5 +3062,104 @@ mod tests {
         assert_eq!(session.selected_mixer_track(), 3);
         session.select_mixer_track(99);
         assert_eq!(session.selected_mixer_track(), 3);
+    }
+
+    #[test]
+    fn join_token_lifecycle_and_pending_attachment_queue() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        assert!(session.active_join_token().is_none());
+
+        let token1 = mumbo_core::JoinTokenResponse {
+            url: "ws://127.0.0.1:7880".to_string(),
+            token: "jwt-channel-1".to_string(),
+            channel_id: "ch-1".to_string(),
+            room_name: "mumbo-ch-1".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            allow_screen_share: true,
+            allow_video: true,
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            expires_at: "2026-12-25T00:00:00Z".to_string(),
+        };
+        session
+            .apply_join_token("ch-1", &token1)
+            .expect("join ch-1");
+        assert_eq!(session.active_join_token(), Some("jwt-channel-1"));
+
+        // Switching channel replaces the token cleanly.
+        let token2 = mumbo_core::JoinTokenResponse {
+            token: "jwt-channel-2".to_string(),
+            channel_id: "ch-2".to_string(),
+            room_name: "mumbo-ch-2".to_string(),
+            ..token1.clone()
+        };
+        session
+            .apply_join_token("ch-2", &token2)
+            .expect("join ch-2");
+        assert_eq!(session.active_join_token(), Some("jwt-channel-2"));
+
+        // Leave clears token immediately.
+        session.leave_channel().expect("leave");
+        assert!(session.active_join_token().is_none());
+
+        // Re-join and verify disconnect clears token + pending queue + metadata.
+        session.apply_join_token("ch-1", &token1).expect("re-join");
+        let valid_id = "att_0123456789abcdef0123456789abcdef";
+        session.record_attachment_metadata(AttachmentResponse {
+            id: valid_id.to_string(),
+            mime_type: "image/jpeg".to_string(),
+            width: 1200,
+            height: 800,
+            size_bytes: 54321,
+            url: format!("/api/v1/attachments/{valid_id}?variant=original"),
+            thumb_url: format!("/api/v1/attachments/{valid_id}?variant=thumb"),
+            created_at: "2026-12-25T00:00:00Z".to_string(),
+            expires_at: None,
+        });
+        assert!(session.attachment_metadata(valid_id).is_some());
+
+        // Enforce MAX_ATTACHMENTS_PER_MESSAGE = 10 cap.
+        for i in 0..MAX_ATTACHMENTS_PER_MESSAGE {
+            session
+                .enqueue_pending_attachment(PendingAttachmentItem::preparing(
+                    format!("p-{i}"),
+                    format!("img-{i}.png"),
+                ))
+                .expect("enqueue within limit");
+        }
+        assert!(session
+            .enqueue_pending_attachment(PendingAttachmentItem::preparing("p-overflow", "x.png"))
+            .is_err());
+
+        session.set_pending_attachment_status(
+            "p-0",
+            PendingAttachmentStatus::Ready {
+                attachment_id: valid_id.to_string(),
+            },
+        );
+        assert_eq!(session.ready_pending_attachment_ids(), vec![valid_id]);
+
+        // Image-only message (empty body) succeeds when valid attachment IDs are present.
+        let msg = session
+            .send_local_message_with_attachments(
+                "ch-1",
+                "   ",
+                vec![valid_id.to_string(), "invalid-id".to_string()],
+            )
+            .expect("image-only message");
+        assert_eq!(msg.body, "");
+        assert_eq!(msg.attachment_ids, vec![valid_id.to_string()]);
+        assert!(session
+            .send_local_message_with_attachments("ch-1", "   ", vec!["invalid".to_string()])
+            .is_none());
+
+        assert!(session.remove_pending_attachment("p-1"));
+        assert_eq!(session.pending_attachments().len(), 9);
+
+        session.disconnect().expect("disconnect");
+        assert!(session.active_join_token().is_none());
+        assert!(session.pending_attachments().is_empty());
+        assert!(session.attachment_metadata(valid_id).is_none());
     }
 }
