@@ -441,6 +441,8 @@ public final class MumboPreferencesStore: ObservableObject {
         static let sidetoneVolumePercent = "mumbo.prefs.sidetoneVolumePercent"
         static let hasCompletedVADOnboarding = "mumbo.prefs.hasCompletedVADOnboarding"
         static let voiceProcessingEnabled = "mumbo.prefs.voiceProcessingEnabled"
+        static let voiceEnhancementTier = "mumbo.prefs.voiceEnhancementTier.v1"
+        static let voiceModelMirrorURL = "mumbo.prefs.voiceModelMirrorURL.v1"
         static let autoGainControlEnabled = "mumbo.prefs.autoGainControlEnabled"
         static let audioBitrateBps = "mumbo.prefs.audioBitrateBps"
         static let hiResAudioEnabled = "mumbo.prefs.hiResAudioEnabled"
@@ -630,6 +632,29 @@ public final class MumboPreferencesStore: ObservableObject {
         didSet { userDefaults.set(voiceProcessingEnabled, forKey: Keys.voiceProcessingEnabled) }
     }
 
+    /// Persisted 5-tier on-device voice enhancement preference (ADR 0006, default `.standard`).
+    /// Never stores biometric voiceprint vectors.
+    @Published public var voiceEnhancementTier: VoiceEnhancementTier {
+        didSet { userDefaults.set(voiceEnhancementTier.rawValue, forKey: Keys.voiceEnhancementTier) }
+    }
+
+    /// Optional user-configured HTTPS mirror base URL for on-demand voice model downloads.
+    /// Empty string uses the manifest's default mirrors.
+    @Published public var voiceModelMirrorURL: String {
+        didSet {
+            let trimmed = voiceModelMirrorURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed != voiceModelMirrorURL {
+                voiceModelMirrorURL = trimmed
+                return
+            }
+            if trimmed.isEmpty {
+                userDefaults.removeObject(forKey: Keys.voiceModelMirrorURL)
+            } else {
+                userDefaults.set(trimmed, forKey: Keys.voiceModelMirrorURL)
+            }
+        }
+    }
+
     /// Enables Mumbo's post-VAD automatic gain control (default `true` for voice;
     /// automatically bypassed in Music Hi-Fi / Hi-Res Audio mode). WebRTC pre-VAD capture AGC is always off.
     @Published public var autoGainControlEnabled: Bool {
@@ -656,7 +681,8 @@ public final class MumboPreferencesStore: ObservableObject {
         UserAudioQualityPreferences(
             targetBitrateBps: audioBitrateBps,
             hiResAudioEnabled: hiResAudioEnabled,
-            voiceProcessingEnabled: voiceProcessingEnabled
+            voiceProcessingEnabled: voiceProcessingEnabled,
+            voiceEnhancementTier: voiceEnhancementTier
         )
     }
 
@@ -895,6 +921,10 @@ public final class MumboPreferencesStore: ObservableObject {
         self.hasCompletedVADOnboarding = userDefaults.object(forKey: Keys.hasCompletedVADOnboarding) as? Bool ?? false
 
         self.voiceProcessingEnabled = userDefaults.object(forKey: Keys.voiceProcessingEnabled) as? Bool ?? true
+        self.voiceEnhancementTier = userDefaults.string(forKey: Keys.voiceEnhancementTier)
+            .flatMap(VoiceEnhancementTier.init(rawValue:)) ?? .standard
+        self.voiceModelMirrorURL = (userDefaults.string(forKey: Keys.voiceModelMirrorURL) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         self.autoGainControlEnabled = userDefaults.object(forKey: Keys.autoGainControlEnabled) as? Bool ?? true
         let savedBitrate = userDefaults.object(forKey: Keys.audioBitrateBps) as? Int
             ?? Self.defaultAudioBitrateBps

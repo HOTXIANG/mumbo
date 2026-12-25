@@ -1,9 +1,13 @@
 import { useState } from "preact/hooks";
-import type { AdminOverviewResponse } from "../../api/types.ts";
+import type { OpsAPIClient } from "../../api/client.ts";
+import type { AdminOverviewResponse, AdminRole } from "../../api/types.ts";
+import { AttachmentOpsCard } from "../attachments/AttachmentOpsCard.tsx";
 import type { Locale } from "../../i18n/messages.ts";
 import { t } from "../../i18n/messages.ts";
 
 interface DeploymentOpsViewProps {
+  client: OpsAPIClient;
+  role: AdminRole;
   overview: AdminOverviewResponse | null;
   locale: Locale;
 }
@@ -42,7 +46,7 @@ const NGINX_SNIPPET = `server {
   }
 }`;
 
-export function DeploymentOpsView({ overview, locale }: DeploymentOpsViewProps) {
+export function DeploymentOpsView({ client, role, overview, locale }: DeploymentOpsViewProps) {
   const [copied, setCopied] = useState<"prom" | "proxy" | null>(null);
 
   const handleCopy = async (kind: "prom" | "proxy", text: string) => {
@@ -67,6 +71,8 @@ export function DeploymentOpsView({ overview, locale }: DeploymentOpsViewProps) 
 
   return (
     <div class="ops-stack">
+      <AttachmentOpsCard client={client} role={role} locale={locale} />
+
       <div class="callout callout-info" role="note">
         <span>{t(locale, "ops.placeholderNote")}</span>
       </div>

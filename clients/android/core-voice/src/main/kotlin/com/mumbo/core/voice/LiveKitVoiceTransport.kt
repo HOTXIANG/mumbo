@@ -56,7 +56,11 @@ class LiveKitVoiceTransport(
     private var mediaQoSSink: ((MediaQoSSnapshot?) -> Unit)? = null,
     private var channelSwitchHandler: ((ChannelSwitchCommand) -> ChannelSwitchAck)? = null,
     private val channelSwitchValidator: ChannelSwitchValidator = ChannelSwitchValidator(),
+    private val voiceProcessingPipeline: HybridVoiceProcessingPipeline? = null,
 ) : VoiceTransport {
+
+    @Volatile
+    private var overrideAudioProcessorOptions: AudioProcessorOptions? = null
 
     private val appContext: Context = context.applicationContext
     private var scope: CoroutineScope = newScope()
@@ -106,10 +110,11 @@ class LiveKitVoiceTransport(
         val roomOptions = RoomOptions(
             e2eeOptions = e2eeOptions,
         )
+        val effectiveAudioProcessorOptions = overrideAudioProcessorOptions ?: audioProcessorOptions
         val overrides = LiveKitOverrides(
             audioOptions = AudioOptions(
                 audioHandler = switchHandler,
-                audioProcessorOptions = audioProcessorOptions,
+                audioProcessorOptions = effectiveAudioProcessorOptions,
             ),
         )
 
@@ -273,6 +278,18 @@ class LiveKitVoiceTransport(
     override fun setChannelSwitchHandler(handler: ((ChannelSwitchCommand) -> ChannelSwitchAck)?) {
         channelSwitchHandler = handler
     }
+
+    /**
+     * Updates the optional LiveKit [AudioProcessorOptions] applied on subsequent [connect] calls
+     * without breaking existing constructor callers.
+     */
+    fun setAudioProcessorOptions(options: AudioProcessorOptions?) {
+        overrideAudioProcessorOptions = options
+    }
+
+    /** Returns the optional injected [HybridVoiceProcessingPipeline] for redacted diagnostics. */
+    fun voicePipelineTelemetry(): RedactedVoiceTelemetry? =
+        voiceProcessingPipeline?.redactedTelemetry()
 
     override fun release() {
         teardownRoom()

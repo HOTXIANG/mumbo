@@ -214,15 +214,35 @@ public struct UserAudioQualityPreferences: Codable, Equatable, Hashable, Sendabl
     public var targetBitrateBps: Int
     public var hiResAudioEnabled: Bool
     public var voiceProcessingEnabled: Bool
+    public var voiceEnhancementTier: VoiceEnhancementTier
+
+    enum CodingKeys: String, CodingKey {
+        case targetBitrateBps
+        case hiResAudioEnabled
+        case voiceProcessingEnabled
+        case voiceEnhancementTier
+    }
 
     public init(
         targetBitrateBps: Int = AudioProfilePreset.defaultVoiceBitrateBps,
         hiResAudioEnabled: Bool = false,
-        voiceProcessingEnabled: Bool = true
+        voiceProcessingEnabled: Bool = true,
+        voiceEnhancementTier: VoiceEnhancementTier = .standard
     ) {
         self.targetBitrateBps = AudioProfilePreset.clampBitrateBps(targetBitrateBps)
         self.hiResAudioEnabled = hiResAudioEnabled
         self.voiceProcessingEnabled = voiceProcessingEnabled
+        self.voiceEnhancementTier = voiceEnhancementTier
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            targetBitrateBps: try container.decode(Int.self, forKey: .targetBitrateBps),
+            hiResAudioEnabled: try container.decode(Bool.self, forKey: .hiResAudioEnabled),
+            voiceProcessingEnabled: try container.decode(Bool.self, forKey: .voiceProcessingEnabled),
+            voiceEnhancementTier: try container.decodeIfPresent(VoiceEnhancementTier.self, forKey: .voiceEnhancementTier) ?? .standard
+        )
     }
 }
 
@@ -242,6 +262,7 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
     public var dtx: Bool
     public var red: Bool
     public var inBandFEC: Bool
+    public var voiceEnhancementTier: VoiceEnhancementTier
 
     enum CodingKeys: String, CodingKey {
         case profile
@@ -255,6 +276,7 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
         case dtx
         case red
         case inBandFEC
+        case voiceEnhancementTier
     }
 
     /// Mirrors LiveKit's `TF_NO_DTX` track feature flag.
@@ -289,7 +311,8 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
         stereo: Bool = false,
         dtx: Bool = true,
         red: Bool = true,
-        inBandFEC: Bool = true
+        inBandFEC: Bool = true,
+        voiceEnhancementTier: VoiceEnhancementTier? = nil
     ) {
         self.profile = profile
         self.noiseCancellationMode = noiseCancellationMode
@@ -302,12 +325,14 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
         self.dtx = dtx
         self.red = red
         self.inBandFEC = inBandFEC
+        self.voiceEnhancementTier = voiceEnhancementTier ?? (profile == .musicHiFi ? .off : .standard)
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedProfile = try container.decode(ChannelAudioProfile.self, forKey: .profile)
         self.init(
-            profile: try container.decode(ChannelAudioProfile.self, forKey: .profile),
+            profile: decodedProfile,
             noiseCancellationMode: try container.decode(NoiseCancellationMode.self, forKey: .noiseCancellationMode),
             echoCancellation: try container.decode(Bool.self, forKey: .echoCancellation),
             noiseSuppression: try container.decode(Bool.self, forKey: .noiseSuppression),
@@ -317,7 +342,8 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
             stereo: try container.decode(Bool.self, forKey: .stereo),
             dtx: try container.decode(Bool.self, forKey: .dtx),
             red: try container.decode(Bool.self, forKey: .red),
-            inBandFEC: try container.decodeIfPresent(Bool.self, forKey: .inBandFEC) ?? true
+            inBandFEC: try container.decodeIfPresent(Bool.self, forKey: .inBandFEC) ?? true,
+            voiceEnhancementTier: try container.decodeIfPresent(VoiceEnhancementTier.self, forKey: .voiceEnhancementTier)
         )
     }
 
@@ -389,7 +415,8 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
             stereo: stereo,
             dtx: dtx,
             red: red,
-            inBandFEC: inBandFEC
+            inBandFEC: inBandFEC,
+            voiceEnhancementTier: voiceEnhancementTier
         )
     }
 
@@ -413,12 +440,30 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
             next.noiseSuppression = false
             next.autoGainControl = false
             next.noiseCancellationMode = .none
+            next.voiceEnhancementTier = .off
+        } else if profile == .musicHiFi {
+            next.voiceEnhancementTier = .off
         } else if !preferences.voiceProcessingEnabled {
             next.echoCancellation = false
             next.noiseSuppression = false
             next.autoGainControl = false
+            next.voiceEnhancementTier = .off
             if next.noiseCancellationMode == .webrtcNS {
                 next.noiseCancellationMode = .none
+            }
+        } else {
+            next.voiceEnhancementTier = preferences.voiceEnhancementTier
+            switch preferences.voiceEnhancementTier {
+            case .off:
+                next.echoCancellation = false
+                next.noiseSuppression = false
+                next.noiseCancellationMode = .none
+            case .standard:
+                break
+            case .studioAI, .voiceLockBVC, .voiceIsolationProTSE:
+                next.echoCancellation = true
+                next.noiseSuppression = false
+                next.noiseCancellationMode = .pluginOptional
             }
         }
         return next

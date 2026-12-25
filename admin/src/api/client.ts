@@ -10,6 +10,7 @@ import type {
   AdminAgentDispatchListResponse,
   AdminAllowlistEntryResponse,
   AdminAllowlistState,
+  AdminAttachmentStatsResponse,
   AdminBan,
   AdminBanListResponse,
   AdminConfigResponse,
@@ -21,6 +22,7 @@ import type {
   AdminCreateTokenRequest,
   AdminDeafenRequest,
   AdminDeleteAgentDispatchResponse,
+  AdminDeleteAttachmentResponse,
   AdminEgressActionResponse,
   AdminEgressListResponse,
   AdminIngressListResponse,
@@ -201,6 +203,8 @@ export interface OpsAPIClient {
     userId: string,
     req?: AdminResetUserBioRequest,
   ): Promise<AdminResetUserBioResponse>;
+  getAttachmentStats(): Promise<AdminAttachmentStatsResponse>;
+  deleteAttachment(id: string, reason?: string): Promise<AdminDeleteAttachmentResponse>;
   listInvites(includeRevoked?: boolean): Promise<AdminInviteListResponse>;
   createInvite(req: AdminCreateInviteRequest): Promise<AdminCreateInviteResponse>;
   updateInvite(
@@ -742,6 +746,20 @@ export class HttpOpsAPIClient implements OpsAPIClient {
     return this.#request<AdminResetUserBioResponse>("DELETE", `/api/v1/admin/users/${id}/bio`, {
       body,
     });
+  }
+
+  getAttachmentStats(): Promise<AdminAttachmentStatsResponse> {
+    return this.#request<AdminAttachmentStatsResponse>("GET", "/api/v1/admin/attachments/stats");
+  }
+
+  deleteAttachment(id: string, reason?: string): Promise<AdminDeleteAttachmentResponse> {
+    const encodedId = encodeSegment(id, "attachmentId");
+    const body = reason?.trim() ? { reason: reason.trim() } : undefined;
+    return this.#request<AdminDeleteAttachmentResponse>(
+      "DELETE",
+      `/api/v1/admin/attachments/${encodedId}`,
+      { body },
+    );
   }
 
   listInvites(includeRevoked = true): Promise<AdminInviteListResponse> {

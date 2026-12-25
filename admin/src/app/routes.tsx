@@ -166,7 +166,7 @@ export function RouteContent({
   }
 
   if (route === "ops") {
-    return <DeploymentOpsView overview={overview} locale={locale} />;
+    return <DeploymentOpsView client={client} role={role} overview={overview} locale={locale} />;
   }
 
   const section = meta ? t(locale, meta.labelKey) : route;
