@@ -17,9 +17,17 @@
         <SolidColorBrush x:Key="PaneUnreadPillBgBrush" Color="#D90A84FF" />
         <SolidColorBrush x:Key="PaneUnreadPillBorderBrush" Color="#4D64D2FF" />
         <SolidColorBrush x:Key="PaneEmptyBadgeBgBrush" Color="#1FFFFFFF" />
+        <SolidColorBrush x:Key="PaneDropOverlayBgBrush" Color="#D90A84FF" />
+        <SolidColorBrush x:Key="PaneAttachIconBrush" Color="#FFA1A1AA" />
     </UserControl.Resources>
 
-    <Grid Background="{StaticResource PaneCanvasBgBrush}" RowSpacing="0">
+    <Grid x:Name="PaneRootGrid"
+          Background="{StaticResource PaneCanvasBgBrush}"
+          RowSpacing="0"
+          AllowDrop="True"
+          DragOver="PaneRootGrid_DragOver"
+          DragLeave="PaneRootGrid_DragLeave"
+          Drop="PaneRootGrid_Drop">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
@@ -158,65 +166,128 @@
                 Background="{StaticResource PaneHeaderBgBrush}"
                 BorderBrush="{StaticResource PaneSubtleBorderBrush}"
                 BorderThickness="0,1,0,0">
-            <Border CornerRadius="20"
-                    Padding="12,4,5,4"
-                    Background="{StaticResource PaneComposerShellBgBrush}"
-                    BorderBrush="{StaticResource PaneSubtleBorderBrush}"
-                    BorderThickness="1">
-                <Grid ColumnSpacing="8">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
+            <StackPanel Spacing="8">
+                <!-- Pending Attachment Thumbnail Strip (56 x 56, CornerRadius 8) -->
+                <ScrollViewer x:Name="PendingAttachmentsStrip"
+                              HorizontalScrollBarVisibility="Auto"
+                              HorizontalScrollMode="Auto"
+                              VerticalScrollBarVisibility="Disabled"
+                              VerticalScrollMode="Disabled"
+                              Visibility="Collapsed">
+                    <StackPanel x:Name="PendingAttachmentsPanel"
+                                Orientation="Horizontal"
+                                Spacing="8"
+                                Padding="2,2,2,4" />
+                </ScrollViewer>
 
-                    <TextBox x:Name="ComposerTextBox"
-                             Grid.Column="0"
-                             AcceptsReturn="True"
-                             TextWrapping="Wrap"
-                             MaxHeight="120"
-                             MinHeight="34"
-                             FontSize="13"
-                             BorderThickness="0"
-                             Background="Transparent"
-                             Foreground="{StaticResource PanePrimaryTextBrush}"
-                             PlaceholderForeground="{StaticResource PaneTertiaryTextBrush}"
-                             PlaceholderText="Join a channel to send messages..."
-                             IsEnabled="False"
-                             VerticalAlignment="Center"
-                             TextChanged="ComposerTextBox_TextChanged"
-                             PreviewKeyDown="ComposerTextBox_PreviewKeyDown">
-                        <TextBox.Resources>
-                            <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
-                            <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent" />
-                            <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="Transparent" />
-                            <SolidColorBrush x:Key="TextControlBackgroundDisabled" Color="Transparent" />
-                            <SolidColorBrush x:Key="TextControlBorderBrush" Color="Transparent" />
-                            <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="Transparent" />
-                            <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="Transparent" />
-                            <SolidColorBrush x:Key="TextControlBorderBrushDisabled" Color="Transparent" />
-                        </TextBox.Resources>
-                    </TextBox>
+                <Border CornerRadius="20"
+                        Padding="6,4,5,4"
+                        Background="{StaticResource PaneComposerShellBgBrush}"
+                        BorderBrush="{StaticResource PaneSubtleBorderBrush}"
+                        BorderThickness="1">
+                    <Grid ColumnSpacing="6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
 
-                    <Button x:Name="SendButton"
-                            Grid.Column="1"
-                            Width="34"
-                            Height="34"
-                            Padding="0"
-                            CornerRadius="17"
-                            VerticalAlignment="Bottom"
-                            Background="{StaticResource PaneAccentBlueBrush}"
-                            BorderThickness="0"
-                            IsEnabled="False"
-                            ToolTipService.ToolTip="Send message (Enter)"
-                            Click="SendButton_Click">
-                        <FontIcon Glyph="&#xE724;"
-                                  FontSize="13"
-                                  Foreground="White"
-                                  HorizontalAlignment="Center"
-                                  VerticalAlignment="Center" />
-                    </Button>
-                </Grid>
-            </Border>
+                        <Button x:Name="AttachImageButton"
+                                Grid.Column="0"
+                                Width="34"
+                                Height="34"
+                                Padding="0"
+                                CornerRadius="17"
+                                VerticalAlignment="Bottom"
+                                Background="Transparent"
+                                BorderThickness="0"
+                                IsEnabled="False"
+                                AutomationProperties.Name="Attach image"
+                                ToolTipService.ToolTip="Attach image (Ctrl+V to paste)"
+                                Click="AttachImageButton_Click">
+                            <FontIcon Glyph="&#xEB9F;"
+                                      FontSize="15"
+                                      Foreground="{StaticResource PaneAttachIconBrush}"
+                                      HorizontalAlignment="Center"
+                                      VerticalAlignment="Center" />
+                        </Button>
+
+                        <TextBox x:Name="ComposerTextBox"
+                                 Grid.Column="1"
+                                 AcceptsReturn="True"
+                                 TextWrapping="Wrap"
+                                 MaxHeight="120"
+                                 MinHeight="34"
+                                 FontSize="13"
+                                 BorderThickness="0"
+                                 Background="Transparent"
+                                 Foreground="{StaticResource PanePrimaryTextBrush}"
+                                 PlaceholderForeground="{StaticResource PaneTertiaryTextBrush}"
+                                 PlaceholderText="Join a channel to send messages..."
+                                 IsEnabled="False"
+                                 VerticalAlignment="Center"
+                                 TextChanged="ComposerTextBox_TextChanged"
+                                 PreviewKeyDown="ComposerTextBox_PreviewKeyDown">
+                            <TextBox.Resources>
+                                <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBackgroundDisabled" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBorderBrush" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBorderBrushDisabled" Color="Transparent" />
+                            </TextBox.Resources>
+                        </TextBox>
+
+                        <Button x:Name="SendButton"
+                                Grid.Column="2"
+                                Width="34"
+                                Height="34"
+                                Padding="0"
+                                CornerRadius="17"
+                                VerticalAlignment="Bottom"
+                                Background="{StaticResource PaneAccentBlueBrush}"
+                                BorderThickness="0"
+                                IsEnabled="False"
+                                ToolTipService.ToolTip="Send message (Enter)"
+                                Click="SendButton_Click">
+                            <FontIcon Glyph="&#xE724;"
+                                      FontSize="13"
+                                      Foreground="White"
+                                      HorizontalAlignment="Center"
+                                      VerticalAlignment="Center" />
+                        </Button>
+                    </Grid>
+                </Border>
+            </StackPanel>
+        </Border>
+
+        <!-- Drag-and-Drop Visual Overlay -->
+        <Border x:Name="DropOverlay"
+                Grid.Row="0"
+                Grid.RowSpan="3"
+                Margin="12"
+                CornerRadius="16"
+                Background="{StaticResource PaneDropOverlayBgBrush}"
+                BorderBrush="White"
+                BorderThickness="1"
+                IsHitTestVisible="False"
+                Visibility="Collapsed"
+                Opacity="0.92">
+            <StackPanel Spacing="8"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center">
+                <FontIcon Glyph="&#xEB9F;"
+                          FontSize="28"
+                          Foreground="White"
+                          HorizontalAlignment="Center" />
+                <TextBlock Text="Drop images to attach"
+                           FontSize="14"
+                           FontWeight="SemiBold"
+                           Foreground="White"
+                           HorizontalAlignment="Center" />
+            </StackPanel>
         </Border>
     </Grid>
 </UserControl>

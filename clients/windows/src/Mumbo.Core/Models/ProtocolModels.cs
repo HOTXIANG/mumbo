@@ -184,7 +184,161 @@ public sealed record ChatMessage(
     string SenderDisplayName,
     string Body,
     DateTimeOffset SentAt,
-    bool IsSystem = false);
+    bool IsSystem = false,
+    IReadOnlyList<string>? AttachmentIds = null);
+
+/// <summary>Image attachment download variant matching <c>protocol/openapi.yaml</c>.</summary>
+public enum AttachmentVariant
+{
+    Original = 0,
+    Thumb = 1,
+}
+
+/// <summary>Upload limits, MIME allowlist, and ID validation helpers matching <c>protocol/openapi.yaml</c>.</summary>
+public static class AttachmentUploadLimits
+{
+    public const int MaxUploadBytes = 10 * 1024 * 1024; // 10 MiB
+    public const int MaxImageDimension = 2048;
+    public const double DefaultJpegQuality = 0.82;
+    public const int MaxAttachmentsPerMessage = 10;
+    public const int MaxMessageBodyBytes = 4096;
+
+    public static IReadOnlySet<string> AllowedMimeTypes { get; } =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "image/jpeg",
+            "image/png",
+            "image/gif",
+            "image/webp",
+        };
+
+    public static string ToWireName(this AttachmentVariant variant) => variant switch
+    {
+        AttachmentVariant.Thumb => "thumb",
+        _ => "original",
+    };
+
+    /// <summary>Extracts the bare media type (lowercase, trimmed, stripping any parameters).</summary>
+    public static string NormalizeMimeType(string? mimeType)
+    {
+        if (string.IsNullOrWhiteSpace(mimeType))
+        {
+            return string.Empty;
+        }
+
+        int semi = mimeType.IndexOf(';');
+        string bare = semi >= 0 ? mimeType[..semi] : mimeType;
+        return bare.Trim().ToLowerInvariant();
+    }
+
+    public static bool IsAllowedMimeType(string? mimeType)
+    {
+        string normalized = NormalizeMimeType(mimeType);
+        return normalized.Length > 0 && AllowedMimeTypes.Contains(normalized);
+    }
+
+    /// <summary>Strictly validates an attachment ID matches <c>^att_[0-9a-f]{32}$</c> (no trailing newline).</summary>
+    public static bool IsValidAttachmentId(string? id)
+    {
+        if (id is null || id.Length != 36 || !id.StartsWith("att_", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        for (int i = 4; i < 36; i++)
+        {
+            char c = id[i];
+            bool isLowerHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            if (!isLowerHex)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>Formats byte sizes consistently with the Apple gallery footer.</summary>
+    public static string FormatFileSize(long sizeBytes)
+    {
+        long safe = Math.Max(0, sizeBytes);
+        if (safe < 1024)
+        {
+            return $"{safe} B";
+        }
+
+        if (safe < 1024 * 1024)
+        {
+            return $"{safe / 1024.0:F1} KB";
+        }
+
+        return $"{safe / (1024.0 * 1024.0):F1} MB";
+    }
+}
+
+/// <summary>Response payload from POST /api/v1/attachments.</summary>
+public sealed record AttachmentResponse(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("mime_type")] string MimeType,
+    [property: JsonPropertyName("width")] int Width,
+    [property: JsonPropertyName("height")] int Height,
+    [property: JsonPropertyName("size_bytes")] long SizeBytes,
+    [property: JsonPropertyName("url")] string Url,
+    [property: JsonPropertyName("thumb_url")] string ThumbUrl,
+    [property: JsonPropertyName("created_at")] string CreatedAt,
+    [property: JsonPropertyName("expires_at")] string? ExpiresAt = null);
+
+/// <summary>Result returned from GET /api/v1/attachments/{id}.</summary>
+public sealed record AttachmentDownloadResult(
+    bool IsNotModified,
+    byte[]? Data = null,
+    string? MimeType = null,
+    string? ETag = null)
+{
+    public static AttachmentDownloadResult NotModified(string? eTag = null) =>
+        new(IsNotModified: true, Data: null, MimeType: null, ETag: eTag);
+
+    public static AttachmentDownloadResult FromData(byte[] data, string mimeType, string? eTag = null) =>
+        new(IsNotModified: false, Data: data, MimeType: mimeType, ETag: eTag);
+}
+
+/// <summary>Request payload for POST /api/v1/channels/{id}/messages.</summary>
+public sealed record CreateMessageRequest(
+    [property: JsonPropertyName("client_msg_id")] string ClientMsgId,
+    [property: JsonPropertyName("body")] string Body = "",
+    [property: JsonPropertyName("format")] string Format = "plain",
+    [property: JsonPropertyName("sender_identity"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SenderIdentity = null,
+    [property: JsonPropertyName("sender_display_name"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SenderDisplayName = null,
+    [property: JsonPropertyName("reply_to_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ReplyToId = null,
+    [property: JsonPropertyName("attachment_ids"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? AttachmentIds = null);
+
+/// <summary>Persisted message DTO matching <c>protocol/openapi.yaml</c>.</summary>
+public sealed record MessageDto(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("seq")] long Seq,
+    [property: JsonPropertyName("client_msg_id")] string ClientMsgId,
+    [property: JsonPropertyName("scope")] string Scope,
+    [property: JsonPropertyName("sender_identity")] string SenderIdentity,
+    [property: JsonPropertyName("body")] string Body,
+    [property: JsonPropertyName("format")] string Format,
+    [property: JsonPropertyName("created_at")] string CreatedAt,
+    [property: JsonPropertyName("channel_id")] string? ChannelId = null,
+    [property: JsonPropertyName("sender_display_name")] string? SenderDisplayName = null,
+    [property: JsonPropertyName("recipient_identity")] string? RecipientIdentity = null,
+    [property: JsonPropertyName("reply_to_id")] string? ReplyToId = null,
+    [property: JsonPropertyName("tree_root_id")] string? TreeRootId = null,
+    [property: JsonPropertyName("attachment_ids")] IReadOnlyList<string>? AttachmentIds = null);
+
+/// <summary>Response payload from POST /api/v1/channels/{id}/messages.</summary>
+public sealed record MessageMutationResponse(
+    [property: JsonPropertyName("message")] MessageDto Message,
+    [property: JsonPropertyName("deduplicated")] bool Deduplicated);
+
+/// <summary>Response payload from GET /api/v1/channels/{id}/messages.</summary>
+public sealed record MessageListResponse(
+    [property: JsonPropertyName("messages")] IReadOnlyList<MessageDto> Messages,
+    [property: JsonPropertyName("has_more")] bool HasMore,
+    [property: JsonPropertyName("next_cursor")] string? NextCursor = null);
 
 /// <summary>RTT latency quality buckets matching NeoMumble design tokens.</summary>
 public enum LatencyTier

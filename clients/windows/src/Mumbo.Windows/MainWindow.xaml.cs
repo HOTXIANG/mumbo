@@ -212,7 +212,13 @@ public sealed partial class MainWindow : Window
         ChannelTreePane.ParticipantAudioSettingsRequested += ChannelTreePane_ParticipantAudioSettingsRequested;
         ChannelTreePane.ParticipantMuteToggleRequested += ChannelTreePane_ParticipantMuteToggleRequested;
 
-        MessagesPane.MessageSubmitted += MessagesPane_MessageSubmitted;
+        MessagesPane.WindowHandleProvider = () => WindowNative.GetWindowHandle(this);
+        MessagesPane.UploadAttachmentAsync = (bytes, mime, fileName, ct) =>
+            _session.UploadPendingAttachmentAsync(bytes, mime, fileName, _session.SelectedChannelId, ct);
+        MessagesPane.LoadAttachmentBytesAsync = (id, variant, ct) =>
+            _session.LoadAttachmentBytesAsync(id, variant, ct);
+        MessagesPane.MessageWithAttachmentsSubmitted += MessagesPane_MessageWithAttachmentsSubmitted;
+        MessagesPane.AttachmentGalleryRequested += MessagesPane_AttachmentGalleryRequested;
 
         ToastBanner.Dismissed += ToastBanner_Dismissed;
         FloatingPtt.PttPressed += FloatingPtt_PttPressed;
@@ -241,7 +247,12 @@ public sealed partial class MainWindow : Window
         ChannelTreePane.ParticipantAudioSettingsRequested -= ChannelTreePane_ParticipantAudioSettingsRequested;
         ChannelTreePane.ParticipantMuteToggleRequested -= ChannelTreePane_ParticipantMuteToggleRequested;
 
-        MessagesPane.MessageSubmitted -= MessagesPane_MessageSubmitted;
+        MessagesPane.MessageWithAttachmentsSubmitted -= MessagesPane_MessageWithAttachmentsSubmitted;
+        MessagesPane.AttachmentGalleryRequested -= MessagesPane_AttachmentGalleryRequested;
+        MessagesPane.WindowHandleProvider = null;
+        MessagesPane.UploadAttachmentAsync = null;
+        MessagesPane.LoadAttachmentBytesAsync = null;
+        MessagesPane.CancelPendingLoads();
 
         ToastBanner.Dismissed -= ToastBanner_Dismissed;
         FloatingPtt.PttPressed -= FloatingPtt_PttPressed;
@@ -723,6 +734,7 @@ public sealed partial class MainWindow : Window
                 _lastMessagesChannelId = null;
                 _lastMessagesCount = 0;
                 _lastMessageId = null;
+                MessagesPane.ClearPendingAttachments();
                 MessagesPane.SetMessages(Array.Empty<ChatMessage>(), _session.ActiveBookmark?.Identity);
             }
 
@@ -742,10 +754,16 @@ public sealed partial class MainWindow : Window
 
         IReadOnlyList<ChatMessage> messages = _session.GetChatMessages(selected.Id);
         string? latestId = messages.Count > 0 ? messages[^1].Id : null;
-        if (!string.Equals(_lastMessagesChannelId, selected.Id, StringComparison.Ordinal)
+        bool channelChanged = !string.Equals(_lastMessagesChannelId, selected.Id, StringComparison.Ordinal);
+        if (channelChanged
             || _lastMessagesCount != messages.Count
             || !string.Equals(_lastMessageId, latestId, StringComparison.Ordinal))
         {
+            if (channelChanged)
+            {
+                MessagesPane.ClearPendingAttachments();
+            }
+
             _lastMessagesChannelId = selected.Id;
             _lastMessagesCount = messages.Count;
             _lastMessageId = latestId;
@@ -1467,7 +1485,7 @@ public sealed partial class MainWindow : Window
         _session.SetParticipantLocalMuted(participant.Identity, !participant.IsLocalMuted);
     }
 
-    private void MessagesPane_MessageSubmitted(object? sender, string messageText)
+    private async void MessagesPane_MessageWithAttachmentsSubmitted(object? sender, MessageSubmitRequest request)
     {
         string? channelId = _session.SelectedChannelId;
         if (string.IsNullOrWhiteSpace(channelId))
@@ -1475,10 +1493,26 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (_session.SendChatMessage(channelId, messageText))
+        if (await _session.SendChatMessageAsync(channelId, request.Body, request.AttachmentIds))
         {
             MessagesPane.ClearComposer();
+            MessagesPane.ClearPendingAttachments();
         }
+    }
+
+    private async void MessagesPane_AttachmentGalleryRequested(object? sender, AttachmentGalleryRequest request)
+    {
+        if (request.AttachmentIds.Count == 0)
+        {
+            return;
+        }
+
+        var dialog = new ImageGalleryDialog(
+            attachmentIds: request.AttachmentIds,
+            initialIndex: request.InitialIndex,
+            metadataProvider: _session.GetAttachmentMetadata,
+            loadDataAsync: (id, variant, ct) => _session.LoadAttachmentBytesAsync(id, variant, ct));
+        await ShowDialogSafeAsync(dialog);
     }
 
     // -------------------------------------------------------------------------
