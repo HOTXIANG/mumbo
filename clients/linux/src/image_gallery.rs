@@ -11,6 +11,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -25,6 +26,12 @@ use crate::attachments::{
     AttachmentResponse, AttachmentVariant, CompressedImage, DEFAULT_JPEG_QUALITY,
     MAX_IMAGE_DIMENSION, MAX_UPLOAD_BYTES, MIN_JPEG_QUALITY,
 };
+use crate::chat_presentation::{
+    decide_quick_look_key_action, gallery_transition_frame, QuickLookKeyAction,
+    GALLERY_TRANSITION_DURATION_MS, REDUCED_MOTION_FADE_DURATION_MS,
+};
+
+static GALLERY_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MIN_GALLERY_WIDTH: i32 = 680;
 const MIN_GALLERY_HEIGHT: i32 = 500;
@@ -243,6 +250,9 @@ pub struct GalleryOptions {
     pub cache: Arc<AttachmentCache>,
     pub api_client: Option<MumboApiClient>,
     pub bearer_token: Option<String>,
+    pub origin_rect: Option<(i32, i32, i32, i32)>,
+    pub reduced_motion: bool,
+    pub return_focus_widget: Option<glib::WeakRef<gtk::Widget>>,
 }
 
 struct GalleryState {
@@ -258,10 +268,20 @@ struct GalleryState {
     failed_ids: RefCell<HashSet<String>>,
     loading_ids: RefCell<HashSet<String>>,
     closed: Cell<bool>,
+    closing: Cell<bool>,
+    transition_gen: Cell<u64>,
+    transition_tick_id: RefCell<Option<gtk::TickCallbackId>>,
+    origin_rect: Option<(i32, i32, i32, i32)>,
+    reduced_motion: bool,
+    return_focus_widget: Option<glib::WeakRef<gtk::Widget>>,
+    anim_class: String,
+    anim_provider: RefCell<Option<gtk::CssProvider>>,
     cache: Arc<AttachmentCache>,
     api_client: Option<MumboApiClient>,
     bearer_token: Option<String>,
     window: gtk::Window,
+    root: gtk::Box,
+    stage_overlay: gtk::Overlay,
     counter_label: gtk::Label,
     meta_label: gtk::Label,
     picture: gtk::Picture,
@@ -397,7 +417,7 @@ where
     let bottom_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     bottom_spacer.set_hexpand(true);
 
-    let hint_label = gtk::Label::new(Some("Double-click to zoom · Esc to close"));
+    let hint_label = gtk::Label::new(Some("Double-click to zoom · Space / Esc to close"));
     hint_label.add_css_class("mumbo-gallery-hint");
     hint_label.set_halign(gtk::Align::End);
 
@@ -410,11 +430,30 @@ where
     bottom_bar.append(&bottom_spacer);
     bottom_bar.append(&hint_label);
 
+    let anim_seq = GALLERY_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let anim_class = format!("mumbo-gallery-stage-{anim_seq}");
+    stage_overlay.add_css_class(&anim_class);
+
+    let anim_provider = if opts.reduced_motion {
+        None
+    } else {
+        let provider = gtk::CssProvider::new();
+        if let Some(display) = gdk::Display::default() {
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+        Some(provider)
+    };
+
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.add_css_class("mumbo-gallery-backdrop");
     root.append(&top_bar);
     root.append(&stage_overlay);
     root.append(&bottom_bar);
+    root.set_opacity(0.0);
     window.set_child(Some(&root));
 
     let expected_cache_gen = opts.cache.generation();
@@ -431,10 +470,20 @@ where
         failed_ids: RefCell::new(HashSet::new()),
         loading_ids: RefCell::new(HashSet::new()),
         closed: Cell::new(false),
+        closing: Cell::new(false),
+        transition_gen: Cell::new(0),
+        transition_tick_id: RefCell::new(None),
+        origin_rect: opts.origin_rect,
+        reduced_motion: opts.reduced_motion,
+        return_focus_widget: opts.return_focus_widget,
+        anim_class,
+        anim_provider: RefCell::new(anim_provider),
         cache: opts.cache,
         api_client: opts.api_client,
         bearer_token: opts.bearer_token,
         window: window.clone(),
+        root: root.clone(),
+        stage_overlay: stage_overlay.clone(),
         counter_label,
         meta_label,
         picture: picture.clone(),
@@ -447,18 +496,16 @@ where
 
     // Close button & cleanup handler.
     let cleanup = Rc::new(on_cleanup);
-    let win_close = window.clone();
+    let st_btn_close = Rc::clone(&state);
     close_button.connect_clicked(move |_| {
-        win_close.close();
+        begin_close_gallery(&st_btn_close);
     });
 
     let st_close = Rc::clone(&state);
     let cleanup_close = Rc::clone(&cleanup);
     window.connect_close_request(move |_| {
         if !st_close.closed.replace(true) {
-            st_close.textures.borrow_mut().clear();
-            st_close.loading_ids.borrow_mut().clear();
-            st_close.failed_ids.borrow_mut().clear();
+            cleanup_gallery_resources(&st_close);
             cleanup_close();
         }
         glib::Propagation::Proceed
@@ -532,29 +579,155 @@ where
     });
     scroller.add_controller(scroll_ctrl);
 
-    // Keyboard shortcuts: Left / Right / Esc.
+    // Keyboard shortcuts: Left / Right / Space / Esc.
     let key_ctrl = gtk::EventControllerKey::new();
+    key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
     let st_key = Rc::clone(&state);
-    key_ctrl.connect_key_pressed(move |_, key, _, _| match key {
-        gdk::Key::Left => {
-            step_gallery(&st_key, -1);
-            glib::Propagation::Stop
+    key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+        let Some(name) = key.name() else {
+            return glib::Propagation::Proceed;
+        };
+        let has_mods = mods.contains(gdk::ModifierType::CONTROL_MASK)
+            || mods.contains(gdk::ModifierType::ALT_MASK)
+            || mods.contains(gdk::ModifierType::SUPER_MASK);
+        match decide_quick_look_key_action(name.as_str(), false, true, false, has_mods) {
+            QuickLookKeyAction::Prev => {
+                step_gallery(&st_key, -1);
+                glib::Propagation::Stop
+            }
+            QuickLookKeyAction::Next => {
+                step_gallery(&st_key, 1);
+                glib::Propagation::Stop
+            }
+            QuickLookKeyAction::Close => {
+                if name.as_str() == "space" {
+                    if let Some(focused) = gtk::prelude::GtkWindowExt::focus(&st_key.window) {
+                        if focused.is::<gtk::Button>() {
+                            return glib::Propagation::Proceed;
+                        }
+                    }
+                }
+                begin_close_gallery(&st_key);
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
         }
-        gdk::Key::Right => {
-            step_gallery(&st_key, 1);
-            glib::Propagation::Stop
-        }
-        gdk::Key::Escape => {
-            st_key.window.close();
-            glib::Propagation::Stop
-        }
-        _ => glib::Propagation::Proceed,
     });
     window.add_controller(key_ctrl);
 
     refresh_gallery_view(&state);
     ensure_current_loaded(&state);
     window.present();
+    run_gallery_transition(&state, false);
+}
+
+fn cleanup_gallery_resources(state: &GalleryState) {
+    state
+        .transition_gen
+        .set(state.transition_gen.get().wrapping_add(1));
+    let maybe_tick = state.transition_tick_id.borrow_mut().take();
+    if let Some(tick_id) = maybe_tick {
+        tick_id.remove();
+    }
+    state.textures.borrow_mut().clear();
+    state.loading_ids.borrow_mut().clear();
+    state.failed_ids.borrow_mut().clear();
+    let maybe_provider = state.anim_provider.borrow_mut().take();
+    if let (Some(provider), Some(display)) = (maybe_provider, gdk::Display::default()) {
+        gtk::style_context_remove_provider_for_display(&display, &provider);
+    }
+    if let Some(weak) = state.return_focus_widget.as_ref() {
+        if let Some(widget) = weak.upgrade() {
+            if widget.is_mapped() && widget.is_focusable() {
+                let _ = widget.grab_focus();
+            }
+        }
+    }
+}
+
+fn apply_gallery_stage_frame(state: &GalleryState, raw_progress: f64) {
+    let target_w = state.stage_overlay.width().max(DEFAULT_GALLERY_WIDTH);
+    let target_h = state
+        .stage_overlay
+        .height()
+        .max(DEFAULT_GALLERY_HEIGHT - 110);
+    let frame = gallery_transition_frame(
+        state.origin_rect,
+        target_w,
+        target_h,
+        raw_progress,
+        state.reduced_motion,
+    );
+    state.root.set_opacity(frame.opacity);
+    let provider_opt = state.anim_provider.borrow().clone();
+    if let Some(provider) = provider_opt {
+        if raw_progress >= 0.999 {
+            provider.load_from_string(&format!(".{} {{ transform: none; }}", state.anim_class));
+        } else {
+            provider.load_from_string(&format!(
+                ".{} {{ transform: translate({:.1}px, {:.1}px) scale({:.3}, {:.3}); }}",
+                state.anim_class, frame.offset_x, frame.offset_y, frame.scale_x, frame.scale_y
+            ));
+        }
+    }
+}
+
+fn run_gallery_transition(state: &Rc<GalleryState>, closing: bool) {
+    let gen = state.transition_gen.get().wrapping_add(1);
+    state.transition_gen.set(gen);
+    let prev_tick = state.transition_tick_id.borrow_mut().take();
+    if let Some(tick_id) = prev_tick {
+        tick_id.remove();
+    }
+
+    let duration_us = if state.reduced_motion {
+        REDUCED_MOTION_FADE_DURATION_MS * 1000.0
+    } else {
+        GALLERY_TRANSITION_DURATION_MS * 1000.0
+    };
+    let start_progress = if closing { 1.0 } else { 0.0 };
+    apply_gallery_stage_frame(state, start_progress);
+
+    let st_tick = Rc::clone(state);
+    let start_time: Rc<Cell<Option<i64>>> = Rc::new(Cell::new(None));
+    let root_for_tick = state.root.clone();
+    let tick_id = root_for_tick.add_tick_callback(move |_, clock| {
+        if st_tick.closed.get() || st_tick.transition_gen.get() != gen {
+            return glib::ControlFlow::Break;
+        }
+        let now = clock.frame_time();
+        let start = match start_time.get() {
+            Some(t) => t,
+            None => {
+                start_time.set(Some(now));
+                now
+            }
+        };
+        let t = ((now - start) as f64 / duration_us).clamp(0.0, 1.0);
+        let progress = if closing { 1.0 - t } else { t };
+        apply_gallery_stage_frame(&st_tick, progress);
+        if t >= 1.0 {
+            let _ = st_tick.transition_tick_id.borrow_mut().take();
+            if closing {
+                st_tick.window.close();
+            }
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
+    *state.transition_tick_id.borrow_mut() = Some(tick_id);
+}
+
+fn begin_close_gallery(state: &Rc<GalleryState>) {
+    if state.closed.get() || state.closing.replace(true) {
+        return;
+    }
+    if !state.window.is_mapped() {
+        state.window.close();
+        return;
+    }
+    run_gallery_transition(state, true);
 }
 
 fn current_id(state: &GalleryState) -> Option<String> {
@@ -637,12 +810,17 @@ fn refresh_gallery_view(state: &GalleryState) {
             meta.height,
             format_byte_size(meta.size_bytes)
         ));
-    } else if let Some(tex) = state.textures.borrow().get(&id) {
-        state
-            .meta_label
-            .set_text(&format!("{} × {}", tex.width(), tex.height()));
     } else {
-        state.meta_label.set_text("");
+        let dims = state
+            .textures
+            .borrow()
+            .get(&id)
+            .map(|tex| (tex.width(), tex.height()));
+        if let Some((w, h)) = dims {
+            state.meta_label.set_text(&format!("{w} × {h}"));
+        } else {
+            state.meta_label.set_text("");
+        }
     }
 
     if let Some(tex) = state.textures.borrow().get(&id).cloned() {

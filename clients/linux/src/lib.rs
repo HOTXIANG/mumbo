@@ -8,6 +8,7 @@
 
 pub mod api;
 pub mod attachments;
+pub mod chat_presentation;
 pub mod hotkey;
 pub mod mcp_bridge;
 pub mod state;
@@ -19,6 +20,8 @@ pub mod voice_ai_ffi;
 pub mod image_gallery;
 #[cfg(feature = "gui")]
 pub mod live_stage_view;
+#[cfg(feature = "gui")]
+pub mod photo_stack;
 #[cfg(feature = "gui")]
 pub mod views;
 #[cfg(feature = "gui")]
