@@ -1,6 +1,7 @@
 package com.mumbo.feature.channels
 
 import com.mumbo.core.mcp.MediaQoSSnapshot
+import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.Channel
 import com.mumbo.core.network.ChannelNode
 import com.mumbo.core.network.FlatChannelRow
@@ -96,6 +97,49 @@ data class UserAudioOverride(
     }
 }
 
+enum class PendingAttachmentStatus {
+    Compressing,
+    Uploading,
+    Ready,
+    Failed,
+}
+
+data class PendingAttachment(
+    val localId: String,
+    val displayName: String,
+    val status: PendingAttachmentStatus,
+    val attachmentId: String? = null,
+    val previewBytes: ByteArray? = null,
+    val errorMessage: String? = null,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is PendingAttachment) return false
+        return localId == other.localId &&
+            displayName == other.displayName &&
+            status == other.status &&
+            attachmentId == other.attachmentId &&
+            errorMessage == other.errorMessage &&
+            ((previewBytes == null && other.previewBytes == null) ||
+                (previewBytes != null && other.previewBytes != null && previewBytes.contentEquals(other.previewBytes)))
+    }
+
+    override fun hashCode(): Int {
+        var result = localId.hashCode()
+        result = 31 * result + displayName.hashCode()
+        result = 31 * result + status.hashCode()
+        result = 31 * result + (attachmentId?.hashCode() ?: 0)
+        result = 31 * result + (previewBytes?.contentHashCode() ?: 0)
+        result = 31 * result + (errorMessage?.hashCode() ?: 0)
+        return result
+    }
+
+    override fun toString(): String {
+        return "PendingAttachment(localId=$localId, displayName=$displayName, status=$status, " +
+            "attachmentId=$attachmentId, previewBytes=${previewBytes?.size ?: 0}, errorMessage=$errorMessage)"
+    }
+}
+
 /**
  * Local in-channel chat message model for the replicated NeoMumble Messages pane.
  */
@@ -108,6 +152,7 @@ data class ChannelChatMessage(
     val timestampLabel: String,
     val isLocal: Boolean = false,
     val isSystem: Boolean = false,
+    val attachmentIds: List<String> = emptyList(),
 )
 
 data class ChannelSessionUiState(
@@ -133,6 +178,8 @@ data class ChannelSessionUiState(
     val audioSettings: AudioSettingsState = AudioSettingsState(),
     val userAudioOverrides: Map<String, UserAudioOverride> = emptyMap(),
     val chatMessagesByChannel: Map<String, List<ChannelChatMessage>> = emptyMap(),
+    val pendingAttachments: List<PendingAttachment> = emptyList(),
+    val attachmentMetadataById: Map<String, AttachmentResponse> = emptyMap(),
     val activeTab: ChannelTab = ChannelTab.CHANNELS,
     val transmitMode: TransmitMode = TransmitMode.VAD,
     val isPttPressed: Boolean = false,

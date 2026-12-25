@@ -1,9 +1,11 @@
 package com.mumbo.feature.channels.ui
 
+import android.graphics.BitmapFactory
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,6 +27,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -35,7 +39,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -48,11 +54,13 @@ import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhoneInTalk
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Speaker
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -74,7 +82,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -85,12 +95,15 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
@@ -107,6 +120,9 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.mumbo.core.mcp.MediaConnectionQuality
 import com.mumbo.core.mcp.MediaQoSSnapshot
+import com.mumbo.core.network.AttachmentResponse
+import com.mumbo.core.network.AttachmentUploadLimits
+import com.mumbo.core.network.AttachmentVariant
 import com.mumbo.core.voice.AudioDeviceKind
 import com.mumbo.core.voice.VoiceAudioDevice
 import com.mumbo.core.voice.VoiceParticipant
@@ -115,9 +131,14 @@ import com.mumbo.feature.channels.ChannelChatMessage
 import com.mumbo.feature.channels.ChannelTab
 import com.mumbo.feature.channels.FeedbackMessage
 import com.mumbo.feature.channels.FeedbackType
+import com.mumbo.feature.channels.PendingAttachment
+import com.mumbo.feature.channels.PendingAttachmentStatus
 import com.mumbo.feature.channels.TransmitMode
 import com.mumbo.feature.channels.UserAudioOverride
 import com.mumbo.feature.channels.VadDetectionMode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -496,10 +517,16 @@ private fun BorderStrokeSafe(
     color: Color,
 ) = androidx.compose.foundation.BorderStroke(width = width, color = color)
 
+private data class GallerySelection(
+    val attachmentIds: List<String>,
+    val initialIndex: Int,
+)
+
 /**
- * Room chat pane replicated from `docs/ui-reference/neomumble/screenshots/iphone-messages-dark.png`.
- * Sticky sender header pill, grouped outgoing blue bubbles, centered system event pills,
- * and floating composer bar.
+ * Room chat pane replicated from `docs/ui-reference/neomumble/screenshots/iphone-messages-dark.png`
+ * and `docs/ui-reference/neomumble/README.md` §9 (`macos-messages-chat-{light,dark}.png`).
+ * Supports sticky sender header pills, grouped outgoing blue bubbles, centered system event pills,
+ * pending attachment strip (`56×56dp`), inline thumbnail cards (`220×150dp`), and full-screen gallery.
  */
 @Composable
 fun RoomChatPane(
@@ -507,11 +534,28 @@ fun RoomChatPane(
     messages: List<ChannelChatMessage>,
     onSendMessage: (String) -> Unit,
     bottomInsetForTabs: Boolean,
+    pendingAttachments: List<PendingAttachment> = emptyList(),
+    attachmentMetadataById: Map<String, AttachmentResponse> = emptyMap(),
+    onPickImages: () -> Unit = {},
+    onRemovePendingAttachment: (String) -> Unit = {},
+    onRetryPendingAttachment: (String) -> Unit = {},
+    loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
     var draft by remember { mutableStateOf("") }
+    var gallerySelection by remember { mutableStateOf<GallerySelection?>(null) }
     val listState = rememberLazyListState()
+
+    val hasInFlightAttachment = pendingAttachments.any {
+        it.status == PendingAttachmentStatus.Compressing ||
+            it.status == PendingAttachmentStatus.Uploading
+    }
+    val hasReadyAttachment = pendingAttachments.any {
+        it.status == PendingAttachmentStatus.Ready && !it.attachmentId.isNullOrBlank()
+    }
+    val canSend = !hasInFlightAttachment && (draft.isNotBlank() || hasReadyAttachment)
+    val canPickMore = pendingAttachments.size < AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE
 
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
@@ -520,9 +564,8 @@ fun RoomChatPane(
     }
 
     val send = {
-        val trimmed = draft.trim()
-        if (trimmed.isNotEmpty()) {
-            onSendMessage(trimmed)
+        if (canSend) {
+            onSendMessage(draft.trim())
             draft = ""
         }
     }
@@ -557,6 +600,31 @@ fun RoomChatPane(
                         message = msg,
                         showSenderHeader = showSenderHeader,
                         showTimestamp = showTimestamp,
+                        loadAttachmentBytes = loadAttachmentBytes,
+                        onOpenGallery = { ids, initialIndex ->
+                            if (loadAttachmentBytes != null && ids.isNotEmpty()) {
+                                gallerySelection = GallerySelection(ids, initialIndex)
+                            }
+                        },
+                    )
+                }
+            }
+        }
+
+        // Pending attachment thumbnail strip (`56.dp × 56.dp`, `RoundedCornerShape(8.dp)`)
+        if (pendingAttachments.isNotEmpty()) {
+            LazyRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(pendingAttachments, key = { it.localId }) { pending ->
+                    PendingAttachmentThumbnail(
+                        item = pending,
+                        onRemove = { onRemovePendingAttachment(pending.localId) },
+                        onRetry = { onRetryPendingAttachment(pending.localId) },
                     )
                 }
             }
@@ -567,14 +635,31 @@ fun RoomChatPane(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(
-                    start = 16.dp,
+                    start = 12.dp,
                     end = 16.dp,
                     top = 8.dp,
                     bottom = if (bottomInsetForTabs) 82.dp else 14.dp,
                 ),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            Surface(
+                shape = CircleShape,
+                color = palette.glassSurface,
+                border = palette.glassBorderStroke(),
+                modifier = Modifier
+                    .size(40.dp)
+                    .clickable(enabled = canPickMore, onClick = onPickImages),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Default.AddPhotoAlternate,
+                        contentDescription = "Attach image",
+                        tint = if (canPickMore) palette.labelPrimary else palette.labelTertiary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
             OutlinedTextField(
                 value = draft,
                 onValueChange = { draft = it },
@@ -600,7 +685,6 @@ fun RoomChatPane(
                 keyboardActions = KeyboardActions(onSend = { send() }),
                 modifier = Modifier.weight(1f),
             )
-            val canSend = draft.isNotBlank()
             Surface(
                 shape = CircleShape,
                 color = if (canSend) palette.accentBlue else palette.glassElevated,
@@ -617,6 +701,227 @@ fun RoomChatPane(
                         modifier = Modifier.size(18.dp),
                     )
                 }
+            }
+        }
+    }
+
+    val activeGallery = gallerySelection
+    if (activeGallery != null && loadAttachmentBytes != null) {
+        FullScreenImageGalleryDialog(
+            attachmentIds = activeGallery.attachmentIds,
+            initialIndex = activeGallery.initialIndex,
+            metadataById = attachmentMetadataById,
+            loadAttachmentBytes = loadAttachmentBytes,
+            onDismiss = { gallerySelection = null },
+        )
+    }
+}
+
+@Composable
+private fun PendingAttachmentThumbnail(
+    item: PendingAttachment,
+    onRemove: () -> Unit,
+    onRetry: () -> Unit,
+) {
+    val palette = rememberNeoMumblePalette()
+    val shape = RoundedCornerShape(8.dp)
+    val borderColor = if (item.status == PendingAttachmentStatus.Failed) {
+        palette.dangerRed
+    } else {
+        palette.glassBorder
+    }
+    val previewBitmap by produceState<ImageBitmap?>(initialValue = null, item.localId, item.previewBytes) {
+        val bytes = item.previewBytes
+        value = if (bytes != null && bytes.isNotEmpty()) {
+            withContext(Dispatchers.Default) {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }
+        } else {
+            null
+        }
+    }
+
+    Box(modifier = Modifier.size(56.dp)) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(shape)
+                .background(palette.systemGray5)
+                .border(width = 1.dp, color = borderColor, shape = shape),
+            contentAlignment = Alignment.Center,
+        ) {
+            previewBitmap?.let { bitmap ->
+                Image(
+                    bitmap = bitmap,
+                    contentDescription = item.displayName,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            when (item.status) {
+                PendingAttachmentStatus.Compressing,
+                PendingAttachmentStatus.Uploading,
+                -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.45f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+
+                PendingAttachmentStatus.Failed -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(palette.dangerRed.copy(alpha = 0.65f))
+                            .clickable(onClick = onRetry)
+                            .semantics {
+                                contentDescription = "Retry upload for ${item.displayName}"
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Retry upload",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+
+                PendingAttachmentStatus.Ready -> Unit
+            }
+        }
+
+        // Remove button in top-right corner
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(2.dp)
+                .size(18.dp)
+                .background(Color.Black.copy(alpha = 0.72f), CircleShape)
+                .clickable(onClick = onRemove)
+                .semantics { contentDescription = "Remove ${item.displayName}" },
+        ) {
+            Icon(
+                imageVector = Icons.Default.Close,
+                contentDescription = "Remove attachment",
+                tint = Color.White,
+                modifier = Modifier.size(12.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun InlineAttachmentCard(
+    attachmentId: String,
+    loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)?,
+    onTap: () -> Unit,
+) {
+    val palette = rememberNeoMumblePalette()
+    val shape = RoundedCornerShape(12.dp)
+    var bitmap by remember(attachmentId) { mutableStateOf<ImageBitmap?>(null) }
+    var isLoading by remember(attachmentId) { mutableStateOf(false) }
+    var didFail by remember(attachmentId) { mutableStateOf(false) }
+    var reloadNonce by remember(attachmentId) { mutableIntStateOf(0) }
+
+    LaunchedEffect(attachmentId, reloadNonce, loadAttachmentBytes) {
+        if (loadAttachmentBytes == null) {
+            didFail = true
+            return@LaunchedEffect
+        }
+        isLoading = true
+        didFail = false
+        try {
+            val bytes = loadAttachmentBytes(attachmentId, AttachmentVariant.THUMB)
+            val decoded = withContext(Dispatchers.Default) {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }
+            if (decoded != null) {
+                bitmap = decoded
+            } else {
+                didFail = true
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Throwable) {
+            didFail = true
+        } finally {
+            isLoading = false
+        }
+    }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(width = 220.dp, height = 150.dp)
+            .clip(shape)
+            .background(palette.systemGray5)
+            .border(
+                width = 1.dp,
+                color = palette.labelPrimary.copy(alpha = 0.10f),
+                shape = shape,
+            )
+            .clickable {
+                if (didFail) {
+                    reloadNonce += 1
+                } else {
+                    onTap()
+                }
+            }
+            .semantics {
+                contentDescription = if (didFail) {
+                    "Failed to load image attachment, tap to retry"
+                } else {
+                    "Image attachment, tap to open full-screen gallery"
+                }
+            },
+    ) {
+        val loaded = bitmap
+        when {
+            loaded != null -> {
+                Image(
+                    bitmap = loaded,
+                    contentDescription = "Image attachment",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+
+            didFail -> {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.BrokenImage,
+                        contentDescription = null,
+                        tint = palette.labelSecondary,
+                        modifier = Modifier.size(24.dp),
+                    )
+                    Text(
+                        text = "Failed to load",
+                        fontSize = 11.sp,
+                        color = palette.labelSecondary,
+                    )
+                }
+            }
+
+            isLoading -> {
+                CircularProgressIndicator(
+                    color = palette.labelSecondary,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(22.dp),
+                )
             }
         }
     }
@@ -661,6 +966,8 @@ private fun ChatBubbleGroupItem(
     message: ChannelChatMessage,
     showSenderHeader: Boolean,
     showTimestamp: Boolean,
+    loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)?,
+    onOpenGallery: (attachmentIds: List<String>, initialIndex: Int) -> Unit,
 ) {
     val palette = rememberNeoMumblePalette()
     val alignment = if (message.isLocal) Alignment.End else Alignment.Start
@@ -716,17 +1023,34 @@ private fun ChatBubbleGroupItem(
                 }
             }
         }
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = bubbleColor,
-            modifier = Modifier.widthIn(max = 300.dp),
-        ) {
-            Text(
-                text = message.body,
-                color = textColor,
-                style = MaterialTheme.typography.bodyLarge,
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-            )
+        if (message.body.isNotBlank()) {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = bubbleColor,
+                modifier = Modifier.widthIn(max = 300.dp),
+            ) {
+                Text(
+                    text = message.body,
+                    color = textColor,
+                    style = MaterialTheme.typography.bodyLarge,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                )
+            }
+        }
+        if (message.attachmentIds.isNotEmpty()) {
+            Column(
+                horizontalAlignment = alignment,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(top = if (message.body.isNotBlank()) 6.dp else 0.dp),
+            ) {
+                message.attachmentIds.forEachIndexed { index, attachmentId ->
+                    InlineAttachmentCard(
+                        attachmentId = attachmentId,
+                        loadAttachmentBytes = loadAttachmentBytes,
+                        onTap = { onOpenGallery(message.attachmentIds, index) },
+                    )
+                }
+            }
         }
         if (showTimestamp) {
             Text(

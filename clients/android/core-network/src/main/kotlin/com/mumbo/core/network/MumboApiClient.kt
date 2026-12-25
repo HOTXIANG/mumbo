@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.DeserializationStrategy
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.SerializationStrategy
 import kotlinx.serialization.json.Json
@@ -17,11 +18,14 @@ import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -65,6 +69,56 @@ interface MumboControlPlaneClient {
         lastEventId: String? = null,
         types: List<String> = emptyList(),
     ): Flow<PublicEvent> = emptyFlow()
+
+    /**
+     * Uploads a sanitized image attachment via `POST /api/v1/attachments`.
+     */
+    suspend fun uploadAttachment(
+        joinToken: String,
+        bytes: ByteArray,
+        filename: String,
+        mimeType: String,
+        channelId: String? = null,
+        recipientIdentity: String? = null,
+    ): AttachmentResponse {
+        throw UnsupportedOperationException("uploadAttachment is not implemented")
+    }
+
+    /**
+     * Downloads an image attachment (or its thumbnail) via `GET /api/v1/attachments/{id}`.
+     * Returns [AttachmentDownloadResult.NotModified] on HTTP 304 when [ifNoneMatch] matches.
+     */
+    suspend fun downloadAttachment(
+        joinToken: String,
+        attachmentId: String,
+        variant: AttachmentVariant = AttachmentVariant.THUMB,
+        ifNoneMatch: String? = null,
+    ): AttachmentDownloadResult {
+        throw UnsupportedOperationException("downloadAttachment is not implemented")
+    }
+
+    /**
+     * Posts a channel message (with optional attachment IDs) via `POST /api/v1/channels/{id}/messages`.
+     */
+    suspend fun sendChannelMessage(
+        joinToken: String,
+        channelId: String,
+        request: CreateMessageRequest,
+    ): MessageMutationResponse {
+        throw UnsupportedOperationException("sendChannelMessage is not implemented")
+    }
+
+    /**
+     * Lists paginated channel messages (newest-first) via `GET /api/v1/channels/{id}/messages`.
+     */
+    suspend fun listChannelMessages(
+        channelId: String,
+        before: String? = null,
+        limit: Int = 50,
+        joinToken: String? = null,
+    ): MessageListResponse {
+        throw UnsupportedOperationException("listChannelMessages is not implemented")
+    }
 }
 
 /**
@@ -131,6 +185,173 @@ class MumboApiClient(
 
     override suspend fun listPresence(): List<PresenceParticipant> {
         return get(PresenceResponse.serializer(), "api", "v1", "presence").participants
+    }
+
+    override suspend fun uploadAttachment(
+        joinToken: String,
+        bytes: ByteArray,
+        filename: String,
+        mimeType: String,
+        channelId: String?,
+        recipientIdentity: String?,
+    ): AttachmentResponse {
+        val cleanToken = joinToken.trim()
+        require(cleanToken.isNotEmpty()) { "Join token must not be blank" }
+        require(bytes.isNotEmpty()) { "Attachment bytes must not be empty" }
+        require(bytes.size <= AttachmentUploadLimits.MAX_UPLOAD_BYTES) {
+            "Attachment exceeds max size of ${AttachmentUploadLimits.MAX_UPLOAD_BYTES} bytes"
+        }
+        val cleanMime = mimeType.substringBefore(';').trim().lowercase()
+        require(cleanMime in AttachmentUploadLimits.ALLOWED_MIME_TYPES) {
+            "Unsupported image MIME type: $cleanMime"
+        }
+        val safeFilename = sanitizeMultipartFilename(filename)
+        val multipartBuilder = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart(
+                "file",
+                safeFilename,
+                bytes.toRequestBody(cleanMime.toMediaType()),
+            )
+        channelId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            multipartBuilder.addFormDataPart("channel_id", it)
+        }
+        recipientIdentity?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            multipartBuilder.addFormDataPart("recipient_identity", it)
+        }
+
+        val request = Request.Builder()
+            .url(buildUrl("api", "v1", "attachments"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Authorization", "Bearer $cleanToken")
+            .post(multipartBuilder.build())
+            .build()
+        val body = execute(request)
+        return decode(AttachmentResponse.serializer(), body)
+    }
+
+    override suspend fun downloadAttachment(
+        joinToken: String,
+        attachmentId: String,
+        variant: AttachmentVariant,
+        ifNoneMatch: String?,
+    ): AttachmentDownloadResult {
+        val cleanToken = joinToken.trim()
+        require(cleanToken.isNotEmpty()) { "Join token must not be blank" }
+        require(isValidAttachmentId(attachmentId)) { "Invalid attachment ID" }
+
+        val url = buildUrl("api", "v1", "attachments", attachmentId)
+            .newBuilder()
+            .addQueryParameter("variant", variant.wireValue)
+            .build()
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $cleanToken")
+            .get()
+        ifNoneMatch?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            reqBuilder.header("If-None-Match", it)
+        }
+
+        val response = client.newCall(reqBuilder.build()).await()
+        return response.use { res ->
+            if (res.code == 304) {
+                return@use AttachmentDownloadResult.NotModified
+            }
+            if (!res.isSuccessful) {
+                val rawBody = res.body?.byteStream()?.use { stream ->
+                    readBoundedBytes(stream, MAX_ERROR_BODY_BYTES).toString(Charsets.UTF_8)
+                }.orEmpty()
+                throw parseHttpError(res.code, res.message, rawBody)
+            }
+            val body = res.body
+                ?: throw MumboApiException.NetworkError("Attachment response body was null")
+            val contentLength = body.contentLength()
+            if (contentLength > AttachmentUploadLimits.MAX_DOWNLOAD_BYTES.toLong()) {
+                throw MumboApiException.NetworkError(
+                    "Attachment response exceeds ${AttachmentUploadLimits.MAX_DOWNLOAD_BYTES} byte cap",
+                )
+            }
+            val contentType = res.header("Content-Type")
+                ?.substringBefore(';')
+                ?.trim()
+                ?.lowercase()
+                .orEmpty()
+            if (contentType !in AttachmentUploadLimits.ALLOWED_MIME_TYPES) {
+                throw MumboApiException.DecodingError("Unsupported attachment content type: $contentType")
+            }
+            val bytes = try {
+                body.byteStream().use { stream ->
+                    readBoundedBytes(stream, AttachmentUploadLimits.MAX_DOWNLOAD_BYTES)
+                }
+            } catch (err: AttachmentSizeExceededException) {
+                throw MumboApiException.NetworkError(
+                    "Attachment response exceeds ${AttachmentUploadLimits.MAX_DOWNLOAD_BYTES} byte cap",
+                    err,
+                )
+            } catch (err: IOException) {
+                throw MumboApiException.NetworkError(err.message ?: "Failed to read attachment body", err)
+            }
+            AttachmentDownloadResult.Data(
+                bytes = bytes,
+                mimeType = contentType,
+                eTag = res.header("ETag"),
+            )
+        }
+    }
+
+    override suspend fun sendChannelMessage(
+        joinToken: String,
+        channelId: String,
+        request: CreateMessageRequest,
+    ): MessageMutationResponse {
+        val cleanToken = joinToken.trim()
+        require(cleanToken.isNotEmpty()) { "Join token must not be blank" }
+        require(channelId.isNotBlank()) { "Channel id must not be blank" }
+        require(request.clientMsgId.isNotBlank()) { "clientMsgId must not be blank" }
+        require(request.attachmentIds.size <= AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE) {
+            "Maximum ${AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE} attachments per message"
+        }
+        require(request.attachmentIds.all { isValidAttachmentId(it) }) {
+            "All attachmentIds must match ^att_[0-9a-f]{32}$"
+        }
+        require(request.body.isNotBlank() || request.attachmentIds.isNotEmpty()) {
+            "Message body or attachmentIds must not be empty"
+        }
+
+        val encoded = json.encodeToString(CreateMessageRequest.serializer(), request)
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "channels", channelId, "messages"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Authorization", "Bearer $cleanToken")
+            .post(encoded.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val body = execute(httpRequest)
+        return decode(MessageMutationResponse.serializer(), body)
+    }
+
+    override suspend fun listChannelMessages(
+        channelId: String,
+        before: String?,
+        limit: Int,
+        joinToken: String?,
+    ): MessageListResponse {
+        require(channelId.isNotBlank()) { "Channel id must not be blank" }
+        val boundedLimit = limit.coerceIn(1, 100)
+        val urlBuilder = buildUrl("api", "v1", "channels", channelId, "messages")
+            .newBuilder()
+            .addQueryParameter("limit", boundedLimit.toString())
+        before?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            urlBuilder.addQueryParameter("before", it)
+        }
+        val reqBuilder = Request.Builder()
+            .url(urlBuilder.build())
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .get()
+        joinToken?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            reqBuilder.header("Authorization", "Bearer $it")
+        }
+        val body = execute(reqBuilder.build())
+        return decode(MessageListResponse.serializer(), body)
     }
 
     override fun streamEvents(
@@ -270,25 +491,31 @@ class MumboApiClient(
         return response.use { res ->
             val rawBody = res.body?.string().orEmpty()
             if (!res.isSuccessful) {
-                val parsed = runCatching {
-                    json.decodeFromString(ErrorResponse.serializer(), rawBody)
-                }.getOrNull()
-                if (parsed != null) {
-                    throw MumboApiException.HttpError(
-                        statusCode = res.code,
-                        code = parsed.error.code,
-                        detailMessage = parsed.error.message,
-                    )
-                }
-                throw MumboApiException.HttpError(
-                    statusCode = res.code,
-                    code = "http_error",
-                    detailMessage = rawBody.ifBlank { res.message.ifBlank { "Unexpected HTTP error" } },
-                )
+                throw parseHttpError(res.code, res.message, rawBody)
             }
             rawBody
         }
     }
+
+    private fun parseHttpError(statusCode: Int, statusMessage: String, rawBody: String): MumboApiException.HttpError {
+        val parsed = runCatching {
+            json.decodeFromString(ErrorResponse.serializer(), rawBody)
+        }.getOrNull()
+        if (parsed != null) {
+            return MumboApiException.HttpError(
+                statusCode = statusCode,
+                code = parsed.error.code,
+                detailMessage = parsed.error.message,
+            )
+        }
+        return MumboApiException.HttpError(
+            statusCode = statusCode,
+            code = "http_error",
+            detailMessage = rawBody.ifBlank { statusMessage.ifBlank { "Unexpected HTTP error" } },
+        )
+    }
+
+    private class AttachmentSizeExceededException : IOException()
 
     private fun <T> decode(deserializer: DeserializationStrategy<T>, rawBody: String): T {
         return try {
@@ -325,7 +552,35 @@ class MumboApiClient(
         private const val SSE_MEDIA_TYPE_VALUE = "text/event-stream"
         private const val INITIAL_SSE_BACKOFF_MS = 1_000L
         private const val MAX_SSE_BACKOFF_MS = 30_000L
+        private const val MAX_ERROR_BODY_BYTES = 64 * 1024
         private val JSON_MEDIA_TYPE = JSON_MEDIA_TYPE_VALUE.toMediaType()
+
+        private fun sanitizeMultipartFilename(raw: String): String {
+            val cleaned = raw
+                .substringAfterLast('/')
+                .substringAfterLast('\\')
+                .replace("\"", "_")
+                .replace("\r", "")
+                .replace("\n", "")
+                .trim()
+            return cleaned.ifEmpty { "image.jpg" }
+        }
+
+        private fun readBoundedBytes(stream: InputStream, maxBytes: Int): ByteArray {
+            val output = ByteArrayOutputStream(minOf(maxBytes, 16 * 1024))
+            val buffer = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val read = stream.read(buffer)
+                if (read < 0) break
+                total += read
+                if (total > maxBytes) {
+                    throw AttachmentSizeExceededException()
+                }
+                output.write(buffer, 0, read)
+            }
+            return output.toByteArray()
+        }
 
         /**
          * Parses raw SSE lines (for a single event block separated by a blank line) into a
@@ -369,9 +624,11 @@ class MumboApiClient(
             return delay.coerceAtMost(MAX_SSE_BACKOFF_MS)
         }
 
+        @OptIn(ExperimentalSerializationApi::class)
         fun defaultJson(): Json = Json {
             ignoreUnknownKeys = true
             encodeDefaults = true
+            explicitNulls = false
         }
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
