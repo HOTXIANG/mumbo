@@ -820,6 +820,8 @@ public sealed partial class PreferencesView : UserControl
             PopulateAudioBitratePicker(clamped);
             HiResAudioToggle.IsOn = hiResAudioEnabled;
             AutoGainControlToggle.IsOn = autoGainControlEnabled;
+            VoiceEnhancementCard.SetHiResMode(hiResAudioEnabled);
+            VoiceEnhancementCard.SetPostVadAgcEnabled(autoGainControlEnabled);
             UpdateAudioQualityVisuals();
         }
         finally
@@ -878,6 +880,7 @@ public sealed partial class PreferencesView : UserControl
         }
 
         _hiResAudioEnabled = HiResAudioToggle.IsOn;
+        VoiceEnhancementCard.SetHiResMode(_hiResAudioEnabled);
         UpdateAudioQualityVisuals();
         HiResAudioChanged?.Invoke(this, _hiResAudioEnabled);
     }
@@ -890,6 +893,7 @@ public sealed partial class PreferencesView : UserControl
         }
 
         _autoGainControlEnabled = AutoGainControlToggle.IsOn;
+        VoiceEnhancementCard.SetPostVadAgcEnabled(_autoGainControlEnabled);
         AutoGainControlChanged?.Invoke(this, _autoGainControlEnabled);
     }
 

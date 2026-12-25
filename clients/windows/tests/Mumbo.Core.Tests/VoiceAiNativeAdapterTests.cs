@@ -1,0 +1,348 @@
+using System.Security.Cryptography;
+using System.Text;
+using Mumbo.Core.Interop;
+using Mumbo.Core.VoiceAi;
+using Xunit;
+
+namespace Mumbo.Core.Tests;
+
+public sealed class VoiceAiNativeAdapterTests
+{
+    private static readonly DateTimeOffset FixedNow = new(2026, 12, 25, 12, 0, 0, TimeSpan.Zero);
+
+    private sealed class FakeNativeRegistryInterop : INativeModelRegistryInterop
+    {
+        public bool ThrowDllNotFound { get; set; }
+        public int NextInstallResult { get; set; } = MumboCoreNative.CoreOk;
+        public int NextUninstallResult { get; set; } = MumboCoreNative.CoreOk;
+        public int NextCacheLimitResult { get; set; } = MumboCoreNative.CoreOk;
+        public string? ListJsonPayload { get; set; }
+        public Dictionary<string, string> StatusJsonById { get; } = new(StringComparer.Ordinal);
+        public int DestroyCallCount { get; private set; }
+        public List<string> InstalledModelIds { get; } = [];
+        public List<string> UninstalledModelIds { get; } = [];
+
+        public nint Create(string cacheDir, ulong maxCacheBytes)
+        {
+            if (ThrowDllNotFound)
+            {
+                throw new DllNotFoundException("mumbo_core");
+            }
+
+            return new nint(42);
+        }
+
+        public void Destroy(nint handle)
+        {
+            if (handle != nint.Zero)
+            {
+                DestroyCallCount++;
+            }
+        }
+
+        public int LoadManifestJson(nint handle, string manifestJson) => MumboCoreNative.CoreOk;
+
+        public string? ListJson(nint handle) => ListJsonPayload;
+
+        public string? GetStatusJson(nint handle, string modelId) =>
+            StatusJsonById.TryGetValue(modelId, out string? json) ? json : null;
+
+        public int VerifySha256File(string filePath, string expectedSha256Hex) => MumboCoreNative.CoreOk;
+
+        public int InstallFromFile(nint handle, string modelId, string sourcePath)
+        {
+            if (NextInstallResult == MumboCoreNative.CoreOk)
+            {
+                InstalledModelIds.Add(modelId);
+            }
+
+            return NextInstallResult;
+        }
+
+        public int Uninstall(nint handle, string modelId)
+        {
+            if (NextUninstallResult == MumboCoreNative.CoreOk)
+            {
+                UninstalledModelIds.Add(modelId);
+            }
+
+            return NextUninstallResult;
+        }
+
+        public int SetCacheLimit(nint handle, ulong maxCacheBytes) => NextCacheLimitResult;
+
+        public string? GetResolvedPath(nint handle, string modelId) => null;
+    }
+
+    private static string CreateTempDir()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"mumbo-voiceai-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(path);
+        return path;
+    }
+
+    private static VoiceModelManifest CreateSingleModelManifest(string modelId, byte[] artifactBytes)
+    {
+        string sha256 = Convert.ToHexString(SHA256.HashData(artifactBytes)).ToLowerInvariant();
+        var entry = new VoiceModelEntry(
+            Id: modelId,
+            DisplayName: "Test Model",
+            Family: "deepfilternet3",
+            Tier: VoiceModelTier.Standard,
+            Runtime: VoiceModelRuntime.Tract,
+            Format: VoiceModelFormat.TarGz,
+            License: "Apache-2.0",
+            SizeBytes: artifactBytes.Length,
+            ChecksumAlgorithm: "sha256",
+            Sha256: sha256,
+            MirrorUrls: ["https://models.example.invalid/v1/test-model.tar.gz"],
+            SampleRateHz: 48_000,
+            HopSamples: 480,
+            LookaheadSamples: 480,
+            MinClientVersion: "0.1.0",
+            Capabilities: new VoiceModelCapabilities(false, false, false, true, false, true, false));
+        return new VoiceModelManifest(
+            SchemaVersion: 1,
+            GeneratedAt: FixedNow,
+            DefaultMirrorUrls: ["https://models.example.invalid/v1"],
+            Models: [entry]);
+    }
+
+    [Theory]
+    [InlineData(MumboCoreNative.CoreErrChecksum, "checksum_mismatch")]
+    [InlineData(MumboCoreNative.CoreErrQuota, "cache_quota_exceeded")]
+    [InlineData(MumboCoreNative.CoreErrInUse, "model_in_use")]
+    [InlineData(MumboCoreNative.CoreErrNotFound, "model_not_found")]
+    [InlineData(MumboCoreNative.CoreErrInvalidInput, "invalid_input")]
+    [InlineData(MumboCoreNative.CoreErrIo, "io_error")]
+    [InlineData(MumboCoreNative.CoreErrInternal, "native_error")]
+    public void MapRegistryErrorMapsAllNativeErrorCodesCleanly(int nativeCode, string expectedCode)
+    {
+        (string code, string message) = NativeVoiceAiBackend.MapRegistryError(nativeCode);
+        Assert.Equal(expectedCode, code);
+        Assert.False(string.IsNullOrWhiteSpace(message));
+        Assert.DoesNotContain(":\\", message, StringComparison.Ordinal);
+        Assert.DoesNotContain("/home/", message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void NullAndZeroHandleGuardsInMumboCoreNativeDoNotInvokeNativeCode()
+    {
+        Assert.Equal(nint.Zero, MumboCoreNative.CreateModelRegistryHandle(string.Empty, 1024));
+        MumboCoreNative.DestroyModelRegistryHandle(nint.Zero);
+        Assert.Equal(MumboCoreNative.CoreErrNull, MumboCoreNative.LoadModelRegistryManifestJson(nint.Zero, "{}"));
+        Assert.Null(MumboCoreNative.ListModelRegistryJson(nint.Zero));
+        Assert.Null(MumboCoreNative.GetModelRegistryStatusJson(nint.Zero, VoiceModelIds.DeepFilterNet3Standard48k));
+        Assert.Equal(MumboCoreNative.CoreErrNull, MumboCoreNative.VerifyModelFileSha256("", ""));
+        Assert.Equal(MumboCoreNative.CoreErrNull, MumboCoreNative.InstallModelFromFile(nint.Zero, "id", "path"));
+        Assert.Equal(MumboCoreNative.CoreErrNull, MumboCoreNative.UninstallModel(nint.Zero, "id"));
+        Assert.Equal(MumboCoreNative.CoreErrNull, MumboCoreNative.SetModelRegistryCacheLimit(nint.Zero, 1024));
+        Assert.Null(MumboCoreNative.GetResolvedModelPath(nint.Zero, "id"));
+    }
+
+    [Fact]
+    public async Task DownloadInstallsViaNativeRegistryAndRedactsErrors()
+    {
+        string tempDir = CreateTempDir();
+        try
+        {
+            byte[] payload = Encoding.UTF8.GetBytes("synthetic-model-bytes");
+            VoiceModelManifest manifest = CreateSingleModelManifest(VoiceModelIds.DeepFilterNet3Standard48k, payload);
+            var interop = new FakeNativeRegistryInterop();
+
+            using var backend = new NativeVoiceAiBackend(
+                cacheDirectory: tempDir,
+                manifest: manifest,
+                registryInterop: interop,
+                artifactDownloader: async (model, urls, destPath, progress, ct) =>
+                {
+                    await File.WriteAllBytesAsync(destPath, payload, ct);
+                    progress?.Report(new VoiceModelDownloadState(model.Id, VoiceModelDownloadPhase.Downloading, payload.Length, payload.Length, 1.0));
+                    return destPath;
+                },
+                clock: () => FixedNow);
+
+            Assert.True(backend.IsNativeRegistryAvailable);
+
+            VoiceModelDownloadState state = await backend.StartDownloadAsync(VoiceModelIds.DeepFilterNet3Standard48k);
+            Assert.Equal(VoiceModelDownloadPhase.Installed, state.Phase);
+            Assert.Contains(VoiceModelIds.DeepFilterNet3Standard48k, interop.InstalledModelIds);
+
+            // Simulate checksum error from native registry.
+            interop.NextInstallResult = MumboCoreNative.CoreErrChecksum;
+            VoiceModelDownloadState checksumFailed = await backend.StartDownloadAsync(VoiceModelIds.DeepFilterNet3Standard48k);
+            Assert.Equal(VoiceModelDownloadPhase.Failed, checksumFailed.Phase);
+            Assert.Equal("checksum_mismatch", checksumFailed.ErrorCode);
+
+            // Simulate in-use error on uninstall.
+            interop.NextUninstallResult = MumboCoreNative.CoreErrInUse;
+            Assert.False(backend.DeleteModel(VoiceModelIds.DeepFilterNet3Standard48k));
+            Assert.Equal("model_in_use", backend.GetDownloadState(VoiceModelIds.DeepFilterNet3Standard48k).ErrorCode);
+
+            // Successful uninstall.
+            interop.NextUninstallResult = MumboCoreNative.CoreOk;
+            Assert.True(backend.DeleteModel(VoiceModelIds.DeepFilterNet3Standard48k));
+            Assert.Equal(VoiceModelDownloadPhase.NotInstalled, backend.GetDownloadState(VoiceModelIds.DeepFilterNet3Standard48k).Phase);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ManagedSha256FallbackWorksWhenNativeDllIsUnavailable()
+    {
+        string tempDir = CreateTempDir();
+        try
+        {
+            byte[] payload = Encoding.UTF8.GetBytes("verified-offline-weights");
+            VoiceModelManifest manifest = CreateSingleModelManifest(VoiceModelIds.DeepFilterNet3Standard48k, payload);
+            var interop = new FakeNativeRegistryInterop { ThrowDllNotFound = true };
+
+            using var backend = new NativeVoiceAiBackend(
+                cacheDirectory: tempDir,
+                manifest: manifest,
+                registryInterop: interop,
+                artifactDownloader: async (_, _, destPath, _, ct) =>
+                {
+                    await File.WriteAllBytesAsync(destPath, payload, ct);
+                    return destPath;
+                },
+                clock: () => FixedNow);
+
+            Assert.False(backend.IsNativeRegistryAvailable);
+
+            VoiceModelDownloadState ok = await backend.StartDownloadAsync(VoiceModelIds.DeepFilterNet3Standard48k);
+            Assert.Equal(VoiceModelDownloadPhase.Installed, ok.Phase);
+
+            // Corrupt download should fail constant-time SHA-256 verification.
+            using var badBackend = new NativeVoiceAiBackend(
+                cacheDirectory: tempDir,
+                manifest: manifest,
+                registryInterop: interop,
+                artifactDownloader: async (_, _, destPath, _, ct) =>
+                {
+                    await File.WriteAllBytesAsync(destPath, Encoding.UTF8.GetBytes("tampered"), ct);
+                    return destPath;
+                });
+
+            VoiceModelDownloadState bad = await badBackend.StartDownloadAsync(VoiceModelIds.DeepFilterNet3Standard48k);
+            Assert.Equal(VoiceModelDownloadPhase.Failed, bad.Phase);
+            Assert.Equal("checksum_mismatch", bad.ErrorCode);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task DownloaderExceptionsAreStrictlyRedacted()
+    {
+        string tempDir = CreateTempDir();
+        try
+        {
+            byte[] payload = Encoding.UTF8.GetBytes("x");
+            VoiceModelManifest manifest = CreateSingleModelManifest(VoiceModelIds.DeepFilterNet3Standard48k, payload);
+            var interop = new FakeNativeRegistryInterop();
+
+            using var backend = new NativeVoiceAiBackend(
+                cacheDirectory: tempDir,
+                manifest: manifest,
+                registryInterop: interop,
+                artifactDownloader: (_, _, _, _, _) =>
+                    throw new IOException(@"Failed reading C:\Users\alice\secret\model.bin from https://user:secretpass@mirror.example.com/m.bin?token=topsecret123"));
+
+            VoiceModelDownloadState failed = await backend.StartDownloadAsync(VoiceModelIds.DeepFilterNet3Standard48k);
+            Assert.Equal(VoiceModelDownloadPhase.Failed, failed.Phase);
+            Assert.NotNull(failed.ErrorMessage);
+            Assert.DoesNotContain("alice", failed.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("secretpass", failed.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("topsecret123", failed.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ParsesNativeModelStatusJsonAndDisposesIdempotently()
+    {
+        string tempDir = CreateTempDir();
+        try
+        {
+            var interop = new FakeNativeRegistryInterop
+            {
+                ListJsonPayload = """
+                [
+                  {
+                    "id": "deepfilternet3.standard.48k",
+                    "size_bytes": 1000,
+                    "state": "installed",
+                    "installed_bytes": 1000
+                  }
+                ]
+                """,
+            };
+
+            var backend = new NativeVoiceAiBackend(cacheDirectory: tempDir, registryInterop: interop);
+            IReadOnlyList<VoiceModelDownloadState> states = backend.GetDownloadStates();
+            VoiceModelDownloadState df = Assert.Single(states, s => s.ModelId == VoiceModelIds.DeepFilterNet3Standard48k);
+            Assert.Equal(VoiceModelDownloadPhase.Installed, df.Phase);
+            Assert.Equal(1.0, df.Progress);
+
+            backend.Dispose();
+            backend.Dispose();
+            Assert.Equal(1, interop.DestroyCallCount);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void VoiceprintEnrollmentAndTelemetryGuardsAreLocalOnlyAndSanitized()
+    {
+        string tempDir = CreateTempDir();
+        try
+        {
+            var interop = new FakeNativeRegistryInterop { ThrowDllNotFound = true };
+            using var backend = new NativeVoiceAiBackend(cacheDirectory: tempDir, registryInterop: interop, clock: () => FixedNow);
+
+            VoiceprintStatus started = backend.StartEnrollment();
+            Assert.Equal(VoiceprintEnrollmentPhase.Capturing, started.Phase);
+
+            // 6 seconds at 48 kHz mono = 288,000 samples.
+            float[] frame = new float[48_000];
+            for (int i = 0; i < 6; i++)
+            {
+                VoiceprintStatus step = backend.PushEnrollmentFrame(frame, snrDb: 21.5f, isClipped: false);
+                Assert.Equal(i + 1.0, step.CapturedDurationSeconds, precision: 3);
+            }
+
+            VoiceprintStatus enrolled = backend.FinalizeEnrollment();
+            Assert.True(enrolled.IsEnrolled);
+            Assert.Equal(VoiceprintEnrollmentPhase.Enrolled, enrolled.Phase);
+            Assert.Equal(FixedNow, enrolled.EnrolledAt);
+            Assert.DoesNotContain("embedding", enrolled.ToString(), StringComparison.OrdinalIgnoreCase);
+
+            backend.RecordTelemetry(new VoiceAiTelemetrySnapshot(double.NaN, double.PositiveInfinity, float.NaN, 3));
+            VoiceAiTelemetrySnapshot tel = backend.GetTelemetry();
+            Assert.Equal(0.0, tel.RtfEma);
+            Assert.Equal(0.0, tel.LastRtf);
+            Assert.Equal(0.0f, tel.TargetSpeechProbability);
+            Assert.Equal(3UL, tel.DroppedFrames);
+
+            VoiceprintStatus deleted = backend.DeleteVoiceprint();
+            Assert.False(deleted.IsEnrolled);
+            Assert.Equal(VoiceprintEnrollmentPhase.NotEnrolled, deleted.Phase);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+}
