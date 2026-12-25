@@ -1371,3 +1371,198 @@ test("MumboWebClientController guards late cross-server/identity responses, SSE 
     controller.dispose();
   }
 });
+
+test("rework guards: sendChatMessage drops stale post-switch response, duplicate message_created skips unread bump, failed joinChannel stops SSE", async () => {
+  const holders: {
+    sseCtrl: ReadableStreamDefaultController<Uint8Array> | null;
+    resolveSend: ((res: Response) => void) | null;
+    roomConnectCalls: number;
+    failNextConnect: boolean;
+  } = {
+    sseCtrl: null,
+    resolveSend: null,
+    roomConnectCalls: 0,
+    failNextConnect: false,
+  };
+  const sseRequests: Array<{ url: string; auth: string | null; signal: AbortSignal | null | undefined }> = [];
+  const encoder = new TextEncoder();
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const headers = new Headers(init?.headers);
+
+    if (url.endsWith("/healthz")) {
+      return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+    }
+    if (url.endsWith("/api/v1/server")) {
+      return new Response(
+        JSON.stringify({
+          name: "Server A",
+          version: "1.0.0",
+          protocol_version: "1",
+          livekit_url: "ws://127.0.0.1:7880",
+          root_channel_id: "lobby",
+          channel_count: 2,
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/api/v1/channels")) {
+      return new Response(
+        JSON.stringify({
+          channels: [
+            { id: "lobby", parent_id: null, name: "Lobby", description: "", position: 0, max_users: 0, room_name: "m-lobby", created_at: "2026-12-26T00:00:00Z", unread_count: 0 },
+            { id: "side", parent_id: null, name: "Side", description: "", position: 1, max_users: 0, room_name: "m-side", created_at: "2026-12-26T00:00:00Z", unread_count: 0 },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/api/v1/presence")) {
+      return new Response(JSON.stringify({ participants: [] }), { status: 200 });
+    }
+    if (url.includes("/token")) {
+      return new Response(
+        JSON.stringify({
+          url: "ws://127.0.0.1:7880",
+          token: url.includes("side") ? "jwt-side" : "jwt-lobby",
+          channel_id: url.includes("side") ? "side" : "lobby",
+          room_name: url.includes("side") ? "m-side" : "m-lobby",
+          identity: "alice",
+          display_name: "Alice",
+          expires_at: "2026-12-26T01:00:00Z",
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/api/v1/events")) {
+      sseRequests.push({ url, auth: headers.get("authorization"), signal: init?.signal });
+      const body = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          holders.sseCtrl = ctrl;
+        },
+      });
+      return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }
+    if (url.includes("/api/v1/channels/lobby/messages") && init?.method === "POST") {
+      return new Promise<Response>((resolve) => {
+        holders.resolveSend = resolve;
+      });
+    }
+    if (url.includes("/messages")) {
+      return new Response(JSON.stringify({ messages: [], has_more: false }), { status: 200 });
+    }
+    if (url.includes("/read-cursors")) {
+      return new Response(JSON.stringify({ channel_id: "lobby", read_cursors: [], total_readers: 0 }), { status: 200 });
+    }
+    if (url.includes("/live")) {
+      return new Response(
+        JSON.stringify({ channel_id: "lobby", room_name: "m-lobby", e2ee_enabled: false, whip_available: false, max_concurrent_streams: 2, active_count: 0, streams: [] }),
+        { status: 200 },
+      );
+    }
+    return new Response("{}", { status: 200 });
+  };
+
+  const roomFactory: LiveKitRoomFactory = {
+    createRoom: () => ({
+      localParticipant: {
+        identity: "alice",
+        setMicrophoneEnabled: async () => undefined,
+        publishData: async () => undefined,
+      },
+      connect: async () => {
+        holders.roomConnectCalls += 1;
+        if (holders.failNextConnect) {
+          holders.failNextConnect = false;
+          throw new Error("boom media connect");
+        }
+      },
+      disconnect: async () => undefined,
+      on: () => undefined,
+      off: () => undefined,
+    }),
+  };
+  const transport = new LiveKitWebVoiceTransport({ roomFactory });
+  const controller = new MumboWebClientController({
+    transport,
+    fetchImpl,
+    readCursorDebounceMs: 5,
+  });
+
+  try {
+    controller.setDisplayName("Alice");
+    controller.setIdentity("alice");
+    assert.equal(await controller.connectToServer("http://srv-a.test"), true);
+    assert.equal(await controller.joinChannel("lobby"), true);
+    await new Promise((r) => setTimeout(r, 10));
+
+    // 1. Duplicate/replayed message_created for unselected channel must NOT inflate unread badge.
+    const emitSideMsg = (sseId: number) => {
+      holders.sseCtrl?.enqueue(
+        encoder.encode(
+          `id: ${sseId}\nevent: message_created\ndata: ${JSON.stringify({
+            id: sseId,
+            timestamp: "2026-12-26T00:01:00Z",
+            type: "message_created",
+            channel_id: "side",
+            message: {
+              id: "msg_dup_1",
+              seq: 1,
+              client_msg_id: "uuid-dup-1",
+              scope: "channel",
+              channel_id: "side",
+              sender_identity: "maya",
+              body: "Hello once",
+              format: "plain",
+              created_at: "2026-12-26T00:01:00Z",
+            },
+          })}\n\n`,
+        ),
+      );
+    };
+    emitSideMsg(201);
+    emitSideMsg(202);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(controller.getState().unreadCountByChannel.side, 1, "Replayed message_created must not inflate unread count");
+
+    // 2. Late sendChatMessage response after identity switch must NOT re-insert into cleared messagesByChannel.
+    const sendPromise = controller.sendChatMessage("stale outgoing");
+    await new Promise((r) => setTimeout(r, 10));
+    controller.setIdentity("bob");
+    holders.resolveSend?.(
+      new Response(
+        JSON.stringify({
+          message: {
+            id: "msg_stale_sent",
+            seq: 9,
+            client_msg_id: "uuid-stale",
+            scope: "channel",
+            channel_id: "lobby",
+            sender_identity: "alice",
+            body: "stale outgoing",
+            format: "plain",
+            created_at: "2026-12-26T00:02:00Z",
+          },
+          deduplicated: false,
+        }),
+        { status: 201 },
+      ),
+    );
+    await sendPromise;
+    assert.equal(controller.getState().messagesByChannel.lobby, undefined, "Late sendChatMessage response must be dropped after scope change");
+
+    // 3. Failed joinChannel after replacedActiveSession stops Bearer SSE immediately.
+    controller.setIdentity("alice");
+    assert.equal(await controller.joinChannel("lobby"), true);
+    await new Promise((r) => setTimeout(r, 10));
+    const activeSse = sseRequests[sseRequests.length - 1];
+    assert.equal(activeSse.auth, "Bearer jwt-lobby");
+    holders.failNextConnect = true;
+    assert.equal(await controller.joinChannel("side"), false);
+    assert.equal(activeSse.signal?.aborted, true, "Failed joinChannel after replacedActiveSession must abort Bearer SSE");
+    assert.equal(controller.getState().eventStreamState, "closed");
+  } finally {
+    controller.dispose();
+  }
+});

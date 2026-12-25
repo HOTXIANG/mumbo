@@ -4919,7 +4919,7 @@ textarea:focus-visible {
   height: 18px;
   padding: 0 5px;
   border-radius: var(--radius-capsule);
-  background: var(--accent-blue);
+  background: var(--accent-blue-hover);
   color: #ffffff;
   font-size: 10.5px;
   font-weight: 700;
@@ -4977,7 +4977,7 @@ textarea:focus-visible {
   height: 16px;
   padding: 0 4px;
   border-radius: var(--radius-capsule);
-  background: var(--accent-blue);
+  background: var(--accent-blue-hover);
   color: #ffffff;
   font-size: 9.5px;
   font-weight: 700;
@@ -4985,7 +4985,7 @@ textarea:focus-visible {
   text-align: center;
   font-variant-numeric: tabular-nums;
   pointer-events: none;
-  box-shadow: 0 1px 4px rgba(0, 122, 255, 0.36);
+  box-shadow: 0 1px 4px rgba(0, 102, 214, 0.36);
 }
 
 .chat-plus-menu {

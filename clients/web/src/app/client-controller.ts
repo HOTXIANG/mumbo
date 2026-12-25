@@ -957,6 +957,7 @@ export class MumboWebClientController {
       }
       const tokenToRedact = pendingToken ?? this.activeJoinToken;
       if (replacedActiveSession || !this.state.joinedChannelId) {
+        this.stopEventStream();
         this.activeJoinToken = null;
       }
       if (replacedActiveSession) {
@@ -966,10 +967,12 @@ export class MumboWebClientController {
         this.patch({
           joinedChannelId: null,
           joinedRoomName: null,
+          eventStreamState: "closed",
           e2eeEnabled: false,
         });
         await this.localMicPreview.resumeFromVoiceCall();
       } else if (!this.state.joinedChannelId) {
+        this.patch({ eventStreamState: "closed" });
         await this.localMicPreview.resumeFromVoiceCall();
       }
       const message = sanitizeSwitchErrorMessage(
@@ -1542,7 +1545,8 @@ export class MumboWebClientController {
       return existingFlight;
     }
 
-    const promise = (async (): Promise<string | null> => {
+    let promise: Promise<string | null> | undefined;
+    promise = (async (): Promise<string | null> => {
       try {
         const result = await api.downloadAttachment(attachmentId, {
           token,
@@ -1586,7 +1590,9 @@ export class MumboWebClientController {
       } catch {
         return null;
       } finally {
-        this.inflightAttachmentLoads.delete(cacheKey);
+        if (this.inflightAttachmentLoads.get(cacheKey) === promise) {
+          this.inflightAttachmentLoads.delete(cacheKey);
+        }
       }
     })();
 
@@ -2273,10 +2279,21 @@ export class MumboWebClientController {
       sent_at: sentAtIso,
     };
 
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.state.identity;
+    const expectedToken = this.activeJoinToken;
+    const isSameScope = () =>
+      !this.disposed &&
+      expectedScope === this.sessionScopeGeneration &&
+      expectedServerUrl === this.state.serverUrl &&
+      expectedIdentity === this.state.identity &&
+      expectedToken === this.activeJoinToken;
+
     try {
       // Bind uploaded attachments via HTTP persistence API so the server orphan cleaner
       // does not expire them. Failures fall back gracefully to LiveKit stream delivery.
-      if (this.api && this.activeJoinToken && (attachmentIds.length > 0 || body.length > 0)) {
+      if (this.api && expectedToken && (attachmentIds.length > 0 || body.length > 0)) {
         try {
           const created = await this.api.sendChannelMessage(
             channelId,
@@ -2286,8 +2303,12 @@ export class MumboWebClientController {
               body,
               ...(attachmentIds.length > 0 ? { attachment_ids: attachmentIds } : {}),
             },
-            this.activeJoinToken,
+            expectedToken,
           );
+          if (!isSameScope()) {
+            this.clearPendingChatTimer(msgId);
+            return;
+          }
           if (created?.message) {
             const canonical = dtoToChatMessageEntry(created.message, channelId);
             const existing = this.state.messagesByChannel[channelId] ?? [];
@@ -2299,12 +2320,24 @@ export class MumboWebClientController {
             });
           }
         } catch {
+          if (!isSameScope()) {
+            this.clearPendingChatTimer(msgId);
+            return;
+          }
           // Keep LiveKit text stream delivery active for real-time peers.
         }
       }
 
+      if (!isSameScope()) {
+        this.clearPendingChatTimer(msgId);
+        return;
+      }
+
       await this.transport.sendChatMessage(payload);
       this.clearPendingChatTimer(msgId);
+      if (!isSameScope()) {
+        return;
+      }
       this.updateMessageStatus(channelId, msgId, "sent");
 
       if (!explicitAttachmentIds && !retryMessageId && attachmentIds.length > 0) {
@@ -2312,9 +2345,12 @@ export class MumboWebClientController {
       }
     } catch (err) {
       this.clearPendingChatTimer(msgId);
+      if (!isSameScope()) {
+        return;
+      }
       const message = redactSecretsFromError(
         err instanceof Error ? err.message : "Not sent",
-        [this.activeJoinToken],
+        [expectedToken],
       );
       this.updateMessageStatus(channelId, msgId, "failed", message);
     }
@@ -2939,6 +2975,13 @@ export class MumboWebClientController {
     if (next.messageCreated) {
       const { channelId, entry } = next.messageCreated;
       const existing = nextMessagesByChannel[channelId] ?? [];
+      const alreadyExists = existing.some(
+        (m) =>
+          m.id === entry.id ||
+          (entry.clientMsgId
+            ? m.id === entry.clientMsgId || m.clientMsgId === entry.clientMsgId
+            : m.clientMsgId === entry.id),
+      );
       nextMessagesByChannel = {
         ...nextMessagesByChannel,
         [channelId]: dedupeAndMergeMessages(existing, [entry]),
@@ -2947,7 +2990,7 @@ export class MumboWebClientController {
       if (entry.clientMsgId) this.clearPendingChatTimer(entry.clientMsgId);
 
       const isSelf = Boolean(this.state.identity) && entry.senderId === this.state.identity;
-      if (!isSelf && this.state.selectedChannelId !== channelId) {
+      if (!isSelf && !alreadyExists && this.state.selectedChannelId !== channelId) {
         nextUnreadByChannel = {
           ...nextUnreadByChannel,
           [channelId]: (nextUnreadByChannel[channelId] ?? 0) + 1,
