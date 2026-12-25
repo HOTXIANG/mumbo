@@ -39,9 +39,14 @@ public enum MumboImageCompressionError: Error, Equatable, LocalizedError, Sendab
         case .encodingFailed:
             return "Failed to compress image for upload."
         case let .exceedsSizeLimit(maxBytes, actualBytes):
-            let maxMB = String(format: "%.1f", Double(maxBytes) / 1_048_576.0)
-            let actualMB = String(format: "%.1f", Double(actualBytes) / 1_048_576.0)
-            return "Image is too large (\(actualMB) MB; max \(maxMB) MB)."
+            if maxBytes >= 102_400 {
+                let maxMB = String(format: "%.1f", Double(maxBytes) / 1_048_576.0)
+                let actualMB = String(format: "%.1f", Double(actualBytes) / 1_048_576.0)
+                return "Image is too large (\(actualMB) MB; max \(maxMB) MB)."
+            }
+            let maxStr = ByteCountFormatter.string(fromByteCount: Int64(maxBytes), countStyle: .file)
+            let actualStr = ByteCountFormatter.string(fromByteCount: Int64(actualBytes), countStyle: .file)
+            return "Image is too large (\(actualStr); max \(maxStr))."
         }
     }
 }
@@ -86,14 +91,21 @@ public enum MumboImageCompressor {
         let origHeight = (properties?[kCGImagePropertyPixelHeight] as? Int) ?? 0
         let frameCount = CGImageSourceGetCount(source)
 
-        // Preserve animated GIFs directly if within the upload size limit.
-        if sourceType == UTType.gif.identifier && frameCount > 1 && data.count <= maxBytes {
-            return MumboCompressedImage(
-                data: data,
-                mimeType: "image/gif",
-                filename: normalizedFilename(filename, ext: "gif"),
-                width: max(1, origWidth),
-                height: max(1, origHeight)
+        // Preserve animated GIFs directly if within the upload size limit; reject oversized
+        // animated GIFs instead of silently flattening them to a static JPEG.
+        if sourceType == UTType.gif.identifier && frameCount > 1 {
+            if data.count <= maxBytes {
+                return MumboCompressedImage(
+                    data: data,
+                    mimeType: "image/gif",
+                    filename: normalizedFilename(filename, ext: "gif"),
+                    width: max(1, origWidth),
+                    height: max(1, origHeight)
+                )
+            }
+            throw MumboImageCompressionError.exceedsSizeLimit(
+                maxBytes: maxBytes,
+                actualBytes: data.count
             )
         }
 
@@ -112,7 +124,7 @@ public enum MumboImageCompressor {
         var encoded: Data?
 
         // Iteratively step down JPEG quality if an image still exceeds maxBytes.
-        for _ in 0..<4 {
+        while true {
             let output = NSMutableData()
             guard let destination = CGImageDestinationCreateWithData(
                 output as CFMutableData,
@@ -131,7 +143,7 @@ public enum MumboImageCompressor {
             }
             let outData = output as Data
             encoded = outData
-            if outData.count <= maxBytes {
+            if outData.count <= maxBytes || candidateQuality <= 0.35 {
                 break
             }
             candidateQuality = max(0.35, candidateQuality - 0.15)
@@ -163,14 +175,334 @@ public enum MumboImageCompressor {
         #endif
     }
 
-    private static func normalizedFilename(_ original: String, ext: String) -> String {
-        let base = URL(fileURLWithPath: original).deletingPathExtension().lastPathComponent
-        let sanitized = base
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "\"", with: "_")
+    public static func fileExtension(forMIMEType mimeType: String?) -> String {
+        switch mimeType?.lowercased() {
+        case "image/png": return "png"
+        case "image/gif": return "gif"
+        case "image/webp": return "webp"
+        case "image/heic": return "heic"
+        case "image/tiff": return "tiff"
+        default: return "jpg"
+        }
+    }
+
+    public static func sanitizedSaveFilename(
+        preferredName: String,
+        mimeType: String?
+    ) -> String {
+        normalizedFilename(
+            preferredName,
+            ext: fileExtension(forMIMEType: mimeType),
+            stripExtension: false
+        )
+    }
+
+    public static func normalizedFilename(
+        _ original: String,
+        ext: String,
+        stripExtension: Bool = true
+    ) -> String {
+        let cleanedExt = ext
+            .trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+            .lowercased()
+        let finalExt = cleanedExt.isEmpty ? "jpg" : cleanedExt
+
+        let unified = original.replacingOccurrences(of: "\\", with: "/")
+        let trimmedInput = unified.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lastSegment = trimmedInput
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .last
+            .map(String.init) ?? ""
+
+        let stemCandidate: String
+        if stripExtension,
+           let dotIdx = lastSegment.lastIndex(of: "."),
+           dotIdx > lastSegment.startIndex {
+            let extPart = String(lastSegment[lastSegment.index(after: dotIdx)...])
+            let isValidExt = !extPart.isEmpty
+                && extPart.count <= 8
+                && extPart.allSatisfy { $0.isLetter || $0.isNumber }
+            if isValidExt && !lastSegment[..<dotIdx].hasSuffix(".") {
+                stemCandidate = String(lastSegment[..<dotIdx])
+            } else {
+                stemCandidate = lastSegment
+            }
+        } else {
+            stemCandidate = lastSegment
+        }
+
+        var sanitized = stemCandidate
             .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: "\"", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .replacingOccurrences(of: "\0", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while sanitized.contains("..") {
+            sanitized = sanitized.replacingOccurrences(of: "..", with: "_")
+        }
+        sanitized = sanitized.trimmingCharacters(
+            in: CharacterSet(charactersIn: "._ ").union(.whitespacesAndNewlines)
+        )
         let stem = sanitized.isEmpty ? "image" : sanitized
-        return "\(stem).\(ext)"
+        return "\(stem).\(finalExt)"
+    }
+}
+
+// MARK: - Pending Attachment Upload Queue (Offline-Testable)
+
+public struct PendingAttachmentQueueItem: Identifiable, Equatable {
+    public enum Status: Equatable {
+        case compressing
+        case uploading
+        case uploaded(MumboAttachment)
+        case failed(String)
+
+        public var isInFlight: Bool {
+            switch self {
+            case .compressing, .uploading:
+                return true
+            case .uploaded, .failed:
+                return false
+            }
+        }
+
+        public var isUploaded: Bool {
+            if case .uploaded = self { return true }
+            return false
+        }
+
+        public var isFailed: Bool {
+            if case .failed = self { return true }
+            return false
+        }
+
+        public var uploadedAttachment: MumboAttachment? {
+            if case let .uploaded(attachment) = self { return attachment }
+            return nil
+        }
+
+        public var failureMessage: String? {
+            if case let .failed(message) = self { return message }
+            return nil
+        }
+    }
+
+    public let localID: UUID
+    public let channelID: String
+    public var filename: String
+    public var status: Status
+    public var preview: PlatformImage?
+    public var sourceData: Data?
+
+    public var id: UUID { localID }
+
+    public init(
+        localID: UUID = UUID(),
+        channelID: String,
+        filename: String,
+        status: Status = .compressing,
+        preview: PlatformImage? = nil,
+        sourceData: Data? = nil
+    ) {
+        self.localID = localID
+        self.channelID = channelID
+        self.filename = filename
+        self.status = status
+        self.preview = preview
+        self.sourceData = sourceData
+    }
+}
+
+public struct MumboPendingAttachmentQueue: Equatable {
+    public let maxItems: Int
+    public private(set) var items: [PendingAttachmentQueueItem] = []
+
+    public init(maxItems: Int = MumboAttachmentUploadLimits.maxAttachmentsPerMessage) {
+        self.maxItems = max(1, maxItems)
+    }
+
+    public var remainingCapacity: Int {
+        max(0, maxItems - items.count)
+    }
+
+    public var isFull: Bool {
+        remainingCapacity == 0
+    }
+
+    public var hasInFlightUploads: Bool {
+        items.contains { $0.status.isInFlight }
+    }
+
+    public var readyAttachments: [MumboAttachment] {
+        items.compactMap { $0.status.uploadedAttachment }
+    }
+
+    public var readyAttachmentIDs: [String] {
+        readyAttachments.map(\.id)
+    }
+
+    public var failedItems: [PendingAttachmentQueueItem] {
+        items.filter { $0.status.isFailed }
+    }
+
+    /// Blocks submission while any item is still compressing or uploading.
+    public func canSubmit(
+        trimmedDraft: String,
+        isJoined: Bool,
+        isSending: Bool
+    ) -> Bool {
+        guard isJoined, !isSending, !hasInFlightUploads else { return false }
+        return !trimmedDraft.isEmpty || !readyAttachmentIDs.isEmpty
+    }
+
+    @discardableResult
+    public mutating func enqueue(
+        channelID: String,
+        filename: String,
+        sourceData: Data,
+        preview: PlatformImage? = nil,
+        localID: UUID = UUID()
+    ) -> PendingAttachmentQueueItem? {
+        guard items.count < maxItems else { return nil }
+        let item = PendingAttachmentQueueItem(
+            localID: localID,
+            channelID: channelID,
+            filename: filename,
+            status: .compressing,
+            preview: preview,
+            sourceData: sourceData
+        )
+        items.append(item)
+        return item
+    }
+
+    @discardableResult
+    public mutating func markUploading(
+        localID: UUID,
+        channelID: String? = nil,
+        filename: String? = nil,
+        preview: PlatformImage? = nil
+    ) -> Bool {
+        guard let idx = index(for: localID, channelID: channelID) else { return false }
+        items[idx].status = .uploading
+        if let filename { items[idx].filename = filename }
+        if let preview { items[idx].preview = preview }
+        return true
+    }
+
+    /// Marks an item as uploaded and clears `sourceData` to bound peak memory usage.
+    @discardableResult
+    public mutating func markUploaded(
+        localID: UUID,
+        channelID: String? = nil,
+        attachment: MumboAttachment,
+        preview: PlatformImage? = nil
+    ) -> Bool {
+        guard let idx = index(for: localID, channelID: channelID) else { return false }
+        items[idx].status = .uploaded(attachment)
+        items[idx].sourceData = nil
+        if let preview { items[idx].preview = preview }
+        return true
+    }
+
+    /// Marks an item as failed while retaining `sourceData` for independent retry.
+    @discardableResult
+    public mutating func markFailed(
+        localID: UUID,
+        channelID: String? = nil,
+        errorMessage: String
+    ) -> Bool {
+        guard let idx = index(for: localID, channelID: channelID) else { return false }
+        items[idx].status = .failed(errorMessage)
+        return true
+    }
+
+    /// Transitions a failed item with retained `sourceData` back to `.compressing`.
+    @discardableResult
+    public mutating func beginRetry(
+        localID: UUID,
+        channelID: String? = nil
+    ) -> PendingAttachmentQueueItem? {
+        guard let idx = index(for: localID, channelID: channelID),
+              case .failed = items[idx].status,
+              items[idx].sourceData != nil else {
+            return nil
+        }
+        items[idx].status = .compressing
+        return items[idx]
+    }
+
+    /// Removes an item from the queue and drops its `sourceData` reference.
+    @discardableResult
+    public mutating func remove(localID: UUID) -> PendingAttachmentQueueItem? {
+        guard let idx = items.firstIndex(where: { $0.localID == localID }) else { return nil }
+        var removed = items.remove(at: idx)
+        removed.sourceData = nil
+        return removed
+    }
+
+    /// Drops items belonging to any channel other than `channelID`, returning their IDs for task cancellation.
+    @discardableResult
+    public mutating func scopeToChannel(_ channelID: String) -> [UUID] {
+        var removedIDs: [UUID] = []
+        items.removeAll { item in
+            if item.channelID != channelID {
+                removedIDs.append(item.localID)
+                return true
+            }
+            return false
+        }
+        return removedIDs
+    }
+
+    /// Removes only `.uploaded` items for message submission and returns them for optional rollback.
+    @discardableResult
+    public mutating func takeReadyItems() -> [PendingAttachmentQueueItem] {
+        var taken: [PendingAttachmentQueueItem] = []
+        items.removeAll { item in
+            if item.status.isUploaded {
+                taken.append(item)
+                return true
+            }
+            return false
+        }
+        return taken
+    }
+
+    /// Restores previously taken uploaded items (e.g., after a failed send) up to `maxItems`.
+    public mutating func restoreItems(_ restored: [PendingAttachmentQueueItem]) {
+        for var item in restored {
+            guard items.count < maxItems else { break }
+            guard !items.contains(where: { $0.localID == item.localID }) else { continue }
+            if item.status.isUploaded {
+                item.sourceData = nil
+            }
+            items.append(item)
+        }
+    }
+
+    @discardableResult
+    public mutating func clearAll() -> [UUID] {
+        let ids = items.map(\.localID)
+        items.removeAll()
+        return ids
+    }
+
+    public func item(for localID: UUID) -> PendingAttachmentQueueItem? {
+        items.first { $0.localID == localID }
+    }
+
+    public func items(for channelID: String) -> [PendingAttachmentQueueItem] {
+        items.filter { $0.channelID == channelID }
+    }
+
+    private func index(for localID: UUID, channelID: String?) -> Int? {
+        guard let idx = items.firstIndex(where: { $0.localID == localID }) else { return nil }
+        if let channelID, items[idx].channelID != channelID {
+            return nil
+        }
+        return idx
     }
 }
 
@@ -333,12 +665,19 @@ public struct FullScreenImageGalleryView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var currentIndex: Int
     @State private var loadedImages: [String: PlatformImage] = [:]
+    @State private var loadedData: [String: Data] = [:]
     @State private var failedIDs: Set<String> = []
     @State private var scale: CGFloat = 1.0
     @State private var lastScale: CGFloat = 1.0
     @State private var offset: CGSize = .zero
     @State private var lastOffset: CGSize = .zero
     @State private var dismissDragY: CGFloat = 0
+    @State private var actionFeedback: String?
+    @State private var feedbackTask: Task<Void, Never>?
+
+    public static let minZoomScale: CGFloat = 1.0
+    public static let maxZoomScale: CGFloat = 4.0
+    public static let zoomStep: CGFloat = 0.5
 
     public init(
         attachmentIDs: [String],
@@ -400,7 +739,7 @@ public struct FullScreenImageGalleryView: View {
     }
 
     private var topBar: some View {
-        HStack {
+        HStack(spacing: 10) {
             Text(attachmentIDs.isEmpty ? "Gallery" : "\(currentIndex + 1) / \(attachmentIDs.count)")
                 .font(.subheadline.weight(.semibold).monospacedDigit())
                 .foregroundStyle(.white.opacity(0.9))
@@ -408,7 +747,68 @@ public struct FullScreenImageGalleryView: View {
                 .padding(.vertical, 6)
                 .background(.white.opacity(0.14), in: Capsule())
 
+            if let actionFeedback {
+                Text(actionFeedback)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.white.opacity(0.20), in: Capsule())
+                    .transition(.opacity)
+            }
+
             Spacer()
+
+            if let id = currentAttachmentID, let image = loadedImages[id], let rawData = loadedData[id] {
+                let filename = defaultSaveFilename(for: id)
+                HStack(spacing: 6) {
+                    Button {
+                        copyCurrentImage(id: id)
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                            .background(.white.opacity(0.16), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Copy image")
+                    .accessibilityLabel("Copy image")
+
+                    #if os(macOS)
+                    Button {
+                        saveCurrentImage(id: id)
+                    } label: {
+                        Image(systemName: "square.and.arrow.down")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                            .background(.white.opacity(0.16), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Save image")
+                    .accessibilityLabel("Save image")
+                    #endif
+
+                    ShareLink(
+                        item: GalleryShareItem(
+                            data: rawData,
+                            filename: filename,
+                            contentType: contentType(for: id)
+                        ),
+                        preview: SharePreview(filename, image: Image(platformImage: image))
+                    ) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                            .background(.white.opacity(0.16), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Share image")
+                    .accessibilityLabel("Share image")
+                }
+            }
 
             Button {
                 closeGallery()
@@ -568,6 +968,13 @@ public struct FullScreenImageGalleryView: View {
                     .foregroundStyle(.white.opacity(0.8))
             }
             Spacer()
+
+            if let id = currentAttachmentID, loadedImages[id] != nil {
+                zoomControls
+            }
+
+            Spacer()
+
             Text("Double-tap to zoom · Esc to close")
                 .font(.caption2)
                 .foregroundStyle(.white.opacity(0.55))
@@ -576,13 +983,160 @@ public struct FullScreenImageGalleryView: View {
         .padding(.vertical, 12)
     }
 
+    private var zoomControls: some View {
+        HStack(spacing: 4) {
+            Button {
+                adjustZoom(by: -Self.zoomStep)
+            } label: {
+                Image(systemName: "minus")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 26, height: 26)
+            }
+            .buttonStyle(.plain)
+            .disabled(scale <= Self.minZoomScale + 0.001)
+            .opacity(scale <= Self.minZoomScale + 0.001 ? 0.35 : 1.0)
+            .help("Zoom out")
+            .accessibilityLabel("Zoom out")
+
+            Button {
+                resetZoom()
+            } label: {
+                Text("\(Int((scale * 100).rounded()))%")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .frame(minWidth: 46, minHeight: 26)
+            }
+            .buttonStyle(.plain)
+            .help("Reset zoom to 100%")
+            .accessibilityLabel("Reset zoom to 100 percent")
+
+            Button {
+                adjustZoom(by: Self.zoomStep)
+            } label: {
+                Image(systemName: "plus")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 26, height: 26)
+            }
+            .buttonStyle(.plain)
+            .disabled(scale >= Self.maxZoomScale - 0.001)
+            .opacity(scale >= Self.maxZoomScale - 0.001 ? 0.35 : 1.0)
+            .help("Zoom in")
+            .accessibilityLabel("Zoom in")
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(.white.opacity(0.14), in: Capsule())
+    }
+
+    private func adjustZoom(by delta: CGFloat) {
+        let clamped = min(Self.maxZoomScale, max(Self.minZoomScale, scale + delta))
+        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+            scale = clamped
+            lastScale = clamped
+            if clamped <= Self.minZoomScale + 0.01 {
+                offset = .zero
+                lastOffset = .zero
+            }
+        }
+    }
+
+    private func resetZoom() {
+        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+            scale = Self.minZoomScale
+            lastScale = Self.minZoomScale
+            offset = .zero
+            lastOffset = .zero
+        }
+    }
+
+    private func defaultSaveFilename(for id: String) -> String {
+        let mime = metadataByID[id]?.mimeType
+        return MumboImageCompressor.sanitizedSaveFilename(
+            preferredName: "mumbo-\(id)",
+            mimeType: mime
+        )
+    }
+
+    private func contentType(for id: String) -> UTType {
+        switch metadataByID[id]?.mimeType.lowercased() {
+        case "image/png": return .png
+        case "image/gif": return .gif
+        case "image/webp": return .webP
+        case "image/heic": return .heic
+        case "image/tiff": return .tiff
+        default: return .jpeg
+        }
+    }
+
+    private func copyCurrentImage(id: String) {
+        guard let image = loadedImages[id] else { return }
+        #if canImport(AppKit)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects([image])
+        if let raw = loadedData[id] {
+            switch metadataByID[id]?.mimeType.lowercased() {
+            case "image/png":
+                pb.setData(raw, forType: .png)
+            case "image/tiff":
+                pb.setData(raw, forType: .tiff)
+            default:
+                break
+            }
+        }
+        showFeedback("Copied image")
+        #elseif canImport(UIKit)
+        UIPasteboard.general.image = image
+        showFeedback("Copied image")
+        #endif
+    }
+
+    #if os(macOS)
+    private func saveCurrentImage(id: String) {
+        guard let data = loadedData[id] else { return }
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = defaultSaveFilename(for: id)
+        panel.allowedContentTypes = [contentType(for: id)]
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                try data.write(to: url, options: [.atomic])
+                Task { @MainActor in
+                    showFeedback("Saved image")
+                }
+            } catch {
+                Task { @MainActor in
+                    showFeedback("Save failed")
+                }
+            }
+        }
+    }
+    #endif
+
+    private func showFeedback(_ message: String) {
+        feedbackTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.15)) {
+            actionFeedback = message
+        }
+        feedbackTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.2)) {
+                actionFeedback = nil
+            }
+        }
+    }
+
     private func stepImage(_ delta: Int) {
         let next = currentIndex + delta
         guard attachmentIDs.indices.contains(next) else { return }
         withAnimation(.easeInOut(duration: 0.2)) {
             currentIndex = next
-            scale = 1.0
-            lastScale = 1.0
+            scale = Self.minZoomScale
+            lastScale = Self.minZoomScale
             offset = .zero
             lastOffset = .zero
             dismissDragY = 0
@@ -590,6 +1144,7 @@ public struct FullScreenImageGalleryView: View {
     }
 
     private func closeGallery() {
+        feedbackTask?.cancel()
         onCleanup()
         dismiss()
     }
@@ -601,11 +1156,30 @@ public struct FullScreenImageGalleryView: View {
             let data = try await loadData(id, .original)
             if let img = MumboImageCompressor.decodePlatformImage(from: data) {
                 loadedImages[id] = img
+                loadedData[id] = data
             } else {
                 failedIDs.insert(id)
             }
         } catch {
             failedIDs.insert(id)
+        }
+    }
+}
+
+private struct GalleryShareItem: Transferable {
+    let data: Data
+    let filename: String
+    let contentType: UTType
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .image) { item in
+            item.data
+        }
+        .suggestedFileName { item in
+            MumboImageCompressor.normalizedFilename(
+                item.filename,
+                ext: item.contentType.preferredFilenameExtension ?? "jpg"
+            )
         }
     }
 }

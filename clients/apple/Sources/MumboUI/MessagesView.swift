@@ -1,6 +1,9 @@
 import MumboCore
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(iOS)
+import PhotosUI
+#endif
 #if canImport(AppKit)
 import AppKit
 #elseif canImport(UIKit)
@@ -45,20 +48,21 @@ public struct MessagesView: View {
     @State private var isLockedToBottom: Bool = true
     @State private var hasUnseenBelow: Bool = false
     @State private var scrollViewportHeight: CGFloat = 0
-    @State private var pendingAttachments: [PendingAttachment] = []
-    @State private var isCompressingImage: Bool = false
-    @State private var uploadError: String?
+    @State private var attachmentQueue = MumboPendingAttachmentQueue()
+    @State private var activeUploadTasks: [UUID: Task<Void, Never>] = [:]
+    @State private var uploadNotice: String?
     @State private var showingFileImporter: Bool = false
+    #if os(iOS)
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    #endif
     @State private var galleryPresentation: MumboGalleryPresentation?
     @State private var isDropTargeted: Bool = false
 
     private static let bottomLockThreshold: CGFloat = 24.0
     private static let bottomAnchorID = "mumbo-chat-bottom-anchor"
 
-    private struct PendingAttachment: Identifiable, Equatable {
-        let id: String
-        let preview: PlatformImage?
-        let attachment: MumboAttachment
+    private var maxAttachmentNotice: String {
+        "Maximum \(attachmentQueue.maxItems) attachments per message."
     }
 
     public init(
@@ -239,17 +243,33 @@ public struct MessagesView: View {
 
             composerArea
         }
+        #if os(macOS)
+        .onPasteCommand(of: [.image, .png, .tiff, .fileURL]) { providers in
+            handlePasteProviders(providers)
+        }
+        #endif
+        .onChange(of: channel.id) { _, newChannelID in
+            let removedIDs = attachmentQueue.scopeToChannel(newChannelID)
+            for id in removedIDs {
+                activeUploadTasks[id]?.cancel()
+                activeUploadTasks.removeValue(forKey: id)
+            }
+            uploadNotice = nil
+        }
+        #if os(iOS)
+        .onChange(of: selectedPhotoItems) { _, newItems in
+            guard !newItems.isEmpty else { return }
+            selectedPhotoItems = []
+            ingestPhotoPickerItems(newItems)
+        }
+        #endif
         .fileImporter(
             isPresented: $showingFileImporter,
             allowedContentTypes: [.image],
             allowsMultipleSelection: true
         ) { result in
             if case let .success(urls) = result {
-                Task {
-                    for url in urls {
-                        await ingestFileURL(url)
-                    }
-                }
+                enqueueFileURLs(urls)
             }
         }
         .sheet(item: $galleryPresentation) { presentation in
@@ -540,63 +560,52 @@ public struct MessagesView: View {
                 .background(Color.purple.opacity(0.12), in: Capsule())
             }
 
-            if !pendingAttachments.isEmpty || isCompressingImage || uploadError != nil {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(pendingAttachments) { item in
-                            ZStack(alignment: .topTrailing) {
-                                if let img = item.preview {
-                                    Image(platformImage: img)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(width: 56, height: 56)
-                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                } else {
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(Color.systemGray5)
-                                        .frame(width: 56, height: 56)
-                                        .overlay { Image(systemName: "photo") }
+            if !attachmentQueue.items.isEmpty || uploadNotice != nil {
+                VStack(alignment: .leading, spacing: 6) {
+                    if !attachmentQueue.items.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 10) {
+                                ForEach(attachmentQueue.items) { item in
+                                    pendingAttachmentTile(item)
                                 }
-                                Button {
-                                    pendingAttachments.removeAll { $0.id == item.id }
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(.white, .black.opacity(0.65))
-                                }
-                                .buttonStyle(.plain)
-                                .offset(x: 4, y: -4)
-                                .accessibilityLabel("Remove attachment")
                             }
+                            .padding(.top, 4)
+                            .padding(.trailing, 4)
                         }
-                        if isCompressingImage {
-                            HStack(spacing: 6) {
-                                ProgressView().controlSize(.small)
-                                Text("Compressing…")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(.horizontal, 8)
-                        }
-                        if let uploadError {
-                            Label(uploadError, systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.red)
-                                .lineLimit(1)
-                        }
+                    }
+
+                    if let uploadNotice {
+                        Label(uploadNotice, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                            .lineLimit(2)
                     }
                 }
             }
 
             HStack(alignment: .bottom, spacing: 8) {
                 if onUploadImage != nil {
+                    #if os(iOS)
+                    PhotosPicker(
+                        selection: $selectedPhotoItems,
+                        maxSelectionCount: max(1, attachmentQueue.remainingCapacity),
+                        matching: .images,
+                        photoLibrary: .shared()
+                    ) {
+                        Image(systemName: "photo.on.rectangle.angled")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!isJoined || isSending || attachmentQueue.isFull)
+                    .accessibilityLabel("Choose photos from library")
+                    #endif
+
                     Button {
                         showingFileImporter = true
                     } label: {
                         Image(systemName: "photo.badge.plus")
                     }
                     .buttonStyle(.bordered)
-                    .disabled(!isJoined || isSending || isCompressingImage)
+                    .disabled(!isJoined || isSending || attachmentQueue.isFull)
                     .help("Attach image")
                     .accessibilityLabel("Attach image")
 
@@ -606,7 +615,7 @@ public struct MessagesView: View {
                         Image(systemName: "doc.on.clipboard")
                     }
                     .buttonStyle(.bordered)
-                    .disabled(!isJoined || isSending || isCompressingImage)
+                    .disabled(!isJoined || isSending || attachmentQueue.isFull)
                     .help("Paste image from clipboard")
                     .accessibilityLabel("Paste image from clipboard")
                 }
@@ -642,6 +651,90 @@ public struct MessagesView: View {
         .background(.ultraThinMaterial)
     }
 
+    private func pendingAttachmentTile(_ item: PendingAttachmentQueueItem) -> some View {
+        let isFailed = item.status.isFailed
+        let isInFlight = item.status.isInFlight
+        return ZStack(alignment: .topTrailing) {
+            ZStack {
+                if let img = item.preview {
+                    Image(platformImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 56, height: 56)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .opacity(isInFlight ? 0.55 : 1.0)
+                } else {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.systemGray5)
+                        .frame(width: 56, height: 56)
+                        .overlay {
+                            if !isInFlight && !isFailed {
+                                Image(systemName: "photo")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                }
+
+                switch item.status {
+                case .compressing:
+                    VStack(spacing: 2) {
+                        ProgressView().controlSize(.small)
+                        Text("Opt…")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(.primary)
+                    }
+                    .padding(4)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                case .uploading:
+                    VStack(spacing: 2) {
+                        ProgressView().controlSize(.small)
+                        Text("Up…")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(.primary)
+                    }
+                    .padding(4)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                case .uploaded:
+                    EmptyView()
+                case let .failed(reason):
+                    Button {
+                        retryAttachment(localID: item.localID)
+                    } label: {
+                        VStack(spacing: 2) {
+                            Image(systemName: "arrow.clockwise.circle.fill")
+                                .font(.callout)
+                                .foregroundStyle(.white)
+                            Text("Retry")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .frame(width: 56, height: 56)
+                        .background(Color.red.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Retry upload: \(reason)")
+                    .accessibilityLabel("Retry failed attachment upload")
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(isFailed ? Color.red.opacity(0.85) : Color.primary.opacity(0.10), lineWidth: isFailed ? 1.5 : 1)
+            )
+            .help(item.status.failureMessage ?? item.filename)
+
+            Button {
+                cancelAndRemoveAttachment(localID: item.localID)
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.white, .black.opacity(0.70))
+            }
+            .buttonStyle(.plain)
+            .offset(x: 4, y: -4)
+            .accessibilityLabel(isInFlight ? "Cancel attachment upload" : "Remove attachment")
+        }
+    }
+
     private var composerPlaceholder: String {
         if !isJoined { return "Join channel to send messages…" }
         if let pm = directMessageTarget { return "PM to \(pm.displayName) (Shift+Return for newline)" }
@@ -649,20 +742,23 @@ public struct MessagesView: View {
     }
 
     private var canSubmit: Bool {
-        guard isJoined, !isSending, !isCompressingImage else { return false }
-        return !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty
+        attachmentQueue.canSubmit(
+            trimmedDraft: draftText.trimmingCharacters(in: .whitespacesAndNewlines),
+            isJoined: isJoined,
+            isSending: isSending
+        )
     }
 
     private func submit() {
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let attachments = pendingAttachments.map(\.id)
-        guard (!text.isEmpty || !attachments.isEmpty), isJoined, !isSending else { return }
+        guard canSubmit else { return }
         isSending = true
+        let submitChannelID = channel.id
         let savedDraft = draftText
-        let savedPending = pendingAttachments
+        let savedItems = attachmentQueue.takeReadyItems()
+        let attachments = savedItems.compactMap { $0.status.uploadedAttachment?.id }
         draftText = ""
-        pendingAttachments = []
-        uploadError = nil
+        uploadNotice = nil
 
         Task {
             let sent: Bool
@@ -673,81 +769,276 @@ public struct MessagesView: View {
             } else {
                 sent = await onSendMessage(text)
             }
-            if !sent {
+            if !sent && channel.id == submitChannelID {
                 draftText = savedDraft
-                pendingAttachments = savedPending
+                attachmentQueue.restoreItems(savedItems)
             }
             isSending = false
         }
     }
 
-    private func ingestFileURL(_ url: URL) async {
-        let didAccess = url.startAccessingSecurityScopedResource()
-        defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
-        guard let data = try? Data(contentsOf: url) else {
-            uploadError = "Could not read image file."
+    private func enqueueFileURLs(_ urls: [URL]) {
+        guard onUploadImage != nil else { return }
+        let remaining = attachmentQueue.remainingCapacity
+        guard remaining > 0 else {
+            uploadNotice = maxAttachmentNotice
             return
         }
-        await compressAndUpload(data: data, filename: url.lastPathComponent)
+        if urls.count > remaining {
+            uploadNotice = maxAttachmentNotice
+        }
+        let targetChannelID = channel.id
+        for url in urls.prefix(remaining) {
+            Task { @MainActor in
+                let data: Data? = await Task.detached(priority: .userInitiated) {
+                    let didAccess = url.startAccessingSecurityScopedResource()
+                    defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
+                    return try? Data(contentsOf: url)
+                }.value
+                guard channel.id == targetChannelID else { return }
+                guard let data else {
+                    uploadNotice = "Could not read image file."
+                    return
+                }
+                enqueueAndUploadImage(data: data, filename: url.lastPathComponent)
+            }
+        }
     }
 
-    private func compressAndUpload(data: Data, filename: String) async {
-        guard let onUploadImage else { return }
-        isCompressingImage = true
-        uploadError = nil
-        defer { isCompressingImage = false }
-        do {
-            let compressed = try await MumboImageCompressor.compressOffMainThread(
-                data: data,
-                filename: filename
-            )
-            let uploaded = try await onUploadImage(
-                compressed.data,
-                compressed.mimeType,
-                compressed.filename,
-                directMessageTarget?.identity
-            )
-            let preview = MumboImageCompressor.decodePlatformImage(from: compressed.data)
-            pendingAttachments.append(PendingAttachment(id: uploaded.id, preview: preview, attachment: uploaded))
-        } catch {
-            uploadError = error.localizedDescription
+    #if os(iOS)
+    private func ingestPhotoPickerItems(_ items: [PhotosPickerItem]) {
+        guard onUploadImage != nil else { return }
+        let remaining = attachmentQueue.remainingCapacity
+        guard remaining > 0 else {
+            uploadNotice = maxAttachmentNotice
+            return
         }
+        if items.count > remaining {
+            uploadNotice = maxAttachmentNotice
+        }
+        let targetChannelID = channel.id
+        for item in items.prefix(remaining) {
+            let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+            let filename = "photo.\(ext)"
+            Task { @MainActor in
+                do {
+                    guard let data = try await item.loadTransferable(type: Data.self) else {
+                        if channel.id == targetChannelID {
+                            uploadNotice = "Could not load selected photo."
+                        }
+                        return
+                    }
+                    guard channel.id == targetChannelID else { return }
+                    enqueueAndUploadImage(data: data, filename: filename)
+                } catch {
+                    if channel.id == targetChannelID {
+                        uploadNotice = "Could not load selected photo."
+                    }
+                }
+            }
+        }
+    }
+    #endif
+
+    private func enqueueAndUploadImage(data: Data, filename: String) {
+        guard onUploadImage != nil else { return }
+        guard let item = attachmentQueue.enqueue(
+            channelID: channel.id,
+            filename: filename,
+            sourceData: data
+        ) else {
+            uploadNotice = maxAttachmentNotice
+            return
+        }
+        if uploadNotice == "No image in clipboard." || uploadNotice == "Could not read image file." {
+            uploadNotice = nil
+        }
+        startUploadTask(for: item, data: data)
+    }
+
+    private func retryAttachment(localID: UUID) {
+        guard onUploadImage != nil,
+              let item = attachmentQueue.beginRetry(localID: localID, channelID: channel.id),
+              let data = item.sourceData else {
+            return
+        }
+        startUploadTask(for: item, data: data)
+    }
+
+    private func cancelAndRemoveAttachment(localID: UUID) {
+        activeUploadTasks[localID]?.cancel()
+        activeUploadTasks.removeValue(forKey: localID)
+        attachmentQueue.remove(localID: localID)
+        if !attachmentQueue.isFull && uploadNotice == maxAttachmentNotice {
+            uploadNotice = nil
+        }
+    }
+
+    private func startUploadTask(for item: PendingAttachmentQueueItem, data: Data) {
+        guard let onUploadImage else { return }
+        activeUploadTasks[item.localID]?.cancel()
+        let localID = item.localID
+        let targetChannelID = item.channelID
+        let filename = item.filename
+        let recipientID = directMessageTarget?.identity
+
+        let task = Task { @MainActor in
+            defer { activeUploadTasks.removeValue(forKey: localID) }
+            do {
+                let compressed = try await MumboImageCompressor.compressOffMainThread(
+                    data: data,
+                    filename: filename
+                )
+                guard !Task.isCancelled else { return }
+                let preview = MumboImageCompressor.decodePlatformImage(from: compressed.data)
+                guard attachmentQueue.markUploading(
+                    localID: localID,
+                    channelID: targetChannelID,
+                    filename: compressed.filename,
+                    preview: preview
+                ) else {
+                    return
+                }
+                let uploaded = try await onUploadImage(
+                    compressed.data,
+                    compressed.mimeType,
+                    compressed.filename,
+                    recipientID
+                )
+                guard !Task.isCancelled else { return }
+                attachmentQueue.markUploaded(
+                    localID: localID,
+                    channelID: targetChannelID,
+                    attachment: uploaded,
+                    preview: preview
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                attachmentQueue.markFailed(
+                    localID: localID,
+                    channelID: targetChannelID,
+                    errorMessage: error.localizedDescription
+                )
+            }
+        }
+        activeUploadTasks[localID] = task
     }
 
     private func pasteImageFromClipboard() {
+        guard onUploadImage != nil else { return }
+        guard !attachmentQueue.isFull else {
+            uploadNotice = maxAttachmentNotice
+            return
+        }
         #if canImport(AppKit)
         let pb = NSPasteboard.general
         if let tiff = pb.data(forType: .tiff) {
-            Task { await compressAndUpload(data: tiff, filename: "pasted-image.jpg") }
+            enqueueAndUploadImage(data: tiff, filename: "pasted-image.jpg")
             return
         }
         if let png = pb.data(forType: .png) {
-            Task { await compressAndUpload(data: png, filename: "pasted-image.png") }
+            enqueueAndUploadImage(data: png, filename: "pasted-image.png")
             return
         }
         #elseif canImport(UIKit)
         if let image = UIPasteboard.general.image, let jpeg = image.jpegData(compressionQuality: 0.9) {
-            Task { await compressAndUpload(data: jpeg, filename: "pasted-image.jpg") }
+            enqueueAndUploadImage(data: jpeg, filename: "pasted-image.jpg")
             return
         }
         #endif
-        uploadError = "No image in clipboard."
+        uploadNotice = "No image in clipboard."
     }
 
-    private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {
-        guard onUploadImage != nil else { return false }
-        var accepted = false
+    #if os(macOS)
+    private func handlePasteProviders(_ providers: [NSItemProvider]) {
+        guard onUploadImage != nil, isJoined, !isSending else { return }
+        guard !attachmentQueue.isFull else {
+            uploadNotice = maxAttachmentNotice
+            return
+        }
+        let targetChannelID = channel.id
         for provider in providers {
-            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-                accepted = true
+            if provider.hasItemConformingToTypeIdentifier(UTType.png.identifier) {
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.png.identifier) { data, _ in
+                    guard let data else { return }
+                    Task { @MainActor in
+                        guard channel.id == targetChannelID else { return }
+                        enqueueAndUploadImage(data: data, filename: "pasted-image.png")
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.tiff.identifier) {
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.tiff.identifier) { data, _ in
+                    guard let data else { return }
+                    Task { @MainActor in
+                        guard channel.id == targetChannelID else { return }
+                        enqueueAndUploadImage(data: data, filename: "pasted-image.jpg")
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
                 provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
                     guard let data else { return }
                     Task { @MainActor in
-                        await compressAndUpload(data: data, filename: "dropped-image.jpg")
+                        guard channel.id == targetChannelID else { return }
+                        enqueueAndUploadImage(data: data, filename: "pasted-image.jpg")
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    let url: URL?
+                    if let data = item as? Data {
+                        url = URL(dataRepresentation: data, relativeTo: nil)
+                    } else {
+                        url = item as? URL
+                    }
+                    guard let url,
+                          let type = UTType(filenameExtension: url.pathExtension),
+                          type.conforms(to: .image) else {
+                        return
+                    }
+                    Task { @MainActor in
+                        guard channel.id == targetChannelID else { return }
+                        enqueueFileURLs([url])
+                    }
+                }
+            }
+        }
+    }
+    #endif
+
+    private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {
+        guard onUploadImage != nil else { return false }
+        let remaining = attachmentQueue.remainingCapacity
+        guard remaining > 0 else {
+            uploadNotice = maxAttachmentNotice
+            return false
+        }
+        let targetChannelID = channel.id
+        var accepted = false
+        var acceptedCount = 0
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                accepted = true
+                if acceptedCount >= remaining {
+                    uploadNotice = maxAttachmentNotice
+                    continue
+                }
+                acceptedCount += 1
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    guard let data else { return }
+                    Task { @MainActor in
+                        guard channel.id == targetChannelID else { return }
+                        enqueueAndUploadImage(data: data, filename: "dropped-image.jpg")
                     }
                 }
             } else if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
                 accepted = true
+                if acceptedCount >= remaining {
+                    uploadNotice = maxAttachmentNotice
+                    continue
+                }
+                acceptedCount += 1
                 provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
                     let url: URL?
                     if let data = item as? Data {
@@ -757,7 +1048,8 @@ public struct MessagesView: View {
                     }
                     guard let url else { return }
                     Task { @MainActor in
-                        await ingestFileURL(url)
+                        guard channel.id == targetChannelID else { return }
+                        enqueueFileURLs([url])
                     }
                 }
             }
