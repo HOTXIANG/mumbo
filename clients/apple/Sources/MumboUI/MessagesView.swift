@@ -83,13 +83,18 @@ public struct MessagesView: View {
     @State private var showingFileImporter: Bool = false
     #if os(iOS)
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
-    @State private var quickLookPresentation: MumboQuickLookPresentation?
-    #endif
+    @State private var quickLookSession: NativeQuickLookSession?
+    @State private var quickLookState = MumboQuickLookStateMachine()
     @State private var openingAttachmentID: String?
+    @StateObject private var previewExporterHolder = PreviewExporterHolder()
+    #elseif os(macOS)
+    @StateObject private var macQuickLookController = MacQuickLookPanelController()
+    @State private var isMacQuickLookOpen: Bool = false
+    #endif
     @State private var previewNotice: String?
     @State private var isDropTargeted: Bool = false
-    @FocusState private var isComposerFocused: Bool
-    @StateObject private var previewExporterHolder = PreviewExporterHolder()
+    @State private var isComposerFocused: Bool = false
+    @StateObject private var quickLookFrameStore = MumboQuickLookFrameStore()
     @Environment(\.colorScheme) private var colorScheme
 
     private static let bottomAnchorID = "mumbo-chat-bottom-anchor"
@@ -147,6 +152,30 @@ public struct MessagesView: View {
         }
     }
 
+    private var activeOpeningAttachmentID: String? {
+        #if os(macOS)
+        macQuickLookController.openingAttachmentID
+        #else
+        openingAttachmentID
+        #endif
+    }
+
+    private var activePreviewNotice: String? {
+        #if os(macOS)
+        previewNotice ?? macQuickLookController.lastErrorMessage
+        #else
+        previewNotice
+        #endif
+    }
+
+    private var isQuickLookOpen: Bool {
+        #if os(macOS)
+        isMacQuickLookOpen
+        #else
+        quickLookState.isOpen
+        #endif
+    }
+
     public var body: some View {
         let timeline = MumboMessageGrouper.group(visibleMessages)
 
@@ -197,17 +226,33 @@ public struct MessagesView: View {
                         }
                         .padding(.horizontal, MumboChatStyle.timelineHorizontalPadding)
                         .padding(.vertical, MumboChatStyle.timelineVerticalPadding)
-                    }
-                    .coordinateSpace(name: "mumbo-chat-scroll")
-                    .background(
-                        GeometryReader { geo in
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background {
                             Color.clear
-                                .onAppear { scrollViewportHeight = geo.size.height }
-                                .onChange(of: geo.size.height) { _, newHeight in
-                                    scrollViewportHeight = newHeight
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    dismissComposerFocus()
                                 }
                         }
-                    )
+                    }
+                    .coordinateSpace(name: "mumbo-chat-scroll")
+                    .background {
+                        ZStack {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    dismissComposerFocus()
+                                }
+                            GeometryReader { geo in
+                                Color.clear
+                                    .onAppear { scrollViewportHeight = geo.size.height }
+                                    .onChange(of: geo.size.height) { _, newHeight in
+                                        scrollViewportHeight = newHeight
+                                    }
+                            }
+                            .allowsHitTesting(false)
+                        }
+                    }
                     .onPreferenceChange(BottomAnchorOffsetKey.self) { bottomMaxY in
                         guard scrollViewportHeight > 0 else { return }
                         let distanceFromBottom = bottomMaxY - scrollViewportHeight
@@ -278,8 +323,29 @@ public struct MessagesView: View {
             }
         }
         #if os(macOS)
+        .background {
+            MacQuickLookAnchorView(
+                controller: macQuickLookController,
+                frameStore: quickLookFrameStore,
+                isComposerFocused: isComposerFocused,
+                onSpacebarOpen: { targetID in
+                    openAttachmentByID(targetID)
+                }
+            )
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
         .onPasteCommand(of: [.image, .png, .tiff, .fileURL]) { providers in
             handlePasteProviders(providers)
+        }
+        .onChange(of: macQuickLookController.isOpen) { _, open in
+            isMacQuickLookOpen = open
+        }
+        .onAppear {
+            macQuickLookController.onStateChanged = { open in
+                isMacQuickLookOpen = open
+            }
         }
         #endif
         .onChange(of: channel.id) { _, newChannelID in
@@ -288,6 +354,7 @@ public struct MessagesView: View {
                 activeUploadTasks[id]?.cancel()
                 activeUploadTasks.removeValue(forKey: id)
             }
+            dismissQuickLookForChannelSwitch()
             uploadNotice = nil
             previewNotice = nil
         }
@@ -297,15 +364,15 @@ public struct MessagesView: View {
             selectedPhotoItems = []
             ingestPhotoPickerItems(newItems)
         }
-        .fullScreenCover(item: $quickLookPresentation, onDismiss: {
-            previewExporterHolder.exporter.cleanup()
-            onCleanupGalleryPreviews?()
-        }) { presentation in
-            QuickLookPreviewSheet(
-                fileURLs: presentation.fileURLs,
-                initialIndex: presentation.initialIndex,
+        .fullScreenCover(item: $quickLookSession, onDismiss: {
+            cleanupIOSQuickLookSession()
+        }) { session in
+            NativeQuickLookSheet(
+                items: session.items,
+                initialIndex: session.initialIndex,
+                frameStore: quickLookFrameStore,
                 onDismiss: {
-                    quickLookPresentation = nil
+                    quickLookSession = nil
                 }
             )
             .ignoresSafeArea()
@@ -324,13 +391,12 @@ public struct MessagesView: View {
             #if os(iOS)
             // Presenting `.fullScreenCover` can trigger `onDisappear` on the underlying
             // view while QuickLook is still open; only clean up when no cover is active.
-            if quickLookPresentation == nil {
-                previewExporterHolder.exporter.cleanup()
-                onCleanupGalleryPreviews?()
+            if quickLookSession == nil {
+                cleanupIOSQuickLookSession()
             }
             #else
-            // On macOS, Preview.app reads exported files asynchronously via `MumboPreviewFileExporter.shared`
-            // and cleans up on `NSApplication.willTerminateNotification`; do not delete on view disappear.
+            macQuickLookController.dismiss()
+            quickLookFrameStore.clearAll()
             onCleanupGalleryPreviews?()
             #endif
         }
@@ -380,11 +446,17 @@ public struct MessagesView: View {
         .frame(maxWidth: .infinity)
         .padding(.top, 48)
         .padding(.horizontal, 24)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            dismissComposerFocus()
+        }
     }
 
     private func systemEventPill(_ event: MumboChatMessage) -> some View {
         HStack {
             Spacer()
+                .contentShape(Rectangle())
+                .onTapGesture { dismissComposerFocus() }
             HStack(spacing: 6) {
                 Image(systemName: systemEventIcon(event.systemEventKey))
                     .font(.caption2)
@@ -400,6 +472,8 @@ public struct MessagesView: View {
             .padding(.vertical, 5)
             .modifier(ChatGlassCapsuleModifier(isElevated: false))
             Spacer()
+                .contentShape(Rectangle())
+                .onTapGesture { dismissComposerFocus() }
         }
         .padding(.vertical, 2)
         .accessibilityLabel(event.body)
@@ -419,7 +493,11 @@ public struct MessagesView: View {
         let isFriend = social?.isFriend ?? false
         let customNote = social?.note
         return HStack(spacing: 8) {
-            if isMine && !isPM { Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer) }
+            if isMine && !isPM {
+                Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
+                    .contentShape(Rectangle())
+                    .onTapGesture { dismissComposerFocus() }
+            }
 
             HStack(spacing: 6) {
                 if isPM {
@@ -463,9 +541,18 @@ public struct MessagesView: View {
             .padding(.vertical, MumboChatStyle.headerVerticalPadding)
             .modifier(ChatGlassCapsuleModifier(isElevated: false))
 
-            if !isMine || isPM { Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer) }
+            if !isMine || isPM {
+                Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
+                    .contentShape(Rectangle())
+                    .onTapGesture { dismissComposerFocus() }
+            }
         }
         .padding(.top, 2)
+        .background {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture { dismissComposerFocus() }
+        }
     }
 
     private func avatarInitial(name: String, isMine: Bool) -> some View {
@@ -491,7 +578,11 @@ public struct MessagesView: View {
             return .incoming
         }()
         return HStack(alignment: .bottom, spacing: 6) {
-            if isMine && !isPM { Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer) }
+            if isMine && !isPM {
+                Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
+                    .contentShape(Rectangle())
+                    .onTapGesture { dismissComposerFocus() }
+            }
 
             VStack(alignment: isMine && !isPM ? .trailing : .leading, spacing: 6) {
                 if !message.body.isEmpty {
@@ -515,9 +606,24 @@ public struct MessagesView: View {
                                     maxWidth: MumboChatStyle.imageMaxWidth,
                                     maxHeight: MumboChatStyle.imageMaxHeight,
                                     cornerRadius: MumboChatStyle.attachmentCornerRadius,
-                                    isOpening: openingAttachmentID == attID,
+                                    isOpening: activeOpeningAttachmentID == attID,
+                                    frameStore: quickLookFrameStore,
+                                    onHoverChange: { hovering in
+                                        #if os(macOS)
+                                        if hovering {
+                                            macQuickLookController.setHovered(attID)
+                                        } else {
+                                            macQuickLookController.clearHoveredIfMatching(attID)
+                                        }
+                                        #endif
+                                    },
                                     loadData: onLoadAttachmentData,
                                     onTap: {
+                                        #if os(macOS)
+                                        macQuickLookController.setSelected(attID)
+                                        #else
+                                        quickLookState.setSelected(attID)
+                                        #endif
                                         openAttachmentInNativeViewer(
                                             attachmentIDs: message.attachmentIDs,
                                             initialIndex: index
@@ -538,7 +644,16 @@ public struct MessagesView: View {
                 deliveryStatusRow(for: message)
             }
 
-            if !isMine || isPM { Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer) }
+            if !isMine || isPM {
+                Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
+                    .contentShape(Rectangle())
+                    .onTapGesture { dismissComposerFocus() }
+            }
+        }
+        .background {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture { dismissComposerFocus() }
         }
     }
 
@@ -604,7 +719,7 @@ public struct MessagesView: View {
                 .overlay(Capsule().strokeBorder(Color.purple.opacity(0.32), lineWidth: 1))
             }
 
-            if let activeNotice = previewNotice ?? uploadNotice {
+            if let activeNotice = activePreviewNotice ?? uploadNotice {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.caption2)
@@ -676,46 +791,39 @@ public struct MessagesView: View {
                     .disabled(!isJoined || isSending || attachmentQueue.isFull)
                     .help("Attach image")
                     .accessibilityLabel("Attach image")
-
-                    Button {
-                        pasteImageFromClipboard()
-                    } label: {
-                        Image(systemName: "doc.on.clipboard")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(isJoined && !isSending && !attachmentQueue.isFull ? Color.primary : Color.secondary)
-                            .frame(width: MumboChatStyle.composerButtonSize, height: MumboChatStyle.composerButtonSize)
-                            .modifier(ChatCircularGlassButtonModifier())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!isJoined || isSending || attachmentQueue.isFull)
-                    .help("Paste image from clipboard")
-                    .accessibilityLabel("Paste image from clipboard")
                 }
 
-                TextField(
-                    composerPlaceholder,
+                PasteInterceptingTextInput(
                     text: $draftText,
-                    axis: .vertical
+                    placeholder: composerPlaceholder,
+                    isEnabled: isJoined && !isSending,
+                    isFocused: $isComposerFocused,
+                    isQuickLookOpen: isQuickLookOpen,
+                    maxLines: 5,
+                    minHeight: max(18, MumboChatStyle.composerButtonSize - 16),
+                    accessibilityLabel: composerPlaceholder,
+                    remainingCapacity: { attachmentQueue.remainingCapacity },
+                    onSubmit: { submit() },
+                    onPasteImages: { images, totalCount in
+                        handlePastedImages(images, totalCount: totalCount)
+                    },
+                    onPasteImageURLs: { urls, totalCount in
+                        handlePastedImageURLs(urls, totalCount: totalCount)
+                    },
+                    onDismissFocus: {
+                        dismissComposerFocus()
+                    }
                 )
-                .textFieldStyle(.plain)
-                .focused($isComposerFocused)
-                #if os(macOS)
-                .focusEffectDisabled()
-                #endif
-                .lineLimit(1...5)
-                .disabled(!isJoined || isSending)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
                 .frame(minHeight: MumboChatStyle.composerButtonSize)
-                .modifier(ChatComposerFieldGlassModifier(isFocused: isComposerFocused))
-                .onKeyPress(keys: [.return]) { press in
-                    if press.modifiers.contains(.shift) || press.modifiers.contains(.option) {
-                        draftText.append("\n")
-                        return .handled
+                .contentShape(RoundedRectangle(cornerRadius: MumboChatStyle.composerFieldCornerRadius, style: .continuous))
+                .onTapGesture {
+                    if isJoined && !isSending {
+                        isComposerFocused = true
                     }
-                    submit()
-                    return .handled
                 }
+                .modifier(ChatComposerFieldGlassModifier(isFocused: isComposerFocused))
 
                 Button {
                     submit()
@@ -734,15 +842,22 @@ public struct MessagesView: View {
         .padding(.horizontal, MumboChatStyle.composerHorizontalPadding)
         .padding(.vertical, MumboChatStyle.composerVerticalPadding)
         .background {
-            LinearGradient(
-                colors: [
-                    Color.clear,
-                    (colorScheme == .light ? Color.white : Color.black).opacity(0.18)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .allowsHitTesting(false)
+            ZStack {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        dismissComposerFocus()
+                    }
+                LinearGradient(
+                    colors: [
+                        Color.clear,
+                        (colorScheme == .light ? Color.white : Color.black).opacity(0.18)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .allowsHitTesting(false)
+            }
         }
     }
 
@@ -842,24 +957,85 @@ public struct MessagesView: View {
         }
     }
 
+    private func dismissComposerFocus() {
+        guard MumboPasteInspector.shouldDismissFocusOnBlankClick(
+            isComposerFocused: isComposerFocused,
+            isQuickLookOpen: isQuickLookOpen,
+            isInteractiveControlHit: false
+        ) else {
+            return
+        }
+        isComposerFocused = false
+        #if os(macOS)
+        NSApp.keyWindow?.makeFirstResponder(nil)
+        #elseif os(iOS)
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        #endif
+    }
+
+    private func openAttachmentByID(_ attachmentID: String) {
+        for message in visibleMessages {
+            if let index = message.attachmentIDs.firstIndex(of: attachmentID) {
+                openAttachmentInNativeViewer(
+                    attachmentIDs: message.attachmentIDs,
+                    initialIndex: index
+                )
+                return
+            }
+        }
+        openAttachmentInNativeViewer(attachmentIDs: [attachmentID], initialIndex: 0)
+    }
+
+    private func dismissQuickLookForChannelSwitch() {
+        #if os(macOS)
+        macQuickLookController.resetForChannelSwitch()
+        isMacQuickLookOpen = false
+        #elseif os(iOS)
+        quickLookSession = nil
+        cleanupIOSQuickLookSession()
+        quickLookState.resetForChannelSwitch()
+        #endif
+        quickLookFrameStore.clearAll()
+    }
+
+    #if os(iOS)
+    private func cleanupIOSQuickLookSession() {
+        quickLookState.close()
+        openingAttachmentID = nil
+        previewExporterHolder.cleanupAndReset()
+        onCleanupGalleryPreviews?()
+    }
+    #endif
+
     private func openAttachmentInNativeViewer(
         attachmentIDs: [String],
         initialIndex: Int
     ) {
         guard let onLoadAttachmentData,
-              attachmentIDs.indices.contains(initialIndex),
-              openingAttachmentID == nil else {
+              attachmentIDs.indices.contains(initialIndex) else {
             return
         }
-        let targetID = attachmentIDs[initialIndex]
-        openingAttachmentID = targetID
         previewNotice = nil
 
         #if os(macOS)
-        let exporter = MumboPreviewFileExporter.shared
-        #else
-        let exporter = previewExporterHolder.exporter
-        #endif
+        macQuickLookController.present(
+            attachmentIDs: attachmentIDs,
+            initialIndex: initialIndex,
+            metadataByID: attachmentsByID,
+            loadData: onLoadAttachmentData
+        )
+        #elseif os(iOS)
+        let targetID = attachmentIDs[initialIndex]
+        openingAttachmentID = targetID
+        let exporter = previewExporterHolder.beginNewSessionExporter()
+        guard let generation = quickLookState.beginOpen(
+            attachmentIDs: attachmentIDs,
+            initialIndex: initialIndex
+        ) else {
+            exporter.cleanup()
+            openingAttachmentID = nil
+            return
+        }
         let metadataSnapshot = attachmentsByID
 
         Task { @MainActor in
@@ -870,41 +1046,55 @@ public struct MessagesView: View {
             }
             do {
                 let data = try await onLoadAttachmentData(targetID, .original)
+                guard quickLookState.shouldApplyAsyncResult(for: generation) else {
+                    exporter.cleanup()
+                    return
+                }
                 let meta = metadataSnapshot[targetID]
                 let fileURL = try exporter.exportPreviewData(
                     data,
                     preferredName: "mumbo-\(targetID)",
                     mimeType: meta?.mimeType
                 )
-                #if os(macOS)
-                if !openImageInSystemPreview(fileURL) {
-                    previewNotice = "Could not open image in system Preview."
-                }
-                #elseif os(iOS)
-                var urls: [URL] = []
+                var items: [NativeQuickLookItem] = []
                 var resolvedIndex = 0
                 for (idx, attID) in attachmentIDs.enumerated() {
+                    guard quickLookState.shouldApplyAsyncResult(for: generation) else {
+                        exporter.cleanup()
+                        return
+                    }
                     if idx == initialIndex {
-                        resolvedIndex = urls.count
-                        urls.append(fileURL)
+                        resolvedIndex = items.count
+                        items.append(NativeQuickLookItem(attachmentID: attID, fileURL: fileURL))
                     } else if let siblingData = try? await onLoadAttachmentData(attID, .original),
+                              quickLookState.shouldApplyAsyncResult(for: generation),
                               let siblingURL = try? exporter.exportPreviewData(
                                 siblingData,
                                 preferredName: "mumbo-\(attID)",
                                 mimeType: metadataSnapshot[attID]?.mimeType
                               ) {
-                        urls.append(siblingURL)
+                        items.append(NativeQuickLookItem(attachmentID: attID, fileURL: siblingURL))
                     }
                 }
-                quickLookPresentation = MumboQuickLookPresentation(
-                    fileURLs: urls.isEmpty ? [fileURL] : urls,
+                guard quickLookState.shouldApplyAsyncResult(for: generation) else {
+                    exporter.cleanup()
+                    return
+                }
+                quickLookSession = NativeQuickLookSession(
+                    items: items.isEmpty ? [NativeQuickLookItem(attachmentID: targetID, fileURL: fileURL)] : items,
                     initialIndex: resolvedIndex
                 )
-                #endif
             } catch {
+                guard quickLookState.shouldApplyAsyncResult(for: generation) else {
+                    exporter.cleanup()
+                    return
+                }
+                quickLookState.close()
+                exporter.cleanup()
                 previewNotice = "Failed to open image: \(error.localizedDescription)"
             }
         }
+        #endif
     }
 
     private var composerPlaceholder: String {
@@ -1098,29 +1288,23 @@ public struct MessagesView: View {
         activeUploadTasks[localID] = task
     }
 
-    private func pasteImageFromClipboard() {
-        guard onUploadImage != nil else { return }
-        guard !attachmentQueue.isFull else {
+    private func handlePastedImages(_ images: [MumboPastedImage], totalCount: Int) {
+        guard onUploadImage != nil, isJoined, !isSending else { return }
+        if images.isEmpty || totalCount > images.count {
             uploadNotice = maxAttachmentNotice
-            return
         }
-        #if canImport(AppKit)
-        let pb = NSPasteboard.general
-        if let tiff = pb.data(forType: .tiff) {
-            enqueueAndUploadImage(data: tiff, filename: "pasted-image.jpg")
-            return
+        for image in images {
+            enqueueAndUploadImage(data: image.data, filename: image.filename)
         }
-        if let png = pb.data(forType: .png) {
-            enqueueAndUploadImage(data: png, filename: "pasted-image.png")
-            return
+    }
+
+    private func handlePastedImageURLs(_ urls: [URL], totalCount: Int) {
+        guard onUploadImage != nil, isJoined, !isSending else { return }
+        if urls.isEmpty || totalCount > urls.count {
+            uploadNotice = maxAttachmentNotice
+            if urls.isEmpty { return }
         }
-        #elseif canImport(UIKit)
-        if let image = UIPasteboard.general.image, let jpeg = image.jpegData(compressionQuality: 0.9) {
-            enqueueAndUploadImage(data: jpeg, filename: "pasted-image.jpg")
-            return
-        }
-        #endif
-        uploadNotice = "No image in clipboard."
+        enqueueFileURLs(urls)
     }
 
     #if os(macOS)
@@ -1131,32 +1315,23 @@ public struct MessagesView: View {
             return
         }
         let targetChannelID = channel.id
+        var remaining = attachmentQueue.remainingCapacity
         for provider in providers {
-            if provider.hasItemConformingToTypeIdentifier(UTType.png.identifier) {
-                provider.loadDataRepresentation(forTypeIdentifier: UTType.png.identifier) { data, _ in
-                    guard let data else { return }
+            if let preferredUTI = MumboPasteInspector.preferredImageTypeIdentifier(for: provider) {
+                guard remaining > 0 else {
+                    uploadNotice = maxAttachmentNotice
+                    break
+                }
+                remaining -= 1
+                let info = MumboPasteInspector.filenameAndMIME(forUTI: preferredUTI)
+                provider.loadDataRepresentation(forTypeIdentifier: preferredUTI) { data, _ in
+                    guard let data, !data.isEmpty else { return }
                     Task { @MainActor in
                         guard channel.id == targetChannelID else { return }
-                        enqueueAndUploadImage(data: data, filename: "pasted-image.png")
+                        enqueueAndUploadImage(data: data, filename: info.filename)
                     }
                 }
-            } else if provider.hasItemConformingToTypeIdentifier(UTType.tiff.identifier) {
-                provider.loadDataRepresentation(forTypeIdentifier: UTType.tiff.identifier) { data, _ in
-                    guard let data else { return }
-                    Task { @MainActor in
-                        guard channel.id == targetChannelID else { return }
-                        enqueueAndUploadImage(data: data, filename: "pasted-image.jpg")
-                    }
-                }
-            } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
-                    guard let data else { return }
-                    Task { @MainActor in
-                        guard channel.id == targetChannelID else { return }
-                        enqueueAndUploadImage(data: data, filename: "pasted-image.jpg")
-                    }
-                }
-            } else if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            } else if MumboPasteInspector.isFileURLProvider(provider) {
                 provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
                     let url: URL?
                     if let data = item as? Data {
@@ -1164,9 +1339,7 @@ public struct MessagesView: View {
                     } else {
                         url = item as? URL
                     }
-                    guard let url,
-                          let type = UTType(filenameExtension: url.pathExtension),
-                          type.conforms(to: .image) else {
+                    guard let url, MumboPasteInspector.isImageFileURL(url) else {
                         return
                     }
                     Task { @MainActor in
@@ -1190,21 +1363,23 @@ public struct MessagesView: View {
         var accepted = false
         var acceptedCount = 0
         for provider in providers {
-            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+            if let preferredUTI = MumboPasteInspector.preferredImageTypeIdentifier(for: provider) {
                 accepted = true
                 if acceptedCount >= remaining {
                     uploadNotice = maxAttachmentNotice
                     continue
                 }
                 acceptedCount += 1
-                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
-                    guard let data else { return }
+                let info = MumboPasteInspector.filenameAndMIME(forUTI: preferredUTI)
+                let filename = info.filename.replacingOccurrences(of: "pasted-image.", with: "dropped-image.")
+                provider.loadDataRepresentation(forTypeIdentifier: preferredUTI) { data, _ in
+                    guard let data, !data.isEmpty else { return }
                     Task { @MainActor in
                         guard channel.id == targetChannelID else { return }
-                        enqueueAndUploadImage(data: data, filename: "dropped-image.jpg")
+                        enqueueAndUploadImage(data: data, filename: filename)
                     }
                 }
-            } else if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            } else if MumboPasteInspector.isFileURLProvider(provider) {
                 accepted = true
                 if acceptedCount >= remaining {
                     uploadNotice = maxAttachmentNotice
@@ -1218,7 +1393,7 @@ public struct MessagesView: View {
                     } else {
                         url = item as? URL
                     }
-                    guard let url else { return }
+                    guard let url, MumboPasteInspector.isImageFileURL(url) else { return }
                     Task { @MainActor in
                         guard channel.id == targetChannelID else { return }
                         enqueueFileURLs([url])
@@ -1230,9 +1405,30 @@ public struct MessagesView: View {
     }
 }
 
+#if os(iOS)
 private final class PreviewExporterHolder: ObservableObject {
-    let exporter = MumboPreviewFileExporter()
+    private var activeExporter: MumboPreviewFileExporter?
+
+    func beginNewSessionExporter() -> MumboPreviewFileExporter {
+        activeExporter?.cleanup()
+        let exporter = MumboPreviewFileExporter(
+            registerTerminationObserver: true,
+            cleanupOnDeinit: true
+        )
+        activeExporter = exporter
+        return exporter
+    }
+
+    func cleanupAndReset() {
+        activeExporter?.cleanup()
+        activeExporter = nil
+    }
+
+    deinit {
+        activeExporter?.cleanup()
+    }
 }
+#endif
 
 private struct ChatGlassCapsuleModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme

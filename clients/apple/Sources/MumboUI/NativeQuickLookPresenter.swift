@@ -1,0 +1,1048 @@
+import Foundation
+import MumboCore
+import SwiftUI
+#if os(macOS)
+import AppKit
+import Quartz
+#elseif os(iOS)
+import QuickLook
+import UIKit
+#endif
+
+// MARK: - Shared Thumbnail Frame Store & Pure State Machine
+
+/// Tracks live screen-space (macOS) or window-space (iOS) thumbnail frames and decoded preview
+/// images keyed by `attachmentID`, enabling native Quick Look zoom/morph transitions.
+@MainActor
+public final class MumboQuickLookFrameStore: ObservableObject {
+    private var frames: [String: CGRect] = [:]
+    private var frameResolvers: [String: () -> CGRect] = [:]
+    private var images: [String: PlatformImage] = [:]
+
+    public init() {}
+
+    public func register(attachmentID: String, frame: CGRect, image: PlatformImage? = nil) {
+        if Self.isValidFrame(frame) {
+            frames[attachmentID] = frame
+        }
+        if let image {
+            images[attachmentID] = image
+        }
+    }
+
+    public func updateFrame(attachmentID: String, frame: CGRect) {
+        if Self.isValidFrame(frame) {
+            frames[attachmentID] = frame
+        } else {
+            frames.removeValue(forKey: attachmentID)
+        }
+    }
+
+    public func setFrameResolver(attachmentID: String, resolver: (() -> CGRect)?) {
+        if let resolver {
+            frameResolvers[attachmentID] = resolver
+        } else {
+            frameResolvers.removeValue(forKey: attachmentID)
+        }
+    }
+
+    public func updateImage(attachmentID: String, image: PlatformImage?) {
+        if let image {
+            images[attachmentID] = image
+        } else {
+            images.removeValue(forKey: attachmentID)
+        }
+    }
+
+    public func unregister(attachmentID: String) {
+        frames.removeValue(forKey: attachmentID)
+        frameResolvers.removeValue(forKey: attachmentID)
+        images.removeValue(forKey: attachmentID)
+    }
+
+    public func frame(for attachmentID: String) -> CGRect {
+        if let resolver = frameResolvers[attachmentID] {
+            let live = resolver()
+            if Self.isValidFrame(live) {
+                return live
+            }
+            return .zero
+        }
+        guard let rect = frames[attachmentID], Self.isValidFrame(rect) else {
+            return .zero
+        }
+        return rect
+    }
+
+    public func image(for attachmentID: String) -> PlatformImage? {
+        images[attachmentID]
+    }
+
+    public func clearAll() {
+        frames.removeAll()
+        frameResolvers.removeAll()
+        images.removeAll()
+    }
+
+    public var registeredAttachmentIDs: Set<String> {
+        Set(frames.keys).union(frameResolvers.keys).union(images.keys)
+    }
+
+    private static func isValidFrame(_ rect: CGRect) -> Bool {
+        rect.origin.x.isFinite
+            && rect.origin.y.isFinite
+            && rect.size.width.isFinite
+            && rect.size.height.isFinite
+            && rect.size.width > 0
+            && rect.size.height > 0
+    }
+}
+
+/// Pure, offline-testable state machine governing in-app Quick Look presentation lifecycle,
+/// monotonic async-fetch generations, Spacebar/Esc gating, and sibling arrow stepping.
+public struct MumboQuickLookStateMachine: Equatable, Sendable {
+    public enum SpacebarAction: Equatable, Sendable {
+        case ignored
+        case close
+        case open(attachmentID: String)
+    }
+
+    public private(set) var isOpen: Bool = false
+    public private(set) var attachmentIDs: [String] = []
+    public private(set) var currentIndex: Int = 0
+    public private(set) var requestGeneration: UInt64 = 0
+    public private(set) var hoveredAttachmentID: String?
+    public private(set) var selectedAttachmentID: String?
+
+    public init() {}
+
+    public var currentAttachmentID: String? {
+        guard attachmentIDs.indices.contains(currentIndex) else { return nil }
+        return attachmentIDs[currentIndex]
+    }
+
+    public mutating func setHovered(_ attachmentID: String?) {
+        hoveredAttachmentID = attachmentID
+    }
+
+    public mutating func clearHoveredIfMatching(_ attachmentID: String) {
+        if hoveredAttachmentID == attachmentID {
+            hoveredAttachmentID = nil
+        }
+    }
+
+    public mutating func setSelected(_ attachmentID: String?) {
+        selectedAttachmentID = attachmentID
+    }
+
+    /// Starts a new presentation session, returning a monotonic generation token that guards
+    /// async `.original` image downloads against reopening a dismissed or replaced panel.
+    @discardableResult
+    public mutating func beginOpen(attachmentIDs: [String], initialIndex: Int) -> UInt64? {
+        guard !attachmentIDs.isEmpty else { return nil }
+        requestGeneration &+= 1
+        self.attachmentIDs = attachmentIDs
+        self.currentIndex = max(0, min(initialIndex, attachmentIDs.count - 1))
+        self.isOpen = true
+        self.selectedAttachmentID = attachmentIDs[self.currentIndex]
+        return requestGeneration
+    }
+
+    /// Returns `true` only when `generation` matches the currently open session.
+    public func shouldApplyAsyncResult(for generation: UInt64) -> Bool {
+        isOpen && generation == requestGeneration
+    }
+
+    /// Closes the active session and invalidates all in-flight async fetch tokens.
+    public mutating func close() {
+        requestGeneration &+= 1
+        isOpen = false
+        attachmentIDs = []
+        currentIndex = 0
+    }
+
+    /// Resets session and hover/selection state on channel switch.
+    public mutating func resetForChannelSwitch() {
+        close()
+        hoveredAttachmentID = nil
+        selectedAttachmentID = nil
+    }
+
+    /// Steps the current item index by `delta`, clamped to `[0, count - 1]`.
+    /// Returns the new index when changed, or `nil` when closed or already at a boundary.
+    @discardableResult
+    public mutating func step(by delta: Int) -> Int? {
+        guard isOpen, !attachmentIDs.isEmpty else { return nil }
+        let next = max(0, min(currentIndex + delta, attachmentIDs.count - 1))
+        guard next != currentIndex else { return nil }
+        currentIndex = next
+        selectedAttachmentID = attachmentIDs[next]
+        return next
+    }
+
+    /// Syncs the tracked index with the native panel when AppKit/UIKit advances the preview item.
+    public mutating func syncCurrentIndex(_ index: Int) {
+        guard isOpen, !attachmentIDs.isEmpty else { return }
+        let clamped = max(0, min(index, attachmentIDs.count - 1))
+        currentIndex = clamped
+        selectedAttachmentID = attachmentIDs[clamped]
+    }
+
+    /// Resolves Spacebar intent while strictly refusing to hijack typing inside focused text inputs.
+    public func spacebarAction(
+        isComposerFocused: Bool,
+        isOtherTextInputFocused: Bool = false,
+        fallbackAttachmentID: String? = nil
+    ) -> SpacebarAction {
+        guard !isComposerFocused, !isOtherTextInputFocused else {
+            return .ignored
+        }
+        if isOpen {
+            return .close
+        }
+        if let targetID = hoveredAttachmentID ?? selectedAttachmentID ?? fallbackAttachmentID {
+            return .open(attachmentID: targetID)
+        }
+        return .ignored
+    }
+
+    /// Returns `true` when Escape should be consumed to close the active Quick Look panel.
+    public func shouldCloseOnEscape() -> Bool {
+        isOpen
+    }
+}
+
+// MARK: - Thumbnail Frame Probe (Zero Hit-Testing)
+
+/// Background probe attached to `ImageAttachmentCardView` that records its real native screen
+/// (macOS) or window (iOS) bounds into `MumboQuickLookFrameStore` for smooth zoom transitions.
+struct QuickLookThumbnailFrameProbe {
+    let attachmentID: String
+    let frameStore: MumboQuickLookFrameStore
+}
+
+#if os(macOS)
+extension QuickLookThumbnailFrameProbe: NSViewRepresentable {
+    func makeNSView(context: Context) -> FrameProbeNSView {
+        let view = FrameProbeNSView()
+        let currentID = attachmentID
+        let store = frameStore
+        view.onFrameChange = { [weak store] rect in
+            store?.updateFrame(attachmentID: currentID, frame: rect)
+        }
+        frameStore.setFrameResolver(attachmentID: currentID) { [weak view] in
+            view?.currentScreenRect() ?? .zero
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: FrameProbeNSView, context: Context) {
+        let currentID = attachmentID
+        let store = frameStore
+        nsView.onFrameChange = { [weak store] rect in
+            store?.updateFrame(attachmentID: currentID, frame: rect)
+        }
+        frameStore.setFrameResolver(attachmentID: currentID) { [weak nsView] in
+            nsView?.currentScreenRect() ?? .zero
+        }
+        nsView.reportFrame()
+    }
+
+    static func dismantleNSView(_ nsView: FrameProbeNSView, coordinator: ()) {
+        nsView.onFrameChange = nil
+    }
+}
+
+final class FrameProbeNSView: NSView {
+    var onFrameChange: ((CGRect) -> Void)?
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func layout() {
+        super.layout()
+        reportFrame()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        reportFrame()
+    }
+
+    func currentScreenRect() -> CGRect {
+        guard let window, window.isVisible, bounds.width > 0, bounds.height > 0 else {
+            return .zero
+        }
+        let visible = visibleRect
+        guard visible.width > 1, visible.height > 1 else {
+            return .zero
+        }
+        let windowRect = convert(bounds, to: nil)
+        return window.convertToScreen(windowRect)
+    }
+
+    func reportFrame() {
+        onFrameChange?(currentScreenRect())
+    }
+}
+#elseif os(iOS)
+extension QuickLookThumbnailFrameProbe: UIViewRepresentable {
+    func makeUIView(context: Context) -> FrameProbeUIView {
+        let view = FrameProbeUIView()
+        view.isUserInteractionEnabled = false
+        let currentID = attachmentID
+        let store = frameStore
+        view.onFrameChange = { [weak store] rect in
+            store?.updateFrame(attachmentID: currentID, frame: rect)
+        }
+        frameStore.setFrameResolver(attachmentID: currentID) { [weak view] in
+            view?.currentWindowRect() ?? .zero
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: FrameProbeUIView, context: Context) {
+        let currentID = attachmentID
+        let store = frameStore
+        uiView.onFrameChange = { [weak store] rect in
+            store?.updateFrame(attachmentID: currentID, frame: rect)
+        }
+        frameStore.setFrameResolver(attachmentID: currentID) { [weak uiView] in
+            uiView?.currentWindowRect() ?? .zero
+        }
+        uiView.reportFrame()
+    }
+
+    static func dismantleUIView(_ uiView: FrameProbeUIView, coordinator: ()) {
+        uiView.onFrameChange = nil
+    }
+}
+
+final class FrameProbeUIView: UIView {
+    var onFrameChange: ((CGRect) -> Void)?
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        reportFrame()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        reportFrame()
+    }
+
+    func currentWindowRect() -> CGRect {
+        guard let window, !isHidden, bounds.width > 0, bounds.height > 0 else {
+            return .zero
+        }
+        let rect = convert(bounds, to: window)
+        guard rect.intersects(window.bounds) else {
+            return .zero
+        }
+        return rect
+    }
+
+    func reportFrame() {
+        onFrameChange?(currentWindowRect())
+    }
+}
+#endif
+
+// MARK: - macOS In-App Quartz.QLPreviewPanel Controller
+
+#if os(macOS)
+private final class MacQuickLookPreviewItem: NSObject, QLPreviewItem {
+    let attachmentID: String
+    let orderIndex: Int
+    let fileURL: URL
+
+    init(attachmentID: String, orderIndex: Int, fileURL: URL) {
+        self.attachmentID = attachmentID
+        self.orderIndex = orderIndex
+        self.fileURL = fileURL
+        super.init()
+    }
+
+    var previewItemURL: URL! {
+        fileURL
+    }
+
+    var previewItemTitle: String! {
+        fileURL.lastPathComponent
+    }
+}
+
+/// Manages an in-app `Quartz.QLPreviewPanel` session with panel-scoped `0600` temp files,
+/// deterministic cleanup on close/replacement/channel-switch/`deinit`, thumbnail zoom/morph
+/// transitions, Spacebar/Esc toggle, and Left/Right sibling navigation.
+@MainActor
+public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
+    @Published public private(set) var openingAttachmentID: String?
+    @Published public private(set) var lastErrorMessage: String?
+
+    public weak var frameStore: MumboQuickLookFrameStore?
+    weak var anchorView: MacQuickLookAnchorNSView?
+
+    private var stateMachine = MumboQuickLookStateMachine()
+    private var sessionExporter: MumboPreviewFileExporter?
+    private var previewItems: [MacQuickLookPreviewItem] = []
+    private var fetchTask: Task<Void, Never>?
+    private var siblingTask: Task<Void, Never>?
+    private var panelCloseObserver: NSObjectProtocol?
+    private var localKeyMonitor: Any?
+    private var ownsPanelControl = false
+
+    public var isComposerFocusedProvider: (() -> Bool)?
+    public var onSpacebarOpenRequest: ((String) -> Void)?
+    public var onStateChanged: ((Bool) -> Void)?
+
+    public override init() {
+        super.init()
+    }
+
+    deinit {
+        if let localKeyMonitor {
+            NSEvent.removeMonitor(localKeyMonitor)
+        }
+        if let panelCloseObserver {
+            NotificationCenter.default.removeObserver(panelCloseObserver)
+        }
+        fetchTask?.cancel()
+        siblingTask?.cancel()
+        sessionExporter?.cleanup()
+    }
+
+    public var isOpen: Bool {
+        stateMachine.isOpen
+    }
+
+    public var hoveredAttachmentID: String? {
+        stateMachine.hoveredAttachmentID
+    }
+
+    public var selectedAttachmentID: String? {
+        stateMachine.selectedAttachmentID
+    }
+
+    public func setHovered(_ attachmentID: String?) {
+        stateMachine.setHovered(attachmentID)
+    }
+
+    public func clearHoveredIfMatching(_ attachmentID: String) {
+        stateMachine.clearHoveredIfMatching(attachmentID)
+    }
+
+    public func setSelected(_ attachmentID: String?) {
+        stateMachine.setSelected(attachmentID)
+    }
+
+    /// Presents the in-app `QLPreviewPanel` for `attachmentIDs[initialIndex]`, exporting the
+    /// initial image first for low-latency display and lazily exporting sibling images.
+    public func present(
+        attachmentIDs: [String],
+        initialIndex: Int,
+        metadataByID: [String: MumboAttachment],
+        loadData: @escaping (String, MumboAttachmentVariant) async throws -> Data
+    ) {
+        guard attachmentIDs.indices.contains(initialIndex) else { return }
+
+        let targetID = attachmentIDs[initialIndex]
+        // Close and clean up any previous panel session before starting a replacement.
+        cleanupSession(closePanelIfOwned: false)
+
+        let exporter = MumboPreviewFileExporter(
+            registerTerminationObserver: true,
+            cleanupOnDeinit: true
+        )
+        sessionExporter = exporter
+        lastErrorMessage = nil
+        openingAttachmentID = targetID
+
+        guard let generation = stateMachine.beginOpen(
+            attachmentIDs: attachmentIDs,
+            initialIndex: initialIndex
+        ) else {
+            cleanupSession(closePanelIfOwned: true)
+            return
+        }
+        onStateChanged?(true)
+
+        fetchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.openingAttachmentID == targetID {
+                    self.openingAttachmentID = nil
+                }
+            }
+
+            do {
+                let data = try await loadData(targetID, .original)
+                guard !Task.isCancelled, self.stateMachine.shouldApplyAsyncResult(for: generation) else {
+                    exporter.cleanup()
+                    return
+                }
+
+                let meta = metadataByID[targetID]
+                let fileURL = try exporter.exportPreviewData(
+                    data,
+                    preferredName: "mumbo-\(targetID)",
+                    mimeType: meta?.mimeType
+                )
+
+                guard !Task.isCancelled, self.stateMachine.shouldApplyAsyncResult(for: generation) else {
+                    exporter.cleanup()
+                    return
+                }
+
+                let initialItem = MacQuickLookPreviewItem(
+                    attachmentID: targetID,
+                    orderIndex: initialIndex,
+                    fileURL: fileURL
+                )
+                self.previewItems = [initialItem]
+                self.showSharedPanel(selectIndex: 0)
+
+                if attachmentIDs.count > 1 {
+                    self.loadSiblings(
+                        attachmentIDs: attachmentIDs,
+                        initialIndex: initialIndex,
+                        generation: generation,
+                        exporter: exporter,
+                        metadataByID: metadataByID,
+                        loadData: loadData
+                    )
+                }
+            } catch is CancellationError {
+                exporter.cleanup()
+            } catch {
+                guard self.stateMachine.shouldApplyAsyncResult(for: generation) else {
+                    exporter.cleanup()
+                    return
+                }
+                self.lastErrorMessage = "Failed to open image: \(error.localizedDescription)"
+                self.cleanupSession(closePanelIfOwned: true)
+            }
+        }
+    }
+
+    /// Dismisses the active Quick Look panel and deterministically removes its scoped temp files.
+    public func dismiss() {
+        cleanupSession(closePanelIfOwned: true)
+    }
+
+    /// Dismisses any active preview and clears hover/selection state when changing channels.
+    public func resetForChannelSwitch() {
+        cleanupSession(closePanelIfOwned: true)
+        stateMachine.resetForChannelSwitch()
+    }
+
+    func installKeyMonitorIfNeeded() {
+        guard localKeyMonitor == nil else { return }
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            return self.handleLocalKeyDown(event)
+        }
+    }
+
+    func removeKeyMonitor() {
+        if let localKeyMonitor {
+            NSEvent.removeMonitor(localKeyMonitor)
+            self.localKeyMonitor = nil
+        }
+    }
+
+    private func handleLocalKeyDown(_ event: NSEvent) -> NSEvent? {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let hasModifiers = !flags.intersection([.command, .control, .option]).isEmpty
+        guard !hasModifiers else { return event }
+
+        let keyWindow = NSApp.keyWindow
+        let ownsKeyWindow = (anchorView?.window != nil && keyWindow === anchorView?.window)
+        let panelIsKey = QLPreviewPanel.sharedPreviewPanelExists()
+            && keyWindow === QLPreviewPanel.shared()
+            && ownsPanelControl
+
+        guard ownsKeyWindow || panelIsKey else {
+            return event
+        }
+
+        let firstResponder = keyWindow?.firstResponder
+        let isOtherTextInput = (firstResponder is NSTextView) || (firstResponder is NSTextField)
+        let isComposerFocused = isComposerFocusedProvider?() ?? false
+
+        // Spacebar (keyCode 49)
+        if event.keyCode == 49 {
+            switch stateMachine.spacebarAction(
+                isComposerFocused: isComposerFocused,
+                isOtherTextInputFocused: isOtherTextInput
+            ) {
+            case .ignored:
+                return event
+            case .close:
+                if panelIsKey || (QLPreviewPanel.sharedPreviewPanelExists() && ownsPanelControl) {
+                    dismiss()
+                    return nil
+                }
+                return event
+            case let .open(attachmentID):
+                onSpacebarOpenRequest?(attachmentID)
+                return nil
+            }
+        }
+
+        // Escape (keyCode 53)
+        if event.keyCode == 53, stateMachine.shouldCloseOnEscape(), panelIsKey || ownsPanelControl {
+            dismiss()
+            return nil
+        }
+
+        // Left / Right arrow stepping (keyCode 123 / 124) while panel is active
+        if stateMachine.isOpen, panelIsKey || ownsPanelControl, QLPreviewPanel.sharedPreviewPanelExists() {
+            if event.keyCode == 123 {
+                stepActivePanel(by: -1)
+                return nil
+            }
+            if event.keyCode == 124 {
+                stepActivePanel(by: 1)
+                return nil
+            }
+        }
+
+        return event
+    }
+
+    private func stepActivePanel(by delta: Int) {
+        guard QLPreviewPanel.sharedPreviewPanelExists(),
+              let panel = QLPreviewPanel.shared(),
+              !previewItems.isEmpty else { return }
+        let current = panel.currentPreviewItemIndex
+        let next = max(0, min(current + delta, previewItems.count - 1))
+        guard next != current else { return }
+        panel.currentPreviewItemIndex = next
+        let item = previewItems[next]
+        stateMachine.syncCurrentIndex(item.orderIndex)
+    }
+
+    private func showSharedPanel(selectIndex: Int) {
+        guard let panel = QLPreviewPanel.shared() else { return }
+        if let anchorView, let window = anchorView.window, window.firstResponder !== anchorView {
+            window.makeFirstResponder(anchorView)
+        }
+
+        observePanelClose(panel)
+        panel.updateController()
+        if !ownsPanelControl {
+            panel.dataSource = self
+            panel.delegate = self
+            ownsPanelControl = true
+        }
+        panel.reloadData()
+        if previewItems.indices.contains(selectIndex) {
+            panel.currentPreviewItemIndex = selectIndex
+        }
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    private func observePanelClose(_ panel: QLPreviewPanel) {
+        if let panelCloseObserver {
+            NotificationCenter.default.removeObserver(panelCloseObserver)
+        }
+        panelCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.cleanupSession(closePanelIfOwned: false)
+            }
+        }
+    }
+
+    private func loadSiblings(
+        attachmentIDs: [String],
+        initialIndex: Int,
+        generation: UInt64,
+        exporter: MumboPreviewFileExporter,
+        metadataByID: [String: MumboAttachment],
+        loadData: @escaping (String, MumboAttachmentVariant) async throws -> Data
+    ) {
+        siblingTask = Task { @MainActor [weak self] in
+            for (idx, attID) in attachmentIDs.enumerated() where idx != initialIndex {
+                guard let self,
+                      !Task.isCancelled,
+                      self.stateMachine.shouldApplyAsyncResult(for: generation) else {
+                    return
+                }
+                guard let siblingData = try? await loadData(attID, .original),
+                      !Task.isCancelled,
+                      self.stateMachine.shouldApplyAsyncResult(for: generation),
+                      let siblingURL = try? exporter.exportPreviewData(
+                        siblingData,
+                        preferredName: "mumbo-\(attID)",
+                        mimeType: metadataByID[attID]?.mimeType
+                      ) else {
+                    continue
+                }
+
+                let item = MacQuickLookPreviewItem(
+                    attachmentID: attID,
+                    orderIndex: idx,
+                    fileURL: siblingURL
+                )
+                self.insertSiblingItemAndReload(item)
+            }
+        }
+    }
+
+    private func insertSiblingItemAndReload(_ newItem: MacQuickLookPreviewItem) {
+        guard QLPreviewPanel.sharedPreviewPanelExists(),
+              let panel = QLPreviewPanel.shared() else { return }
+        let activeAttachmentID = previewItems.indices.contains(panel.currentPreviewItemIndex)
+            ? previewItems[panel.currentPreviewItemIndex].attachmentID
+            : nil
+
+        previewItems.append(newItem)
+        previewItems.sort { $0.orderIndex < $1.orderIndex }
+
+        panel.reloadData()
+        if let activeAttachmentID,
+           let preservedIdx = previewItems.firstIndex(where: { $0.attachmentID == activeAttachmentID }) {
+            panel.currentPreviewItemIndex = preservedIdx
+        }
+    }
+
+    private func cleanupSession(closePanelIfOwned: Bool) {
+        fetchTask?.cancel()
+        fetchTask = nil
+        siblingTask?.cancel()
+        siblingTask = nil
+
+        if let panelCloseObserver {
+            NotificationCenter.default.removeObserver(panelCloseObserver)
+            self.panelCloseObserver = nil
+        }
+
+        let wasOpen = stateMachine.isOpen
+        stateMachine.close()
+        openingAttachmentID = nil
+        previewItems.removeAll()
+
+        if closePanelIfOwned && ownsPanelControl && QLPreviewPanel.sharedPreviewPanelExists(),
+           let panel = QLPreviewPanel.shared() {
+            panel.orderOut(nil)
+            panel.dataSource = nil
+            panel.delegate = nil
+            ownsPanelControl = false
+        } else if !closePanelIfOwned {
+            ownsPanelControl = false
+        }
+
+        if let exporter = sessionExporter {
+            sessionExporter = nil
+            exporter.cleanup()
+        }
+
+        if wasOpen {
+            onStateChanged?(false)
+        }
+    }
+
+    // MARK: - QLPreviewPanel Control Handoff
+
+    public override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
+        true
+    }
+
+    public override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        panel.dataSource = self
+        panel.delegate = self
+        ownsPanelControl = true
+        observePanelClose(panel)
+    }
+
+    public override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        panel.dataSource = nil
+        panel.delegate = nil
+        ownsPanelControl = false
+        cleanupSession(closePanelIfOwned: false)
+    }
+
+    // MARK: - QLPreviewPanelDataSource
+
+    nonisolated public func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
+        MainActor.assumeIsolated {
+            previewItems.count
+        }
+    }
+
+    nonisolated public func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
+        MainActor.assumeIsolated {
+            guard previewItems.indices.contains(index) else { return nil }
+            return previewItems[index]
+        }
+    }
+
+    // MARK: - QLPreviewPanelDelegate
+
+    nonisolated public func previewPanel(_ panel: QLPreviewPanel!, sourceFrameOnScreenFor item: QLPreviewItem!) -> NSRect {
+        MainActor.assumeIsolated {
+            guard let qlItem = item as? MacQuickLookPreviewItem,
+                  let frameStore else {
+                return .zero
+            }
+            return frameStore.frame(for: qlItem.attachmentID)
+        }
+    }
+
+    nonisolated public func previewPanel(
+        _ panel: QLPreviewPanel!,
+        transitionImageFor item: QLPreviewItem!,
+        contentRect: UnsafeMutablePointer<NSRect>!
+    ) -> Any! {
+        MainActor.assumeIsolated {
+            guard let qlItem = item as? MacQuickLookPreviewItem,
+                  let frameStore else {
+                return nil
+            }
+            return frameStore.image(for: qlItem.attachmentID)
+        }
+    }
+
+    nonisolated public func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
+        MainActor.assumeIsolated {
+            guard let event, event.type == .keyDown else { return false }
+            if event.keyCode == 49 || event.keyCode == 53 {
+                dismiss()
+                return true
+            }
+            if event.keyCode == 123 {
+                stepActivePanel(by: -1)
+                return true
+            }
+            if event.keyCode == 124 {
+                stepActivePanel(by: 1)
+                return true
+            }
+            return false
+        }
+    }
+}
+
+/// Invisible responder-chain anchor hosting `MacQuickLookPanelController` inside `MessagesView`.
+struct MacQuickLookAnchorView: NSViewRepresentable {
+    let controller: MacQuickLookPanelController
+    let frameStore: MumboQuickLookFrameStore
+    let isComposerFocused: Bool
+    let onSpacebarOpen: (String) -> Void
+
+    func makeNSView(context: Context) -> MacQuickLookAnchorNSView {
+        let view = MacQuickLookAnchorNSView()
+        view.controller = controller
+        controller.anchorView = view
+        controller.frameStore = frameStore
+        controller.isComposerFocusedProvider = { context.coordinator.isComposerFocused }
+        controller.onSpacebarOpenRequest = { id in context.coordinator.onSpacebarOpen(id) }
+        controller.installKeyMonitorIfNeeded()
+        return view
+    }
+
+    func updateNSView(_ nsView: MacQuickLookAnchorNSView, context: Context) {
+        context.coordinator.isComposerFocused = isComposerFocused
+        context.coordinator.onSpacebarOpen = onSpacebarOpen
+        nsView.controller = controller
+        controller.anchorView = nsView
+        controller.frameStore = frameStore
+        controller.installKeyMonitorIfNeeded()
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isComposerFocused: isComposerFocused, onSpacebarOpen: onSpacebarOpen)
+    }
+
+    static func dismantleNSView(_ nsView: MacQuickLookAnchorNSView, coordinator: Coordinator) {
+        nsView.controller?.removeKeyMonitor()
+        nsView.controller?.dismiss()
+        nsView.controller?.anchorView = nil
+        nsView.controller = nil
+    }
+
+    final class Coordinator {
+        var isComposerFocused: Bool
+        var onSpacebarOpen: (String) -> Void
+
+        init(isComposerFocused: Bool, onSpacebarOpen: @escaping (String) -> Void) {
+            self.isComposerFocused = isComposerFocused
+            self.onSpacebarOpen = onSpacebarOpen
+        }
+    }
+}
+
+final class MacQuickLookAnchorNSView: NSView {
+    weak var controller: MacQuickLookPanelController?
+
+    override var acceptsFirstResponder: Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
+        controller != nil
+    }
+
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        controller?.beginPreviewPanelControl(panel)
+    }
+
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        controller?.endPreviewPanelControl(panel)
+    }
+}
+#endif
+
+// MARK: - iOS In-App QuickLook Sheet with Zoom Transition Hooks
+
+#if os(iOS)
+public struct NativeQuickLookSession: Identifiable, Equatable {
+    public let id = UUID()
+    public let items: [NativeQuickLookItem]
+    public let initialIndex: Int
+
+    public init(items: [NativeQuickLookItem], initialIndex: Int = 0) {
+        self.items = items
+        self.initialIndex = max(0, min(initialIndex, max(0, items.count - 1)))
+    }
+}
+
+public struct NativeQuickLookItem: Equatable, Sendable {
+    public let attachmentID: String
+    public let fileURL: URL
+
+    public init(attachmentID: String, fileURL: URL) {
+        self.attachmentID = attachmentID
+        self.fileURL = fileURL
+    }
+}
+
+private final class IOSQuickLookPreviewItem: NSObject, QLPreviewItem {
+    let attachmentID: String
+    let fileURL: URL
+
+    init(attachmentID: String, fileURL: URL) {
+        self.attachmentID = attachmentID
+        self.fileURL = fileURL
+        super.init()
+    }
+
+    var previewItemURL: URL? {
+        fileURL
+    }
+}
+
+/// Upgraded iOS `QLPreviewController` wrapper with thumbnail zoom/morph transition hooks
+/// backed by `MumboQuickLookFrameStore` and deterministic cleanup on dismissal.
+public struct NativeQuickLookSheet: UIViewControllerRepresentable {
+    public let items: [NativeQuickLookItem]
+    public let initialIndex: Int
+    public let frameStore: MumboQuickLookFrameStore
+    public let onDismiss: () -> Void
+
+    public init(
+        items: [NativeQuickLookItem],
+        initialIndex: Int = 0,
+        frameStore: MumboQuickLookFrameStore,
+        onDismiss: @escaping () -> Void = {}
+    ) {
+        self.items = items
+        self.initialIndex = max(0, min(initialIndex, max(0, items.count - 1)))
+        self.frameStore = frameStore
+        self.onDismiss = onDismiss
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(items: items, frameStore: frameStore, onDismiss: onDismiss)
+    }
+
+    public func makeUIViewController(context: Context) -> UINavigationController {
+        let controller = QLPreviewController()
+        controller.dataSource = context.coordinator
+        controller.delegate = context.coordinator
+        if items.indices.contains(initialIndex) {
+            controller.currentPreviewItemIndex = initialIndex
+        }
+        return UINavigationController(rootViewController: controller)
+    }
+
+    public func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {
+        let changed = context.coordinator.items != items
+        context.coordinator.items = items
+        context.coordinator.frameStore = frameStore
+        context.coordinator.onDismiss = onDismiss
+        if changed, let preview = uiViewController.viewControllers.first as? QLPreviewController {
+            preview.reloadData()
+            if items.indices.contains(initialIndex) {
+                preview.currentPreviewItemIndex = initialIndex
+            }
+        }
+    }
+
+    public final class Coordinator: NSObject, QLPreviewControllerDataSource, QLPreviewControllerDelegate {
+        var items: [NativeQuickLookItem]
+        var frameStore: MumboQuickLookFrameStore
+        var onDismiss: () -> Void
+
+        init(
+            items: [NativeQuickLookItem],
+            frameStore: MumboQuickLookFrameStore,
+            onDismiss: @escaping () -> Void
+        ) {
+            self.items = items
+            self.frameStore = frameStore
+            self.onDismiss = onDismiss
+        }
+
+        public func numberOfPreviewItems(in controller: QLPreviewController) -> Int {
+            items.count
+        }
+
+        public func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
+            let entry = items[index]
+            return IOSQuickLookPreviewItem(attachmentID: entry.attachmentID, fileURL: entry.fileURL)
+        }
+
+        public func previewController(
+            _ controller: QLPreviewController,
+            frameFor item: QLPreviewItem,
+            inSourceView view: AutoreleasingUnsafeMutablePointer<UIView?>
+        ) -> CGRect {
+            guard let qlItem = item as? IOSQuickLookPreviewItem else {
+                return .zero
+            }
+            let windowFrame = frameStore.frame(for: qlItem.attachmentID)
+            guard !windowFrame.isEmpty, let window = controller.view.window else {
+                return .zero
+            }
+            view.pointee = window
+            return windowFrame
+        }
+
+        public func previewController(
+            _ controller: QLPreviewController,
+            transitionImageFor item: QLPreviewItem,
+            contentRect: UnsafeMutablePointer<CGRect>
+        ) -> UIImage? {
+            guard let qlItem = item as? IOSQuickLookPreviewItem else {
+                return nil
+            }
+            return frameStore.image(for: qlItem.attachmentID)
+        }
+
+        public func previewControllerDidDismiss(_ controller: QLPreviewController) {
+            onDismiss()
+        }
+    }
+}
+#endif
