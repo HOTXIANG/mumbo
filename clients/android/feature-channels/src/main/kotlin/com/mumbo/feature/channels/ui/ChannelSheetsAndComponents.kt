@@ -77,6 +77,7 @@ import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Headset
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.NetworkCheck
@@ -85,12 +86,16 @@ import androidx.compose.material.icons.filled.PhoneInTalk
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.ScreenShare
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Speaker
 import androidx.compose.material.icons.filled.StopScreenShare
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Tag
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -102,12 +107,15 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -159,6 +167,8 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -174,10 +184,16 @@ import com.mumbo.core.mcp.MediaQoSSnapshot
 import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.AttachmentUploadLimits
 import com.mumbo.core.network.AttachmentVariant
+import com.mumbo.core.network.Channel
+import com.mumbo.core.network.buildChannelTree
+import com.mumbo.core.network.filterChannelTree
+import com.mumbo.core.network.flattenChannelTree
 import com.mumbo.core.voice.AudioDeviceKind
 import com.mumbo.core.voice.VoiceAudioDevice
 import com.mumbo.core.voice.VoiceParticipant
 import com.mumbo.feature.channels.AudioSettingsState
+import com.mumbo.feature.channels.ConcentricPillMetrics
+import com.mumbo.feature.channels.MovePasswordPromptState
 import com.mumbo.feature.channels.ChannelChatMessage
 import com.mumbo.feature.channels.ChannelTab
 import com.mumbo.feature.channels.FeedbackMessage
@@ -1917,51 +1933,104 @@ private fun ChatBubbleGroupItem(
             horizontalAlignment = alignment,
         ) {
             if (showSenderHeader) {
+                val fontScale = density.fontScale.coerceAtLeast(1f)
+                val pillMetrics = remember(fontScale) {
+                    ConcentricPillMetrics.compute(
+                        contentHeightDp = ConcentricPillMetrics.DEFAULT_HEIGHT_DP * fontScale,
+                        paddingDp = ConcentricPillMetrics.DEFAULT_PADDING_DP,
+                    )
+                }
+                val edgePad = pillMetrics.paddingDp.dp
+                val oppositePad = ConcentricPillMetrics.DEFAULT_TRAILING_PADDING_DP.dp
+                val avatarSize = pillMetrics.avatarDiameterDp.dp
+                val avatarGlyphSize = (pillMetrics.avatarDiameterDp * 0.66f).coerceAtLeast(10f).dp
                 Surface(
                     shape = CircleShape,
                     color = palette.chatGlassPillBackground,
                     border = palette.glassBorderStroke(palette.chatGlassPillBorder),
                     modifier = Modifier
                         .padding(
-                            start = NeoMumbleTokens.IMessageTailWidth,
+                            start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth,
+                            end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth else 0.dp,
                             bottom = 4.dp,
                             top = 2.dp,
                         )
+                        .height(pillMetrics.heightDp.dp)
                         .neoGlassShadow(palette, CircleShape, elevation = 2.dp),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(
+                            start = if (message.isLocal) oppositePad else edgePad,
+                            end = if (message.isLocal) edgePad else oppositePad,
+                            top = edgePad,
+                            bottom = edgePad,
+                        ),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(18.dp)
-                                .clip(CircleShape)
-                                .background(palette.systemGray3),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Person,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(12.dp),
+                        if (!message.isLocal) {
+                            Box(
+                                modifier = Modifier
+                                    .size(avatarSize)
+                                    .clip(CircleShape)
+                                    .background(palette.systemGray3),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Person,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(avatarGlyphSize),
+                                )
+                            }
+                            Text(
+                                text = message.senderName,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.labelPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
+                            Text(
+                                text = message.timestampLabel,
+                                fontSize = 10.sp,
+                                color = palette.labelTertiary,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFeatureSettings = "tnum",
+                                ),
+                            )
+                        } else {
+                            Text(
+                                text = message.timestampLabel,
+                                fontSize = 10.sp,
+                                color = palette.labelTertiary,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFeatureSettings = "tnum",
+                                ),
+                            )
+                            Text(
+                                text = message.senderName,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.labelPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(avatarSize)
+                                    .clip(CircleShape)
+                                    .background(palette.accentBlue),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Person,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(avatarGlyphSize),
+                                )
+                            }
                         }
-                        Text(
-                            text = message.senderName,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.labelPrimary,
-                        )
-                        Text(
-                            text = message.timestampLabel,
-                            fontSize = 10.sp,
-                            color = palette.labelTertiary,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontFeatureSettings = "tnum",
-                            ),
-                        )
                     }
                 }
             }
@@ -2358,9 +2427,15 @@ fun UserAudioSheet(
     onLocalMuteChange: (Boolean) -> Unit,
     onReset: () -> Unit,
     onDismiss: () -> Unit,
+    channels: List<Channel> = emptyList(),
+    participantCountsByChannel: Map<String, Int> = emptyMap(),
+    canMoveParticipant: Boolean = false,
+    canSelectTargetChannel: (Channel) -> Boolean = { it.id != participant.channelId },
+    onMoveParticipant: ((Channel) -> Unit)? = null,
 ) {
     val palette = rememberNeoMumblePalette()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var showMovePicker by remember { mutableStateOf(false) }
     val percent = (override.volume * 100).roundToInt()
     val isSnappedDefault = abs(override.volume - UserAudioOverride.DEFAULT_VOLUME) <= 0.001f
 
@@ -2487,6 +2562,29 @@ fun UserAudioSheet(
                 }
             }
 
+            if (canMoveParticipant && onMoveParticipant != null) {
+                OutlinedButton(
+                    onClick = { showMovePicker = true },
+                    shape = glassRoundedShape(14.dp),
+                    border = palette.glassBorderStroke(palette.accentBlue.copy(alpha = 0.45f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = palette.accentBlue),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = NeoMumbleTokens.MinTouchTarget)
+                        .semantics {
+                            contentDescription = "Move ${participant.displayName} to channel"
+                        },
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.SwapHoriz,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Move to Channel…")
+                }
+            }
+
             OutlinedButton(
                 onClick = onReset,
                 enabled = !override.isDefault,
@@ -2505,6 +2603,303 @@ fun UserAudioSheet(
             }
         }
     }
+
+    if (showMovePicker && onMoveParticipant != null) {
+        MoveParticipantChannelPickerDialog(
+            participant = participant,
+            channels = channels,
+            participantCountsByChannel = participantCountsByChannel,
+            canSelectTargetChannel = canSelectTargetChannel,
+            onSelectChannel = { target ->
+                showMovePicker = false
+                onDismiss()
+                onMoveParticipant(target)
+            },
+            onDismiss = { showMovePicker = false },
+        )
+    }
+}
+
+/**
+ * Searchable hierarchical channel picker dialog replicating
+ * `docs/ui-reference/neomumble-chrome-v3/README.md` §3 (`MoveParticipantChannelPickerSheet`).
+ * Mobile touch UI uses this modal picker instead of drag-and-drop.
+ */
+@Composable
+fun MoveParticipantChannelPickerDialog(
+    participant: VoiceParticipant,
+    channels: List<Channel>,
+    participantCountsByChannel: Map<String, Int>,
+    canSelectTargetChannel: (Channel) -> Boolean,
+    onSelectChannel: (Channel) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = rememberNeoMumblePalette()
+    var filterQuery by remember { mutableStateOf("") }
+    val rows = remember(channels, filterQuery) {
+        val filtered = filterChannelTree(
+            nodes = buildChannelTree(channels),
+            query = filterQuery,
+            participantTermsByChannel = emptyMap(),
+        )
+        flattenChannelTree(filtered)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.secondaryBackground,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Move to Channel",
+                    color = palette.labelPrimary,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = participant.displayName,
+                    color = palette.labelSecondary,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = filterQuery,
+                    onValueChange = { filterQuery = it },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = null,
+                            tint = palette.labelTertiary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    trailingIcon = {
+                        if (filterQuery.isNotEmpty()) {
+                            IconButton(onClick = { filterQuery = "" }) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Clear filter",
+                                    tint = palette.labelTertiary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    },
+                    placeholder = {
+                        Text(
+                            text = "Filter channels",
+                            color = palette.labelTertiary,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    },
+                    singleLine = true,
+                    shape = glassCapsuleShape(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = palette.systemGray5,
+                        unfocusedContainerColor = palette.systemGray5,
+                        focusedBorderColor = palette.accentBlue.copy(alpha = 0.55f),
+                        unfocusedBorderColor = Color.Transparent,
+                        focusedTextColor = palette.labelPrimary,
+                        unfocusedTextColor = palette.labelPrimary,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                if (rows.isEmpty()) {
+                    Text(
+                        text = "No matching channels",
+                        color = palette.labelSecondary,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.padding(vertical = 16.dp),
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        items(rows, key = { it.channel.id }) { row ->
+                            val channel = row.channel
+                            val isCurrent = channel.id == participant.channelId
+                            val count = participantCountsByChannel[channel.id] ?: 0
+                            val isFull = channel.maxUsers > 0 && count >= channel.maxUsers
+                            val isAuthorized = canSelectTargetChannel(channel)
+                            val isEnabled = !isCurrent && !isFull && isAuthorized
+                            val subtitleText = when {
+                                isCurrent -> "Current channel"
+                                isFull -> "Full ($count/${channel.maxUsers})"
+                                !isAuthorized -> "Move permission required"
+                                else -> null
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(glassRoundedShape(10.dp))
+                                    .clickable(enabled = isEnabled) { onSelectChannel(channel) }
+                                    .padding(
+                                        start = 8.dp + (row.depth * 14).dp,
+                                        end = 8.dp,
+                                        top = 10.dp,
+                                        bottom = 10.dp,
+                                    )
+                                    .semantics {
+                                        contentDescription = if (isEnabled) {
+                                            "Move ${participant.displayName} to ${channel.name}"
+                                        } else {
+                                            "${channel.name}${subtitleText?.let { ", $it" }.orEmpty()}"
+                                        }
+                                    },
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Tag,
+                                    contentDescription = null,
+                                    tint = when {
+                                        isCurrent -> palette.activeGreen
+                                        isEnabled -> palette.accentBlue
+                                        else -> palette.labelTertiary
+                                    },
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = channel.name,
+                                        color = if (isEnabled) palette.labelPrimary else palette.labelTertiary,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (isEnabled) FontWeight.Medium else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (subtitleText != null) {
+                                        Text(
+                                            text = subtitleText,
+                                            color = palette.labelTertiary,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                if (channel.hasPassword) {
+                                    Icon(
+                                        imageVector = Icons.Default.Lock,
+                                        contentDescription = "Password protected",
+                                        tint = palette.warningOrange,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                                if (channel.maxUsers > 0 && !isFull) {
+                                    Text(
+                                        text = "$count/${channel.maxUsers}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.labelSecondary,
+                                    )
+                                }
+                            }
+                            HorizontalDivider(color = palette.glassBorder.copy(alpha = 0.6f))
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = palette.labelSecondary)
+            }
+        },
+    )
+}
+
+/**
+ * Masked password prompt shown exclusively on `403 channel_password_required` /
+ * `invalid_channel_password`. Clears the entered password immediately on submit or dismiss.
+ */
+@Composable
+fun MoveChannelPasswordDialog(
+    prompt: MovePasswordPromptState,
+    onSubmit: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = rememberNeoMumblePalette()
+    var passwordInput by remember(prompt.participant.id, prompt.targetChannel.id, prompt.isRetry) {
+        mutableStateOf("")
+    }
+
+    AlertDialog(
+        onDismissRequest = {
+            passwordInput = ""
+            onDismiss()
+        },
+        containerColor = palette.secondaryBackground,
+        title = {
+            Text(
+                text = "Channel Password Required",
+                color = palette.labelPrimary,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Enter the password for #${prompt.targetChannel.name} to move ${prompt.participant.displayName}.",
+                    color = palette.labelSecondary,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                OutlinedTextField(
+                    value = passwordInput,
+                    onValueChange = { passwordInput = it },
+                    label = { Text("Password") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Password,
+                        imeAction = ImeAction.Done,
+                    ),
+                    isError = prompt.errorMessage != null,
+                    supportingText = prompt.errorMessage?.let { msg ->
+                        { Text(msg, color = palette.dangerRed) }
+                    },
+                    shape = glassRoundedShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = passwordInput.isNotEmpty(),
+                onClick = {
+                    val submitted = passwordInput
+                    passwordInput = ""
+                    onSubmit(submitted)
+                },
+            ) {
+                Text("Move", color = palette.accentBlue, fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = {
+                    passwordInput = ""
+                    onDismiss()
+                },
+            ) {
+                Text("Cancel", color = palette.labelSecondary)
+            }
+        },
+    )
 }
 
 /**

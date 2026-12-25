@@ -329,6 +329,15 @@ class MainActivity : ComponentActivity() {
                         onUserVolumeChange = viewModel::setUserVolume,
                         onUserLocalMuteChange = viewModel::setUserLocallyMuted,
                         onResetUserAudio = viewModel::resetUserAudio,
+                        onMoveParticipant = { sourceChannelId, targetChannelId, identity ->
+                            viewModel.moveParticipant(
+                                sourceChannelId = sourceChannelId,
+                                targetChannelId = targetChannelId,
+                                identity = identity,
+                            )
+                        },
+                        onSubmitMovePassword = viewModel::submitMovePassword,
+                        onDismissMovePasswordPrompt = viewModel::dismissMovePasswordPrompt,
                     )
                 }
             }

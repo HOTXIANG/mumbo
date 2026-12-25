@@ -4,6 +4,7 @@ import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.mumbo.core.network.AdminMoveRequest
 import com.mumbo.core.network.AttachmentCache
 import com.mumbo.core.network.AttachmentDownloadResult
 import com.mumbo.core.network.AttachmentUploadLimits
@@ -17,6 +18,7 @@ import com.mumbo.core.network.DirectReadCursor
 import com.mumbo.core.network.LiveStream
 import com.mumbo.core.network.LiveStreamPreset
 import com.mumbo.core.network.MessageDto
+import com.mumbo.core.network.MoveChannelParticipantRequest
 import com.mumbo.core.network.MumboApiClient
 import com.mumbo.core.network.MumboApiException
 import com.mumbo.core.network.MumboControlPlaneClient
@@ -34,6 +36,7 @@ import com.mumbo.core.voice.ScreenSharePreset
 import com.mumbo.core.voice.StreamAudioOverride
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceForegroundService
+import com.mumbo.core.voice.VoiceParticipant
 import com.mumbo.core.voice.VoiceTransport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -86,8 +89,9 @@ class ChannelSessionViewModel(
     val uiState: StateFlow<ChannelSessionUiState> = _uiState.asStateFlow()
 
     private var apiClient: MumboControlPlaneClient? = null
-    // Strictly private in-memory bearer token; never expose in UI state, logs, or cache keys.
+    // Strictly private in-memory bearer tokens; never expose in UI state, logs, or cache keys.
     private var activeJoinToken: String? = null
+    private var adminBearerToken: String? = null
     private var sessionScopeGeneration: Long = 0L
     private var eventSequenceApplied: Long = 0L
     private val channelReadCursorJobs = mutableMapOf<String, Job>()
@@ -212,6 +216,7 @@ class ChannelSessionViewModel(
         advanceSessionScope()
         stopEventSync()
         cancelActiveSwitch(resetStatus = true)
+        adminBearerToken = null
         clearLiveStageState(clearCatalog = true)
         clearAllReadReceiptState()
         cancelAllAttachmentUploads()
@@ -227,6 +232,9 @@ class ChannelSessionViewModel(
                     isLoading = true,
                     activeBookmark = bookmark,
                     activeChannelId = null,
+                    canModerateParticipants = false,
+                    isMovingParticipant = false,
+                    pendingMovePasswordPrompt = null,
                     pendingAttachments = emptyList(),
                     attachmentMetadataById = emptyMap(),
                     unreadCountsByChannel = emptyMap(),
@@ -315,6 +323,7 @@ class ChannelSessionViewModel(
         cancelActiveSwitch(resetStatus = true)
         stopEventSync()
         releasePtt()
+        adminBearerToken = null
         voiceTransport.setLocalInputMonitorEnabled(false)
         clearLiveStageState(clearCatalog = true)
         clearAllReadReceiptState()
@@ -332,6 +341,9 @@ class ChannelSessionViewModel(
                     selectedChannelId = null,
                     activeChannelId = null,
                     searchQuery = "",
+                    canModerateParticipants = false,
+                    isMovingParticipant = false,
+                    pendingMovePasswordPrompt = null,
                     mediaQoS = null,
                     chatMessagesByChannel = emptyMap(),
                     pendingAttachments = emptyList(),
@@ -417,6 +429,281 @@ class ChannelSessionViewModel(
 
     fun updateSearchQuery(query: String) {
         _uiState.update { it.copy(searchQuery = query) }
+    }
+
+    /**
+     * Configures optional in-memory moderator credentials for admin move fallback.
+     * The raw token is never exposed in UI state, logs, or persistence.
+     */
+    fun setModeratorCredentials(adminBearerToken: String?) {
+        val clean = adminBearerToken?.trim()?.takeIf { it.isNotEmpty() }
+        this.adminBearerToken = clean
+        _uiState.update { it.copy(canModerateParticipants = clean != null) }
+    }
+
+    fun dismissMovePasswordPrompt() {
+        _uiState.update { it.copy(pendingMovePasswordPrompt = null) }
+    }
+
+    fun submitMovePassword(password: String) {
+        val prompt = _uiState.value.pendingMovePasswordPrompt ?: return
+        _uiState.update { it.copy(pendingMovePasswordPrompt = null) }
+        moveParticipant(
+            sourceChannelId = prompt.participant.channelId,
+            targetChannelId = prompt.targetChannel.id,
+            identity = prompt.participant.id,
+            reason = prompt.reason,
+            password = password,
+        )
+    }
+
+    /**
+     * Moves [identity] from [sourceChannelId] to [targetChannelId].
+     * - Self moves route directly through [joinChannel].
+     * - Peer moves call ACL-authorized `POST /api/v1/channels/{id}/participants/{identity}/move`
+     *   with `Authorization: Bearer <joinJwt>` header-only auth.
+     * - When `canModerateParticipants` is true and (`activeJoinToken` is absent or ACL move
+     *   returns `403 move_permission_denied`), falls back cleanly to the admin move endpoint
+     *   with zero error flash.
+     * - Full 4-field scope checks (`generation`, `serverKey`, `identity`, `joinToken`) guard
+     *   every async await so stale responses are dropped without mutating state.
+     */
+    fun moveParticipant(
+        sourceChannelId: String,
+        targetChannelId: String,
+        identity: String,
+        reason: String? = null,
+        password: String? = null,
+    ) {
+        if (sourceChannelId == targetChannelId) return
+        val client = apiClient ?: run {
+            showFeedback(FeedbackType.Error, "Not connected to a server.")
+            return
+        }
+        val stateSnapshot = _uiState.value
+        val targetChannel = stateSnapshot.channels.firstOrNull { it.id == targetChannelId } ?: run {
+            showFeedback(FeedbackType.Error, "Target channel was not found.")
+            return
+        }
+        val bookmark = stateSnapshot.activeBookmark ?: return
+        if (identity == bookmark.identity) {
+            if (stateSnapshot.pendingMovePasswordPrompt?.participant?.id == identity) {
+                _uiState.update { it.copy(pendingMovePasswordPrompt = null) }
+            }
+            joinChannel(targetChannel)
+            return
+        }
+        val scope = captureScope() ?: return
+        val participant = stateSnapshot.participantsByChannel[sourceChannelId]
+            ?.firstOrNull { it.id == identity }
+            ?: VoiceParticipant(
+                id = identity,
+                displayName = identity,
+                channelId = sourceChannelId,
+            )
+        val sourceRoomName = stateSnapshot.channels
+            .firstOrNull { it.id == sourceChannelId }
+            ?.roomName
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        val canModerate = stateSnapshot.canModerateParticipants
+        val modToken = adminBearerToken?.trim()?.takeIf { it.isNotEmpty() }
+        val joinToken = scope.joinToken
+
+        if (joinToken == null) {
+            if (canModerate && modToken != null && sourceRoomName != null) {
+                launchAdminMoveFallback(
+                    client = client,
+                    scope = scope,
+                    sourceRoomName = sourceRoomName,
+                    participant = participant,
+                    targetChannel = targetChannel,
+                    reason = reason,
+                    adminToken = modToken,
+                )
+            } else {
+                showFeedback(FeedbackType.Error, "Join a voice channel before moving participants.")
+            }
+            return
+        }
+
+        _uiState.update { it.copy(isMovingParticipant = true) }
+        viewModelScope.launch {
+            try {
+                client.moveChannelParticipant(
+                    sourceChannelId = sourceChannelId,
+                    identity = identity,
+                    request = MoveChannelParticipantRequest(
+                        targetChannelId = targetChannelId,
+                        reason = reason,
+                        password = password,
+                    ),
+                    joinJwt = joinToken,
+                )
+                if (!isScopeValid(scope, matchJoinToken = true)) return@launch
+                _uiState.update { current ->
+                    val nextPrompt = current.pendingMovePasswordPrompt?.takeUnless { prompt ->
+                        prompt.participant.id == identity && prompt.targetChannel.id == targetChannelId
+                    }
+                    current.copy(
+                        isMovingParticipant = false,
+                        pendingMovePasswordPrompt = nextPrompt,
+                    )
+                }
+                refreshChannelsAndPresenceAfterMove(client, scope)
+                if (!isScopeValid(scope, matchJoinToken = true)) return@launch
+                showFeedback(
+                    FeedbackType.Success,
+                    "Moved ${participant.displayName} to ${targetChannel.name}",
+                )
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                if (!isScopeValid(scope, matchJoinToken = true)) return@launch
+                if (err is MumboApiException.HttpError &&
+                    err.statusCode == 403 &&
+                    err.code == "move_permission_denied" &&
+                    canModerate &&
+                    modToken != null &&
+                    sourceRoomName != null
+                ) {
+                    performAdminMoveFallback(
+                        client = client,
+                        scope = scope,
+                        sourceRoomName = sourceRoomName,
+                        participant = participant,
+                        targetChannel = targetChannel,
+                        reason = reason,
+                        adminToken = modToken,
+                    )
+                    return@launch
+                }
+                _uiState.update { it.copy(isMovingParticipant = false) }
+                if (err is MumboApiException.HttpError &&
+                    err.statusCode == 403 &&
+                    (err.code == "channel_password_required" || err.code == "invalid_channel_password")
+                ) {
+                    val isRetry = err.code == "invalid_channel_password"
+                    val promptError = if (isRetry) {
+                        "Incorrect target channel password. Please try again."
+                    } else {
+                        null
+                    }
+                    _uiState.update {
+                        it.copy(
+                            pendingMovePasswordPrompt = MovePasswordPromptState(
+                                participant = participant,
+                                targetChannel = targetChannel,
+                                reason = reason,
+                                errorMessage = promptError,
+                                isRetry = isRetry,
+                            ),
+                        )
+                    }
+                    return@launch
+                }
+                showFeedback(
+                    FeedbackType.Error,
+                    describeMoveError(err, explicitSecret = password, joinToken = joinToken),
+                )
+            }
+        }
+    }
+
+    private fun launchAdminMoveFallback(
+        client: MumboControlPlaneClient,
+        scope: SessionScope,
+        sourceRoomName: String,
+        participant: VoiceParticipant,
+        targetChannel: Channel,
+        reason: String?,
+        adminToken: String,
+    ) {
+        _uiState.update { it.copy(isMovingParticipant = true) }
+        viewModelScope.launch {
+            performAdminMoveFallback(
+                client = client,
+                scope = scope,
+                sourceRoomName = sourceRoomName,
+                participant = participant,
+                targetChannel = targetChannel,
+                reason = reason,
+                adminToken = adminToken,
+            )
+        }
+    }
+
+    private suspend fun performAdminMoveFallback(
+        client: MumboControlPlaneClient,
+        scope: SessionScope,
+        sourceRoomName: String,
+        participant: VoiceParticipant,
+        targetChannel: Channel,
+        reason: String?,
+        adminToken: String,
+    ) {
+        try {
+            client.adminMoveParticipant(
+                roomName = sourceRoomName,
+                identity = participant.id,
+                request = AdminMoveRequest(
+                    targetChannelId = targetChannel.id,
+                    reason = reason,
+                ),
+                adminBearerToken = adminToken,
+            )
+            if (!isScopeValid(scope, matchJoinToken = true)) return
+            _uiState.update { current ->
+                val nextPrompt = current.pendingMovePasswordPrompt?.takeUnless { prompt ->
+                    prompt.participant.id == participant.id && prompt.targetChannel.id == targetChannel.id
+                }
+                current.copy(
+                    isMovingParticipant = false,
+                    pendingMovePasswordPrompt = nextPrompt,
+                )
+            }
+            refreshChannelsAndPresenceAfterMove(client, scope)
+            if (!isScopeValid(scope, matchJoinToken = true)) return
+            showFeedback(
+                FeedbackType.Success,
+                "Moved ${participant.displayName} to ${targetChannel.name}",
+            )
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (err: Throwable) {
+            if (!isScopeValid(scope, matchJoinToken = true)) return
+            _uiState.update { it.copy(isMovingParticipant = false) }
+            showFeedback(
+                FeedbackType.Error,
+                describeMoveError(err, explicitSecret = adminToken, joinToken = scope.joinToken),
+            )
+        }
+    }
+
+    private suspend fun refreshChannelsAndPresenceAfterMove(
+        client: MumboControlPlaneClient,
+        scope: SessionScope,
+    ) {
+        val eventSeqAtStart = eventSequenceApplied
+        runCatching {
+            val channels = client.listChannels(bearerToken = scope.joinToken)
+            val presence = runCatching { client.listPresence() }.getOrDefault(emptyList())
+            channels to presence
+        }.onSuccess { (channels, presence) ->
+            if (!isScopeValid(scope, matchJoinToken = true)) return@onSuccess
+            val canOverwriteUnread = eventSequenceApplied == eventSeqAtStart
+            _uiState.update { current ->
+                current.copy(
+                    channels = channels,
+                    presenceParticipants = presence,
+                    unreadCountsByChannel = if (canOverwriteUnread) {
+                        mergeAuthoritativeChannelUnread(current.unreadCountsByChannel, channels)
+                    } else {
+                        current.unreadCountsByChannel
+                    },
+                )
+            }
+        }
     }
 
     fun dismissChannelSwitch() {
@@ -2536,6 +2823,55 @@ class ChannelSessionViewModel(
 
     companion object {
         private const val PRESENCE_POLL_INTERVAL_MS = 10_000L
+
+        /**
+         * Formats an error from `POST /api/v1/channels/{id}/participants/{identity}/move`
+         * (or moderator fallback) without exposing passwords, JWTs, or admin tokens.
+         */
+        fun describeMoveError(
+            error: Throwable,
+            explicitSecret: String? = null,
+            joinToken: String? = null,
+        ): String {
+            fun clean(raw: String): String {
+                var text = raw
+                val cleanJoin = joinToken?.trim()
+                if (!cleanJoin.isNullOrEmpty()) {
+                    text = text.replace(cleanJoin, "<redacted>")
+                }
+                return ChannelSwitchStatus.sanitizeErrorMessage(text, explicitSecret)
+            }
+
+            val http = error as? MumboApiException.HttpError
+                ?: return "Move failed: ${clean(error.message ?: "Unexpected error")}"
+            return when (http.statusCode to http.code) {
+                400 to "invalid_channel_id" -> "Invalid source or target channel."
+                400 to "invalid_identity" -> "Invalid participant identity."
+                400 to "invalid_reason" -> "Move reason must be 256 characters or fewer."
+                400 to "invalid_request" -> if (http.detailMessage.isBlank()) "Invalid move request." else clean(http.detailMessage)
+                401 to "unauthorized" -> "Your voice session expired. Rejoin a channel and try again."
+                403 to "move_permission_denied" -> "You need Move permission on both the source and target channels."
+                403 to "permission_denied" -> "That participant does not have permission to enter the target channel."
+                403 to "user_deactivated" -> "That account is deactivated and cannot be moved."
+                403 to "channel_password_required" -> "Target channel requires a password."
+                403 to "invalid_channel_password" -> "Incorrect target channel password."
+                403 to "forbidden" -> if (http.detailMessage.isBlank()) "Move forbidden." else clean(http.detailMessage)
+                404 to "channel_not_found" -> "Target channel was not found."
+                404 to "participant_not_found" -> "Participant is no longer in the source channel."
+                409 to "channel_full" -> "Target channel is full."
+                409 to "rpc_switch_rejected" -> "The participant's client rejected the channel switch."
+                429 to "rate_limited" -> "Too many move requests. Please wait a moment and try again."
+                501 to "livekit_rpc_unsupported" -> "Server does not support moving participants in this mode."
+                502 to "livekit_error" -> "Media server error while moving participant."
+                503 to "auth_unavailable", 503 to "livekit_unavailable" -> "Server is temporarily unavailable. Please try again."
+                504 to "rpc_timeout" -> "Move timed out waiting for the participant's client."
+                else -> if (http.detailMessage.isBlank()) {
+                    "Move failed (HTTP ${http.statusCode}: ${clean(http.code)})."
+                } else {
+                    clean(http.detailMessage)
+                }
+            }
+        }
 
         fun factory(
             voiceTransport: VoiceTransport,

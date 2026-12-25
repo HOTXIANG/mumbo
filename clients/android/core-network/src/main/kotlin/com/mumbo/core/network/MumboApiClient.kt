@@ -220,6 +220,33 @@ interface MumboControlPlaneClient {
     ): DeleteWhipIngressResponse {
         throw UnsupportedOperationException("deleteWhipIngress is not implemented")
     }
+
+    /**
+     * Moves a live participant to another channel using ACL authorization via
+     * `POST /api/v1/channels/{id}/participants/{identity}/move`.
+     * Authenticates strictly via `Authorization: Bearer <joinJwt>` header.
+     */
+    suspend fun moveChannelParticipant(
+        sourceChannelId: String,
+        identity: String,
+        request: MoveChannelParticipantRequest,
+        joinJwt: String,
+    ): MoveChannelParticipantResponse {
+        throw UnsupportedOperationException("moveChannelParticipant is not implemented")
+    }
+
+    /**
+     * Moderator fallback move via `POST /api/v1/admin/rooms/{roomName}/participants/{identity}/move`.
+     * Authenticates strictly via `Authorization: Bearer <adminBearerToken>` header.
+     */
+    suspend fun adminMoveParticipant(
+        roomName: String,
+        identity: String,
+        request: AdminMoveRequest,
+        adminBearerToken: String,
+    ): MoveChannelParticipantResponse {
+        throw UnsupportedOperationException("adminMoveParticipant is not implemented")
+    }
 }
 
 /**
@@ -660,6 +687,81 @@ class MumboApiClient(
             .build()
         val body = execute(httpRequest, cleanToken)
         return decode(DeleteWhipIngressResponse.serializer(), body)
+    }
+
+    override suspend fun moveChannelParticipant(
+        sourceChannelId: String,
+        identity: String,
+        request: MoveChannelParticipantRequest,
+        joinJwt: String,
+    ): MoveChannelParticipantResponse {
+        require(sourceChannelId.isNotBlank()) { "Source channel id must not be blank" }
+        require(identity.isNotBlank()) { "Participant identity must not be blank" }
+        require(identity.codePointCount(0, identity.length) <= MoveChannelParticipantRequest.MAX_IDENTITY_CODE_POINTS) {
+            "Participant identity must be at most ${MoveChannelParticipantRequest.MAX_IDENTITY_CODE_POINTS} characters"
+        }
+        require(request.targetChannelId.isNotBlank()) { "Target channel id must not be blank" }
+        val cleanToken = joinJwt.trim()
+        require(cleanToken.isNotEmpty()) { "Join JWT must not be blank" }
+        val trimmedReason = request.reason?.trim()?.takeIf { it.isNotEmpty() }
+        if (trimmedReason != null) {
+            require(trimmedReason.codePointCount(0, trimmedReason.length) <= MoveChannelParticipantRequest.MAX_REASON_CODE_POINTS) {
+                "Move reason must be at most ${MoveChannelParticipantRequest.MAX_REASON_CODE_POINTS} characters"
+            }
+        }
+        val cleanPassword = request.password?.takeIf { it.isNotEmpty() }
+        val sanitizedRequest = MoveChannelParticipantRequest(
+            targetChannelId = request.targetChannelId.trim(),
+            reason = trimmedReason,
+            password = cleanPassword,
+        )
+        val encoded = json.encodeToString(MoveChannelParticipantRequest.serializer(), sanitizedRequest)
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "channels", sourceChannelId, "participants", identity, "move"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .post(encoded.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val body = execute(
+            request = httpRequest,
+            redactSecret = cleanToken,
+            extraSecrets = listOfNotNull(cleanPassword),
+        )
+        return decode(MoveChannelParticipantResponse.serializer(), body)
+    }
+
+    override suspend fun adminMoveParticipant(
+        roomName: String,
+        identity: String,
+        request: AdminMoveRequest,
+        adminBearerToken: String,
+    ): MoveChannelParticipantResponse {
+        require(roomName.isNotBlank()) { "Room name must not be blank" }
+        require(identity.isNotBlank()) { "Participant identity must not be blank" }
+        require(request.targetChannelId.isNotBlank()) { "Target channel id must not be blank" }
+        val cleanToken = adminBearerToken.trim()
+        require(cleanToken.isNotEmpty()) { "Admin bearer token must not be blank" }
+        val trimmedReason = request.reason?.trim()?.takeIf { it.isNotEmpty() }
+        if (trimmedReason != null) {
+            require(trimmedReason.codePointCount(0, trimmedReason.length) <= MoveChannelParticipantRequest.MAX_REASON_CODE_POINTS) {
+                "Move reason must be at most ${MoveChannelParticipantRequest.MAX_REASON_CODE_POINTS} characters"
+            }
+        }
+        val sanitizedRequest = AdminMoveRequest(
+            targetChannelId = request.targetChannelId.trim(),
+            reason = trimmedReason,
+        )
+        val encoded = json.encodeToString(AdminMoveRequest.serializer(), sanitizedRequest)
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "admin", "rooms", roomName, "participants", identity, "move"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .post(encoded.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val body = execute(httpRequest, redactSecret = cleanToken)
+        return decode(MoveChannelParticipantResponse.serializer(), body)
     }
 
     internal fun buildEventStreamRequest(

@@ -27,6 +27,23 @@ data class ServerInfo(
 )
 
 @Serializable
+data class EffectivePermissions(
+    val traverse: Boolean = true,
+    val enter: Boolean = true,
+    val speak: Boolean = true,
+    @SerialName("text_message")
+    val textMessage: Boolean = true,
+    @SerialName("screen_share")
+    val screenShare: Boolean = false,
+    @SerialName("screen_share_audio")
+    val screenShareAudio: Boolean = false,
+    val camera: Boolean = false,
+    @SerialName("write_acl")
+    val writeAcl: Boolean = false,
+    val move: Boolean = false,
+)
+
+@Serializable
 data class Channel(
     val id: String,
     @SerialName("parent_id")
@@ -36,14 +53,62 @@ data class Channel(
     val position: Int = 0,
     @SerialName("max_users")
     val maxUsers: Int = 0,
+    @SerialName("has_password")
+    val hasPassword: Boolean = false,
     @SerialName("room_name")
     val roomName: String,
     @SerialName("created_at")
     val createdAt: String,
+    @SerialName("my_permissions")
+    val myPermissions: EffectivePermissions? = null,
     @SerialName("unread_count")
     val unreadCount: Int? = null,
     @SerialName("last_read_message_id")
     val lastReadMessageId: String? = null,
+)
+
+@Serializable
+data class MoveChannelParticipantRequest(
+    @SerialName("target_channel_id")
+    val targetChannelId: String,
+    val reason: String? = null,
+    val password: String? = null,
+) {
+    /** Redacts target channel password from accidental log/exception formatting. */
+    override fun toString(): String =
+        "MoveChannelParticipantRequest(targetChannelId=$targetChannelId, " +
+            "reason=${reason?.let { "<set>" } ?: "null"}, " +
+            "password=${if (password != null) "<redacted>" else "null"})"
+
+    companion object {
+        const val MAX_IDENTITY_CODE_POINTS: Int = 128
+        const val MAX_REASON_CODE_POINTS: Int = 256
+    }
+}
+
+@Serializable
+data class AdminMoveRequest(
+    @SerialName("target_channel_id")
+    val targetChannelId: String,
+    val reason: String? = null,
+)
+
+@Serializable
+data class MoveChannelParticipantResponse(
+    @SerialName("room_name")
+    val roomName: String,
+    val identity: String,
+    val action: String = "move",
+    val reason: String? = null,
+    val ok: Boolean = true,
+    @SerialName("target_channel_id")
+    val targetChannelId: String? = null,
+    @SerialName("destination_room")
+    val destinationRoom: String? = null,
+    @SerialName("move_mode")
+    val moveMode: String? = null,
+    @SerialName("request_id")
+    val requestId: String? = null,
 )
 
 @Serializable
