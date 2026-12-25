@@ -7,10 +7,13 @@
 //! behind the `gui` feature flag.
 
 pub mod api;
+pub mod attachments;
 pub mod hotkey;
 pub mod mcp_bridge;
 pub mod state;
 pub mod voice;
 
+#[cfg(feature = "gui")]
+pub mod image_gallery;
 #[cfg(feature = "gui")]
 pub mod views;

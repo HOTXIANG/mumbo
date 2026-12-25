@@ -18,6 +18,13 @@ use mumbo_core::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::attachments::{
+    build_multipart_upload_body, generate_multipart_boundary, is_valid_attachment_id,
+    normalize_image_mime_type, AttachmentDownloadResult, AttachmentResponse, AttachmentVariant,
+    CreateMessageRequest, MessageListResponse, MessageMutationResponse,
+    MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_DOWNLOAD_BYTES, MAX_UPLOAD_BYTES,
+};
+
 fn default_true() -> bool {
     true
 }
@@ -501,6 +508,7 @@ impl SseTransport for StdSseTransport {
             let _ = reader.take(64 * 1024).read_to_end(&mut err_body);
             return Err(build_http_error(&HttpResponse {
                 status,
+                headers: Vec::new(),
                 body: err_body,
             }));
         }
@@ -846,14 +854,41 @@ impl std::error::Error for ApiError {}
 pub struct HttpRequest {
     pub method: String,
     pub url: String,
+    pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
+    /// Optional per-request response byte cap (clamped to [`MAX_ATTACHMENT_DOWNLOAD_BYTES`]).
+    pub max_response_bytes: Option<usize>,
+}
+
+impl HttpRequest {
+    /// Builds a JSON/control-plane request with default headers and the 4 MiB cap.
+    pub fn new(method: impl Into<String>, url: impl Into<String>, body: Option<Vec<u8>>) -> Self {
+        Self {
+            method: method.into(),
+            url: url.into(),
+            headers: Vec::new(),
+            body,
+            max_response_bytes: None,
+        }
+    }
 }
 
 /// Raw HTTP response returned by [`HttpTransport`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponse {
     pub status: u16,
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    /// Looks up the first response header matching `name` case-insensitively.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 /// Pluggable HTTP transport for [`MumboApiClient`].
@@ -903,14 +938,51 @@ impl HttpTransport for StdHttpTransport {
         let _ = stream.set_read_timeout(Some(self.timeout));
         let _ = stream.set_write_timeout(Some(self.timeout));
 
+        let mut has_accept = false;
+        let mut has_content_type = false;
+        for (name, value) in &request.headers {
+            if !is_valid_http_token(name) {
+                return Err(ApiError::InvalidArgument(
+                    "invalid HTTP header name".to_string(),
+                ));
+            }
+            if has_ctl_char(value) {
+                return Err(ApiError::InvalidArgument(format!(
+                    "HTTP header '{name}' must not contain control characters"
+                )));
+            }
+            if name.eq_ignore_ascii_case("host")
+                || name.eq_ignore_ascii_case("content-length")
+                || name.eq_ignore_ascii_case("connection")
+            {
+                return Err(ApiError::InvalidArgument(format!(
+                    "header '{name}' is managed by the HTTP transport"
+                )));
+            }
+            if name.eq_ignore_ascii_case("accept") {
+                has_accept = true;
+            }
+            if name.eq_ignore_ascii_case("content-type") {
+                has_content_type = true;
+            }
+        }
+
         let mut raw = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n",
+            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
             request.method,
             parsed.path_and_query,
             parsed.host_header()
         );
+        if !has_accept {
+            raw.push_str("Accept: application/json\r\n");
+        }
+        for (name, value) in &request.headers {
+            raw.push_str(&format!("{name}: {value}\r\n"));
+        }
         if let Some(body) = &request.body {
-            raw.push_str("Content-Type: application/json\r\n");
+            if !has_content_type {
+                raw.push_str("Content-Type: application/json\r\n");
+            }
             raw.push_str(&format!("Content-Length: {}\r\n", body.len()));
         }
         raw.push_str("\r\n");
@@ -927,18 +999,22 @@ impl HttpTransport for StdHttpTransport {
             .flush()
             .map_err(|err| ApiError::Transport(format!("flush request: {err}")))?;
 
+        let max_bytes = request
+            .max_response_bytes
+            .unwrap_or(MAX_RESPONSE_BYTES)
+            .min(MAX_ATTACHMENT_DOWNLOAD_BYTES);
         let mut buf = Vec::new();
         stream
-            .take((MAX_RESPONSE_BYTES + 1) as u64)
+            .take((max_bytes + 1) as u64)
             .read_to_end(&mut buf)
             .map_err(|err| ApiError::Transport(format!("read response: {err}")))?;
-        if buf.len() > MAX_RESPONSE_BYTES {
-            return Err(ApiError::Transport(
-                "response exceeded 4 MiB safety limit".to_string(),
-            ));
+        if buf.len() > max_bytes {
+            return Err(ApiError::Transport(format!(
+                "response exceeded {max_bytes} byte safety limit"
+            )));
         }
 
-        parse_http_response(&buf)
+        parse_http_response_with_limit(&buf, max_bytes)
     }
 }
 
@@ -1017,11 +1093,11 @@ impl MumboApiClient {
             ));
         }
         let encoded = percent_encode_path_segment(trimmed);
-        let resp = self.transport.send(&HttpRequest {
-            method: "DELETE".to_string(),
-            url: format!("{}/api/v1/loopback/session/{encoded}", self.base_url),
-            body: None,
-        })?;
+        let resp = self.transport.send(&HttpRequest::new(
+            "DELETE",
+            format!("{}/api/v1/loopback/session/{encoded}", self.base_url),
+            None,
+        ))?;
         if resp.status == 404 {
             return Ok(());
         }
@@ -1079,11 +1155,11 @@ impl MumboApiClient {
             ));
         }
         let encoded = percent_encode_path_segment(trimmed);
-        let resp = self.transport.send(&HttpRequest {
-            method: "DELETE".to_string(),
-            url: format!("{}/api/v1/channels/{encoded}", self.base_url),
-            body: None,
-        })?;
+        let resp = self.transport.send(&HttpRequest::new(
+            "DELETE",
+            format!("{}/api/v1/channels/{encoded}", self.base_url),
+            None,
+        ))?;
         ensure_success(&resp)
     }
 
@@ -1114,6 +1190,210 @@ impl MumboApiClient {
         Ok(resp.participants)
     }
 
+    /// `POST /api/v1/attachments` (`multipart/form-data`, requires bearer join JWT).
+    pub fn upload_attachment(
+        &self,
+        bearer_token: &str,
+        bytes: &[u8],
+        filename: &str,
+        mime_type: &str,
+        channel_id: Option<&str>,
+    ) -> Result<AttachmentResponse, ApiError> {
+        let auth_header = build_bearer_header(bearer_token)?;
+        if bytes.len() > MAX_UPLOAD_BYTES {
+            return Err(ApiError::InvalidArgument(
+                "attachment exceeds 10 MiB upload limit".to_string(),
+            ));
+        }
+        let boundary = generate_multipart_boundary();
+        let upload = build_multipart_upload_body(bytes, filename, mime_type, channel_id, &boundary)
+            .map_err(ApiError::InvalidArgument)?;
+
+        let resp = self.transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: format!("{}/api/v1/attachments", self.base_url),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Content-Type".to_string(), upload.content_type),
+                ("Accept".to_string(), "application/json".to_string()),
+            ],
+            body: Some(upload.body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
+    /// `GET /api/v1/attachments/{id}?variant=original|thumb` with `ETag` / `304` support.
+    pub fn download_attachment(
+        &self,
+        bearer_token: &str,
+        attachment_id: &str,
+        variant: AttachmentVariant,
+        if_none_match: Option<&str>,
+    ) -> Result<AttachmentDownloadResult, ApiError> {
+        let auth_header = build_bearer_header(bearer_token)?;
+        let trimmed_id = attachment_id.trim();
+        if !is_valid_attachment_id(trimmed_id) {
+            return Err(ApiError::InvalidArgument(
+                "invalid attachment id format".to_string(),
+            ));
+        }
+
+        let mut headers = vec![
+            ("Authorization".to_string(), auth_header),
+            (
+                "Accept".to_string(),
+                "image/png, image/jpeg, image/webp, image/gif".to_string(),
+            ),
+        ];
+        if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+            if has_ctl_char(etag) {
+                return Err(ApiError::InvalidArgument(
+                    "If-None-Match header must not contain control characters".to_string(),
+                ));
+            }
+            headers.push(("If-None-Match".to_string(), etag.to_string()));
+        }
+
+        let url = format!(
+            "{}/api/v1/attachments/{}?variant={}",
+            self.base_url,
+            trimmed_id,
+            variant.as_query_value()
+        );
+        let resp = self.transport.send(&HttpRequest {
+            method: "GET".to_string(),
+            url,
+            headers,
+            body: None,
+            max_response_bytes: Some(MAX_ATTACHMENT_DOWNLOAD_BYTES),
+        })?;
+
+        if resp.status == 304 {
+            return Ok(AttachmentDownloadResult::NotModified);
+        }
+        ensure_success_with_secret(&resp, Some(bearer_token.trim()))?;
+
+        let mime_type = resp
+            .header("content-type")
+            .and_then(normalize_image_mime_type)
+            .ok_or_else(|| {
+                ApiError::Transport(
+                    "attachment response returned unsupported MIME type".to_string(),
+                )
+            })?
+            .to_string();
+        let etag = resp
+            .header("etag")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        Ok(AttachmentDownloadResult::Data {
+            bytes: resp.body,
+            mime_type,
+            etag,
+        })
+    }
+
+    /// `POST /api/v1/channels/{id}/messages` (supports `attachment_ids` with optional empty body).
+    pub fn send_channel_message(
+        &self,
+        bearer_token: &str,
+        channel_id: &str,
+        request: &CreateMessageRequest,
+    ) -> Result<MessageMutationResponse, ApiError> {
+        let auth_header = build_bearer_header(bearer_token)?;
+        let trimmed_channel = channel_id.trim();
+        if trimmed_channel.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty".to_string(),
+            ));
+        }
+        if request.client_msg_id.trim().is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "client_msg_id must not be empty".to_string(),
+            ));
+        }
+        if request.attachment_ids.len() > MAX_ATTACHMENTS_PER_MESSAGE {
+            return Err(ApiError::InvalidArgument(format!(
+                "at most {MAX_ATTACHMENTS_PER_MESSAGE} attachments are allowed per message"
+            )));
+        }
+        for att_id in &request.attachment_ids {
+            if !is_valid_attachment_id(att_id) {
+                return Err(ApiError::InvalidArgument(
+                    "invalid attachment id in message request".to_string(),
+                ));
+            }
+        }
+        if request.body.trim().is_empty() && request.attachment_ids.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "message body or attachment_ids must be non-empty".to_string(),
+            ));
+        }
+
+        let encoded = percent_encode_path_segment(trimmed_channel);
+        let body = serde_json::to_vec(request)
+            .map_err(|err| ApiError::Json(format!("encode request: {err}")))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: format!("{}/api/v1/channels/{encoded}/messages", self.base_url),
+            headers: vec![("Authorization".to_string(), auth_header)],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
+    /// `GET /api/v1/channels/{id}/messages` with optional bearer JWT and pagination.
+    pub fn list_channel_messages(
+        &self,
+        channel_id: &str,
+        bearer_token: Option<&str>,
+        before: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<MessageListResponse, ApiError> {
+        let trimmed_channel = channel_id.trim();
+        if trimmed_channel.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty".to_string(),
+            ));
+        }
+        let encoded = percent_encode_path_segment(trimmed_channel);
+        let mut query_parts = Vec::new();
+        if let Some(cursor) = before.map(str::trim).filter(|s| !s.is_empty()) {
+            query_parts.push(format!("before={}", percent_encode_path_segment(cursor)));
+        }
+        if let Some(lim) = limit {
+            query_parts.push(format!("limit={}", lim.clamp(1, 100)));
+        }
+        let url = if query_parts.is_empty() {
+            format!("{}/api/v1/channels/{encoded}/messages", self.base_url)
+        } else {
+            format!(
+                "{}/api/v1/channels/{encoded}/messages?{}",
+                self.base_url,
+                query_parts.join("&")
+            )
+        };
+        let mut headers = Vec::new();
+        if let Some(token) = bearer_token.filter(|s| !s.trim().is_empty()) {
+            headers.push(("Authorization".to_string(), build_bearer_header(token)?));
+        }
+        let resp = self.transport.send(&HttpRequest {
+            method: "GET".to_string(),
+            url,
+            headers,
+            body: None,
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(
+            &resp,
+            bearer_token.map(str::trim).filter(|s| !s.is_empty()),
+        )
+    }
+
     /// Returns the SSE event-stream URL (`GET /api/v1/events`).
     pub fn events_url(&self) -> String {
         format!("{}/api/v1/events", self.base_url)
@@ -1141,6 +1421,7 @@ impl MumboApiClient {
             let _ = reader.take(64 * 1024).read_to_end(&mut body);
             return Err(build_http_error(&HttpResponse {
                 status: resp.status,
+                headers: Vec::new(),
                 body,
             }));
         }
@@ -1148,11 +1429,11 @@ impl MumboApiClient {
     }
 
     fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
-        let resp = self.transport.send(&HttpRequest {
-            method: "GET".to_string(),
-            url: format!("{}{path}", self.base_url),
-            body: None,
-        })?;
+        let resp = self.transport.send(&HttpRequest::new(
+            "GET",
+            format!("{}{path}", self.base_url),
+            None,
+        ))?;
         decode_json_response(&resp)
     }
 
@@ -1163,34 +1444,49 @@ impl MumboApiClient {
     ) -> Result<T, ApiError> {
         let body = serde_json::to_vec(payload)
             .map_err(|err| ApiError::Json(format!("encode request: {err}")))?;
-        let resp = self.transport.send(&HttpRequest {
-            method: "POST".to_string(),
-            url: format!("{}{path}", self.base_url),
-            body: Some(body),
-        })?;
+        let resp = self.transport.send(&HttpRequest::new(
+            "POST",
+            format!("{}{path}", self.base_url),
+            Some(body),
+        ))?;
         decode_json_response(&resp)
     }
 }
 
 fn ensure_success(resp: &HttpResponse) -> Result<(), ApiError> {
+    ensure_success_with_secret(resp, None)
+}
+
+fn ensure_success_with_secret(resp: &HttpResponse, secret: Option<&str>) -> Result<(), ApiError> {
     if (200..300).contains(&resp.status) {
         return Ok(());
     }
-    Err(build_http_error(resp))
+    Err(build_http_error_redacted(resp, secret))
 }
 
 fn decode_json_response<T: DeserializeOwned>(resp: &HttpResponse) -> Result<T, ApiError> {
-    ensure_success(resp)?;
+    decode_json_response_with_secret(resp, None)
+}
+
+fn decode_json_response_with_secret<T: DeserializeOwned>(
+    resp: &HttpResponse,
+    secret: Option<&str>,
+) -> Result<T, ApiError> {
+    ensure_success_with_secret(resp, secret)?;
     serde_json::from_slice(&resp.body)
         .map_err(|err| ApiError::Json(format!("decode response: {err}")))
 }
 
 fn build_http_error(resp: &HttpResponse) -> ApiError {
+    build_http_error_redacted(resp, None)
+}
+
+fn build_http_error_redacted(resp: &HttpResponse, secret: Option<&str>) -> ApiError {
     if let Ok(envelope) = serde_json::from_slice::<ApiErrorEnvelope>(&resp.body) {
         return ApiError::Http {
             status: resp.status,
             code: envelope.error.code,
-            message: envelope.error.message,
+            message: redact_error_message(&envelope.error.message, secret),
         };
     }
     let fallback = String::from_utf8_lossy(&resp.body).trim().to_string();
@@ -1200,14 +1496,108 @@ fn build_http_error(resp: &HttpResponse) -> ApiError {
         message: if fallback.is_empty() {
             format!("HTTP status {}", resp.status)
         } else {
-            fallback
+            redact_error_message(&fallback, secret)
         },
     }
+}
+
+/// Redacts any echoed bearer token, `Bearer <token>` header fragment, or
+/// JWT-shaped three-segment base64url token from HTTP error strings.
+fn redact_error_message(input: &str, secret: Option<&str>) -> String {
+    let mut out = if let Some(tok) = secret.map(str::trim).filter(|s| !s.is_empty()) {
+        input.replace(tok, "[REDACTED]")
+    } else {
+        input.to_string()
+    };
+    out = redact_bearer_fragments(&out);
+    redact_jwt_shaped_tokens(&out)
+}
+
+fn redact_bearer_fragments(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if lower[i..].starts_with("bearer ") {
+            let after = i + 7;
+            let end = bytes[after..]
+                .iter()
+                .position(|b| b.is_ascii_whitespace() || matches!(b, b',' | b';' | b'"' | b'\''))
+                .map(|off| after + off)
+                .unwrap_or(bytes.len());
+            if end > after {
+                out.push_str(&input[i..after]);
+                out.push_str("[REDACTED]");
+                i = end;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_b64url_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
+}
+
+fn redact_jwt_shaped_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_b64url_byte(bytes[i]) {
+            let mut j = i;
+            while j < bytes.len() && (is_b64url_byte(bytes[j]) || bytes[j] == b'.') {
+                j += 1;
+            }
+            let candidate = &input[i..j];
+            let mut parts = candidate.split('.');
+            let is_jwt = matches!(
+                (parts.next(), parts.next(), parts.next(), parts.next()),
+                (Some(a), Some(b), Some(c), None)
+                    if a.len() >= 4
+                        && b.len() >= 4
+                        && c.len() >= 4
+                        && a.bytes().all(is_b64url_byte)
+                        && b.bytes().all(is_b64url_byte)
+                        && c.bytes().all(is_b64url_byte)
+            );
+            if is_jwt {
+                out.push_str("[REDACTED]");
+            } else {
+                out.push_str(candidate);
+            }
+            i = j;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn has_ctl_or_whitespace(s: &str) -> bool {
     s.chars()
         .any(|c| c.is_ascii_control() || c.is_ascii_whitespace())
+}
+
+fn has_ctl_char(s: &str) -> bool {
+    s.chars().any(|c| c.is_ascii_control())
+}
+
+fn build_bearer_header(raw_token: &str) -> Result<String, ApiError> {
+    let trimmed = raw_token.trim();
+    if trimmed.is_empty() || has_ctl_or_whitespace(trimmed) {
+        return Err(ApiError::InvalidArgument(
+            "missing or malformed bearer token".to_string(),
+        ));
+    }
+    Ok(format!("Bearer {trimmed}"))
 }
 
 fn is_valid_http_token(s: &str) -> bool {
@@ -1393,7 +1783,12 @@ impl ParsedUrl {
     }
 }
 
+#[cfg(test)]
 fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, ApiError> {
+    parse_http_response_with_limit(raw, MAX_RESPONSE_BYTES)
+}
+
+fn parse_http_response_with_limit(raw: &[u8], max_bytes: usize) -> Result<HttpResponse, ApiError> {
     let header_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -1422,10 +1817,12 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, ApiError> {
 
     let mut is_chunked = false;
     let mut content_length: Option<usize> = None;
+    let mut headers = Vec::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim();
             let val = v.trim();
+            headers.push((key.to_string(), val.to_string()));
             if key.eq_ignore_ascii_case("transfer-encoding")
                 && val.to_ascii_lowercase().contains("chunked")
             {
@@ -1452,13 +1849,15 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, ApiError> {
     }
 
     let body_slice = &raw[header_end + 4..];
-    let body = if is_chunked {
-        decode_chunked_body(body_slice)?
+    let body = if matches!(status, 204 | 304) {
+        Vec::new()
+    } else if is_chunked {
+        decode_chunked_body_with_limit(body_slice, max_bytes)?
     } else if let Some(expected_len) = content_length {
-        if expected_len > MAX_RESPONSE_BYTES {
-            return Err(ApiError::Transport(
-                "Content-Length exceeded 4 MiB safety limit".to_string(),
-            ));
+        if expected_len > max_bytes {
+            return Err(ApiError::Transport(format!(
+                "Content-Length exceeded {max_bytes} byte safety limit"
+            )));
         }
         if body_slice.len() < expected_len {
             return Err(ApiError::Transport(format!(
@@ -1468,13 +1867,27 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, ApiError> {
         }
         body_slice[..expected_len].to_vec()
     } else {
+        if body_slice.len() > max_bytes {
+            return Err(ApiError::Transport(format!(
+                "response body exceeded {max_bytes} byte safety limit"
+            )));
+        }
         body_slice.to_vec()
     };
 
-    Ok(HttpResponse { status, body })
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
 }
 
+#[cfg(test)]
 fn decode_chunked_body(input: &[u8]) -> Result<Vec<u8>, ApiError> {
+    decode_chunked_body_with_limit(input, MAX_RESPONSE_BYTES)
+}
+
+fn decode_chunked_body_with_limit(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, ApiError> {
     let mut out = Vec::new();
     let mut pos = 0;
     loop {
@@ -1512,6 +1925,11 @@ fn decode_chunked_body(input: &[u8]) -> Result<Vec<u8>, ApiError> {
             .ok_or_else(|| ApiError::Transport("chunk size overflow".to_string()))?;
         if next_pos > input.len() {
             return Err(ApiError::Transport("truncated chunk payload".to_string()));
+        }
+        if out.len().saturating_add(size) > max_bytes {
+            return Err(ApiError::Transport(format!(
+                "chunked response exceeded {max_bytes} byte safety limit"
+            )));
         }
         out.extend_from_slice(&input[pos..chunk_end]);
         if input.get(chunk_end..next_pos) != Some(b"\r\n") {
@@ -1563,6 +1981,7 @@ mod tests {
     fn json_response(status: u16, json: &str) -> HttpResponse {
         HttpResponse {
             status,
+            headers: vec![("Content-Type".to_string(), "application/json".to_string())],
             body: json.as_bytes().to_vec(),
         }
     }
@@ -1593,6 +2012,7 @@ mod tests {
             ),
             HttpResponse {
                 status: 204,
+                headers: Vec::new(),
                 body: Vec::new(),
             },
         ]));
@@ -1733,11 +2153,11 @@ mod tests {
         assert!(ParsedUrl::parse("http://127.0.0.1:8080/a\r\nInjected: 1").is_err());
         assert!(ParsedUrl::parse("http://127.0.0.1:8080/a#frag").is_err());
         assert!(StdHttpTransport::default()
-            .send(&HttpRequest {
-                method: "GET\r\nX-Evil: 1".to_string(),
-                url: "http://127.0.0.1:8080/healthz".to_string(),
-                body: None,
-            })
+            .send(&HttpRequest::new(
+                "GET\r\nX-Evil: 1",
+                "http://127.0.0.1:8080/healthz",
+                None,
+            ))
             .is_err());
     }
 
@@ -2093,5 +2513,254 @@ mod tests {
         ));
         assert_eq!(reader2.last_event_id(), Some("11"));
         assert_eq!(reader2.next_event().unwrap(), None);
+    }
+
+    #[test]
+    fn attachment_upload_download_etag_304_and_errors() {
+        let att_id = "att_0123456789abcdef0123456789abcdef";
+        let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x01];
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            // 201 upload
+            json_response(
+                201,
+                &format!(
+                    r#"{{"id":"{att_id}","mime_type":"image/png","width":64,"height":64,"size_bytes":9,"url":"/api/v1/attachments/{att_id}?variant=original","thumb_url":"/api/v1/attachments/{att_id}?variant=thumb","created_at":"2026-12-25T00:00:00Z"}}"#
+                ),
+            ),
+            // 200 download with ETag
+            HttpResponse {
+                status: 200,
+                headers: vec![
+                    ("Content-Type".to_string(), "image/png".to_string()),
+                    ("ETag".to_string(), "\"abc123\"".to_string()),
+                ],
+                body: png.to_vec(),
+            },
+            // 304 Not Modified
+            HttpResponse {
+                status: 304,
+                headers: vec![("ETag".to_string(), "\"abc123\"".to_string())],
+                body: Vec::new(),
+            },
+            // 413 / 415 / 429 upload errors
+            json_response(
+                413,
+                r#"{"error":{"code":"attachment_too_large","message":"exceeds 10 MiB"}}"#,
+            ),
+            json_response(
+                415,
+                r#"{"error":{"code":"unsupported_media_type","message":"svg rejected"}}"#,
+            ),
+            json_response(
+                429,
+                r#"{"error":{"code":"rate_limited","message":"too many uploads"}}"#,
+            ),
+            // 200 message with empty body + attachment_ids
+            json_response(
+                201,
+                &format!(
+                    r#"{{"message":{{"id":"m1","seq":1,"client_msg_id":"11111111-2222-4333-8444-555555555555","scope":"channel","channel_id":"root","sender_identity":"alice","sender_display_name":"Alice","body":"","format":"plain","attachment_ids":["{att_id}"],"created_at":"2026-12-25T00:00:00Z"}},"deduplicated":false}}"#
+                ),
+            ),
+            // 200 list messages
+            json_response(200, r#"{"messages":[],"has_more":false}"#),
+        ]));
+
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock.clone()).unwrap();
+        let uploaded = client
+            .upload_attachment("secret-jwt", &png, "photo.png", "image/png", Some("root"))
+            .expect("upload 201");
+        assert_eq!(uploaded.id, att_id);
+
+        match client
+            .download_attachment("secret-jwt", att_id, AttachmentVariant::Thumb, None)
+            .expect("download 200")
+        {
+            AttachmentDownloadResult::Data {
+                bytes,
+                mime_type,
+                etag,
+            } => {
+                assert_eq!(bytes, png);
+                assert_eq!(mime_type, "image/png");
+                assert_eq!(etag.as_deref(), Some("\"abc123\""));
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        assert_eq!(
+            client
+                .download_attachment(
+                    "secret-jwt",
+                    att_id,
+                    AttachmentVariant::Thumb,
+                    Some("\"abc123\"")
+                )
+                .expect("download 304"),
+            AttachmentDownloadResult::NotModified
+        );
+
+        for expected_status in [413u16, 415, 429] {
+            let err = client
+                .upload_attachment("secret-jwt", &png, "bad.png", "image/png", None)
+                .expect_err("expected upload error");
+            assert!(matches!(err, ApiError::Http { status, .. } if status == expected_status));
+        }
+
+        let sent = client
+            .send_channel_message(
+                "secret-jwt",
+                "root",
+                &CreateMessageRequest {
+                    client_msg_id: "11111111-2222-4333-8444-555555555555".to_string(),
+                    sender_identity: None,
+                    sender_display_name: None,
+                    body: String::new(),
+                    format: crate::attachments::MessageFormat::Plain,
+                    reply_to_id: None,
+                    attachment_ids: vec![att_id.to_string()],
+                },
+            )
+            .expect("send message");
+        assert_eq!(sent.message.attachment_ids, vec![att_id.to_string()]);
+
+        let list = client
+            .list_channel_messages("root", Some("secret-jwt"), Some("10"), Some(25))
+            .expect("list messages");
+        assert!(!list.has_more);
+
+        // Verify bearer token is redacted from invalid-token errors.
+        let bad_tok_err = client
+            .upload_attachment("super-secret\r\ntok", &png, "a.png", "image/png", None)
+            .expect_err("must reject ctl token");
+        assert!(!bad_tok_err.to_string().contains("super-secret"));
+
+        // Verify recorded request headers and URLs.
+        let recorded = mock.recorded();
+        assert!(recorded[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == "Bearer secret-jwt"));
+        assert!(recorded[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Content-Type" && v.starts_with("multipart/form-data; boundary=")));
+        assert!(recorded[1]
+            .url
+            .ends_with(&format!("/api/v1/attachments/{att_id}?variant=thumb")));
+        assert!(recorded[2]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "If-None-Match" && v == "\"abc123\""));
+        assert_eq!(
+            recorded[7].url,
+            "http://127.0.0.1:8080/api/v1/channels/root/messages?before=10&limit=25"
+        );
+    }
+
+    #[test]
+    fn std_http_transport_forwards_custom_headers_and_handles_binary_download_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let att_id = "att_0123456789abcdef0123456789abcdef";
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut req = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                req.push_str(&line);
+            }
+            assert!(req.contains("Authorization: Bearer tok-123\r\n"));
+            assert!(req.contains("If-None-Match: \"v1\"\r\n"));
+            assert!(req.contains("Accept: image/png"));
+            assert!(!req.contains("Accept: application/json"));
+
+            let resp = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n";
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let client = MumboApiClient::new(&format!("http://{addr}")).unwrap();
+        let res = client
+            .download_attachment(
+                "tok-123",
+                att_id,
+                AttachmentVariant::Original,
+                Some("\"v1\""),
+            )
+            .expect("304 download");
+        assert_eq!(res, AttachmentDownloadResult::NotModified);
+        server.join().unwrap();
+
+        // Confirm parse_http_response_with_limit allows > 4 MiB for binary downloads
+        // while keeping the 4 MiB default cap for JSON.
+        let big_len = 5 * 1024 * 1024;
+        let mut raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {big_len}\r\n\r\n"
+        )
+        .into_bytes();
+        raw.resize(raw.len() + big_len, 0xAB);
+        assert!(parse_http_response(&raw).is_err());
+        let ok = parse_http_response_with_limit(&raw, MAX_ATTACHMENT_DOWNLOAD_BYTES)
+            .expect("allowed under 12 MiB cap");
+        assert_eq!(ok.body.len(), big_len);
+        assert_eq!(ok.header("content-type"), Some("image/png"));
+    }
+
+    #[test]
+    fn http_errors_redact_bearer_tokens_and_jwt_shaped_strings() {
+        let opaque = "opaque-secret-token-xyz";
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJlMTIz";
+        let att_id = "att_0123456789abcdef0123456789abcdef";
+        let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x01];
+
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            // JSON envelope echoing caller's opaque bearer token.
+            json_response(
+                401,
+                &format!(r#"{{"error":{{"code":"unauthorized","message":"bad token {opaque}"}}}}"#),
+            ),
+            // Raw non-JSON response echoing a JWT and Bearer header.
+            HttpResponse {
+                status: 502,
+                headers: Vec::new(),
+                body: format!("upstream rejected Authorization: Bearer {opaque} and {jwt}")
+                    .into_bytes(),
+            },
+            // Unauthenticated response still redacts JWT-shaped strings.
+            HttpResponse {
+                status: 500,
+                headers: Vec::new(),
+                body: format!("leaked {jwt}").into_bytes(),
+            },
+        ]));
+
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock).unwrap();
+
+        let err1 = client
+            .upload_attachment(opaque, &png, "a.png", "image/png", None)
+            .expect_err("401");
+        assert!(!err1.to_string().contains(opaque));
+        assert!(err1.to_string().contains("[REDACTED]"));
+
+        let err2 = client
+            .download_attachment(opaque, att_id, AttachmentVariant::Original, None)
+            .expect_err("502");
+        let msg2 = err2.to_string();
+        assert!(!msg2.contains(opaque));
+        assert!(!msg2.contains(jwt));
+        assert!(msg2.contains("[REDACTED]"));
+
+        let err3 = client
+            .list_channel_messages("root", None, None, None)
+            .expect_err("500");
+        assert!(!err3.to_string().contains(jwt));
+        assert!(err3.to_string().contains("[REDACTED]"));
     }
 }
