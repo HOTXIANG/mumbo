@@ -10,9 +10,38 @@ import AppKit
 import UIKit
 #endif
 
+/// Design tokens and layout metrics for the NeoMumble rounded Liquid Glass chat UI.
+/// Referenced by both `MessagesView` and offline unit tests / `docs/ui-reference/`.
+public enum MumboChatStyle {
+    public static let bubbleCornerRadius: CGFloat = 18
+    public static let systemPillCornerRadius: CGFloat = 16
+    public static let attachmentCornerRadius: CGFloat = 16
+    public static let pendingAttachmentCornerRadius: CGFloat = 12
+    public static let composerFieldCornerRadius: CGFloat = 20
+    public static let composerOuterCornerRadius: CGFloat = 24
+    public static let composerButtonSize: CGFloat = 34
+    public static let timelineHorizontalPadding: CGFloat = 16
+    public static let timelineVerticalPadding: CGFloat = 12
+    public static let timelineGroupSpacing: CGFloat = 12
+    public static let timelineMessageSpacing: CGFloat = 4
+    public static let bubbleHorizontalPadding: CGFloat = 14
+    public static let bubbleVerticalPadding: CGFloat = 9
+    public static let headerHorizontalPadding: CGFloat = 10
+    public static let headerVerticalPadding: CGFloat = 4
+    public static let composerHorizontalPadding: CGFloat = 14
+    public static let composerVerticalPadding: CGFloat = 10
+    public static let bottomLockThreshold: CGFloat = 24.0
+    public static let imageMaxWidth: CGFloat = MumboImageAspectSizer.defaultMaxWidth
+    public static let imageMaxHeight: CGFloat = MumboImageAspectSizer.defaultMaxHeight
+    public static let pendingImageMaxWidth: CGFloat = MumboImageAspectSizer.pendingMaxWidth
+    public static let pendingImageMaxHeight: CGFloat = MumboImageAspectSizer.pendingMaxHeight
+    public static let oppositeBubbleMinSpacer: CGFloat = 48
+}
+
 /// Persistent control-plane + live LiveKit chat view with sender grouping, sticky headers,
 /// 24pt bottom-lock auto-scroll, optimistic send / `Not sent` retry, cross-channel PM cards,
-/// system-event pills, restricted Markdown + safe auto-links, and image attachment gallery.
+/// system-event pills, restricted Markdown + safe auto-links, aspect-ratio-preserving image
+/// attachments, native Preview / Quick Look viewing, and NeoMumble rounded Liquid Glass styling.
 public struct MessagesView: View {
     public struct DirectMessageTarget: Equatable, Sendable {
         public let identity: String
@@ -54,11 +83,15 @@ public struct MessagesView: View {
     @State private var showingFileImporter: Bool = false
     #if os(iOS)
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    @State private var quickLookPresentation: MumboQuickLookPresentation?
     #endif
-    @State private var galleryPresentation: MumboGalleryPresentation?
+    @State private var openingAttachmentID: String?
+    @State private var previewNotice: String?
     @State private var isDropTargeted: Bool = false
+    @FocusState private var isComposerFocused: Bool
+    @StateObject private var previewExporterHolder = PreviewExporterHolder()
+    @Environment(\.colorScheme) private var colorScheme
 
-    private static let bottomLockThreshold: CGFloat = 24.0
     private static let bottomAnchorID = "mumbo-chat-bottom-anchor"
 
     private var maxAttachmentNotice: String {
@@ -121,7 +154,7 @@ public struct MessagesView: View {
             ZStack(alignment: .bottom) {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 10, pinnedViews: [.sectionHeaders]) {
+                        LazyVStack(alignment: .leading, spacing: MumboChatStyle.timelineGroupSpacing, pinnedViews: [.sectionHeaders]) {
                             if hasMoreHistory {
                                 loadEarlierHeader
                             }
@@ -136,7 +169,7 @@ public struct MessagesView: View {
                                             .id(event.id)
                                     case let .group(group):
                                         Section {
-                                            VStack(alignment: .leading, spacing: 4) {
+                                            VStack(alignment: .leading, spacing: MumboChatStyle.timelineMessageSpacing) {
                                                 ForEach(group.messages) { message in
                                                     messageRow(message)
                                                         .id(message.id)
@@ -162,8 +195,8 @@ public struct MessagesView: View {
                                     }
                                 )
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
+                        .padding(.horizontal, MumboChatStyle.timelineHorizontalPadding)
+                        .padding(.vertical, MumboChatStyle.timelineVerticalPadding)
                     }
                     .coordinateSpace(name: "mumbo-chat-scroll")
                     .background(
@@ -178,7 +211,7 @@ public struct MessagesView: View {
                     .onPreferenceChange(BottomAnchorOffsetKey.self) { bottomMaxY in
                         guard scrollViewportHeight > 0 else { return }
                         let distanceFromBottom = bottomMaxY - scrollViewportHeight
-                        let locked = distanceFromBottom <= Self.bottomLockThreshold
+                        let locked = distanceFromBottom <= MumboChatStyle.bottomLockThreshold
                         if locked != isLockedToBottom {
                             isLockedToBottom = locked
                             if locked {
@@ -211,37 +244,38 @@ public struct MessagesView: View {
                                     .font(.caption.weight(.semibold))
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 6)
-                                    .background(.regularMaterial, in: Capsule())
-                                    .shadow(color: .black.opacity(0.15), radius: 6, y: 2)
+                                    .modifier(ChatGlassCapsuleModifier(isElevated: true))
                             }
                             .buttonStyle(.plain)
                             .padding(.bottom, 10)
                             .accessibilityLabel("Jump to latest messages")
                         }
                     }
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        composerArea
+                    }
                 }
             }
             .overlay {
                 if isDropTargeted {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
                         .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
-                        .background(Color.accentColor.opacity(0.08))
+                        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                         .overlay {
                             Label("Drop image to attach", systemImage: "photo.badge.plus")
                                 .font(.headline)
                                 .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                .modifier(ChatGlassCapsuleModifier(isElevated: true))
                         }
-                        .padding(8)
+                        .padding(10)
                         .allowsHitTesting(false)
                 }
             }
             .onDrop(of: [.image, .fileURL], isTargeted: $isDropTargeted) { providers in
                 handleDroppedProviders(providers)
             }
-
-            Divider()
-
-            composerArea
         }
         #if os(macOS)
         .onPasteCommand(of: [.image, .png, .tiff, .fileURL]) { providers in
@@ -255,12 +289,26 @@ public struct MessagesView: View {
                 activeUploadTasks.removeValue(forKey: id)
             }
             uploadNotice = nil
+            previewNotice = nil
         }
         #if os(iOS)
         .onChange(of: selectedPhotoItems) { _, newItems in
             guard !newItems.isEmpty else { return }
             selectedPhotoItems = []
             ingestPhotoPickerItems(newItems)
+        }
+        .fullScreenCover(item: $quickLookPresentation, onDismiss: {
+            previewExporterHolder.exporter.cleanup()
+            onCleanupGalleryPreviews?()
+        }) { presentation in
+            QuickLookPreviewSheet(
+                fileURLs: presentation.fileURLs,
+                initialIndex: presentation.initialIndex,
+                onDismiss: {
+                    quickLookPresentation = nil
+                }
+            )
+            .ignoresSafeArea()
         }
         #endif
         .fileImporter(
@@ -272,21 +320,9 @@ public struct MessagesView: View {
                 enqueueFileURLs(urls)
             }
         }
-        .sheet(item: $galleryPresentation) { presentation in
-            FullScreenImageGalleryView(
-                attachmentIDs: presentation.attachmentIDs,
-                initialIndex: presentation.initialIndex,
-                metadataByID: attachmentsByID,
-                loadData: { id, variant in
-                    guard let onLoadAttachmentData else {
-                        throw MumboAPIError.invalidResponse
-                    }
-                    return try await onLoadAttachmentData(id, variant)
-                },
-                onCleanup: {
-                    onCleanupGalleryPreviews?()
-                }
-            )
+        .onDisappear {
+            previewExporterHolder.exporter.cleanup()
+            onCleanupGalleryPreviews?()
         }
     }
 
@@ -298,16 +334,21 @@ public struct MessagesView: View {
             Button {
                 Task { await onLoadMoreHistory?() }
             } label: {
-                if isLoadingHistory {
-                    ProgressView()
-                        .controlSize(.small)
-                } else {
-                    Label("Load earlier messages", systemImage: "clock.arrow.circlepath")
-                        .font(.caption.weight(.medium))
+                Group {
+                    if isLoadingHistory {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Label("Load earlier messages", systemImage: "clock.arrow.circlepath")
+                            .font(.caption.weight(.medium))
+                    }
                 }
+                .foregroundStyle(.primary.opacity(0.85))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .modifier(ChatGlassCapsuleModifier(isElevated: false))
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .buttonStyle(.plain)
             .disabled(isLoadingHistory)
             Spacer()
         }
@@ -334,7 +375,7 @@ public struct MessagesView: View {
     private func systemEventPill(_ event: MumboChatMessage) -> some View {
         HStack {
             Spacer()
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 Image(systemName: systemEventIcon(event.systemEventKey))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -345,10 +386,9 @@ public struct MessagesView: View {
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.06), lineWidth: 1))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .modifier(ChatGlassCapsuleModifier(isElevated: false))
             Spacer()
         }
         .padding(.vertical, 2)
@@ -369,7 +409,7 @@ public struct MessagesView: View {
         let isFriend = social?.isFriend ?? false
         let customNote = social?.note
         return HStack(spacing: 8) {
-            if isMine && !isPM { Spacer(minLength: 48) }
+            if isMine && !isPM { Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer) }
 
             HStack(spacing: 6) {
                 if isPM {
@@ -400,8 +440,8 @@ public struct MessagesView: View {
                     }
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
                     .background(Color.primary.opacity(0.08), in: Capsule())
                     .accessibilityLabel("Note: \(customNote)")
                 }
@@ -409,11 +449,11 @@ public struct MessagesView: View {
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(.ultraThinMaterial, in: Capsule())
+            .padding(.horizontal, MumboChatStyle.headerHorizontalPadding)
+            .padding(.vertical, MumboChatStyle.headerVerticalPadding)
+            .modifier(ChatGlassCapsuleModifier(isElevated: false))
 
-            if !isMine || isPM { Spacer(minLength: 48) }
+            if !isMine || isPM { Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer) }
         }
         .padding(.top, 2)
     }
@@ -432,40 +472,43 @@ public struct MessagesView: View {
         let isPM = (message.kind == .directMessage)
         let isFriend = !isMine && (socialPreferences[message.senderID]?.isFriend ?? false)
         let isFailed = (message.deliveryState == .failed)
-        let resolvedBackground: Color = (isFriend && !isPM && !isFailed)
-            ? Color.pink.opacity(0.12)
-            : bubbleBackground(isMine: isMine, isPM: isPM, isFailed: isFailed)
-        let resolvedBorder: Color = (isFriend && !isPM && !isFailed)
-            ? Color.pink.opacity(0.28)
-            : bubbleBorder(isPM: isPM, isFailed: isFailed)
-        let hasBorder = isPM || isFailed || (isFriend && !isPM)
+        let usesOutgoingAccentText = isMine && !isPM && !isFailed
+        let bubbleStyle: ChatBubbleGlassModifier.Style = {
+            if isFailed { return .failed }
+            if isPM { return .directMessage }
+            if isFriend { return .friend }
+            if isMine { return .outgoing }
+            return .incoming
+        }()
         return HStack(alignment: .bottom, spacing: 6) {
-            if isMine && !isPM { Spacer(minLength: 48) }
+            if isMine && !isPM { Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer) }
 
-            VStack(alignment: isMine && !isPM ? .trailing : .leading, spacing: 4) {
+            VStack(alignment: isMine && !isPM ? .trailing : .leading, spacing: 6) {
                 if !message.body.isEmpty {
                     RestrictedMessageBodyView(
                         text: message.body,
-                        isMarkdown: message.format == .markdown
+                        isMarkdown: message.format == .markdown,
+                        isOutgoing: usesOutgoingAccentText
                     )
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(resolvedBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(resolvedBorder, lineWidth: hasBorder ? 1 : 0)
-                    )
+                    .padding(.horizontal, MumboChatStyle.bubbleHorizontalPadding)
+                    .padding(.vertical, MumboChatStyle.bubbleVerticalPadding)
+                    .modifier(ChatBubbleGlassModifier(style: bubbleStyle))
                 }
 
                 if !message.attachmentIDs.isEmpty {
-                    HStack(spacing: 8) {
+                    HStack(alignment: .bottom, spacing: 8) {
                         ForEach(Array(message.attachmentIDs.enumerated()), id: \.offset) { index, attID in
                             if let onLoadAttachmentData {
                                 ImageAttachmentCardView(
                                     attachmentID: attID,
+                                    metadata: attachmentsByID[attID],
+                                    maxWidth: MumboChatStyle.imageMaxWidth,
+                                    maxHeight: MumboChatStyle.imageMaxHeight,
+                                    cornerRadius: MumboChatStyle.attachmentCornerRadius,
+                                    isOpening: openingAttachmentID == attID,
                                     loadData: onLoadAttachmentData,
                                     onTap: {
-                                        galleryPresentation = MumboGalleryPresentation(
+                                        openAttachmentInNativeViewer(
                                             attachmentIDs: message.attachmentIDs,
                                             initialIndex: index
                                         )
@@ -474,8 +517,9 @@ public struct MessagesView: View {
                             } else {
                                 Label("Image attachment", systemImage: "photo")
                                     .font(.caption)
-                                    .padding(8)
-                                    .background(Color.systemGray5, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .modifier(ChatBubbleGlassModifier(style: .incoming))
                             }
                         }
                     }
@@ -484,20 +528,8 @@ public struct MessagesView: View {
                 deliveryStatusRow(for: message)
             }
 
-            if !isMine || isPM { Spacer(minLength: 48) }
+            if !isMine || isPM { Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer) }
         }
-    }
-
-    private func bubbleBackground(isMine: Bool, isPM: Bool, isFailed: Bool) -> Color {
-        if isFailed { return Color.red.opacity(0.12) }
-        if isPM { return Color.purple.opacity(0.16) }
-        return isMine ? Color.accentColor.opacity(0.20) : Color.systemGray5
-    }
-
-    private func bubbleBorder(isPM: Bool, isFailed: Bool) -> Color {
-        if isFailed { return Color.red.opacity(0.45) }
-        if isPM { return Color.purple.opacity(0.40) }
-        return .clear
     }
 
     @ViewBuilder
@@ -526,6 +558,7 @@ public struct MessagesView: View {
                         Task { _ = await onRetryMessage(message) }
                     }
                     .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.red)
                     .buttonStyle(.borderless)
                 }
             }
@@ -555,31 +588,48 @@ public struct MessagesView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Cancel direct message")
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 5)
-                .background(Color.purple.opacity(0.12), in: Capsule())
+                .background(Color.purple.opacity(0.14), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.purple.opacity(0.32), lineWidth: 1))
             }
 
-            if !attachmentQueue.items.isEmpty || uploadNotice != nil {
-                VStack(alignment: .leading, spacing: 6) {
-                    if !attachmentQueue.items.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 10) {
-                                ForEach(attachmentQueue.items) { item in
-                                    pendingAttachmentTile(item)
-                                }
-                            }
-                            .padding(.top, 4)
-                            .padding(.trailing, 4)
+            if let activeNotice = previewNotice ?? uploadNotice {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                    Text(activeNotice)
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button {
+                        previewNotice = nil
+                        uploadNotice = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss notice")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(Color.red.opacity(0.10), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.red.opacity(0.28), lineWidth: 1))
+            }
+
+            if !attachmentQueue.items.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .bottom, spacing: 10) {
+                        ForEach(attachmentQueue.items) { item in
+                            pendingAttachmentTile(item)
                         }
                     }
-
-                    if let uploadNotice {
-                        Label(uploadNotice, systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.red)
-                            .lineLimit(2)
-                    }
+                    .padding(.top, 6)
+                    .padding(.trailing, 6)
                 }
             }
 
@@ -593,8 +643,12 @@ public struct MessagesView: View {
                         photoLibrary: .shared()
                     ) {
                         Image(systemName: "photo.on.rectangle.angled")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(isJoined && !isSending && !attachmentQueue.isFull ? Color.primary : Color.secondary)
+                            .frame(width: MumboChatStyle.composerButtonSize, height: MumboChatStyle.composerButtonSize)
+                            .modifier(ChatCircularGlassButtonModifier())
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.plain)
                     .disabled(!isJoined || isSending || attachmentQueue.isFull)
                     .accessibilityLabel("Choose photos from library")
                     #endif
@@ -603,8 +657,12 @@ public struct MessagesView: View {
                         showingFileImporter = true
                     } label: {
                         Image(systemName: "photo.badge.plus")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(isJoined && !isSending && !attachmentQueue.isFull ? Color.primary : Color.secondary)
+                            .frame(width: MumboChatStyle.composerButtonSize, height: MumboChatStyle.composerButtonSize)
+                            .modifier(ChatCircularGlassButtonModifier())
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.plain)
                     .disabled(!isJoined || isSending || attachmentQueue.isFull)
                     .help("Attach image")
                     .accessibilityLabel("Attach image")
@@ -613,8 +671,12 @@ public struct MessagesView: View {
                         pasteImageFromClipboard()
                     } label: {
                         Image(systemName: "doc.on.clipboard")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(isJoined && !isSending && !attachmentQueue.isFull ? Color.primary : Color.secondary)
+                            .frame(width: MumboChatStyle.composerButtonSize, height: MumboChatStyle.composerButtonSize)
+                            .modifier(ChatCircularGlassButtonModifier())
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.plain)
                     .disabled(!isJoined || isSending || attachmentQueue.isFull)
                     .help("Paste image from clipboard")
                     .accessibilityLabel("Paste image from clipboard")
@@ -625,9 +687,17 @@ public struct MessagesView: View {
                     text: $draftText,
                     axis: .vertical
                 )
-                .textFieldStyle(.roundedBorder)
+                .textFieldStyle(.plain)
+                .focused($isComposerFocused)
+                #if os(macOS)
+                .focusEffectDisabled()
+                #endif
                 .lineLimit(1...5)
                 .disabled(!isJoined || isSending)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .frame(minHeight: MumboChatStyle.composerButtonSize)
+                .modifier(ChatComposerFieldGlassModifier(isFocused: isComposerFocused))
                 .onKeyPress(keys: [.return]) { press in
                     if press.modifiers.contains(.shift) || press.modifiers.contains(.option) {
                         draftText.append("\n")
@@ -640,39 +710,64 @@ public struct MessagesView: View {
                 Button {
                     submit()
                 } label: {
-                    Image(systemName: "paperplane.fill")
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(canSubmit ? Color.white : Color.secondary.opacity(0.75))
+                        .frame(width: MumboChatStyle.composerButtonSize, height: MumboChatStyle.composerButtonSize)
+                        .modifier(ChatSendButtonModifier(isEnabled: canSubmit))
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.plain)
                 .disabled(!canSubmit)
                 .accessibilityLabel("Send message")
             }
         }
-        .padding(12)
-        .background(.ultraThinMaterial)
+        .padding(.horizontal, MumboChatStyle.composerHorizontalPadding)
+        .padding(.vertical, MumboChatStyle.composerVerticalPadding)
+        .background {
+            LinearGradient(
+                colors: [
+                    Color.clear,
+                    (colorScheme == .light ? Color.white : Color.black).opacity(0.18)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .allowsHitTesting(false)
+        }
     }
 
     private func pendingAttachmentTile(_ item: PendingAttachmentQueueItem) -> some View {
         let isFailed = item.status.isFailed
         let isInFlight = item.status.isInFlight
+        let shape = RoundedRectangle(cornerRadius: MumboChatStyle.pendingAttachmentCornerRadius, style: .continuous)
+        let tileSize: CGSize = {
+            if let img = item.preview, let srcSize = MumboImageAspectSizer.pixelSize(of: img) {
+                return MumboImageAspectSizer.cardSize(
+                    width: srcSize.width,
+                    height: srcSize.height,
+                    maxWidth: MumboChatStyle.pendingImageMaxWidth,
+                    maxHeight: MumboChatStyle.pendingImageMaxHeight,
+                    minTapDimension: MumboImageAspectSizer.pendingMinDimension
+                )
+            }
+            return CGSize(width: 56, height: 56)
+        }()
         return ZStack(alignment: .topTrailing) {
             ZStack {
+                shape
+                    .fill(.ultraThinMaterial)
+                    .overlay(shape.fill(Color.systemGray5.opacity(item.preview == nil ? 0.85 : 0.35)))
+
                 if let img = item.preview {
                     Image(platformImage: img)
                         .resizable()
-                        .scaledToFill()
-                        .frame(width: 56, height: 56)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .scaledToFit()
+                        .frame(width: tileSize.width, height: tileSize.height)
+                        .clipShape(shape)
                         .opacity(isInFlight ? 0.55 : 1.0)
-                } else {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.systemGray5)
-                        .frame(width: 56, height: 56)
-                        .overlay {
-                            if !isInFlight && !isFailed {
-                                Image(systemName: "photo")
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
+                } else if !isInFlight && !isFailed {
+                    Image(systemName: "photo")
+                        .foregroundStyle(.secondary)
                 }
 
                 switch item.status {
@@ -684,7 +779,7 @@ public struct MessagesView: View {
                             .foregroundStyle(.primary)
                     }
                     .padding(4)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 case .uploading:
                     VStack(spacing: 2) {
                         ProgressView().controlSize(.small)
@@ -693,7 +788,7 @@ public struct MessagesView: View {
                             .foregroundStyle(.primary)
                     }
                     .padding(4)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 case .uploaded:
                     EmptyView()
                 case let .failed(reason):
@@ -708,16 +803,18 @@ public struct MessagesView: View {
                                 .font(.system(size: 8, weight: .semibold))
                                 .foregroundStyle(.white)
                         }
-                        .frame(width: 56, height: 56)
-                        .background(Color.red.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .frame(width: tileSize.width, height: tileSize.height)
+                        .background(Color.red.opacity(0.65), in: shape)
                     }
                     .buttonStyle(.plain)
                     .help("Retry upload: \(reason)")
                     .accessibilityLabel("Retry failed attachment upload")
                 }
             }
+            .frame(width: tileSize.width, height: tileSize.height)
+            .clipShape(shape)
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                shape
                     .strokeBorder(isFailed ? Color.red.opacity(0.85) : Color.primary.opacity(0.10), lineWidth: isFailed ? 1.5 : 1)
             )
             .help(item.status.failureMessage ?? item.filename)
@@ -730,8 +827,72 @@ public struct MessagesView: View {
                     .foregroundStyle(.white, .black.opacity(0.70))
             }
             .buttonStyle(.plain)
-            .offset(x: 4, y: -4)
+            .offset(x: 5, y: -5)
             .accessibilityLabel(isInFlight ? "Cancel attachment upload" : "Remove attachment")
+        }
+    }
+
+    private func openAttachmentInNativeViewer(
+        attachmentIDs: [String],
+        initialIndex: Int
+    ) {
+        guard let onLoadAttachmentData,
+              attachmentIDs.indices.contains(initialIndex),
+              openingAttachmentID == nil else {
+            return
+        }
+        let targetID = attachmentIDs[initialIndex]
+        openingAttachmentID = targetID
+        previewNotice = nil
+
+        let exporter = previewExporterHolder.exporter
+        let metadataSnapshot = attachmentsByID
+
+        Task { @MainActor in
+            defer {
+                if openingAttachmentID == targetID {
+                    openingAttachmentID = nil
+                }
+            }
+            do {
+                let data = try await onLoadAttachmentData(targetID, .original)
+                let meta = metadataSnapshot[targetID]
+                let fileURL = try exporter.exportPreviewData(
+                    data,
+                    preferredName: "mumbo-\(targetID)",
+                    mimeType: meta?.mimeType
+                )
+                #if os(macOS)
+                if !openImageInSystemPreview(fileURL) {
+                    previewNotice = "Could not open image in system Preview."
+                }
+                #elseif os(iOS)
+                var urls: [URL] = []
+                var resolvedIndex = 0
+                for (idx, attID) in attachmentIDs.enumerated() {
+                    if attID == targetID {
+                        resolvedIndex = urls.count
+                        urls.append(fileURL)
+                    } else if let siblingData = try? await onLoadAttachmentData(attID, .original),
+                              let siblingURL = try? exporter.exportPreviewData(
+                                siblingData,
+                                preferredName: "mumbo-\(attID)",
+                                mimeType: metadataSnapshot[attID]?.mimeType
+                              ) {
+                        urls.append(siblingURL)
+                    } else if idx < initialIndex {
+                        // Keep resolvedIndex aligned even when an earlier sibling fails to load.
+                        continue
+                    }
+                }
+                quickLookPresentation = MumboQuickLookPresentation(
+                    fileURLs: urls.isEmpty ? [fileURL] : urls,
+                    initialIndex: resolvedIndex
+                )
+                #endif
+            } catch {
+                previewNotice = "Failed to open image: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -1055,6 +1216,358 @@ public struct MessagesView: View {
             }
         }
         return accepted
+    }
+}
+
+private final class PreviewExporterHolder: ObservableObject {
+    let exporter = MumboPreviewFileExporter()
+}
+
+private struct ChatGlassCapsuleModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    let isElevated: Bool
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            content
+                .glassEffect(.regular.interactive(), in: Capsule())
+                .shadow(
+                    color: colorScheme == .light ? .black.opacity(isElevated ? 0.12 : 0.06) : .clear,
+                    radius: isElevated ? 8 : 4,
+                    y: isElevated ? 3 : 1
+                )
+        } else {
+            fallbackBody(content)
+        }
+        #else
+        fallbackBody(content)
+        #endif
+    }
+
+    private func fallbackBody(_ content: Content) -> some View {
+        content
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        colorScheme == .light ? Color.black.opacity(0.08) : Color.white.opacity(0.12),
+                        lineWidth: 1
+                    )
+            )
+            .shadow(
+                color: colorScheme == .light ? .black.opacity(isElevated ? 0.12 : 0.05) : .clear,
+                radius: isElevated ? 7 : 3,
+                y: isElevated ? 2 : 1
+            )
+    }
+}
+
+private struct ChatBubbleGlassModifier: ViewModifier {
+    enum Style {
+        case outgoing
+        case incoming
+        case friend
+        case directMessage
+        case failed
+    }
+
+    @Environment(\.colorScheme) private var colorScheme
+    let style: Style
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: MumboChatStyle.bubbleCornerRadius, style: .continuous)
+        if style == .outgoing {
+            content
+                .background {
+                    shape.fill(outgoingBlueGradient)
+                }
+                .overlay(
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.32), Color.white.opacity(0.08)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.75
+                    )
+                )
+                .shadow(color: shadowColor, radius: shadowRadius, y: shadowYOffset)
+        } else {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, macOS 26.0, *) {
+                content
+                    .background {
+                        if let wash = semanticTintWash {
+                            shape.fill(wash)
+                        }
+                    }
+                    .glassEffect(liquidGlassSpec, in: .rect(cornerRadius: MumboChatStyle.bubbleCornerRadius))
+                    .overlay(
+                        shape.strokeBorder(borderColor, lineWidth: borderWidth)
+                    )
+                    .shadow(
+                        color: shadowColor,
+                        radius: shadowRadius,
+                        y: shadowYOffset
+                    )
+            } else {
+                fallbackBody(content, shape: shape)
+            }
+            #else
+            fallbackBody(content, shape: shape)
+            #endif
+        }
+    }
+
+    private var outgoingBlueGradient: LinearGradient {
+        LinearGradient(
+            colors: [
+                Color(red: 0.08, green: 0.54, blue: 1.0),
+                Color(red: 0.02, green: 0.44, blue: 0.96)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
+    private var semanticTintWash: Color? {
+        switch style {
+        case .outgoing, .incoming:
+            return nil
+        case .friend:
+            return Color.pink.opacity(colorScheme == .light ? 0.14 : 0.22)
+        case .directMessage:
+            return Color.purple.opacity(colorScheme == .light ? 0.14 : 0.22)
+        case .failed:
+            return Color.red.opacity(colorScheme == .light ? 0.12 : 0.20)
+        }
+    }
+
+    #if compiler(>=6.2)
+    @available(iOS 26.0, macOS 26.0, *)
+    private var liquidGlassSpec: Glass {
+        switch style {
+        case .outgoing:
+            return .regular.tint(Color.blue.opacity(0.90))
+        case .incoming:
+            return .regular.tint(colorScheme == .light ? Color.black.opacity(0.03) : Color.white.opacity(0.06))
+        case .friend:
+            return .regular.tint(Color.pink.opacity(colorScheme == .light ? 0.18 : 0.24))
+        case .directMessage:
+            return .regular.tint(Color.purple.opacity(colorScheme == .light ? 0.18 : 0.24))
+        case .failed:
+            return .regular.tint(Color.red.opacity(colorScheme == .light ? 0.16 : 0.24))
+        }
+    }
+    #endif
+
+    private func fallbackBody(_ content: Content, shape: RoundedRectangle) -> some View {
+        content
+            .background {
+                fallbackBackground
+                    .clipShape(shape)
+            }
+            .overlay(shape.strokeBorder(borderColor, lineWidth: borderWidth))
+            .shadow(color: shadowColor, radius: shadowRadius, y: shadowYOffset)
+    }
+
+    @ViewBuilder
+    private var fallbackBackground: some View {
+        switch style {
+        case .outgoing:
+            outgoingBlueGradient
+        case .incoming:
+            Rectangle().fill(.regularMaterial)
+                .overlay(colorScheme == .light ? Color.black.opacity(0.04) : Color.white.opacity(0.05))
+        case .friend:
+            Rectangle().fill(.ultraThinMaterial)
+                .overlay(Color.pink.opacity(colorScheme == .light ? 0.13 : 0.20))
+        case .directMessage:
+            Rectangle().fill(.ultraThinMaterial)
+                .overlay(Color.purple.opacity(colorScheme == .light ? 0.14 : 0.22))
+        case .failed:
+            Rectangle().fill(.ultraThinMaterial)
+                .overlay(Color.red.opacity(colorScheme == .light ? 0.12 : 0.20))
+        }
+    }
+
+    private var borderColor: Color {
+        switch style {
+        case .outgoing:
+            return Color.white.opacity(0.20)
+        case .incoming:
+            return colorScheme == .light ? Color.black.opacity(0.07) : Color.white.opacity(0.12)
+        case .friend:
+            return Color.pink.opacity(0.36)
+        case .directMessage:
+            return Color.purple.opacity(0.42)
+        case .failed:
+            return Color.red.opacity(0.48)
+        }
+    }
+
+    private var borderWidth: CGFloat {
+        style == .outgoing ? 0.5 : 1
+    }
+
+    private var shadowColor: Color {
+        if style == .outgoing {
+            return Color.blue.opacity(colorScheme == .light ? 0.26 : 0.22)
+        }
+        return colorScheme == .light ? Color.black.opacity(0.06) : .clear
+    }
+
+    private var shadowRadius: CGFloat {
+        style == .outgoing ? 7 : 4
+    }
+
+    private var shadowYOffset: CGFloat {
+        style == .outgoing ? 2 : 1
+    }
+}
+
+private struct ChatCircularGlassButtonModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            content
+                .glassEffect(.regular.interactive(), in: Circle())
+                .shadow(
+                    color: colorScheme == .light ? .black.opacity(0.08) : .clear,
+                    radius: 5,
+                    y: 2
+                )
+        } else {
+            fallbackBody(content)
+        }
+        #else
+        fallbackBody(content)
+        #endif
+    }
+
+    private func fallbackBody(_ content: Content) -> some View {
+        content
+            .background(.regularMaterial, in: Circle())
+            .overlay(
+                Circle()
+                    .strokeBorder(
+                        colorScheme == .light ? Color.black.opacity(0.09) : Color.white.opacity(0.14),
+                        lineWidth: 1
+                    )
+            )
+            .shadow(
+                color: colorScheme == .light ? .black.opacity(0.07) : .clear,
+                radius: 4,
+                y: 1
+            )
+    }
+}
+
+private struct ChatComposerFieldGlassModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    let isFocused: Bool
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: MumboChatStyle.composerFieldCornerRadius, style: .continuous)
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            content
+                .glassEffect(.regular.interactive(), in: .rect(cornerRadius: MumboChatStyle.composerFieldCornerRadius))
+                .overlay(
+                    shape.strokeBorder(
+                        isFocused
+                            ? Color.accentColor.opacity(0.55)
+                            : (colorScheme == .light ? Color.black.opacity(0.08) : Color.white.opacity(0.12)),
+                        lineWidth: isFocused ? 1.5 : 1
+                    )
+                )
+                .shadow(
+                    color: colorScheme == .light ? .black.opacity(0.07) : .clear,
+                    radius: 6,
+                    y: 2
+                )
+        } else {
+            fallbackBody(content, shape: shape)
+        }
+        #else
+        fallbackBody(content, shape: shape)
+        #endif
+    }
+
+    private func fallbackBody(_ content: Content, shape: RoundedRectangle) -> some View {
+        content
+            .background(.regularMaterial, in: shape)
+            .overlay(
+                shape.strokeBorder(
+                    isFocused
+                        ? Color.accentColor.opacity(0.55)
+                        : (colorScheme == .light ? Color.black.opacity(0.10) : Color.white.opacity(0.14)),
+                    lineWidth: isFocused ? 1.5 : 1
+                )
+            )
+            .shadow(
+                color: colorScheme == .light ? .black.opacity(0.06) : .clear,
+                radius: 5,
+                y: 2
+            )
+    }
+}
+
+private struct ChatSendButtonModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    let isEnabled: Bool
+
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content
+                .background(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.08, green: 0.54, blue: 1.0),
+                            Color(red: 0.02, green: 0.44, blue: 0.96)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    in: Circle()
+                )
+                .overlay(
+                    Circle()
+                        .strokeBorder(Color.white.opacity(0.26), lineWidth: 0.75)
+                )
+                .shadow(color: Color.blue.opacity(0.32), radius: 6, y: 2)
+        } else {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, macOS 26.0, *) {
+                content
+                    .glassEffect(.regular, in: Circle())
+                    .shadow(
+                        color: colorScheme == .light ? .black.opacity(0.06) : .clear,
+                        radius: 4,
+                        y: 2
+                    )
+            } else {
+                fallbackDisabledBody(content)
+            }
+            #else
+            fallbackDisabledBody(content)
+            #endif
+        }
+    }
+
+    private func fallbackDisabledBody(_ content: Content) -> some View {
+        content
+            .background(.regularMaterial, in: Circle())
+            .overlay(
+                Circle()
+                    .strokeBorder(
+                        colorScheme == .light ? Color.black.opacity(0.08) : Color.white.opacity(0.12),
+                        lineWidth: 1
+                    )
+            )
     }
 }
 

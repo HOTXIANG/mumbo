@@ -8,6 +8,9 @@ import UIKit
 #elseif canImport(AppKit)
 import AppKit
 #endif
+#if os(iOS)
+import QuickLook
+#endif
 
 // MARK: - Off-Main-Thread Image Compression (Zero New Dependencies)
 
@@ -506,6 +509,432 @@ public struct MumboPendingAttachmentQueue: Equatable {
     }
 }
 
+// MARK: - Aspect-Ratio Fitting (Zero Cropping / Zero Distortion)
+
+public enum MumboImageAspectSizer {
+    public static let defaultMaxWidth: CGFloat = 280
+    public static let defaultMaxHeight: CGFloat = 240
+    public static let minTapDimension: CGFloat = 44
+    public static let fallbackWidth: CGFloat = 200
+    public static let fallbackHeight: CGFloat = 150
+    public static let pendingMaxWidth: CGFloat = 84
+    public static let pendingMaxHeight: CGFloat = 58
+    public static let pendingMinDimension: CGFloat = 44
+
+    /// Computes an aspect-ratio-preserving size bounded by `maxWidth × maxHeight`.
+    /// Never upscales smaller images past 1× unless `allowUpscale` is `true`, and
+    /// guards strictly against zero, negative, NaN, or infinite inputs.
+    public static func fittedSize(
+        width: CGFloat,
+        height: CGFloat,
+        maxWidth: CGFloat = defaultMaxWidth,
+        maxHeight: CGFloat = defaultMaxHeight,
+        allowUpscale: Bool = false
+    ) -> CGSize {
+        let safeMaxW = (maxWidth.isFinite && maxWidth > 0) ? maxWidth : defaultMaxWidth
+        let safeMaxH = (maxHeight.isFinite && maxHeight > 0) ? maxHeight : defaultMaxHeight
+
+        guard width.isFinite, height.isFinite, width > 0, height > 0 else {
+            return CGSize(
+                width: min(fallbackWidth, safeMaxW),
+                height: min(fallbackHeight, safeMaxH)
+            )
+        }
+
+        let rawScale = min(safeMaxW / width, safeMaxH / height)
+        guard rawScale.isFinite, rawScale > 0 else {
+            return CGSize(
+                width: min(fallbackWidth, safeMaxW),
+                height: min(fallbackHeight, safeMaxH)
+            )
+        }
+
+        let scale = allowUpscale ? rawScale : min(rawScale, 1.0)
+        return CGSize(width: width * scale, height: height * scale)
+    }
+
+    /// Computes a tappable container size around an aspect-fitted image.
+    /// Extreme panoramics or tall strips keep a minimum hit target dimension while
+    /// the rendered image inside uses `.scaledToFit()` so zero cropping or distortion occurs.
+    public static func cardSize(
+        width: CGFloat,
+        height: CGFloat,
+        maxWidth: CGFloat = defaultMaxWidth,
+        maxHeight: CGFloat = defaultMaxHeight,
+        minTapDimension: CGFloat = minTapDimension
+    ) -> CGSize {
+        let fitted = fittedSize(
+            width: width,
+            height: height,
+            maxWidth: maxWidth,
+            maxHeight: maxHeight
+        )
+        let safeMaxW = (maxWidth.isFinite && maxWidth > 0) ? maxWidth : defaultMaxWidth
+        let safeMaxH = (maxHeight.isFinite && maxHeight > 0) ? maxHeight : defaultMaxHeight
+        let safeMin = (minTapDimension.isFinite && minTapDimension > 0) ? minTapDimension : 0
+        return CGSize(
+            width: min(safeMaxW, max(fitted.width, safeMin)),
+            height: min(safeMaxH, max(fitted.height, safeMin))
+        )
+    }
+
+    /// Resolves reliable pixel dimensions from a decoded platform image.
+    public static func pixelSize(of image: PlatformImage) -> CGSize? {
+        #if canImport(UIKit)
+        if let cg = image.cgImage, cg.width > 0, cg.height > 0 {
+            return CGSize(width: cg.width, height: cg.height)
+        }
+        let w = image.size.width * image.scale
+        let h = image.size.height * image.scale
+        guard w.isFinite, h.isFinite, w > 0, h > 0 else { return nil }
+        return CGSize(width: w, height: h)
+        #elseif canImport(AppKit)
+        if let rep = image.representations.first(where: { $0.pixelsWide > 0 && $0.pixelsHigh > 0 }) {
+            return CGSize(width: rep.pixelsWide, height: rep.pixelsHigh)
+        }
+        let w = image.size.width
+        let h = image.size.height
+        guard w.isFinite, h.isFinite, w > 0, h > 0 else { return nil }
+        return CGSize(width: w, height: h)
+        #else
+        return nil
+        #endif
+    }
+
+    /// Returns the best known source dimensions from attachment metadata or decoded image.
+    public static func resolvedSourceSize(
+        metadata: MumboAttachment?,
+        decodedImage: PlatformImage?
+    ) -> CGSize? {
+        if let meta = metadata, meta.width > 0, meta.height > 0 {
+            return CGSize(width: meta.width, height: meta.height)
+        }
+        if let decodedImage {
+            return pixelSize(of: decodedImage)
+        }
+        return nil
+    }
+}
+
+// MARK: - Scoped Temporary Preview File Exporter (0600, Traversal-Safe)
+
+public enum MumboPreviewExportError: Error, LocalizedError, Equatable, Sendable {
+    case emptyData
+    case directoryCreationFailed(String)
+    case fileWriteFailed(String)
+    case pathTraversalRejected
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptyData:
+            return "Image data is empty."
+        case let .directoryCreationFailed(reason):
+            return "Could not create preview directory: \(reason)"
+        case let .fileWriteFailed(reason):
+            return "Could not export preview image: \(reason)"
+        case .pathTraversalRejected:
+            return "Unsafe preview filename rejected."
+        }
+    }
+}
+
+/// Safely exports downloaded attachment images to an isolated `0700` temporary directory
+/// with `0600` file permissions, strict filename sanitization, MIME-matched extensions,
+/// and deterministic cleanup for native macOS Preview / iOS QuickLook presentation.
+public final class MumboPreviewFileExporter: @unchecked Sendable {
+    public static let maxStemLength = 80
+
+    private let lock = NSLock()
+    private let baseDirectory: URL
+    private let subdirectoryName: String
+    private var directoryURL: URL?
+    private var exportedURLs: [URL] = []
+    private var filenameCounter: [String: Int] = [:]
+    private var terminationObserver: NSObjectProtocol?
+
+    public init(
+        baseDirectory: URL? = nil,
+        registerTerminationObserver: Bool = true
+    ) {
+        self.baseDirectory = (baseDirectory ?? FileManager.default.temporaryDirectory)
+            .standardizedFileURL
+        self.subdirectoryName = "mumbo-preview-\(UUID().uuidString.lowercased())"
+
+        if registerTerminationObserver {
+            #if os(macOS)
+            self.terminationObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.willTerminateNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.cleanup()
+            }
+            #elseif os(iOS)
+            self.terminationObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.willTerminateNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.cleanup()
+            }
+            #endif
+        }
+    }
+
+    deinit {
+        if let observer = terminationObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        cleanup()
+    }
+
+    /// Returns the currently active scoped export directory URL, if created.
+    public var currentDirectoryURL: URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        return directoryURL
+    }
+
+    /// Returns a snapshot of exported file URLs tracked for cleanup.
+    public var trackedFileURLs: [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return exportedURLs
+    }
+
+    /// Sanitizes an untrusted filename + MIME type into a safe single-component filename
+    /// capped at `maxStemLength` characters with a MIME-matched extension.
+    public static func sanitizedFilename(
+        preferredName: String,
+        mimeType: String?
+    ) -> String {
+        let base = MumboImageCompressor.sanitizedSaveFilename(
+            preferredName: preferredName,
+            mimeType: mimeType
+        )
+        let ext = MumboImageCompressor.fileExtension(forMIMEType: mimeType)
+        let stemPart: String
+        if let dotIdx = base.lastIndex(of: ".") {
+            stemPart = String(base[..<dotIdx])
+        } else {
+            stemPart = base
+        }
+
+        // Restrict stem to safe filesystem characters (alphanumerics, hyphen, underscore, dot).
+        var safeChars = String()
+        safeChars.reserveCapacity(min(stemPart.count, maxStemLength))
+        for scalar in stemPart.unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == "_" {
+                safeChars.append(Character(scalar))
+            } else {
+                safeChars.append("_")
+            }
+            if safeChars.count >= maxStemLength {
+                break
+            }
+        }
+        while safeChars.contains("__") {
+            safeChars = safeChars.replacingOccurrences(of: "__", with: "_")
+        }
+        let trimmedStem = safeChars.trimmingCharacters(in: CharacterSet(charactersIn: "._- "))
+        let finalStem = trimmedStem.isEmpty ? "image" : trimmedStem
+        return "\(finalStem).\(ext)"
+    }
+
+    /// Verifies that `candidateURL` resolves strictly inside `directoryURL`.
+    public static func isURLInsideDirectory(_ candidateURL: URL, directory directoryURL: URL) -> Bool {
+        let dirPath = directoryURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let candidatePath = candidateURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = dirPath.hasSuffix("/") ? dirPath : dirPath + "/"
+        return candidatePath.hasPrefix(prefix)
+    }
+
+    /// Writes `data` to a scoped `0600` file inside the `0700` temporary preview directory.
+    @discardableResult
+    public func exportPreviewData(
+        _ data: Data,
+        preferredName: String,
+        mimeType: String?
+    ) throws -> URL {
+        guard !data.isEmpty else {
+            throw MumboPreviewExportError.emptyData
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        let dir = try ensureDirectoryLocked()
+        let baseFilename = Self.sanitizedFilename(preferredName: preferredName, mimeType: mimeType)
+        let uniqueFilename = deduplicatedFilenameLocked(baseFilename)
+        let fileURL = dir.appendingPathComponent(uniqueFilename, isDirectory: false).standardizedFileURL
+
+        guard Self.isURLInsideDirectory(fileURL, directory: dir) else {
+            throw MumboPreviewExportError.pathTraversalRejected
+        }
+
+        let fm = FileManager.default
+        if fm.fileExists(atPath: fileURL.path) {
+            try? fm.removeItem(at: fileURL)
+        }
+        let created = fm.createFile(
+            atPath: fileURL.path,
+            contents: data,
+            attributes: [.posixPermissions: NSNumber(value: 0o600)]
+        )
+        guard created else {
+            throw MumboPreviewExportError.fileWriteFailed(uniqueFilename)
+        }
+        try fm.setAttributes(
+            [.posixPermissions: NSNumber(value: 0o600)],
+            ofItemAtPath: fileURL.path
+        )
+
+        exportedURLs.append(fileURL)
+        return fileURL
+    }
+
+    /// Removes all exported preview files and the scoped temporary directory. Safe to call repeatedly.
+    public func cleanup() {
+        lock.lock()
+        let urlsToRemove = exportedURLs
+        let dirToRemove = directoryURL
+        exportedURLs.removeAll()
+        filenameCounter.removeAll()
+        directoryURL = nil
+        lock.unlock()
+
+        let fm = FileManager.default
+        for url in urlsToRemove {
+            try? fm.removeItem(at: url)
+        }
+        if let dirToRemove {
+            try? fm.removeItem(at: dirToRemove)
+        }
+    }
+
+    private func ensureDirectoryLocked() throws -> URL {
+        let fm = FileManager.default
+        if let existing = directoryURL, fm.fileExists(atPath: existing.path) {
+            return existing
+        }
+        let dir = baseDirectory.appendingPathComponent(subdirectoryName, isDirectory: true).standardizedFileURL
+        do {
+            try fm.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: NSNumber(value: 0o700)]
+            )
+            try fm.setAttributes(
+                [.posixPermissions: NSNumber(value: 0o700)],
+                ofItemAtPath: dir.path
+            )
+        } catch {
+            throw MumboPreviewExportError.directoryCreationFailed(error.localizedDescription)
+        }
+        directoryURL = dir
+        return dir
+    }
+
+    private func deduplicatedFilenameLocked(_ filename: String) -> String {
+        let count = (filenameCounter[filename] ?? 0) + 1
+        filenameCounter[filename] = count
+        if count == 1 {
+            return filename
+        }
+        if let dotIdx = filename.lastIndex(of: ".") {
+            let stem = String(filename[..<dotIdx])
+            let ext = String(filename[dotIdx...])
+            return "\(stem)-\(count)\(ext)"
+        }
+        return "\(filename)-\(count)"
+    }
+}
+
+#if os(macOS)
+/// Opens an exported preview image in macOS Preview / default system image viewer.
+@discardableResult
+public func openImageInSystemPreview(_ fileURL: URL) -> Bool {
+    NSWorkspace.shared.open(fileURL)
+}
+#endif
+
+#if os(iOS)
+public struct MumboQuickLookPresentation: Identifiable, Equatable {
+    public let id = UUID()
+    public let fileURLs: [URL]
+    public let initialIndex: Int
+
+    public init(fileURLs: [URL], initialIndex: Int = 0) {
+        self.fileURLs = fileURLs
+        self.initialIndex = max(0, min(initialIndex, max(0, fileURLs.count - 1)))
+    }
+}
+
+public struct QuickLookPreviewSheet: UIViewControllerRepresentable {
+    public let fileURLs: [URL]
+    public let initialIndex: Int
+    public let onDismiss: () -> Void
+
+    public init(
+        fileURLs: [URL],
+        initialIndex: Int = 0,
+        onDismiss: @escaping () -> Void = {}
+    ) {
+        self.fileURLs = fileURLs
+        self.initialIndex = max(0, min(initialIndex, max(0, fileURLs.count - 1)))
+        self.onDismiss = onDismiss
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(fileURLs: fileURLs, onDismiss: onDismiss)
+    }
+
+    public func makeUIViewController(context: Context) -> UINavigationController {
+        let controller = QLPreviewController()
+        controller.dataSource = context.coordinator
+        controller.delegate = context.coordinator
+        if fileURLs.indices.contains(initialIndex) {
+            controller.currentPreviewItemIndex = initialIndex
+        }
+        let nav = UINavigationController(rootViewController: controller)
+        return nav
+    }
+
+    public func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {
+        context.coordinator.fileURLs = fileURLs
+        context.coordinator.onDismiss = onDismiss
+        if let preview = uiViewController.viewControllers.first as? QLPreviewController {
+            preview.reloadData()
+            if fileURLs.indices.contains(initialIndex) {
+                preview.currentPreviewItemIndex = initialIndex
+            }
+        }
+    }
+
+    public final class Coordinator: NSObject, QLPreviewControllerDataSource, QLPreviewControllerDelegate {
+        var fileURLs: [URL]
+        var onDismiss: () -> Void
+
+        init(fileURLs: [URL], onDismiss: @escaping () -> Void) {
+            self.fileURLs = fileURLs
+            self.onDismiss = onDismiss
+        }
+
+        public func numberOfPreviewItems(in controller: QLPreviewController) -> Int {
+            fileURLs.count
+        }
+
+        public func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
+            fileURLs[index] as NSURL
+        }
+
+        public func previewControllerDidDismiss(_ controller: QLPreviewController) {
+            onDismiss()
+        }
+    }
+}
+#endif
+
 // MARK: - Restricted Markdown Message Body (Zero WKWebView / Zero Raw HTML)
 
 /// Renders chat message text natively using `AttributedString` via `MumboRestrictedMarkdown`.
@@ -514,10 +943,33 @@ public struct MumboPendingAttachmentQueue: Equatable {
 public struct RestrictedMessageBodyView: View {
     public let text: String
     public let isMarkdown: Bool
+    public let isOutgoing: Bool
 
-    public init(text: String, isMarkdown: Bool = true) {
+    public init(text: String, isMarkdown: Bool = true, isOutgoing: Bool = false) {
         self.text = text
         self.isMarkdown = isMarkdown
+        self.isOutgoing = isOutgoing
+    }
+
+    /// Builds a styled `AttributedString` with high-contrast legible links and inline code
+    /// on outgoing tinted bubbles while preserving standard semantic styling on incoming bubbles.
+    public static func attributedString(
+        from runs: [MumboRestrictedMarkdown.InlineRun],
+        isOutgoing: Bool = false
+    ) -> AttributedString {
+        var result = RestrictedMarkdownView.attributedString(from: runs)
+        guard isOutgoing else { return result }
+        for run in result.runs {
+            if run.link != nil {
+                result[run.range].foregroundColor = Color.white
+                result[run.range].underlineStyle = Text.LineStyle.single
+            }
+            if run.backgroundColor != nil {
+                result[run.range].backgroundColor = Color.white.opacity(0.22)
+                result[run.range].foregroundColor = Color.white
+            }
+        }
+        return result
     }
 
     public var body: some View {
@@ -527,47 +979,56 @@ public struct RestrictedMessageBodyView: View {
                 ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                     switch block {
                     case let .heading(level, runs):
-                        Text(RestrictedMarkdownView.attributedString(from: runs))
+                        Text(Self.attributedString(from: runs, isOutgoing: isOutgoing))
                             .font(level == 1 ? .headline : .subheadline.weight(.semibold))
+                            .foregroundStyle(isOutgoing ? Color.white : Color.primary)
                             .textSelection(.enabled)
                     case let .bullet(runs):
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Text("•")
-                                .foregroundStyle(.secondary)
-                            Text(RestrictedMarkdownView.attributedString(from: runs))
+                                .foregroundStyle(isOutgoing ? Color.white.opacity(0.8) : Color.secondary)
+                            Text(Self.attributedString(from: runs, isOutgoing: isOutgoing))
                                 .font(.body)
+                                .foregroundStyle(isOutgoing ? Color.white : Color.primary)
                                 .textSelection(.enabled)
                         }
                     case let .quote(runs):
                         HStack(spacing: 6) {
                             RoundedRectangle(cornerRadius: 1.5)
-                                .fill(Color.accentColor.opacity(0.6))
+                                .fill(isOutgoing ? Color.white.opacity(0.7) : Color.accentColor.opacity(0.6))
                                 .frame(width: 2.5)
-                            Text(RestrictedMarkdownView.attributedString(from: runs))
+                            Text(Self.attributedString(from: runs, isOutgoing: isOutgoing))
                                 .font(.callout)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(isOutgoing ? Color.white.opacity(0.88) : Color.secondary)
                                 .textSelection(.enabled)
                         }
                     case let .paragraph(runs):
-                        Text(RestrictedMarkdownView.attributedString(from: runs))
+                        Text(Self.attributedString(from: runs, isOutgoing: isOutgoing))
                             .font(.body)
+                            .foregroundStyle(isOutgoing ? Color.white : Color.primary)
                             .textSelection(.enabled)
                     }
                 }
             }
         } else {
             let runs = MumboRestrictedMarkdown.expandAutoLinks(in: [.text(text)])
-            Text(RestrictedMarkdownView.attributedString(from: runs))
+            Text(Self.attributedString(from: runs, isOutgoing: isOutgoing))
                 .font(.body)
+                .foregroundStyle(isOutgoing ? Color.white : Color.primary)
                 .textSelection(.enabled)
         }
     }
 }
 
-// MARK: - Attachment Thumbnail Card
+// MARK: - Attachment Thumbnail Card (Aspect-Ratio Preserving)
 
 public struct ImageAttachmentCardView: View {
     public let attachmentID: String
+    public let metadata: MumboAttachment?
+    public let maxWidth: CGFloat
+    public let maxHeight: CGFloat
+    public let cornerRadius: CGFloat
+    public let isOpening: Bool
     public let loadData: (String, MumboAttachmentVariant) async throws -> Data
     public let onTap: () -> Void
 
@@ -577,27 +1038,74 @@ public struct ImageAttachmentCardView: View {
 
     public init(
         attachmentID: String,
+        metadata: MumboAttachment? = nil,
+        maxWidth: CGFloat = MumboImageAspectSizer.defaultMaxWidth,
+        maxHeight: CGFloat = MumboImageAspectSizer.defaultMaxHeight,
+        cornerRadius: CGFloat = 16,
+        isOpening: Bool = false,
         loadData: @escaping (String, MumboAttachmentVariant) async throws -> Data,
         onTap: @escaping () -> Void
     ) {
         self.attachmentID = attachmentID
+        self.metadata = metadata
+        self.maxWidth = maxWidth
+        self.maxHeight = maxHeight
+        self.cornerRadius = cornerRadius
+        self.isOpening = isOpening
         self.loadData = loadData
         self.onTap = onTap
     }
 
+    private var resolvedCardSize: CGSize {
+        if let sourceSize = MumboImageAspectSizer.resolvedSourceSize(
+            metadata: metadata,
+            decodedImage: image
+        ) {
+            return MumboImageAspectSizer.cardSize(
+                width: sourceSize.width,
+                height: sourceSize.height,
+                maxWidth: maxWidth,
+                maxHeight: maxHeight
+            )
+        }
+        return CGSize(
+            width: min(MumboImageAspectSizer.fallbackWidth, maxWidth),
+            height: min(MumboImageAspectSizer.fallbackHeight, maxHeight)
+        )
+    }
+
+    private var resolvedImageSize: CGSize? {
+        guard let sourceSize = MumboImageAspectSizer.resolvedSourceSize(
+            metadata: metadata,
+            decodedImage: image
+        ) else {
+            return nil
+        }
+        return MumboImageAspectSizer.fittedSize(
+            width: sourceSize.width,
+            height: sourceSize.height,
+            maxWidth: maxWidth,
+            maxHeight: maxHeight
+        )
+    }
+
     public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let cardSize = resolvedCardSize
+
         Button(action: onTap) {
             ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.systemGray5)
-                    .frame(width: 220, height: 150)
+                shape
+                    .fill(.ultraThinMaterial)
+                    .overlay(shape.fill(Color.systemGray5.opacity(image == nil ? 0.85 : 0.45)))
 
                 if let image {
+                    let displaySize = resolvedImageSize ?? cardSize
                     Image(platformImage: image)
                         .resizable()
-                        .scaledToFill()
-                        .frame(width: 220, height: 150)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .scaledToFit()
+                        .frame(width: displaySize.width, height: displaySize.height)
+                        .clipShape(shape)
                 } else if didFail {
                     VStack(spacing: 6) {
                         Image(systemName: "photo.badge.exclamationmark")
@@ -611,18 +1119,45 @@ public struct ImageAttachmentCardView: View {
                     ProgressView()
                         .controlSize(.small)
                 }
+
+                if isOpening {
+                    shape
+                        .fill(.black.opacity(0.30))
+                    ProgressView()
+                        .tint(.white)
+                        .controlSize(.small)
+                }
             }
+            .frame(width: cardSize.width, height: cardSize.height)
+            .clipShape(shape)
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                shape
                     .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
             )
+            .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Image attachment")
-        .accessibilityHint("Double-tap to open full-screen gallery")
+        .disabled(isOpening)
+        .accessibilityLabel(accessibilityLabelText)
+        .accessibilityHint(accessibilityHintText)
         .task(id: attachmentID) {
             await loadThumbnail()
         }
+    }
+
+    private var accessibilityLabelText: String {
+        if let metadata, metadata.width > 0, metadata.height > 0 {
+            return "Image attachment, \(metadata.width) by \(metadata.height)"
+        }
+        return "Image attachment"
+    }
+
+    private var accessibilityHintText: String {
+        #if os(macOS)
+        return "Double-click to open in Preview"
+        #else
+        return "Double-tap to open in Quick Look"
+        #endif
     }
 
     private func loadThumbnail() async {
