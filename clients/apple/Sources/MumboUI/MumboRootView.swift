@@ -162,11 +162,10 @@ public struct MumboWorkspaceView: View {
     @State private var channelToEdit: MumboChannel?
     @State private var channelForInfo: MumboChannel?
     @State private var channelPendingDelete: MumboChannel?
-    @State private var showingAudioSettings = false
     @State private var showingAudioMixer = false
     @State private var showingConnectionStats = false
     @State private var showingPreferences = false
-    @State private var showingE2EESettings = false
+    @State private var preferencesTab: MumboPreferencesTab = .profile
     @State private var showingStreamsPanel = false
     @State private var showingAdminAuth = false
     @State private var showingBanList = false
@@ -215,7 +214,7 @@ public struct MumboWorkspaceView: View {
                 WelcomeView(store: store, preferences: preferences)
             }
 
-            if store.isConnectedToServer && isPTTActive && store.showPTTButton {
+            if store.isConnectedToServer && isPTTActive && preferences.showPTTButton {
                 PTTButton(isEnabled: true) { transmitting in
                     Task { await store.setPushToTalkTransmitting(transmitting) }
                 }
@@ -256,14 +255,15 @@ public struct MumboWorkspaceView: View {
             }
             onWindowReopened?()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .mumboOpenPreferences)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .mumboOpenPreferences)) { notification in
+            if let tab = notification.object as? MumboPreferencesTab {
+                preferencesTab = tab
+            }
             showingPreferences = true
         }
         .onReceive(NotificationCenter.default.publisher(for: .mumboOpenAudioSettings)) { _ in
-            showingAudioSettings = true
-        }
-        .sheet(isPresented: $showingAudioSettings) {
-            AudioSettingsView(store: store, preferences: preferences)
+            preferencesTab = .audio
+            showingPreferences = true
         }
         .sheet(isPresented: $showingAudioMixer) {
             AudioPluginMixerView(rackManager: rackManager, store: store)
@@ -272,10 +272,13 @@ public struct MumboWorkspaceView: View {
             UserStatsView(store: store)
         }
         .sheet(isPresented: $showingPreferences) {
-            PreferencesView(store: store, preferences: preferences, rackManager: rackManager)
-        }
-        .sheet(isPresented: $showingE2EESettings) {
-            E2EESettingsSheet(store: store)
+            PreferencesView(
+                store: store,
+                preferences: preferences,
+                rackManager: rackManager,
+                initialTab: preferencesTab,
+                selectedTab: $preferencesTab
+            )
         }
         .sheet(isPresented: $showingStreamsPanel) {
             if let channel = selectedChannel {
@@ -680,13 +683,6 @@ public struct MumboWorkspaceView: View {
                     .help("Preferences")
 
                     Button {
-                        showingAudioSettings = true
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                    }
-                    .help("Audio Settings")
-
-                    Button {
                         store.toggleShowHiddenChannels()
                     } label: {
                         Image(systemName: store.showHiddenChannels ? "eye" : "eye.slash")
@@ -887,17 +883,16 @@ public struct MumboWorkspaceView: View {
             }
             if let activeChannel = store.activeChannel() {
                 HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(Color.green)
-                                .frame(width: 7, height: 7)
-                            Text("#\(activeChannel.name)")
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                        }
-                        AudioBarView(level: store.localAudioLevel, lower: 0.08, upper: 0.25, height: 10)
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 7, height: 7)
+                        Text("#\(activeChannel.name)")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
                     }
+
+                    Spacer(minLength: 4)
 
                     if let ms = store.serverLatencyMs {
                         HStack(spacing: 3) {
@@ -907,6 +902,8 @@ public struct MumboWorkspaceView: View {
                             Text("\(ms) ms")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
 
@@ -1082,209 +1079,134 @@ public struct MumboWorkspaceView: View {
         .background(.ultraThinMaterial)
     }
 
-    private func e2eeBadgeColor(for status: MumboE2EEStatus) -> Color {
-        switch status.state {
-        case .active: return .green
-        case .keyMismatch: return .orange
-        case .error: return .red
-        case .disabled: return .secondary
-        }
-    }
-
-    private func e2eeBadgeTitle(for status: MumboE2EEStatus) -> String {
-        switch status.state {
-        case .active: return "E2EE"
-        case .keyMismatch: return "Key!"
-        case .error: return "E2EE Err"
-        case .disabled: return "E2EE Off"
-        }
-    }
-
     private func activeChannelVoiceBar(channel: MumboChannel, isJoined: Bool) -> some View {
         let canShareScreen = isJoined && store.channelMediaACL.allowScreenShare
         let canUseCamera = isJoined && store.channelMediaACL.allowVideo
         let streamCount = store.byteStreams(for: channel.id).count + store.byteTransferProgress.count
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Image(systemName: "number")
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(isJoined ? .green : Color.accentColor)
+        return HStack(spacing: 10) {
+            Image(systemName: "number")
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(isJoined ? .green : Color.accentColor)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(channel.name)
-                        .font(.headline)
-                    HStack(spacing: 8) {
-                        MumboConnectionBadge(connectionState: isJoined ? store.connectionState : .disconnected)
-                        if !channel.description.isEmpty {
-                            Text("· \(channel.description)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(channel.name)
+                    .font(.headline)
+                HStack(spacing: 8) {
+                    MumboConnectionBadge(connectionState: isJoined ? store.connectionState : .disconnected)
+                    if !channel.description.isEmpty {
+                        Text("· \(channel.description)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
-                }
-
-                Spacer()
-
-                Button {
-                    channelForInfo = channel
-                } label: {
-                    Image(systemName: "info.circle")
-                        .font(.caption)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Channel Info & Description")
-                .accessibilityLabel("Channel Info")
-
-                Button {
-                    channelToEdit = channel
-                } label: {
-                    Image(systemName: "pencil")
-                        .font(.caption)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Edit Channel")
-                .accessibilityLabel("Edit Channel")
-
-                Button {
-                    store.togglePinChannel(channel.id)
-                } label: {
-                    Image(systemName: store.isChannelPinned(channel.id) ? "pin.fill" : "pin")
-                        .font(.caption)
-                        .foregroundStyle(store.isChannelPinned(channel.id) ? Color.accentColor : .primary)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help(store.isChannelPinned(channel.id) ? "Unpin Channel" : "Pin Channel")
-                .accessibilityLabel(store.isChannelPinned(channel.id) ? "Unpin Channel" : "Pin Channel")
-
-                Button {
-                    showingE2EESettings = true
-                } label: {
-                    Label(
-                        e2eeBadgeTitle(for: store.e2eeStatus),
-                        systemImage: store.e2eeStatus.state == .active ? "lock.shield.fill" : "lock.open"
-                    )
-                    .font(.caption)
-                    .foregroundStyle(e2eeBadgeColor(for: store.e2eeStatus))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Configure SFrame E2EE")
-
-                if isJoined {
-                    Button {
-                        Task { await store.toggleScreenShare() }
-                    } label: {
-                        Label(
-                            store.isScreenShareEnabled ? "Stop Share" : "Share",
-                            systemImage: store.isScreenShareEnabled ? "rectangle.inset.filled.and.person.filled" : "rectangle.on.rectangle"
-                        )
-                        .font(.caption)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(store.isScreenShareEnabled ? .accentColor : nil)
-                    .controlSize(.small)
-                    .disabled(!canShareScreen && !store.isScreenShareEnabled)
-                    .help(canShareScreen ? "Toggle screen sharing" : "Screen sharing is disabled by channel ACL or SFU permissions")
-
-                    Button {
-                        Task { await store.toggleCamera() }
-                    } label: {
-                        Label(
-                            store.isCameraEnabled ? "Cam Off" : "Camera",
-                            systemImage: store.isCameraEnabled ? "video.fill" : "video.slash"
-                        )
-                        .font(.caption)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(store.isCameraEnabled ? .accentColor : nil)
-                    .controlSize(.small)
-                    .disabled(!canUseCamera && !store.isCameraEnabled)
-                    .help(canUseCamera ? "Toggle camera video" : "Camera video is disabled by channel ACL or SFU permissions")
-
-                    Button {
-                        showingStreamsPanel = true
-                    } label: {
-                        Label(
-                            streamCount > 0 ? "Streams (\(streamCount))" : "Streams",
-                            systemImage: "arrow.up.arrow.down.circle"
-                        )
-                        .font(.caption)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("Open Text & Byte Streams panel")
-                }
-
-                Button {
-                    showingAudioSettings = true
-                } label: {
-                    Label(selectedInputDeviceLabel, systemImage: "mic")
-                        .font(.caption)
-                        .lineLimit(1)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Open Audio Settings")
-
-                if isJoined {
-                    Button(role: .destructive) {
-                        Task { await store.leaveChannel() }
-                    } label: {
-                        Label("Leave", systemImage: "phone.down.fill")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .controlSize(.small)
-                } else {
-                    Button {
-                        Task { await store.joinChannel(channel) }
-                    } label: {
-                        Label("Join Voice", systemImage: "phone.connection")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(store.isLoading)
                 }
             }
 
+            Spacer()
+
+            Button {
+                channelForInfo = channel
+            } label: {
+                Image(systemName: "info.circle")
+                    .font(.caption)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Channel Info & Description")
+            .accessibilityLabel("Channel Info")
+
+            Button {
+                channelToEdit = channel
+            } label: {
+                Image(systemName: "pencil")
+                    .font(.caption)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Edit Channel")
+            .accessibilityLabel("Edit Channel")
+
+            Button {
+                store.togglePinChannel(channel.id)
+            } label: {
+                Image(systemName: store.isChannelPinned(channel.id) ? "pin.fill" : "pin")
+                    .font(.caption)
+                    .foregroundStyle(store.isChannelPinned(channel.id) ? Color.accentColor : .primary)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help(store.isChannelPinned(channel.id) ? "Unpin Channel" : "Pin Channel")
+            .accessibilityLabel(store.isChannelPinned(channel.id) ? "Unpin Channel" : "Pin Channel")
+
             if isJoined {
-                let hardMuted = store.isMuted || store.isServerMuted || store.isServerDeafened || store.isDeafened
-                let micColor: Color = (store.isServerMuted || store.isServerDeafened)
-                    ? .blue
-                    : (store.isDeafened ? .red : (store.isMuted ? .orange : .green))
-                HStack(spacing: 10) {
-                    Image(systemName: hardMuted ? "mic.slash.fill" : "mic.fill")
-                        .font(.caption)
-                        .foregroundStyle(micColor)
-                        .accessibilityLabel(
-                            store.isServerDeafened
-                                ? "Muted and deafened by server moderator"
-                                : (store.isServerMuted ? "Muted by server moderator" : (hardMuted ? "Muted" : "Live microphone"))
-                        )
-                    AudioBarView(level: store.localAudioLevel, lower: 0.08, upper: 0.25, height: 14)
-                    Text("\(Int((Double(store.localAudioLevel) * 100).rounded()))%")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 34, alignment: .trailing)
+                Button {
+                    Task { await store.toggleScreenShare() }
+                } label: {
+                    Label(
+                        store.isScreenShareEnabled ? "Stop Share" : "Share",
+                        systemImage: store.isScreenShareEnabled ? "rectangle.inset.filled.and.person.filled" : "rectangle.on.rectangle"
+                    )
+                    .font(.caption)
                 }
+                .buttonStyle(.bordered)
+                .tint(store.isScreenShareEnabled ? .accentColor : nil)
+                .controlSize(.small)
+                .disabled(!canShareScreen && !store.isScreenShareEnabled)
+                .help(canShareScreen ? "Toggle screen sharing" : "Screen sharing is disabled by channel ACL or SFU permissions")
+
+                Button {
+                    Task { await store.toggleCamera() }
+                } label: {
+                    Label(
+                        store.isCameraEnabled ? "Cam Off" : "Camera",
+                        systemImage: store.isCameraEnabled ? "video.fill" : "video.slash"
+                    )
+                    .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .tint(store.isCameraEnabled ? .accentColor : nil)
+                .controlSize(.small)
+                .disabled(!canUseCamera && !store.isCameraEnabled)
+                .help(canUseCamera ? "Toggle camera video" : "Camera video is disabled by channel ACL or SFU permissions")
+
+                Button {
+                    showingStreamsPanel = true
+                } label: {
+                    Label(
+                        streamCount > 0 ? "Streams (\(streamCount))" : "Streams",
+                        systemImage: "arrow.up.arrow.down.circle"
+                    )
+                    .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Open Text & Byte Streams panel")
+            }
+
+            if isJoined {
+                Button(role: .destructive) {
+                    Task { await store.leaveChannel() }
+                } label: {
+                    Label("Leave", systemImage: "phone.down.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .controlSize(.small)
+            } else {
+                Button {
+                    Task { await store.joinChannel(channel) }
+                } label: {
+                    Label("Join Voice", systemImage: "phone.connection")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(store.isLoading)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .background(.regularMaterial)
-    }
-
-    private var selectedInputDeviceLabel: String {
-        if let id = store.selectedInputDeviceID,
-           let device = store.inputDevices.first(where: { $0.id == id }) {
-            return device.name
-        }
-        return "Audio"
     }
 
     private func copyChannelLink(for channel: MumboChannel) {
