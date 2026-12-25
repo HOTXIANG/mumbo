@@ -4,11 +4,14 @@ import {
   isAllowedAttachmentMimeType,
   sanitizeUploadFilename,
 } from "../attachments.ts";
+import type { Attachment } from "../index.ts";
 import type { AttachmentVariant } from "../attachments.ts";
 import {
   CHAT_AUTO_SCROLL_THRESHOLD_PX,
   canSendComposerDraft,
   collectChannelGalleryAttachmentIds,
+  computeImagePreviewSize,
+  getInitials,
   groupChatMessages,
   hasInFlightPendingAttachments,
   tokenizeSafeMessageLinks,
@@ -44,12 +47,14 @@ interface ChatPaneProps {
 
 interface AttachmentThumbnailCardProps {
   attachmentId: string;
+  metadata?: Attachment;
   onLoadAttachmentUrl?: ChatPaneProps["onLoadAttachmentUrl"];
   onOpen: (attachmentId: string) => void;
 }
 
 function AttachmentThumbnailCard({
   attachmentId,
+  metadata,
   onLoadAttachmentUrl,
   onOpen,
 }: AttachmentThumbnailCardProps) {
@@ -57,6 +62,8 @@ function AttachmentThumbnailCard({
   const [loading, setLoading] = useState(Boolean(onLoadAttachmentUrl));
   const [failed, setFailed] = useState(false);
   const [retrySeq, setRetrySeq] = useState(0);
+
+  const boundedSize = computeImagePreviewSize(metadata?.width, metadata?.height);
 
   useEffect(() => {
     if (!onLoadAttachmentUrl) {
@@ -93,8 +100,15 @@ function AttachmentThumbnailCard({
     };
   }, [attachmentId, onLoadAttachmentUrl, retrySeq]);
 
+  const cardStyle = !url && boundedSize
+    ? { width: `${boundedSize.width}px`, height: `${boundedSize.height}px` }
+    : undefined;
+
   return (
-    <div class="chat-attachment-card">
+    <div
+      class={`chat-attachment-card${url ? " loaded" : " placeholder"}`}
+      style={cardStyle}
+    >
       {url ? (
         <button
           type="button"
@@ -106,6 +120,8 @@ function AttachmentThumbnailCard({
             src={url}
             alt="Image attachment"
             class="chat-attachment-img"
+            width={boundedSize?.width}
+            height={boundedSize?.height}
             loading="lazy"
             draggable={false}
           />
@@ -316,7 +332,7 @@ export function ChatPane({
 
   return (
     <section
-      class={`chat-pane${isDragOver ? " drag-over" : ""}`}
+      class={`chat-pane${isDragOver ? " drag-over" : ""}${pendingAttachments.length > 0 ? " has-pending" : ""}${intakeError ? " has-intake-error" : ""}`}
       aria-label="Room chat"
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
@@ -380,7 +396,13 @@ export function ChatPane({
                 class={`chat-group ${group.isSelf ? "self" : "peer"}`}
               >
                 <div class="chat-sender">
-                  <span>{group.senderName}</span>
+                  <span class={`chat-sender-avatar${group.isSelf ? " self" : ""}`} aria-hidden="true">
+                    {getInitials(group.senderName)}
+                  </span>
+                  <span class="chat-sender-name">{group.senderName}</span>
+                  {group.items.length > 0 && (
+                    <span class="chat-sender-time">{group.items[0].timeLabel}</span>
+                  )}
                 </div>
                 {group.items.map(({ entry, showTimestamp, timeLabel }) => (
                   <div key={entry.id} class={`chat-item ${group.isSelf ? "self" : "peer"}`}>
@@ -410,19 +432,21 @@ export function ChatPane({
                           <AttachmentThumbnailCard
                             key={attId}
                             attachmentId={attId}
+                            metadata={state.attachmentsById[attId]}
                             onLoadAttachmentUrl={onLoadAttachmentUrl}
                             onOpen={handleOpenGallery}
                           />
                         ))}
                       </div>
                     )}
-                    {(showTimestamp || entry.status !== "sent") && (
+                    {(entry.status !== "sent" || (showTimestamp && timeLabel !== group.items[0]?.timeLabel)) && (
                       <div class="chat-meta">
                         {entry.status === "pending" && <span>Sending...</span>}
                         {entry.status === "failed" && (
                           <>
-                            <span class="tone-bad">
-                              {entry.errorMessage || "Not sent"}
+                            <span class="chat-failed-label">
+                              <IconAlert size={11} />
+                              <span>{entry.errorMessage || "Not sent"}</span>
                             </span>
                             <button
                               type="button"
@@ -433,7 +457,9 @@ export function ChatPane({
                             </button>
                           </>
                         )}
-                        {showTimestamp && <span>{timeLabel}</span>}
+                        {showTimestamp && timeLabel !== group.items[0]?.timeLabel && (
+                          <span>{timeLabel}</span>
+                        )}
                       </div>
                     )}
                   </div>
@@ -454,148 +480,150 @@ export function ChatPane({
         </div>
       )}
 
-      {intakeError && (
-        <div class="chat-intake-error" role="alert">
-          <IconAlert size={13} />
-          <span>{intakeError}</span>
-          <button
-            type="button"
-            class="chat-intake-dismiss"
-            onClick={() => setIntakeError(null)}
-            aria-label="Dismiss attachment error"
-          >
-            <IconClose size={12} />
-          </button>
-        </div>
-      )}
-
-      {pendingAttachments.length > 0 && activeChannelId && (
-        <div class="chat-pending-strip" role="region" aria-label="Pending image attachments">
-          {pendingAttachments.map((item) => (
-            <div key={item.localId} class={`chat-pending-card ${item.status}`}>
-              {item.previewUrl ? (
-                <img src={item.previewUrl} alt={item.filename} class="chat-pending-img" />
-              ) : (
-                <div class="chat-pending-placeholder">
-                  <IconImagePlus size={18} />
-                </div>
-              )}
-
-              {(item.status === "compressing" || item.status === "uploading") && (
-                <div class="chat-pending-overlay">
-                  <span class="chat-spinner light" aria-hidden="true" />
-                  <span>{item.status === "compressing" ? "Optimizing…" : "Uploading…"}</span>
-                  <div class="chat-pending-progress">
-                    <div
-                      class="chat-pending-progress-fill"
-                      style={{ width: `${Math.round(Math.max(0.08, item.progress) * 100)}%` }}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {item.status === "failed" && (
-                <div class="chat-pending-overlay failed">
-                  <span class="chat-pending-error" title={item.errorMessage || "Upload failed"}>
-                    Failed
-                  </span>
-                  {onRetryAttachment && (
-                    <button
-                      type="button"
-                      class="chat-pending-retry"
-                      onClick={() => onRetryAttachment(activeChannelId, item.localId)}
-                      aria-label={`Retry uploading ${item.filename}`}
-                    >
-                      <IconRefresh size={11} /> Retry
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {onRemoveAttachment && (
-                <button
-                  type="button"
-                  class="chat-pending-remove"
-                  onClick={() => onRemoveAttachment(activeChannelId, item.localId)}
-                  aria-label={`Remove ${item.filename}`}
-                  title="Remove attachment"
-                >
-                  <IconClose size={11} />
-                </button>
-              )}
-            </div>
-          ))}
-          <span
-            class={`chat-pending-count${
-              pendingAttachments.length >= ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage
-                ? " full"
-                : ""
-            }`}
-          >
-            {pendingAttachments.length}/{ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage}
-          </span>
-        </div>
-      )}
-
-      <div class="chat-composer">
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept={FILE_ACCEPT}
-          multiple
-          hidden
-          onChange={handleFileChange}
-        />
-        {onUploadImage && (
-          <button
-            type="button"
-            class="chat-attach-btn"
-            disabled={
-              !isInVoiceChannel ||
-              pendingAttachments.length >= ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage
-            }
-            onClick={() => fileInputRef.current?.click()}
-            aria-label="Attach images"
-            title={
-              pendingAttachments.length >= ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage
-                ? `Attachment limit reached (${ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage})`
-                : "Attach images (PNG, JPEG, WebP, GIF)"
-            }
-          >
-            <IconImagePlus size={16} />
-          </button>
+      <div class="chat-composer-dock">
+        {intakeError && (
+          <div class="chat-intake-error" role="alert">
+            <IconAlert size={13} />
+            <span>{intakeError}</span>
+            <button
+              type="button"
+              class="chat-intake-dismiss"
+              onClick={() => setIntakeError(null)}
+              aria-label="Dismiss attachment error"
+            >
+              <IconClose size={12} />
+            </button>
+          </div>
         )}
-        <textarea
-          class="chat-input"
-          rows={1}
-          value={draft}
-          disabled={!isInVoiceChannel}
-          placeholder={
-            isInVoiceChannel
-              ? inFlightUploads
-                ? "Uploading images…"
-                : `Message #${activeChannel?.name ?? "channel"}...`
-              : "Join channel to send messages..."
-          }
-          onInput={(e) => setDraft((e.currentTarget as HTMLTextAreaElement).value)}
-          onPaste={handlePaste}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
-              e.preventDefault();
-              submitDraft();
+
+        {pendingAttachments.length > 0 && activeChannelId && (
+          <div class="chat-pending-strip" role="region" aria-label="Pending image attachments">
+            {pendingAttachments.map((item) => (
+              <div key={item.localId} class={`chat-pending-card ${item.status}`}>
+                {item.previewUrl ? (
+                  <img src={item.previewUrl} alt={item.filename} class="chat-pending-img" />
+                ) : (
+                  <div class="chat-pending-placeholder">
+                    <IconImagePlus size={18} />
+                  </div>
+                )}
+
+                {(item.status === "compressing" || item.status === "uploading") && (
+                  <div class="chat-pending-overlay">
+                    <span class="chat-spinner light" aria-hidden="true" />
+                    <span>{item.status === "compressing" ? "Optimizing…" : "Uploading…"}</span>
+                    <div class="chat-pending-progress">
+                      <div
+                        class="chat-pending-progress-fill"
+                        style={{ width: `${Math.round(Math.max(0.08, item.progress) * 100)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {item.status === "failed" && (
+                  <div class="chat-pending-overlay failed">
+                    <span class="chat-pending-error" title={item.errorMessage || "Upload failed"}>
+                      Failed
+                    </span>
+                    {onRetryAttachment && (
+                      <button
+                        type="button"
+                        class="chat-pending-retry"
+                        onClick={() => onRetryAttachment(activeChannelId, item.localId)}
+                        aria-label={`Retry uploading ${item.filename}`}
+                      >
+                        <IconRefresh size={11} /> Retry
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {onRemoveAttachment && (
+                  <button
+                    type="button"
+                    class="chat-pending-remove"
+                    onClick={() => onRemoveAttachment(activeChannelId, item.localId)}
+                    aria-label={`Remove ${item.filename}`}
+                    title="Remove attachment"
+                  >
+                    <IconClose size={11} />
+                  </button>
+                )}
+              </div>
+            ))}
+            <span
+              class={`chat-pending-count${
+                pendingAttachments.length >= ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage
+                  ? " full"
+                  : ""
+              }`}
+            >
+              {pendingAttachments.length}/{ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage}
+            </span>
+          </div>
+        )}
+
+        <div class="chat-composer">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept={FILE_ACCEPT}
+            multiple
+            hidden
+            onChange={handleFileChange}
+          />
+          {onUploadImage && (
+            <button
+              type="button"
+              class="chat-attach-btn"
+              disabled={
+                !isInVoiceChannel ||
+                pendingAttachments.length >= ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage
+              }
+              onClick={() => fileInputRef.current?.click()}
+              aria-label="Attach images"
+              title={
+                pendingAttachments.length >= ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage
+                  ? `Attachment limit reached (${ATTACHMENT_UPLOAD_LIMITS.maxAttachmentsPerMessage})`
+                  : "Attach images (PNG, JPEG, WebP, GIF)"
+              }
+            >
+              <IconImagePlus size={16} />
+            </button>
+          )}
+          <textarea
+            class="chat-input"
+            rows={1}
+            value={draft}
+            disabled={!isInVoiceChannel}
+            placeholder={
+              isInVoiceChannel
+                ? inFlightUploads
+                  ? "Uploading images…"
+                  : `Message #${activeChannel?.name ?? "channel"}...`
+                : "Join channel to send messages..."
             }
-          }}
-        />
-        <button
-          type="button"
-          class="send-btn"
-          disabled={!canSend}
-          onClick={submitDraft}
-          aria-label="Send message"
-          title={inFlightUploads ? "Waiting for uploads to finish" : "Send message"}
-        >
-          <IconSend />
-        </button>
+            onInput={(e) => setDraft((e.currentTarget as HTMLTextAreaElement).value)}
+            onPaste={handlePaste}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+                e.preventDefault();
+                submitDraft();
+              }
+            }}
+          />
+          <button
+            type="button"
+            class="send-btn"
+            disabled={!canSend}
+            onClick={submitDraft}
+            aria-label="Send message"
+            title={inFlightUploads ? "Waiting for uploads to finish" : "Send message"}
+          >
+            <IconSend />
+          </button>
+        </div>
       </div>
 
       {galleryAttachmentId && galleryIds.length > 0 && onLoadAttachmentUrl && (

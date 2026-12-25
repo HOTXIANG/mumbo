@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import type { AttachmentVariant, PresenceParticipant } from "../index.ts";
 import type { MumboWebClientController } from "./client-controller.ts";
 import {
@@ -26,6 +26,7 @@ import {
   IconMicOff,
   IconMoreHorizontal,
   IconPhoneDown,
+  IconRefresh,
   IconSettings,
   IconSpeaker,
   IconSpeakerOff,
@@ -59,6 +60,8 @@ export function App({ controller, onRefreshQoS }: AppProps) {
   const [statsOpen, setStatsOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [audioModalUser, setAudioModalUser] = useState<PresenceParticipant | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const moreTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => controller.subscribe(setState), [controller]);
 
@@ -82,14 +85,25 @@ export function App({ controller, onRefreshQoS }: AppProps) {
   useEffect(() => {
     if (!moreMenuOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMoreMenuOpen(false);
+      if (e.key === "Escape") {
+        setMoreMenuOpen(false);
+        moreTriggerRef.current?.focus();
+      }
     };
-    const onWindowClick = () => setMoreMenuOpen(false);
+    const onOutsidePointer = (e: MouseEvent) => {
+      const target = e.target;
+      if (target instanceof Node && moreMenuRef.current?.contains(target)) {
+        return;
+      }
+      setMoreMenuOpen(false);
+    };
     window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("click", onWindowClick);
+    window.addEventListener("mousedown", onOutsidePointer);
+    window.addEventListener("click", onOutsidePointer);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("click", onWindowClick);
+      window.removeEventListener("mousedown", onOutsidePointer);
+      window.removeEventListener("click", onOutsidePointer);
     };
   }, [moreMenuOpen]);
 
@@ -262,17 +276,6 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           <div class="toolbar-pill-group" role="group" aria-label="Audio controls">
             <button
               type="button"
-              class={`toolbar-icon-btn${state.isDeafened ? " state-deafened" : ""}`}
-              onClick={() => void controller.toggleDeafened()}
-              title={state.isDeafened ? "Undeafen (Shift+Cmd/Ctrl+D)" : "Deafen (Shift+Cmd/Ctrl+D)"}
-              aria-label={state.isDeafened ? "Undeafen" : "Deafen"}
-              aria-pressed={state.isDeafened}
-            >
-              {state.isDeafened ? <IconSpeakerOff /> : <IconSpeaker />}
-            </button>
-
-            <button
-              type="button"
               class={`toolbar-icon-btn${
                 state.isDeafened ? " state-deafened" : state.isMuted ? " state-muted" : ""
               }`}
@@ -282,6 +285,17 @@ export function App({ controller, onRefreshQoS }: AppProps) {
               aria-pressed={state.isMuted}
             >
               {state.isMuted || state.isDeafened ? <IconMicOff /> : <IconMic />}
+            </button>
+
+            <button
+              type="button"
+              class={`toolbar-icon-btn${state.isDeafened ? " state-deafened" : ""}`}
+              onClick={() => void controller.toggleDeafened()}
+              title={state.isDeafened ? "Undeafen (Shift+Cmd/Ctrl+D)" : "Deafen (Shift+Cmd/Ctrl+D)"}
+              aria-label={state.isDeafened ? "Undeafen" : "Deafen"}
+              aria-pressed={state.isDeafened}
+            >
+              {state.isDeafened ? <IconSpeakerOff /> : <IconSpeaker />}
             </button>
 
             {inVoice && (
@@ -297,33 +311,12 @@ export function App({ controller, onRefreshQoS }: AppProps) {
             )}
           </div>
 
-          <button
-            type="button"
-            class={`btn-ghost${state.workspacePage === "mixer" ? " active-accent" : ""}`}
-            onClick={() => controller.toggleMixerPage()}
-            title="Audio Plugin Mixer"
-            aria-label="Audio Plugin Mixer"
-            aria-pressed={state.workspacePage === "mixer"}
-          >
-            <IconWaveform />
-          </button>
-
-          <button
-            type="button"
-            class={`btn-ghost${state.preferencesOpen ? " active-accent" : ""}`}
-            onClick={() => controller.openPreferences(state.preferencesTab)}
-            title="Preferences"
-            aria-label="Preferences"
-            aria-pressed={state.preferencesOpen}
-          >
-            <IconSettings />
-          </button>
-
           <div
             class="toolbar-more-wrap"
-            onClick={(e) => e.stopPropagation()}
+            ref={moreMenuRef}
           >
             <button
+              ref={moreTriggerRef}
               type="button"
               class={`btn-ghost${moreMenuOpen ? " active-accent" : ""}`}
               onClick={() => setMoreMenuOpen((prev) => !prev)}
@@ -340,6 +333,30 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                 <button
                   type="button"
                   role="menuitem"
+                  class={`toolbar-more-item${state.workspacePage === "mixer" ? " active-accent" : ""}`}
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    controller.toggleMixerPage();
+                  }}
+                >
+                  <IconWaveform size={14} />
+                  <span>Audio Mixer</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class={`toolbar-more-item${state.preferencesOpen ? " active-accent" : ""}`}
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    controller.openPreferences(state.preferencesTab);
+                  }}
+                >
+                  <IconSettings size={14} />
+                  <span>Preferences</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
                   class="toolbar-more-item"
                   onClick={() => {
                     setMoreMenuOpen(false);
@@ -349,6 +366,18 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                 >
                   <IconStats size={14} />
                   <span>Connection Stats</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="toolbar-more-item"
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    void controller.refreshServerData();
+                  }}
+                >
+                  <IconRefresh size={14} />
+                  <span>Refresh</span>
                 </button>
                 <div class="toolbar-more-divider" role="separator" />
                 <button

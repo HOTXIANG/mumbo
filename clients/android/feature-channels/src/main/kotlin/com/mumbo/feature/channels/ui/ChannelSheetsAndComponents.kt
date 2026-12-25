@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -34,12 +35,13 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.ChatBubble
@@ -68,8 +70,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -91,11 +91,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
@@ -108,10 +112,15 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -141,6 +150,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -522,11 +532,75 @@ private data class GallerySelection(
     val initialIndex: Int,
 )
 
+private enum class ChatBubbleTone {
+    OUTGOING,
+    INCOMING,
+    FRIEND,
+    PRIVATE_MESSAGE,
+    FAILED,
+}
+
+private val CHAT_URL_REGEX = Regex("https?://[^\\s<>()]+")
+
+private fun formatChatBodyWithLinks(
+    body: String,
+    linkColor: Color,
+): AnnotatedString = buildAnnotatedString {
+    append(body)
+    for (match in CHAT_URL_REGEX.findAll(body)) {
+        val raw = match.value.trimEnd('.', ',', ';', ':', '!', '?', ')')
+        if (raw.isNotEmpty()) {
+            addStyle(
+                style = SpanStyle(
+                    color = linkColor,
+                    textDecoration = TextDecoration.Underline,
+                ),
+                start = match.range.first,
+                end = match.range.first + raw.length,
+            )
+        }
+    }
+}
+
+private data class AspectFittedSize(
+    val width: Dp,
+    val height: Dp,
+)
+
 /**
- * Room chat pane replicated from `docs/ui-reference/neomumble/screenshots/iphone-messages-dark.png`
- * and `docs/ui-reference/neomumble/README.md` §9 (`macos-messages-chat-{light,dark}.png`).
- * Supports sticky sender header pills, grouped outgoing blue bubbles, centered system event pills,
- * pending attachment strip (`56×56dp`), inline thumbnail cards (`220×150dp`), and full-screen gallery.
+ * Mirrors Apple's `MumboImageAspectSizer`: preserves exact natural aspect ratio inside
+ * `[maxWidth, maxHeight]` without upscaling past 1×, guarding against `0`/negative/`NaN`/`Inf`.
+ */
+private fun computeAspectFittedSize(
+    sourceWidth: Float,
+    sourceHeight: Float,
+    maxWidth: Dp,
+    maxHeight: Dp,
+    fallbackWidth: Dp,
+    fallbackHeight: Dp,
+): AspectFittedSize {
+    if (!sourceWidth.isFinite() || !sourceHeight.isFinite() || sourceWidth <= 0f || sourceHeight <= 0f) {
+        return AspectFittedSize(
+            width = fallbackWidth.coerceAtMost(maxWidth),
+            height = fallbackHeight.coerceAtMost(maxHeight),
+        )
+    }
+    val scale = min(
+        1f,
+        min(maxWidth.value / sourceWidth, maxHeight.value / sourceHeight),
+    )
+    return AspectFittedSize(
+        width = (sourceWidth * scale).dp,
+        height = (sourceHeight * scale).dp,
+    )
+}
+
+/**
+ * Room chat pane replicated from `docs/ui-reference/chat-liquid-glass-quicklook/README.md`
+ * and `screenshots/macos-messages-chat-{light,dark}.png`.
+ * Supports continuous rounded Liquid Glass bubbles, centered system-event pills, aspect-ratio-preserving
+ * pending tiles (`84×58dp` max) & inline image cards (`280×240dp` max), floating capsule composer
+ * without a hard divider, and full-screen gallery preview.
  */
 @Composable
 fun RoomChatPane(
@@ -544,6 +618,7 @@ fun RoomChatPane(
 ) {
     val palette = rememberNeoMumblePalette()
     var draft by remember { mutableStateOf("") }
+    var isComposerFocused by remember { mutableStateOf(false) }
     var gallerySelection by remember { mutableStateOf<GallerySelection?>(null) }
     val listState = rememberLazyListState()
 
@@ -570,7 +645,14 @@ fun RoomChatPane(
         }
     }
 
-    Column(
+    val listBottomPadding = when {
+        bottomInsetForTabs && pendingAttachments.isNotEmpty() -> 212.dp
+        bottomInsetForTabs -> 144.dp
+        pendingAttachments.isNotEmpty() -> 144.dp
+        else -> 76.dp
+    }
+
+    Box(
         modifier = modifier
             .fillMaxSize()
             .background(palette.background)
@@ -578,11 +660,14 @@ fun RoomChatPane(
     ) {
         LazyColumn(
             state = listState,
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = 12.dp,
+                bottom = listBottomPadding,
+            ),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             itemsIndexed(
                 items = messages,
@@ -600,105 +685,173 @@ fun RoomChatPane(
                         message = msg,
                         showSenderHeader = showSenderHeader,
                         showTimestamp = showTimestamp,
+                        attachmentMetadataById = attachmentMetadataById,
                         loadAttachmentBytes = loadAttachmentBytes,
                         onOpenGallery = { ids, initialIndex ->
                             if (loadAttachmentBytes != null && ids.isNotEmpty()) {
                                 gallerySelection = GallerySelection(ids, initialIndex)
                             }
                         },
+                        modifier = Modifier.padding(top = if (showSenderHeader && index > 0) 8.dp else 0.dp),
                     )
                 }
             }
         }
 
-        // Pending attachment thumbnail strip (`56.dp × 56.dp`, `RoundedCornerShape(8.dp)`)
-        if (pendingAttachments.isNotEmpty()) {
-            LazyRow(
+        // Floating rounded Liquid Glass composer bar with soft vertical fade (no hard divider)
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            palette.background.copy(alpha = 0.86f),
+                            palette.background,
+                        ),
+                    ),
+                )
+                .padding(top = 10.dp),
+        ) {
+            // Pending attachment strip preserving natural aspect ratios (`84×58dp` max, `12dp` radius)
+            if (pendingAttachments.isNotEmpty()) {
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 6.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(pendingAttachments, key = { it.localId }) { pending ->
+                        PendingAttachmentThumbnail(
+                            item = pending,
+                            onRemove = { onRemovePendingAttachment(pending.localId) },
+                            onRetry = { onRetryPendingAttachment(pending.localId) },
+                        )
+                    }
+                }
+            }
+
+            // Floating capsule composer row: [34dp attach] [20dp rounded pill field] [34dp send]
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 6.dp),
-                contentPadding = PaddingValues(horizontal = 16.dp),
+                    .padding(
+                        start = 14.dp,
+                        end = 14.dp,
+                        top = 4.dp,
+                        bottom = if (bottomInsetForTabs) 82.dp else 12.dp,
+                    ),
+                verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(pendingAttachments, key = { it.localId }) { pending ->
-                    PendingAttachmentThumbnail(
-                        item = pending,
-                        onRemove = { onRemovePendingAttachment(pending.localId) },
-                        onRetry = { onRetryPendingAttachment(pending.localId) },
-                    )
+                Surface(
+                    shape = CircleShape,
+                    color = palette.glassElevated,
+                    border = palette.glassBorderStroke(palette.chatGlassPillBorder),
+                    modifier = Modifier
+                        .size(NeoMumbleTokens.ChatComposerControlSize)
+                        .neoGlassShadow(palette, CircleShape, elevation = 3.dp)
+                        .clip(CircleShape)
+                        .clickable(enabled = canPickMore, onClick = onPickImages),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.AddPhotoAlternate,
+                            contentDescription = "Attach image",
+                            tint = if (canPickMore) palette.labelPrimary else palette.labelTertiary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
-            }
-        }
 
-        // Composer row matching NeoMumble iOS message bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(
-                    start = 12.dp,
-                    end = 16.dp,
-                    top = 8.dp,
-                    bottom = if (bottomInsetForTabs) 82.dp else 14.dp,
-                ),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Surface(
-                shape = CircleShape,
-                color = palette.glassSurface,
-                border = palette.glassBorderStroke(),
-                modifier = Modifier
-                    .size(40.dp)
-                    .clickable(enabled = canPickMore, onClick = onPickImages),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Default.AddPhotoAlternate,
-                        contentDescription = "Attach image",
-                        tint = if (canPickMore) palette.labelPrimary else palette.labelTertiary,
-                        modifier = Modifier.size(20.dp),
-                    )
+                val fieldShape = RoundedCornerShape(NeoMumbleTokens.ChatComposerFieldCornerRadius)
+                Surface(
+                    shape = fieldShape,
+                    color = palette.glassElevated,
+                    border = androidx.compose.foundation.BorderStroke(
+                        width = if (isComposerFocused) 1.5.dp else 1.dp,
+                        color = if (isComposerFocused) {
+                            palette.accentBlue.copy(alpha = 0.55f)
+                        } else {
+                            palette.chatGlassPillBorder
+                        },
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = NeoMumbleTokens.ChatComposerControlSize)
+                        .neoGlassShadow(palette, fieldShape, elevation = 3.dp),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.CenterStart,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        if (draft.isEmpty()) {
+                            Text(
+                                text = "Message #$channelName",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.labelTertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        BasicTextField(
+                            value = draft,
+                            onValueChange = { draft = it },
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                color = palette.labelPrimary,
+                            ),
+                            cursorBrush = SolidColor(palette.accentBlue),
+                            maxLines = 5,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(onSend = { send() }),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { isComposerFocused = it.isFocused },
+                        )
+                    }
                 }
-            }
-            OutlinedTextField(
-                value = draft,
-                onValueChange = { draft = it },
-                placeholder = {
-                    Text(
-                        text = "Message #$channelName...",
-                        color = palette.labelTertiary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                singleLine = true,
-                shape = CircleShape,
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = palette.glassSurface,
-                    unfocusedContainerColor = palette.glassSurface,
-                    focusedBorderColor = palette.accentBlue.copy(alpha = 0.6f),
-                    unfocusedBorderColor = palette.glassBorder,
-                    focusedTextColor = palette.labelPrimary,
-                    unfocusedTextColor = palette.labelPrimary,
-                ),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { send() }),
-                modifier = Modifier.weight(1f),
-            )
-            Surface(
-                shape = CircleShape,
-                color = if (canSend) palette.accentBlue else palette.glassElevated,
-                border = palette.glassBorderStroke(),
-                modifier = Modifier
-                    .size(44.dp)
-                    .clickable(enabled = canSend, onClick = send),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
+
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(NeoMumbleTokens.ChatComposerControlSize)
+                        .then(
+                            if (canSend) {
+                                Modifier
+                                    .shadow(
+                                        elevation = 4.dp,
+                                        shape = CircleShape,
+                                        ambientColor = palette.chatBubbleOutgoingEnd.copy(alpha = 0.35f),
+                                        spotColor = palette.chatBubbleOutgoingEnd.copy(alpha = 0.35f),
+                                    )
+                                    .background(
+                                        brush = Brush.verticalGradient(
+                                            colors = listOf(
+                                                palette.chatBubbleOutgoingStart,
+                                                palette.chatBubbleOutgoingEnd,
+                                            ),
+                                        ),
+                                        shape = CircleShape,
+                                    )
+                            } else {
+                                Modifier
+                                    .background(palette.glassSurface, CircleShape)
+                                    .border(1.dp, palette.chatGlassPillBorder, CircleShape)
+                            },
+                        )
+                        .clip(CircleShape)
+                        .clickable(enabled = canSend, onClick = send)
+                        .semantics {
+                            contentDescription = "Send message"
+                        },
+                ) {
                     Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Send,
-                        contentDescription = "Send message",
+                        imageVector = Icons.Default.ArrowUpward,
+                        contentDescription = null,
                         tint = if (canSend) Color.White else palette.labelTertiary,
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(16.dp),
                     )
                 }
             }
@@ -724,11 +877,11 @@ private fun PendingAttachmentThumbnail(
     onRetry: () -> Unit,
 ) {
     val palette = rememberNeoMumblePalette()
-    val shape = RoundedCornerShape(8.dp)
+    val shape = RoundedCornerShape(NeoMumbleTokens.ChatPendingTileCornerRadius)
     val borderColor = if (item.status == PendingAttachmentStatus.Failed) {
         palette.dangerRed
     } else {
-        palette.glassBorder
+        palette.chatGlassPillBorder
     }
     val previewBitmap by produceState<ImageBitmap?>(initialValue = null, item.localId, item.previewBytes) {
         val bytes = item.previewBytes
@@ -740,13 +893,35 @@ private fun PendingAttachmentThumbnail(
             null
         }
     }
+    val fitted = computeAspectFittedSize(
+        sourceWidth = previewBitmap?.width?.toFloat() ?: 0f,
+        sourceHeight = previewBitmap?.height?.toFloat() ?: 0f,
+        maxWidth = NeoMumbleTokens.ChatPendingTileMaxWidth,
+        maxHeight = NeoMumbleTokens.ChatPendingTileMaxHeight,
+        fallbackWidth = 58.dp,
+        fallbackHeight = 58.dp,
+    )
 
-    Box(modifier = Modifier.size(56.dp)) {
+    val tileWidth = fitted.width.coerceIn(
+        NeoMumbleTokens.MinTouchTarget,
+        NeoMumbleTokens.ChatPendingTileMaxWidth,
+    )
+    val tileHeight = fitted.height.coerceIn(
+        NeoMumbleTokens.MinTouchTarget,
+        NeoMumbleTokens.ChatPendingTileMaxHeight,
+    )
+
+    Box(
+        modifier = Modifier
+            .widthIn(min = NeoMumbleTokens.MinTouchTarget, max = NeoMumbleTokens.ChatPendingTileMaxWidth)
+            .heightIn(min = NeoMumbleTokens.MinTouchTarget, max = NeoMumbleTokens.ChatPendingTileMaxHeight),
+    ) {
         Box(
             modifier = Modifier
-                .fillMaxSize()
+                .size(width = tileWidth, height = tileHeight)
+                .align(Alignment.Center)
                 .clip(shape)
-                .background(palette.systemGray5)
+                .background(palette.clearGlassSurface)
                 .border(width = 1.dp, color = borderColor, shape = shape),
             contentAlignment = Alignment.Center,
         ) {
@@ -754,7 +929,7 @@ private fun PendingAttachmentThumbnail(
                 Image(
                     bitmap = bitmap,
                     contentDescription = item.displayName,
-                    contentScale = ContentScale.Crop,
+                    contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -771,7 +946,7 @@ private fun PendingAttachmentThumbnail(
                         CircularProgressIndicator(
                             color = Color.White,
                             strokeWidth = 2.dp,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
@@ -780,7 +955,7 @@ private fun PendingAttachmentThumbnail(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(palette.dangerRed.copy(alpha = 0.65f))
+                            .background(palette.dangerRed.copy(alpha = 0.72f))
                             .clickable(onClick = onRetry)
                             .semantics {
                                 contentDescription = "Retry upload for ${item.displayName}"
@@ -791,7 +966,7 @@ private fun PendingAttachmentThumbnail(
                             imageVector = Icons.Default.Refresh,
                             contentDescription = "Retry upload",
                             tint = Color.White,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(18.dp),
                         )
                     }
                 }
@@ -824,11 +999,12 @@ private fun PendingAttachmentThumbnail(
 @Composable
 private fun InlineAttachmentCard(
     attachmentId: String,
+    metadata: AttachmentResponse?,
     loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)?,
     onTap: () -> Unit,
 ) {
     val palette = rememberNeoMumblePalette()
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(NeoMumbleTokens.ChatImageCornerRadius)
     var bitmap by remember(attachmentId) { mutableStateOf<ImageBitmap?>(null) }
     var isLoading by remember(attachmentId) { mutableStateOf(false) }
     var didFail by remember(attachmentId) { mutableStateOf(false) }
@@ -860,12 +1036,42 @@ private fun InlineAttachmentCard(
         }
     }
 
+    val loadedBitmap = bitmap
+    val sourceW = when {
+        metadata != null && metadata.width > 0 -> metadata.width.toFloat()
+        loadedBitmap != null -> loadedBitmap.width.toFloat()
+        else -> 0f
+    }
+    val sourceH = when {
+        metadata != null && metadata.height > 0 -> metadata.height.toFloat()
+        loadedBitmap != null -> loadedBitmap.height.toFloat()
+        else -> 0f
+    }
+    val fitted = computeAspectFittedSize(
+        sourceWidth = sourceW,
+        sourceHeight = sourceH,
+        maxWidth = NeoMumbleTokens.ChatImageMaxWidth,
+        maxHeight = NeoMumbleTokens.ChatImageMaxHeight,
+        fallbackWidth = 180.dp,
+        fallbackHeight = 135.dp,
+    )
+
+    val cardWidth = fitted.width.coerceIn(
+        NeoMumbleTokens.MinTouchTarget,
+        NeoMumbleTokens.ChatImageMaxWidth,
+    )
+    val cardHeight = fitted.height.coerceIn(
+        NeoMumbleTokens.MinTouchTarget,
+        NeoMumbleTokens.ChatImageMaxHeight,
+    )
+
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(width = 220.dp, height = 150.dp)
+            .size(width = cardWidth, height = cardHeight)
+            .neoGlassShadow(palette, shape, elevation = 3.dp)
             .clip(shape)
-            .background(palette.systemGray5)
+            .background(palette.clearGlassSurface)
             .border(
                 width = 1.dp,
                 color = palette.labelPrimary.copy(alpha = 0.10f),
@@ -892,7 +1098,7 @@ private fun InlineAttachmentCard(
                 Image(
                     bitmap = loaded,
                     contentDescription = "Image attachment",
-                    contentScale = ContentScale.Crop,
+                    contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -937,12 +1143,13 @@ private fun SystemChatPill(message: ChannelChatMessage) {
         contentAlignment = Alignment.Center,
     ) {
         Surface(
-            shape = glassRoundedShape(14.dp),
-            color = palette.glassSurface,
-            border = palette.glassBorderStroke(),
+            shape = CircleShape,
+            color = palette.chatGlassPillBackground,
+            border = palette.glassBorderStroke(palette.chatGlassPillBorder),
+            modifier = Modifier.neoGlassShadow(palette, CircleShape, elevation = 2.dp),
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -955,6 +1162,9 @@ private fun SystemChatPill(message: ChannelChatMessage) {
                     text = message.timestampLabel,
                     fontSize = 10.sp,
                     color = palette.labelTertiary,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFeatureSettings = "tnum",
+                    ),
                 )
             }
         }
@@ -966,24 +1176,103 @@ private fun ChatBubbleGroupItem(
     message: ChannelChatMessage,
     showSenderHeader: Boolean,
     showTimestamp: Boolean,
+    attachmentMetadataById: Map<String, AttachmentResponse>,
     loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)?,
     onOpenGallery: (attachmentIds: List<String>, initialIndex: Int) -> Unit,
+    modifier: Modifier = Modifier,
+    tone: ChatBubbleTone = if (message.isLocal) ChatBubbleTone.OUTGOING else ChatBubbleTone.INCOMING,
 ) {
     val palette = rememberNeoMumblePalette()
     val alignment = if (message.isLocal) Alignment.End else Alignment.Start
-    val bubbleColor = if (message.isLocal) palette.chatBubbleOutgoing else palette.chatBubbleIncoming
-    val textColor = if (message.isLocal) Color.White else palette.labelPrimary
+    val bubbleShape = RoundedCornerShape(NeoMumbleTokens.ChatBubbleCornerRadius)
+    val isOutgoingRegular = tone == ChatBubbleTone.OUTGOING
+    val textColor = if (isOutgoingRegular) Color.White else palette.labelPrimary
+    val linkColor = if (isOutgoingRegular) Color.White else palette.accentBlue
+    val formattedBody = remember(message.body, linkColor) {
+        formatChatBodyWithLinks(message.body, linkColor)
+    }
+
+    val bubbleModifier = when (tone) {
+        ChatBubbleTone.OUTGOING -> Modifier
+            .shadow(
+                elevation = 3.dp,
+                shape = bubbleShape,
+                ambientColor = palette.chatBubbleOutgoingEnd.copy(alpha = 0.25f),
+                spotColor = palette.chatBubbleOutgoingEnd.copy(alpha = 0.25f),
+            )
+            .clip(bubbleShape)
+            .background(
+                brush = Brush.verticalGradient(
+                    colors = listOf(
+                        palette.chatBubbleOutgoingStart,
+                        palette.chatBubbleOutgoingEnd,
+                    ),
+                ),
+            )
+            .border(
+                width = 0.75.dp,
+                color = palette.chatBubbleOutgoingBorder,
+                shape = bubbleShape,
+            )
+
+        ChatBubbleTone.INCOMING -> Modifier
+            .neoGlassShadow(palette, bubbleShape, elevation = 2.dp)
+            .clip(bubbleShape)
+            .background(palette.chatBubbleIncomingGlass)
+            .border(
+                width = 1.dp,
+                color = palette.chatBubbleIncomingBorder,
+                shape = bubbleShape,
+            )
+
+        ChatBubbleTone.FRIEND -> Modifier
+            .neoGlassShadow(palette, bubbleShape, elevation = 2.dp)
+            .clip(bubbleShape)
+            .background(palette.chatBubbleFriendTint)
+            .border(
+                width = 1.dp,
+                color = palette.chatBubbleFriendBorder,
+                shape = bubbleShape,
+            )
+
+        ChatBubbleTone.PRIVATE_MESSAGE -> Modifier
+            .neoGlassShadow(palette, bubbleShape, elevation = 2.dp)
+            .clip(bubbleShape)
+            .background(palette.chatBubblePmTint)
+            .border(
+                width = 1.dp,
+                color = palette.chatBubblePmBorder,
+                shape = bubbleShape,
+            )
+
+        ChatBubbleTone.FAILED -> Modifier
+            .neoGlassShadow(palette, bubbleShape, elevation = 2.dp)
+            .clip(bubbleShape)
+            .background(palette.chatBubbleFailedTint)
+            .border(
+                width = 1.dp,
+                color = palette.chatBubbleFailedBorder,
+                shape = bubbleShape,
+            )
+    }
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(
+                start = if (message.isLocal) NeoMumbleTokens.ChatOppositeBubbleMinSpacer else 0.dp,
+                end = if (message.isLocal) 0.dp else NeoMumbleTokens.ChatOppositeBubbleMinSpacer,
+            ),
         horizontalAlignment = alignment,
     ) {
         if (showSenderHeader) {
             Surface(
                 shape = CircleShape,
-                color = palette.glassSurface,
-                border = palette.glassBorderStroke(),
-                modifier = Modifier.padding(bottom = 4.dp, top = 4.dp),
+                color = palette.chatGlassPillBackground,
+                border = palette.glassBorderStroke(palette.chatGlassPillBorder),
+                modifier = Modifier
+                    .padding(bottom = 4.dp, top = 2.dp)
+                    .neoGlassShadow(palette, CircleShape, elevation = 2.dp),
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -991,6 +1280,14 @@ private fun ChatBubbleGroupItem(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     if (message.isLocal) {
+                        Text(
+                            text = message.timestampLabel,
+                            fontSize = 10.sp,
+                            color = palette.labelTertiary,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFeatureSettings = "tnum",
+                            ),
+                        )
                         Text(
                             text = message.senderName,
                             style = MaterialTheme.typography.labelSmall,
@@ -1000,16 +1297,18 @@ private fun ChatBubbleGroupItem(
                     }
                     Box(
                         modifier = Modifier
-                            .size(20.dp)
+                            .size(18.dp)
                             .clip(CircleShape)
-                            .background(palette.systemGray3),
+                            .background(
+                                if (message.isLocal) palette.accentBlue else palette.systemGray3,
+                            ),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             imageVector = Icons.Default.Person,
                             contentDescription = null,
                             tint = Color.White,
-                            modifier = Modifier.size(13.dp),
+                            modifier = Modifier.size(12.dp),
                         )
                     }
                     if (!message.isLocal) {
@@ -1019,21 +1318,27 @@ private fun ChatBubbleGroupItem(
                             fontWeight = FontWeight.SemiBold,
                             color = palette.labelPrimary,
                         )
+                        Text(
+                            text = message.timestampLabel,
+                            fontSize = 10.sp,
+                            color = palette.labelTertiary,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFeatureSettings = "tnum",
+                            ),
+                        )
                     }
                 }
             }
         }
         if (message.body.isNotBlank()) {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = bubbleColor,
-                modifier = Modifier.widthIn(max = 300.dp),
+            Box(
+                modifier = bubbleModifier,
             ) {
                 Text(
-                    text = message.body,
+                    text = formattedBody,
                     color = textColor,
                     style = MaterialTheme.typography.bodyLarge,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
                 )
             }
         }
@@ -1046,17 +1351,21 @@ private fun ChatBubbleGroupItem(
                 message.attachmentIds.forEachIndexed { index, attachmentId ->
                     InlineAttachmentCard(
                         attachmentId = attachmentId,
+                        metadata = attachmentMetadataById[attachmentId],
                         loadAttachmentBytes = loadAttachmentBytes,
                         onTap = { onOpenGallery(message.attachmentIds, index) },
                     )
                 }
             }
         }
-        if (showTimestamp) {
+        if (showTimestamp && !showSenderHeader) {
             Text(
                 text = message.timestampLabel,
                 fontSize = 11.sp,
                 color = palette.labelTertiary,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFeatureSettings = "tnum",
+                ),
                 modifier = Modifier.padding(top = 2.dp, start = 6.dp, end = 6.dp),
             )
         }

@@ -34,6 +34,7 @@ public sealed partial class MainWindow : Window
     private const int MinWindowHeight = 400;
     private const double CompactEnterWidth = 602.0;
     private const double CompactExitWidth = 626.0;
+    private const double MinSidebarWidth = 240.0;
     private const string DefaultPttHotkeyDisplay = "Ctrl + Shift + Space";
 
     private readonly MumboSessionStore _session;
@@ -212,6 +213,7 @@ public sealed partial class MainWindow : Window
             _session.UploadPendingAttachmentAsync(bytes, mime, fileName, _session.ActiveChannelId, ct);
         MessagesPane.LoadAttachmentBytesAsync = (id, variant, ct) =>
             _session.LoadAttachmentBytesAsync(id, variant, ct);
+        MessagesPane.AttachmentMetadataProvider = _session.GetAttachmentMetadata;
         MessagesPane.MessageWithAttachmentsSubmitted += MessagesPane_MessageWithAttachmentsSubmitted;
         MessagesPane.AttachmentGalleryRequested += MessagesPane_AttachmentGalleryRequested;
 
@@ -243,6 +245,7 @@ public sealed partial class MainWindow : Window
         MessagesPane.WindowHandleProvider = null;
         MessagesPane.UploadAttachmentAsync = null;
         MessagesPane.LoadAttachmentBytesAsync = null;
+        MessagesPane.AttachmentMetadataProvider = null;
         MessagesPane.CancelPendingLoads();
 
         ToastBanner.Dismissed -= ToastBanner_Dismissed;
@@ -565,6 +568,9 @@ public sealed partial class MainWindow : Window
 
         BottomVoiceStrip.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
         SidebarToggleButton.Visibility = connected ? Visibility.Visible : Visibility.Collapsed;
+        MoreAudioMixerMenuItem.IsEnabled = true;
+        MorePreferencesMenuItem.IsEnabled = true;
+        MoreStatsMenuItem.IsEnabled = connected;
         MoreRefreshMenuItem.IsEnabled = connected && !_session.IsBusy;
         MoreNewChannelMenuItem.IsEnabled = connected && !_session.IsBusy;
         MoreDisconnectMenuItem.IsEnabled = connected;
@@ -620,6 +626,7 @@ public sealed partial class MainWindow : Window
             {
                 ChannelTreePane.Visibility = Visibility.Collapsed;
                 MessagesPane.Visibility = Visibility.Visible;
+                SidebarColumn.MinWidth = 0;
                 SidebarColumn.Width = new GridLength(0, GridUnitType.Pixel);
                 MessagesColumn.Width = new GridLength(1, GridUnitType.Star);
                 SidebarToggleIcon.Glyph = "\uE72B"; // Back to channels
@@ -629,6 +636,7 @@ public sealed partial class MainWindow : Window
             {
                 ChannelTreePane.Visibility = Visibility.Visible;
                 MessagesPane.Visibility = Visibility.Collapsed;
+                SidebarColumn.MinWidth = MinSidebarWidth;
                 SidebarColumn.Width = new GridLength(1, GridUnitType.Star);
                 MessagesColumn.Width = new GridLength(0, GridUnitType.Pixel);
                 SidebarToggleIcon.Glyph = "\uE8BD"; // Switch to chat
@@ -642,6 +650,7 @@ public sealed partial class MainWindow : Window
         ChannelTreePane.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
         SplitDivider.Visibility = collapsed ? Visibility.Collapsed : Visibility.Visible;
         MessagesPane.Visibility = Visibility.Visible;
+        SidebarColumn.MinWidth = collapsed ? 0 : MinSidebarWidth;
         SidebarColumn.Width = new GridLength(collapsed ? 0 : 300, GridUnitType.Pixel);
         DividerColumn.Width = new GridLength(collapsed ? 0 : 1, GridUnitType.Pixel);
         MessagesColumn.Width = new GridLength(1, GridUnitType.Star);
@@ -694,10 +703,7 @@ public sealed partial class MainWindow : Window
         LeaveVoiceButton.IsEnabled = inVoice && !_session.IsBusy;
 
         bool showingMixer = _audioMixerWindow is not null;
-        MixerButton.Background = showingMixer
-            ? NeoMumbleThemeHelper.CreateBrushWithOpacity(NeoMumbleThemeHelper.GetSemanticBlue(theme), 0.25)
-            : new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-        ToolTipService.SetToolTip(MixerButton, showingMixer ? "Focus Audio Mixer" : "Audio Mixer");
+        MoreAudioMixerMenuItem.Text = showingMixer ? "Focus Audio Mixer" : "Audio Mixer";
 
         ForceReleaseHotKeyPttIfNeeded(connected, muted);
 
@@ -954,18 +960,18 @@ public sealed partial class MainWindow : Window
         bool canJoinSelected = selectedChannel is not null;
         if (inVoice)
         {
-            // Leave action is hosted in the top titlebar capsule (matching Apple benchmark).
-            JoinLeaveVoiceButton.Visibility = Visibility.Collapsed;
+            // Leave action lives strictly in the top titlebar capsule (#474).
+            JoinVoiceButton.Visibility = Visibility.Collapsed;
         }
         else
         {
-            JoinLeaveVoiceButton.Visibility = Visibility.Visible;
-            JoinLeaveVoiceButton.IsEnabled = canJoinSelected && !_session.IsBusy;
-            JoinLeaveVoiceButton.Background = NeoMumbleThemeHelper.CreateBrush(
+            JoinVoiceButton.Visibility = Visibility.Visible;
+            JoinVoiceButton.IsEnabled = canJoinSelected && !_session.IsBusy;
+            JoinVoiceButton.Background = NeoMumbleThemeHelper.CreateBrush(
                 NeoMumbleThemeHelper.GetSemanticBlue(theme));
-            JoinLeaveVoiceIcon.Glyph = "\uE717";
-            JoinLeaveVoiceText.Text = "Join Voice";
-            ToolTipService.SetToolTip(JoinLeaveVoiceButton, "Join selected voice channel");
+            JoinVoiceIcon.Glyph = "\uE717";
+            JoinVoiceText.Text = "Join Voice";
+            ToolTipService.SetToolTip(JoinVoiceButton, "Join selected voice channel");
         }
     }
 
@@ -1441,22 +1447,25 @@ public sealed partial class MainWindow : Window
         await ShowCreateChannelDialogAsync(parentId);
     }
 
-    private async void JoinLeaveVoiceButton_Click(object sender, RoutedEventArgs e)
+    private async void LeaveVoiceButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_session.VoiceState != VoiceConnectionState.Disconnected)
+        if (_session.VoiceState == VoiceConnectionState.Disconnected)
         {
-            try
-            {
-                await _session.LeaveChannelAsync();
-            }
-            catch (Exception ex)
-            {
-                ToastBanner.Show(ToastKind.Error, "Leave failed", ex.Message);
-            }
-
             return;
         }
 
+        try
+        {
+            await _session.LeaveChannelAsync();
+        }
+        catch (Exception ex)
+        {
+            ToastBanner.Show(ToastKind.Error, "Leave failed", ex.Message);
+        }
+    }
+
+    private async void JoinVoiceButton_Click(object sender, RoutedEventArgs e)
+    {
         if (_session.SelectedChannelId is string channelId)
         {
             await JoinChannelSafeAsync(channelId);

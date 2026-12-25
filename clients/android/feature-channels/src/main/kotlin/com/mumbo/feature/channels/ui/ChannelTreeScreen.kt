@@ -176,12 +176,13 @@ fun ChannelTreeScreen(
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
-        val nextSplit = NeoMumbleTokens.resolveSplitLayout(maxWidth.value, isSplitLayout)
+        val containerMaxWidth = maxWidth
+        val nextSplit = NeoMumbleTokens.resolveSplitLayout(containerMaxWidth.value, isSplitLayout)
         LaunchedEffect(nextSplit) {
             isSplitLayout = nextSplit
         }
         val metrics = NeoMumbleTokens.metricsFor(isSplitLayout)
-        val parentWidthPx = with(density) { maxWidth.toPx() }
+        val parentWidthPx = with(density) { containerMaxWidth.toPx() }
         val parentHeightPx = with(density) { maxHeight.toPx() }
 
         val chatChannelName = state.activeChannel?.name
@@ -273,6 +274,11 @@ fun ChannelTreeScreen(
 
             if (isSplitLayout) {
                 // iPad / tablet side-by-side split-view (`ipad-channels-messages-split-{light,dark}.png`)
+                // Enforces minimum sidebar width of 240.dp matching Apple's navigationSplitViewColumnWidth(min: 240, max: 400).
+                val sidebarWidth = (containerMaxWidth * 0.42f).coerceIn(
+                    NeoMumbleTokens.SidebarMinWidth,
+                    NeoMumbleTokens.SidebarMaxWidth,
+                )
                 Row(
                     modifier = Modifier
                         .weight(1f)
@@ -287,7 +293,7 @@ fun ChannelTreeScreen(
                         onDeleteChannel = onDeleteChannel,
                         onTapParticipant = { selectedUserForAudio = it },
                         modifier = Modifier
-                            .weight(0.46f)
+                            .width(sidebarWidth)
                             .fillMaxHeight(),
                     )
                     Box(
@@ -308,7 +314,7 @@ fun ChannelTreeScreen(
                         onRetryPendingAttachment = onRetryPendingAttachment,
                         loadAttachmentBytes = loadAttachmentBytes,
                         modifier = Modifier
-                            .weight(0.54f)
+                            .weight(1f)
                             .fillMaxHeight(),
                     )
                 }
@@ -462,55 +468,20 @@ private fun NeoChannelTopBar(
         else -> palette.labelPrimary
     }
 
+    // Minimal 3-button titlebar + single overflow menu (`docs/ui-reference/titlebar-menubar-window-close/README.md`):
+    // [Server title] ... [Mute] [Deafen] [Leave (voice only)] [...]
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        // Left glass capsule: [Deafen] [Mute]
-        Surface(
-            shape = glassCapsuleShape(),
-            color = palette.glassElevated,
-            border = palette.glassBorderStroke(),
-            modifier = Modifier.neoGlassShadow(palette, glassCapsuleShape()),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-            ) {
-                IconButton(
-                    onClick = onToggleDeafen,
-                    modifier = Modifier.size(40.dp),
-                ) {
-                    Icon(
-                        imageVector = if (isDeafened) Icons.Default.HeadsetOff else Icons.Default.Headset,
-                        contentDescription = if (isDeafened) "Undeafen" else "Deafen",
-                        tint = deafenTint,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-                IconButton(
-                    onClick = onToggleMute,
-                    modifier = Modifier.size(40.dp),
-                ) {
-                    Icon(
-                        imageVector = if (isMuted || isDeafened) Icons.Default.MicOff else Icons.Default.Mic,
-                        contentDescription = if (isMuted) "Unmute" else "Mute",
-                        tint = muteTint,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-            }
-        }
-
-        // Center server title
         Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
+            horizontalAlignment = Alignment.Start,
             modifier = Modifier
                 .weight(1f)
-                .padding(horizontal = 8.dp),
+                .padding(start = 2.dp),
         ) {
             Text(
                 text = serverName,
@@ -528,10 +499,11 @@ private fun NeoChannelTopBar(
                     else -> palette.labelSecondary
                 },
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
 
-        // Right glass capsule: [More ...] [Disconnect / Back]
+        // Single glass action capsule: [Mute] [Deafen] [Leave (only when in voice channel)] [More ...]
         Box {
             Surface(
                 shape = glassCapsuleShape(),
@@ -541,27 +513,61 @@ private fun NeoChannelTopBar(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
                 ) {
                     IconButton(
+                        onClick = onToggleMute,
+                        modifier = Modifier.size(38.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (isMuted || isDeafened) Icons.Default.MicOff else Icons.Default.Mic,
+                            contentDescription = if (isMuted) "Unmute" else "Mute",
+                            tint = muteTint,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    IconButton(
+                        onClick = onToggleDeafen,
+                        modifier = Modifier.size(38.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (isDeafened) Icons.Default.HeadsetOff else Icons.Default.Headset,
+                            contentDescription = if (isDeafened) "Undeafen" else "Deafen",
+                            tint = deafenTint,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    if (isInChannel) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .padding(horizontal = 2.dp)
+                                .height(28.dp)
+                                .width(36.dp)
+                                .clip(CircleShape)
+                                .background(palette.dangerRed)
+                                .clickable(onClick = onLeaveChannel)
+                                .semantics {
+                                    contentDescription = "Leave voice channel"
+                                },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CallEnd,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                    IconButton(
                         onClick = { onMoreMenuChange(true) },
-                        modifier = Modifier.size(40.dp),
+                        modifier = Modifier.size(38.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Default.MoreHoriz,
                             contentDescription = "More options",
                             tint = palette.labelPrimary,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                    IconButton(
-                        onClick = if (isInChannel) onLeaveChannel else onBackToServers,
-                        modifier = Modifier.size(40.dp),
-                    ) {
-                        Icon(
-                            imageVector = if (isInChannel) Icons.Default.CallEnd else Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = if (isInChannel) "Disconnect from channel" else "Back to servers",
-                            tint = if (isInChannel) palette.dangerRed else palette.labelPrimary,
                             modifier = Modifier.size(20.dp),
                         )
                     }
@@ -574,7 +580,7 @@ private fun NeoChannelTopBar(
                 containerColor = palette.secondaryBackground,
             ) {
                 DropdownMenuItem(
-                    text = { Text("Audio & VAD Settings", color = palette.labelPrimary) },
+                    text = { Text("Preferences", color = palette.labelPrimary) },
                     leadingIcon = {
                         Icon(Icons.Default.Tune, contentDescription = null, tint = palette.accentBlue)
                     },
@@ -626,7 +632,7 @@ private fun NeoChannelTopBar(
                     },
                 )
                 DropdownMenuItem(
-                    text = { Text("Refresh Channels", color = palette.labelPrimary) },
+                    text = { Text("Refresh", color = palette.labelPrimary) },
                     leadingIcon = {
                         Icon(Icons.Default.Refresh, contentDescription = null, tint = palette.labelPrimary)
                     },
@@ -636,7 +642,7 @@ private fun NeoChannelTopBar(
                     },
                 )
                 DropdownMenuItem(
-                    text = { Text("Back to Servers", color = palette.dangerRed) },
+                    text = { Text("Disconnect from Server", color = palette.dangerRed) },
                     leadingIcon = {
                         Icon(
                             Icons.AutoMirrored.Filled.ArrowBack,

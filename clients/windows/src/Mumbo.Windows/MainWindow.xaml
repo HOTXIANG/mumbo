@@ -109,7 +109,7 @@
                         </StackPanel>
                     </Button>
 
-                    <!-- Right: Decluttered Titlebar (Mute, Deafen, Leave, Audio Mixer, Preferences, More) -->
+                    <!-- Right: Minimal 3-Button Titlebar (Mute, Deafen, Leave) + Single Overflow Menu -->
                     <StackPanel Grid.Column="2"
                                 Orientation="Horizontal"
                                 Spacing="6"
@@ -148,7 +148,7 @@
                                 Visibility="Collapsed"
                                 AutomationProperties.Name="Leave voice channel"
                                 ToolTipService.ToolTip="Leave active voice channel"
-                                Click="JoinLeaveVoiceButton_Click">
+                                Click="LeaveVoiceButton_Click">
                             <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
                                 <FontIcon Glyph="&#xE778;" FontSize="12" Foreground="White" />
                                 <TextBlock Text="Leave"
@@ -156,28 +156,6 @@
                                            FontWeight="SemiBold"
                                            Foreground="White" />
                             </StackPanel>
-                        </Button>
-
-                        <Button x:Name="MixerButton"
-                                Width="34"
-                                Height="28"
-                                Padding="0"
-                                CornerRadius="8"
-                                ToolTipService.ToolTip="Audio Mixer"
-                                AutomationProperties.Name="Audio Mixer"
-                                Click="MixerButton_Click">
-                            <FontIcon Glyph="&#xE9E9;" FontSize="14" />
-                        </Button>
-
-                        <Button x:Name="PreferencesButton"
-                                Width="34"
-                                Height="28"
-                                Padding="0"
-                                CornerRadius="8"
-                                ToolTipService.ToolTip="Preferences (Audio Devices, Bitrate, Hi-Res, AGC, VAD, Loopback)"
-                                AutomationProperties.Name="Preferences"
-                                Click="PreferencesButton_Click">
-                            <FontIcon Glyph="&#xE713;" FontSize="14" />
                         </Button>
 
                         <Button x:Name="MoreButton"
@@ -190,25 +168,40 @@
                             <FontIcon Glyph="&#xE712;" FontSize="14" />
                             <Button.Flyout>
                                 <MenuFlyout Placement="BottomEdgeAlignedRight">
+                                    <MenuFlyoutItem x:Name="MoreAudioMixerMenuItem"
+                                                    Text="Audio Mixer"
+                                                    Click="MixerButton_Click">
+                                        <MenuFlyoutItem.Icon>
+                                            <FontIcon Glyph="&#xE9E9;" />
+                                        </MenuFlyoutItem.Icon>
+                                    </MenuFlyoutItem>
+                                    <MenuFlyoutItem x:Name="MorePreferencesMenuItem"
+                                                    Text="Preferences"
+                                                    Click="PreferencesButton_Click">
+                                        <MenuFlyoutItem.Icon>
+                                            <FontIcon Glyph="&#xE713;" />
+                                        </MenuFlyoutItem.Icon>
+                                    </MenuFlyoutItem>
                                     <MenuFlyoutItem x:Name="MoreStatsMenuItem"
-                                                    Text="Connection Statistics"
+                                                    Text="Connection Stats"
                                                     Click="StatsButton_Click">
                                         <MenuFlyoutItem.Icon>
                                             <FontIcon Glyph="&#xE9D2;" />
                                         </MenuFlyoutItem.Icon>
                                     </MenuFlyoutItem>
-                                    <MenuFlyoutItem x:Name="MoreRefreshMenuItem"
-                                                    Text="Refresh Channels"
-                                                    Click="RefreshButton_Click">
-                                        <MenuFlyoutItem.Icon>
-                                            <FontIcon Glyph="&#xE72C;" />
-                                        </MenuFlyoutItem.Icon>
-                                    </MenuFlyoutItem>
+                                    <MenuFlyoutSeparator />
                                     <MenuFlyoutItem x:Name="MoreNewChannelMenuItem"
                                                     Text="Create Channel"
                                                     Click="NewChannelButton_Click">
                                         <MenuFlyoutItem.Icon>
                                             <FontIcon Glyph="&#xE710;" />
+                                        </MenuFlyoutItem.Icon>
+                                    </MenuFlyoutItem>
+                                    <MenuFlyoutItem x:Name="MoreRefreshMenuItem"
+                                                    Text="Refresh"
+                                                    Click="RefreshButton_Click">
+                                        <MenuFlyoutItem.Icon>
+                                            <FontIcon Glyph="&#xE72C;" />
                                         </MenuFlyoutItem.Icon>
                                     </MenuFlyoutItem>
                                     <MenuFlyoutSeparator />
@@ -405,7 +398,7 @@
                 <Grid x:Name="ConnectedWorkspaceGrid"
                       Visibility="Collapsed">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition x:Name="SidebarColumn" Width="300" />
+                        <ColumnDefinition x:Name="SidebarColumn" Width="300" MinWidth="240" />
                         <ColumnDefinition x:Name="DividerColumn" Width="1" />
                         <ColumnDefinition x:Name="MessagesColumn" Width="*" />
                     </Grid.ColumnDefinitions>
@@ -488,15 +481,15 @@
                             <FontIcon Glyph="&#xE710;" FontSize="12" />
                         </Button>
 
-                        <Button x:Name="JoinLeaveVoiceButton"
+                        <Button x:Name="JoinVoiceButton"
                                 Height="26"
                                 Padding="11,0"
                                 CornerRadius="13"
                                 BorderThickness="0"
-                                Click="JoinLeaveVoiceButton_Click">
+                                Click="JoinVoiceButton_Click">
                             <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                                <FontIcon x:Name="JoinLeaveVoiceIcon" Glyph="&#xE717;" FontSize="12" Foreground="White" />
-                                <TextBlock x:Name="JoinLeaveVoiceText"
+                                <FontIcon x:Name="JoinVoiceIcon" Glyph="&#xE717;" FontSize="12" Foreground="White" />
+                                <TextBlock x:Name="JoinVoiceText"
                                            Text="Join Voice"
                                            FontSize="11"
                                            FontWeight="SemiBold"

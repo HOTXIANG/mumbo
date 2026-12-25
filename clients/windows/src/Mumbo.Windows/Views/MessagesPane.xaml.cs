@@ -33,9 +33,15 @@ public sealed partial class MessagesPane : UserControl
 {
     private const double AutoScrollThresholdPx = 24.0;
     private const double MaxBubbleWidth = 520.0;
-    private const double AttachmentCardWidth = 220.0;
-    private const double AttachmentCardHeight = 150.0;
-    private const double PendingThumbSize = 56.0;
+    private const double BubbleCornerRadius = 18.0;
+    private const double AttachmentMaxWidth = 280.0;
+    private const double AttachmentMaxHeight = 240.0;
+    private const double AttachmentMinTapDimension = 44.0;
+    private const double AttachmentCornerRadius = 16.0;
+    private const double PendingThumbMaxWidth = 84.0;
+    private const double PendingThumbMaxHeight = 58.0;
+    private const double PendingThumbMinTapDimension = 44.0;
+    private const double PendingThumbCornerRadius = 12.0;
     private const long MaxRawFileBytes = 32L * 1024L * 1024L;
 
     private static readonly HashSet<string> AllowedImageExtensions = new(StringComparer.OrdinalIgnoreCase)
@@ -67,24 +73,36 @@ public sealed partial class MessagesPane : UserControl
         public CancellationTokenSource? Cts { get; set; }
     }
 
-    private readonly SolidColorBrush _localBubbleBg;
-    private readonly SolidColorBrush _localBubbleBorder;
-    private readonly SolidColorBrush _remoteBubbleBg;
-    private readonly SolidColorBrush _remoteBubbleBorder;
-    private readonly SolidColorBrush _systemCapsuleBg;
-    private readonly SolidColorBrush _systemCapsuleBorder;
-    private readonly SolidColorBrush _senderPillBg;
-    private readonly SolidColorBrush _avatarBg;
-    private readonly SolidColorBrush _primaryTextBrush;
-    private readonly SolidColorBrush _whiteBrush;
-    private readonly SolidColorBrush _mutedTextBrush;
-    private readonly SolidColorBrush _tertiaryTextBrush;
-    private readonly SolidColorBrush _localSenderBrush;
-    private readonly SolidColorBrush _attachmentPlaceholderBg;
-    private readonly SolidColorBrush _attachmentBorderBrush;
-    private readonly SolidColorBrush _failedOverlayBg;
-    private readonly SolidColorBrush _removeBadgeBg;
-    private readonly SolidColorBrush _uploadingOverlayBg;
+    private Brush _localBubbleBg = null!;
+    private SolidColorBrush _localBubbleBorder = null!;
+    private SolidColorBrush _remoteBubbleBg = null!;
+    private SolidColorBrush _remoteBubbleBorder = null!;
+    private SolidColorBrush _friendBubbleBg = null!;
+    private SolidColorBrush _friendBubbleBorder = null!;
+    private SolidColorBrush _pmBubbleBg = null!;
+    private SolidColorBrush _pmBubbleBorder = null!;
+    private SolidColorBrush _failedBubbleBg = null!;
+    private SolidColorBrush _failedBubbleBorder = null!;
+    private SolidColorBrush _systemCapsuleBg = null!;
+    private SolidColorBrush _systemCapsuleBorder = null!;
+    private SolidColorBrush _senderPillBg = null!;
+    private SolidColorBrush _senderPillBorder = null!;
+    private SolidColorBrush _avatarBg = null!;
+    private SolidColorBrush _primaryTextBrush = null!;
+    private SolidColorBrush _whiteBrush = null!;
+    private SolidColorBrush _mutedTextBrush = null!;
+    private SolidColorBrush _tertiaryTextBrush = null!;
+    private SolidColorBrush _localSenderBrush = null!;
+    private SolidColorBrush _attachmentPlaceholderBg = null!;
+    private SolidColorBrush _attachmentBorderBrush = null!;
+    private SolidColorBrush _composerDisabledButtonBg = null!;
+    private SolidColorBrush _composerDisabledButtonBorder = null!;
+    private Brush _sendEnabledBg = null!;
+    private SolidColorBrush _sendEnabledBorder = null!;
+    private SolidColorBrush _failedOverlayBg = null!;
+    private SolidColorBrush _removeBadgeBg = null!;
+    private SolidColorBrush _uploadingOverlayBg = null!;
+    private bool _isLightTheme;
 
     private readonly List<ChatMessage> _messages = new();
     private readonly List<PendingAttachmentItem> _pendingAttachments = new();
@@ -132,6 +150,11 @@ public sealed partial class MessagesPane : UserControl
     public Func<string, AttachmentVariant, CancellationToken, Task<byte[]>>? LoadAttachmentBytesAsync { get; set; }
 
     /// <summary>
+    /// Optional metadata lookup providing natural image dimensions to avoid layout jump while thumbnails load.
+    /// </summary>
+    public Func<string, AttachmentResponse?>? AttachmentMetadataProvider { get; set; }
+
+    /// <summary>
     /// Gets or sets the local participant identity used to align and tint outgoing bubbles.
     /// </summary>
     public string? LocalIdentity
@@ -143,28 +166,135 @@ public sealed partial class MessagesPane : UserControl
     public MessagesPane()
     {
         InitializeComponent();
-
-        _localBubbleBg = BrushFromArgb(0xD9, 0x0A, 0x84, 0xFF);
-        _localBubbleBorder = BrushFromArgb(0x40, 0x64, 0xD2, 0xFF);
-        _remoteBubbleBg = BrushFromArgb(0xB3, 0x2B, 0x2D, 0x31);
-        _remoteBubbleBorder = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
-        _systemCapsuleBg = BrushFromArgb(0x80, 0x2B, 0x2D, 0x31);
-        _systemCapsuleBorder = BrushFromArgb(0x1A, 0xFF, 0xFF, 0xFF);
-        _senderPillBg = BrushFromArgb(0x24, 0xFF, 0xFF, 0xFF);
-        _avatarBg = BrushFromArgb(0xFF, 0x38, 0x3A, 0x40);
-        _primaryTextBrush = BrushFromArgb(0xFF, 0xF5, 0xF5, 0xF7);
-        _whiteBrush = BrushFromArgb(0xFF, 0xFF, 0xFF, 0xFF);
-        _mutedTextBrush = BrushFromArgb(0xFF, 0xA1, 0xA1, 0xAA);
-        _tertiaryTextBrush = BrushFromArgb(0x99, 0x8E, 0x8E, 0x93);
-        _localSenderBrush = BrushFromArgb(0xFF, 0x64, 0xD2, 0xFF);
-        _attachmentPlaceholderBg = BrushFromArgb(0x33, 0x8E, 0x8E, 0x93);
-        _attachmentBorderBrush = BrushFromArgb(0x1A, 0xFF, 0xFF, 0xFF);
-        _failedOverlayBg = BrushFromArgb(0xB8, 0xFF, 0x45, 0x3A);
-        _removeBadgeBg = BrushFromArgb(0xCC, 0x00, 0x00, 0x00);
-        _uploadingOverlayBg = BrushFromArgb(0x80, 0x00, 0x00, 0x00);
+        ApplyThemeBrushes();
+        ActualThemeChanged += MessagesPane_ActualThemeChanged;
 
         UpdateEmptyStateVisuals();
         UpdateComposerState();
+    }
+
+    private void MessagesPane_ActualThemeChanged(FrameworkElement sender, object args)
+    {
+        bool nextLight = ActualTheme == ElementTheme.Light;
+        if (nextLight == _isLightTheme)
+        {
+            return;
+        }
+
+        ApplyThemeBrushes();
+        RebuildMessageList();
+        RebuildPendingAttachmentsStrip();
+        UpdateSendButtonEnabled();
+    }
+
+    private void ApplyThemeBrushes()
+    {
+        _isLightTheme = ActualTheme == ElementTheme.Light;
+
+        // Outgoing NeoMumble vibrant blue gradient (#148AFF -> #0570F5) in both Light & Dark modes.
+        _localBubbleBg = CreateVibrantBlueGradientBrush();
+        _sendEnabledBg = CreateVibrantBlueGradientBrush();
+        _localBubbleBorder = _isLightTheme
+            ? BrushFromArgb(0x40, 0xFF, 0xFF, 0xFF)
+            : BrushFromArgb(0x3D, 0xFF, 0xFF, 0xFF);
+        _sendEnabledBorder = _localBubbleBorder;
+
+        if (_isLightTheme)
+        {
+            _remoteBubbleBg = BrushFromArgb(0xE6, 0xFF, 0xFF, 0xFF);
+            _remoteBubbleBorder = BrushFromArgb(0x14, 0x00, 0x00, 0x00);
+            _friendBubbleBg = BrushFromArgb(0x24, 0xFF, 0x2D, 0x55);
+            _friendBubbleBorder = BrushFromArgb(0x5C, 0xFF, 0x2D, 0x55);
+            _pmBubbleBg = BrushFromArgb(0x24, 0xAF, 0x52, 0xDE);
+            _pmBubbleBorder = BrushFromArgb(0x6B, 0xAF, 0x52, 0xDE);
+            _failedBubbleBg = BrushFromArgb(0x24, 0xFF, 0x3B, 0x30);
+            _failedBubbleBorder = BrushFromArgb(0x7A, 0xFF, 0x3B, 0x30);
+            _systemCapsuleBg = BrushFromArgb(0xE0, 0xF2, 0xF2, 0xF7);
+            _systemCapsuleBorder = BrushFromArgb(0x14, 0x00, 0x00, 0x00);
+            _senderPillBg = BrushFromArgb(0xE0, 0xF2, 0xF2, 0xF7);
+            _senderPillBorder = BrushFromArgb(0x14, 0x00, 0x00, 0x00);
+            _avatarBg = BrushFromArgb(0xFF, 0xE5, 0xE5, 0xEA);
+            _primaryTextBrush = BrushFromArgb(0xFF, 0x1C, 0x1C, 0x1E);
+            _mutedTextBrush = BrushFromArgb(0x99, 0x3C, 0x3C, 0x43);
+            _tertiaryTextBrush = BrushFromArgb(0x66, 0x3C, 0x3C, 0x43);
+            _localSenderBrush = BrushFromArgb(0xFF, 0x05, 0x70, 0xF5);
+            _attachmentPlaceholderBg = BrushFromArgb(0xE0, 0xF2, 0xF2, 0xF7);
+            _attachmentBorderBrush = BrushFromArgb(0x1A, 0x00, 0x00, 0x00);
+            _composerDisabledButtonBg = BrushFromArgb(0xE8, 0xEF, 0xEF, 0xF4);
+            _composerDisabledButtonBorder = BrushFromArgb(0x1A, 0x00, 0x00, 0x00);
+            ComposerFadeStopTop.Color = global::Windows.UI.Color.FromArgb(0x00, 0xF5, 0xF5, 0xF7);
+            ComposerFadeStopMid.Color = global::Windows.UI.Color.FromArgb(0xBF, 0xF5, 0xF5, 0xF7);
+            ComposerFadeStopBottom.Color = global::Windows.UI.Color.FromArgb(0xF2, 0xF5, 0xF5, 0xF7);
+        }
+        else
+        {
+            _remoteBubbleBg = BrushFromArgb(0xCC, 0x2C, 0x2C, 0x30);
+            _remoteBubbleBorder = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
+            _friendBubbleBg = BrushFromArgb(0x2E, 0xFF, 0x37, 0x5F);
+            _friendBubbleBorder = BrushFromArgb(0x5C, 0xFF, 0x37, 0x5F);
+            _pmBubbleBg = BrushFromArgb(0x2E, 0xBF, 0x5A, 0xF2);
+            _pmBubbleBorder = BrushFromArgb(0x6B, 0xBF, 0x5A, 0xF2);
+            _failedBubbleBg = BrushFromArgb(0x2E, 0xFF, 0x45, 0x3A);
+            _failedBubbleBorder = BrushFromArgb(0x7A, 0xFF, 0x45, 0x3A);
+            _systemCapsuleBg = BrushFromArgb(0xB3, 0x2C, 0x2C, 0x30);
+            _systemCapsuleBorder = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
+            _senderPillBg = BrushFromArgb(0xB3, 0x2C, 0x2C, 0x30);
+            _senderPillBorder = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
+            _avatarBg = BrushFromArgb(0xFF, 0x3A, 0x3A, 0x3F);
+            _primaryTextBrush = BrushFromArgb(0xFF, 0xF5, 0xF5, 0xF7);
+            _mutedTextBrush = BrushFromArgb(0xB3, 0xEB, 0xEB, 0xF5);
+            _tertiaryTextBrush = BrushFromArgb(0x80, 0xEB, 0xEB, 0xF5);
+            _localSenderBrush = BrushFromArgb(0xFF, 0x64, 0xD2, 0xFF);
+            _attachmentPlaceholderBg = BrushFromArgb(0x66, 0x2C, 0x2C, 0x30);
+            _attachmentBorderBrush = BrushFromArgb(0x24, 0xFF, 0xFF, 0xFF);
+            _composerDisabledButtonBg = BrushFromArgb(0xCC, 0x2C, 0x2C, 0x30);
+            _composerDisabledButtonBorder = BrushFromArgb(0x24, 0xFF, 0xFF, 0xFF);
+            ComposerFadeStopTop.Color = global::Windows.UI.Color.FromArgb(0x00, 0x16, 0x16, 0x18);
+            ComposerFadeStopMid.Color = global::Windows.UI.Color.FromArgb(0xBF, 0x16, 0x16, 0x18);
+            ComposerFadeStopBottom.Color = global::Windows.UI.Color.FromArgb(0xF2, 0x16, 0x16, 0x18);
+        }
+
+        _whiteBrush = BrushFromArgb(0xFF, 0xFF, 0xFF, 0xFF);
+        _failedOverlayBg = BrushFromArgb(0xB8, 0xFF, 0x45, 0x3A);
+        _removeBadgeBg = BrushFromArgb(0xCC, 0x00, 0x00, 0x00);
+        _uploadingOverlayBg = BrushFromArgb(0x80, 0x00, 0x00, 0x00);
+    }
+
+    private static LinearGradientBrush CreateVibrantBlueGradientBrush()
+    {
+        var brush = new LinearGradientBrush
+        {
+            StartPoint = new global::Windows.Foundation.Point(0, 0),
+            EndPoint = new global::Windows.Foundation.Point(1, 1),
+        };
+        brush.GradientStops.Add(new GradientStop
+        {
+            Color = global::Windows.UI.Color.FromArgb(0xFF, 0x14, 0x8A, 0xFF),
+            Offset = 0.0,
+        });
+        brush.GradientStops.Add(new GradientStop
+        {
+            Color = global::Windows.UI.Color.FromArgb(0xFF, 0x05, 0x70, 0xF5),
+            Offset = 1.0,
+        });
+        return brush;
+    }
+
+    private static (double Width, double Height) ComputeFittedImageSize(
+        double sourceWidth,
+        double sourceHeight,
+        double maxWidth,
+        double maxHeight)
+    {
+        if (!double.IsFinite(sourceWidth) || sourceWidth <= 0.0
+            || !double.IsFinite(sourceHeight) || sourceHeight <= 0.0)
+        {
+            return (Math.Min(maxWidth, 160.0), Math.Min(maxHeight, 120.0));
+        }
+
+        // Preserve exact aspect ratio and never upscale images past 1x.
+        double scale = Math.Min(1.0, Math.Min(maxWidth / sourceWidth, maxHeight / sourceHeight));
+        return (Math.Max(1.0, Math.Round(sourceWidth * scale)), Math.Max(1.0, Math.Round(sourceHeight * scale)));
     }
 
     /// <summary>
@@ -420,8 +550,8 @@ public sealed partial class MessagesPane : UserControl
         {
             HorizontalAlignment = HorizontalAlignment.Center,
             MaxWidth = MaxBubbleWidth,
-            CornerRadius = new CornerRadius(12),
-            Padding = new Thickness(14, 7, 14, 7),
+            CornerRadius = new CornerRadius(14),
+            Padding = new Thickness(13, 5, 13, 5),
             Background = _systemCapsuleBg,
             BorderBrush = _systemCapsuleBorder,
             BorderThickness = new Thickness(1),
@@ -438,16 +568,16 @@ public sealed partial class MessagesPane : UserControl
 
         var avatar = new Border
         {
-            Width = 20,
-            Height = 20,
-            CornerRadius = new CornerRadius(10),
+            Width = 18,
+            Height = 18,
+            CornerRadius = new CornerRadius(9),
             Background = _avatarBg,
             Child = new TextBlock
             {
                 Text = initial,
                 FontSize = 10,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = _primaryTextBrush,
+                Foreground = isLocal ? _localSenderBrush : _primaryTextBrush,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
             },
@@ -486,6 +616,8 @@ public sealed partial class MessagesPane : UserControl
             CornerRadius = new CornerRadius(12),
             Padding = isLocal ? new Thickness(10, 3, 4, 3) : new Thickness(4, 3, 10, 3),
             Background = _senderPillBg,
+            BorderBrush = _senderPillBorder,
+            BorderThickness = new Thickness(1),
             Margin = new Thickness(0, 0, 0, 2),
             Child = headerContent,
         };
@@ -533,27 +665,62 @@ public sealed partial class MessagesPane : UserControl
             child = stack;
         }
 
+        (Brush bubbleBg, SolidColorBrush bubbleBorder) = ResolveBubblePalette(isLocal);
+
         return new Border
         {
             HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
             MaxWidth = MaxBubbleWidth,
-            CornerRadius = new CornerRadius(14),
-            Padding = new Thickness(12, 8, 12, 8),
-            Background = isLocal ? _localBubbleBg : _remoteBubbleBg,
-            BorderBrush = isLocal ? _localBubbleBorder : _remoteBubbleBorder,
+            CornerRadius = new CornerRadius(BubbleCornerRadius),
+            Padding = new Thickness(14, 9, 14, 9),
+            Background = bubbleBg,
+            BorderBrush = bubbleBorder,
             BorderThickness = new Thickness(1),
             Child = child,
         };
     }
 
+    private (Brush Background, SolidColorBrush Border) ResolveBubblePalette(
+        bool isLocal,
+        bool isFriend = false,
+        bool isPrivateMessage = false,
+        bool isFailed = false)
+    {
+        if (isFailed)
+        {
+            return (_failedBubbleBg, _failedBubbleBorder);
+        }
+
+        if (isPrivateMessage)
+        {
+            return (_pmBubbleBg, _pmBubbleBorder);
+        }
+
+        if (isFriend)
+        {
+            return (_friendBubbleBg, _friendBubbleBorder);
+        }
+
+        return isLocal
+            ? (_localBubbleBg, _localBubbleBorder)
+            : (_remoteBubbleBg, _remoteBubbleBorder);
+    }
+
     private Button CreateAttachmentCard(IReadOnlyList<string> orderedIds, int index)
     {
         string attachmentId = orderedIds[index];
+        AttachmentResponse? meta = AttachmentMetadataProvider?.Invoke(attachmentId);
+        (double initialWidth, double initialHeight) = meta is { Width: > 0, Height: > 0 }
+            ? ComputeFittedImageSize(meta.Width, meta.Height, AttachmentMaxWidth, AttachmentMaxHeight)
+            : (160.0, 120.0);
+
         var image = new Image
         {
-            Width = AttachmentCardWidth,
-            Height = AttachmentCardHeight,
-            Stretch = Stretch.UniformToFill,
+            Width = initialWidth,
+            Height = initialHeight,
+            MaxWidth = AttachmentMaxWidth,
+            MaxHeight = AttachmentMaxHeight,
+            Stretch = Stretch.Uniform,
             Visibility = Visibility.Collapsed,
         };
 
@@ -562,7 +729,7 @@ public sealed partial class MessagesPane : UserControl
             Width = 22,
             Height = 22,
             IsActive = true,
-            Foreground = _whiteBrush,
+            Foreground = _primaryTextBrush,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
         };
@@ -594,8 +761,12 @@ public sealed partial class MessagesPane : UserControl
 
         var cardGrid = new Grid
         {
-            Width = AttachmentCardWidth,
-            Height = AttachmentCardHeight,
+            Width = initialWidth,
+            Height = initialHeight,
+            MinWidth = AttachmentMinTapDimension,
+            MinHeight = AttachmentMinTapDimension,
+            MaxWidth = AttachmentMaxWidth,
+            MaxHeight = AttachmentMaxHeight,
         };
         cardGrid.Children.Add(image);
         cardGrid.Children.Add(loadingRing);
@@ -603,9 +774,13 @@ public sealed partial class MessagesPane : UserControl
 
         var cardBorder = new Border
         {
-            Width = AttachmentCardWidth,
-            Height = AttachmentCardHeight,
-            CornerRadius = new CornerRadius(12),
+            Width = initialWidth,
+            Height = initialHeight,
+            MinWidth = AttachmentMinTapDimension,
+            MinHeight = AttachmentMinTapDimension,
+            MaxWidth = AttachmentMaxWidth,
+            MaxHeight = AttachmentMaxHeight,
+            CornerRadius = new CornerRadius(AttachmentCornerRadius),
             Background = _attachmentPlaceholderBg,
             BorderBrush = _attachmentBorderBrush,
             BorderThickness = new Thickness(1),
@@ -616,8 +791,10 @@ public sealed partial class MessagesPane : UserControl
         {
             Padding = new Thickness(0),
             BorderThickness = new Thickness(0),
+            MinWidth = AttachmentMinTapDimension,
+            MinHeight = AttachmentMinTapDimension,
             Background = new SolidColorBrush(global::Windows.UI.Color.FromArgb(0, 0, 0, 0)),
-            CornerRadius = new CornerRadius(12),
+            CornerRadius = new CornerRadius(AttachmentCornerRadius),
             HorizontalAlignment = HorizontalAlignment.Left,
             Content = cardBorder,
         };
@@ -628,13 +805,15 @@ public sealed partial class MessagesPane : UserControl
             AttachmentGalleryRequested?.Invoke(this, new AttachmentGalleryRequest(orderedIds, index));
         };
 
-        _ = LoadAttachmentThumbnailAsync(attachmentId, image, loadingRing, failurePanel, _thumbnailLoadCts.Token);
+        _ = LoadAttachmentThumbnailAsync(attachmentId, image, cardGrid, cardBorder, loadingRing, failurePanel, _thumbnailLoadCts.Token);
         return button;
     }
 
     private async Task LoadAttachmentThumbnailAsync(
         string attachmentId,
         Image targetImage,
+        Grid cardGrid,
+        Border cardBorder,
         ProgressRing loadingRing,
         StackPanel failurePanel,
         CancellationToken cancellationToken)
@@ -660,6 +839,21 @@ public sealed partial class MessagesPane : UserControl
             if (cancellationToken.IsCancellationRequested)
             {
                 return;
+            }
+
+            if (bitmap.PixelWidth > 0 && bitmap.PixelHeight > 0)
+            {
+                (double fittedWidth, double fittedHeight) = ComputeFittedImageSize(
+                    bitmap.PixelWidth,
+                    bitmap.PixelHeight,
+                    AttachmentMaxWidth,
+                    AttachmentMaxHeight);
+                targetImage.Width = fittedWidth;
+                targetImage.Height = fittedHeight;
+                cardGrid.Width = fittedWidth;
+                cardGrid.Height = fittedHeight;
+                cardBorder.Width = fittedWidth;
+                cardBorder.Height = fittedHeight;
             }
 
             targetImage.Source = bitmap;
@@ -759,7 +953,11 @@ public sealed partial class MessagesPane : UserControl
         bool hasText = !string.IsNullOrWhiteSpace(ComposerTextBox.Text);
         bool hasReadyAttachments = _pendingAttachments.Any(p => p.State == PendingAttachmentState.Ready && p.Uploaded is not null);
         bool hasInFlight = _pendingAttachments.Any(p => p.State is PendingAttachmentState.Compressing or PendingAttachmentState.Uploading);
-        SendButton.IsEnabled = _isConnected && !hasInFlight && (hasText || hasReadyAttachments);
+        bool enabled = _isConnected && !hasInFlight && (hasText || hasReadyAttachments);
+        SendButton.IsEnabled = enabled;
+        SendButton.Background = enabled ? _sendEnabledBg : _composerDisabledButtonBg;
+        SendButton.BorderBrush = enabled ? _sendEnabledBorder : _composerDisabledButtonBorder;
+        SendButtonIcon.Foreground = enabled ? _whiteBrush : _tertiaryTextBrush;
         AttachImageButton.IsEnabled = _isConnected && _pendingAttachments.Count < AttachmentUploadLimits.MaxAttachmentsPerMessage;
     }
 
@@ -1160,17 +1358,27 @@ public sealed partial class MessagesPane : UserControl
 
     private Grid CreatePendingThumbnailTile(PendingAttachmentItem item)
     {
+        (double tileWidth, double tileHeight) = item.Thumbnail is { PixelWidth: > 0, PixelHeight: > 0 } thumb
+            ? ComputeFittedImageSize(thumb.PixelWidth, thumb.PixelHeight, PendingThumbMaxWidth, PendingThumbMaxHeight)
+            : (PendingThumbMaxHeight, PendingThumbMaxHeight);
+
         var tileGrid = new Grid
         {
-            Width = PendingThumbSize,
-            Height = PendingThumbSize,
+            Width = Math.Max(PendingThumbMinTapDimension, tileWidth),
+            Height = Math.Max(PendingThumbMinTapDimension, tileHeight),
+            MaxWidth = PendingThumbMaxWidth,
+            MaxHeight = PendingThumbMaxHeight,
         };
 
         var thumbBorder = new Border
         {
-            Width = PendingThumbSize,
-            Height = PendingThumbSize,
-            CornerRadius = new CornerRadius(8),
+            Width = tileWidth,
+            Height = tileHeight,
+            MinWidth = PendingThumbMinTapDimension,
+            MinHeight = PendingThumbMinTapDimension,
+            MaxWidth = PendingThumbMaxWidth,
+            MaxHeight = PendingThumbMaxHeight,
+            CornerRadius = new CornerRadius(PendingThumbCornerRadius),
             Background = _attachmentPlaceholderBg,
             BorderBrush = _attachmentBorderBrush,
             BorderThickness = new Thickness(1),
@@ -1182,7 +1390,9 @@ public sealed partial class MessagesPane : UserControl
             innerGrid.Children.Add(new Image
             {
                 Source = item.Thumbnail,
-                Stretch = Stretch.UniformToFill,
+                Stretch = Stretch.Uniform,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
             });
         }
         else

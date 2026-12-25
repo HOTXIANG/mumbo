@@ -354,6 +354,8 @@ public sealed partial class ChannelTreePane : UserControl
         ref int visibleChannelCount)
     {
         Channel channel = node.Channel;
+        bool isActive = string.Equals(channel.Id, ActiveChannelId, StringComparison.Ordinal);
+
         IReadOnlyList<ParticipantState> allParticipants = GetParticipants(channel.Id);
 
         bool channelMatches = !isFiltering

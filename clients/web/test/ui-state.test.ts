@@ -4,6 +4,10 @@ import { test } from "node:test";
 import {
   AUDIO_PREFS_STORAGE_KEY,
   CHANNEL_SWITCH_ERROR_MAX_LEN,
+  CHAT_IMAGE_MAX_HEIGHT_PX,
+  CHAT_IMAGE_MAX_WIDTH_PX,
+  CHAT_PENDING_IMAGE_MAX_HEIGHT_PX,
+  CHAT_PENDING_IMAGE_MAX_WIDTH_PX,
   DEFAULT_AUDIO_PREFERENCES,
   DEFAULT_VAD_LOWER_THRESHOLD,
   DEFAULT_VAD_UPPER_THRESHOLD,
@@ -21,6 +25,7 @@ import {
   canSendComposerDraft,
   classifyLatencyTone,
   collectChannelGalleryAttachmentIds,
+  computeImagePreviewSize,
   computeSplitViewEnabled,
   dbfsToNormalized,
   displayMeterLevelDbfs,
@@ -926,5 +931,41 @@ test("MumboWebClientController clears phantom room on failed warm switch, tears 
     assert.equal(controller.getState().joinedChannelId, "ch-b");
   } finally {
     controller.dispose();
+  }
+});
+
+test("computeImagePreviewSize preserves natural aspect ratios within bounded limits and rejects invalid inputs", () => {
+  assert.equal(CHAT_IMAGE_MAX_WIDTH_PX, 280);
+  assert.equal(CHAT_IMAGE_MAX_HEIGHT_PX, 240);
+  assert.equal(CHAT_PENDING_IMAGE_MAX_WIDTH_PX, 84);
+  assert.equal(CHAT_PENDING_IMAGE_MAX_HEIGHT_PX, 58);
+
+  // 16:9 landscape fits maxWidth 280
+  assert.deepEqual(computeImagePreviewSize(640, 360), { width: 280, height: 158 });
+  // 9:16 portrait fits maxHeight 240
+  assert.deepEqual(computeImagePreviewSize(300, 520), { width: 138, height: 240 });
+  // 1:1 square fits maxHeight 240
+  assert.deepEqual(computeImagePreviewSize(360, 360), { width: 240, height: 240 });
+  // Small image never upscales past 1x by default
+  assert.deepEqual(computeImagePreviewSize(120, 80), { width: 120, height: 80 });
+  // Pending thumbnail bounds 84x58
+  assert.deepEqual(
+    computeImagePreviewSize(400, 200, {
+      maxWidth: CHAT_PENDING_IMAGE_MAX_WIDTH_PX,
+      maxHeight: CHAT_PENDING_IMAGE_MAX_HEIGHT_PX,
+    }),
+    { width: 84, height: 42 },
+  );
+  // Invalid dimensions return null safely
+  for (const [w, h] of [
+    [0, 100],
+    [100, 0],
+    [-10, 100],
+    [Number.NaN, 100],
+    [100, Number.POSITIVE_INFINITY],
+    [null, 100],
+    [undefined, undefined],
+  ] as const) {
+    assert.equal(computeImagePreviewSize(w, h), null);
   }
 });

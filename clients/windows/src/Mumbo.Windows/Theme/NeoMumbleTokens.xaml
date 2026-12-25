@@ -59,6 +59,29 @@
             <SolidColorBrush x:Key="NeoPmPeerBubbleBrush" Color="#40AF52DE" />
             <SolidColorBrush x:Key="NeoPmBorderBrush" Color="#80AF52DE" />
 
+            <!-- NeoMumble Liquid Glass Chat Tokens (Light, #473/#474) -->
+            <Color x:Key="NeoChatOutgoingStartColor">#FF148AFF</Color>
+            <Color x:Key="NeoChatOutgoingEndColor">#FF0570F5</Color>
+            <SolidColorBrush x:Key="NeoChatOutgoingBorderBrush" Color="#40FFFFFF" />
+            <SolidColorBrush x:Key="NeoChatIncomingBubbleBrush" Color="#E6FFFFFF" />
+            <SolidColorBrush x:Key="NeoChatIncomingBorderBrush" Color="#14000000" />
+            <SolidColorBrush x:Key="NeoChatFriendBubbleBrush" Color="#24FF2D55" />
+            <SolidColorBrush x:Key="NeoChatFriendBorderBrush" Color="#5CFF2D55" />
+            <SolidColorBrush x:Key="NeoChatPmBubbleBrush" Color="#24AF52DE" />
+            <SolidColorBrush x:Key="NeoChatPmBorderBrush" Color="#6BAF52DE" />
+            <SolidColorBrush x:Key="NeoChatFailedBubbleBrush" Color="#24FF3B30" />
+            <SolidColorBrush x:Key="NeoChatFailedBorderBrush" Color="#7AFF3B30" />
+            <SolidColorBrush x:Key="NeoChatSystemPillBrush" Color="#E0F2F2F7" />
+            <SolidColorBrush x:Key="NeoChatSystemPillBorderBrush" Color="#14000000" />
+            <SolidColorBrush x:Key="NeoChatSenderPillBrush" Color="#E0F2F2F7" />
+            <SolidColorBrush x:Key="NeoChatSenderPillBorderBrush" Color="#14000000" />
+            <SolidColorBrush x:Key="NeoChatComposerFieldBrush" Color="#E8F5F5F7" />
+            <SolidColorBrush x:Key="NeoChatComposerFieldBorderBrush" Color="#1A000000" />
+            <SolidColorBrush x:Key="NeoChatComposerButtonBrush" Color="#E8F5F5F7" />
+            <SolidColorBrush x:Key="NeoChatComposerButtonBorderBrush" Color="#1A000000" />
+            <Color x:Key="NeoChatComposerFadeTopColor">#00F5F5F7</Color>
+            <Color x:Key="NeoChatComposerFadeBottomColor">#F2F5F5F7</Color>
+
             <!-- Cross-Platform Neutral Grays (PlatformTypes.swift: systemGray..systemGray5) -->
             <Color x:Key="NeoSystemGrayColor">#FF8E8E93</Color>
             <Color x:Key="NeoSystemGray2Color">#A68E8E93</Color>
@@ -180,6 +203,29 @@
             <SolidColorBrush x:Key="NeoPmPeerBubbleBrush" Color="#40BF5AF2" />
             <SolidColorBrush x:Key="NeoPmBorderBrush" Color="#80BF5AF2" />
 
+            <!-- NeoMumble Liquid Glass Chat Tokens (Dark, #473/#474) -->
+            <Color x:Key="NeoChatOutgoingStartColor">#FF148AFF</Color>
+            <Color x:Key="NeoChatOutgoingEndColor">#FF0570F5</Color>
+            <SolidColorBrush x:Key="NeoChatOutgoingBorderBrush" Color="#3DFFFFFF" />
+            <SolidColorBrush x:Key="NeoChatIncomingBubbleBrush" Color="#CC2C2C30" />
+            <SolidColorBrush x:Key="NeoChatIncomingBorderBrush" Color="#1FFFFFFF" />
+            <SolidColorBrush x:Key="NeoChatFriendBubbleBrush" Color="#2EFF375F" />
+            <SolidColorBrush x:Key="NeoChatFriendBorderBrush" Color="#5CFF375F" />
+            <SolidColorBrush x:Key="NeoChatPmBubbleBrush" Color="#2EBF5AF2" />
+            <SolidColorBrush x:Key="NeoChatPmBorderBrush" Color="#6BBF5AF2" />
+            <SolidColorBrush x:Key="NeoChatFailedBubbleBrush" Color="#2EFF453A" />
+            <SolidColorBrush x:Key="NeoChatFailedBorderBrush" Color="#7AFF453A" />
+            <SolidColorBrush x:Key="NeoChatSystemPillBrush" Color="#B32C2C30" />
+            <SolidColorBrush x:Key="NeoChatSystemPillBorderBrush" Color="#1FFFFFFF" />
+            <SolidColorBrush x:Key="NeoChatSenderPillBrush" Color="#B32C2C30" />
+            <SolidColorBrush x:Key="NeoChatSenderPillBorderBrush" Color="#1FFFFFFF" />
+            <SolidColorBrush x:Key="NeoChatComposerFieldBrush" Color="#CC2C2C30" />
+            <SolidColorBrush x:Key="NeoChatComposerFieldBorderBrush" Color="#24FFFFFF" />
+            <SolidColorBrush x:Key="NeoChatComposerButtonBrush" Color="#CC2C2C30" />
+            <SolidColorBrush x:Key="NeoChatComposerButtonBorderBrush" Color="#24FFFFFF" />
+            <Color x:Key="NeoChatComposerFadeTopColor">#00161618</Color>
+            <Color x:Key="NeoChatComposerFadeBottomColor">#F2161618</Color>
+
             <!-- Cross-Platform Neutral Grays (PlatformTypes.swift: systemGray..systemGray5) -->
             <Color x:Key="NeoSystemGrayColor">#FF8E8E93</Color>
             <Color x:Key="NeoSystemGray2Color">#A68E8E93</Color>
@@ -297,6 +343,28 @@
             <SolidColorBrush x:Key="NeoPmPeerBubbleBrush" Color="#40BF5AF2" />
             <SolidColorBrush x:Key="NeoPmBorderBrush" Color="#80BF5AF2" />
 
+            <Color x:Key="NeoChatOutgoingStartColor">#FF148AFF</Color>
+            <Color x:Key="NeoChatOutgoingEndColor">#FF0570F5</Color>
+            <SolidColorBrush x:Key="NeoChatOutgoingBorderBrush" Color="#3DFFFFFF" />
+            <SolidColorBrush x:Key="NeoChatIncomingBubbleBrush" Color="#CC2C2C30" />
+            <SolidColorBrush x:Key="NeoChatIncomingBorderBrush" Color="#1FFFFFFF" />
+            <SolidColorBrush x:Key="NeoChatFriendBubbleBrush" Color="#2EFF375F" />
+            <SolidColorBrush x:Key="NeoChatFriendBorderBrush" Color="#5CFF375F" />
+            <SolidColorBrush x:Key="NeoChatPmBubbleBrush" Color="#2EBF5AF2" />
+            <SolidColorBrush x:Key="NeoChatPmBorderBrush" Color="#6BBF5AF2" />
+            <SolidColorBrush x:Key="NeoChatFailedBubbleBrush" Color="#2EFF453A" />
+            <SolidColorBrush x:Key="NeoChatFailedBorderBrush" Color="#7AFF453A" />
+            <SolidColorBrush x:Key="NeoChatSystemPillBrush" Color="#B32C2C30" />
+            <SolidColorBrush x:Key="NeoChatSystemPillBorderBrush" Color="#1FFFFFFF" />
+            <SolidColorBrush x:Key="NeoChatSenderPillBrush" Color="#B32C2C30" />
+            <SolidColorBrush x:Key="NeoChatSenderPillBorderBrush" Color="#1FFFFFFF" />
+            <SolidColorBrush x:Key="NeoChatComposerFieldBrush" Color="#CC2C2C30" />
+            <SolidColorBrush x:Key="NeoChatComposerFieldBorderBrush" Color="#24FFFFFF" />
+            <SolidColorBrush x:Key="NeoChatComposerButtonBrush" Color="#CC2C2C30" />
+            <SolidColorBrush x:Key="NeoChatComposerButtonBorderBrush" Color="#24FFFFFF" />
+            <Color x:Key="NeoChatComposerFadeTopColor">#00161618</Color>
+            <Color x:Key="NeoChatComposerFadeBottomColor">#F2161618</Color>
+
             <Color x:Key="NeoSystemGrayColor">#FF8E8E93</Color>
             <Color x:Key="NeoSystemGray2Color">#A68E8E93</Color>
             <Color x:Key="NeoSystemGray3Color">#808E8E93</Color>
@@ -373,6 +441,9 @@
     <CornerRadius x:Key="NeoRowCornerRadius">12</CornerRadius>
     <CornerRadius x:Key="NeoDropHighlightCornerRadius">12</CornerRadius>
     <CornerRadius x:Key="NeoFavCardCornerRadius">18</CornerRadius>
+    <CornerRadius x:Key="NeoChatBubbleCornerRadius">18</CornerRadius>
+    <CornerRadius x:Key="NeoChatImageCornerRadius">16</CornerRadius>
+    <CornerRadius x:Key="NeoChatPendingThumbCornerRadius">12</CornerRadius>
     <CornerRadius x:Key="NeoComposerCornerRadius">20</CornerRadius>
     <CornerRadius x:Key="NeoToastCornerRadius">24</CornerRadius>
     <CornerRadius x:Key="NeoWelcomeCardCornerRadius">27</CornerRadius>
