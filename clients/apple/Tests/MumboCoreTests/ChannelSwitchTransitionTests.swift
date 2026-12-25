@@ -245,7 +245,7 @@ final class ChannelSwitchTransitionTests: XCTestCase {
 
     func testFailureMessageRedactsJWTsAndSecrets() {
         let fakeJWT = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhbGljZSJ9.signaturePart12345678"
-        let raw = "Join failed: token=\(fakeJWT) password=hunter2 stream_key=live_secret_key\nsecond line"
+        let raw = "Join failed: https://voice.mumbo.example/rtc?sig=secret-sig-value#frag token=\(fakeJWT) password=hunter2 stream_key=live_secret_key\nsecond line"
         let transition = ChannelSwitchTransition.begin(
             generation: 2,
             sourceChannelID: "root",
@@ -258,6 +258,8 @@ final class ChannelSwitchTransitionTests: XCTestCase {
         XCTAssertFalse(sanitized.contains(fakeJWT))
         XCTAssertFalse(sanitized.contains("hunter2"))
         XCTAssertFalse(sanitized.contains("live_secret_key"))
+        XCTAssertFalse(sanitized.contains("secret-sig-value"))
+        XCTAssertFalse(sanitized.contains("#frag"))
         XCTAssertFalse(sanitized.contains("\n"))
         XCTAssertTrue(sanitized.contains(MumboLogRedactor.redactedValue))
         XCTAssertTrue(transition.accessibilityAnnouncement?.contains("Operations") == true)
@@ -288,6 +290,19 @@ final class ChannelSwitchTransitionTests: XCTestCase {
                 "ws://voice.mumbo.example"
             )
         )
+        // Must fail closed on userinfo, empty '@', backslashes, zero/invalid ports, and whitespace/control chars.
+        XCTAssertNil(ChannelSwitchTransition.normalizedServerOriginKey(for: "wss://userA@voice.mumbo.example"))
+        XCTAssertNil(ChannelSwitchTransition.normalizedServerOriginKey(for: "wss://userB:secret@voice.mumbo.example"))
+        XCTAssertNil(ChannelSwitchTransition.normalizedServerOriginKey(for: "wss://@voice.mumbo.example"))
+        XCTAssertFalse(
+            ChannelSwitchTransition.isSameServerOrigin(
+                "wss://userA@voice.mumbo.example",
+                "wss://userB:secret@voice.mumbo.example"
+            )
+        )
+        XCTAssertNil(ChannelSwitchTransition.normalizedServerOriginKey(for: "wss://voice.mumbo.example:0"))
+        XCTAssertNil(ChannelSwitchTransition.normalizedServerOriginKey(for: "wss://voice.mumbo.example\\evil"))
+        XCTAssertNil(ChannelSwitchTransition.normalizedServerOriginKey(for: "wss://voice.mumbo.example/\nrtc"))
         XCTAssertFalse(ChannelSwitchTransition.isSameServerOrigin("invalid", "wss://voice.mumbo.example"))
     }
 

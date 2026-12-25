@@ -58,8 +58,9 @@ public struct ChannelSwitchTransition: Equatable, Hashable, Sendable {
     public static let maxFailureMessageLength = 240
     public static let idle = ChannelSwitchTransition()
 
-    private static let jwtRegex = try? NSRegularExpression(
-        pattern: #"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"#
+    private static let urlQueryFragmentRegex = try? NSRegularExpression(
+        pattern: #"(https?|wss?)://([^\s/?#]+)(/[^\s?#]*)?[?#][^\s\"'<>]+"#,
+        options: [.caseInsensitive]
     )
 
     public let status: ChannelSwitchStatus
@@ -265,13 +266,13 @@ public struct ChannelSwitchTransition: Equatable, Hashable, Sendable {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "Unable to switch channels." }
         var redacted = MumboClientError.redactSecrets(trimmed)
-        if let regex = jwtRegex {
+        if let regex = urlQueryFragmentRegex {
             let range = NSRange(redacted.startIndex..<redacted.endIndex, in: redacted)
             redacted = regex.stringByReplacingMatches(
                 in: redacted,
                 options: [],
                 range: range,
-                withTemplate: MumboLogRedactor.redactedValue
+                withTemplate: "$1://$2$3"
             )
         }
         let collapsed = redacted
@@ -287,13 +288,33 @@ public struct ChannelSwitchTransition: Equatable, Hashable, Sendable {
 
     /// Returns a normalized `scheme://host:port` origin key for comparing LiveKit server URLs
     /// when determining whether a same-server warm channel switch is safe.
+    /// Fails closed on userinfo (including empty `@`), backslashes, whitespace/control characters,
+    /// non-HTTP(S)/WS(S) schemes, or invalid/zero ports.
     public static func normalizedServerOriginKey(for urlString: String) -> String? {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
+        guard !trimmed.isEmpty,
+              !trimmed.contains("\\"),
+              !trimmed.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }),
+              let schemeEnd = trimmed.range(of: "://") else {
+            return nil
+        }
+        // Reject any '@' (including empty userinfo like wss://@host) inside the authority component.
+        let afterScheme = trimmed[schemeEnd.upperBound...]
+        let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+        let authority = afterScheme[..<authorityEnd]
+        guard !authority.contains("@") else {
+            return nil
+        }
+        guard let components = URLComponents(string: trimmed),
+              components.user == nil,
+              components.password == nil,
+              let scheme = components.scheme?.lowercased(),
               scheme == "ws" || scheme == "wss" || scheme == "http" || scheme == "https",
-              let host = url.host?.lowercased(),
+              let host = components.host?.lowercased(),
               !host.isEmpty else {
+            return nil
+        }
+        if let explicitPort = components.port, !(1...65535).contains(explicitPort) {
             return nil
         }
         let defaultPort: Int
@@ -303,7 +324,7 @@ public struct ChannelSwitchTransition: Equatable, Hashable, Sendable {
         default:
             defaultPort = 80
         }
-        let port = url.port ?? defaultPort
+        let port = components.port ?? defaultPort
         return "\(scheme)://\(host):\(port)"
     }
 

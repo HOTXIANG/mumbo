@@ -765,18 +765,13 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 let rpcMethods = Array(pendingRPCHandlers.keys)
                 let switchMethod = Self.channelSwitchRPCMethod
                 Task.detached(priority: .utility) {
-                    for topic in textTopics {
-                        await previousRoom.unregisterTextStreamHandler(for: topic)
-                    }
-                    for topic in byteTopics {
-                        await previousRoom.unregisterByteStreamHandler(for: topic)
-                    }
-                    await previousRoom.unregisterRpcMethod(MumboRealtimeTopics.rpcE2EEPublicKey)
-                    await previousRoom.unregisterRpcMethod(MumboRealtimeTopics.rpcE2EEKeyExchange)
-                    for method in rpcMethods {
-                        await previousRoom.unregisterRpcMethod(method)
-                    }
-                    await previousRoom.unregisterRpcMethod(switchMethod)
+                    await Self.unregisterRoomHandlersOnly(
+                        on: previousRoom,
+                        textTopics: textTopics,
+                        byteTopics: byteTopics,
+                        rpcMethods: rpcMethods,
+                        switchMethod: switchMethod
+                    )
                     await previousRoom.disconnect()
                 }
             } else {
@@ -873,19 +868,22 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     policyCeilingBps: activePolicyCeilingBps
                 )
             )
-            lastPublishedAudioConfig = effectiveConfig
 
+            // Generation isolation: if superseded during setMicrophone, tear down ONLY `newRoom`
+            // without touching `self`, the active room's data tracks, rack processors, or audio lease.
             guard expectedGeneration == connectionGeneration, self.room === newRoom else {
-                await cleanupStructuredHandlers(on: newRoom)
-                LiveKitAudioRackBridge.shared.detachProcessors()
-                stopHealthWatchdog()
-                stopObservingRouteChanges()
-                audioSessionCoordinator.release(.activeCall)
                 newRoom.remove(delegate: proxy)
-                await newRoom.unregisterRpcMethod(Self.channelSwitchRPCMethod)
+                await Self.unregisterRoomHandlersOnly(
+                    on: newRoom,
+                    textTopics: MumboRealtimeTopics.defaultTextTopics,
+                    byteTopics: MumboRealtimeTopics.defaultByteTopics,
+                    rpcMethods: Array(pendingRPCHandlers.keys),
+                    switchMethod: Self.channelSwitchRPCMethod
+                )
                 await newRoom.disconnect()
                 return
             }
+            lastPublishedAudioConfig = effectiveConfig
 
             endReconnectBackgroundTask()
             mediaPlaneState = .connected
@@ -915,12 +913,27 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             startQoSSamplingLoop()
             rebuildParticipants()
         } catch {
-            await cleanupStructuredHandlers(on: newRoom)
-            newRoom.remove(delegate: proxy)
-            await newRoom.unregisterRpcMethod(Self.channelSwitchRPCMethod)
-            await newRoom.disconnect()
+            // Generation isolation: never let a stale connection failure mutate `self` or wipe a newer room's state.
+            let isCurrentRoom = (expectedGeneration == connectionGeneration && self.room === newRoom)
+            if isCurrentRoom {
+                await cleanupStructuredHandlers(on: newRoom)
+                newRoom.remove(delegate: proxy)
+                await newRoom.unregisterRpcMethod(Self.channelSwitchRPCMethod)
+                await newRoom.disconnect()
+            } else {
+                newRoom.remove(delegate: proxy)
+                await Self.unregisterRoomHandlersOnly(
+                    on: newRoom,
+                    textTopics: MumboRealtimeTopics.defaultTextTopics,
+                    byteTopics: MumboRealtimeTopics.defaultByteTopics,
+                    rpcMethods: Array(pendingRPCHandlers.keys),
+                    switchMethod: Self.channelSwitchRPCMethod
+                )
+                await newRoom.disconnect()
+                throw error
+            }
 
-            // Generation isolation: never let a stale connection failure overwrite a newer room.
+            // Re-check generation after disconnect suspension in case a superseding switch started.
             guard expectedGeneration == connectionGeneration, self.room === newRoom else {
                 throw error
             }
@@ -4832,6 +4845,27 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 return try await handler(req)
             }
         }
+    }
+
+    private nonisolated static func unregisterRoomHandlersOnly(
+        on targetRoom: Room,
+        textTopics: [String],
+        byteTopics: [String],
+        rpcMethods: [String],
+        switchMethod: String
+    ) async {
+        for topic in textTopics {
+            await targetRoom.unregisterTextStreamHandler(for: topic)
+        }
+        for topic in byteTopics {
+            await targetRoom.unregisterByteStreamHandler(for: topic)
+        }
+        await targetRoom.unregisterRpcMethod(MumboRealtimeTopics.rpcE2EEPublicKey)
+        await targetRoom.unregisterRpcMethod(MumboRealtimeTopics.rpcE2EEKeyExchange)
+        for method in rpcMethods {
+            await targetRoom.unregisterRpcMethod(method)
+        }
+        await targetRoom.unregisterRpcMethod(switchMethod)
     }
 
     private func cleanupStructuredHandlers(on targetRoom: Room) async {
