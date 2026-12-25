@@ -344,8 +344,8 @@ export class DualRoomServerLoopbackEngine {
 
     try {
       subRoom.on("trackSubscribed", onTrackSubscribed);
-      await pubRoom.connect(session.url, session.publisher_token);
-      await subRoom.connect(session.url, session.subscriber_token);
+      await pubRoom.connect(session.url, session.publisher_token, { autoSubscribe: false });
+      await subRoom.connect(session.url, session.subscriber_token, { autoSubscribe: true });
       if (pubRoom.localParticipant?.setMicrophoneEnabled) {
         await pubRoom.localParticipant.setMicrophoneEnabled(true);
       }

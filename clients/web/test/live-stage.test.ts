@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
+  DualRoomServerLoopbackEngine,
   LiveKitWebVoiceTransport,
   MumboAPIClient,
   MumboEventStreamClient,
@@ -835,4 +836,165 @@ test("Controller wipes ephemeralWhipSession on same-server reconnect and unexpec
   assert.equal(ctrl.getState().ephemeralWhipSession, null);
 
   ctrl.dispose();
+});
+
+test("Regression: loopback subRoom auto-subscribes, direct server switch wipes WHIP/live state, and detach clears WHIP maps", async () => {
+  // 1. Verify DualRoomServerLoopbackEngine explicitly passes autoSubscribe: true to subRoom.
+  const createdRooms: FakeLiveRoom[] = [];
+  const loopback = new DualRoomServerLoopbackEngine({
+    createRoom: () => {
+      const r = new FakeLiveRoom();
+      createdRooms.push(r);
+      return r;
+    },
+  });
+  await loopback.start(
+    {
+      session_id: "lb-1",
+      url: "wss://lk.demo.local",
+      room_name: "lb-room",
+      publisher_token: "pub-tok",
+      subscriber_token: "sub-tok",
+      publisher_identity: "alice-pub",
+      subscriber_identity: "alice-sub",
+      audio_profile: "voice",
+      token_ttl_seconds: 300,
+      expires_at: "2026-12-25T12:00:00Z",
+    },
+    0.8,
+    false,
+  );
+  assert.equal(createdRooms.length, 2);
+  assert.equal(createdRooms[0].lastConnectOptions?.autoSubscribe, false);
+  assert.equal(createdRooms[1].lastConnectOptions?.autoSubscribe, true);
+  await loopback.stop();
+
+  // 2. Verify livekit-browser.ts defaults connectOptions.autoSubscribe to true.
+  const browserAdapterSrc = readFileSync(
+    new URL("../src/app/livekit-browser.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(browserAdapterSrc, /autoSubscribe:\s*connectOptions\?\.autoSubscribe\s*\?\?\s*true/);
+
+  // 3. Verify direct connectToServer(newUrl) switch wipes ephemeralWhipSession & live state.
+  const { factory, transport } = makeRoomEnv();
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith("/healthz")) return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+    if (url.endsWith("/api/v1/server")) {
+      const isSecond = url.includes("second.demo.local");
+      return new Response(
+        JSON.stringify({
+          name: isSecond ? "Second Server" : "First Server",
+          version: "1",
+          protocol_version: "1",
+          livekit_url: "wss://lk.demo.local",
+          root_channel_id: "studio-a",
+          channel_count: 1,
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/api/v1/channels")) {
+      return new Response(
+        JSON.stringify({ channels: [makeChannel({ id: "studio-a", name: "Studio A" })] }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/api/v1/presence")) {
+      return new Response(JSON.stringify({ participants: [] }), { status: 200 });
+    }
+    if (url.includes("/token")) {
+      return new Response(
+        JSON.stringify({
+          url: "wss://lk.demo.local",
+          token: "jwt-1",
+          channel_id: "studio-a",
+          room_name: "mumbo-studio-a",
+          identity: "alice",
+          display_name: "Alice",
+          expires_at: "2026-12-25T12:00:00Z",
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/live")) {
+      const isSecond = url.includes("second.demo.local");
+      return new Response(
+        JSON.stringify({
+          channel_id: "studio-a",
+          room_name: "mumbo-studio-a",
+          e2ee_enabled: false,
+          whip_available: true,
+          max_concurrent_streams: 2,
+          active_count: isSecond ? 0 : 1,
+          streams: isSecond ? [] : [makeStream({ stream_id: "s-first" })],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/live/whip")) {
+      return new Response(
+        JSON.stringify({
+          ingress_id: "IN_srv1",
+          channel_id: "studio-a",
+          room_name: "mumbo-studio-a",
+          participant_identity: "whip-alice",
+          owner_identity: "alice",
+          title: "OBS",
+          preset: "bypass",
+          enable_transcoding: false,
+          whip_url: "https://whip.first.local/w",
+          stream_key: "first-server-secret",
+          has_stream_key: true,
+          status: "pending",
+          created_at: "2026-12-25T10:00:00Z",
+          idle_expires_at: "2026-12-25T10:15:00Z",
+        }),
+        { status: 201 },
+      );
+    }
+    return new Response("{}", { status: 200 });
+  };
+
+  const ctrl = new MumboWebClientController({ transport, roomFactory: factory, fetchImpl });
+  try {
+    await ctrl.connectToServer("https://first.demo.local");
+    await ctrl.joinChannel("studio-a");
+    await ctrl.refreshChannelLive("studio-a");
+    await ctrl.watchStream("s-first");
+    ctrl.openGoLiveModal("whip");
+    await ctrl.createWhipIngress("OBS", "bypass");
+    const prevRef = ctrl.getState().ephemeralWhipSession!;
+    assert.equal(prevRef.streamKey, "first-server-secret");
+    assert.deepEqual(ctrl.getState().subscribedStreamIds, ["s-first"]);
+
+    // Direct server switch without calling disconnectServer().
+    await ctrl.connectToServer("https://second.demo.local");
+    assert.equal(ctrl.getState().ephemeralWhipSession, null);
+    assert.equal(prevRef.streamKey, "");
+    assert.equal(prevRef.whipUrl, "");
+    assert.deepEqual(ctrl.getState().subscribedStreamIds, []);
+    assert.equal(ctrl.getState().watchedStreamId, null);
+    assert.equal(ctrl.getState().goLiveModalOpen, false);
+    assert.deepEqual(ctrl.getState().liveStreamsByChannel["studio-a"] ?? [], []);
+  } finally {
+    ctrl.dispose();
+  }
+
+  // 4. Verify detachActiveRoom clears whipParticipantIdentities and streamAudioMixByKey.
+  const env = makeRoomEnv();
+  await env.transport.connect({
+    url: "wss://lk.demo.local",
+    token: "tok",
+    channel_id: "studio-a",
+    room_name: "mumbo-studio-a",
+    identity: "alice",
+    display_name: "Alice",
+  });
+  env.transport.setWhipParticipantIdentities(["whip-1"]);
+  env.transport.setStreamAudioMix("whip-1", { volume: 0.35, muted: true });
+  assert.deepEqual(env.transport.getStreamAudioMix("whip-1"), { volume: 0.35, muted: true });
+  await env.transport.disconnect();
+  assert.deepEqual(env.transport.getStreamAudioMix("whip-1"), { volume: 1, muted: false });
 });

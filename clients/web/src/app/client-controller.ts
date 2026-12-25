@@ -597,6 +597,9 @@ export class MumboWebClientController {
 
     const gen = ++this.serverConnectGen;
     this.stopEventStream();
+    this.wipeEphemeralWhipSession();
+    await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true, clearStreams: true });
+    if (gen !== this.serverConnectGen || this.disposed) return false;
     this.api = new MumboAPIClient(serverUrl, this.fetchImpl);
     this.patch({
       serverUrl,
@@ -1669,6 +1672,7 @@ export class MumboWebClientController {
     stopScreenShare: boolean;
     clearStreams?: boolean;
   }): Promise<void> {
+    this.liveRefreshGen += 1;
     this.wipeEphemeralWhipSession();
     const prevSubscribed = [...this.state.subscribedStreamIds];
     for (const streamId of prevSubscribed) {
@@ -1754,13 +1758,16 @@ export class MumboWebClientController {
     const targetId = channelId ?? this.state.selectedChannelId ?? this.state.joinedChannelId;
     if (!this.api || !targetId) return;
     const gen = ++this.liveRefreshGen;
+    const serverGen = this.serverConnectGen;
     try {
       const token =
         this.state.joinedChannelId === targetId && this.activeJoinToken
           ? this.activeJoinToken
           : undefined;
       const res = await this.api.listChannelLiveStreams(targetId, token);
-      if (this.disposed || gen !== this.liveRefreshGen) return;
+      if (this.disposed || gen !== this.liveRefreshGen || serverGen !== this.serverConnectGen) {
+        return;
+      }
       const config: LiveChannelConfig = {
         e2eeEnabled: res.e2ee_enabled,
         whipAvailable: res.whip_available,
@@ -2002,6 +2009,7 @@ export class MumboWebClientController {
       });
       // Guard against modal closing or channel changing while in flight.
       if (this.disposed || this.state.joinedChannelId !== channelId || !this.state.goLiveModalOpen) {
+        void this.api?.deleteWhipIngress(res.channel_id, token, res.ingress_id).catch(() => undefined);
         return { ok: false, error: "WHIP session discarded because the modal closed or channel changed." };
       }
       const session: EphemeralWhipSession = {

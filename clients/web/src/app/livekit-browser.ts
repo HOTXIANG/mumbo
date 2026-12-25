@@ -174,9 +174,10 @@ export function createBrowserLiveKitRoomFactory(): LiveKitRoomFactory {
           token: string,
           connectOptions?: LiveKitRoomConnectOptions,
         ): Promise<void> {
-          // Enforce on-demand media subscription by default (autoSubscribe: false).
+          // Default to SDK autoSubscribe: true for non-LiveStage rooms (e.g. server loopback
+          // subRoom); LiveKitWebVoiceTransport explicitly passes { autoSubscribe: false }.
           await room.connect(url, token, {
-            autoSubscribe: connectOptions?.autoSubscribe ?? false,
+            autoSubscribe: connectOptions?.autoSubscribe ?? true,
           });
           try {
             await room.startAudio();

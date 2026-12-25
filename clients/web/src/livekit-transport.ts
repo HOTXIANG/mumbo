@@ -2494,6 +2494,8 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       this.detachStreamAudioNode(rec);
     }
     this.remoteStreamAudioRecords.clear();
+    this.whipParticipantIdentities.clear();
+    this.streamAudioMixByKey.clear();
     this.isScreenSharing = false;
     this.mixer.detachAll();
     this.emitVideoTracks();
