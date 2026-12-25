@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Globalization;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
@@ -33,8 +34,34 @@ public sealed partial class GoLiveDialog : ContentDialog
         InitializeComponent();
 
         _session.IsGoLiveDialogOpen = true;
+        _session.PropertyChanged += OnSessionPropertyChanged;
         IncludeCursorCheckBox.IsChecked = _session.ScreenShareIncludeCursor;
         RefreshUi();
+    }
+
+    private void OnSessionPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        if (e.PropertyName is nameof(MumboSessionStore.EphemeralWhipSession)
+            or nameof(MumboSessionStore.IsWhipBusy)
+            or nameof(MumboSessionStore.WhipError)
+            or nameof(MumboSessionStore.IsScreenShareEnabled)
+            or nameof(MumboSessionStore.LocalScreenShareError)
+            or nameof(MumboSessionStore.LiveStreamsByChannel)
+            or nameof(MumboSessionStore.LiveConfigByChannel))
+        {
+            DispatcherQueue?.TryEnqueue(() =>
+            {
+                if (!_isClosed)
+                {
+                    RefreshUi();
+                }
+            });
+        }
     }
 
     private void RefreshUi()
@@ -281,6 +308,7 @@ public sealed partial class GoLiveDialog : ContentDialog
     private void GoLiveDialog_Closed(ContentDialog sender, ContentDialogClosedEventArgs args)
     {
         _isClosed = true;
+        _session.PropertyChanged -= OnSessionPropertyChanged;
         _isStreamKeyRevealed = false;
         WhipPasswordBox.Password = string.Empty;
         WhipUrlTextBox.Text = string.Empty;

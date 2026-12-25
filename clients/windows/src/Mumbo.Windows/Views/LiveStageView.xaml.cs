@@ -32,8 +32,14 @@ public sealed partial class LiveStageView : UserControl
     private static readonly SolidColorBrush BrushLiveRed = BrushFromArgb(0xFF, 0xEB, 0x38, 0x45);
     private static readonly SolidColorBrush BrushScreenTint = BrushFromArgb(0x40, 0x32, 0xAD, 0xE6);
     private static readonly SolidColorBrush BrushWhipTint = BrushFromArgb(0x40, 0xBF, 0x5A, 0xF2);
+    private static readonly SolidColorBrush BrushLightScreenTint = BrushFromArgb(0x33, 0x32, 0xAD, 0xE6);
+    private static readonly SolidColorBrush BrushLightWhipTint = BrushFromArgb(0x33, 0xAF, 0x52, 0xDE);
     private static readonly SolidColorBrush BrushCardFill = BrushFromArgb(0x20, 0xFF, 0xFF, 0xFF);
     private static readonly SolidColorBrush BrushCardBorder = BrushFromArgb(0x26, 0xFF, 0xFF, 0xFF);
+    private static readonly SolidColorBrush BrushLightCardFill = BrushFromArgb(0xE6, 0xFF, 0xFF, 0xFF);
+    private static readonly SolidColorBrush BrushLightCardBorder = BrushFromArgb(0x1A, 0x00, 0x00, 0x00);
+    private static readonly SolidColorBrush BrushLightPrimaryText = BrushFromArgb(0xFF, 0x1C, 0x1C, 0x1E);
+    private static readonly SolidColorBrush BrushLightSecondaryText = BrushFromArgb(0x99, 0x3C, 0x3C, 0x43);
     private static readonly SolidColorBrush BrushThumbActiveBorder = BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushMutedRed = BrushFromArgb(0xFF, 0xFF, 0x45, 0x3A);
     private static readonly SolidColorBrush BrushWhite = new(Colors.White);
@@ -59,7 +65,18 @@ public sealed partial class LiveStageView : UserControl
     public LiveStageView()
     {
         InitializeComponent();
+        ActualThemeChanged += LiveStageView_ActualThemeChanged;
         Unloaded += LiveStageView_Unloaded;
+    }
+
+    private void LiveStageView_ActualThemeChanged(FrameworkElement sender, object args)
+    {
+        _lastCardsSignature = string.Empty;
+        _lastThumbsSignature = string.Empty;
+        if (_session is not null)
+        {
+            RefreshFromSession(_currentChannelId);
+        }
     }
 
     /// <summary>Raised when the user toggles fullscreen mode on the LiveStage.</summary>
@@ -302,7 +319,7 @@ public sealed partial class LiveStageView : UserControl
             CultureInfo.InvariantCulture,
             $"{streams.Count} live in #{channelName}");
 
-        string sig = string.Join('|', streams.Select(s => $"{s.StreamId}:{s.TrackSid}:{s.Title}:{s.Source}:{s.Preset}:{s.Status}"));
+        string sig = $"{ActualTheme}|" + string.Join('|', streams.Select(s => $"{s.StreamId}:{s.TrackSid}:{s.Title}:{s.Source}:{s.Preset}:{s.Status}"));
         if (string.Equals(sig, _lastCardsSignature, StringComparison.Ordinal))
         {
             return;
@@ -318,12 +335,13 @@ public sealed partial class LiveStageView : UserControl
 
     private Border BuildOnDemandCard(LiveStream stream)
     {
+        bool isLight = ActualTheme == ElementTheme.Light;
         var card = new Border
         {
             CornerRadius = new CornerRadius(12),
             Padding = new Thickness(10, 8, 10, 8),
-            Background = BrushCardFill,
-            BorderBrush = BrushCardBorder,
+            Background = isLight ? BrushLightCardFill : BrushCardFill,
+            BorderBrush = isLight ? BrushLightCardBorder : BrushCardBorder,
             BorderThickness = new Thickness(1),
         };
 
@@ -337,12 +355,14 @@ public sealed partial class LiveStageView : UserControl
             Width = 38,
             Height = 32,
             CornerRadius = new CornerRadius(8),
-            Background = stream.IsWhip ? BrushWhipTint : BrushScreenTint,
+            Background = stream.IsWhip
+                ? (isLight ? BrushLightWhipTint : BrushWhipTint)
+                : (isLight ? BrushLightScreenTint : BrushScreenTint),
             Child = new FontIcon
             {
                 Glyph = stream.IsWhip ? "\uE93E" : "\uE7F4",
                 FontSize = 15,
-                Foreground = BrushWhite,
+                Foreground = isLight ? BrushLightPrimaryText : BrushWhite,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
             },
@@ -361,7 +381,7 @@ public sealed partial class LiveStageView : UserControl
             Text = stream.DisplayTitle,
             FontSize = 12.5,
             FontWeight = FontWeights.SemiBold,
-            Foreground = BrushWhite,
+            Foreground = isLight ? BrushLightPrimaryText : BrushWhite,
             TextTrimming = TextTrimming.CharacterEllipsis,
         });
         string presetLabel = !string.IsNullOrWhiteSpace(stream.Preset) ? stream.Preset : "auto";
@@ -369,7 +389,7 @@ public sealed partial class LiveStageView : UserControl
         {
             Text = $"{(stream.IsWhip ? "WHIP" : "Screen")} · {presetLabel}",
             FontSize = 11,
-            Foreground = BrushSecondaryWhite,
+            Foreground = isLight ? BrushLightSecondaryText : BrushSecondaryWhite,
             TextTrimming = TextTrimming.CharacterEllipsis,
         });
         Grid.SetColumn(textStack, 1);

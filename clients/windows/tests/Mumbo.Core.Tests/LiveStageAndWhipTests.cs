@@ -588,6 +588,56 @@ public sealed class LiveStageAndWhipTests
         Assert.Empty(session.SubscribedStreamIds);
     }
 
+    [Fact]
+    public async Task SessionStore_SseLiveStreamEnded_UnsubscribesEvenWithAsyncSynchronizationContext()
+    {
+        var queuedCtx = new DeferredSynchronizationContext();
+        var transport = new MockVoiceTransport();
+        var handler = CreateStandardHandler(
+            channels:
+            [
+                new Channel("root", null, "Root", "", 0, 0, "mumbo-root", "2026-01-01T00:00:00Z"),
+                new Channel("ch-a", "root", "Studio A", "", 1, 0, "mumbo-a", "2026-01-01T00:00:00Z", AllowScreenShare: true),
+            ]);
+
+        using var session = CreateSession(handler, transport);
+        await session.ConnectAsync(DefaultBookmark());
+        await session.JoinChannelAsync("ch-a");
+
+        LiveStream liveStream = MakeStream("st-async-1", "ch-a", "TR_ASYNC_1", "screen_share");
+        await session.HandleServerEventAsync(
+            new ServerEvent(Id: 1, Type: "live_stream_started", ChannelId: "ch-a", LiveStream: liveStream),
+            queuedCtx,
+            CancellationToken.None);
+        // Flush only the start event onto UI context so the stream is in _liveStreamsByChannel.
+        while (queuedCtx.Posted.TryDequeue(out Action? work))
+        {
+            work();
+        }
+
+        Assert.True(await session.WatchStreamAsync("TR_ASYNC_1"));
+        Assert.Single(session.SubscribedStreamIds);
+
+        // Process live_stream_ended WITHOUT flushing queuedCtx.
+        // Prior bug posted RemoveLiveStream asynchronously so removedKey stayed null.
+        await session.HandleServerEventAsync(
+            new ServerEvent(Id: 2, Type: "live_stream_ended", ChannelId: "ch-a", LiveStream: liveStream with { Status = "ending" }),
+            queuedCtx,
+            CancellationToken.None);
+
+        Assert.Empty(session.SubscribedStreamIds);
+        Assert.Equal(0, session.GetLiveStreamCountForChannel("ch-a"));
+        Assert.Equal(0, transport.GetLiveTracksSnapshot()!.SubscribedVideoCount);
+    }
+
+    private sealed class DeferredSynchronizationContext : SynchronizationContext
+    {
+        public readonly System.Collections.Concurrent.ConcurrentQueue<Action> Posted = new();
+
+        public override void Post(SendOrPostCallback d, object? state) =>
+            Posted.Enqueue(() => d(state));
+    }
+
     private static MumboSessionStore CreateSession(HttpMessageHandler handler, IVoiceTransport transport) =>
         new(
             transport: transport,

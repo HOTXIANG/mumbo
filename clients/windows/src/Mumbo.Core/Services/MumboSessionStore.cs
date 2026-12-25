@@ -2194,15 +2194,15 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         OnPropertyChanged(nameof(LiveStreamsByChannel));
     }
 
-    private string? RemoveLiveStream(LiveStream stream)
+    private string? RemoveLiveStream(LiveStream stream, out bool listChanged)
     {
+        listChanged = false;
         if (string.IsNullOrWhiteSpace(stream.ChannelId) || string.IsNullOrWhiteSpace(stream.StreamId))
         {
             return null;
         }
 
         string? removedTrackKey = null;
-        bool listChanged = false;
         lock (_stateSync)
         {
             if (_liveStreamsByChannel.TryGetValue(stream.ChannelId, out IReadOnlyList<LiveStream>? existing))
@@ -2228,11 +2228,6 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     listChanged = true;
                 }
             }
-        }
-
-        if (listChanged)
-        {
-            OnPropertyChanged(nameof(LiveStreamsByChannel));
         }
 
         return removedTrackKey ?? (!string.IsNullOrWhiteSpace(stream.TrackSid) ? stream.TrackSid : stream.StreamId);
@@ -3889,7 +3884,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private async Task HandleServerEventAsync(
+    internal async Task HandleServerEventAsync(
         ServerEvent ev,
         SynchronizationContext? uiContext,
         CancellationToken cancellationToken)
@@ -3952,8 +3947,14 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             case "live_stream_ended":
                 if (ev.LiveStream is { } endedStream)
                 {
-                    string? removedKey = null;
-                    DispatchStateUpdate(uiContext, () => removedKey = RemoveLiveStream(endedStream));
+                    // Remove synchronously under _stateSync so removedKey is always resolved even
+                    // when uiContext.Post executes asynchronously on the WinUI DispatcherQueue.
+                    string? removedKey = RemoveLiveStream(endedStream, out bool listChanged);
+                    if (listChanged)
+                    {
+                        DispatchStateUpdate(uiContext, () => OnPropertyChanged(nameof(LiveStreamsByChannel)));
+                    }
+
                     if (!string.IsNullOrEmpty(removedKey))
                     {
                         bool wasWatched;
