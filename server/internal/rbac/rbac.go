@@ -201,6 +201,7 @@ func DefaultSystemRoles(now time.Time) []Role {
 				acl.PermScreenShare,
 				acl.PermScreenShareAudio,
 				acl.PermCamera,
+				acl.PermMove,
 			},
 			Deny:      []acl.Permission{},
 			Version:   1,

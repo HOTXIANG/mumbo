@@ -80,6 +80,7 @@ type Server struct {
 	authLimiter             *clientRateLimiter
 	tokenLimiter            *clientRateLimiter
 	channelCreateLimiter    *clientRateLimiter
+	channelMoveLimiter      *clientRateLimiter
 	messageLimiter          *clientRateLimiter
 	treeBroadcastLimiter    *clientRateLimiter
 	attachmentUploadLimiter *clientRateLimiter
@@ -382,6 +383,9 @@ func NewHandlerWithOptions(
 	if s.loopbackIdentityLimiter == nil {
 		s.loopbackIdentityLimiter = newClientRateLimiter(defaultLoopbackRateLimitPerMin, defaultRateLimitWindow, nil)
 	}
+	if s.channelMoveLimiter == nil {
+		s.channelMoveLimiter = newClientRateLimiter(defaultChannelMoveRateLimitPerMin, defaultRateLimitWindow, nil)
+	}
 	if s.adminMutationLimiter == nil {
 		limit := cfg.AdminMutationRateLimitPerMin
 		if limit == 0 {
@@ -419,6 +423,7 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("DELETE /api/v1/channels/{id}", s.handleDeleteChannel)
 	mux.HandleFunc("POST /api/v1/channels/{id}/token", s.rateLimitMiddleware("token_mint", s.tokenLimiter, s.handleCreateToken))
 	mux.HandleFunc("POST /api/v1/channels/{id}/token/refresh", s.rateLimitMiddleware("token_refresh", s.tokenLimiter, s.handleRefreshToken))
+	mux.HandleFunc("POST /api/v1/channels/{id}/participants/{identity}/move", s.rateLimitMiddleware("channel_move", s.channelMoveLimiter, s.handleMoveChannelParticipant))
 	mux.HandleFunc("POST /api/v1/channels/{id}/live/whip", s.handleCreateChannelWHIP)
 	mux.HandleFunc("GET /api/v1/channels/{id}/live", s.handleGetChannelLive)
 	mux.HandleFunc("DELETE /api/v1/channels/{id}/live/whip/{ingressID}", s.handleDeleteChannelWHIP)

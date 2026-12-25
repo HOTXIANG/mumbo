@@ -41,6 +41,7 @@ const (
 	PermScreenShareAudio Permission = "screen_share_audio"
 	PermCamera           Permission = "camera"
 	PermWriteACL         Permission = "write_acl"
+	PermMove             Permission = "move"
 )
 
 var allPermissions = []Permission{
@@ -52,6 +53,7 @@ var allPermissions = []Permission{
 	PermScreenShareAudio,
 	PermCamera,
 	PermWriteACL,
+	PermMove,
 }
 
 var validPermissionSet = map[Permission]struct{}{
@@ -63,6 +65,7 @@ var validPermissionSet = map[Permission]struct{}{
 	PermScreenShareAudio: {},
 	PermCamera:           {},
 	PermWriteACL:         {},
+	PermMove:             {},
 }
 
 // AllPermissions returns a copy of all supported permission identifiers in canonical order.
@@ -151,6 +154,7 @@ type EffectivePermissions struct {
 	ScreenShareAudio bool `json:"screen_share_audio"`
 	Camera           bool `json:"camera"`
 	WriteACL         bool `json:"write_acl"`
+	Move             bool `json:"move"`
 }
 
 // Get returns the boolean value of permission p.
@@ -172,6 +176,8 @@ func (e EffectivePermissions) Get(p Permission) bool {
 		return e.Camera
 	case PermWriteACL:
 		return e.WriteACL
+	case PermMove:
+		return e.Move
 	default:
 		return false
 	}
@@ -196,6 +202,8 @@ func (e *EffectivePermissions) Set(p Permission, allowed bool) {
 		e.Camera = allowed
 	case PermWriteACL:
 		e.WriteACL = allowed
+	case PermMove:
+		e.Move = allowed
 	}
 }
 
@@ -262,6 +270,7 @@ func DefaultEffectivePermissions(ch channel.Channel) EffectivePermissions {
 		ScreenShareAudio: ch.AllowScreenShare,
 		Camera:           ch.AllowVideo,
 		WriteACL:         false,
+		Move:             false,
 	}
 }
 

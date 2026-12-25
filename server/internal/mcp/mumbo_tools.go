@@ -904,6 +904,7 @@ func registerMumboResources(
 				{"method": "DELETE", "path": "/api/v1/channels/{id}", "summary": "Delete leaf channel"},
 				{"method": "POST", "path": "/api/v1/channels/{id}/token", "summary": "Issue LiveKit join token"},
 				{"method": "POST", "path": "/api/v1/channels/{id}/token/refresh", "summary": "Refresh LiveKit join token"},
+				{"method": "POST", "path": "/api/v1/channels/{id}/participants/{identity}/move", "summary": "Move participant to another channel using ACL authorization"},
 				{"method": "POST", "path": "/api/v1/channels/{id}/live/whip", "summary": "Create channel-scoped WHIP live stream ingress"},
 				{"method": "GET", "path": "/api/v1/channels/{id}/live", "summary": "List sanitized live streams for a channel"},
 				{"method": "DELETE", "path": "/api/v1/channels/{id}/live/whip/{ingressID}", "summary": "Delete channel-scoped WHIP live stream ingress"},

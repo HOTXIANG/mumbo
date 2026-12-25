@@ -592,6 +592,131 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/channels/{id}/participants/{identity}/move:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Source channel identifier
+        schema:
+          type: string
+          minLength: 1
+      - name: identity
+        in: path
+        required: true
+        description: Target participant identity to move
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+    post:
+      tags: [channels]
+      operationId: moveChannelParticipant
+      summary: Move a live participant to another channel using ACL authorization
+      description: |
+        Authenticates the caller strictly via `Authorization: Bearer <active LiveKit join JWT>`
+        (loopback room tokens are rejected; headers, query parameters, and body fields are never
+        trusted for caller identity). Requires the caller to hold the `move` ACL permission on
+        **both** the source and target channels, and validates target channel existence,
+        target participant active status and `enter` ACL, optional target channel password, and
+        `max_users` capacity before invoking LiveKit `RoomService.MoveParticipant`. On OSS
+        `livekit-server` v1.14.1 (`ErrUnsupportedRPC`), automatically falls back to
+        `RoomService.PerformRpc` (`mumbo.channel.switch`) with a short-lived (≤ 60s)
+        non-privileged target-room JWT carrying the target participant's effective target-channel
+        ACL grants and moderation state. Raw switch JWTs and target passwords are never logged,
+        echoed, or audited.
+      security:
+        - bearerJoinToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MoveChannelParticipantRequest"
+      responses:
+        "200":
+          description: Participant moved (`move_mode=sfu_move`) or switch RPC accepted by client (`move_mode=rpc_switch`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminModerationResponse"
+        "400":
+          description: Invalid channel ID, identity, request body, reason, or identical source/target room
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer join JWT (`error.code=unauthorized`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: |
+            Forbidden due to loopback room token (`forbidden`), access policy denial, deactivated caller
+            or target (`user_deactivated`), missing `move` ACL on source or target channel
+            (`move_permission_denied`), missing target `enter` ACL (`permission_denied`), or target
+            password failure (`channel_password_required` / `invalid_channel_password`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Source/target channel (`channel_not_found`) or target participant (`participant_not_found`) not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Target channel has reached `max_users` (`channel_full`), or client rejected/malformed/mismatched `mumbo.channel.switch` ack (`rpc_switch_rejected`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Per-IP channel move rate limit exceeded (`error.code=rate_limited`)
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal control-plane or short-lived token minting error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "501":
+          description: MoveParticipant RPC is not implemented and `rpc_switch` fallback is unavailable (`error.code=livekit_rpc_unsupported`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: LiveKit SFU error (`error.code=livekit_error`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Token verifier (`auth_unavailable`) or LiveKit room manager (`livekit_unavailable`) unavailable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "504":
+          description: Timed out waiting for participant response to `mumbo.channel.switch` RPC (`error.code=rpc_timeout`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/channels/{id}/live/whip:
     post:
       tags: [live]
@@ -5929,6 +6054,7 @@ components:
         - screen_share_audio
         - camera
         - write_acl
+        - move
 
     ACLTargetType:
       type: string
@@ -6004,6 +6130,9 @@ components:
           type: boolean
         write_acl:
           type: boolean
+        move:
+          type: boolean
+          default: false
 
     ChannelACLResponse:
       type: object
@@ -7591,6 +7720,21 @@ components:
         reason:
           type: string
           maxLength: 256
+
+    MoveChannelParticipantRequest:
+      type: object
+      additionalProperties: false
+      required: [target_channel_id]
+      properties:
+        target_channel_id:
+          type: string
+          minLength: 1
+        reason:
+          type: string
+          maxLength: 256
+        password:
+          type: string
+          writeOnly: true
 
     AdminModerationResponse:
       type: object
