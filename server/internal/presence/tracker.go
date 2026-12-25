@@ -68,9 +68,56 @@ type WebhookParticipant struct {
 
 // WebhookTrack carries track metadata extracted from a LiveKit webhook payload.
 type WebhookTrack struct {
+	SID    string
 	Type   string
 	Source string
 	Muted  bool
+}
+
+// LiveStream represents an active or pending live stream tracked in a room.
+// JSON tags match GET /api/v1/channels/{id}/live streams[] byte-for-byte.
+// Stream keys and WHIP URLs are intentionally never stored or serialized.
+type LiveStream struct {
+	StreamID            string     `json:"stream_id"`
+	ChannelID           string     `json:"channel_id"`
+	RoomName            string     `json:"room_name"`
+	Source              string     `json:"source"`
+	IngressID           string     `json:"ingress_id,omitempty"`
+	ParticipantIdentity string     `json:"participant_identity"`
+	OwnerIdentity       string     `json:"owner_identity,omitempty"`
+	Title               string     `json:"title,omitempty"`
+	Preset              string     `json:"preset,omitempty"`
+	EnableTranscoding   *bool      `json:"enable_transcoding,omitempty"`
+	Status              string     `json:"status"`
+	HasStreamKey        *bool      `json:"has_stream_key,omitempty"`
+	TrackSID            string     `json:"track_sid,omitempty"`
+	HasAudio            bool       `json:"has_audio"`
+	HasVideo            bool       `json:"has_video"`
+	StartedAt           *time.Time `json:"started_at,omitempty"`
+	UpdatedAt           *time.Time `json:"updated_at,omitempty"`
+}
+
+// Canonical live stream actions, sources, and statuses.
+const (
+	LiveStreamActionStarted = "live_stream_started"
+	LiveStreamActionUpdated = "live_stream_updated"
+	LiveStreamActionEnded   = "live_stream_ended"
+
+	LiveStreamSourceScreenShare = "screen_share"
+	LiveStreamSourceWHIP        = "whip"
+
+	LiveStreamStatusPending   = "pending"
+	LiveStreamStatusBuffering = "buffering"
+	LiveStreamStatusLive      = "live"
+	LiveStreamStatusError     = "error"
+)
+
+// LiveStreamChangeEvent describes a committed live stream state transition emitted by Tracker.
+type LiveStreamChangeEvent struct {
+	Action    string
+	ChannelID string
+	RoomName  string
+	Stream    LiveStream
 }
 
 // WebhookEgressInfo carries non-secret metadata extracted from an egress_* webhook payload.
@@ -144,6 +191,7 @@ func ParseWebhookEvent(body []byte) (WebhookEvent, error) {
 			JoinedMsCC json.RawMessage `json:"joinedAtMs"`
 		} `json:"participant"`
 		Track *struct {
+			SID    string          `json:"sid"`
 			Type   json.RawMessage `json:"type"`
 			Source json.RawMessage `json:"source"`
 			Muted  bool            `json:"muted"`
@@ -174,6 +222,7 @@ func ParseWebhookEvent(body []byte) (WebhookEvent, error) {
 		)
 	}
 	if raw.Track != nil {
+		ev.Track.SID = strings.TrimSpace(raw.Track.SID)
 		ev.Track.Type = parseEnumToken(raw.Track.Type)
 		ev.Track.Source = parseEnumToken(raw.Track.Source)
 		ev.Track.Muted = raw.Track.Muted
@@ -240,23 +289,31 @@ type changeListener struct {
 	fn func(ChangeEvent)
 }
 
-// Tracker maintains thread-safe live participant presence keyed by room name
-// and participant identity. It also satisfies events.PresenceBackend so MCP and
+type liveStreamListener struct {
+	id uint64
+	fn func(LiveStreamChangeEvent)
+}
+
+// Tracker maintains thread-safe live participant presence and live stream state
+// keyed by room name. It also satisfies events.PresenceBackend so MCP and
 // HTTP/admin APIs share a single canonical source of truth.
 type Tracker struct {
-	mu              sync.RWMutex
-	rooms           map[string]map[string]Participant
-	roomStartedAt   map[string]time.Time
-	moderation      map[string]map[string]ModerationState
-	webhookJoinedAt map[string]map[string]time.Time
-	graceWindow     time.Duration
-	lastSource      string
-	lastUpdatedAt   time.Time
-	staleAfter      time.Duration
-	now             func() time.Time
-	nextListenerID  uint64
-	listeners       []changeListener
-	tempChannelHook TempChannelHook
+	mu                  sync.RWMutex
+	rooms               map[string]map[string]Participant
+	roomStartedAt       map[string]time.Time
+	liveStreams         map[string]map[string]LiveStream
+	moderation          map[string]map[string]ModerationState
+	webhookJoinedAt     map[string]map[string]time.Time
+	graceWindow         time.Duration
+	lastSource          string
+	lastUpdatedAt       time.Time
+	staleAfter          time.Duration
+	now                 func() time.Time
+	nextListenerID      uint64
+	listeners           []changeListener
+	nextLiveListenerID  uint64
+	liveStreamListeners []liveStreamListener
+	tempChannelHook     TempChannelHook
 }
 
 // SetTempChannelHook registers a callback notified on participant join/leave
@@ -336,6 +393,75 @@ func (t *Tracker) AddChangeListener(fn func(ChangeEvent)) func() {
 	}
 }
 
+// AddLiveStreamListener registers a callback invoked after live stream state
+// transitions. Callbacks run with Tracker's internal lock released and must
+// not block callers. The returned function unregisters the listener.
+func (t *Tracker) AddLiveStreamListener(fn func(LiveStreamChangeEvent)) func() {
+	if t == nil || fn == nil {
+		return func() {}
+	}
+	t.mu.Lock()
+	t.nextLiveListenerID++
+	id := t.nextLiveListenerID
+	t.liveStreamListeners = append(t.liveStreamListeners, liveStreamListener{id: id, fn: fn})
+	t.mu.Unlock()
+
+	return func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		for i, l := range t.liveStreamListeners {
+			if l.id == id {
+				t.liveStreamListeners = append(t.liveStreamListeners[:i], t.liveStreamListeners[i+1:]...)
+				return
+			}
+		}
+	}
+}
+
+func (t *Tracker) snapshotLiveStreamListenersLocked() []func(LiveStreamChangeEvent) {
+	if len(t.liveStreamListeners) == 0 {
+		return nil
+	}
+	fns := make([]func(LiveStreamChangeEvent), len(t.liveStreamListeners))
+	for i, l := range t.liveStreamListeners {
+		fns[i] = l.fn
+	}
+	return fns
+}
+
+func emitLiveStreamChanges(fns []func(LiveStreamChangeEvent), events ...LiveStreamChangeEvent) {
+	if len(fns) == 0 || len(events) == 0 {
+		return
+	}
+	for _, ev := range events {
+		for _, fn := range fns {
+			copied := ev
+			copied.Stream = cloneLiveStream(ev.Stream)
+			fn(copied)
+		}
+	}
+}
+
+func cloneLiveStream(s LiveStream) LiveStream {
+	if s.EnableTranscoding != nil {
+		v := *s.EnableTranscoding
+		s.EnableTranscoding = &v
+	}
+	if s.HasStreamKey != nil {
+		v := *s.HasStreamKey
+		s.HasStreamKey = &v
+	}
+	if s.StartedAt != nil {
+		v := s.StartedAt.UTC()
+		s.StartedAt = &v
+	}
+	if s.UpdatedAt != nil {
+		v := s.UpdatedAt.UTC()
+		s.UpdatedAt = &v
+	}
+	return s
+}
+
 func (t *Tracker) prepareChangeLocked(action, roomName, channelID, identity string) ([]func(ChangeEvent), ChangeEvent) {
 	if len(t.listeners) == 0 {
 		return nil, ChangeEvent{}
@@ -372,6 +498,7 @@ func NewTracker() *Tracker {
 	return &Tracker{
 		rooms:           make(map[string]map[string]Participant),
 		roomStartedAt:   make(map[string]time.Time),
+		liveStreams:     make(map[string]map[string]LiveStream),
 		moderation:      make(map[string]map[string]ModerationState),
 		webhookJoinedAt: make(map[string]map[string]time.Time),
 		graceWindow:     DefaultReconcileGraceWindow,
@@ -391,10 +518,12 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 	identity := strings.TrimSpace(ev.Participant.Identity)
 
 	var (
-		listeners []func(ChangeEvent)
-		changeEv  ChangeEvent
-		tempHook  TempChannelHook
-		tempNotes []tempChannelNotification
+		listeners     []func(ChangeEvent)
+		changeEv      ChangeEvent
+		liveListeners []func(LiveStreamChangeEvent)
+		liveEvents    []LiveStreamChangeEvent
+		tempHook      TempChannelHook
+		tempNotes     []tempChannelNotification
 	)
 	t.mu.Lock()
 	now := t.now().UTC()
@@ -406,6 +535,23 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 		hadParticipants := len(t.rooms[roomName]) > 0
 		delete(t.rooms, roomName)
 		delete(t.roomStartedAt, roomName)
+		if roomStreams := t.liveStreams[roomName]; len(roomStreams) > 0 {
+			liveListeners = t.snapshotLiveStreamListenersLocked()
+			ended := make([]LiveStream, 0, len(roomStreams))
+			for _, st := range roomStreams {
+				ended = append(ended, cloneLiveStream(st))
+			}
+			sortLiveStreams(ended)
+			for _, st := range ended {
+				liveEvents = append(liveEvents, LiveStreamChangeEvent{
+					Action:    LiveStreamActionEnded,
+					ChannelID: firstNonEmpty(st.ChannelID, channelID),
+					RoomName:  roomName,
+					Stream:    st,
+				})
+			}
+		}
+		delete(t.liveStreams, roomName)
 		t.pruneInactiveModerationLocked(roomName)
 		delete(t.webhookJoinedAt, roomName)
 		t.recordSourceLocked(events.PresenceSourceWebhook, now)
@@ -472,6 +618,15 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 				delete(t.roomStartedAt, roomName)
 			}
 		}
+		if st, ok := t.deleteLiveStreamLocked(roomName, screenShareStreamID(identity)); ok {
+			liveListeners = t.snapshotLiveStreamListenersLocked()
+			liveEvents = append(liveEvents, LiveStreamChangeEvent{
+				Action:    LiveStreamActionEnded,
+				ChannelID: firstNonEmpty(st.ChannelID, channelID),
+				RoomName:  roomName,
+				Stream:    cloneLiveStream(st),
+			})
+		}
 		t.deleteModerationIfInactiveLocked(roomName, identity)
 		t.deleteWebhookJoinedAtLocked(roomName, identity)
 		t.recordSourceLocked(events.PresenceSourceWebhook, now)
@@ -481,7 +636,59 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 			tempNotes = append(tempNotes, tempChannelNotification{roomName: roomName, channelID: channelID, participantCount: len(t.rooms[roomName])})
 		}
 	case "track_published":
-		if identity == "" || !isAudioTrack(ev.Track) {
+		if identity == "" {
+			t.mu.Unlock()
+			return
+		}
+		if isScreenShareVideoTrack(ev.Track) || isScreenShareAudioTrack(ev.Track) {
+			streamID := screenShareStreamID(identity)
+			roomStreams := t.ensureLiveStreamRoomLocked(roomName)
+			st, existed := roomStreams[streamID]
+			if !existed {
+				startedAt := now
+				st = LiveStream{
+					StreamID:            streamID,
+					ChannelID:           channelID,
+					RoomName:            roomName,
+					Source:              LiveStreamSourceScreenShare,
+					ParticipantIdentity: identity,
+					Status:              LiveStreamStatusLive,
+					StartedAt:           &startedAt,
+				}
+			} else if st.ChannelID == "" && channelID != "" {
+				st.ChannelID = channelID
+			}
+			if isScreenShareVideoTrack(ev.Track) {
+				st.HasVideo = true
+				st.TrackSID = firstNonEmpty(ev.Track.SID, st.TrackSID)
+			}
+			if isScreenShareAudioTrack(ev.Track) {
+				st.HasAudio = true
+				if st.TrackSID == "" {
+					st.TrackSID = strings.TrimSpace(ev.Track.SID)
+				}
+			}
+			updatedAt := now
+			st.UpdatedAt = &updatedAt
+			st.Status = LiveStreamStatusLive
+			roomStreams[streamID] = st
+			t.recordSourceLocked(events.PresenceSourceWebhook, now)
+			action := LiveStreamActionStarted
+			if existed {
+				action = LiveStreamActionUpdated
+			}
+			liveListeners = t.snapshotLiveStreamListenersLocked()
+			liveEvents = append(liveEvents, LiveStreamChangeEvent{
+				Action:    action,
+				ChannelID: st.ChannelID,
+				RoomName:  roomName,
+				Stream:    cloneLiveStream(st),
+			})
+			t.mu.Unlock()
+			emitLiveStreamChanges(liveListeners, liveEvents...)
+			return
+		}
+		if !isAudioTrack(ev.Track) {
 			t.mu.Unlock()
 			return
 		}
@@ -526,7 +733,60 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 			}
 		}
 	case "track_unpublished":
-		if identity == "" || !isAudioTrack(ev.Track) {
+		if identity == "" {
+			t.mu.Unlock()
+			return
+		}
+		if isScreenShareVideoTrack(ev.Track) || isScreenShareAudioTrack(ev.Track) {
+			streamID := screenShareStreamID(identity)
+			roomStreams, ok := t.liveStreams[roomName]
+			if !ok {
+				t.mu.Unlock()
+				return
+			}
+			st, exists := roomStreams[streamID]
+			if !exists {
+				t.mu.Unlock()
+				return
+			}
+			if isScreenShareVideoTrack(ev.Track) {
+				st.HasVideo = false
+				if ev.Track.SID != "" && st.TrackSID == ev.Track.SID {
+					st.TrackSID = ""
+				}
+			}
+			if isScreenShareAudioTrack(ev.Track) {
+				st.HasAudio = false
+				if ev.Track.SID != "" && st.TrackSID == ev.Track.SID {
+					st.TrackSID = ""
+				}
+			}
+			t.recordSourceLocked(events.PresenceSourceWebhook, now)
+			liveListeners = t.snapshotLiveStreamListenersLocked()
+			if !st.HasAudio && !st.HasVideo {
+				t.deleteLiveStreamLocked(roomName, streamID)
+				liveEvents = append(liveEvents, LiveStreamChangeEvent{
+					Action:    LiveStreamActionEnded,
+					ChannelID: firstNonEmpty(st.ChannelID, channelID),
+					RoomName:  roomName,
+					Stream:    cloneLiveStream(st),
+				})
+			} else {
+				updatedAt := now
+				st.UpdatedAt = &updatedAt
+				roomStreams[streamID] = st
+				liveEvents = append(liveEvents, LiveStreamChangeEvent{
+					Action:    LiveStreamActionUpdated,
+					ChannelID: firstNonEmpty(st.ChannelID, channelID),
+					RoomName:  roomName,
+					Stream:    cloneLiveStream(st),
+				})
+			}
+			t.mu.Unlock()
+			emitLiveStreamChanges(liveListeners, liveEvents...)
+			return
+		}
+		if !isAudioTrack(ev.Track) {
 			t.mu.Unlock()
 			return
 		}
@@ -547,14 +807,118 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 		if changed {
 			listeners, changeEv = t.prepareChangeLocked("track_unpublished", roomName, p.ChannelID, identity)
 		}
-	case "egress_started", "egress_updated", "egress_ended",
-		"ingress_started", "ingress_ended", "ingress_state_changed":
+	case "ingress_started":
+		if ev.Ingress == nil || strings.TrimSpace(ev.Ingress.IngressID) == "" {
+			t.mu.Unlock()
+			return
+		}
+		ingressID := strings.TrimSpace(ev.Ingress.IngressID)
+		roomStreams := t.ensureLiveStreamRoomLocked(roomName)
+		st, existed := roomStreams[ingressID]
+		startedAt := now
+		if existed && st.StartedAt != nil && !st.StartedAt.IsZero() {
+			startedAt = st.StartedAt.UTC()
+		}
+		updatedAt := now
+		st = LiveStream{
+			StreamID:            ingressID,
+			ChannelID:           firstNonEmpty(channelID, st.ChannelID),
+			RoomName:            roomName,
+			Source:              LiveStreamSourceWHIP,
+			IngressID:           ingressID,
+			ParticipantIdentity: firstNonEmpty(ev.Ingress.ParticipantIdentity, st.ParticipantIdentity),
+			OwnerIdentity:       st.OwnerIdentity,
+			Title:               firstNonEmpty(st.Title, ev.Ingress.Name),
+			Preset:              st.Preset,
+			EnableTranscoding:   st.EnableTranscoding,
+			Status:              LiveStreamStatusLive,
+			HasStreamKey:        st.HasStreamKey,
+			TrackSID:            st.TrackSID,
+			HasAudio:            true,
+			HasVideo:            true,
+			StartedAt:           &startedAt,
+			UpdatedAt:           &updatedAt,
+		}
+		roomStreams[ingressID] = st
+		t.recordSourceLocked(events.PresenceSourceWebhook, now)
+		action := LiveStreamActionStarted
+		if existed {
+			action = LiveStreamActionUpdated
+		}
+		liveListeners = t.snapshotLiveStreamListenersLocked()
+		liveEvents = append(liveEvents, LiveStreamChangeEvent{
+			Action:    action,
+			ChannelID: st.ChannelID,
+			RoomName:  roomName,
+			Stream:    cloneLiveStream(st),
+		})
+	case "ingress_state_changed":
+		if ev.Ingress == nil || strings.TrimSpace(ev.Ingress.IngressID) == "" {
+			t.mu.Unlock()
+			return
+		}
+		ingressID := strings.TrimSpace(ev.Ingress.IngressID)
+		roomStreams := t.ensureLiveStreamRoomLocked(roomName)
+		st, existed := roomStreams[ingressID]
+		startedAt := now
+		if existed && st.StartedAt != nil && !st.StartedAt.IsZero() {
+			startedAt = st.StartedAt.UTC()
+		}
+		mappedStatus := mapIngressWebhookStatus(ev.Ingress.Status, st.Status)
+		updatedAt := now
+		st = LiveStream{
+			StreamID:            ingressID,
+			ChannelID:           firstNonEmpty(channelID, st.ChannelID),
+			RoomName:            roomName,
+			Source:              LiveStreamSourceWHIP,
+			IngressID:           ingressID,
+			ParticipantIdentity: firstNonEmpty(ev.Ingress.ParticipantIdentity, st.ParticipantIdentity),
+			OwnerIdentity:       st.OwnerIdentity,
+			Title:               firstNonEmpty(st.Title, ev.Ingress.Name),
+			Preset:              st.Preset,
+			EnableTranscoding:   st.EnableTranscoding,
+			Status:              mappedStatus,
+			HasStreamKey:        st.HasStreamKey,
+			TrackSID:            st.TrackSID,
+			HasAudio:            st.HasAudio || mappedStatus == LiveStreamStatusLive,
+			HasVideo:            st.HasVideo || mappedStatus == LiveStreamStatusLive,
+			StartedAt:           &startedAt,
+			UpdatedAt:           &updatedAt,
+		}
+		roomStreams[ingressID] = st
+		t.recordSourceLocked(events.PresenceSourceWebhook, now)
+		liveListeners = t.snapshotLiveStreamListenersLocked()
+		liveEvents = append(liveEvents, LiveStreamChangeEvent{
+			Action:    LiveStreamActionUpdated,
+			ChannelID: st.ChannelID,
+			RoomName:  roomName,
+			Stream:    cloneLiveStream(st),
+		})
+	case "ingress_ended":
+		if ev.Ingress == nil || strings.TrimSpace(ev.Ingress.IngressID) == "" {
+			t.mu.Unlock()
+			return
+		}
+		ingressID := strings.TrimSpace(ev.Ingress.IngressID)
+		st, existed := t.deleteLiveStreamLocked(roomName, ingressID)
+		t.recordSourceLocked(events.PresenceSourceWebhook, now)
+		if existed {
+			liveListeners = t.snapshotLiveStreamListenersLocked()
+			liveEvents = append(liveEvents, LiveStreamChangeEvent{
+				Action:    LiveStreamActionEnded,
+				ChannelID: firstNonEmpty(st.ChannelID, channelID),
+				RoomName:  roomName,
+				Stream:    cloneLiveStream(st),
+			})
+		}
+	case "egress_started", "egress_updated", "egress_ended":
 		// Recognized media-extension lifecycle events do not mutate participant presence.
 		t.mu.Unlock()
 		return
 	}
 	t.mu.Unlock()
 	emitPresenceChange(listeners, changeEv)
+	emitLiveStreamChanges(liveListeners, liveEvents...)
 	t.emitTempChannelNotifications(tempHook, tempNotes...)
 }
 
@@ -921,7 +1285,7 @@ func (t *Tracker) RecordPollRefresh() {
 	t.mu.Unlock()
 }
 
-// RemoveRoom removes all tracked participants for the given LiveKit room.
+// RemoveRoom removes all tracked participants and live streams for the given LiveKit room.
 func (t *Tracker) RemoveRoom(roomName string) {
 	roomName = strings.TrimSpace(roomName)
 	if roomName == "" {
@@ -931,14 +1295,33 @@ func (t *Tracker) RemoveRoom(roomName string) {
 	hadParticipants := len(t.rooms[roomName]) > 0
 	delete(t.rooms, roomName)
 	delete(t.roomStartedAt, roomName)
+	var (
+		listeners     []func(ChangeEvent)
+		changeEv      ChangeEvent
+		liveListeners []func(LiveStreamChangeEvent)
+		liveEvents    []LiveStreamChangeEvent
+		tempHook      TempChannelHook
+		tempNotes     []tempChannelNotification
+	)
+	if roomStreams := t.liveStreams[roomName]; len(roomStreams) > 0 && !livekit.IsLoopbackRoom(roomName) {
+		liveListeners = t.snapshotLiveStreamListenersLocked()
+		ended := make([]LiveStream, 0, len(roomStreams))
+		for _, st := range roomStreams {
+			ended = append(ended, cloneLiveStream(st))
+		}
+		sortLiveStreams(ended)
+		for _, st := range ended {
+			liveEvents = append(liveEvents, LiveStreamChangeEvent{
+				Action:    LiveStreamActionEnded,
+				ChannelID: st.ChannelID,
+				RoomName:  roomName,
+				Stream:    st,
+			})
+		}
+	}
+	delete(t.liveStreams, roomName)
 	delete(t.moderation, roomName)
 	delete(t.webhookJoinedAt, roomName)
-	var (
-		listeners []func(ChangeEvent)
-		changeEv  ChangeEvent
-		tempHook  TempChannelHook
-		tempNotes []tempChannelNotification
-	)
 	if hadParticipants {
 		listeners, changeEv = t.prepareChangeLocked("room_removed", roomName, "", "")
 		tempHook = t.tempChannelHook
@@ -946,6 +1329,7 @@ func (t *Tracker) RemoveRoom(roomName string) {
 	}
 	t.mu.Unlock()
 	emitPresenceChange(listeners, changeEv)
+	emitLiveStreamChanges(liveListeners, liveEvents...)
 	t.emitTempChannelNotifications(tempHook, tempNotes...)
 }
 
@@ -1209,6 +1593,7 @@ func (t *Tracker) Reset() {
 	}
 	clear(t.rooms)
 	clear(t.roomStartedAt)
+	clear(t.liveStreams)
 	clear(t.moderation)
 	clear(t.webhookJoinedAt)
 	t.lastSource = events.PresenceSourceNone
@@ -1289,6 +1674,147 @@ func (t *Tracker) ensureRoomLocked(roomName string, now time.Time) map[string]Pa
 		}
 	}
 	return room
+}
+
+func (t *Tracker) ensureLiveStreamRoomLocked(roomName string) map[string]LiveStream {
+	if t.liveStreams == nil {
+		t.liveStreams = make(map[string]map[string]LiveStream)
+	}
+	roomStreams, ok := t.liveStreams[roomName]
+	if !ok {
+		roomStreams = make(map[string]LiveStream)
+		t.liveStreams[roomName] = roomStreams
+	}
+	return roomStreams
+}
+
+func (t *Tracker) deleteLiveStreamLocked(roomName, streamID string) (LiveStream, bool) {
+	roomStreams, ok := t.liveStreams[roomName]
+	if !ok {
+		return LiveStream{}, false
+	}
+	st, existed := roomStreams[streamID]
+	if existed {
+		delete(roomStreams, streamID)
+		if len(roomStreams) == 0 {
+			delete(t.liveStreams, roomName)
+		}
+	}
+	return st, existed
+}
+
+// ListLiveStreams returns tracked live streams for roomName, or across all
+// non-loopback rooms when roomName is empty. Results are sorted
+// deterministically by (channel_id, started_at, stream_id) and the returned
+// slice is always non-nil.
+func (t *Tracker) ListLiveStreams(roomName string) []LiveStream {
+	if t == nil {
+		return []LiveStream{}
+	}
+	roomName = strings.TrimSpace(roomName)
+	if roomName != "" && livekit.IsLoopbackRoom(roomName) {
+		return []LiveStream{}
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	out := make([]LiveStream, 0)
+	if roomName != "" {
+		for _, st := range t.liveStreams[roomName] {
+			out = append(out, cloneLiveStream(st))
+		}
+	} else {
+		for rn, roomStreams := range t.liveStreams {
+			if livekit.IsLoopbackRoom(rn) {
+				continue
+			}
+			for _, st := range roomStreams {
+				out = append(out, cloneLiveStream(st))
+			}
+		}
+	}
+	sortLiveStreams(out)
+	return out
+}
+
+// RemoveLiveStream removes a tracked live stream from roomName and emits
+// live_stream_ended if it existed.
+func (t *Tracker) RemoveLiveStream(roomName, streamID string) (LiveStream, bool) {
+	if t == nil {
+		return LiveStream{}, false
+	}
+	roomName = strings.TrimSpace(roomName)
+	streamID = strings.TrimSpace(streamID)
+	if roomName == "" || streamID == "" || livekit.IsLoopbackRoom(roomName) {
+		return LiveStream{}, false
+	}
+	t.mu.Lock()
+	st, existed := t.deleteLiveStreamLocked(roomName, streamID)
+	var listeners []func(LiveStreamChangeEvent)
+	if existed {
+		listeners = t.snapshotLiveStreamListenersLocked()
+	}
+	t.mu.Unlock()
+	if existed {
+		emitLiveStreamChanges(listeners, LiveStreamChangeEvent{
+			Action:    LiveStreamActionEnded,
+			ChannelID: st.ChannelID,
+			RoomName:  roomName,
+			Stream:    cloneLiveStream(st),
+		})
+	}
+	return st, existed
+}
+
+func sortLiveStreams(streams []LiveStream) {
+	sort.Slice(streams, func(i, j int) bool {
+		if streams[i].ChannelID != streams[j].ChannelID {
+			return streams[i].ChannelID < streams[j].ChannelID
+		}
+		var ti, tj time.Time
+		if streams[i].StartedAt != nil {
+			ti = streams[i].StartedAt.UTC()
+		}
+		if streams[j].StartedAt != nil {
+			tj = streams[j].StartedAt.UTC()
+		}
+		if !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		return streams[i].StreamID < streams[j].StreamID
+	})
+}
+
+func screenShareStreamID(identity string) string {
+	return "screen:" + strings.TrimSpace(identity)
+}
+
+func mapIngressWebhookStatus(rawStatus, fallback string) string {
+	switch strings.ToUpper(strings.TrimSpace(rawStatus)) {
+	case "ENDPOINT_INACTIVE", "0":
+		return LiveStreamStatusPending
+	case "ENDPOINT_BUFFERING", "1":
+		return LiveStreamStatusBuffering
+	case "ENDPOINT_PUBLISHING", "2":
+		return LiveStreamStatusLive
+	case "ENDPOINT_ERROR", "3":
+		return LiveStreamStatusError
+	default:
+		if fallback != "" {
+			return fallback
+		}
+		return LiveStreamStatusPending
+	}
+}
+
+func isScreenShareVideoTrack(tr WebhookTrack) bool {
+	source := strings.ToUpper(strings.TrimSpace(tr.Source))
+	return source == "SCREEN_SHARE" || source == "3"
+}
+
+func isScreenShareAudioTrack(tr WebhookTrack) bool {
+	source := strings.ToUpper(strings.TrimSpace(tr.Source))
+	return source == "SCREEN_SHARE_AUDIO" || source == "4"
 }
 
 func (t *Tracker) getModerationLocked(roomName, identity string) (ModerationState, bool) {
@@ -1415,6 +1941,9 @@ func firstNonEmpty(a, b string) string {
 }
 
 func isAudioTrack(tr WebhookTrack) bool {
+	if isScreenShareAudioTrack(tr) || isScreenShareVideoTrack(tr) {
+		return false
+	}
 	kind := strings.ToUpper(strings.TrimSpace(tr.Type))
 	if kind == "AUDIO" || kind == "0" {
 		return true

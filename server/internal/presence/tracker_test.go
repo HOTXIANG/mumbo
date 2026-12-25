@@ -445,3 +445,236 @@ func TestTempChannelHookTransitions(t *testing.T) {
 		t.Fatalf("expected no notifications after clearing hook, got %+v", notes)
 	}
 }
+
+func TestLiveStreamWebhookLifecycleAndLoopbackExclusion(t *testing.T) {
+	now := time.Date(2026, 12, 25, 16, 0, 0, 0, time.UTC)
+	tr := NewTracker()
+	tr.SetClock(func() time.Time { return now })
+
+	var events []LiveStreamChangeEvent
+	unsub := tr.AddLiveStreamListener(func(ev LiveStreamChangeEvent) {
+		events = append(events, ev)
+	})
+	defer unsub()
+
+	resolve := func(roomName string) string {
+		switch roomName {
+		case "mumbo-stage":
+			return "stage"
+		case "mumbo-lounge":
+			return "lounge"
+		default:
+			return ""
+		}
+	}
+
+	// Verify ParseWebhookEvent extracts track SID.
+	parsed, err := ParseWebhookEvent([]byte(`{
+		"event": "track_published",
+		"room": {"name": "mumbo-stage"},
+		"participant": {"identity": "alice", "name": "Alice"},
+		"track": {"sid": "TR_screen_1", "type": "VIDEO", "source": "SCREEN_SHARE", "muted": false}
+	}`))
+	if err != nil {
+		t.Fatalf("ParseWebhookEvent screen share failed: %v", err)
+	}
+	if parsed.Track.SID != "TR_screen_1" || parsed.Track.Source != "SCREEN_SHARE" {
+		t.Fatalf("unexpected parsed track: %+v", parsed.Track)
+	}
+
+	// 1. Screen share video start -> live_stream_started.
+	tr.HandleWebhookEvent(parsed, resolve)
+	if len(events) != 1 || events[0].Action != LiveStreamActionStarted {
+		t.Fatalf("expected live_stream_started for screen share, got %+v", events)
+	}
+	if !events[0].Stream.HasVideo || events[0].Stream.HasAudio || events[0].Stream.TrackSID != "TR_screen_1" {
+		t.Fatalf("unexpected screen share stream state: %+v", events[0].Stream)
+	}
+
+	// 2. Screen share audio added -> live_stream_updated with both flags.
+	now = now.Add(time.Second)
+	tr.HandleWebhookEvent(WebhookEvent{
+		Event:       "track_published",
+		Room:        WebhookRoom{Name: "mumbo-stage"},
+		Participant: WebhookParticipant{Identity: "alice"},
+		Track:       WebhookTrack{SID: "TR_screen_aud_1", Type: "AUDIO", Source: "SCREEN_SHARE_AUDIO"},
+	}, resolve)
+	if len(events) != 2 || events[1].Action != LiveStreamActionUpdated || !events[1].Stream.HasAudio || !events[1].Stream.HasVideo {
+		t.Fatalf("expected updated screen share with audio+video, got %+v", events)
+	}
+	if events[1].Stream.TrackSID != "TR_screen_1" {
+		t.Fatalf("expected video track_sid preserved, got %q", events[1].Stream.TrackSID)
+	}
+
+	// 3. Unpublish video only -> remains active with audio only.
+	now = now.Add(time.Second)
+	tr.HandleWebhookEvent(WebhookEvent{
+		Event:       "track_unpublished",
+		Room:        WebhookRoom{Name: "mumbo-stage"},
+		Participant: WebhookParticipant{Identity: "alice"},
+		Track:       WebhookTrack{SID: "TR_screen_1", Type: "VIDEO", Source: "SCREEN_SHARE"},
+	}, resolve)
+	if len(events) != 3 || events[2].Action != LiveStreamActionUpdated || events[2].Stream.HasVideo || !events[2].Stream.HasAudio {
+		t.Fatalf("expected updated screen share with audio only, got %+v", events)
+	}
+
+	// 4. Unpublish audio -> both false -> removed and live_stream_ended.
+	now = now.Add(time.Second)
+	tr.HandleWebhookEvent(WebhookEvent{
+		Event:       "track_unpublished",
+		Room:        WebhookRoom{Name: "mumbo-stage"},
+		Participant: WebhookParticipant{Identity: "alice"},
+		Track:       WebhookTrack{SID: "TR_screen_aud_1", Type: "AUDIO", Source: "SCREEN_SHARE_AUDIO"},
+	}, resolve)
+	if len(events) != 4 || events[3].Action != LiveStreamActionEnded {
+		t.Fatalf("expected live_stream_ended after unpublishing both screen tracks, got %+v", events)
+	}
+	if got := tr.ListLiveStreams("mumbo-stage"); len(got) != 0 {
+		t.Fatalf("expected no remaining streams in mumbo-stage, got %+v", got)
+	}
+
+	// 5. Screen share removed on participant_left and participant_connection_aborted.
+	for _, leaveEv := range []string{"participant_left", "participant_connection_aborted"} {
+		now = now.Add(time.Second)
+		tr.HandleWebhookEvent(WebhookEvent{
+			Event:       "track_published",
+			Room:        WebhookRoom{Name: "mumbo-stage"},
+			Participant: WebhookParticipant{Identity: "bob"},
+			Track:       WebhookTrack{SID: "TR_bob", Type: "VIDEO", Source: "SCREEN_SHARE"},
+		}, resolve)
+		tr.HandleWebhookEvent(WebhookEvent{
+			Event:       leaveEv,
+			Room:        WebhookRoom{Name: "mumbo-stage"},
+			Participant: WebhookParticipant{Identity: "bob"},
+		}, resolve)
+		if got := tr.ListLiveStreams("mumbo-stage"); len(got) != 0 {
+			t.Fatalf("expected stream cleared on %s, got %+v", leaveEv, got)
+		}
+		if last := events[len(events)-1]; last.Action != LiveStreamActionEnded || last.Stream.ParticipantIdentity != "bob" {
+			t.Fatalf("expected live_stream_ended on %s, got %+v", leaveEv, last)
+		}
+	}
+
+	// 6. WHIP Ingress lifecycle + status mapping.
+	now = now.Add(time.Second)
+	tr.HandleWebhookEvent(WebhookEvent{
+		Event: "ingress_started",
+		Room:  WebhookRoom{Name: "mumbo-lounge"},
+		Ingress: &WebhookIngressInfo{
+			IngressID:           "IN_whip_1",
+			Name:                "OBS Main",
+			RoomName:            "mumbo-lounge",
+			InputType:           "WHIP_INPUT",
+			ParticipantIdentity: "whip-alice-1",
+		},
+	}, resolve)
+	if last := events[len(events)-1]; last.Action != LiveStreamActionStarted || last.Stream.Status != LiveStreamStatusLive || last.Stream.Source != LiveStreamSourceWHIP {
+		t.Fatalf("unexpected ingress_started event: %+v", last)
+	}
+	// Duplicate ingress_started emits live_stream_updated.
+	now = now.Add(time.Second)
+	tr.HandleWebhookEvent(WebhookEvent{
+		Event: "ingress_started",
+		Room:  WebhookRoom{Name: "mumbo-lounge"},
+		Ingress: &WebhookIngressInfo{
+			IngressID:           "IN_whip_1",
+			Name:                "OBS Main",
+			RoomName:            "mumbo-lounge",
+			InputType:           "WHIP_INPUT",
+			ParticipantIdentity: "whip-alice-1",
+		},
+	}, resolve)
+	if last := events[len(events)-1]; last.Action != LiveStreamActionUpdated {
+		t.Fatalf("expected live_stream_updated on repeated ingress_started, got %+v", last)
+	}
+
+	statusCases := []struct {
+		raw  string
+		want string
+	}{
+		{"ENDPOINT_INACTIVE", "pending"},
+		{"ENDPOINT_BUFFERING", "buffering"},
+		{"ENDPOINT_PUBLISHING", "live"},
+		{"ENDPOINT_ERROR", "error"},
+	}
+	for _, tc := range statusCases {
+		now = now.Add(time.Second)
+		tr.HandleWebhookEvent(WebhookEvent{
+			Event: "ingress_state_changed",
+			Room:  WebhookRoom{Name: "mumbo-lounge"},
+			Ingress: &WebhookIngressInfo{
+				IngressID:           "IN_whip_1",
+				RoomName:            "mumbo-lounge",
+				InputType:           "WHIP_INPUT",
+				ParticipantIdentity: "whip-alice-1",
+				Status:              tc.raw,
+			},
+		}, resolve)
+		last := events[len(events)-1]
+		if last.Action != LiveStreamActionUpdated || last.Stream.Status != tc.want {
+			t.Fatalf("status %s: want updated/%s, got %+v", tc.raw, tc.want, last)
+		}
+	}
+
+	// 7. Loopback rooms are strictly ignored for both screen share and ingress.
+	countBeforeLoopback := len(events)
+	tr.HandleWebhookEvent(WebhookEvent{
+		Event: "ingress_started",
+		Room:  WebhookRoom{Name: "mumbo-loopback-abc"},
+		Ingress: &WebhookIngressInfo{
+			IngressID: "IN_loop",
+			RoomName:  "mumbo-loopback-abc",
+			InputType: "WHIP_INPUT",
+		},
+	}, resolve)
+	tr.HandleWebhookEvent(WebhookEvent{
+		Event:       "track_published",
+		Room:        WebhookRoom{Name: "mumbo-loopback-abc"},
+		Participant: WebhookParticipant{Identity: "alice"},
+		Track:       WebhookTrack{SID: "TR_loop", Type: "VIDEO", Source: "SCREEN_SHARE"},
+	}, resolve)
+	if len(events) != countBeforeLoopback {
+		t.Fatalf("expected loopback events ignored, got %+v", events[countBeforeLoopback:])
+	}
+	if got := tr.ListLiveStreams("mumbo-loopback-abc"); len(got) != 0 {
+		t.Fatalf("expected empty loopback stream list, got %+v", got)
+	}
+
+	// 8. Add stream in mumbo-stage to verify deterministic cross-room sorting.
+	now = now.Add(time.Second)
+	tr.HandleWebhookEvent(WebhookEvent{
+		Event:       "track_published",
+		Room:        WebhookRoom{Name: "mumbo-stage"},
+		Participant: WebhookParticipant{Identity: "carol"},
+		Track:       WebhookTrack{SID: "TR_carol", Type: "VIDEO", Source: "SCREEN_SHARE"},
+	}, resolve)
+	all := tr.ListLiveStreams("")
+	if len(all) != 2 || all[0].ChannelID != "lounge" || all[1].ChannelID != "stage" {
+		t.Fatalf("expected sorted [lounge, stage], got %+v", all)
+	}
+
+	// 9. ingress_ended removes WHIP stream and emits live_stream_ended.
+	tr.HandleWebhookEvent(WebhookEvent{
+		Event: "ingress_ended",
+		Room:  WebhookRoom{Name: "mumbo-lounge"},
+		Ingress: &WebhookIngressInfo{
+			IngressID: "IN_whip_1",
+			RoomName:  "mumbo-lounge",
+		},
+	}, resolve)
+	if last := events[len(events)-1]; last.Action != LiveStreamActionEnded || last.Stream.IngressID != "IN_whip_1" {
+		t.Fatalf("expected live_stream_ended for IN_whip_1, got %+v", last)
+	}
+
+	// 10. room_finished clears remaining streams and emits live_stream_ended.
+	tr.HandleWebhookEvent(WebhookEvent{
+		Event: "room_finished",
+		Room:  WebhookRoom{Name: "mumbo-stage"},
+	}, resolve)
+	if last := events[len(events)-1]; last.Action != LiveStreamActionEnded || last.Stream.ParticipantIdentity != "carol" {
+		t.Fatalf("expected live_stream_ended for carol on room_finished, got %+v", last)
+	}
+	if got := tr.ListLiveStreams(""); len(got) != 0 {
+		t.Fatalf("expected all live streams cleared, got %+v", got)
+	}
+}

@@ -31,6 +31,7 @@ import type {
   AdminInviteListResponse,
   AdminJoinTokenResponse,
   AdminKickRequest,
+  AdminLiveListResponse,
   AdminModerationResponse,
   AdminMoveRequest,
   AdminMuteRequest,
@@ -70,6 +71,7 @@ import type {
   EffectivePermissions,
   EgressSnapshot,
   IngressSnapshot,
+  LiveStream,
   MCPDiagnosticsResponse,
   MockScenario,
   ParticipantStatsSnapshot,
@@ -899,6 +901,42 @@ function buildInitialIngress(): IngressSnapshot[] {
   ];
 }
 
+function buildInitialLiveStreams(): LiveStream[] {
+  return [
+    {
+      stream_id: "in-mock-002",
+      channel_id: "ch-ops",
+      room_name: "mumbo-ch-ops",
+      source: "whip",
+      ingress_id: "in-mock-002",
+      participant_identity: "ingress-whip-ops",
+      owner_identity: "alice",
+      title: "Ops Briefing Feed",
+      preset: "720p30",
+      enable_transcoding: true,
+      status: "buffering",
+      has_stream_key: true,
+      has_audio: true,
+      has_video: true,
+      started_at: "2026-12-24T11:30:00Z",
+      updated_at: "2026-12-24T11:35:00Z",
+    },
+    {
+      stream_id: "screen:bob",
+      channel_id: "ch-lobby",
+      room_name: "mumbo-ch-lobby",
+      source: "screen_share",
+      participant_identity: "bob",
+      status: "live",
+      track_sid: "TR_screen_bob_01",
+      has_audio: true,
+      has_video: true,
+      started_at: "2026-12-24T11:40:00Z",
+      updated_at: "2026-12-24T11:40:00Z",
+    },
+  ];
+}
+
 function buildInitialAgentDispatches(): AgentDispatchSnapshot[] {
   return [
     {
@@ -1032,6 +1070,7 @@ export class MockOpsAPIClient implements OpsAPIClient {
   #participantsByRoom: Record<string, AdminParticipantSummary[]>;
   #egress: EgressSnapshot[];
   #ingress: IngressSnapshot[];
+  #liveStreams: LiveStream[];
   #agentDispatches: AgentDispatchSnapshot[];
   #nextEgressSeq = 3;
   #nextIngressSeq = 3;
@@ -1133,6 +1172,7 @@ export class MockOpsAPIClient implements OpsAPIClient {
     this.#participantsByRoom = buildInitialParticipants();
     this.#egress = buildInitialEgress();
     this.#ingress = buildInitialIngress();
+    this.#liveStreams = buildInitialLiveStreams();
     this.#agentDispatches = buildInitialAgentDispatches();
   }
 
@@ -2041,6 +2081,14 @@ export class MockOpsAPIClient implements OpsAPIClient {
     if (!roomName) {
       throw new OpsAPIError(400, "invalid_ingress_request", "room name must not be empty");
     }
+    const targetChannel = this.#channels.find((ch) => ch.room_name === roomName);
+    if (targetChannel?.e2ee_enabled) {
+      throw new OpsAPIError(
+        409,
+        "e2ee_ingress_forbidden",
+        "cannot create ingress endpoint on an E2EE-enabled channel",
+      );
+    }
     const participantIdentity = req.participant_identity.trim();
     if (!participantIdentity) {
       throw new OpsAPIError(
@@ -2083,7 +2131,22 @@ export class MockOpsAPIClient implements OpsAPIClient {
       throw new OpsAPIError(404, "ingress_not_found", "ingress endpoint not found");
     }
     const [removed] = this.#ingress.splice(idx, 1);
+    this.#liveStreams = this.#liveStreams.filter((item) => item.ingress_id !== id);
     return clone(removed);
+  }
+
+  async listLiveStreams(
+    options: { channelId?: string; roomName?: string } = {},
+  ): Promise<AdminLiveListResponse> {
+    this.#assertAuthorized();
+    const channelFilter = options.channelId?.trim() ?? "";
+    const roomFilter = options.roomName?.trim() ?? "";
+    const items = this.#liveStreams.filter((item) => {
+      if (channelFilter && item.channel_id !== channelFilter) return false;
+      if (roomFilter && item.room_name !== roomFilter) return false;
+      return true;
+    });
+    return clone({ items });
   }
 
   async listAgentDispatches(channelId: string): Promise<AdminAgentDispatchListResponse> {

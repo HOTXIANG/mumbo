@@ -1,0 +1,67 @@
+# Production template for livekit/ingress:v1.7.0 (Mumbo self-service WHIP & RTMP/URL).
+# Replace ALL placeholder credentials, URLs, and hostnames before deploying.
+# NEVER commit real API keys, secrets, stream keys, or TLS private keys to git.
+#
+# Mount read-only as /etc/ingress.yaml and pass INGRESS_CONFIG_FILE=/etc/ingress.yaml.
+#
+# ICE / UDP / TCP notes:
+#   - WHIP HTTP signaling listens on whip_port (8085/tcp); terminate TLS with a
+#     reverse proxy (see deploy/Caddyfile.whip.example) and set
+#     MUMBO_INGRESS_PUBLIC_WHIP_URL on mumbo-server.
+#   - WebRTC media uses ICE/UDP (default port range or configured rtc_config)
+#     and flows directly to/from LiveKit/Ingress — never behind an L7 HTTP proxy.
+#   - RTMP ingest listens on rtmp_port (1935/tcp). Keep exposed only if RTMP
+#     publishing is enabled.
+#   - Prometheus metrics listen on prometheus_port (6792/tcp); restrict to your
+#     internal monitoring/cluster network.
+#
+# Transcoding notes:
+#   - RTMP_INPUT / URL_INPUT always transcode.
+#   - WHIP_INPUT defaults to bypass (enable_transcoding: false) for lowest
+#     latency and CPU usage. Enable 720p30/1080p60 presets only when transcoding
+#     capacity (1-2+ vCPUs and 1-2 GiB RAM per stream) is provisioned.
+
+api_key: REPLACE_WITH_API_KEY
+api_secret: REPLACE_WITH_STRONG_SECRET
+ws_url: wss://livekit.example.com
+
+log_level: info
+
+# Redis HA configuration (must match the Redis used by livekit-server).
+# Uncomment ONE mode below (standalone, sentinel, or cluster) and inject
+# passwords via your secret manager or environment.
+redis:
+  address: redis.internal:6379
+  # username: ""
+  # password: REPLACE_WITH_REDIS_PASSWORD
+  # db: 0
+  # use_tls: true
+  #
+  # Sentinel HA:
+  # sentinel_master_name: mymaster
+  # sentinel_username: ""
+  # sentinel_password: REPLACE_WITH_REDIS_SENTINEL_PASSWORD
+  # sentinel_addresses:
+  #   - redis-sentinel-0.redis.svc.cluster.local:26379
+  #   - redis-sentinel-1.redis.svc.cluster.local:26379
+  #   - redis-sentinel-2.redis.svc.cluster.local:26379
+  #
+  # Cluster HA (mutually exclusive with sentinel):
+  # cluster_addresses:
+  #   - redis-cluster-0.redis.svc.cluster.local:6379
+  #   - redis-cluster-1.redis.svc.cluster.local:6379
+  #   - redis-cluster-2.redis.svc.cluster.local:6379
+
+rtmp_port: 1935
+whip_port: 8085
+
+# Optional ICE/WebRTC tuning for WHIP media connectivity behind NAT/firewalls.
+# rtc_config:
+#   port_range_start: 50000
+#   port_range_end: 60000
+#   tcp_port: 7885
+#   use_external_ip: true
+
+# Prometheus metrics endpoint (/metrics). Keep internal to cluster/monitoring.
+# Alert on `livekit_ingress_available < 1` when ingest capacity is required.
+prometheus_port: 6792

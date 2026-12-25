@@ -114,6 +114,9 @@ func NewAdminHandlerWithOptions(
 	if s.presence != nil && s.mcpPresence == nil {
 		s.mcpPresence = events.NewPresenceStoreWithBackend(s.presence)
 	}
+	if s.liveSessions == nil {
+		s.liveSessions = NewLiveSessionRegistry()
+	}
 	if s.mcpPresence == nil {
 		s.mcpPresence = events.NewPresenceStore()
 	}

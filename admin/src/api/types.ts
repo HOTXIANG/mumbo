@@ -497,6 +497,30 @@ export interface AdminCreateIngressRequest {
   reason?: string;
 }
 
+export interface LiveStream {
+  stream_id: string;
+  channel_id: string;
+  room_name: string;
+  source: "screen_share" | "whip" | string;
+  ingress_id?: string;
+  participant_identity: string;
+  owner_identity?: string;
+  title?: string;
+  preset?: string;
+  enable_transcoding?: boolean;
+  status: string;
+  has_stream_key?: boolean;
+  track_sid?: string;
+  has_audio: boolean;
+  has_video: boolean;
+  started_at?: string;
+  updated_at?: string;
+}
+
+export interface AdminLiveListResponse {
+  items: LiveStream[];
+}
+
 export interface AgentDispatchSnapshot {
   id: string;
   agent_name: string;

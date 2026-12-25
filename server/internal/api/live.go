@@ -18,6 +18,7 @@ import (
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
 	"github.com/HOTXIANG/mumbo/server/internal/channel"
 	"github.com/HOTXIANG/mumbo/server/internal/livekit"
+	"github.com/HOTXIANG/mumbo/server/internal/presence"
 )
 
 const (
@@ -45,20 +46,31 @@ type whipSession struct {
 	IdleExpiresAt       *time.Time
 }
 
-type liveSessionRegistry struct {
+// LiveSessionRegistry retains non-secret metadata for active channel-scoped
+// WHIP ingress endpoints shared across public handlers, admin listeners, and
+// the background WHIPReaper.
+type LiveSessionRegistry struct {
 	mu       sync.RWMutex
 	sessions map[string]whipSession
 	pending  map[string]int
 }
 
-func newLiveSessionRegistry() *liveSessionRegistry {
-	return &liveSessionRegistry{
+// NewLiveSessionRegistry creates an empty LiveSessionRegistry.
+func NewLiveSessionRegistry() *LiveSessionRegistry {
+	return &LiveSessionRegistry{
 		sessions: make(map[string]whipSession),
 		pending:  make(map[string]int),
 	}
 }
 
-func (r *liveSessionRegistry) reserve(channelID string, limit int) bool {
+// WithLiveSessionRegistry wires a shared LiveSessionRegistry onto Server.
+func WithLiveSessionRegistry(reg *LiveSessionRegistry) Option {
+	return func(s *Server) {
+		s.liveSessions = reg
+	}
+}
+
+func (r *LiveSessionRegistry) reserve(channelID string, limit int) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	count := r.pending[channelID]
@@ -74,7 +86,7 @@ func (r *liveSessionRegistry) reserve(channelID string, limit int) bool {
 	return true
 }
 
-func (r *liveSessionRegistry) release(channelID string) {
+func (r *LiveSessionRegistry) release(channelID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.pending[channelID] > 0 {
@@ -85,7 +97,7 @@ func (r *liveSessionRegistry) release(channelID string) {
 	}
 }
 
-func (r *liveSessionRegistry) commitReservation(sess whipSession) {
+func (r *LiveSessionRegistry) commitReservation(sess whipSession) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.pending[sess.ChannelID] > 0 {
@@ -97,14 +109,14 @@ func (r *liveSessionRegistry) commitReservation(sess whipSession) {
 	r.sessions[sess.IngressID] = sess
 }
 
-func (r *liveSessionRegistry) get(ingressID string) (whipSession, bool) {
+func (r *LiveSessionRegistry) get(ingressID string) (whipSession, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	sess, ok := r.sessions[ingressID]
 	return sess, ok
 }
 
-func (r *liveSessionRegistry) delete(ingressID string) (whipSession, bool) {
+func (r *LiveSessionRegistry) delete(ingressID string) (whipSession, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	sess, ok := r.sessions[ingressID]
@@ -114,7 +126,7 @@ func (r *liveSessionRegistry) delete(ingressID string) (whipSession, bool) {
 	return sess, ok
 }
 
-func (r *liveSessionRegistry) listByChannel(channelID string) []whipSession {
+func (r *LiveSessionRegistry) listByChannel(channelID string) []whipSession {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := make([]whipSession, 0)
@@ -122,6 +134,22 @@ func (r *liveSessionRegistry) listByChannel(channelID string) []whipSession {
 		if sess.ChannelID == channelID {
 			out = append(out, sess)
 		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].IngressID < out[j].IngressID
+	})
+	return out
+}
+
+func (r *LiveSessionRegistry) listAll() []whipSession {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]whipSession, 0, len(r.sessions))
+	for _, sess := range r.sessions {
+		out = append(out, sess)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
@@ -155,25 +183,7 @@ type createWHIPResponse struct {
 	IdleExpiresAt       *time.Time `json:"idle_expires_at,omitempty"`
 }
 
-type channelLiveStream struct {
-	StreamID            string     `json:"stream_id"`
-	ChannelID           string     `json:"channel_id"`
-	RoomName            string     `json:"room_name"`
-	Source              string     `json:"source"`
-	IngressID           string     `json:"ingress_id,omitempty"`
-	ParticipantIdentity string     `json:"participant_identity"`
-	OwnerIdentity       string     `json:"owner_identity,omitempty"`
-	Title               string     `json:"title,omitempty"`
-	Preset              string     `json:"preset,omitempty"`
-	EnableTranscoding   *bool      `json:"enable_transcoding,omitempty"`
-	Status              string     `json:"status"`
-	HasStreamKey        *bool      `json:"has_stream_key,omitempty"`
-	TrackSID            string     `json:"track_sid,omitempty"`
-	HasAudio            bool       `json:"has_audio"`
-	HasVideo            bool       `json:"has_video"`
-	StartedAt           *time.Time `json:"started_at,omitempty"`
-	UpdatedAt           *time.Time `json:"updated_at,omitempty"`
-}
+type channelLiveStream = presence.LiveStream
 
 type channelLiveResponse struct {
 	ChannelID            string              `json:"channel_id"`
@@ -406,32 +416,7 @@ func (s *Server) handleGetChannelLive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sessions := s.liveSessions.listByChannel(ch.ID)
-	streams := make([]channelLiveStream, 0, len(sessions))
-	for _, sess := range sessions {
-		enableTranscoding := sess.EnableTranscoding
-		hasStreamKey := sess.HasStreamKey
-		startedAt := sess.CreatedAt
-		updatedAt := sess.UpdatedAt
-		streams = append(streams, channelLiveStream{
-			StreamID:            sess.IngressID,
-			ChannelID:           sess.ChannelID,
-			RoomName:            sess.RoomName,
-			Source:              liveStreamSourceWHIP,
-			IngressID:           sess.IngressID,
-			ParticipantIdentity: sess.ParticipantIdentity,
-			OwnerIdentity:       sess.OwnerIdentity,
-			Title:               sess.Title,
-			Preset:              sess.Preset,
-			EnableTranscoding:   &enableTranscoding,
-			Status:              sess.Status,
-			HasStreamKey:        &hasStreamKey,
-			HasAudio:            true,
-			HasVideo:            true,
-			StartedAt:           &startedAt,
-			UpdatedAt:           &updatedAt,
-		})
-	}
+	streams := s.mergedLiveStreams(ch.ID, ch.RoomName())
 
 	writeJSON(w, http.StatusOK, channelLiveResponse{
 		ChannelID:            ch.ID,
@@ -442,6 +427,149 @@ func (s *Server) handleGetChannelLive(w http.ResponseWriter, r *http.Request) {
 		ActiveCount:          len(streams),
 		Streams:              streams,
 	})
+}
+
+func (s *Server) mergedLiveStreams(channelIDFilter, roomNameFilter string) []presence.LiveStream {
+	channelIDFilter = strings.TrimSpace(channelIDFilter)
+	roomNameFilter = strings.TrimSpace(roomNameFilter)
+	if roomNameFilter != "" && livekit.IsLoopbackRoom(roomNameFilter) {
+		return []presence.LiveStream{}
+	}
+
+	byKey := make(map[string]presence.LiveStream)
+	if s.presence != nil {
+		for _, st := range s.presence.ListLiveStreams(roomNameFilter) {
+			if livekit.IsLoopbackRoom(st.RoomName) {
+				continue
+			}
+			if st.ChannelID == "" && s.channels != nil {
+				if ch, ok := s.channels.GetByRoomName(st.RoomName); ok {
+					st.ChannelID = ch.ID
+				}
+			}
+			if st.Source == presence.LiveStreamSourceWHIP && st.IngressID != "" && s.liveSessions != nil {
+				if sess, ok := s.liveSessions.get(st.IngressID); ok {
+					st = mergeTrackedWithSession(st, sess)
+				}
+			}
+			if channelIDFilter != "" && st.ChannelID != channelIDFilter {
+				continue
+			}
+			key := st.RoomName + "\x00" + st.StreamID
+			byKey[key] = st
+		}
+	}
+
+	if s.liveSessions != nil {
+		var sessions []whipSession
+		if channelIDFilter != "" {
+			sessions = s.liveSessions.listByChannel(channelIDFilter)
+		} else {
+			sessions = s.liveSessions.listAll()
+		}
+		for _, sess := range sessions {
+			if livekit.IsLoopbackRoom(sess.RoomName) {
+				continue
+			}
+			if roomNameFilter != "" && sess.RoomName != roomNameFilter {
+				continue
+			}
+			key := sess.RoomName + "\x00" + sess.IngressID
+			if _, exists := byKey[key]; exists {
+				continue
+			}
+			byKey[key] = streamFromSession(sess)
+		}
+	}
+
+	out := make([]presence.LiveStream, 0, len(byKey))
+	for _, st := range byKey {
+		out = append(out, st)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ChannelID != out[j].ChannelID {
+			return out[i].ChannelID < out[j].ChannelID
+		}
+		var ti, tj time.Time
+		if out[i].StartedAt != nil {
+			ti = out[i].StartedAt.UTC()
+		}
+		if out[j].StartedAt != nil {
+			tj = out[j].StartedAt.UTC()
+		}
+		if !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		return out[i].StreamID < out[j].StreamID
+	})
+	return out
+}
+
+func streamFromSession(sess whipSession) presence.LiveStream {
+	enableTranscoding := sess.EnableTranscoding
+	hasStreamKey := sess.HasStreamKey
+	startedAt := sess.CreatedAt.UTC()
+	updatedAt := sess.UpdatedAt.UTC()
+	status := sess.Status
+	if status == "" {
+		status = liveStreamStatusPending
+	}
+	return presence.LiveStream{
+		StreamID:            sess.IngressID,
+		ChannelID:           sess.ChannelID,
+		RoomName:            sess.RoomName,
+		Source:              liveStreamSourceWHIP,
+		IngressID:           sess.IngressID,
+		ParticipantIdentity: sess.ParticipantIdentity,
+		OwnerIdentity:       sess.OwnerIdentity,
+		Title:               sess.Title,
+		Preset:              sess.Preset,
+		EnableTranscoding:   &enableTranscoding,
+		Status:              status,
+		HasStreamKey:        &hasStreamKey,
+		HasAudio:            true,
+		HasVideo:            true,
+		StartedAt:           &startedAt,
+		UpdatedAt:           &updatedAt,
+	}
+}
+
+func mergeTrackedWithSession(st presence.LiveStream, sess whipSession) presence.LiveStream {
+	if st.ChannelID == "" {
+		st.ChannelID = sess.ChannelID
+	}
+	if st.RoomName == "" {
+		st.RoomName = sess.RoomName
+	}
+	if st.ParticipantIdentity == "" {
+		st.ParticipantIdentity = sess.ParticipantIdentity
+	}
+	if st.OwnerIdentity == "" {
+		st.OwnerIdentity = sess.OwnerIdentity
+	}
+	if st.Title == "" {
+		st.Title = sess.Title
+	}
+	if st.Preset == "" {
+		st.Preset = sess.Preset
+	}
+	if st.EnableTranscoding == nil {
+		v := sess.EnableTranscoding
+		st.EnableTranscoding = &v
+	}
+	if st.HasStreamKey == nil {
+		v := sess.HasStreamKey
+		st.HasStreamKey = &v
+	}
+	if st.StartedAt == nil && !sess.CreatedAt.IsZero() {
+		v := sess.CreatedAt.UTC()
+		st.StartedAt = &v
+	}
+	if st.UpdatedAt == nil && !sess.UpdatedAt.IsZero() {
+		v := sess.UpdatedAt.UTC()
+		st.UpdatedAt = &v
+	}
+	return st
 }
 
 func (s *Server) handleDeleteChannelWHIP(w http.ResponseWriter, r *http.Request) {
@@ -537,6 +665,9 @@ func (s *Server) handleDeleteChannelWHIP(w http.ResponseWriter, r *http.Request)
 	}
 
 	s.liveSessions.delete(ingressID)
+	if s.presence != nil {
+		s.presence.RemoveLiveStream(ch.RoomName(), ingressID)
+	}
 	if s.eventLog != nil {
 		s.eventLog.Record("whip_ingress_deleted", ingressID, map[string]any{
 			"ingress_id": ingressID,
