@@ -18,6 +18,8 @@ pub mod voice_ai_ffi;
 #[cfg(feature = "gui")]
 pub mod image_gallery;
 #[cfg(feature = "gui")]
+pub mod live_stage_view;
+#[cfg(feature = "gui")]
 pub mod views;
 #[cfg(feature = "gui")]
 pub mod voice_ai_view;

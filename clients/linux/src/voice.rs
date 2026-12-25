@@ -14,9 +14,170 @@ pub use mumbo_voice::channel_switch::{
     ChannelSwitchTransitionSnapshot,
 };
 pub use mumbo_voice::{
-    clamp_loopback_gain, resolve_local_speaking, LocalMicPreviewController, LocalSpeakingInputs,
-    LoopbackMode, LoopbackState, LoopbackTelemetry, ServerLoopbackParams, LOOPBACK_DEFAULT_GAIN,
+    clamp_loopback_gain, resolve_local_speaking, LiveVideoTrackOrigin, LiveVideoTrackSource,
+    LocalMicPreviewController, LocalSpeakingInputs, LoopbackMode, LoopbackState, LoopbackTelemetry,
+    ScreenAudioTrackSource, ScreenSharePreset, ServerLoopbackParams, LOOPBACK_DEFAULT_GAIN,
+    MAX_CONCURRENT_SUBSCRIBED_VIDEO_TRACKS, SCREEN_AUDIO_VOLUME_BACKEND,
 };
+use serde::{Deserialize, Serialize};
+
+/// Metadata returned when polling an RGBA8888 video frame (`[R, G, B, A]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoFrameMeta {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub timestamp_us: i64,
+}
+
+/// Snapshot of local screen-share publishing state matching the `mumbo-voice` C ABI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalScreenShareSnapshot {
+    pub enabled: bool,
+    pub preset: ScreenSharePreset,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub max_bitrate_bps: u64,
+    pub track_sid: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl Default for LocalScreenShareSnapshot {
+    fn default() -> Self {
+        let preset = ScreenSharePreset::default();
+        Self {
+            enabled: false,
+            preset,
+            width: preset.width(),
+            height: preset.height(),
+            fps: preset.fps(),
+            max_bitrate_bps: preset.max_bitrate_bps(),
+            track_sid: None,
+            last_error: None,
+        }
+    }
+}
+
+/// Redacted metadata for a discovered remote video track matching the C ABI schema.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveVideoTrackSnapshot {
+    pub track_sid: String,
+    pub participant_identity: String,
+    pub participant_name: String,
+    pub source: LiveVideoTrackSource,
+    pub origin: LiveVideoTrackOrigin,
+    pub subscribed: bool,
+    pub muted: bool,
+    pub width: u32,
+    pub height: u32,
+    pub simulcasted: bool,
+    pub has_frame: bool,
+    pub last_timestamp_us: i64,
+    pub dropped_frames: u64,
+    pub paired_audio_track_sid: Option<String>,
+    pub screen_audio_volume: f32,
+}
+
+/// Redacted metadata for an independently controlled screen/WHIP audio track.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveScreenAudioTrackSnapshot {
+    pub track_sid: String,
+    pub participant_identity: String,
+    pub source: ScreenAudioTrackSource,
+    pub volume: f32,
+    pub muted: bool,
+    pub effective_enabled: bool,
+    pub volume_backend: String,
+}
+
+/// Strictly redacted snapshot returned by `VoiceTransport::live_tracks_snapshot`,
+/// matching `mumbo_voice_live_tracks_json` verbatim.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveTracksSnapshot {
+    pub max_concurrent_streams: usize,
+    pub subscribed_video_count: usize,
+    pub default_screen_audio_volume: f32,
+    pub local_screen_share: LocalScreenShareSnapshot,
+    pub video_tracks: Vec<LiveVideoTrackSnapshot>,
+    pub screen_audio_tracks: Vec<LiveScreenAudioTrackSnapshot>,
+}
+
+impl Default for LiveTracksSnapshot {
+    fn default() -> Self {
+        Self {
+            max_concurrent_streams: MAX_CONCURRENT_SUBSCRIBED_VIDEO_TRACKS,
+            subscribed_video_count: 0,
+            default_screen_audio_volume: 1.0,
+            local_screen_share: LocalScreenShareSnapshot::default(),
+            video_tracks: Vec::new(),
+            screen_audio_tracks: Vec::new(),
+        }
+    }
+}
+
+fn from_mumbo_voice_live_tracks_snapshot(
+    raw: mumbo_voice::LiveTracksSnapshot,
+) -> LiveTracksSnapshot {
+    LiveTracksSnapshot {
+        max_concurrent_streams: raw.max_concurrent_streams,
+        subscribed_video_count: raw.subscribed_video_count,
+        default_screen_audio_volume: raw.default_screen_audio_volume,
+        local_screen_share: LocalScreenShareSnapshot {
+            enabled: raw.local_screen_share.enabled,
+            preset: raw.local_screen_share.preset,
+            width: raw.local_screen_share.width,
+            height: raw.local_screen_share.height,
+            fps: raw.local_screen_share.fps,
+            max_bitrate_bps: raw.local_screen_share.max_bitrate_bps,
+            track_sid: raw.local_screen_share.track_sid,
+            last_error: raw.local_screen_share.last_error,
+        },
+        video_tracks: raw
+            .video_tracks
+            .into_iter()
+            .map(|t| LiveVideoTrackSnapshot {
+                track_sid: t.track_sid,
+                participant_identity: t.participant_identity,
+                participant_name: t.participant_name,
+                source: t.source,
+                origin: t.origin,
+                subscribed: t.subscribed,
+                muted: t.muted,
+                width: t.width,
+                height: t.height,
+                simulcasted: t.simulcasted,
+                has_frame: t.has_frame,
+                last_timestamp_us: t.last_timestamp_us,
+                dropped_frames: t.dropped_frames,
+                paired_audio_track_sid: t.paired_audio_track_sid,
+                screen_audio_volume: t.screen_audio_volume,
+            })
+            .collect(),
+        screen_audio_tracks: raw
+            .screen_audio_tracks
+            .into_iter()
+            .map(|a| LiveScreenAudioTrackSnapshot {
+                track_sid: a.track_sid,
+                participant_identity: a.participant_identity,
+                source: a.source,
+                volume: a.volume,
+                muted: a.muted,
+                effective_enabled: a.effective_enabled,
+                volume_backend: a.volume_backend,
+            })
+            .collect(),
+    }
+}
+
+fn map_video_stage_error(err: mumbo_voice::VideoStageError) -> VoiceError {
+    match err {
+        mumbo_voice::VideoStageError::LimitExceeded(msg) => {
+            VoiceError::LimitExceeded(sanitize_switch_error(&msg))
+        }
+        other => VoiceError::Transport(sanitize_switch_error(&other.to_string())),
+    }
+}
 
 /// Strictly redacted snapshot of the latest channel switch transition.
 ///
@@ -271,6 +432,8 @@ impl TransmitMode {
 pub enum VoiceError {
     InvalidToken(String),
     NotConnected,
+    /// Maps to `MUMBO_VOICE_ERR_LIMIT` (`-8`), e.g. subscribing to a 3rd video track.
+    LimitExceeded(String),
     Transport(String),
 }
 
@@ -279,6 +442,7 @@ impl fmt::Display for VoiceError {
         match self {
             Self::InvalidToken(msg) => write!(f, "invalid join token: {msg}"),
             Self::NotConnected => f.write_str("voice transport is not connected"),
+            Self::LimitExceeded(msg) => write!(f, "limit exceeded: {msg}"),
             Self::Transport(msg) => write!(f, "voice transport error: {msg}"),
         }
     }
@@ -433,6 +597,51 @@ pub trait VoiceTransport: Send {
         _gate_open: bool,
     ) {
     }
+
+    /// Returns a strictly redacted snapshot of remote video tracks, screen/WHIP
+    /// audio tracks, and local screen-share state.
+    fn live_tracks_snapshot(&self) -> LiveTracksSnapshot {
+        LiveTracksSnapshot::default()
+    }
+
+    /// Explicitly subscribes or unsubscribes a remote video track (`max = 2`).
+    fn set_video_track_subscribed(
+        &mut self,
+        _track_sid: &str,
+        _subscribed: bool,
+    ) -> Result<(), VoiceError> {
+        Ok(())
+    }
+
+    /// Polls the latest decoded RGBA8888 frame into `dst`, auto-resizing `dst`
+    /// on `MUMBO_VOICE_ERR_BUFFER_TOO_SMALL (-9)` and returning `Ok(None)` on
+    /// `MUMBO_VOICE_NO_FRAME (1)`.
+    fn poll_video_frame_rgba(
+        &mut self,
+        _track_sid: &str,
+        _dst: &mut Vec<u8>,
+    ) -> Result<Option<VideoFrameMeta>, VoiceError> {
+        Ok(None)
+    }
+
+    /// Sets independent playback volume for a screen_share/WHIP audio track
+    /// (`None` updates default for current and future tracks).
+    fn set_screen_audio_volume(
+        &mut self,
+        _track_sid: Option<&str>,
+        _volume: f32,
+    ) -> Result<(), VoiceError> {
+        Ok(())
+    }
+
+    /// Enables or disables local Track 1 screen-share publishing.
+    fn set_screen_share_enabled(
+        &mut self,
+        _enabled: bool,
+        _preset_json: Option<&str>,
+    ) -> Result<(), VoiceError> {
+        Ok(())
+    }
 }
 
 /// Offline in-memory [`VoiceTransport`] used for unit tests and UI previews
@@ -456,6 +665,8 @@ pub struct MockVoiceTransport {
     loopback: mumbo_voice::LoopbackController,
     mic_preview: LocalMicPreviewController,
     switch_coordinator: mumbo_voice::channel_switch::ChannelSwitchCoordinator,
+    video_stage: mumbo_voice::VideoStageController,
+    allow_screen_share: bool,
     warm_switch_count: u64,
     disconnect_count: u64,
 }
@@ -481,6 +692,8 @@ impl Default for MockVoiceTransport {
             loopback: mumbo_voice::LoopbackController::default(),
             mic_preview: LocalMicPreviewController::default(),
             switch_coordinator: mumbo_voice::channel_switch::ChannelSwitchCoordinator::new(),
+            video_stage: mumbo_voice::VideoStageController::new(),
+            allow_screen_share: false,
             warm_switch_count: 0,
             disconnect_count: 0,
         }
@@ -491,6 +704,61 @@ impl MockVoiceTransport {
     /// Creates a disconnected mock voice transport.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Seeds a remote video track into the offline mock video stage controller.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_remote_video_track(
+        &mut self,
+        track_sid: impl Into<String>,
+        participant_identity: impl Into<String>,
+        participant_name: impl Into<String>,
+        source: LiveVideoTrackSource,
+        width: u32,
+        height: u32,
+    ) {
+        self.video_stage.upsert_video_track(
+            track_sid.into(),
+            participant_identity.into(),
+            participant_name.into(),
+            source,
+            false,
+            false,
+            width,
+            height,
+            false,
+        );
+    }
+
+    /// Seeds a screen-share/WHIP audio track into the offline mock controller.
+    pub fn seed_screen_audio_track(
+        &mut self,
+        track_sid: impl Into<String>,
+        participant_identity: impl Into<String>,
+    ) {
+        self.video_stage.register_audio_track(
+            track_sid.into(),
+            participant_identity.into(),
+            false,
+            true,
+            false,
+            false,
+        );
+    }
+
+    /// Pushes an RGBA8888 frame into a subscribed mock video track.
+    pub fn push_mock_video_frame_rgba(
+        &mut self,
+        track_sid: &str,
+        width: u32,
+        height: u32,
+        stride: u32,
+        timestamp_us: i64,
+        pixels: &[u8],
+    ) -> Result<(), VoiceError> {
+        self.video_stage
+            .store_video_frame_rgba(track_sid, width, height, stride, timestamp_us, pixels)
+            .map_err(map_video_stage_error)
     }
 
     /// Returns the last configured target Opus bitrate (bps).
@@ -605,6 +873,11 @@ impl VoiceTransport for MockVoiceTransport {
 
         self.mic_preview.force_stop();
         self.loopback.stop();
+        let room_changed = self.active_room_name.as_deref() != Some(token.room_name.as_str());
+        if room_changed {
+            self.video_stage.reset_session();
+        }
+        self.allow_screen_share = token.allow_screen_share;
         self.connection_state = VoiceConnectionState::Connected {
             room_name: token.room_name.clone(),
         };
@@ -634,6 +907,8 @@ impl VoiceTransport for MockVoiceTransport {
     fn disconnect(&mut self) -> Result<(), VoiceError> {
         self.disconnect_count = self.disconnect_count.saturating_add(1);
         self.loopback.stop();
+        self.video_stage.reset_session();
+        self.allow_screen_share = false;
         self.switch_coordinator.invalidate_for_disconnect();
         self.connection_state = VoiceConnectionState::Disconnected;
         self.active_channel_id = None;
@@ -822,6 +1097,76 @@ impl VoiceTransport for MockVoiceTransport {
         self.target_bitrate_bps = target_bitrate_bps.map(mumbo_voice::clamp_bitrate_bps);
         self.hi_res_audio = hi_res_audio;
         self.auto_gain_control = auto_gain_control;
+        Ok(())
+    }
+
+    fn live_tracks_snapshot(&self) -> LiveTracksSnapshot {
+        from_mumbo_voice_live_tracks_snapshot(self.video_stage.snapshot(self.is_deafened))
+    }
+
+    fn set_video_track_subscribed(
+        &mut self,
+        track_sid: &str,
+        subscribed: bool,
+    ) -> Result<(), VoiceError> {
+        let _ = self
+            .video_stage
+            .request_video_track_subscription(track_sid, subscribed)
+            .map_err(map_video_stage_error)?;
+        Ok(())
+    }
+
+    fn poll_video_frame_rgba(
+        &mut self,
+        track_sid: &str,
+        dst: &mut Vec<u8>,
+    ) -> Result<Option<VideoFrameMeta>, VoiceError> {
+        poll_rgba_with_resize(dst, |buf| {
+            self.video_stage.poll_video_frame_rgba(track_sid, buf)
+        })
+    }
+
+    fn set_screen_audio_volume(
+        &mut self,
+        track_sid: Option<&str>,
+        volume: f32,
+    ) -> Result<(), VoiceError> {
+        let _ = self
+            .video_stage
+            .set_screen_audio_volume(track_sid, volume)
+            .map_err(map_video_stage_error)?;
+        Ok(())
+    }
+
+    fn set_screen_share_enabled(
+        &mut self,
+        enabled: bool,
+        preset_json: Option<&str>,
+    ) -> Result<(), VoiceError> {
+        let cfg = mumbo_voice::ScreenSharePublishConfig::parse_json(preset_json)
+            .map_err(map_video_stage_error)?;
+        if enabled {
+            if !matches!(
+                self.connection_state,
+                VoiceConnectionState::Connected { .. }
+            ) {
+                return Err(VoiceError::NotConnected);
+            }
+            if !self.allow_screen_share {
+                return Err(VoiceError::Transport(
+                    "screen share is not permitted in this channel".to_string(),
+                ));
+            }
+            self.video_stage.set_local_screen_share_state(
+                true,
+                cfg.preset,
+                Some("TR_mock_ss".to_string()),
+                None,
+            );
+        } else {
+            self.video_stage
+                .set_local_screen_share_state(false, cfg.preset, None, None);
+        }
         Ok(())
     }
 
@@ -1386,6 +1731,92 @@ impl VoiceTransport for DesktopVoiceAdapter {
             .set_audio_quality(clamped, hi_res_audio, auto_gain_control)
             .map_err(|err| VoiceError::Transport(err.to_string()))
     }
+
+    fn live_tracks_snapshot(&self) -> LiveTracksSnapshot {
+        from_mumbo_voice_live_tracks_snapshot(self.inner.live_tracks_snapshot())
+    }
+
+    fn set_video_track_subscribed(
+        &mut self,
+        track_sid: &str,
+        subscribed: bool,
+    ) -> Result<(), VoiceError> {
+        self.inner
+            .set_video_track_subscribed(track_sid, subscribed)
+            .map_err(map_video_stage_error)
+    }
+
+    fn poll_video_frame_rgba(
+        &mut self,
+        track_sid: &str,
+        dst: &mut Vec<u8>,
+    ) -> Result<Option<VideoFrameMeta>, VoiceError> {
+        poll_rgba_with_resize(dst, |buf| self.inner.poll_video_frame_rgba(track_sid, buf))
+    }
+
+    fn set_screen_audio_volume(
+        &mut self,
+        track_sid: Option<&str>,
+        volume: f32,
+    ) -> Result<(), VoiceError> {
+        let _ = self
+            .inner
+            .set_screen_audio_volume(track_sid, volume)
+            .map_err(map_video_stage_error)?;
+        Ok(())
+    }
+
+    fn set_screen_share_enabled(
+        &mut self,
+        enabled: bool,
+        preset_json: Option<&str>,
+    ) -> Result<(), VoiceError> {
+        let cfg = mumbo_voice::ScreenSharePublishConfig::parse_json(preset_json)
+            .map_err(map_video_stage_error)?;
+        self.inner
+            .set_screen_share_enabled(enabled, cfg)
+            .map_err(map_video_stage_error)
+    }
+}
+
+fn poll_rgba_with_resize<F>(
+    dst: &mut Vec<u8>,
+    mut poll_fn: F,
+) -> Result<Option<VideoFrameMeta>, VoiceError>
+where
+    F: FnMut(
+        &mut [u8],
+    )
+        -> Result<mumbo_voice::video_stage::FrameCopyResult, mumbo_voice::VideoStageError>,
+{
+    for _attempt in 0..2 {
+        match poll_fn(dst.as_mut_slice()) {
+            Ok(meta) => {
+                return Ok(Some(VideoFrameMeta {
+                    width: meta.width,
+                    height: meta.height,
+                    stride: meta.stride,
+                    timestamp_us: meta.timestamp_us,
+                }));
+            }
+            Err(mumbo_voice::VideoStageError::NoFrame) => return Ok(None),
+            Err(mumbo_voice::VideoStageError::BufferTooSmall { height, stride, .. }) => {
+                let needed = (height as usize)
+                    .checked_mul(stride as usize)
+                    .ok_or_else(|| {
+                        VoiceError::Transport("video frame size overflow".to_string())
+                    })?;
+                if needed > mumbo_voice::video_stage::MAX_RGBA_FRAME_BYTES {
+                    return Err(VoiceError::LimitExceeded(
+                        "video frame exceeds max RGBA buffer bound".to_string(),
+                    ));
+                }
+                dst.resize(needed, 0);
+            }
+            Err(other) => return Err(map_video_stage_error(other)),
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -1762,7 +2193,8 @@ mod tests {
             adapter.adapter_config().fast_switch_rpc_method,
             "mumbo.channel.switch"
         );
-        assert!(adapter.adapter_config().auto_subscribe);
+        // #487 changed LiveKitAdapterConfig::default().auto_subscribe to false (on-demand video).
+        assert!(!adapter.adapter_config().auto_subscribe);
 
         // Cold-start invariant: disconnected, no room, no participants, not transmitting.
         assert_eq!(
@@ -2005,5 +2437,104 @@ mod tests {
         );
         let gen_g = transport.begin_channel_switch("ch-g", "mumbo-g", &tok_a.url);
         assert!(gen_g > gen_f);
+    }
+
+    #[test]
+    fn mock_transport_video_stage_enforces_limit_resize_and_volume() {
+        let mut transport = MockVoiceTransport::new();
+        let mut tok = sample_token();
+        tok.allow_screen_share = true;
+        transport.connect(&tok).expect("connect");
+
+        transport.seed_remote_video_track(
+            "TR_v1",
+            "bob",
+            "Bob",
+            LiveVideoTrackSource::ScreenShare,
+            2,
+            2,
+        );
+        transport.seed_remote_video_track(
+            "TR_v2",
+            "whip-obs",
+            "OBS",
+            LiveVideoTrackSource::ScreenShare,
+            2,
+            2,
+        );
+        transport.seed_remote_video_track(
+            "TR_v3",
+            "carol",
+            "Carol",
+            LiveVideoTrackSource::ScreenShare,
+            2,
+            2,
+        );
+        transport.seed_screen_audio_track("TR_a1", "bob");
+
+        // On-demand default: nothing subscribed.
+        assert_eq!(transport.live_tracks_snapshot().subscribed_video_count, 0);
+
+        transport
+            .set_video_track_subscribed("TR_v1", true)
+            .expect("sub 1");
+        transport
+            .set_video_track_subscribed("TR_v2", true)
+            .expect("sub 2");
+        assert!(matches!(
+            transport.set_video_track_subscribed("TR_v3", true),
+            Err(VoiceError::LimitExceeded(_))
+        ));
+
+        // Poll with empty buffer returns Ok(None) when no frame queued.
+        let mut buf = Vec::new();
+        assert_eq!(
+            transport
+                .poll_video_frame_rgba("TR_v1", &mut buf)
+                .expect("no frame"),
+            None
+        );
+
+        // Push 2x2 RGBA frame and poll starting from an empty Vec (tests -9 resize retry).
+        let pixels = vec![255u8; 2 * 2 * 4];
+        transport
+            .push_mock_video_frame_rgba("TR_v1", 2, 2, 8, 1234, &pixels)
+            .expect("push frame");
+        let meta = transport
+            .poll_video_frame_rgba("TR_v1", &mut buf)
+            .expect("poll frame")
+            .expect("frame present");
+        assert_eq!(meta.width, 2);
+        assert_eq!(meta.height, 2);
+        assert_eq!(meta.stride, 8);
+        assert_eq!(buf.len(), 16);
+
+        // Independent screen audio volume & hard-mute backend honesty.
+        transport
+            .set_screen_audio_volume(Some("TR_a1"), 0.0)
+            .expect("mute screen audio");
+        let snap = transport.live_tracks_snapshot();
+        assert_eq!(snap.screen_audio_tracks.len(), 1);
+        assert!(!snap.screen_audio_tracks[0].effective_enabled);
+        assert_eq!(
+            snap.screen_audio_tracks[0].volume_backend,
+            SCREEN_AUDIO_VOLUME_BACKEND
+        );
+
+        // Screen share enable/disable.
+        transport
+            .set_screen_share_enabled(true, Some(r#"{"preset":"1080p60","include_cursor":true}"#))
+            .expect("enable screen share");
+        let snap = transport.live_tracks_snapshot();
+        assert!(snap.local_screen_share.enabled);
+        assert_eq!(
+            snap.local_screen_share.preset,
+            ScreenSharePreset::P1080Fps60
+        );
+
+        // Disconnect clears stage state cleanly.
+        transport.disconnect().expect("disconnect");
+        assert_eq!(transport.live_tracks_snapshot().video_tracks.len(), 0);
+        assert!(!transport.live_tracks_snapshot().local_screen_share.enabled);
     }
 }

@@ -220,6 +220,15 @@ mod tests {
             switch_status: crate::voice::ChannelSwitchStatus::default(),
             switch_target_channel_name: None,
             is_refreshing: false,
+            live_streams_by_channel: HashMap::new(),
+            live_config_by_channel: HashMap::new(),
+            watched_stream_id: None,
+            subscribed_stream_ids: Vec::new(),
+            auto_watch_live: false,
+            stream_audio_overrides: HashMap::new(),
+            has_ephemeral_whip_session: false,
+            live_tracks: crate::state::LiveTracksSnapshot::default(),
+            live_error: None,
         };
 
         let mcp_snap = snapshot_from_session(&session_snap, "mumbo-voice-livekit");

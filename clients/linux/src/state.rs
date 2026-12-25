@@ -21,7 +21,8 @@ use mumbo_voice::{
 };
 
 use crate::api::{
-    ApiError, CreateLoopbackSessionRequest, DecodedSseEvent, HttpTransport, MumboApiClient,
+    ApiError, ChannelLiveResponse, CreateLoopbackSessionRequest, CreateWhipIngressResponse,
+    DecodedSseEvent, HttpTransport, LiveStream, LiveStreamPreset, MumboApiClient,
 };
 pub use crate::api::{ChannelCapabilities, ServerCapabilities};
 use crate::attachments::{
@@ -36,6 +37,11 @@ use crate::voice::{
     is_same_server_origin, resolve_local_speaking, sanitize_switch_error, ChannelSwitchPhase,
     ChannelSwitchStatus, LocalSpeakingInputs, LoopbackState, ParticipantState,
     ServerLoopbackParams, TransmitMode, VoiceError, VoiceTransport,
+};
+pub use crate::voice::{
+    LiveScreenAudioTrackSnapshot, LiveTracksSnapshot, LiveVideoTrackOrigin, LiveVideoTrackSnapshot,
+    LiveVideoTrackSource, LocalScreenShareSnapshot, ScreenAudioTrackSource, ScreenSharePreset,
+    VideoFrameMeta, MAX_CONCURRENT_SUBSCRIBED_VIDEO_TRACKS, SCREEN_AUDIO_VOLUME_BACKEND,
 };
 
 /// Top-level workspace page matching Apple's `MumboWorkspacePage`.
@@ -758,6 +764,131 @@ impl From<VoiceError> for SessionError {
     }
 }
 
+/// Sanitized per-channel live-streaming capability metadata from `GET /live`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelLiveConfig {
+    pub e2ee_enabled: bool,
+    pub whip_available: bool,
+    pub max_concurrent_streams: usize,
+    pub active_count: usize,
+}
+
+impl Default for ChannelLiveConfig {
+    fn default() -> Self {
+        Self {
+            e2ee_enabled: false,
+            whip_available: false,
+            max_concurrent_streams: MAX_CONCURRENT_SUBSCRIBED_VIDEO_TRACKS,
+            active_count: 0,
+        }
+    }
+}
+
+/// Strictly memory-only WHIP ingress session holding a one-time `stream_key`
+/// and `whip_url`. Never serialized, logged, or exposed in `SessionSnapshot` or
+/// MCP debug bridges. Zeroized immediately on `wipe()` or `Drop`.
+pub struct EphemeralWhipSession {
+    pub ingress_id: String,
+    pub channel_id: String,
+    pub room_name: String,
+    whip_url: String,
+    stream_key: String,
+    pub preset: LiveStreamPreset,
+    pub idle_expires_at: Option<String>,
+    pub key_copied: bool,
+}
+
+impl std::fmt::Debug for EphemeralWhipSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EphemeralWhipSession")
+            .field("ingress_id", &self.ingress_id)
+            .field("channel_id", &self.channel_id)
+            .field("room_name", &self.room_name)
+            .field("whip_url", &"[REDACTED]")
+            .field("stream_key", &"[REDACTED]")
+            .field("preset", &self.preset)
+            .field("idle_expires_at", &self.idle_expires_at)
+            .field("key_copied", &self.key_copied)
+            .finish()
+    }
+}
+
+impl EphemeralWhipSession {
+    fn from_response(resp: CreateWhipIngressResponse, preset: LiveStreamPreset) -> Self {
+        Self {
+            ingress_id: resp.ingress_id,
+            channel_id: resp.channel_id,
+            room_name: resp.room_name,
+            whip_url: resp.whip_url,
+            stream_key: resp.stream_key,
+            preset,
+            idle_expires_at: resp.idle_expires_at,
+            key_copied: false,
+        }
+    }
+
+    /// Volatile-zeroizes `stream_key` and `whip_url` and clears session fields.
+    pub fn wipe(&mut self) {
+        mumbo_voice::zeroize_string(&mut self.stream_key);
+        mumbo_voice::zeroize_string(&mut self.whip_url);
+        self.ingress_id.clear();
+        self.channel_id.clear();
+        self.room_name.clear();
+        self.idle_expires_at = None;
+        self.key_copied = false;
+    }
+
+    pub fn whip_url(&self) -> &str {
+        &self.whip_url
+    }
+
+    pub fn stream_key(&self) -> &str {
+        &self.stream_key
+    }
+}
+
+impl Drop for EphemeralWhipSession {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+/// Maps server live-stream / WHIP error codes into clean redacted user messages.
+pub fn map_live_api_error(err: &ApiError) -> String {
+    match err {
+        ApiError::Http { status, code, .. } => match (*status, code.as_str()) {
+            (409, "e2ee_ingress_forbidden") => {
+                "WHIP streaming is disabled in end-to-end encrypted channels. Use Quick Share instead."
+                    .to_string()
+            }
+            (409, "live_stream_limit_reached") => {
+                "This channel has reached its maximum number of active live streams.".to_string()
+            }
+            (403, "screen_share_forbidden") => {
+                "You do not have permission to start a live stream in this channel.".to_string()
+            }
+            (403, "channel_password_required") => {
+                "Enter the channel password to start a WHIP stream.".to_string()
+            }
+            (403, "invalid_channel_password") => {
+                "Incorrect channel password for WHIP stream creation.".to_string()
+            }
+            (503, "ingress_unavailable") => {
+                "WHIP streaming is currently unavailable on this server.".to_string()
+            }
+            (502, "ingress_error") => {
+                "The streaming ingress service failed to process the request. Try again."
+                    .to_string()
+            }
+            (400, "invalid_live_preset") => {
+                "Selected live stream preset is not supported by this server.".to_string()
+            }
+            _ => sanitize_switch_error(&err.to_string()),
+        },
+        _ => sanitize_switch_error(&err.to_string()),
+    }
+}
+
 /// Snapshot of state consumed by GTK4 views and tests.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionSnapshot {
@@ -802,6 +933,16 @@ pub struct SessionSnapshot {
     pub switch_status: ChannelSwitchStatus,
     pub switch_target_channel_name: Option<String>,
     pub is_refreshing: bool,
+    pub live_streams_by_channel: HashMap<String, Vec<LiveStream>>,
+    pub live_config_by_channel: HashMap<String, ChannelLiveConfig>,
+    pub watched_stream_id: Option<String>,
+    pub subscribed_stream_ids: Vec<String>,
+    pub auto_watch_live: bool,
+    pub stream_audio_overrides: HashMap<String, f32>,
+    /// Sanitized boolean indicator only — raw `stream_key` / `whip_url` never leave `EphemeralWhipSession`.
+    pub has_ephemeral_whip_session: bool,
+    pub live_tracks: LiveTracksSnapshot,
+    pub live_error: Option<String>,
 }
 
 impl SessionSnapshot {
@@ -858,6 +999,45 @@ impl SessionSnapshot {
         }
         seen.len()
     }
+
+    /// Returns tracked live streams for `channel_id`.
+    pub fn channel_live_streams(&self, channel_id: &str) -> &[LiveStream] {
+        self.live_streams_by_channel
+            .get(channel_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Counts active (`pending` / `buffering` / `live`) streams in `channel_id`.
+    pub fn channel_live_count(&self, channel_id: &str) -> usize {
+        self.channel_live_streams(channel_id)
+            .iter()
+            .filter(|s| s.status.is_active())
+            .count()
+    }
+
+    /// Returns `true` when `channel_id` has E2EE enabled according to either
+    /// channel capabilities or `GET /live`.
+    pub fn channel_is_e2ee(&self, channel_id: &str) -> bool {
+        self.live_config_by_channel
+            .get(channel_id)
+            .is_some_and(|c| c.e2ee_enabled)
+            || self
+                .channel_capabilities
+                .get(channel_id)
+                .is_some_and(|c| c.e2ee_enabled)
+    }
+
+    /// Returns `true` when WHIP ingress creation is available and allowed on `channel_id`.
+    pub fn channel_whip_available(&self, channel_id: &str) -> bool {
+        if self.channel_is_e2ee(channel_id) {
+            return false;
+        }
+        self.live_config_by_channel
+            .get(channel_id)
+            .map(|c| c.whip_available)
+            .unwrap_or(true)
+    }
 }
 
 /// Session state manager shared by headless tests and the GTK4 UI.
@@ -912,6 +1092,20 @@ pub struct MumboSessionState {
     mixer_tracks: Vec<MixerTrackState>,
     selected_mixer_track: usize,
     voice_ai: Box<dyn crate::voice_ai::VoiceAiBackend>,
+    live_streams_by_channel: HashMap<String, Vec<LiveStream>>,
+    live_config_by_channel: HashMap<String, ChannelLiveConfig>,
+    watched_stream_id: Option<String>,
+    subscribed_stream_ids: Vec<String>,
+    auto_watch_live: bool,
+    stream_audio_overrides: HashMap<String, f32>,
+    ephemeral_whip_session: Option<EphemeralWhipSession>,
+    live_error: Option<String>,
+}
+
+impl Drop for MumboSessionState {
+    fn drop(&mut self) {
+        self.stop_live_media_and_wipe_whip();
+    }
 }
 
 impl MumboSessionState {
@@ -973,6 +1167,14 @@ impl MumboSessionState {
             mixer_tracks: default_mixer_tracks(),
             selected_mixer_track: 0,
             voice_ai: crate::voice_ai_ffi::default_voice_ai_backend(),
+            live_streams_by_channel: HashMap::new(),
+            live_config_by_channel: HashMap::new(),
+            watched_stream_id: None,
+            subscribed_stream_ids: Vec::new(),
+            auto_watch_live: false,
+            stream_audio_overrides: HashMap::new(),
+            ephemeral_whip_session: None,
+            live_error: None,
         }
     }
 
@@ -2130,6 +2332,7 @@ impl MumboSessionState {
             }
             DecodedSseEvent::ChannelDeleted { channel_id } => {
                 if self.voice.active_channel_id() == Some(channel_id.as_str()) {
+                    self.stop_live_media_and_wipe_whip();
                     let _ = self.stop_loopback();
                     self.force_stop_local_mic_preview();
                     let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
@@ -2146,6 +2349,8 @@ impl MumboSessionState {
                 }
                 self.channels.retain(|c| c.id != *channel_id);
                 self.channel_capabilities.remove(channel_id);
+                self.live_streams_by_channel.remove(channel_id);
+                self.live_config_by_channel.remove(channel_id);
                 self.presence.retain(|p| p.channel_id != *channel_id);
                 self.rebuild_filtered_tree();
                 true
@@ -2179,6 +2384,84 @@ impl MumboSessionState {
                 self.presence = participants.clone();
                 true
             }
+            DecodedSseEvent::LiveStreamStarted { live_stream }
+            | DecodedSseEvent::LiveStreamUpdated { live_stream } => {
+                let channel_id = live_stream.channel_id.clone();
+                let list = self
+                    .live_streams_by_channel
+                    .entry(channel_id.clone())
+                    .or_default();
+                if let Some(existing) = list
+                    .iter_mut()
+                    .find(|s| s.stream_id == live_stream.stream_id)
+                {
+                    *existing = live_stream.clone();
+                } else {
+                    list.push(live_stream.clone());
+                }
+                let active_count = list.iter().filter(|s| s.status.is_active()).count();
+                if let Some(cfg) = self.live_config_by_channel.get_mut(&channel_id) {
+                    cfg.active_count = active_count;
+                }
+                // Respect explicit opt-in auto-watch (default false).
+                if self.auto_watch_live
+                    && self.voice.active_channel_id() == Some(channel_id.as_str())
+                    && live_stream.has_video
+                {
+                    let max_streams = self
+                        .live_config_by_channel
+                        .get(&channel_id)
+                        .map(|c| c.max_concurrent_streams)
+                        .unwrap_or(MAX_CONCURRENT_SUBSCRIBED_VIDEO_TRACKS);
+                    if self.subscribed_stream_ids.len() < max_streams {
+                        if let Some(track_sid) = live_stream.track_sid.as_deref() {
+                            if !self.subscribed_stream_ids.iter().any(|s| s == track_sid)
+                                && self
+                                    .voice
+                                    .set_video_track_subscribed(track_sid, true)
+                                    .is_ok()
+                            {
+                                self.subscribed_stream_ids.push(track_sid.to_string());
+                                if self.watched_stream_id.is_none() {
+                                    self.watched_stream_id = Some(track_sid.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            DecodedSseEvent::LiveStreamEnded { live_stream } => {
+                let channel_id = live_stream.channel_id.clone();
+                if let Some(list) = self.live_streams_by_channel.get_mut(&channel_id) {
+                    list.retain(|s| s.stream_id != live_stream.stream_id);
+                    let active_count = list.iter().filter(|s| s.status.is_active()).count();
+                    if let Some(cfg) = self.live_config_by_channel.get_mut(&channel_id) {
+                        cfg.active_count = active_count;
+                    }
+                }
+                let removed_ids: Vec<String> = [
+                    Some(live_stream.stream_id.clone()),
+                    live_stream.track_sid.clone(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                for id in &removed_ids {
+                    if self.subscribed_stream_ids.iter().any(|s| s == id) {
+                        let _ = self.voice.set_video_track_subscribed(id, false);
+                        self.subscribed_stream_ids.retain(|s| s != id);
+                    }
+                }
+                if self
+                    .watched_stream_id
+                    .as_deref()
+                    .is_some_and(|w| removed_ids.iter().any(|r| r == w))
+                {
+                    self.watched_stream_id = self.subscribed_stream_ids.first().cloned();
+                }
+                true
+            }
             DecodedSseEvent::Lag { .. } => false,
         }
     }
@@ -2187,6 +2470,14 @@ impl MumboSessionState {
     /// [`VoiceTransport`] (such as `LiveKitVoiceAdapter` room events).
     pub fn sync_voice_state(&mut self) {
         self.voice.sync_from_backend();
+        if self.ephemeral_whip_session.is_some()
+            && matches!(
+                self.voice.connection_state(),
+                VoiceConnectionState::Disconnected | VoiceConnectionState::Failed { .. }
+            )
+        {
+            self.stop_live_media_and_wipe_whip();
+        }
         if self.switch_status.phase.is_in_flight() && self.active_switch_transport_gen != 0 {
             let transport_status = self.voice.channel_switch_status();
             if transport_status.switch_generation == self.active_switch_transport_gen
@@ -2199,6 +2490,178 @@ impl MumboSessionState {
                 self.switch_status.updated_at_ms = transport_status.updated_at_ms;
             }
         }
+    }
+
+    /// Applies a sanitized `GET /api/v1/channels/{id}/live` response.
+    pub fn apply_channel_live_response(&mut self, resp: ChannelLiveResponse) {
+        let cfg = ChannelLiveConfig {
+            e2ee_enabled: resp.e2ee_enabled,
+            whip_available: resp.whip_available && !resp.e2ee_enabled,
+            max_concurrent_streams: resp.max_concurrent_streams.max(1),
+            active_count: resp.active_count,
+        };
+        self.live_config_by_channel
+            .insert(resp.channel_id.clone(), cfg);
+        self.live_streams_by_channel
+            .insert(resp.channel_id, resp.streams);
+    }
+
+    /// Stores a newly minted one-time WHIP session strictly in memory.
+    /// Any previous session is wiped before replacement.
+    pub fn set_ephemeral_whip_session(
+        &mut self,
+        resp: CreateWhipIngressResponse,
+        preset: LiveStreamPreset,
+    ) {
+        let _ = self.wipe_ephemeral_whip_session();
+        self.live_error = None;
+        self.ephemeral_whip_session = Some(EphemeralWhipSession::from_response(resp, preset));
+    }
+
+    /// Accesses the active ephemeral WHIP session strictly for rendering the
+    /// open `GoLiveDialog`. Callers must never persist, log, or send these
+    /// strings to telemetry/MCP.
+    pub fn ephemeral_whip_session(&self) -> Option<&EphemeralWhipSession> {
+        self.ephemeral_whip_session.as_ref()
+    }
+
+    /// Marks the active one-time WHIP stream key as copied by the user.
+    pub fn mark_whip_key_copied(&mut self) {
+        if let Some(session) = self.ephemeral_whip_session.as_mut() {
+            session.key_copied = true;
+        }
+    }
+
+    /// Volatile-zeroizes and drops any active `EphemeralWhipSession`.
+    /// Returns `(channel_id, ingress_id, bearer_token)` if a remote
+    /// `DELETE /live/whip/{ingressID}` cleanup should be issued.
+    pub fn wipe_ephemeral_whip_session(&mut self) -> Option<(String, String, String)> {
+        let mut session = self.ephemeral_whip_session.take()?;
+        let cleanup = if !session.channel_id.is_empty() && !session.ingress_id.is_empty() {
+            self.active_join_token
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .map(|tok| {
+                    (
+                        session.channel_id.clone(),
+                        session.ingress_id.clone(),
+                        tok.to_string(),
+                    )
+                })
+        } else {
+            None
+        };
+        session.wipe();
+        cleanup
+    }
+
+    /// Stops local screen share, unsubscribes watched video tracks, and
+    /// immediately volatile-zeroizes any in-memory WHIP session.
+    pub fn stop_live_media_and_wipe_whip(&mut self) {
+        let _ = self.wipe_ephemeral_whip_session();
+        let _ = self.voice.set_screen_share_enabled(false, None);
+        let subs: Vec<String> = std::mem::take(&mut self.subscribed_stream_ids);
+        for track_sid in subs {
+            let _ = self.voice.set_video_track_subscribed(&track_sid, false);
+        }
+        self.watched_stream_id = None;
+        self.live_error = None;
+    }
+
+    /// Subscribes on-demand to a remote video track (`max = 2` concurrent).
+    pub fn watch_live_stream(&mut self, track_sid: &str) -> Result<(), SessionError> {
+        let trimmed = track_sid.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        self.voice.set_video_track_subscribed(trimmed, true)?;
+        if !self.subscribed_stream_ids.iter().any(|s| s == trimmed) {
+            self.subscribed_stream_ids.push(trimmed.to_string());
+        }
+        self.watched_stream_id = Some(trimmed.to_string());
+        self.live_error = None;
+        Ok(())
+    }
+
+    /// Unsubscribes from a remote video track and promotes the remaining
+    /// subscribed track (if any) as focused.
+    pub fn unwatch_live_stream(&mut self, track_sid: &str) -> Result<(), SessionError> {
+        let trimmed = track_sid.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        self.voice.set_video_track_subscribed(trimmed, false)?;
+        self.subscribed_stream_ids.retain(|s| s != trimmed);
+        if self.watched_stream_id.as_deref() == Some(trimmed) {
+            self.watched_stream_id = self.subscribed_stream_ids.first().cloned();
+        }
+        Ok(())
+    }
+
+    /// Selects focus among already-subscribed streams without altering subscriptions.
+    pub fn focus_live_stream(&mut self, track_sid: Option<String>) {
+        self.watched_stream_id = track_sid;
+    }
+
+    /// Sets independent screen/WHIP audio volume (clamped to `[0.0, 1.0]` for transport).
+    pub fn set_stream_audio_volume(
+        &mut self,
+        track_sid: Option<&str>,
+        volume: f32,
+    ) -> Result<(), SessionError> {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if let Some(sid) = track_sid.map(str::trim).filter(|s| !s.is_empty()) {
+            self.stream_audio_overrides.insert(sid.to_string(), clamped);
+            self.voice.set_screen_audio_volume(Some(sid), clamped)?;
+        } else {
+            self.voice.set_screen_audio_volume(None, clamped)?;
+        }
+        Ok(())
+    }
+
+    /// Enables or disables local Track 1 screen share publishing.
+    pub fn set_screen_share_enabled(
+        &mut self,
+        enabled: bool,
+        preset_json: Option<&str>,
+    ) -> Result<(), SessionError> {
+        match self.voice.set_screen_share_enabled(enabled, preset_json) {
+            Ok(()) => {
+                self.live_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                let redacted = sanitize_switch_error(&err.to_string());
+                self.live_error = Some(redacted.clone());
+                Err(SessionError::Voice(match err {
+                    VoiceError::LimitExceeded(_) => VoiceError::LimitExceeded(redacted),
+                    VoiceError::InvalidToken(_) => VoiceError::InvalidToken(redacted),
+                    VoiceError::NotConnected => VoiceError::NotConnected,
+                    VoiceError::Transport(_) => VoiceError::Transport(redacted),
+                }))
+            }
+        }
+    }
+
+    pub fn set_auto_watch_live(&mut self, enabled: bool) {
+        self.auto_watch_live = enabled;
+    }
+
+    pub fn set_live_error(&mut self, error: Option<String>) {
+        self.live_error = error.map(|s| sanitize_switch_error(&s));
+    }
+
+    /// Polls the latest RGBA8888 frame for `track_sid` from the active transport.
+    pub fn poll_video_frame_rgba(
+        &mut self,
+        track_sid: &str,
+        dst: &mut Vec<u8>,
+    ) -> Result<Option<VideoFrameMeta>, SessionError> {
+        Ok(self.voice.poll_video_frame_rgba(track_sid, dst)?)
     }
 
     /// Commits a created channel and refreshed tree fetched outside the session lock.
@@ -2280,6 +2743,7 @@ impl MumboSessionState {
         match switch_res {
             Ok(false) => Ok(false),
             Ok(true) => {
+                self.stop_live_media_and_wipe_whip();
                 self.clear_active_join_token();
                 self.active_join_token = Some(token.token.clone());
                 self.active_voice_url = Some(token.url.clone());
@@ -2315,6 +2779,7 @@ impl MumboSessionState {
                 ) && self.voice.active_channel_id().map(str::to_string)
                     == prev_channel;
                 if !still_connected {
+                    self.stop_live_media_and_wipe_whip();
                     self.clear_active_join_token();
                     self.active_voice_url = None;
                 }
@@ -2326,6 +2791,7 @@ impl MumboSessionState {
                 Err(SessionError::Voice(match err {
                     VoiceError::InvalidToken(_) => VoiceError::InvalidToken(redacted),
                     VoiceError::NotConnected => VoiceError::NotConnected,
+                    VoiceError::LimitExceeded(_) => VoiceError::LimitExceeded(redacted),
                     VoiceError::Transport(_) => VoiceError::Transport(redacted),
                 }))
             }
@@ -2345,6 +2811,7 @@ impl MumboSessionState {
 
     /// Disconnects from both the voice transport and control-plane session.
     pub fn disconnect(&mut self) -> Result<(), SessionError> {
+        self.stop_live_media_and_wipe_whip();
         let _ = self.stop_loopback();
         self.force_stop_local_mic_preview();
         let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
@@ -2361,6 +2828,9 @@ impl MumboSessionState {
         self.is_connected = false;
         self.selected_channel_id = None;
         self.channel_capabilities.clear();
+        self.live_streams_by_channel.clear();
+        self.live_config_by_channel.clear();
+        self.stream_audio_overrides.clear();
         self.messages_by_channel.clear();
         self.pending_attachments.clear();
         self.attachment_metadata.clear();
@@ -2472,6 +2942,7 @@ impl MumboSessionState {
     }
 
     pub fn leave_channel(&mut self) -> Result<(), SessionError> {
+        self.stop_live_media_and_wipe_whip();
         let _ = self.stop_loopback();
         self.force_stop_local_mic_preview();
         let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
@@ -2600,6 +3071,15 @@ impl MumboSessionState {
             switch_status: self.switch_status.clone(),
             switch_target_channel_name: self.switch_target_channel_name.clone(),
             is_refreshing: self.is_refreshing,
+            live_streams_by_channel: self.live_streams_by_channel.clone(),
+            live_config_by_channel: self.live_config_by_channel.clone(),
+            watched_stream_id: self.watched_stream_id.clone(),
+            subscribed_stream_ids: self.subscribed_stream_ids.clone(),
+            auto_watch_live: self.auto_watch_live,
+            stream_audio_overrides: self.stream_audio_overrides.clone(),
+            has_ephemeral_whip_session: self.ephemeral_whip_session.is_some(),
+            live_tracks: self.voice.live_tracks_snapshot(),
+            live_error: self.live_error.clone(),
         }
     }
 
@@ -4064,5 +4544,123 @@ mod tests {
         let dbg = format!("{:?}", session.snapshot().switch_status);
         assert!(!dbg.contains(fake_jwt));
         assert!(!dbg.contains("a:b@"));
+    }
+
+    #[test]
+    fn live_streams_sse_ephemeral_whip_zeroization_and_error_mapping() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let token = mumbo_core::JoinTokenResponse {
+            url: "ws://127.0.0.1:7880".to_string(),
+            token: "join-jwt-1".to_string(),
+            channel_id: "studio".to_string(),
+            room_name: "mumbo-studio".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            allow_screen_share: true,
+            allow_video: true,
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            expires_at: "2026-12-25T00:00:00Z".to_string(),
+        };
+        session.apply_join_token("studio", &token).expect("join");
+
+        // Store one-time WHIP session strictly in memory; never exposed in snapshot Debug.
+        session.set_ephemeral_whip_session(
+            CreateWhipIngressResponse {
+                ingress_id: "IN_7".to_string(),
+                channel_id: "studio".to_string(),
+                room_name: "mumbo-studio".to_string(),
+                participant_identity: "whip-alice".to_string(),
+                owner_identity: "alice".to_string(),
+                title: "OBS".to_string(),
+                preset: LiveStreamPreset::Bypass,
+                enable_transcoding: false,
+                whip_url: "https://whip.demo.local/w".to_string(),
+                stream_key: "super-secret-whip-key".to_string(),
+                has_stream_key: true,
+                status: crate::api::LiveStreamStatus::Pending,
+                created_at: "2026-12-25T00:00:00Z".to_string(),
+                idle_expires_at: None,
+            },
+            LiveStreamPreset::Bypass,
+        );
+        let snap = session.snapshot();
+        assert!(snap.has_ephemeral_whip_session);
+        let snap_dbg = format!("{snap:?}");
+        assert!(!snap_dbg.contains("super-secret-whip-key"));
+        assert!(!snap_dbg.contains("whip.demo.local"));
+
+        // Direct wipe returns cleanup tuple and zeroes session.
+        let cleanup = session.wipe_ephemeral_whip_session().expect("cleanup");
+        assert_eq!(cleanup.0, "studio");
+        assert_eq!(cleanup.1, "IN_7");
+        assert_eq!(cleanup.2, "join-jwt-1");
+        assert!(!session.snapshot().has_ephemeral_whip_session);
+
+        // SSE lifecycle updates channel live counts.
+        let live_stream = LiveStream {
+            stream_id: "s1".to_string(),
+            channel_id: "studio".to_string(),
+            room_name: "mumbo-studio".to_string(),
+            source: crate::api::LiveStreamSource::Whip,
+            ingress_id: Some("IN_7".to_string()),
+            participant_identity: "whip-alice".to_string(),
+            owner_identity: Some("alice".to_string()),
+            title: Some("OBS".to_string()),
+            preset: Some(LiveStreamPreset::Bypass),
+            enable_transcoding: Some(false),
+            status: crate::api::LiveStreamStatus::Live,
+            has_stream_key: Some(true),
+            track_sid: Some("TR_v1".to_string()),
+            has_audio: true,
+            has_video: true,
+            started_at: None,
+            updated_at: None,
+        };
+        assert!(
+            session.apply_sse_event(&DecodedSseEvent::LiveStreamStarted {
+                live_stream: live_stream.clone(),
+            })
+        );
+        assert_eq!(session.snapshot().channel_live_count("studio"), 1);
+        assert!(session.apply_sse_event(&DecodedSseEvent::LiveStreamEnded { live_stream }));
+        assert_eq!(session.snapshot().channel_live_count("studio"), 0);
+
+        // Leave channel wipes any active WHIP session automatically.
+        session.set_ephemeral_whip_session(
+            CreateWhipIngressResponse {
+                ingress_id: "IN_8".to_string(),
+                channel_id: "studio".to_string(),
+                room_name: "mumbo-studio".to_string(),
+                participant_identity: "whip-alice".to_string(),
+                owner_identity: "alice".to_string(),
+                title: "OBS2".to_string(),
+                preset: LiveStreamPreset::P720Fps30,
+                enable_transcoding: true,
+                whip_url: "https://whip.demo.local/w2".to_string(),
+                stream_key: "super-secret-whip-key-2".to_string(),
+                has_stream_key: true,
+                status: crate::api::LiveStreamStatus::Pending,
+                created_at: "2026-12-25T00:00:00Z".to_string(),
+                idle_expires_at: None,
+            },
+            LiveStreamPreset::P720Fps30,
+        );
+        session.leave_channel().expect("leave");
+        assert!(!session.snapshot().has_ephemeral_whip_session);
+
+        // Error mapping covers 409/403/503/502/400 cleanly.
+        let e2ee_msg = map_live_api_error(&ApiError::Http {
+            status: 409,
+            code: "e2ee_ingress_forbidden".to_string(),
+            message: "forbidden".to_string(),
+        });
+        assert!(e2ee_msg.contains("Quick Share"));
+        let limit_msg = map_live_api_error(&ApiError::Http {
+            status: 409,
+            code: "live_stream_limit_reached".to_string(),
+            message: "limit".to_string(),
+        });
+        assert!(limit_msg.contains("maximum"));
     }
 }

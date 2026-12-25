@@ -117,7 +117,202 @@ pub const SSE_EVENT_CHANNEL_CREATED: &str = "channel_created";
 pub const SSE_EVENT_CHANNEL_UPDATED: &str = "channel_updated";
 pub const SSE_EVENT_CHANNEL_DELETED: &str = "channel_deleted";
 pub const SSE_EVENT_PRESENCE_UPDATED: &str = "presence_updated";
+pub const SSE_EVENT_LIVE_STREAM_STARTED: &str = "live_stream_started";
+pub const SSE_EVENT_LIVE_STREAM_UPDATED: &str = "live_stream_updated";
+pub const SSE_EVENT_LIVE_STREAM_ENDED: &str = "live_stream_ended";
 pub const SSE_EVENT_LAG: &str = "lag";
+
+/// Dual-track live stream origin (`screen_share` direct publish vs `whip` ingress).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveStreamSource {
+    ScreenShare,
+    Whip,
+}
+
+impl LiveStreamSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ScreenShare => "screen_share",
+            Self::Whip => "whip",
+        }
+    }
+
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::ScreenShare => "SCREEN",
+            Self::Whip => "WHIP",
+        }
+    }
+}
+
+/// Supported WHIP live stream encoding presets (`protocol/openapi.yaml`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LiveStreamPreset {
+    #[default]
+    #[serde(rename = "bypass")]
+    Bypass,
+    #[serde(rename = "720p30")]
+    P720Fps30,
+    #[serde(rename = "1080p60")]
+    P1080Fps60,
+}
+
+impl LiveStreamPreset {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bypass => "bypass",
+            Self::P720Fps30 => "720p30",
+            Self::P1080Fps60 => "1080p60",
+        }
+    }
+
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Bypass => "Bypass",
+            Self::P720Fps30 => "720p30",
+            Self::P1080Fps60 => "1080p60",
+        }
+    }
+}
+
+/// Lifecycle state for a tracked channel live stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveStreamStatus {
+    Pending,
+    Buffering,
+    Live,
+    Ending,
+    Error,
+}
+
+impl LiveStreamStatus {
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Pending | Self::Buffering | Self::Live)
+    }
+}
+
+/// Sanitized live stream entry returned by `GET /api/v1/channels/{id}/live`
+/// and `live_stream_*` SSE events. Strictly omits `stream_key` and `whip_url`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveStream {
+    pub stream_id: String,
+    pub channel_id: String,
+    pub room_name: String,
+    pub source: LiveStreamSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_id: Option<String>,
+    pub participant_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<LiveStreamPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_transcoding: Option<bool>,
+    pub status: LiveStreamStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_stream_key: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_sid: Option<String>,
+    #[serde(default)]
+    pub has_audio: bool,
+    #[serde(default)]
+    pub has_video: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+/// Sanitized response for `GET /api/v1/channels/{id}/live`.
+/// Strictly omits `stream_key` and `whip_url`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelLiveResponse {
+    pub channel_id: String,
+    pub room_name: String,
+    pub e2ee_enabled: bool,
+    pub whip_available: bool,
+    pub max_concurrent_streams: usize,
+    pub active_count: usize,
+    #[serde(default)]
+    pub streams: Vec<LiveStream>,
+}
+
+/// Request payload for `POST /api/v1/channels/{id}/live/whip`.
+/// `Debug` strictly redacts `password`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateWhipIngressRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<LiveStreamPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+impl fmt::Debug for CreateWhipIngressRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateWhipIngressRequest")
+            .field("title", &self.title)
+            .field("preset", &self.preset)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// One-time response for `POST /api/v1/channels/{id}/live/whip`.
+/// `Debug` strictly redacts `whip_url` and `stream_key`.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct CreateWhipIngressResponse {
+    pub ingress_id: String,
+    pub channel_id: String,
+    pub room_name: String,
+    pub participant_identity: String,
+    pub owner_identity: String,
+    pub title: String,
+    pub preset: LiveStreamPreset,
+    pub enable_transcoding: bool,
+    pub whip_url: String,
+    pub stream_key: String,
+    pub has_stream_key: bool,
+    pub status: LiveStreamStatus,
+    pub created_at: String,
+    #[serde(default)]
+    pub idle_expires_at: Option<String>,
+}
+
+impl fmt::Debug for CreateWhipIngressResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateWhipIngressResponse")
+            .field("ingress_id", &self.ingress_id)
+            .field("channel_id", &self.channel_id)
+            .field("room_name", &self.room_name)
+            .field("participant_identity", &self.participant_identity)
+            .field("owner_identity", &self.owner_identity)
+            .field("title", &self.title)
+            .field("preset", &self.preset)
+            .field("enable_transcoding", &self.enable_transcoding)
+            .field("whip_url", &"[REDACTED]")
+            .field("stream_key", &"[REDACTED]")
+            .field("has_stream_key", &self.has_stream_key)
+            .field("status", &self.status)
+            .field("created_at", &self.created_at)
+            .field("idle_expires_at", &self.idle_expires_at)
+            .finish()
+    }
+}
+
+/// Response payload for `DELETE /api/v1/channels/{id}/live/whip/{ingressID}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteWhipIngressResponse {
+    pub ingress_id: String,
+    pub channel_id: String,
+    pub room_name: String,
+    pub deleted: bool,
+}
 
 /// Wire-format JSON payload for `GET /api/v1/events` frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +365,15 @@ pub enum DecodedSseEvent {
         identity: Option<String>,
         action: Option<String>,
         participants: Vec<PresenceParticipant>,
+    },
+    LiveStreamStarted {
+        live_stream: LiveStream,
+    },
+    LiveStreamUpdated {
+        live_stream: LiveStream,
+    },
+    LiveStreamEnded {
+        live_stream: LiveStream,
     },
     Lag {
         reason: String,
@@ -394,6 +598,21 @@ pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
                     .map(str::to_string),
                 participants,
             })
+        }
+        SSE_EVENT_LIVE_STREAM_STARTED
+        | SSE_EVENT_LIVE_STREAM_UPDATED
+        | SSE_EVENT_LIVE_STREAM_ENDED => {
+            let stream_val = payload.get("live_stream")?;
+            let live_stream: LiveStream = serde_json::from_value(stream_val.clone()).ok()?;
+            match event_type {
+                SSE_EVENT_LIVE_STREAM_STARTED => {
+                    Some(DecodedSseEvent::LiveStreamStarted { live_stream })
+                }
+                SSE_EVENT_LIVE_STREAM_UPDATED => {
+                    Some(DecodedSseEvent::LiveStreamUpdated { live_stream })
+                }
+                _ => Some(DecodedSseEvent::LiveStreamEnded { live_stream }),
+            }
         }
         _ => None,
     }
@@ -1188,6 +1407,124 @@ impl MumboApiClient {
     pub fn list_presence(&self) -> Result<Vec<PresenceParticipant>, ApiError> {
         let resp: PresenceResponse = self.get_json("/api/v1/presence")?;
         Ok(resp.participants)
+    }
+
+    /// `GET /api/v1/channels/{id}/live` (public or optional Bearer join JWT).
+    /// Response strictly omits `stream_key` and `whip_url`.
+    pub fn list_channel_live_streams(
+        &self,
+        channel_id: &str,
+        bearer_token: Option<&str>,
+    ) -> Result<ChannelLiveResponse, ApiError> {
+        let trimmed = channel_id.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty".to_string(),
+            ));
+        }
+        let encoded = percent_encode_path_segment(trimmed);
+        let mut req = HttpRequest::new(
+            "GET",
+            format!("{}/api/v1/channels/{encoded}/live", self.base_url),
+            None,
+        );
+        if let Some(tok) = bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
+            let auth_header = build_bearer_header(tok)?;
+            req.headers.push(("Authorization".to_string(), auth_header));
+        }
+        let resp = self.transport.send(&req)?;
+        decode_json_response_with_secret(&resp, bearer_token)
+    }
+
+    /// `POST /api/v1/channels/{id}/live/whip` (requires Bearer join JWT).
+    /// Returns a one-time `stream_key` that callers must keep strictly in memory
+    /// and zeroize immediately when stopped, reset, dismissed, or disconnected.
+    pub fn create_whip_ingress(
+        &self,
+        channel_id: &str,
+        bearer_token: &str,
+        request: &CreateWhipIngressRequest,
+    ) -> Result<CreateWhipIngressResponse, ApiError> {
+        let trimmed = channel_id.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty".to_string(),
+            ));
+        }
+        if let Some(title) = request.title.as_deref() {
+            if title.chars().count() > 128 {
+                return Err(ApiError::InvalidArgument(
+                    "WHIP stream title must be 128 characters or fewer".to_string(),
+                ));
+            }
+        }
+        let auth_header = build_bearer_header(bearer_token)?;
+        let encoded = percent_encode_path_segment(trimmed);
+        let body = serde_json::to_vec(request)
+            .map_err(|err| ApiError::Json(format!("encode request: {err}")))?;
+        let mut req = HttpRequest::new(
+            "POST",
+            format!("{}/api/v1/channels/{encoded}/live/whip", self.base_url),
+            Some(body),
+        );
+        req.headers.push(("Authorization".to_string(), auth_header));
+        let resp = self.transport.send(&req)?;
+        let secret = request.password.as_deref().or(Some(bearer_token));
+        let mut decoded: CreateWhipIngressResponse =
+            decode_json_response_with_secret(&resp, secret).map_err(|err| {
+                // Ensure neither bearer token nor password leaks in error strings.
+                match err {
+                    ApiError::Http {
+                        status,
+                        code,
+                        message,
+                    } => ApiError::Http {
+                        status,
+                        code,
+                        message: redact_error_message(&message, Some(bearer_token)),
+                    },
+                    other => other,
+                }
+            })?;
+        // Never allow trailing whitespace or accidental empty keys to slip silently.
+        decoded.whip_url = decoded.whip_url.trim().to_string();
+        decoded.stream_key = decoded.stream_key.trim().to_string();
+        Ok(decoded)
+    }
+
+    /// `DELETE /api/v1/channels/{id}/live/whip/{ingressID}` (requires Bearer join JWT).
+    pub fn delete_whip_ingress(
+        &self,
+        channel_id: &str,
+        bearer_token: &str,
+        ingress_id: &str,
+    ) -> Result<DeleteWhipIngressResponse, ApiError> {
+        let ch_trimmed = channel_id.trim();
+        if ch_trimmed.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty".to_string(),
+            ));
+        }
+        let ing_trimmed = ingress_id.trim();
+        if ing_trimmed.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "ingress id must not be empty".to_string(),
+            ));
+        }
+        let auth_header = build_bearer_header(bearer_token)?;
+        let enc_ch = percent_encode_path_segment(ch_trimmed);
+        let enc_ing = percent_encode_path_segment(ing_trimmed);
+        let mut req = HttpRequest::new(
+            "DELETE",
+            format!(
+                "{}/api/v1/channels/{enc_ch}/live/whip/{enc_ing}",
+                self.base_url
+            ),
+            None,
+        );
+        req.headers.push(("Authorization".to_string(), auth_header));
+        let resp = self.transport.send(&req)?;
+        decode_json_response_with_secret(&resp, Some(bearer_token))
     }
 
     /// `POST /api/v1/attachments` (`multipart/form-data`, requires bearer join JWT).
@@ -2762,5 +3099,124 @@ mod tests {
             .expect_err("500");
         assert!(!err3.to_string().contains(jwt));
         assert!(err3.to_string().contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn live_stream_sse_decodes_and_strips_any_secret_fields() {
+        let cases = [
+            (SSE_EVENT_LIVE_STREAM_STARTED, "started"),
+            (SSE_EVENT_LIVE_STREAM_UPDATED, "updated"),
+            (SSE_EVENT_LIVE_STREAM_ENDED, "ended"),
+        ];
+        for (ev_type, label) in cases {
+            let frame = SseFrame {
+                id: Some("42".to_string()),
+                event: Some(ev_type.to_string()),
+                data: format!(
+                    r#"{{"id":42,"timestamp":"2026-12-25T00:00:00Z","type":"{ev_type}","live_stream":{{"stream_id":"s1","channel_id":"studio","room_name":"mumbo-studio","source":"whip","ingress_id":"IN_1","participant_identity":"whip-1","title":"OBS Feed","preset":"bypass","enable_transcoding":false,"status":"live","has_stream_key":true,"track_sid":"TR_v1","has_audio":true,"has_video":true,"stream_key":"super-secret-key","whip_url":"https://whip.internal/secret"}}}}"#
+                ),
+            };
+            let decoded = decode_sse_frame(&frame).unwrap_or_else(|| panic!("decode {label}"));
+            let stream = match decoded {
+                DecodedSseEvent::LiveStreamStarted { live_stream }
+                    if ev_type == SSE_EVENT_LIVE_STREAM_STARTED =>
+                {
+                    live_stream
+                }
+                DecodedSseEvent::LiveStreamUpdated { live_stream }
+                    if ev_type == SSE_EVENT_LIVE_STREAM_UPDATED =>
+                {
+                    live_stream
+                }
+                DecodedSseEvent::LiveStreamEnded { live_stream }
+                    if ev_type == SSE_EVENT_LIVE_STREAM_ENDED =>
+                {
+                    live_stream
+                }
+                other => panic!("unexpected event for {label}: {other:?}"),
+            };
+            assert_eq!(stream.stream_id, "s1");
+            assert_eq!(stream.source, LiveStreamSource::Whip);
+            assert_eq!(stream.preset, Some(LiveStreamPreset::Bypass));
+            assert_eq!(stream.status, LiveStreamStatus::Live);
+            let reencoded = serde_json::to_string(&stream).expect("serialize");
+            assert!(!reencoded.contains("super-secret-key"));
+            assert!(!reencoded.contains("whip.internal"));
+        }
+    }
+
+    #[test]
+    fn live_stream_http_endpoints_and_secret_redaction() {
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            json_response(
+                200,
+                r#"{"channel_id":"studio","room_name":"mumbo-studio","e2ee_enabled":false,"whip_available":true,"max_concurrent_streams":2,"active_count":1,"streams":[{"stream_id":"s1","channel_id":"studio","room_name":"mumbo-studio","source":"screen_share","participant_identity":"bob","title":"Bob Screen","preset":"1080p60","status":"live","track_sid":"TR_1","has_audio":true,"has_video":true}]}"#,
+            ),
+            json_response(
+                201,
+                r#"{"ingress_id":"IN_42","channel_id":"studio","room_name":"mumbo-studio","participant_identity":"whip-alice","owner_identity":"alice","title":"OBS","preset":"720p30","enable_transcoding":true,"whip_url":"https://whip.demo.local/w","stream_key":"one-time-sk-999","has_stream_key":true,"status":"pending","created_at":"2026-12-25T00:00:00Z","idle_expires_at":"2026-12-25T00:15:00Z"}"#,
+            ),
+            json_response(
+                409,
+                r#"{"error":{"code":"e2ee_ingress_forbidden","message":"WHIP is disabled in E2EE channels"}}"#,
+            ),
+            json_response(
+                200,
+                r#"{"ingress_id":"IN_42","channel_id":"studio","room_name":"mumbo-studio","deleted":true}"#,
+            ),
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock.clone()).unwrap();
+
+        let listed = client
+            .list_channel_live_streams("studio", None)
+            .expect("list live");
+        assert_eq!(listed.max_concurrent_streams, 2);
+        assert_eq!(listed.active_count, 1);
+        assert!(listed.whip_available);
+        assert!(!listed.e2ee_enabled);
+        assert_eq!(listed.streams[0].source, LiveStreamSource::ScreenShare);
+
+        let req = CreateWhipIngressRequest {
+            title: Some("OBS".to_string()),
+            preset: Some(LiveStreamPreset::P720Fps30),
+            password: Some("chan-secret".to_string()),
+        };
+        assert!(!format!("{req:?}").contains("chan-secret"));
+
+        let created = client
+            .create_whip_ingress("studio", "join-jwt-abc", &req)
+            .expect("create whip");
+        assert_eq!(created.ingress_id, "IN_42");
+        assert_eq!(created.preset, LiveStreamPreset::P720Fps30);
+        assert_eq!(created.stream_key, "one-time-sk-999");
+        let dbg = format!("{created:?}");
+        assert!(!dbg.contains("one-time-sk-999"));
+        assert!(!dbg.contains("whip.demo.local"));
+
+        let err = client
+            .create_whip_ingress("lobby", "join-jwt-abc", &req)
+            .expect_err("409 e2ee");
+        assert!(matches!(
+            err,
+            ApiError::Http { status: 409, ref code, .. } if code == "e2ee_ingress_forbidden"
+        ));
+
+        let deleted = client
+            .delete_whip_ingress("studio", "join-jwt-abc", "IN_42")
+            .expect("delete whip");
+        assert!(deleted.deleted);
+
+        let recorded = mock.recorded();
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(recorded[0].method, "GET");
+        assert!(recorded[0].url.ends_with("/api/v1/channels/studio/live"));
+        assert_eq!(recorded[1].method, "POST");
+        assert!(recorded[1]
+            .url
+            .ends_with("/api/v1/channels/studio/live/whip"));
+        assert_eq!(recorded[3].method, "DELETE");
+        assert!(recorded[3]
+            .url
+            .ends_with("/api/v1/channels/studio/live/whip/IN_42"));
     }
 }
