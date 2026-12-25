@@ -59,6 +59,14 @@ services:
       # MUMBO_REDIS_ADDR expects host:port without a redis:// scheme prefix.
       # MUMBO_REDIS_ADDR: "redis:6379"
       # MUMBO_METRICS_ADDR: "127.0.0.1:9090"
+      # Optional S3-compatible attachment storage (pair with --profile object-storage):
+      # MUMBO_ATTACHMENT_S3_BUCKET: "mumbo-attachments"
+      # MUMBO_ATTACHMENT_S3_ENDPOINT: "http://minio:9000"
+      # MUMBO_ATTACHMENT_S3_REGION: "us-east-1"
+      # MUMBO_ATTACHMENT_S3_PREFIX: "mumbo/attachments"
+      # MUMBO_ATTACHMENT_S3_PATH_STYLE: "true"
+      # MUMBO_ATTACHMENT_S3_ACCESS_KEY_ID: "${MUMBO_ATTACHMENT_S3_ACCESS_KEY_ID}"
+      # MUMBO_ATTACHMENT_S3_SECRET_ACCESS_KEY: "${MUMBO_ATTACHMENT_S3_SECRET_ACCESS_KEY}"
     ports:
       - "127.0.0.1:8080:8080"
 
@@ -169,5 +177,32 @@ services:
         echo "Mount your livekit-agents worker or set build:/image: — see deploy/README.md."
         echo "Note: LiveKit Inference is Cloud-only; configure your own STT/LLM/TTS endpoints."
 
+  # Optional local S3-compatible object storage (MinIO) for attachment testing.
+  # Not started by default; enable explicitly with:
+  #   docker compose -f deploy/docker-compose.dev.yml --profile object-storage up -d
+  minio:
+    profiles: ["object-storage"]
+    # Pinned to verified multi-arch release tag (never use :latest).
+    # Upgrade policy: verify target release tag before bumping; note MinIO
+    # switched community releases to source-only after Oct 2025.
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    container_name: mumbo-minio
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      # Local-dev placeholder defaults only — override via env in shared setups; never commit real secrets.
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:-minioadmin}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:-minioadmin}"
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
 volumes:
   egress-out:
+  minio-data:

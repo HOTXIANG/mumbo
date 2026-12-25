@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/HOTXIANG/mumbo/server/internal/attachments"
 	"github.com/HOTXIANG/mumbo/server/internal/auth"
 )
 
@@ -205,6 +206,9 @@ type Config struct {
 	AttachmentS3Endpoint            string
 	AttachmentS3Region              string
 	AttachmentS3Prefix              string
+	AttachmentS3AccessKeyID         string
+	AttachmentS3SecretAccessKey     string
+	AttachmentS3PathStyle           bool
 	AttachmentMaxBytes              int64
 	AttachmentOrphanTTL             time.Duration
 	AttachmentRetentionTTL          time.Duration
@@ -297,6 +301,32 @@ func (c Config) EffectiveIdentityConflictPolicy() string {
 // auth.AuthModeOptional when unset.
 func (c Config) EffectiveAuthMode() auth.AuthMode {
 	return auth.NormalizeAuthMode(c.AuthMode)
+}
+
+// AttachmentS3Config returns the attachment S3-compatible object storage
+// configuration derived from runtime Config fields.
+func (c Config) AttachmentS3Config() attachments.S3Config {
+	return attachments.S3Config{
+		Bucket:          c.AttachmentS3Bucket,
+		Endpoint:        c.AttachmentS3Endpoint,
+		Region:          c.AttachmentS3Region,
+		Prefix:          c.AttachmentS3Prefix,
+		AccessKeyID:     c.AttachmentS3AccessKeyID,
+		SecretAccessKey: c.AttachmentS3SecretAccessKey,
+		PathStyle:       c.AttachmentS3PathStyle,
+	}
+}
+
+// EffectiveAttachmentBackend returns the effective attachment storage backend
+// identifier ("s3", "local_disk", or "memory").
+func (c Config) EffectiveAttachmentBackend() string {
+	if strings.TrimSpace(c.AttachmentS3Bucket) != "" {
+		return "s3"
+	}
+	if strings.TrimSpace(c.AttachmentDir) != "" || strings.TrimSpace(c.DataPath) != "" {
+		return "local_disk"
+	}
+	return "memory"
 }
 
 // FieldSource returns the configuration origin ("default", "env", or "file")
@@ -477,6 +507,9 @@ func LoadFromEnv() (Config, error) {
 		AttachmentS3Endpoint:            getStr("MUMBO_ATTACHMENT_S3_ENDPOINT", ""),
 		AttachmentS3Region:              getStr("MUMBO_ATTACHMENT_S3_REGION", ""),
 		AttachmentS3Prefix:              getStr("MUMBO_ATTACHMENT_S3_PREFIX", ""),
+		AttachmentS3AccessKeyID:         getStr("MUMBO_ATTACHMENT_S3_ACCESS_KEY_ID", ""),
+		AttachmentS3SecretAccessKey:     getStr("MUMBO_ATTACHMENT_S3_SECRET_ACCESS_KEY", ""),
+		AttachmentS3PathStyle:           false,
 		AttachmentMaxBytes:              DefaultAttachmentMaxBytes,
 		AttachmentOrphanTTL:             DefaultAttachmentOrphanTTL,
 		AttachmentRetentionTTL:          DefaultAttachmentRetentionTTL,
@@ -521,6 +554,7 @@ func LoadFromEnv() (Config, error) {
 	sources["MUMBO_TEMP_CHANNEL_GRACE_PERIOD"] = "default"
 	sources["MUMBO_IDENTITY_CONFLICT_POLICY"] = "default"
 	sources["MUMBO_AVATAR_MAX_BYTES"] = "default"
+	sources["MUMBO_ATTACHMENT_S3_PATH_STYLE"] = "default"
 	sources["MUMBO_ATTACHMENT_MAX_BYTES"] = "default"
 	sources["MUMBO_ATTACHMENT_ORPHAN_TTL"] = "default"
 	sources["MUMBO_ATTACHMENT_RETENTION_TTL"] = "default"
@@ -538,6 +572,15 @@ func LoadFromEnv() (Config, error) {
 		}
 		cfg.AvatarMaxBytes = limit
 		sources["MUMBO_AVATAR_MAX_BYTES"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_ATTACHMENT_S3_PATH_STYLE")); raw != "" {
+		pathStyle, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_ATTACHMENT_S3_PATH_STYLE %q: %w", raw, err)
+		}
+		cfg.AttachmentS3PathStyle = pathStyle
+		sources["MUMBO_ATTACHMENT_S3_PATH_STYLE"] = "env"
 	}
 
 	if raw := strings.TrimSpace(os.Getenv("MUMBO_ATTACHMENT_MAX_BYTES")); raw != "" {
@@ -980,6 +1023,9 @@ func (c Config) Validate() error {
 	}
 	if c.TreeBroadcastRateLimitPerMin < 0 {
 		return errors.New("MUMBO_TREE_BROADCAST_RATE_LIMIT_PER_MIN must be non-negative")
+	}
+	if err := c.AttachmentS3Config().Validate(); err != nil {
+		return err
 	}
 	if c.AttachmentMaxBytes < 0 {
 		return errors.New("MUMBO_ATTACHMENT_MAX_BYTES must be non-negative")

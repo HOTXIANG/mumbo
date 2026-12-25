@@ -6,7 +6,7 @@ Configuration files for running the LiveKit SFU and Mumbo Go control plane.
 
 - `livekit.local.yaml` — Host-local development configuration (`devkey`/`secret` only, never for production). Mirrors `livekit.dev.yaml` with `rtc.tcp_port: 7881` and `room.departure_timeout: 20`, targeting `127.0.0.1:8080`.
 - `livekit.dev.yaml` — Docker Compose development configuration (`devkey`/`secret` only, never for production). Includes `rtc.tcp_port: 7881` fallback and `room.departure_timeout: 20` for brief reconnect testing.
-- `docker-compose.dev.yml` — Local dev stack (`Redis 7`, pinned `livekit/livekit-server:v1.14.1`, optional `mumbo-server` profile, optional `media-ext` profile for `livekit/egress` and `livekit/ingress`, and optional `agents` profile stub).
+- `docker-compose.dev.yml` — Local dev stack (`Redis 7`, pinned `livekit/livekit-server:v1.14.1`, optional `mumbo-server` profile, optional `object-storage` profile for pinned MinIO, optional `media-ext` profile for `livekit/egress` and `livekit/ingress`, and optional `agents` profile stub).
 - `egress.dev.yaml` — Standalone local development template for `livekit/egress:v1.15.0` (`devkey`/`secret` only, `prometheus_port: 6791`, commented S3 placeholders).
 - `ingress.dev.yaml` — Standalone local development template for `livekit/ingress:v1.7.0` (`devkey`/`secret` only, `rtmp_port: 1935`, `whip_port: 8085`, `prometheus_port: 6792`).
 - `livekit.prod.example.yaml` — Production template tuned for weak and restrictive networks, with `prometheus_port: 6789`, commented `token_revocation`, Redis HA (Sentinel/Cluster), and `regionaware` node selector guidance.
@@ -97,6 +97,60 @@ Mumbo exposes optional per-channel `audio_profile` presets (defaulting to `voice
 
 - **DAW Rack Compatibility:** `music_hifi` disables DTX (`TF_NO_DTX`), enables stereo high-bitrate Opus, and recommends turning off voice NS/AGC so dynamic range and AUv3 DSP racks are preserved.
 - **OSS vs Cloud Boundary (Krisp NC / BVC):** Enhanced server-side/SDK Krisp Noise Cancellation (NC) and Background Voice Cancellation (BVC) are **LiveKit Cloud-only** licensed features and are **not** bundled with OSS self-hosted LiveKit SFU. Mumbo must never hard-depend on Krisp. OSS deployments rely on WebRTC AEC/NS/AGC plus the pluggable client-side `NoiseCancellationProvider` boundary (`none`, `webrtc_ns`, `plugin_optional`).
+
+## Optional S3-Compatible Attachment Storage (`object-storage`: MinIO / AWS S3 / Cloudflare R2)
+
+`mumbo-server` ships a **zero-new-dependency** Go stdlib AWS Signature Version 4 (`SigV4`) `S3ObjectBackend` (`server/internal/attachments/s3.go`) supporting AWS S3, MinIO, and Cloudflare R2. When `MUMBO_ATTACHMENT_S3_BUCKET` is unset, `mumbo-server` uses local disk (`MUMBO_ATTACHMENT_DIR` / `<data_dir>/attachments`) or in-memory storage.
+
+Start the optional local MinIO container (not started by default; binds strictly to `127.0.0.1`):
+
+```bash
+docker compose -f deploy/docker-compose.dev.yml --profile object-storage up -d
+```
+
+- **Pinned image:** `minio/minio:RELEASE.2025-09-07T16-13-09Z` (never `:latest`; note upstream MinIO shifted community releases to source-only after October 2025).
+- **Loopback ports:** `127.0.0.1:9000` (S3 API) and `127.0.0.1:9001` (MinIO Console). Create the bucket (for example `mumbo-attachments`) in the console or via `mc` before uploading — `mumbo-server` does not auto-create buckets.
+
+### Environment Variables
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `MUMBO_ATTACHMENT_S3_BUCKET` | `""` | Non-empty enables the S3 backend (fail-closed if credentials or endpoint are invalid). |
+| `MUMBO_ATTACHMENT_S3_ENDPOINT` | `""` | Optional custom endpoint (`http(s)://host[:port]`). Defaults to `https://s3.<region>.amazonaws.com`. Embedded `user:pass@` is rejected. |
+| `MUMBO_ATTACHMENT_S3_REGION` | `""` | Signing region. Defaults to `auto` for `*.r2.cloudflarestorage.com`, otherwise `us-east-1`. |
+| `MUMBO_ATTACHMENT_S3_PREFIX` | `""` | Optional key prefix normalized without leading/trailing slashes (e.g., `mumbo/attachments`). |
+| `MUMBO_ATTACHMENT_S3_PATH_STYLE` | `false` | Forces `<endpoint>/<bucket>/<key>`. Automatically enabled for `localhost` and IP-literal endpoints. |
+| `MUMBO_ATTACHMENT_S3_ACCESS_KEY_ID` | `""` | Required when `MUMBO_ATTACHMENT_S3_BUCKET` is set. Masked (`abc***`) in `/api/v1/admin/config`. |
+| `MUMBO_ATTACHMENT_S3_SECRET_ACCESS_KEY` | `""` | Required when `MUMBO_ATTACHMENT_S3_BUCKET` is set. Strictly redacted (`redacted: true`, never logged or returned). |
+
+### Configuration Examples
+
+```bash
+# Local MinIO (compose --profile object-storage; dev-only placeholder credentials)
+export MUMBO_ATTACHMENT_S3_BUCKET=mumbo-attachments
+export MUMBO_ATTACHMENT_S3_ENDPOINT=http://127.0.0.1:9000
+export MUMBO_ATTACHMENT_S3_REGION=us-east-1
+export MUMBO_ATTACHMENT_S3_PREFIX=mumbo/attachments
+export MUMBO_ATTACHMENT_S3_PATH_STYLE=true
+export MUMBO_ATTACHMENT_S3_ACCESS_KEY_ID=minioadmin
+export MUMBO_ATTACHMENT_S3_SECRET_ACCESS_KEY=minioadmin
+
+# AWS S3 (virtual-hosted style, default endpoint)
+export MUMBO_ATTACHMENT_S3_BUCKET=my-mumbo-attachments
+export MUMBO_ATTACHMENT_S3_REGION=us-west-2
+export MUMBO_ATTACHMENT_S3_PREFIX=prod/attachments
+export MUMBO_ATTACHMENT_S3_ACCESS_KEY_ID="<injected-via-secret-manager>"
+export MUMBO_ATTACHMENT_S3_SECRET_ACCESS_KEY="<injected-via-secret-manager>"
+
+# Cloudflare R2 (region defaults to "auto")
+export MUMBO_ATTACHMENT_S3_BUCKET=my-mumbo-r2-bucket
+export MUMBO_ATTACHMENT_S3_ENDPOINT="https://<account-id>.r2.cloudflarestorage.com"
+export MUMBO_ATTACHMENT_S3_PREFIX=attachments
+export MUMBO_ATTACHMENT_S3_ACCESS_KEY_ID="<injected-via-secret-manager>"
+export MUMBO_ATTACHMENT_S3_SECRET_ACCESS_KEY="<injected-via-secret-manager>"
+```
+
+- **Secret hygiene:** Inject production S3 credentials via environment variables or a secret manager — never commit credentials or `.env` files. `MUMBO_ATTACHMENT_S3_SECRET_ACCESS_KEY` is never logged, echoed in HTTP/S3 errors, stored in event ring buffers, or returned by `GET /api/v1/admin/config`. Endpoint URLs are passed through `redactURLCredentials` and rejected at startup if they contain embedded userinfo.
 
 ## Optional Media Extensions (`media-ext`: Egress & Ingress)
 
