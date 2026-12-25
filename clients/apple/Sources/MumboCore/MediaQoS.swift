@@ -149,3 +149,105 @@ public struct MediaQoSSnapshot: Codable, Equatable, Sendable {
         return String(trimmed.prefix(maxCodecLength))
     }
 }
+
+/// Sanitized video RTP QoS snapshot exposed to LiveStage's toggleable Stats HUD.
+/// Contains only aggregated metrics and coarse codec/simulcast metadata.
+/// Strictly omits candidate IPs, ports, TURN URLs, and JWTs.
+public struct VideoQoSSnapshot: Codable, Equatable, Sendable {
+    public static let maxCodecLength = 64
+    public static let maxLayerLength = 16
+
+    public let width: Int?
+    public let height: Int?
+    public let fps: Double?
+    public let bitrateKbps: Double?
+    public let packetLossRatio: Double?
+    public let jitterMs: Double?
+    public let rttMs: Double?
+    public let codec: String?
+    public let simulcastLayer: String?
+    public let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case width
+        case height
+        case fps
+        case bitrateKbps = "bitrate_kbps"
+        case packetLossRatio = "packet_loss_ratio"
+        case jitterMs = "jitter_ms"
+        case rttMs = "rtt_ms"
+        case codec
+        case simulcastLayer = "simulcast_layer"
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        width: Int? = nil,
+        height: Int? = nil,
+        fps: Double? = nil,
+        bitrateKbps: Double? = nil,
+        packetLossRatio: Double? = nil,
+        jitterMs: Double? = nil,
+        rttMs: Double? = nil,
+        codec: String? = nil,
+        simulcastLayer: String? = nil,
+        updatedAt: String = MediaQoSSnapshot.iso8601Now()
+    ) {
+        self.width = Self.sanitizeDimension(width)
+        self.height = Self.sanitizeDimension(height)
+        self.fps = Self.sanitizeNonNegative(fps)
+        self.bitrateKbps = Self.sanitizeNonNegative(bitrateKbps)
+        self.packetLossRatio = Self.sanitizeRatio(packetLossRatio)
+        self.jitterMs = Self.sanitizeNonNegative(jitterMs)
+        self.rttMs = Self.sanitizeNonNegative(rttMs)
+        self.codec = Self.sanitizeToken(codec, maxLength: Self.maxCodecLength)
+        self.simulcastLayer = Self.sanitizeToken(simulcastLayer, maxLength: Self.maxLayerLength)
+        self.updatedAt = updatedAt
+    }
+
+    public var resolutionText: String? {
+        guard let width, let height, width > 0, height > 0 else { return nil }
+        return "\(width)×\(height)"
+    }
+
+    public var formattedBitrate: String? {
+        guard let bitrateKbps else { return nil }
+        if bitrateKbps >= 1000 {
+            return String(format: "%.1f Mbps", bitrateKbps / 1000.0)
+        }
+        return String(format: "%.0f kbps", bitrateKbps)
+    }
+
+    private static func sanitizeDimension(_ value: Int?) -> Int? {
+        guard let value, value > 0, value <= 16_384 else { return nil }
+        return value
+    }
+
+    private static func sanitizeNonNegative(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, value >= 0 else { return nil }
+        return value
+    }
+
+    private static func sanitizeRatio(_ value: Double?) -> Double? {
+        guard let value, value.isFinite else { return nil }
+        return min(1.0, max(0.0, value))
+    }
+
+    private static func sanitizeToken(_ raw: String?, maxLength: Int) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        // Reject strings that could carry URLs, TURN endpoints, JWTs, or IP:port pairs.
+        if lower.contains("://") || lower.contains("turn:") || lower.contains("turns:") || lower.contains("stun:") || lower.contains("eyj") {
+            return nil
+        }
+        if trimmed.range(of: #"\b\d{1,3}(?:\.\d{1,3}){3}\b"#, options: .regularExpression) != nil {
+            return nil
+        }
+        if trimmed.count <= maxLength {
+            return trimmed
+        }
+        return String(trimmed.prefix(maxLength))
+    }
+}

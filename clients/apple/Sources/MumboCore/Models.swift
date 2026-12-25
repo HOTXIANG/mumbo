@@ -1658,6 +1658,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
     public let channel: MumboChannel?
     public let participants: [PresenceParticipant]?
     public let message: MumboMessage?
+    public let liveStream: LiveStream?
     public let reason: String?
     public let dropped: UInt64?
 
@@ -1672,6 +1673,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
         case channel
         case participants
         case message
+        case liveStream = "live_stream"
         case reason
         case dropped
     }
@@ -1687,6 +1689,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
         channel: MumboChannel? = nil,
         participants: [PresenceParticipant]? = nil,
         message: MumboMessage? = nil,
+        liveStream: LiveStream? = nil,
         reason: String? = nil,
         dropped: UInt64? = nil
     ) {
@@ -1700,6 +1703,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
         self.channel = channel
         self.participants = participants
         self.message = message
+        self.liveStream = liveStream
         self.reason = reason
         self.dropped = dropped
     }
@@ -1780,6 +1784,7 @@ public struct MumboSSEEventParser: Sendable {
             channel: decoded.channel,
             participants: decoded.participants,
             message: decoded.message,
+            liveStream: decoded.liveStream,
             reason: decoded.reason,
             dropped: decoded.dropped
         )

@@ -178,6 +178,7 @@ public enum MumboMacToolbarLayout {
     }
 
     public enum MoreMenuItem: String, CaseIterable, Equatable, Sendable {
+        case goLive
         case audioMixer
         case preferences
         case connectionStats
@@ -233,18 +234,21 @@ public struct MumboWorkspaceView: View {
     @State private var showingLogoutConfirmation = false
     @State private var directMessageTarget: MessagesView.DirectMessageTarget?
     private let onWindowReopened: (() -> Void)?
+    private let videoViewProvider: any LiveVideoViewProviding
 
     public init(
         store: MumboSessionStore,
         preferences: MumboPreferencesStore? = nil,
         rackManager: AudioPluginRackManager? = nil,
         initialPage: MumboWorkspacePage = .channels,
+        videoViewProvider: (any LiveVideoViewProviding)? = nil,
         onWindowReopened: (() -> Void)? = nil
     ) {
         self.store = store
         self.preferences = preferences ?? MumboPreferencesStore()
         self.rackManager = rackManager ?? .shared
         self._activePage = State(initialValue: initialPage)
+        self.videoViewProvider = videoViewProvider ?? OfflinePlaceholderVideoViewProvider()
         self.onWindowReopened = onWindowReopened
     }
 
@@ -360,9 +364,24 @@ public struct MumboWorkspaceView: View {
                     if let root = store.channels.first(where: { $0.id == rootChannelID }) ?? store.channels.first {
                         parentForNewChannel = root
                     }
+                },
+                onOpenGoLive: {
+                    guard store.isVoiceActive else { return }
+                    store.isGoLiveSheetPresented = true
                 }
             )
         )
+        .sheet(isPresented: $store.isGoLiveSheetPresented, onDismiss: {
+            store.dismissGoLiveSheet()
+        }) {
+            if let channel = store.channels.first(where: { $0.id == store.activeChannelID }) ?? selectedChannel {
+                GoLiveSheetView(
+                    store: store,
+                    preferences: preferences,
+                    channel: channel
+                )
+            }
+        }
         .sheet(isPresented: $showingConnectionStats) {
             UserStatsView(store: store)
         }
@@ -687,6 +706,21 @@ public struct MumboWorkspaceView: View {
                         store.setParticipantNote(id: id, note: note)
                     },
                     unreadCountsByChannel: store.unreadCountsByChannel,
+                    liveStreamCountByChannel: store.liveStreamCountByChannel,
+                    onGoLive: { channel in
+                        selectedChannelID = channel.id
+                        store.isGoLiveSheetPresented = true
+                    },
+                    onWatchLive: { channel in
+                        selectedChannelID = channel.id
+                        if let firstStream = store.activeLiveStreams(for: channel.id).first,
+                           let trackSID = firstStream.trackSID {
+                            Task { await store.watchLiveTrack(trackID: trackSID) }
+                        } else if store.activeChannelID == channel.id,
+                                  let firstTrack = store.remoteVideoTracks.first {
+                            Task { await store.watchLiveTrack(trackID: firstTrack.id) }
+                        }
+                    },
                     onSendDirectMessage: { participant in
                         directMessageTarget = MessagesView.DirectMessageTarget(
                             identity: participant.id,
@@ -786,6 +820,16 @@ public struct MumboWorkspaceView: View {
 
             #if !os(macOS)
             Menu {
+                if store.isVoiceActive {
+                    Button {
+                        InteractionFeedback.action()
+                        store.isGoLiveSheetPresented = true
+                    } label: {
+                        Label("Go Live…", systemImage: "dot.radiowaves.left.and.right")
+                    }
+                    Divider()
+                }
+
                 Button {
                     InteractionFeedback.action()
                     openAudioMixer()
@@ -1133,9 +1177,46 @@ public struct MumboWorkspaceView: View {
             }
             if let channel = selectedChannel {
                 let isJoined = (store.activeChannelID == channel.id)
+                let channelLiveStreams = store.activeLiveStreams(for: channel.id)
                 activeChannelVoiceBar(channel: channel, isJoined: isJoined)
-                if isJoined && !store.remoteVideoTracks.isEmpty {
-                    remoteVideoTracksStrip
+                if !channelLiveStreams.isEmpty || (isJoined && !store.remoteVideoTracks.isEmpty) {
+                    LiveStageView(
+                        channelName: channel.name,
+                        liveStreams: channelLiveStreams,
+                        remoteVideoTracks: isJoined ? store.remoteVideoTracks : [],
+                        watchedTrackIDs: store.activeWatchedTrackIDs,
+                        focusedTrackID: store.focusedStageTrackID,
+                        layoutMode: store.stageLayoutMode,
+                        maxConcurrentStreams: store.channelLiveMetaByChannel[channel.id]?.maxConcurrentStreams ?? 2,
+                        streamVolumes: store.streamAudioVolumes,
+                        mutedTrackIDs: store.streamAudioMutedIDs,
+                        videoViewProvider: videoViewProvider,
+                        qosSnapshotProvider: { trackID in
+                            store.videoQoSSnapshot(for: trackID)
+                        },
+                        canGoLive: isJoined && (store.channelMediaACL.allowScreenShare || !channel.isE2EEEnabled),
+                        onWatchTrack: { trackID in
+                            Task { await store.watchLiveTrack(trackID: trackID) }
+                        },
+                        onStopWatchingTrack: { trackID in
+                            Task { await store.stopWatchingLiveTrack(trackID: trackID) }
+                        },
+                        onFocusTrack: { trackID in
+                            store.focusStageTrack(trackID: trackID)
+                        },
+                        onSetStreamVolume: { trackID, volume in
+                            Task { await store.setStreamAudioVolume(trackID: trackID, volume: volume) }
+                        },
+                        onToggleStreamMute: { trackID in
+                            Task { await store.toggleStreamAudioMute(trackID: trackID) }
+                        },
+                        onChangeLayoutMode: { mode in
+                            store.setStageLayoutMode(mode)
+                        },
+                        onOpenGoLive: {
+                            store.isGoLiveSheetPresented = true
+                        }
+                    )
                 }
                 Divider()
                 MessagesView(
@@ -1204,39 +1285,6 @@ public struct MumboWorkspaceView: View {
             }
         }
         .background(Color.secondarySystemBackground)
-    }
-
-    private var remoteVideoTracksStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(store.remoteVideoTracks) { track in
-                    HStack(spacing: 6) {
-                        Image(systemName: track.source == .screenShare ? "rectangle.on.rectangle" : "video.fill")
-                            .font(.caption)
-                            .foregroundStyle(track.isSubscribed ? Color.accentColor : .secondary)
-                        Text("\(track.participantID) · \(track.source == .screenShare ? "Screen" : "Camera")")
-                            .font(.caption.weight(.medium))
-                            .lineLimit(1)
-                        Button(track.isSubscribed ? "Unsubscribe" : "Subscribe") {
-                            Task {
-                                await store.setRemoteVideoTrackSubscribed(
-                                    trackID: track.id,
-                                    subscribed: !track.isSubscribed
-                                )
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.systemGray5, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-        }
-        .background(.ultraThinMaterial)
     }
 
     private func activeChannelVoiceBar(channel: MumboChannel, isJoined: Bool) -> some View {
@@ -1318,6 +1366,21 @@ public struct MumboWorkspaceView: View {
             .accessibilityLabel(store.isChannelPinned(channel.id) ? "Unpin Channel" : "Pin Channel")
 
             if isJoined {
+                Button {
+                    store.isGoLiveSheetPresented = true
+                } label: {
+                    Label(
+                        (store.isScreenShareEnabled || store.activeWhipSession != nil) ? "Live" : "Go Live",
+                        systemImage: "dot.radiowaves.left.and.right"
+                    )
+                    .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .tint((store.isScreenShareEnabled || store.activeWhipSession != nil) ? LiveStageVisualTokens.liveRedColor : nil)
+                .controlSize(.small)
+                .help("Broadcast screen share or WHIP stream (⌘⇧G)")
+                .accessibilityLabel("Go Live")
+
                 Button {
                     Task { await store.toggleScreenShare() }
                 } label: {
@@ -1486,6 +1549,7 @@ private struct MumboMenuBarActionModifier: ViewModifier {
     let onOpenBanList: () -> Void
     let onOpenRegisteredUsers: () -> Void
     let onCreateChannel: () -> Void
+    let onOpenGoLive: () -> Void
 
     func body(content: Content) -> some View {
         content
@@ -1504,5 +1568,12 @@ private struct MumboMenuBarActionModifier: ViewModifier {
             .onReceive(NotificationCenter.default.publisher(for: .mumboCreateChannel)) { _ in
                 onCreateChannel()
             }
+            .onReceive(NotificationCenter.default.publisher(for: .mumboOpenGoLive)) { _ in
+                onOpenGoLive()
+            }
     }
+}
+
+public extension Notification.Name {
+    static let mumboOpenGoLive = Notification.Name("com.mumbo.openGoLive")
 }

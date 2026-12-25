@@ -42,6 +42,9 @@ public struct ChannelTreeView: View {
     public let onSetParticipantIgnored: ((String, Bool) -> Void)?
     public let onSetParticipantNote: ((String, String?) -> Void)?
     public let unreadCountsByChannel: [String: Int]
+    public let liveStreamCountByChannel: [String: Int]
+    public let onGoLive: ((MumboChannel) -> Void)?
+    public let onWatchLive: ((MumboChannel) -> Void)?
     public let onSendDirectMessage: ((MumboParticipant) -> Void)?
     public let onToggleIgnoreParticipant: ((MumboParticipant) -> Void)?
     public let isParticipantIgnored: ((String) -> Bool)?
@@ -100,6 +103,9 @@ public struct ChannelTreeView: View {
         onSetParticipantIgnored: ((String, Bool) -> Void)? = nil,
         onSetParticipantNote: ((String, String?) -> Void)? = nil,
         unreadCountsByChannel: [String: Int] = [:],
+        liveStreamCountByChannel: [String: Int] = [:],
+        onGoLive: ((MumboChannel) -> Void)? = nil,
+        onWatchLive: ((MumboChannel) -> Void)? = nil,
         onSendDirectMessage: ((MumboParticipant) -> Void)? = nil,
         onToggleIgnoreParticipant: ((MumboParticipant) -> Void)? = nil,
         isParticipantIgnored: ((String) -> Bool)? = nil,
@@ -154,6 +160,9 @@ public struct ChannelTreeView: View {
         self.onSetParticipantIgnored = onSetParticipantIgnored
         self.onSetParticipantNote = onSetParticipantNote
         self.unreadCountsByChannel = unreadCountsByChannel
+        self.liveStreamCountByChannel = liveStreamCountByChannel
+        self.onGoLive = onGoLive
+        self.onWatchLive = onWatchLive
         self.onSendDirectMessage = onSendDirectMessage
         self.onToggleIgnoreParticipant = onToggleIgnoreParticipant
         self.isParticipantIgnored = isParticipantIgnored
@@ -256,6 +265,9 @@ public struct ChannelTreeView: View {
                                 onSetParticipantIgnored: onSetParticipantIgnored,
                                 onSetParticipantNote: onSetParticipantNote,
                                 unreadCount: unreadCountsByChannel[channel.id] ?? 0,
+                                liveStreamCount: liveStreamCountByChannel[channel.id] ?? 0,
+                                onGoLive: onGoLive.map { handler in { handler(channel) } },
+                                onWatchLive: onWatchLive.map { handler in { handler(channel) } },
                                 onSendDirectMessage: onSendDirectMessage,
                                 onToggleIgnoreParticipant: onToggleIgnoreParticipant,
                                 isParticipantIgnored: isParticipantIgnored,
@@ -355,6 +367,9 @@ public struct ChannelTreeView: View {
                             onSetParticipantIgnored: onSetParticipantIgnored,
                             onSetParticipantNote: onSetParticipantNote,
                             unreadCount: unreadCountsByChannel[entry.node.id] ?? 0,
+                            liveStreamCount: liveStreamCountByChannel[entry.node.id] ?? 0,
+                            onGoLive: onGoLive.map { handler in { handler(channel) } },
+                            onWatchLive: onWatchLive.map { handler in { handler(channel) } },
                             onSendDirectMessage: onSendDirectMessage,
                             onToggleIgnoreParticipant: onToggleIgnoreParticipant,
                             isParticipantIgnored: isParticipantIgnored,
@@ -517,6 +532,9 @@ private struct ChannelRowView: View {
     let onSetParticipantIgnored: ((String, Bool) -> Void)?
     let onSetParticipantNote: ((String, String?) -> Void)?
     let unreadCount: Int
+    let liveStreamCount: Int
+    let onGoLive: (() -> Void)?
+    let onWatchLive: (() -> Void)?
     let onSendDirectMessage: ((MumboParticipant) -> Void)?
     let onToggleIgnoreParticipant: ((MumboParticipant) -> Void)?
     let isParticipantIgnored: ((String) -> Bool)?
@@ -630,6 +648,10 @@ private struct ChannelRowView: View {
                         .help("Camera video enabled")
                 }
 
+                if liveStreamCount > 0 {
+                    LiveStreamChannelBadge(count: liveStreamCount)
+                }
+
                 if unreadCount > 0 {
                     Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
                         .font(.system(size: 10, weight: .bold).monospacedDigit())
@@ -680,6 +702,17 @@ private struct ChannelRowView: View {
             .contextMenu {
                 Button(action: onJoin) {
                     Label(isActive ? "Rejoin Channel" : "Join Channel", systemImage: "phone.connection")
+                }
+                if isActive, let onGoLive {
+                    Button(action: onGoLive) {
+                        Label("Go Live…", systemImage: "dot.radiowaves.left.and.right")
+                    }
+                    .disabled(!node.channel.isScreenShareAllowed && !node.channel.isE2EEEnabled)
+                }
+                if liveStreamCount > 0, let onWatchLive {
+                    Button(action: onWatchLive) {
+                        Label("Watch Live", systemImage: "play.tv.fill")
+                    }
                 }
                 if let onShowInfo {
                     Button(action: onShowInfo) {

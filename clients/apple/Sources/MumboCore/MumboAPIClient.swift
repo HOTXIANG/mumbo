@@ -338,6 +338,73 @@ public struct MumboAPIClient: Sendable {
         )
     }
 
+    // MARK: - Channel LiveStage & WHIP Ingress API (#484 / #486)
+
+    /// Fetches sanitized live stream status for a channel via `GET /api/v1/channels/{id}/live`.
+    /// Never caches responses; server omits `stream_key` and `whip_url`.
+    public func fetchChannelLiveStreams(
+        channelID: String,
+        bearerToken: String? = nil
+    ) async throws -> ChannelLiveStateResponse {
+        let trimmed = channelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw MumboAPIError.invalidURL("channelID must not be empty")
+        }
+        let encodedID = trimmed.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? trimmed
+        let data = try await perform(
+            method: "GET",
+            path: "api/v1/channels/\(encodedID)/live",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken
+        )
+        return try decode(ChannelLiveStateResponse.self, from: data)
+    }
+
+    /// Creates a self-service WHIP ingest endpoint for a channel via `POST /api/v1/channels/{id}/live/whip`.
+    /// Returns a one-time `stream_key` strictly in memory with `reloadIgnoringLocalCacheData`.
+    public func createWhipIngress(
+        channelID: String,
+        request: CreateWhipIngressRequest = CreateWhipIngressRequest(),
+        bearerToken: String
+    ) async throws -> CreateWhipIngressResponse {
+        let trimmed = channelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw MumboAPIError.invalidURL("channelID must not be empty")
+        }
+        let encodedID = trimmed.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? trimmed
+        let bodyData = try encoder.encode(request)
+        let data = try await perform(
+            method: "POST",
+            path: "api/v1/channels/\(encodedID)/live/whip",
+            bodyData: bodyData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken
+        )
+        return try decode(CreateWhipIngressResponse.self, from: data)
+    }
+
+    /// Deletes a channel-scoped WHIP ingest endpoint via `DELETE /api/v1/channels/{id}/live/whip/{ingressID}`.
+    public func deleteWhipIngress(
+        channelID: String,
+        ingressID: String,
+        bearerToken: String
+    ) async throws -> DeleteWhipIngressResponse {
+        let trimmedChannel = channelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedIngress = ingressID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedChannel.isEmpty, !trimmedIngress.isEmpty else {
+            throw MumboAPIError.invalidURL("channelID and ingressID must not be empty")
+        }
+        let encodedChannel = trimmedChannel.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? trimmedChannel
+        let encodedIngress = trimmedIngress.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? trimmedIngress
+        let data = try await perform(
+            method: "DELETE",
+            path: "api/v1/channels/\(encodedChannel)/live/whip/\(encodedIngress)",
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            bearerToken: bearerToken
+        )
+        return try decode(DeleteWhipIngressResponse.self, from: data)
+    }
+
     // MARK: - Control-plane messaging & read cursors
 
     public func listChannelMessages(

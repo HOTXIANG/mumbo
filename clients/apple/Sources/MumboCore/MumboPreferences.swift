@@ -463,6 +463,8 @@ public final class MumboPreferencesStore: ObservableObject {
         static let logCategoryOverrides = "mumbo.prefs.logging.categoryOverrides.v1"
         static let autoReconnectEnabled = "mumbo.prefs.autoReconnectEnabled"
         static let forceRelayEnabled = "mumbo.prefs.forceRelayEnabled"
+        static let autoWatchLiveStreams = "mumbo.prefs.autoWatchLiveStreams"
+        static let defaultScreenSharePreset = "mumbo.prefs.defaultScreenSharePreset"
     }
 
     private let userDefaults: UserDefaults
@@ -804,6 +806,16 @@ public final class MumboPreferencesStore: ObservableObject {
         didSet { userDefaults.set(forceRelayEnabled, forKey: Keys.forceRelayEnabled) }
     }
 
+    /// Opt-in toggle for automatically subscribing to remote live video streams on channel join (default `false`).
+    @Published public var autoWatchLiveStreams: Bool {
+        didSet { userDefaults.set(autoWatchLiveStreams, forKey: Keys.autoWatchLiveStreams) }
+    }
+
+    /// Default screen-share capture quality preset for Track 1 Direct Screen Share (default `1080p60`).
+    @Published public var defaultScreenSharePreset: ScreenShareQualityPreset {
+        didSet { userDefaults.set(defaultScreenSharePreset.rawValue, forKey: Keys.defaultScreenSharePreset) }
+    }
+
     /// Derived transport connection options honoring persisted `autoReconnectEnabled` and `forceRelayEnabled`.
     public var voiceConnectionOptions: VoiceConnectionOptions {
         VoiceConnectionOptions(
@@ -970,6 +982,9 @@ public final class MumboPreferencesStore: ObservableObject {
         self.logCategoryOverrides = Self.loadLogCategoryOverrides(from: userDefaults)
         self.autoReconnectEnabled = userDefaults.object(forKey: Keys.autoReconnectEnabled) as? Bool ?? true
         self.forceRelayEnabled = userDefaults.object(forKey: Keys.forceRelayEnabled) as? Bool ?? false
+        self.autoWatchLiveStreams = userDefaults.object(forKey: Keys.autoWatchLiveStreams) as? Bool ?? false
+        self.defaultScreenSharePreset = userDefaults.string(forKey: Keys.defaultScreenSharePreset)
+            .flatMap(ScreenShareQualityPreset.init(rawValue:)) ?? .p1080_60
 
         self.participantAudioPreferencesByServer = Self.loadParticipantAudioPreferences(
             from: userDefaults,
