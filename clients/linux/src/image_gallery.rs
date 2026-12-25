@@ -20,8 +20,8 @@ use gtk4::{gdk, gdk_pixbuf, glib};
 
 use crate::api::MumboApiClient;
 use crate::attachments::{
-    compute_scaled_dimensions, format_byte_size, is_animated_gif, is_valid_attachment_id,
-    sanitize_filename_with_ext, sniff_image_mime, AttachmentCache, AttachmentDownloadResult,
+    compute_scaled_dimensions, fetch_attachment_with_cache, format_byte_size, is_animated_gif,
+    is_valid_attachment_id, sanitize_filename_with_ext, sniff_image_mime, AttachmentCache,
     AttachmentResponse, AttachmentVariant, CompressedImage, DEFAULT_JPEG_QUALITY,
     MAX_IMAGE_DIMENSION, MAX_UPLOAD_BYTES, MIN_JPEG_QUALITY,
 };
@@ -172,9 +172,13 @@ fn probe_dimensions(bytes: &[u8], mime_type: &str) -> Option<(u32, u32)> {
     Some((pixbuf.width().max(1) as u32, pixbuf.height().max(1) as u32))
 }
 
-/// Fetches an attachment variant off the main thread using `cache` and optional
-/// `ETag` revalidation, invoking `on_done` on the GTK main loop.
+/// Fetches an attachment variant off the main thread using `cache` (scoped by
+/// `(server_url, identity, attachment_id, variant)` and guarded by cache generation)
+/// with `ETag` revalidation and one unconditional retry on a `304` eviction race.
+#[allow(clippy::too_many_arguments)]
 pub fn fetch_attachment_async<F>(
+    server_url: String,
+    identity: String,
     attachment_id: String,
     variant: AttachmentVariant,
     cache: Arc<AttachmentCache>,
@@ -184,7 +188,8 @@ pub fn fetch_attachment_async<F>(
 ) where
     F: FnOnce(Result<(Vec<u8>, String), String>) + 'static,
 {
-    if let Some(cached) = cache.get(&attachment_id, variant) {
+    let expected_gen = cache.generation();
+    if let Some(cached) = cache.get(&server_url, &identity, &attachment_id, variant) {
         on_done(Ok((cached.bytes, cached.mime_type)));
         return;
     }
@@ -192,42 +197,25 @@ pub fn fetch_attachment_async<F>(
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let res = (|| -> Result<(Vec<u8>, String), String> {
-            if !is_valid_attachment_id(&attachment_id) {
-                return Err("Invalid attachment identifier.".to_string());
-            }
             let client = api_client
                 .as_ref()
                 .ok_or_else(|| "Not connected to a server.".to_string())?;
             let token = bearer_token
                 .as_deref()
                 .ok_or_else(|| "Join a channel to view authenticated images.".to_string())?;
-            let existing_etag = cache.etag(&attachment_id, variant);
-            match client.download_attachment(
-                token,
+            fetch_attachment_with_cache(
+                &cache,
+                expected_gen,
+                &server_url,
+                &identity,
                 &attachment_id,
                 variant,
-                existing_etag.as_deref(),
-            ) {
-                Ok(AttachmentDownloadResult::Data {
-                    bytes,
-                    mime_type,
-                    etag,
-                }) => {
-                    cache.insert(
-                        &attachment_id,
-                        variant,
-                        bytes.clone(),
-                        mime_type.clone(),
-                        etag,
-                    );
-                    Ok((bytes, mime_type))
-                }
-                Ok(AttachmentDownloadResult::NotModified) => cache
-                    .get(&attachment_id, variant)
-                    .map(|c| (c.bytes, c.mime_type))
-                    .ok_or_else(|| "Cached attachment expired.".to_string()),
-                Err(err) => Err(err.to_string()),
-            }
+                |if_none_match| {
+                    client
+                        .download_attachment(token, &attachment_id, variant, if_none_match)
+                        .map_err(|err| err.to_string())
+                },
+            )
         })();
         let _ = tx.send(res);
     });
@@ -247,6 +235,8 @@ pub fn fetch_attachment_async<F>(
 
 /// Configuration for presenting the modal lightbox image gallery.
 pub struct GalleryOptions {
+    pub server_url: String,
+    pub identity: String,
     pub attachment_ids: Vec<String>,
     pub initial_index: usize,
     pub metadata: HashMap<String, AttachmentResponse>,
@@ -256,6 +246,9 @@ pub struct GalleryOptions {
 }
 
 struct GalleryState {
+    server_url: String,
+    identity: String,
+    expected_cache_gen: u64,
     attachment_ids: Vec<String>,
     current_index: Cell<usize>,
     zoom: Cell<f64>,
@@ -424,7 +417,11 @@ where
     root.append(&bottom_bar);
     window.set_child(Some(&root));
 
+    let expected_cache_gen = opts.cache.generation();
     let state = Rc::new(GalleryState {
+        server_url: opts.server_url,
+        identity: opts.identity,
+        expected_cache_gen,
         attachment_ids: valid_ids,
         current_index: Cell::new(start_index),
         zoom: Cell::new(MIN_ZOOM),
@@ -687,13 +684,15 @@ fn ensure_current_loaded(state: &Rc<GalleryState>) {
     let st_done = Rc::clone(state);
     let loaded_id = id.clone();
     fetch_attachment_async(
+        state.server_url.clone(),
+        state.identity.clone(),
         id,
         AttachmentVariant::Original,
         Arc::clone(&state.cache),
         state.api_client.clone(),
         state.bearer_token.clone(),
         move |res| {
-            if st_done.closed.get() {
+            if st_done.closed.get() || st_done.cache.generation() != st_done.expected_cache_gen {
                 return;
             }
             st_done.loading_ids.borrow_mut().remove(&loaded_id);

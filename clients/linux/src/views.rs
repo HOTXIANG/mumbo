@@ -821,6 +821,8 @@ struct UiContext {
     last_message_count: Cell<usize>,
     last_rendered_channel_id: RefCell<Option<String>>,
     attachment_cache: Arc<AttachmentCache>,
+    last_cache_epoch: Cell<u64>,
+    last_cache_scope: RefCell<(String, String)>,
     next_pending_id: Cell<u64>,
     last_rendered_msg_sig: RefCell<String>,
     last_rendered_pending_sig: RefCell<String>,
@@ -1416,6 +1418,8 @@ pub fn build_main_window(app: &adw::Application) {
         last_message_count: Cell::new(0),
         last_rendered_channel_id: RefCell::new(None),
         attachment_cache: Arc::new(AttachmentCache::default()),
+        last_cache_epoch: Cell::new(0),
+        last_cache_scope: RefCell::new((String::new(), String::new())),
         next_pending_id: Cell::new(1),
         last_rendered_msg_sig: RefCell::new(String::new()),
         last_rendered_pending_sig: RefCell::new(String::new()),
@@ -3524,8 +3528,25 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
             .set_text("Microphone is idle on cold start. Click Join Voice to connect audio.");
     }
 
-    if !snapshot.is_connected {
+    let (epoch, server_url, identity) = match ctx.session.lock() {
+        Ok(guard) => {
+            let (url, id) = guard
+                .active_bookmark()
+                .map(|b| (b.base_url.clone(), b.identity.clone()))
+                .unwrap_or_default();
+            (guard.connection_epoch(), url, id)
+        }
+        Err(_) => (ctx.last_cache_epoch.get(), String::new(), String::new()),
+    };
+    let scope = (server_url, identity);
+    if (!snapshot.is_connected && !ctx.attachment_cache.is_empty())
+        || epoch != ctx.last_cache_epoch.get()
+        || scope != *ctx.last_cache_scope.borrow()
+    {
         ctx.attachment_cache.clear();
+        ctx.last_cache_epoch.set(epoch);
+        *ctx.last_cache_scope.borrow_mut() = scope;
+        ctx.last_rendered_msg_sig.borrow_mut().clear();
     }
 
     rebuild_pending_attachments(ctx);
@@ -4124,24 +4145,39 @@ fn build_attachment_card(
 
     button.set_child(Some(&overlay));
 
-    let (api_client, bearer_token) = match ctx.session.lock() {
-        Ok(guard) => (
-            guard.api_client(),
-            guard.active_join_token().map(str::to_string),
-        ),
-        Err(_) => (None, None),
+    let (server_url, identity, api_client, bearer_token) = match ctx.session.lock() {
+        Ok(guard) => {
+            let (url, id) = guard
+                .active_bookmark()
+                .map(|b| (b.base_url.clone(), b.identity.clone()))
+                .unwrap_or_default();
+            (
+                url,
+                id,
+                guard.api_client(),
+                guard.active_join_token().map(str::to_string),
+            )
+        }
+        Err(_) => (String::new(), String::new(), None, None),
     };
 
+    let expected_cache_gen = ctx.attachment_cache.generation();
+    let cache_for_cb = Arc::clone(&ctx.attachment_cache);
     let pic_done = picture.clone();
     let spin_done = spinner.clone();
     let fail_done = fail_box.clone();
     fetch_attachment_async(
+        server_url,
+        identity,
         attachment_id.to_string(),
         AttachmentVariant::Thumb,
         Arc::clone(&ctx.attachment_cache),
         api_client,
         bearer_token,
         move |res| {
+            if cache_for_cb.generation() != expected_cache_gen {
+                return;
+            }
             spin_done.stop();
             spin_done.set_visible(false);
             match res {
@@ -4164,17 +4200,28 @@ fn build_attachment_card(
     let ctx_open = Rc::clone(ctx);
     let ids_open = gallery_ids.to_vec();
     button.connect_clicked(move |_| {
-        let (api_client, bearer_token, metadata) = match ctx_open.session.lock() {
-            Ok(guard) => (
-                guard.api_client(),
-                guard.active_join_token().map(str::to_string),
-                guard.attachment_metadata_map(),
-            ),
-            Err(_) => return,
-        };
+        let (server_url, identity, api_client, bearer_token, metadata) =
+            match ctx_open.session.lock() {
+                Ok(guard) => {
+                    let (url, id) = guard
+                        .active_bookmark()
+                        .map(|b| (b.base_url.clone(), b.identity.clone()))
+                        .unwrap_or_default();
+                    (
+                        url,
+                        id,
+                        guard.api_client(),
+                        guard.active_join_token().map(str::to_string),
+                        guard.attachment_metadata_map(),
+                    )
+                }
+                Err(_) => return,
+            };
         present_gallery(
             &ctx_open.widgets.window,
             GalleryOptions {
+                server_url,
+                identity,
                 attachment_ids: ids_open.clone(),
                 initial_index,
                 metadata,

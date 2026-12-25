@@ -1220,7 +1220,7 @@ impl MumboApiClient {
             body: Some(upload.body),
             max_response_bytes: Some(MAX_RESPONSE_BYTES),
         })?;
-        decode_json_response(&resp)
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
     }
 
     /// `GET /api/v1/attachments/{id}?variant=original|thumb` with `ETag` / `304` support.
@@ -1272,7 +1272,7 @@ impl MumboApiClient {
         if resp.status == 304 {
             return Ok(AttachmentDownloadResult::NotModified);
         }
-        ensure_success(&resp)?;
+        ensure_success_with_secret(&resp, Some(bearer_token.trim()))?;
 
         let mime_type = resp
             .header("content-type")
@@ -1343,7 +1343,7 @@ impl MumboApiClient {
             body: Some(body),
             max_response_bytes: Some(MAX_RESPONSE_BYTES),
         })?;
-        decode_json_response(&resp)
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
     }
 
     /// `GET /api/v1/channels/{id}/messages` with optional bearer JWT and pagination.
@@ -1388,7 +1388,10 @@ impl MumboApiClient {
             body: None,
             max_response_bytes: Some(MAX_RESPONSE_BYTES),
         })?;
-        decode_json_response(&resp)
+        decode_json_response_with_secret(
+            &resp,
+            bearer_token.map(str::trim).filter(|s| !s.is_empty()),
+        )
     }
 
     /// Returns the SSE event-stream URL (`GET /api/v1/events`).
@@ -1451,24 +1454,39 @@ impl MumboApiClient {
 }
 
 fn ensure_success(resp: &HttpResponse) -> Result<(), ApiError> {
+    ensure_success_with_secret(resp, None)
+}
+
+fn ensure_success_with_secret(resp: &HttpResponse, secret: Option<&str>) -> Result<(), ApiError> {
     if (200..300).contains(&resp.status) {
         return Ok(());
     }
-    Err(build_http_error(resp))
+    Err(build_http_error_redacted(resp, secret))
 }
 
 fn decode_json_response<T: DeserializeOwned>(resp: &HttpResponse) -> Result<T, ApiError> {
-    ensure_success(resp)?;
+    decode_json_response_with_secret(resp, None)
+}
+
+fn decode_json_response_with_secret<T: DeserializeOwned>(
+    resp: &HttpResponse,
+    secret: Option<&str>,
+) -> Result<T, ApiError> {
+    ensure_success_with_secret(resp, secret)?;
     serde_json::from_slice(&resp.body)
         .map_err(|err| ApiError::Json(format!("decode response: {err}")))
 }
 
 fn build_http_error(resp: &HttpResponse) -> ApiError {
+    build_http_error_redacted(resp, None)
+}
+
+fn build_http_error_redacted(resp: &HttpResponse, secret: Option<&str>) -> ApiError {
     if let Ok(envelope) = serde_json::from_slice::<ApiErrorEnvelope>(&resp.body) {
         return ApiError::Http {
             status: resp.status,
             code: envelope.error.code,
-            message: envelope.error.message,
+            message: redact_error_message(&envelope.error.message, secret),
         };
     }
     let fallback = String::from_utf8_lossy(&resp.body).trim().to_string();
@@ -1478,9 +1496,89 @@ fn build_http_error(resp: &HttpResponse) -> ApiError {
         message: if fallback.is_empty() {
             format!("HTTP status {}", resp.status)
         } else {
-            fallback
+            redact_error_message(&fallback, secret)
         },
     }
+}
+
+/// Redacts any echoed bearer token, `Bearer <token>` header fragment, or
+/// JWT-shaped three-segment base64url token from HTTP error strings.
+fn redact_error_message(input: &str, secret: Option<&str>) -> String {
+    let mut out = if let Some(tok) = secret.map(str::trim).filter(|s| !s.is_empty()) {
+        input.replace(tok, "[REDACTED]")
+    } else {
+        input.to_string()
+    };
+    out = redact_bearer_fragments(&out);
+    redact_jwt_shaped_tokens(&out)
+}
+
+fn redact_bearer_fragments(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if lower[i..].starts_with("bearer ") {
+            let after = i + 7;
+            let end = bytes[after..]
+                .iter()
+                .position(|b| b.is_ascii_whitespace() || matches!(b, b',' | b';' | b'"' | b'\''))
+                .map(|off| after + off)
+                .unwrap_or(bytes.len());
+            if end > after {
+                out.push_str(&input[i..after]);
+                out.push_str("[REDACTED]");
+                i = end;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_b64url_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
+}
+
+fn redact_jwt_shaped_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_b64url_byte(bytes[i]) {
+            let mut j = i;
+            while j < bytes.len() && (is_b64url_byte(bytes[j]) || bytes[j] == b'.') {
+                j += 1;
+            }
+            let candidate = &input[i..j];
+            let mut parts = candidate.split('.');
+            let is_jwt = matches!(
+                (parts.next(), parts.next(), parts.next(), parts.next()),
+                (Some(a), Some(b), Some(c), None)
+                    if a.len() >= 4
+                        && b.len() >= 4
+                        && c.len() >= 4
+                        && a.bytes().all(is_b64url_byte)
+                        && b.bytes().all(is_b64url_byte)
+                        && c.bytes().all(is_b64url_byte)
+            );
+            if is_jwt {
+                out.push_str("[REDACTED]");
+            } else {
+                out.push_str(candidate);
+            }
+            i = j;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn has_ctl_or_whitespace(s: &str) -> bool {
@@ -2613,5 +2711,56 @@ mod tests {
             .expect("allowed under 12 MiB cap");
         assert_eq!(ok.body.len(), big_len);
         assert_eq!(ok.header("content-type"), Some("image/png"));
+    }
+
+    #[test]
+    fn http_errors_redact_bearer_tokens_and_jwt_shaped_strings() {
+        let opaque = "opaque-secret-token-xyz";
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJlMTIz";
+        let att_id = "att_0123456789abcdef0123456789abcdef";
+        let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x01];
+
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            // JSON envelope echoing caller's opaque bearer token.
+            json_response(
+                401,
+                &format!(r#"{{"error":{{"code":"unauthorized","message":"bad token {opaque}"}}}}"#),
+            ),
+            // Raw non-JSON response echoing a JWT and Bearer header.
+            HttpResponse {
+                status: 502,
+                headers: Vec::new(),
+                body: format!("upstream rejected Authorization: Bearer {opaque} and {jwt}")
+                    .into_bytes(),
+            },
+            // Unauthenticated response still redacts JWT-shaped strings.
+            HttpResponse {
+                status: 500,
+                headers: Vec::new(),
+                body: format!("leaked {jwt}").into_bytes(),
+            },
+        ]));
+
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock).unwrap();
+
+        let err1 = client
+            .upload_attachment(opaque, &png, "a.png", "image/png", None)
+            .expect_err("401");
+        assert!(!err1.to_string().contains(opaque));
+        assert!(err1.to_string().contains("[REDACTED]"));
+
+        let err2 = client
+            .download_attachment(opaque, att_id, AttachmentVariant::Original, None)
+            .expect_err("502");
+        let msg2 = err2.to_string();
+        assert!(!msg2.contains(opaque));
+        assert!(!msg2.contains(jwt));
+        assert!(msg2.contains("[REDACTED]"));
+
+        let err3 = client
+            .list_channel_messages("root", None, None, None)
+            .expect_err("500");
+        assert!(!err3.to_string().contains(jwt));
+        assert!(err3.to_string().contains("[REDACTED]"));
     }
 }

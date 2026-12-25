@@ -599,7 +599,37 @@ pub struct CachedAttachment {
     pub etag: Option<String>,
 }
 
-type CacheKey = (String, AttachmentVariant);
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    server_url: String,
+    identity: String,
+    attachment_id: String,
+    variant: AttachmentVariant,
+}
+
+fn normalize_cache_scope(server_url: &str, identity: &str) -> (String, String) {
+    (
+        server_url.trim().trim_end_matches('/').to_ascii_lowercase(),
+        identity.trim().to_string(),
+    )
+}
+
+impl CacheKey {
+    fn new(
+        server_url: &str,
+        identity: &str,
+        attachment_id: &str,
+        variant: AttachmentVariant,
+    ) -> Self {
+        let (server_url, identity) = normalize_cache_scope(server_url, identity);
+        Self {
+            server_url,
+            identity,
+            attachment_id: attachment_id.to_string(),
+            variant,
+        }
+    }
+}
 
 struct CacheInner {
     entries: HashMap<CacheKey, CachedAttachment>,
@@ -607,6 +637,7 @@ struct CacheInner {
     total_bytes: usize,
     max_bytes: usize,
     max_entries: usize,
+    generation: u64,
 }
 
 impl CacheInner {
@@ -638,8 +669,12 @@ impl CacheInner {
     }
 }
 
-/// Thread-safe, bounded LRU in-memory attachment cache keyed strictly by
-/// `(attachment_id, variant)` — never by bearer tokens.
+/// Thread-safe, bounded LRU in-memory attachment cache scoped strictly by
+/// `(server_url, identity, attachment_id, variant)` — never by bearer tokens.
+///
+/// Tracks a monotonic generation bumped on every [`AttachmentCache::clear`] so
+/// in-flight downloads from a previous connection epoch cannot repopulate the
+/// cache after a server or identity switch.
 pub struct AttachmentCache {
     inner: Mutex<CacheInner>,
 }
@@ -661,36 +696,56 @@ impl AttachmentCache {
                 total_bytes: 0,
                 max_bytes,
                 max_entries,
+                generation: 0,
             }),
         }
     }
 
+    /// Returns the current monotonic cache generation counter.
+    pub fn generation(&self) -> u64 {
+        self.inner.lock().map(|i| i.generation).unwrap_or(0)
+    }
+
     /// Returns a cached attachment entry and promotes it to MRU.
-    pub fn get(&self, id: &str, variant: AttachmentVariant) -> Option<CachedAttachment> {
+    pub fn get(
+        &self,
+        server_url: &str,
+        identity: &str,
+        id: &str,
+        variant: AttachmentVariant,
+    ) -> Option<CachedAttachment> {
         if !is_valid_attachment_id(id) {
             return None;
         }
-        let key = (id.to_string(), variant);
+        let key = CacheKey::new(server_url, identity, id, variant);
         let mut inner = self.inner.lock().ok()?;
         let entry = inner.entries.get(&key)?.clone();
         inner.touch(&key);
         Some(entry)
     }
 
-    /// Returns the stored `ETag` for `(id, variant)` without cloning image bytes.
-    pub fn etag(&self, id: &str, variant: AttachmentVariant) -> Option<String> {
+    /// Returns the stored `ETag` for `(server_url, identity, id, variant)` without cloning bytes.
+    pub fn etag(
+        &self,
+        server_url: &str,
+        identity: &str,
+        id: &str,
+        variant: AttachmentVariant,
+    ) -> Option<String> {
         if !is_valid_attachment_id(id) {
             return None;
         }
-        let key = (id.to_string(), variant);
+        let key = CacheKey::new(server_url, identity, id, variant);
         let inner = self.inner.lock().ok()?;
         inner.entries.get(&key)?.etag.clone()
     }
 
-    /// Inserts or replaces `(id, variant)` and evicts LRU entries to stay within budget.
-    /// Silently ignores invalid IDs or single items larger than `max_bytes`.
+    /// Inserts or replaces an entry unconditionally at the current generation.
+    #[allow(clippy::too_many_arguments)]
     pub fn insert(
         &self,
+        server_url: &str,
+        identity: &str,
         id: &str,
         variant: AttachmentVariant,
         bytes: Vec<u8>,
@@ -703,10 +758,64 @@ impl AttachmentCache {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
-        if inner.max_entries == 0 || bytes.len() > inner.max_bytes {
-            return;
+        let gen = inner.generation;
+        Self::insert_locked(
+            &mut inner, gen, server_url, identity, id, variant, bytes, mime_type, etag,
+        );
+    }
+
+    /// Atomically inserts only if `expected_generation` still matches the
+    /// cache's current generation (prevents stale in-flight writes after `clear()`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_if_generation(
+        &self,
+        expected_generation: u64,
+        server_url: &str,
+        identity: &str,
+        id: &str,
+        variant: AttachmentVariant,
+        bytes: Vec<u8>,
+        mime_type: String,
+        etag: Option<String>,
+    ) -> bool {
+        if !is_valid_attachment_id(id) || bytes.is_empty() {
+            return false;
         }
-        let key = (id.to_string(), variant);
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        Self::insert_locked(
+            &mut inner,
+            expected_generation,
+            server_url,
+            identity,
+            id,
+            variant,
+            bytes,
+            mime_type,
+            etag,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_locked(
+        inner: &mut CacheInner,
+        expected_generation: u64,
+        server_url: &str,
+        identity: &str,
+        id: &str,
+        variant: AttachmentVariant,
+        bytes: Vec<u8>,
+        mime_type: String,
+        etag: Option<String>,
+    ) -> bool {
+        if inner.generation != expected_generation {
+            return false;
+        }
+        if inner.max_entries == 0 || bytes.len() > inner.max_bytes {
+            return false;
+        }
+        let key = CacheKey::new(server_url, identity, id, variant);
         let _ = inner.remove_key(&key);
         inner.total_bytes = inner.total_bytes.saturating_add(bytes.len());
         inner.entries.insert(
@@ -719,22 +828,25 @@ impl AttachmentCache {
         );
         inner.order.push_back(key);
         inner.evict_to_budget();
+        true
     }
 
-    /// Removes `(id, variant)` from the cache if present.
-    pub fn remove(&self, id: &str, variant: AttachmentVariant) {
-        let key = (id.to_string(), variant);
+    /// Removes `(server_url, identity, id, variant)` from the cache if present.
+    pub fn remove(&self, server_url: &str, identity: &str, id: &str, variant: AttachmentVariant) {
+        let key = CacheKey::new(server_url, identity, id, variant);
         if let Ok(mut inner) = self.inner.lock() {
             let _ = inner.remove_key(&key);
         }
     }
 
-    /// Clears all cached entries (e.g., on disconnect or server switch).
+    /// Clears all cached entries and bumps the generation counter so any
+    /// in-flight downloads from before the clear cannot re-insert stale data.
     pub fn clear(&self) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.entries.clear();
             inner.order.clear();
             inner.total_bytes = 0;
+            inner.generation = inner.generation.wrapping_add(1);
         }
     }
 
@@ -751,6 +863,85 @@ impl AttachmentCache {
     /// Returns the total byte size of cached payloads.
     pub fn total_bytes(&self) -> usize {
         self.inner.lock().map(|i| i.total_bytes).unwrap_or(0)
+    }
+}
+
+/// Executes a scoped, generation-guarded cache fetch with `If-None-Match`
+/// revalidation and a single unconditional retry if a `304 NotModified` entry
+/// was evicted concurrently between `etag()` and receiving the response.
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_attachment_with_cache<F>(
+    cache: &AttachmentCache,
+    expected_generation: u64,
+    server_url: &str,
+    identity: &str,
+    attachment_id: &str,
+    variant: AttachmentVariant,
+    mut downloader: F,
+) -> Result<(Vec<u8>, String), String>
+where
+    F: FnMut(Option<&str>) -> Result<AttachmentDownloadResult, String>,
+{
+    if !is_valid_attachment_id(attachment_id) {
+        return Err("Invalid attachment identifier.".to_string());
+    }
+    if cache.generation() != expected_generation {
+        return Err("Connection changed while loading attachment.".to_string());
+    }
+
+    let existing_etag = cache.etag(server_url, identity, attachment_id, variant);
+    match downloader(existing_etag.as_deref())? {
+        AttachmentDownloadResult::Data {
+            bytes,
+            mime_type,
+            etag,
+        } => {
+            cache.insert_if_generation(
+                expected_generation,
+                server_url,
+                identity,
+                attachment_id,
+                variant,
+                bytes.clone(),
+                mime_type.clone(),
+                etag,
+            );
+            Ok((bytes, mime_type))
+        }
+        AttachmentDownloadResult::NotModified => {
+            if let Some(cached) = cache.get(server_url, identity, attachment_id, variant) {
+                return Ok((cached.bytes, cached.mime_type));
+            }
+            if existing_etag.is_none() {
+                return Err("Server returned 304 Not Modified without a cached entry.".to_string());
+            }
+            if cache.generation() != expected_generation {
+                return Err("Connection changed while loading attachment.".to_string());
+            }
+            // Retry once unconditionally without If-None-Match after in-flight eviction.
+            match downloader(None)? {
+                AttachmentDownloadResult::Data {
+                    bytes,
+                    mime_type,
+                    etag,
+                } => {
+                    cache.insert_if_generation(
+                        expected_generation,
+                        server_url,
+                        identity,
+                        attachment_id,
+                        variant,
+                        bytes.clone(),
+                        mime_type.clone(),
+                        etag,
+                    );
+                    Ok((bytes, mime_type))
+                }
+                AttachmentDownloadResult::NotModified => {
+                    Err("Cached attachment expired.".to_string())
+                }
+            }
+        }
     }
 }
 
@@ -907,8 +1098,12 @@ mod tests {
 
     #[test]
     fn cache_evicts_lru_by_entry_count_and_byte_budget() {
+        let srv = "http://127.0.0.1:8080";
+        let user = "alice";
         let cache = AttachmentCache::new(10, 2);
         cache.insert(
+            srv,
+            user,
             VALID_ID_1,
             AttachmentVariant::Thumb,
             vec![1, 2, 3, 4],
@@ -916,6 +1111,8 @@ mod tests {
             Some("\"etag-1\"".to_string()),
         );
         cache.insert(
+            srv,
+            user,
             VALID_ID_2,
             AttachmentVariant::Thumb,
             vec![5, 6, 7, 8],
@@ -925,13 +1122,19 @@ mod tests {
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.total_bytes(), 8);
         assert_eq!(
-            cache.etag(VALID_ID_1, AttachmentVariant::Thumb).as_deref(),
+            cache
+                .etag(srv, user, VALID_ID_1, AttachmentVariant::Thumb)
+                .as_deref(),
             Some("\"etag-1\"")
         );
 
         // Promote VALID_ID_1 so VALID_ID_2 becomes LRU.
-        assert!(cache.get(VALID_ID_1, AttachmentVariant::Thumb).is_some());
+        assert!(cache
+            .get(srv, user, VALID_ID_1, AttachmentVariant::Thumb)
+            .is_some());
         cache.insert(
+            srv,
+            user,
             VALID_ID_3,
             AttachmentVariant::Thumb,
             vec![9, 10, 11, 12],
@@ -939,12 +1142,20 @@ mod tests {
             None,
         );
         assert_eq!(cache.len(), 2);
-        assert!(cache.get(VALID_ID_2, AttachmentVariant::Thumb).is_none());
-        assert!(cache.get(VALID_ID_1, AttachmentVariant::Thumb).is_some());
-        assert!(cache.get(VALID_ID_3, AttachmentVariant::Thumb).is_some());
+        assert!(cache
+            .get(srv, user, VALID_ID_2, AttachmentVariant::Thumb)
+            .is_none());
+        assert!(cache
+            .get(srv, user, VALID_ID_1, AttachmentVariant::Thumb)
+            .is_some());
+        assert!(cache
+            .get(srv, user, VALID_ID_3, AttachmentVariant::Thumb)
+            .is_some());
 
         // Oversized single entry and invalid IDs are rejected without wiping cache.
         cache.insert(
+            srv,
+            user,
             VALID_ID_2,
             AttachmentVariant::Original,
             vec![0; 11],
@@ -952,6 +1163,8 @@ mod tests {
             None,
         );
         cache.insert(
+            srv,
+            user,
             "bad-id",
             AttachmentVariant::Thumb,
             vec![1],
@@ -962,6 +1175,8 @@ mod tests {
 
         // Byte-budget eviction removes oldest until within 10 bytes.
         cache.insert(
+            srv,
+            user,
             VALID_ID_2,
             AttachmentVariant::Original,
             vec![7; 8],
@@ -970,11 +1185,124 @@ mod tests {
         );
         assert!(cache.total_bytes() <= 10);
         assert_eq!(cache.len(), 1);
-        assert!(cache.get(VALID_ID_2, AttachmentVariant::Original).is_some());
+        assert!(cache
+            .get(srv, user, VALID_ID_2, AttachmentVariant::Original)
+            .is_some());
 
+        // Clear bumps generation and empties entries.
+        let gen_before = cache.generation();
         cache.clear();
         assert!(cache.is_empty());
         assert_eq!(cache.total_bytes(), 0);
+        assert!(cache.generation() > gen_before);
+    }
+
+    #[test]
+    fn cache_isolates_scopes_and_rejects_stale_generation_inserts() {
+        let cache = AttachmentCache::new(1024, 16);
+        cache.insert(
+            "http://server-a:8080/",
+            "alice",
+            VALID_ID_1,
+            AttachmentVariant::Thumb,
+            vec![1, 2, 3],
+            "image/png".to_string(),
+            Some("\"a\"".to_string()),
+        );
+        // Same ID on different server or different identity must NOT leak.
+        assert!(cache
+            .get(
+                "http://server-b:8080",
+                "alice",
+                VALID_ID_1,
+                AttachmentVariant::Thumb
+            )
+            .is_none());
+        assert!(cache
+            .get(
+                "http://server-a:8080",
+                "bob",
+                VALID_ID_1,
+                AttachmentVariant::Thumb
+            )
+            .is_none());
+        // Normalized trailing slash and ASCII case match same server scope.
+        assert_eq!(
+            cache
+                .get(
+                    "HTTP://SERVER-A:8080",
+                    "alice",
+                    VALID_ID_1,
+                    AttachmentVariant::Thumb
+                )
+                .map(|c| c.bytes),
+            Some(vec![1, 2, 3])
+        );
+
+        let stale_gen = cache.generation();
+        cache.clear();
+        assert!(!cache.insert_if_generation(
+            stale_gen,
+            "http://server-a:8080",
+            "alice",
+            VALID_ID_1,
+            AttachmentVariant::Thumb,
+            vec![9, 9, 9],
+            "image/png".to_string(),
+            None,
+        ));
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn fetch_attachment_retries_unconditionally_after_304_eviction_race() {
+        let cache = AttachmentCache::new(1024, 16);
+        let srv = "http://127.0.0.1:8080";
+        let user = "alice";
+        cache.insert(
+            srv,
+            user,
+            VALID_ID_1,
+            AttachmentVariant::Original,
+            vec![1, 2, 3],
+            "image/png".to_string(),
+            Some("\"v1\"".to_string()),
+        );
+        let gen = cache.generation();
+
+        let mut seen_etags = Vec::new();
+        let res = fetch_attachment_with_cache(
+            &cache,
+            gen,
+            srv,
+            user,
+            VALID_ID_1,
+            AttachmentVariant::Original,
+            |if_none_match| {
+                seen_etags.push(if_none_match.map(str::to_string));
+                if if_none_match.is_some() {
+                    // Simulate concurrent eviction between etag() lookup and 304 return.
+                    cache.remove(srv, user, VALID_ID_1, AttachmentVariant::Original);
+                    Ok(AttachmentDownloadResult::NotModified)
+                } else {
+                    Ok(AttachmentDownloadResult::Data {
+                        bytes: vec![4, 5, 6, 7],
+                        mime_type: "image/png".to_string(),
+                        etag: Some("\"v2\"".to_string()),
+                    })
+                }
+            },
+        )
+        .expect("retry succeeds");
+
+        assert_eq!(seen_etags, vec![Some("\"v1\"".to_string()), None]);
+        assert_eq!(res, (vec![4, 5, 6, 7], "image/png".to_string()));
+        assert_eq!(
+            cache
+                .etag(srv, user, VALID_ID_1, AttachmentVariant::Original)
+                .as_deref(),
+            Some("\"v2\"")
+        );
     }
 
     #[test]
