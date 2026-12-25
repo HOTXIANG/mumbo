@@ -343,6 +343,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var noiseCancellationProvider: (any NoiseCancellationProvider)?
     private var ncProcessor: LiveKitNoiseCancellationProcessor?
     private var lastPublishedAudioConfig: AudioProcessingConfig?
+    private var baseChannelAudioProcessingConfig: AudioProcessingConfig = .preset(.voice)
+    private var activePolicyCeilingBps: Int?
+    private var userAudioQualityPreferences: UserAudioQualityPreferences?
+    private var audioConfigApplyGeneration: UInt64 = 0
+    private var audioConfigApplyTask: Task<Void, Never>?
     private var activeServerURL: String = ""
     private var lastIdentity: String = ""
     private var lastDisplayName: String = ""
@@ -543,7 +548,15 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             locallyMutedParticipantIDs.removeAll()
         }
 
-        let effectiveConfig = audioProcessingConfig.resolved(for: joinToken)
+        let baseConfig = audioProcessingConfig.resolved(for: joinToken)
+        baseChannelAudioProcessingConfig = baseConfig
+        activePolicyCeilingBps = joinToken.audioPreset?.policyMaxBitrateBps
+            ?? joinToken.audioProfile?.policyMaxBitrateBps
+            ?? baseConfig.profile.policyMaxBitrateBps
+        let effectiveConfig = audioProcessingConfig.resolved(
+            for: joinToken,
+            userPreferences: userAudioQualityPreferences
+        )
         audioProcessingConfig = effectiveConfig
 
         let previousRoom = room
@@ -625,7 +638,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             ),
             defaultAudioCaptureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: effectiveConfig),
             defaultVideoPublishOptions: Self.makeVideoPublishOptions(from: videoPublishDefaults),
-            defaultAudioPublishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: effectiveConfig),
+            defaultAudioPublishOptions: LiveKitAudioProfileMapper.makePublishOptions(
+                from: effectiveConfig,
+                policyCeilingBps: activePolicyCeilingBps
+            ),
             adaptiveStream: videoPublishDefaults.adaptiveStream,
             dynacast: videoPublishDefaults.dynacast,
             encryptionOptions: encryptionOptions,
@@ -729,7 +745,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             try await newRoom.localParticipant.setMicrophone(
                 enabled: shouldEnableMicNow,
                 captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: effectiveConfig),
-                publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: effectiveConfig)
+                publishOptions: LiveKitAudioProfileMapper.makePublishOptions(
+                    from: effectiveConfig,
+                    policyCeilingBps: activePolicyCeilingBps
+                )
             )
             lastPublishedAudioConfig = effectiveConfig
 
@@ -798,6 +817,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             self.room = nil
             self.delegateProxy = nil
             self.lastPublishedAudioConfig = nil
+            self.activePolicyCeilingBps = nil
+            self.baseChannelAudioProcessingConfig = .preset(.voice)
+            self.audioConfigApplyTask?.cancel()
+            self.audioConfigApplyTask = nil
             self.configuredChannelMediaACL = .audioOnly
             self.sfuChannelMediaACL = nil
             self.isScreenShareEnabled = false
@@ -849,6 +872,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         room = nil
         delegateProxy = nil
         lastPublishedAudioConfig = nil
+        activePolicyCeilingBps = nil
+        baseChannelAudioProcessingConfig = .preset(.voice)
+        audioConfigApplyTask?.cancel()
+        audioConfigApplyTask = nil
         configuredChannelMediaACL = .audioOnly
         sfuChannelMediaACL = nil
         isServerMuted = false
@@ -1445,7 +1472,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     try await room.localParticipant.setMicrophone(
                         enabled: willEnableMic,
                         captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
-                        publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig)
+                        publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig, policyCeilingBps: activePolicyCeilingBps)
                     )
                     guard opGeneration == connectionGeneration else { return }
                     if willEnableMic {
@@ -1519,7 +1546,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                     try await room.localParticipant.setMicrophone(
                         enabled: shouldEnableMic,
                         captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
-                        publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig)
+                        publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig, policyCeilingBps: activePolicyCeilingBps)
                     )
                     guard opGeneration == connectionGeneration else { return }
                     if shouldEnableMic {
@@ -1582,7 +1609,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             _ = try? await room.localParticipant.setMicrophone(
                 enabled: enable,
                 captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
-                publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig)
+                publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig, policyCeilingBps: activePolicyCeilingBps)
             )
             if enable {
                 LiveKitAudioRackBridge.shared.healthTracker.recordInputCallback()
@@ -1735,7 +1762,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             _ = try? await activeRoom.localParticipant.setMicrophone(
                 enabled: true,
                 captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
-                publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig)
+                publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig, policyCeilingBps: activePolicyCeilingBps)
             )
             LiveKitAudioRackBridge.shared.healthTracker.recordInputCallback()
             lastPublishedAudioConfig = audioProcessingConfig
@@ -2179,10 +2206,48 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     /// capture while disconnected.
     public func setAudioProcessingConfig(_ config: AudioProcessingConfig) async throws {
         let normalized = config.normalized()
+        baseChannelAudioProcessingConfig = normalized
+        try await applyAudioProcessingConfig(normalized)
+    }
+
+    /// Updates user audio quality preferences (target bitrate, Hi-Res mode, voice processing)
+    /// and dynamically updates/republishes the active LiveKit audio track when connected.
+    /// Strict Audio Lifecycle Rule (#27): never activates `AudioManager` or microphone
+    /// capture while disconnected.
+    public func setAudioQualityPreferences(_ preferences: UserAudioQualityPreferences) {
+        userAudioQualityPreferences = preferences
+        let updated = baseChannelAudioProcessingConfig.applyingUserPreferences(
+            preferences,
+            policyCeilingBps: activePolicyCeilingBps
+        )
+        audioProcessingConfig = updated
+
+        guard room != nil, case .connected = connectionState else {
+            onStateChange?()
+            return
+        }
+
+        audioConfigApplyGeneration &+= 1
+        let expectedGeneration = audioConfigApplyGeneration
+        audioConfigApplyTask?.cancel()
+        audioConfigApplyTask = Task { @MainActor [weak self] in
+            guard let self, expectedGeneration == self.audioConfigApplyGeneration else { return }
+            try? await self.applyAudioProcessingConfig(updated, expectedGeneration: expectedGeneration)
+        }
+    }
+
+    private func applyAudioProcessingConfig(
+        _ config: AudioProcessingConfig,
+        expectedGeneration: UInt64? = nil
+    ) async throws {
+        let normalized = config.normalized()
         audioProcessingConfig = normalized
 
         guard let room, case .connected = connectionState else {
             onStateChange?()
+            return
+        }
+        if let expectedGeneration, expectedGeneration != audioConfigApplyGeneration {
             return
         }
 
@@ -2200,10 +2265,19 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             && (lastPublishedAudioConfig?.requiresRepublish(comparedTo: normalized) ?? true)
         if shouldRepublish {
             try await room.localParticipant.setMicrophone(enabled: false)
+            if let expectedGeneration, expectedGeneration != audioConfigApplyGeneration {
+                return
+            }
+            guard self.room === room, case .connected = connectionState, !isMuted, !isDeafened, !isChannelUplinkPaused, loopbackMode != .server else {
+                return
+            }
             try await room.localParticipant.setMicrophone(
                 enabled: true,
                 captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: normalized),
-                publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: normalized)
+                publishOptions: LiveKitAudioProfileMapper.makePublishOptions(
+                    from: normalized,
+                    policyCeilingBps: activePolicyCeilingBps
+                )
             )
             lastPublishedAudioConfig = normalized
         }
@@ -2719,7 +2793,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 _ = try? await activeRoom.localParticipant.setMicrophone(
                     enabled: true,
                     captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
-                    publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig)
+                    publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig, policyCeilingBps: activePolicyCeilingBps)
                 )
             }
             throw Self.mapMicrophoneErrorIfNeeded(error)
@@ -2773,7 +2847,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 _ = try? await activeRoom.localParticipant.setMicrophone(
                     enabled: true,
                     captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: audioProcessingConfig),
-                    publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig)
+                    publishOptions: LiveKitAudioProfileMapper.makePublishOptions(from: audioProcessingConfig, policyCeilingBps: activePolicyCeilingBps)
                 )
             }
         }
@@ -4046,6 +4120,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         self.room = nil
         delegateProxy = nil
         lastPublishedAudioConfig = nil
+        activePolicyCeilingBps = nil
+        baseChannelAudioProcessingConfig = .preset(.voice)
+        audioConfigApplyTask?.cancel()
+        audioConfigApplyTask = nil
         configuredChannelMediaACL = .audioOnly
         sfuChannelMediaACL = nil
         isServerMuted = false

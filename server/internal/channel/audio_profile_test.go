@@ -9,7 +9,7 @@ import (
 
 func TestAudioProfilePresets(t *testing.T) {
 	voice := AudioProfileVoice.Preset()
-	if voice.Profile != AudioProfileVoice || voice.SampleRateHz != 48000 || voice.Stereo || !voice.DTX || !voice.RED || !voice.InBandFEC {
+	if voice.Profile != AudioProfileVoice || voice.MaxBitrateBps != 128000 || voice.SampleRateHz != 48000 || voice.Stereo || !voice.DTX || !voice.RED || !voice.InBandFEC {
 		t.Fatalf("unexpected voice preset: %+v", voice)
 	}
 	if !voice.RecommendedAEC || !voice.RecommendedNS || !voice.RecommendedAGC || voice.NoiseCancellationMode != "webrtc_ns" {
@@ -17,16 +17,16 @@ func TestAudioProfilePresets(t *testing.T) {
 	}
 
 	low := AudioProfileLowBandwidth.Preset()
-	if low.Profile != AudioProfileLowBandwidth || low.MaxBitrateBps >= voice.MaxBitrateBps || low.Stereo || !low.DTX || !low.RED {
+	if low.Profile != AudioProfileLowBandwidth || low.MaxBitrateBps != 12000 || low.MaxBitrateBps >= voice.MaxBitrateBps || low.Stereo || !low.DTX || !low.RED {
 		t.Fatalf("unexpected low_bandwidth preset: %+v", low)
 	}
 
 	music := AudioProfileMusicHiFi.Preset()
-	if music.Profile != AudioProfileMusicHiFi || music.SampleRateHz != 48000 || !music.Stereo || music.DTX || !music.RED || !music.InBandFEC {
+	if music.Profile != AudioProfileMusicHiFi || music.MaxBitrateBps != 256000 || music.SampleRateHz != 48000 || !music.Stereo || music.DTX || !music.RED || !music.InBandFEC {
 		t.Fatalf("unexpected music_hifi preset: %+v", music)
 	}
-	if music.MaxBitrateBps <= voice.MaxBitrateBps || music.MaxBitrateBps > MaxOpusBitrateBps {
-		t.Fatalf("music_hifi bitrate out of expected range: %d", music.MaxBitrateBps)
+	if MaxOpusBitrateBps != 510000 || music.MaxBitrateBps <= voice.MaxBitrateBps || music.MaxBitrateBps > MaxOpusBitrateBps {
+		t.Fatalf("music_hifi bitrate out of expected range: %d (ceiling %d)", music.MaxBitrateBps, MaxOpusBitrateBps)
 	}
 	if music.RecommendedAEC || music.RecommendedNS || music.RecommendedAGC || music.NoiseCancellationMode != "none" {
 		t.Fatalf("music_hifi must recommend voice processing off for DAW safety: %+v", music)

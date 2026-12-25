@@ -29,7 +29,7 @@ final class AudioProfileTests: XCTestCase {
     func testChannelAudioProfilePresetsAndDAWSafety() {
         let voice = ChannelAudioProfile.voice.preset
         XCTAssertEqual(voice.sampleRateHz, 48_000)
-        XCTAssertEqual(voice.maxBitrateBps, 32_000)
+        XCTAssertEqual(voice.maxBitrateBps, 128_000)
         XCTAssertFalse(voice.stereo)
         XCTAssertTrue(voice.dtx)
         XCTAssertFalse(voice.disableDTX)
@@ -171,5 +171,115 @@ final class AudioProfileTests: XCTestCase {
         XCTAssertEqual(transport.audioProcessingConfig.profile, .lowBandwidth)
         XCTAssertEqual(transport.audioProcessingConfig.maxBitrateBps, 12_000)
         XCTAssertTrue(transport.audioProcessingConfig.dtx)
+    }
+
+    func testUserAudioQualityPreferencesHiResCeilingAndRepublish() {
+        let baseVoice = AudioProcessingConfig.preset(.voice)
+        XCTAssertEqual(baseVoice.maxBitrateBps, 128_000)
+        XCTAssertTrue(baseVoice.inBandFEC)
+
+        // Clamp user target bitrate to valid Opus range [12_000, 510_000].
+        let ultraHigh = baseVoice.applyingUserPreferences(
+            UserAudioQualityPreferences(targetBitrateBps: 900_000, hiResAudioEnabled: false, voiceProcessingEnabled: true)
+        )
+        XCTAssertEqual(ultraHigh.maxBitrateBps, 510_000)
+        XCTAssertTrue(baseVoice.requiresRepublish(comparedTo: ultraHigh))
+
+        let tooLow = baseVoice.applyingUserPreferences(
+            UserAudioQualityPreferences(targetBitrateBps: 4_000, hiResAudioEnabled: false, voiceProcessingEnabled: true)
+        )
+        XCTAssertEqual(tooLow.maxBitrateBps, 12_000)
+
+        // Respect low_bandwidth channel policy ceiling.
+        let lowBase = AudioProcessingConfig.preset(.lowBandwidth)
+        let capped = lowBase.applyingUserPreferences(
+            UserAudioQualityPreferences(targetBitrateBps: 320_000, hiResAudioEnabled: true, voiceProcessingEnabled: true),
+            policyCeilingBps: ChannelAudioProfile.lowBandwidth.policyMaxBitrateBps
+        )
+        XCTAssertEqual(capped.maxBitrateBps, 12_000)
+        XCTAssertTrue(capped.stereo)
+        XCTAssertFalse(capped.dtx)
+        XCTAssertTrue(capped.disableDTX)
+        XCTAssertTrue(capped.red)
+        XCTAssertTrue(capped.inBandFEC)
+        XCTAssertFalse(capped.echoCancellation)
+        XCTAssertFalse(capped.noiseSuppression)
+        XCTAssertFalse(capped.autoGainControl)
+        XCTAssertEqual(capped.noiseCancellationMode, .none)
+
+        // Respect tighter server-supplied preset ceiling lower than profile default.
+        let customPreset = AudioProfilePreset(
+            profile: .voice,
+            maxBitrateBps: 64_000,
+            stereo: false,
+            dtx: true,
+            red: true,
+            inBandFEC: true,
+            sampleRateHz: 48_000,
+            recommendedAEC: true,
+            recommendedNS: true,
+            recommendedAGC: true,
+            noiseCancellationMode: .webrtcNS
+        )
+        XCTAssertEqual(customPreset.policyMaxBitrateBps, 64_000)
+        let serverCapped = AudioProcessingConfig.from(preset: customPreset).applyingUserPreferences(
+            UserAudioQualityPreferences(targetBitrateBps: 256_000),
+            policyCeilingBps: customPreset.policyMaxBitrateBps
+        )
+        XCTAssertEqual(serverCapped.maxBitrateBps, 64_000)
+
+        // Hi-Res Audio enables stereo, disables DTX, enables RED/in-band FEC, bypasses AEC/NS/AGC.
+        let hiRes = baseVoice.applyingUserPreferences(
+            UserAudioQualityPreferences(targetBitrateBps: 320_000, hiResAudioEnabled: true, voiceProcessingEnabled: true)
+        )
+        XCTAssertEqual(hiRes.maxBitrateBps, 320_000)
+        XCTAssertTrue(hiRes.stereo)
+        XCTAssertFalse(hiRes.dtx)
+        XCTAssertTrue(hiRes.disableDTX)
+        XCTAssertTrue(hiRes.red)
+        XCTAssertTrue(hiRes.inBandFEC)
+        XCTAssertFalse(hiRes.echoCancellation)
+        XCTAssertFalse(hiRes.noiseSuppression)
+        XCTAssertFalse(hiRes.autoGainControl)
+        XCTAssertEqual(hiRes.noiseCancellationMode, .none)
+        XCTAssertTrue(hiRes.isDAWSafe)
+
+        // Toggling stereo or inBandFEC alone requires republish.
+        var stereoOnly = baseVoice
+        stereoOnly.stereo = true
+        XCTAssertTrue(baseVoice.requiresRepublish(comparedTo: stereoOnly))
+        var fecOnly = baseVoice
+        fecOnly.inBandFEC = false
+        XCTAssertTrue(baseVoice.requiresRepublish(comparedTo: fecOnly))
+
+        // voiceProcessingEnabled=false bypasses AEC/NS/AGC while preserving pluginOptional NC mode.
+        let pluginBase = AudioProcessingConfig.preset(.voice, noiseCancellationMode: .pluginOptional)
+        let vpOff = pluginBase.applyingUserPreferences(
+            UserAudioQualityPreferences(targetBitrateBps: 128_000, hiResAudioEnabled: false, voiceProcessingEnabled: false)
+        )
+        XCTAssertFalse(vpOff.echoCancellation)
+        XCTAssertFalse(vpOff.noiseSuppression)
+        XCTAssertFalse(vpOff.autoGainControl)
+        XCTAssertEqual(vpOff.noiseCancellationMode, .pluginOptional)
+    }
+
+    func testAudioProcessingConfigDecodesLegacyJSONWithoutInBandFEC() throws {
+        let legacyJSON = Data("""
+        {
+          "profile": "voice",
+          "noiseCancellationMode": "webrtc_ns",
+          "echoCancellation": true,
+          "noiseSuppression": true,
+          "autoGainControl": true,
+          "highpassFilter": false,
+          "maxBitrateBps": 128000,
+          "stereo": false,
+          "dtx": true,
+          "red": true
+        }
+        """.utf8)
+        let decoded = try JSONDecoder().decode(AudioProcessingConfig.self, from: legacyJSON)
+        XCTAssertEqual(decoded.maxBitrateBps, 128_000)
+        XCTAssertTrue(decoded.inBandFEC)
     }
 }

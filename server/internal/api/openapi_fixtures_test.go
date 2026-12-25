@@ -152,7 +152,7 @@ func TestOpenAPIFixtures_JoinTokenResponseRoundTrip(t *testing.T) {
 	if got.ChannelID != "general" || got.Identity != "alice" || got.TokenTTLSeconds != 3600 {
 		t.Fatalf("unexpected JoinTokenResponse: %+v", got)
 	}
-	if got.AudioPreset == nil || got.AudioPreset.MaxBitrateBps != 32000 || got.AudioPreset.SampleRateHz != 48000 {
+	if got.AudioPreset == nil || got.AudioPreset.MaxBitrateBps != 128000 || got.AudioPreset.SampleRateHz != 48000 {
 		t.Fatalf("unexpected AudioPreset: %+v", got.AudioPreset)
 	}
 

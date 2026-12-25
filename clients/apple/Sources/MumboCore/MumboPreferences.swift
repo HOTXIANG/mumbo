@@ -415,6 +415,10 @@ public final class MumboPreferencesStore: ObservableObject {
     nonisolated public static let defaultParticipantSocialStorageKey = "mumbo.prefs.participantSocial.v1"
     /// Locked audio pipeline sample rate (`#28-D2=A`).
     nonisolated public static let lockedSampleRateHz: Int = 48_000
+    /// Default target Opus bitrate in bps (128 kbps).
+    nonisolated public static let defaultAudioBitrateBps: Int = AudioProfilePreset.defaultVoiceBitrateBps
+    /// Selectable target Opus bitrate tiers in bps (12–510 kbps range).
+    nonisolated public static let supportedAudioBitrateTiersBps: [Int] = AudioProfilePreset.supportedBitrateTiersBps
     /// Unified 48 kHz buffer size tiers (`#28-D2=A`).
     nonisolated public static let supportedBufferFrameTiers: [Int] = [64, 128, 256, 480, 512, 1024, 2048]
     nonisolated public static let globalOutputVolumeRange: ClosedRange<Double> = 0.0...2.0
@@ -436,6 +440,8 @@ public final class MumboPreferencesStore: ObservableObject {
         static let sidetoneVolumePercent = "mumbo.prefs.sidetoneVolumePercent"
         static let hasCompletedVADOnboarding = "mumbo.prefs.hasCompletedVADOnboarding"
         static let voiceProcessingEnabled = "mumbo.prefs.voiceProcessingEnabled"
+        static let audioBitrateBps = "mumbo.prefs.audioBitrateBps"
+        static let hiResAudioEnabled = "mumbo.prefs.hiResAudioEnabled"
         static let pluginHostBufferFrames = "mumbo.prefs.pluginHostBufferFrames"
         static let showPTTButton = "mumbo.prefs.showPTTButton"
         static let transmitMode = "mumbo.prefs.transmitMode"
@@ -593,6 +599,46 @@ public final class MumboPreferencesStore: ObservableObject {
 
     @Published public var voiceProcessingEnabled: Bool {
         didSet { userDefaults.set(voiceProcessingEnabled, forKey: Keys.voiceProcessingEnabled) }
+    }
+
+    /// Persisted target Opus bitrate in bps (`12_000...510_000`, default `128_000`).
+    @Published public var audioBitrateBps: Int {
+        didSet {
+            let clamped = AudioProfilePreset.clampBitrateBps(audioBitrateBps)
+            if clamped != audioBitrateBps { audioBitrateBps = clamped; return }
+            userDefaults.set(clamped, forKey: Keys.audioBitrateBps)
+        }
+    }
+
+    /// Persisted Hi-Res Audio toggle enabling 48 kHz stereo, DTX off (`TF_NO_DTX`),
+    /// RED + in-band FEC on, and bypassing voice AEC/NS/AGC.
+    @Published public var hiResAudioEnabled: Bool {
+        didSet { userDefaults.set(hiResAudioEnabled, forKey: Keys.hiResAudioEnabled) }
+    }
+
+    /// Derived user audio quality preferences forwarded to `VoiceTransport`.
+    public var audioQualityPreferences: UserAudioQualityPreferences {
+        UserAudioQualityPreferences(
+            targetBitrateBps: audioBitrateBps,
+            hiResAudioEnabled: hiResAudioEnabled,
+            voiceProcessingEnabled: voiceProcessingEnabled
+        )
+    }
+
+    /// Selectable bitrate tiers for the UI picker, preserving any custom valid persisted bitrate.
+    public var selectableAudioBitrateTiersBps: [Int] {
+        var tiers = Set(Self.supportedAudioBitrateTiersBps)
+        tiers.insert(AudioProfilePreset.clampBitrateBps(audioBitrateBps))
+        return tiers.sorted()
+    }
+
+    /// Human-readable label for a target Opus bitrate tier.
+    nonisolated public static func audioBitrateTierLabel(for bps: Int) -> String {
+        let kbps = Int((Double(bps) / 1_000.0).rounded())
+        if bps == defaultAudioBitrateBps {
+            return "\(kbps) kbps (Default)"
+        }
+        return "\(kbps) kbps"
     }
 
     @Published public var pluginHostBufferFrames: Int {
@@ -794,6 +840,10 @@ public final class MumboPreferencesStore: ObservableObject {
         self.hasCompletedVADOnboarding = userDefaults.object(forKey: Keys.hasCompletedVADOnboarding) as? Bool ?? false
 
         self.voiceProcessingEnabled = userDefaults.object(forKey: Keys.voiceProcessingEnabled) as? Bool ?? true
+        let savedBitrate = userDefaults.object(forKey: Keys.audioBitrateBps) as? Int
+            ?? Self.defaultAudioBitrateBps
+        self.audioBitrateBps = AudioProfilePreset.clampBitrateBps(savedBitrate)
+        self.hiResAudioEnabled = userDefaults.object(forKey: Keys.hiResAudioEnabled) as? Bool ?? false
 
         let savedFrames = userDefaults.object(forKey: Keys.pluginHostBufferFrames) as? Int ?? 480
         self.pluginHostBufferFrames = Self.nearestBufferFrameTier(to: savedFrames)
