@@ -93,6 +93,8 @@ struct FfiStateSnapshot {
     transmitting: bool,
     ptt_active: bool,
     local_audio_level: f32,
+    local_input_monitor_level: f32,
+    local_input_monitor_dbfs: f32,
     local_mic_preview_active: bool,
     local_mic_preview_level: f32,
     loopback_mode: LoopbackMode,
@@ -225,6 +227,8 @@ impl VoiceSession {
         let loopback = self.transport.loopback_state();
         #[cfg(not(feature = "livekit"))]
         let loopback = self.loopback.snapshot(options.deafened);
+        let local_input_monitor_level = self.transport.local_input_monitor_level();
+        let local_input_monitor_dbfs = crate::local_meter_dbfs(local_input_monitor_level);
 
         FfiStateSnapshot {
             backend: self.backend,
@@ -235,6 +239,8 @@ impl VoiceSession {
             transmitting,
             ptt_active: self.ptt_active,
             local_audio_level,
+            local_input_monitor_level,
+            local_input_monitor_dbfs,
             local_mic_preview_active: self.transport.is_local_mic_preview_active(),
             local_mic_preview_level: self.transport.local_mic_preview_level(),
             loopback_mode: loopback.mode,
@@ -954,6 +960,138 @@ pub unsafe extern "C" fn mumbo_voice_local_mic_preview_level(handle: *mut MumboV
         }
     }));
     result.unwrap_or(0.0)
+}
+
+/// Returns the latest pre-mute normalized local input monitor level in `[0.0, 1.0]`.
+/// Remains live while muted or deafened when pre-mute frames are observed, and
+/// returns `0.0` if `handle` is NULL, disconnected, silent, stale, or lock poisoned.
+///
+/// Never affects uplink transmission, `set_local_pub_muted`, `is_speaking`, or
+/// `local_audio_level`.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_local_input_monitor_level(
+    handle: *mut MumboVoiceHandle,
+) -> f32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return 0.0;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        match unsafe { &*handle }.session.lock() {
+            Ok(session) => session.transport.local_input_monitor_level(),
+            Err(_) => 0.0,
+        }
+    }));
+    result.unwrap_or(0.0)
+}
+
+/// Returns the latest pre-mute local input monitor level in calibrated dBFS
+/// (`[-60.0, 0.0]`). Returns `-60.0` if `handle` is NULL, disconnected, silent,
+/// stale, or lock poisoned.
+///
+/// Never affects uplink transmission, `set_local_pub_muted`, `is_speaking`, or
+/// `local_audio_level`.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_local_input_monitor_dbfs(
+    handle: *mut MumboVoiceHandle,
+) -> f32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return crate::METER_FLOOR_DBFS;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        match unsafe { &*handle }.session.lock() {
+            Ok(session) => session.transport.local_input_monitor_dbfs(),
+            Err(_) => crate::METER_FLOOR_DBFS,
+        }
+    }));
+    result.unwrap_or(crate::METER_FLOOR_DBFS)
+}
+
+/// Feeds a host-observed pre-mute normalized input level into the local-only
+/// input monitor meter. Non-finite (`NaN`/`Inf`) values sanitize to `0.0` and
+/// finite values clamp to `[0.0, 1.0]`.
+///
+/// Returns `MUMBO_VOICE_ERR_INVALID_ARG` if `handle` is NULL.
+/// Never leaves the local process and never affects uplink audio,
+/// `set_local_pub_muted`, `is_speaking`, or `local_audio_level`.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_observe_local_input_monitor_level(
+    handle: *mut MumboVoiceHandle,
+    raw_level: f32,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_INVALID_ARG;
+        }
+        let sanitized = crate::sanitize_audio_level(raw_level);
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        session
+            .transport
+            .observe_local_input_monitor_level(sanitized);
+        MUMBO_VOICE_OK
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Feeds a host-observed pre-mute PCM16 frame into the local-only input monitor
+/// meter with zero heap allocation.
+///
+/// Rejects `sample_count > MAX_LOCAL_INPUT_MONITOR_PCM_SAMPLES` with
+/// `MUMBO_VOICE_ERR_INVALID_ARG` to guard against runaway reads.
+/// Never leaves the local process and never affects uplink audio,
+/// `set_local_pub_muted`, `is_speaking`, or `local_audio_level`.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+/// `samples_ptr` must be NULL or point to at least `sample_count` readable `i16` values.
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_observe_local_input_monitor_pcm_i16(
+    handle: *mut MumboVoiceHandle,
+    samples_ptr: *const i16,
+    sample_count: usize,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || samples_ptr.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        if sample_count > crate::MAX_LOCAL_INPUT_MONITOR_PCM_SAMPLES {
+            return MUMBO_VOICE_ERR_INVALID_ARG;
+        }
+        let samples: &[i16] = if sample_count == 0 {
+            &[]
+        } else {
+            // SAFETY: `samples_ptr` is non-null and caller guarantees `sample_count` readable elements.
+            unsafe { std::slice::from_raw_parts(samples_ptr, sample_count) }
+        };
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        session
+            .transport
+            .observe_local_input_monitor_pcm_i16(samples);
+        MUMBO_VOICE_OK
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
 }
 
 /// Returns a heap-allocated NUL-terminated JSON snapshot matching
@@ -3748,6 +3886,145 @@ mod tests {
             );
             assert!(!mumbo_voice_is_local_mic_preview_active(handle));
             assert_eq!(mumbo_voice_local_mic_preview_level(handle), 0.0);
+
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn ffi_local_input_monitor_mute_safety_bounds_and_disconnect() {
+        let handle = mumbo_voice_create();
+        assert!(!handle.is_null());
+        unsafe {
+            // NULL handle & argument safety.
+            assert_eq!(mumbo_voice_local_input_monitor_level(ptr::null_mut()), 0.0);
+            assert_eq!(
+                mumbo_voice_local_input_monitor_dbfs(ptr::null_mut()),
+                crate::METER_FLOOR_DBFS
+            );
+            assert_eq!(
+                mumbo_voice_observe_local_input_monitor_level(ptr::null_mut(), 0.5),
+                MUMBO_VOICE_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                mumbo_voice_observe_local_input_monitor_pcm_i16(ptr::null_mut(), ptr::null(), 0),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_observe_local_input_monitor_pcm_i16(handle, ptr::null(), 16),
+                MUMBO_VOICE_ERR_NULL
+            );
+            let small_pcm = [10_000_i16; 4];
+            assert_eq!(
+                mumbo_voice_observe_local_input_monitor_pcm_i16(
+                    handle,
+                    small_pcm.as_ptr(),
+                    crate::MAX_LOCAL_INPUT_MONITOR_PCM_SAMPLES + 1,
+                ),
+                MUMBO_VOICE_ERR_INVALID_ARG
+            );
+
+            // Disconnected state reports 0.0 / -60.0.
+            let initial = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(initial["local_audio_level"], 0.0);
+            assert_eq!(initial["local_input_monitor_level"], 0.0);
+            assert_eq!(initial["local_input_monitor_dbfs"], crate::METER_FLOOR_DBFS);
+
+            #[cfg(not(feature = "livekit"))]
+            {
+                // Connect muted.
+                let join_json = CString::new(
+                    serde_json::json!({
+                        "url": "ws://127.0.0.1:7880",
+                        "token": "join-tok",
+                        "channel_id": "general",
+                        "room_name": "mumbo-general",
+                        "identity": "alice",
+                        "display_name": "Alice",
+                        "options": {
+                            "muted": true,
+                            "deafened": false,
+                            "echo_cancellation": true,
+                            "noise_suppression": true,
+                            "auto_gain_control": true,
+                            "e2ee_enabled": false,
+                            "e2ee_mode": "off",
+                            "allow_screen_share": false,
+                            "allow_video": false
+                        }
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                assert_eq!(
+                    mumbo_voice_connect(handle, join_json.as_ptr()),
+                    MUMBO_VOICE_OK
+                );
+
+                // Feed PCM16 while muted: monitor moves, uplink local_audio_level stays 0.0.
+                let pcm = vec![12_000_i16; 960];
+                assert_eq!(
+                    mumbo_voice_observe_local_input_monitor_pcm_i16(
+                        handle,
+                        pcm.as_ptr(),
+                        pcm.len()
+                    ),
+                    MUMBO_VOICE_OK
+                );
+                let mon_level = mumbo_voice_local_input_monitor_level(handle);
+                let mon_dbfs = mumbo_voice_local_input_monitor_dbfs(handle);
+                assert!(mon_level > 0.0 && mon_level <= 1.0);
+                assert!(
+                    mon_dbfs > crate::METER_FLOOR_DBFS && mon_dbfs <= crate::METER_CEILING_DBFS
+                );
+
+                let muted_snap = read_and_free(mumbo_voice_state_json(handle));
+                assert_eq!(muted_snap["muted"], true);
+                assert_eq!(muted_snap["local_audio_level"], 0.0);
+                assert!(
+                    muted_snap["local_input_monitor_level"]
+                        .as_f64()
+                        .unwrap_or(0.0)
+                        > 0.0
+                );
+                assert!(
+                    muted_snap["local_input_monitor_dbfs"]
+                        .as_f64()
+                        .unwrap_or(-99.0)
+                        > f64::from(crate::METER_FLOOR_DBFS)
+                );
+                assert_eq!(muted_snap["participants"][0]["audio_level"], 0.0);
+                assert_eq!(muted_snap["participants"][0]["is_speaking"], false);
+
+                // Non-finite and out-of-range raw levels sanitize safely without panic/NaN.
+                for raw in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0, 5.0] {
+                    assert_eq!(
+                        mumbo_voice_observe_local_input_monitor_level(handle, raw),
+                        MUMBO_VOICE_OK
+                    );
+                    let lvl = mumbo_voice_local_input_monitor_level(handle);
+                    let db = mumbo_voice_local_input_monitor_dbfs(handle);
+                    assert!(lvl.is_finite() && (0.0..=1.0).contains(&lvl));
+                    assert!(
+                        db.is_finite()
+                            && (crate::METER_FLOOR_DBFS..=crate::METER_CEILING_DBFS).contains(&db)
+                    );
+                }
+
+                // Disconnect resets monitor fields back to 0.0 / -60.0.
+                assert_eq!(mumbo_voice_disconnect(handle), MUMBO_VOICE_OK);
+                assert_eq!(mumbo_voice_local_input_monitor_level(handle), 0.0);
+                assert_eq!(
+                    mumbo_voice_local_input_monitor_dbfs(handle),
+                    crate::METER_FLOOR_DBFS
+                );
+                let disc_snap = read_and_free(mumbo_voice_state_json(handle));
+                assert_eq!(disc_snap["local_input_monitor_level"], 0.0);
+                assert_eq!(
+                    disc_snap["local_input_monitor_dbfs"],
+                    crate::METER_FLOOR_DBFS
+                );
+            }
 
             mumbo_voice_destroy(handle);
         }

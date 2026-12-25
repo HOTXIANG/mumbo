@@ -70,7 +70,7 @@ use crate::video_stage::{
 use crate::{
     aggregate_audio_qos_sample, channel_switch_rpc_error_code, clamp_loopback_gain,
     compute_audio_qos_stats, format_audio_device_error, format_audio_device_not_found_error,
-    match_audio_device_index, normalize_audio_device_id, resolve_local_speaking,
+    local_meter_dbfs, match_audio_device_index, normalize_audio_device_id, resolve_local_speaking,
     sanitize_audio_level, validate_server_loopback_params, zeroize_bytes, zeroize_string,
     AtomicAudioMeter, AudioDeviceInfo, AudioDeviceKind, AudioDeviceList, AudioPublishParams,
     AudioQoSStats, AudioRtpStatRecord, AudioTransmitGate, ChannelSwitchAck, ChannelSwitchInbox,
@@ -1009,6 +1009,7 @@ pub struct LiveKitVoiceAdapter {
     local_audio_pub: Option<LocalTrackPublication>,
     local_audio_track: Arc<Mutex<Option<LocalAudioTrack>>>,
     local_meter: Arc<AtomicAudioMeter>,
+    local_input_monitor_meter: Arc<AtomicAudioMeter>,
     local_meter_suppressed: Arc<AtomicBool>,
     e2ee_key_provider: Option<KeyProvider>,
     room_generation: Arc<AtomicU64>,
@@ -1120,6 +1121,7 @@ impl LiveKitVoiceAdapter {
             local_audio_pub: None,
             local_audio_track: Arc::new(Mutex::new(None)),
             local_meter: Arc::new(AtomicAudioMeter::new()),
+            local_input_monitor_meter: Arc::new(AtomicAudioMeter::new()),
             local_meter_suppressed: Arc::new(AtomicBool::new(true)),
             e2ee_key_provider: None,
             room_generation: Arc::new(AtomicU64::new(0)),
@@ -1398,6 +1400,7 @@ impl LiveKitVoiceAdapter {
     fn stop_local_audio_meter(&self) {
         self.local_meter_suppressed.store(true, Ordering::Release);
         self.local_meter.reset();
+        self.local_input_monitor_meter.reset();
     }
 
     /// Mutes or unmutes the published local audio track while ensuring a Tokio
@@ -2099,11 +2102,20 @@ impl LiveKitVoiceAdapter {
 
     /// Gates a captured PCM16 frame in place using the shared [`AudioTransmitGate`]
     /// with zero per-frame heap allocation, aligned with `deafened => muted`.
+    ///
+    /// Observes raw pre-mute energy into `local_input_monitor_meter` before the
+    /// gate zeroes `samples` on mute/deafen/non-transmitting, without affecting
+    /// uplink audio, `local_audio_level`, or `is_speaking`.
     pub fn gate_capture_frame_in_place(&self, samples: &mut [i16], delta_ms: f64) -> bool {
         let Ok(mut shared) = self.shared.lock() else {
             samples.fill(0);
             return false;
         };
+        if matches!(shared.state, VoiceConnectionState::Connected) && !samples.is_empty() {
+            let now_ms = meter_now_ms(shared.meter_origin);
+            self.local_input_monitor_meter
+                .observe_pcm_i16(samples, now_ms);
+        }
         let (muted, deafened) = (shared.options.muted, shared.options.deafened);
         shared.input_gate.sync_flags(muted, deafened);
         shared.input_gate_processed = true;
@@ -2388,6 +2400,7 @@ impl LiveKitVoiceAdapter {
                 platform_audio: Arc::clone(&self.platform_audio),
                 remote_audio: Arc::clone(&self.remote_audio),
                 local_meter: Arc::clone(&self.local_meter),
+                local_input_monitor_meter: Arc::clone(&self.local_input_monitor_meter),
                 local_meter_suppressed: Arc::clone(&self.local_meter_suppressed),
                 expected_room_gen: new_room_gen,
                 room_generation: Arc::clone(&self.room_generation),
@@ -2876,6 +2889,7 @@ impl LiveKitVoiceAdapter {
                 platform_audio: Arc::clone(&self.platform_audio),
                 remote_audio: Arc::clone(&self.remote_audio),
                 local_meter: Arc::clone(&self.local_meter),
+                local_input_monitor_meter: Arc::clone(&self.local_input_monitor_meter),
                 local_meter_suppressed: Arc::clone(&self.local_meter_suppressed),
                 expected_room_gen: new_room_gen,
                 room_generation: Arc::clone(&self.room_generation),
@@ -3935,6 +3949,7 @@ struct RoomEventLoopContext {
     platform_audio: Arc<Mutex<Option<PlatformAudio>>>,
     remote_audio: Arc<RemoteAudioRegistry>,
     local_meter: Arc<AtomicAudioMeter>,
+    local_input_monitor_meter: Arc<AtomicAudioMeter>,
     local_meter_suppressed: Arc<AtomicBool>,
     expected_room_gen: u64,
     room_generation: Arc<AtomicU64>,
@@ -3952,6 +3967,7 @@ async fn run_room_event_loop(
         platform_audio,
         remote_audio,
         local_meter,
+        local_input_monitor_meter,
         local_meter_suppressed,
         expected_room_gen,
         room_generation,
@@ -4197,6 +4213,7 @@ async fn run_room_event_loop(
                 session_active.store(false, Ordering::Release);
                 local_meter_suppressed.store(true, Ordering::Release);
                 local_meter.reset();
+                local_input_monitor_meter.reset();
                 video_stage.reset_session_sync(None, None);
                 let _ = remote_audio.clear_all(true);
                 take_and_stop_platform_audio(&platform_audio);
@@ -4713,6 +4730,63 @@ impl VoiceTransport for LiveKitVoiceAdapter {
 
     fn local_mic_preview_level(&self) -> f32 {
         self.mic_preview.level()
+    }
+
+    fn local_input_monitor_level(&self) -> f32 {
+        let now_ms = {
+            let Ok(shared) = self.shared.lock() else {
+                return 0.0;
+            };
+            if !matches!(shared.state, VoiceConnectionState::Connected) {
+                return 0.0;
+            }
+            meter_now_ms(shared.meter_origin)
+        };
+        self.local_input_monitor_meter.fresh_level(now_ms)
+    }
+
+    fn local_input_monitor_dbfs(&self) -> f32 {
+        local_meter_dbfs(self.local_input_monitor_level())
+    }
+
+    /// Feeds a host-observed pre-mute normalized input level into the local-only
+    /// monitor meter (never sent to the SFU and never affects `local_audio_level`
+    /// or `is_speaking`).
+    ///
+    /// Note (`webrtc-sys` v0.4.2 ADM constraint): `NativeAudioStream` cannot
+    /// attach to an `RtcAudioSource::Device` local track to pull Platform ADM
+    /// capture PCM frames during a LiveKit call; host monitors on Windows and
+    /// Linux should feed real pre-mute levels here or via
+    /// [`Self::observe_local_input_monitor_pcm_i16`].
+    fn observe_local_input_monitor_level(&self, raw_level: f32) {
+        let now_ms = {
+            let Ok(shared) = self.shared.lock() else {
+                return;
+            };
+            if !matches!(shared.state, VoiceConnectionState::Connected) {
+                return;
+            }
+            meter_now_ms(shared.meter_origin)
+        };
+        self.local_input_monitor_meter
+            .observe_level(sanitize_audio_level(raw_level), now_ms);
+    }
+
+    fn observe_local_input_monitor_pcm_i16(&self, samples: &[i16]) {
+        if samples.is_empty() {
+            return;
+        }
+        let now_ms = {
+            let Ok(shared) = self.shared.lock() else {
+                return;
+            };
+            if !matches!(shared.state, VoiceConnectionState::Connected) {
+                return;
+            }
+            meter_now_ms(shared.meter_origin)
+        };
+        self.local_input_monitor_meter
+            .observe_pcm_i16(samples, now_ms);
     }
 }
 
@@ -5333,6 +5407,7 @@ mod tests {
         let remote_audio = Arc::new(RemoteAudioRegistry::new());
         remote_audio.reset_for_session(false);
         let local_meter = Arc::new(AtomicAudioMeter::new());
+        let local_input_monitor_meter = Arc::new(AtomicAudioMeter::new());
         let local_meter_suppressed = Arc::new(AtomicBool::new(false));
         let room_generation = Arc::new(AtomicU64::new(2));
         let switch_coordinator = Arc::new(Mutex::new(ChannelSwitchCoordinator::new()));
@@ -5375,6 +5450,7 @@ mod tests {
                 platform_audio: Arc::clone(&platform_audio),
                 remote_audio: Arc::clone(&remote_audio),
                 local_meter: Arc::clone(&local_meter),
+                local_input_monitor_meter: Arc::clone(&local_input_monitor_meter),
                 local_meter_suppressed: Arc::clone(&local_meter_suppressed),
                 expected_room_gen: 1, // stale room generation (active is 2)
                 room_generation: Arc::clone(&room_generation),
@@ -5412,8 +5488,123 @@ mod tests {
                 .is_current(gen_active),
             "stale Disconnected must not invalidate active switch coordinator"
         );
+        // Active room monitor meter must also remain untouched by stale disconnect.
+        let _ = local_input_monitor_meter.observe_level(0.75, 100);
+        assert!(local_input_monitor_meter.fresh_level(120) > 0.0);
 
         let _ = remote_audio.clear_all(true);
+    }
+
+    #[test]
+    fn muted_and_deafened_gate_zeroes_pcm_while_monitor_stays_live() {
+        let mut adapter = LiveKitVoiceAdapter::new(LiveKitAdapterConfig::default());
+        {
+            let mut s = adapter.shared.lock().expect("shared lock");
+            s.state = VoiceConnectionState::Connected;
+            s.active_join = Some(sample_join("room-mon"));
+            s.options.muted = true;
+            s.transmitting = false;
+            s.server_speakers.insert("alice".to_string(), (true, 0.9));
+            s.upsert_participant(ParticipantState {
+                identity: "alice".to_string(),
+                display_name: "Alice".to_string(),
+                is_muted: true,
+                is_speaking: false,
+                is_deafened: false,
+                audio_level: 0.0,
+            });
+        }
+
+        // Before any local PCM is observed, monitor must be 0.0 / -60.0 and
+        // must never fall back to server ActiveSpeakersChanged.
+        assert_eq!(adapter.local_input_monitor_level(), 0.0);
+        assert_eq!(adapter.local_input_monitor_dbfs(), crate::METER_FLOOR_DBFS);
+
+        let mut frame = vec![12_000_i16; 960];
+        assert!(!adapter.gate_capture_frame_in_place(&mut frame, 20.0));
+        assert!(
+            frame.iter().all(|&s| s == 0),
+            "muted gate must zero outgoing PCM completely"
+        );
+        assert_eq!(adapter.local_audio_level(), 0.0);
+        let alice = adapter
+            .participants()
+            .into_iter()
+            .find(|p| p.identity == "alice")
+            .expect("alice present");
+        assert_eq!(alice.audio_level, 0.0);
+        assert!(!alice.is_speaking);
+        assert!(adapter.local_input_monitor_level() > 0.0);
+        assert!(adapter.local_input_monitor_dbfs() > crate::METER_FLOOR_DBFS);
+
+        // sync_local_meter_suppression must NOT reset the pre-mute monitor meter.
+        adapter.sync_local_meter_suppression();
+        assert!(adapter.local_input_monitor_level() > 0.0);
+        assert!(adapter.local_meter_suppressed.load(Ordering::Acquire));
+
+        // Deafened keeps monitor live on new PCM while zeroing output & speaking.
+        assert!(adapter.set_deafened(true).is_ok());
+        let mut deaf_frame = vec![16_000_i16; 960];
+        assert!(!adapter.gate_capture_frame_in_place(&mut deaf_frame, 20.0));
+        assert!(deaf_frame.iter().all(|&s| s == 0));
+        assert_eq!(adapter.local_audio_level(), 0.0);
+        let alice = adapter
+            .participants()
+            .into_iter()
+            .find(|p| p.identity == "alice")
+            .expect("alice present");
+        assert_eq!(alice.audio_level, 0.0);
+        assert!(!alice.is_speaking);
+        assert!(adapter.local_input_monitor_level() > 0.0);
+        assert!(adapter.local_input_monitor_dbfs() > crate::METER_FLOOR_DBFS);
+
+        // Teardown via stop_local_audio_meter resets monitor to 0.0 / -60.0.
+        adapter.stop_local_audio_meter();
+        assert_eq!(adapter.local_input_monitor_level(), 0.0);
+        assert_eq!(adapter.local_input_monitor_dbfs(), crate::METER_FLOOR_DBFS);
+    }
+
+    #[tokio::test]
+    async fn active_room_disconnected_resets_local_input_monitor_meter() {
+        let shared = Arc::new(Mutex::new(SharedRoomState::new(ReconnectPolicy::default())));
+        let session_active = Arc::new(AtomicBool::new(true));
+        let platform_audio = Arc::new(Mutex::new(None));
+        let remote_audio = Arc::new(RemoteAudioRegistry::new());
+        let local_meter = Arc::new(AtomicAudioMeter::new());
+        let local_input_monitor_meter = Arc::new(AtomicAudioMeter::new());
+        let local_meter_suppressed = Arc::new(AtomicBool::new(false));
+        let room_generation = Arc::new(AtomicU64::new(3));
+        let switch_coordinator = Arc::new(Mutex::new(ChannelSwitchCoordinator::new()));
+
+        local_input_monitor_meter.observe_level(0.8, 100);
+        assert!(local_input_monitor_meter.fresh_level(120) > 0.0);
+
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let loop_task = tokio::spawn(run_room_event_loop(
+            events_rx,
+            RoomEventLoopContext {
+                shared,
+                session_active,
+                platform_audio,
+                remote_audio,
+                local_meter,
+                local_input_monitor_meter: Arc::clone(&local_input_monitor_meter),
+                local_meter_suppressed,
+                expected_room_gen: 3,
+                room_generation,
+                switch_coordinator,
+                video_stage: Arc::new(LiveKitVideoStageRuntime::new()),
+            },
+        ));
+        events_tx
+            .send(RoomEvent::Disconnected {
+                reason: livekit::DisconnectReason::ClientInitiated,
+            })
+            .expect("send disconnected");
+        loop_task.await.expect("loop exits");
+
+        assert_eq!(local_input_monitor_meter.fresh_level(120), 0.0);
+        assert!(!local_input_monitor_meter.snapshot().has_pcm);
     }
 
     #[test]

@@ -310,6 +310,65 @@ bool mumbo_voice_is_local_mic_preview_active(MumboVoiceHandle *handle);
 float mumbo_voice_local_mic_preview_level(MumboVoiceHandle *handle);
 
 /**
+ * Returns the latest pre-mute normalized local input monitor level in [0.0, 1.0],
+ * matching the `local_input_monitor_level` field in mumbo_voice_state_json.
+ *
+ * Unlike the uplink-gated `local_audio_level` field (strictly 0.0 when
+ * disconnected, muted, deafened, or not transmitting), this monitor stays live
+ * while muted or deafened when pre-mute capture/monitor frames are observed,
+ * and returns 0.0 when disconnected, silent, or stale.
+ *
+ * Never leaves the local process and never affects uplink transmission,
+ * set_local_pub_muted, is_speaking, or local_audio_level.
+ * Returns 0.0 if handle is NULL, disconnected, silent, or the lock is poisoned.
+ */
+float mumbo_voice_local_input_monitor_level(MumboVoiceHandle *handle);
+
+/**
+ * Returns the latest pre-mute local input monitor level in calibrated dBFS
+ * ([-60.0, 0.0]), matching the `local_input_monitor_dbfs` field in
+ * mumbo_voice_state_json and mumbo_voice_local_input_monitor_level.
+ *
+ * Never leaves the local process and never affects uplink transmission,
+ * set_local_pub_muted, is_speaking, or local_audio_level.
+ * Returns -60.0 if handle is NULL, disconnected, silent, or the lock is poisoned.
+ */
+float mumbo_voice_local_input_monitor_dbfs(MumboVoiceHandle *handle);
+
+/**
+ * Feeds a host-observed pre-mute normalized input level into the local-only
+ * input monitor meter (non-finite NaN/Inf sanitized to 0.0; finite values
+ * clamped to [0.0, 1.0]).
+ *
+ * Never leaves the local process and never affects uplink audio,
+ * set_local_pub_muted, is_speaking, or local_audio_level.
+ * Returns MUMBO_VOICE_OK (0) on success, MUMBO_VOICE_ERR_INVALID_ARG (-6) if
+ * handle is NULL, or MUMBO_VOICE_ERR_INTERNAL (-5) on internal error.
+ */
+int32_t mumbo_voice_observe_local_input_monitor_level(
+    MumboVoiceHandle *handle,
+    float raw_level
+);
+
+/**
+ * Feeds a host-observed pre-mute PCM16 frame into the local-only input monitor
+ * meter (zero heap allocation, lock-free meter update).
+ *
+ * Sample counts above 48000 (1 s at 48 kHz mono) are rejected with
+ * MUMBO_VOICE_ERR_INVALID_ARG (-6) to prevent runaway reads.
+ * Never leaves the local process and never affects uplink audio,
+ * set_local_pub_muted, is_speaking, or local_audio_level.
+ * Returns MUMBO_VOICE_OK (0) on success, MUMBO_VOICE_ERR_NULL (-1) if handle
+ * or samples_ptr is NULL, MUMBO_VOICE_ERR_INVALID_ARG (-6) if sample_count
+ * exceeds the frame cap, or MUMBO_VOICE_ERR_INTERNAL (-5) on internal error.
+ */
+int32_t mumbo_voice_observe_local_input_monitor_pcm_i16(
+    MumboVoiceHandle *handle,
+    const int16_t *samples_ptr,
+    size_t sample_count
+);
+
+/**
  * Returns a heap-allocated NUL-terminated JSON snapshot matching LiveTracksSnapshot.
  * Never contains JWTs, room join tokens, or WHIP stream keys.
  * Caller must release the returned pointer with mumbo_voice_free_string.
