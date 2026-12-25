@@ -12,6 +12,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Mumbo.Core.Models;
+using Mumbo.Core.Services;
 using Mumbo.Windows.Controls;
 using Mumbo.Windows.Services;
 using WinRT.Interop;
@@ -168,6 +169,18 @@ public sealed partial class MessagesPane : UserControl
 
     /// <summary>Raised on Photo Stack hover to prefetch <c>AttachmentVariant.Original</c>.</summary>
     public event EventHandler<string>? PrefetchAttachmentOriginalRequested;
+
+    /// <summary>Raised on message receipt / timeline load to enqueue newest-first eager <c>.original</c> downloads.</summary>
+    public event EventHandler<IReadOnlyList<string>>? EagerOriginalDownloadRequested;
+
+    /// <summary>Raised when the user clicks Retry on a failed <c>.original</c> download pill or card.</summary>
+    public event EventHandler<string>? RetryAttachmentOriginalRequested;
+
+    /// <summary>Raised when the user activates an <c>Idle</c> image card to re-enqueue its <c>.original</c> download.</summary>
+    public event EventHandler<string>? EnqueueAttachmentOriginalRequested;
+
+    /// <summary>Optional callback returning the current <c>.original</c> download state for an attachment ID.</summary>
+    public Func<string, OriginalDownloadState>? OriginalDownloadStateProvider { get; set; }
 
     /// <summary>Optional callback returning the outgoing delivery caption ("Read", "Read by N", or "Delivered").</summary>
     public Func<ChatMessage, string>? ReadReceiptCaptionProvider { get; set; }
@@ -463,6 +476,10 @@ public sealed partial class MessagesPane : UserControl
         if (_messages.Count > 0)
         {
             ScrollToBottom(disableAnimation: true);
+            if (_isConnected)
+            {
+                RaiseEagerOriginalDownloadsNewestFirst(_messages);
+            }
         }
     }
 
@@ -480,6 +497,11 @@ public sealed partial class MessagesPane : UserControl
         // Re-render cleanly so the previous message updates its group position/tail/delivered caption.
         RebuildMessageList(animateLastMessage: true);
         UpdateEmptyStateVisuals();
+
+        if (_isConnected && message.AttachmentIds is { Count: > 0 })
+        {
+            RaiseEagerOriginalDownloadsNewestFirst([message]);
+        }
 
         bool isLocal = IsLocalMessage(message);
         if (_isAtBottom || isLocal)
@@ -506,6 +528,58 @@ public sealed partial class MessagesPane : UserControl
         if (connectionChanged && _messages.Count > 0)
         {
             RebuildMessageList();
+            if (isConnected)
+            {
+                RaiseEagerOriginalDownloadsNewestFirst(_messages);
+            }
+        }
+    }
+
+    /// <summary>Propagates an incremental <c>.original</c> download state update to visible Photo Stacks.</summary>
+    public void NotifyOriginalDownloadStateChanged(string attachmentId, OriginalDownloadState state)
+    {
+        if (string.IsNullOrEmpty(attachmentId) || state is null)
+        {
+            return;
+        }
+
+        foreach (PhotoStackControl stack in _activePhotoStacks)
+        {
+            stack.UpdateOriginalDownloadState(attachmentId, state);
+        }
+    }
+
+    /// <summary>Cancels active thumbnail/upload tasks and resets media stacks on channel or server switch.</summary>
+    public void ResetForChannelSwitch()
+    {
+        CancelPendingLoads();
+    }
+
+    private void RaiseEagerOriginalDownloadsNewestFirst(IReadOnlyList<ChatMessage> messages)
+    {
+        var ids = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = messages.Count - 1; i >= 0; i--)
+        {
+            IReadOnlyList<string>? attachmentIds = messages[i].AttachmentIds;
+            if (attachmentIds is null)
+            {
+                continue;
+            }
+
+            for (int j = attachmentIds.Count - 1; j >= 0; j--)
+            {
+                string id = attachmentIds[j];
+                if (AttachmentUploadLimits.IsValidAttachmentId(id) && seen.Add(id))
+                {
+                    ids.Add(id);
+                }
+            }
+        }
+
+        if (ids.Count > 0)
+        {
+            EagerOriginalDownloadRequested?.Invoke(this, ids);
         }
     }
 
@@ -550,6 +624,8 @@ public sealed partial class MessagesPane : UserControl
             stack.DragActiveChanged -= PhotoStack_DragActiveChanged;
             stack.InteractionLockChanged -= PhotoStack_InteractionLockChanged;
             stack.PrefetchRequested -= PhotoStack_PrefetchRequested;
+            stack.RetryOriginalRequested -= PhotoStack_RetryOriginalRequested;
+            stack.EnqueueOriginalRequested -= PhotoStack_EnqueueOriginalRequested;
             stack.CancelPendingLoads();
         }
 
@@ -732,12 +808,19 @@ public sealed partial class MessagesPane : UserControl
                         ? new Thickness(0, 0, IMessageBubbleMetrics.TailWidth, 0)
                         : new Thickness(IMessageBubbleMetrics.TailWidth, 0, 0, 0),
                 };
-                photoStack.Configure(attachmentIds!, LoadAttachmentBytesAsync, AttachmentMetadataProvider, _animationsEnabled);
+                photoStack.Configure(
+                    attachmentIds!,
+                    LoadAttachmentBytesAsync,
+                    AttachmentMetadataProvider,
+                    _animationsEnabled,
+                    OriginalDownloadStateProvider);
                 photoStack.GalleryRequested += PhotoStack_GalleryRequested;
                 photoStack.MediaFocusChanged += PhotoStack_MediaFocusChanged;
                 photoStack.DragActiveChanged += PhotoStack_DragActiveChanged;
                 photoStack.InteractionLockChanged += PhotoStack_InteractionLockChanged;
                 photoStack.PrefetchRequested += PhotoStack_PrefetchRequested;
+                photoStack.RetryOriginalRequested += PhotoStack_RetryOriginalRequested;
+                photoStack.EnqueueOriginalRequested += PhotoStack_EnqueueOriginalRequested;
                 _activePhotoStacks.Add(photoStack);
                 contentStack.Children.Add(photoStack);
             }
@@ -1595,6 +1678,16 @@ public sealed partial class MessagesPane : UserControl
     private void PhotoStack_PrefetchRequested(object? sender, string attachmentId)
     {
         PrefetchAttachmentOriginalRequested?.Invoke(this, attachmentId);
+    }
+
+    private void PhotoStack_RetryOriginalRequested(object? sender, string attachmentId)
+    {
+        RetryAttachmentOriginalRequested?.Invoke(this, attachmentId);
+    }
+
+    private void PhotoStack_EnqueueOriginalRequested(object? sender, string attachmentId)
+    {
+        EnqueueAttachmentOriginalRequested?.Invoke(this, attachmentId);
     }
 
     private void MessagesScrollViewer_ManipulationDelta(object sender, ManipulationDeltaRoutedEventArgs e)

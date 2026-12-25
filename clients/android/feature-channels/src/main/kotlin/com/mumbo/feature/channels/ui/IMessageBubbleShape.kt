@@ -10,6 +10,8 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import com.mumbo.core.network.OriginalDownloadState
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -58,6 +60,37 @@ enum class PasteClassification {
     REJECT_UNSUPPORTED_MIME,
     REJECT_SCHEME,
 }
+
+/**
+ * Visual overlay badge state for eager `.original` downloads (`docs/ui-reference/imessage-chat/README.md` §6).
+ * Strictly distinguishes [OriginalDownloadState.Idle] (NONE — zero perpetual spinner on LRU eviction)
+ * from [OriginalDownloadState.Downloading] (DOWNLOADING) and [OriginalDownloadState.Failed] (RETRY).
+ */
+enum class OriginalBadgeKind {
+    NONE,
+    DOWNLOADING,
+    RETRY,
+}
+
+/**
+ * Click/tap action decision for an inline photo card, stack front card, or grid tile.
+ */
+enum class OriginalActionDecision {
+    OPEN_GALLERY,
+    ENQUEUE_ORIGINAL,
+    RETRY_ORIGINAL,
+    IGNORE_DOWNLOADING,
+}
+
+/**
+ * Resolved fullscreen gallery payload containing only ready local sibling images without blocking
+ * on unready siblings, with [initialIndex] remapped to the filtered list.
+ */
+data class GalleryOpenPayload(
+    val attachmentIds: List<String>,
+    val initialIndex: Int,
+    val readyFilesById: Map<String, File> = emptyMap(),
+)
 
 /**
  * Pure Kotlin presentation helpers for iMessage grouped bubbles, time separators,
@@ -304,6 +337,101 @@ object IMessageChatPresentation {
             return PasteClassification.REJECT_UNSUPPORTED_MIME
         }
         return PasteClassification.ALLOW_IMAGE
+    }
+
+    /**
+     * Maps [OriginalDownloadState] to its visual overlay badge.
+     * Critically, [OriginalDownloadState.Idle] (including LRU eviction) returns [OriginalBadgeKind.NONE]
+     * so evicted thumbnails never display a perpetual spinner.
+     */
+    fun resolveOriginalBadge(state: OriginalDownloadState): OriginalBadgeKind = when (state) {
+        is OriginalDownloadState.Idle -> OriginalBadgeKind.NONE
+        is OriginalDownloadState.Ready -> OriginalBadgeKind.NONE
+        is OriginalDownloadState.Downloading -> OriginalBadgeKind.DOWNLOADING
+        is OriginalDownloadState.Failed -> OriginalBadgeKind.RETRY
+    }
+
+    /**
+     * Maps tapping an image card/tile to its gated action.
+     */
+    fun resolveOriginalTapAction(state: OriginalDownloadState): OriginalActionDecision = when (state) {
+        is OriginalDownloadState.Ready -> OriginalActionDecision.OPEN_GALLERY
+        is OriginalDownloadState.Downloading -> OriginalActionDecision.IGNORE_DOWNLOADING
+        is OriginalDownloadState.Idle -> OriginalActionDecision.ENQUEUE_ORIGINAL
+        is OriginalDownloadState.Failed -> OriginalActionDecision.RETRY_ORIGINAL
+    }
+
+    fun canOpenOriginalViewer(state: OriginalDownloadState): Boolean =
+        state is OriginalDownloadState.Ready
+
+    /**
+     * Builds the fullscreen gallery payload once the active attachment is [OriginalDownloadState.Ready].
+     * Already-cached sibling images are included immediately in their original order without
+     * blocking on unready (`Idle`, `Downloading`, `Failed`) siblings. Returns `null` when the
+     * active attachment itself is not yet ready.
+     */
+    fun resolveGalleryOpenPayload(
+        attachmentIds: List<String>,
+        activeIndex: Int,
+        statesById: Map<String, OriginalDownloadState>,
+    ): GalleryOpenPayload? {
+        if (attachmentIds.isEmpty()) return null
+        val safeActive = clampStackIndex(activeIndex, attachmentIds.size)
+        val activeId = attachmentIds[safeActive]
+        val activeState = statesById[activeId] ?: OriginalDownloadState.Idle
+        if (activeState !is OriginalDownloadState.Ready) return null
+
+        val readyIds = mutableListOf<String>()
+        val readyFiles = LinkedHashMap<String, File>()
+        var adjustedIndex = 0
+        for (id in attachmentIds) {
+            val st = statesById[id]
+            if (st is OriginalDownloadState.Ready) {
+                if (id == activeId) {
+                    adjustedIndex = readyIds.size
+                }
+                readyIds.add(id)
+                readyFiles[id] = st.file
+            }
+        }
+        if (readyIds.isEmpty()) return null
+        return GalleryOpenPayload(
+            attachmentIds = readyIds,
+            initialIndex = adjustedIndex.coerceIn(0, readyIds.lastIndex),
+            readyFilesById = readyFiles,
+        )
+    }
+
+    /**
+     * Collects deduplicated attachment IDs ordered newest-first (by descending message timestamp/seq)
+     * for eager `.original` pre-downloading.
+     */
+    fun collectNewestFirstAttachmentIds(
+        messagesWithOrderKey: List<Pair<Long, List<String>>>,
+    ): List<String> {
+        val seen = LinkedHashSet<String>()
+        val sorted = messagesWithOrderKey
+            .withIndex()
+            .sortedWith(
+                compareByDescending<IndexedValue<Pair<Long, List<String>>>> { it.value.first }
+                    .thenByDescending { it.index },
+            )
+        for (entry in sorted) {
+            for (rawId in entry.value.second) {
+                val id = rawId.trim()
+                if (id.isNotEmpty()) {
+                    seen.add(id)
+                }
+            }
+        }
+        return seen.toList()
+    }
+
+    fun originalAccessibilitySuffix(state: OriginalDownloadState): String = when (state) {
+        is OriginalDownloadState.Downloading -> "Downloading full-resolution image"
+        is OriginalDownloadState.Failed -> "Full-resolution download failed. Activate to retry download"
+        is OriginalDownloadState.Idle -> "Full-resolution image not yet downloaded. Activate to download"
+        is OriginalDownloadState.Ready -> "Double-tap to open fullscreen viewer"
     }
 }
 

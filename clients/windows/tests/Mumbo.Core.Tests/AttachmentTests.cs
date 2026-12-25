@@ -718,4 +718,533 @@ public sealed class AttachmentTests
         _ = await downloadTask;
         Assert.Equal(0, session.AttachmentCache.Count);
     }
+
+    private static string MakeId(int index) => $"att_{index:x32}";
+
+    private static string CreateTempBaseDir()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"mumbo-att-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(path);
+        return path;
+    }
+
+    private static void TryDeleteDir(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> predicate, int timeoutMs = 5000)
+    {
+        DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (!predicate())
+        {
+            if (DateTime.UtcNow >= deadline)
+            {
+                throw new TimeoutException("Timed out waiting for async test condition.");
+            }
+
+            await Task.Delay(10);
+        }
+    }
+
+    [Fact]
+    public async Task EagerOriginalDownloads_TriggerImmediatelyDeduplicateAndRespectBoundedConcurrency()
+    {
+        string tempDir = CreateTempBaseDir();
+        try
+        {
+            using var cache = new MumboAttachmentCache(
+                maxTotalBytes: 1024 * 1024,
+                maxEntries: 32,
+                maxDiskBytes: 1024 * 1024,
+                maxDiskEntries: 32,
+                maxConcurrentEagerDownloads: 4,
+                diskCacheBaseDirectory: tempDir);
+
+            byte[] validPng = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+            var callCounts = new System.Collections.Concurrent.ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+            var startOrder = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int active = 0;
+            int maxObserved = 0;
+
+            string[] ids = Enumerable.Range(1, 7).Select(MakeId).ToArray();
+            // Include duplicates intentionally (newest-first order passed by caller).
+            string[] withDupes = [ids[0], ids[1], ids[0], ids[2], ids[3], ids[2], ids[4], ids[5], ids[6]];
+
+            cache.EnqueueEagerOriginalDownloads(
+                withDupes,
+                async (id, ct) =>
+                {
+                    callCounts.AddOrUpdate(id, 1, (_, prev) => prev + 1);
+                    startOrder.Enqueue(id);
+                    int nowActive = Interlocked.Increment(ref active);
+                    while (true)
+                    {
+                        int prevMax = Volatile.Read(ref maxObserved);
+                        if (nowActive <= prevMax || Interlocked.CompareExchange(ref maxObserved, nowActive, prevMax) == prevMax)
+                        {
+                            break;
+                        }
+                    }
+
+                    try
+                    {
+                        await gate.Task.WaitAsync(ct);
+                        return validPng;
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref active);
+                    }
+                });
+
+            await WaitUntilAsync(() => cache.EagerActiveCount == 4 && Volatile.Read(ref active) == 4);
+            // Calling again while active/queued must not duplicate requests.
+            cache.EnqueueEagerOriginalDownloads(ids, (_, _) => throw new InvalidOperationException("Should be deduped"));
+            Assert.Equal(4, cache.EagerActiveCount);
+            Assert.Equal(3, cache.EagerQueuedCount);
+            Assert.Equal(4, maxObserved);
+
+            gate.SetResult();
+            await WaitUntilAsync(() => ids.All(id => cache.GetOriginalDownloadState(id).IsReady));
+
+            Assert.Equal(4, maxObserved);
+            Assert.Equal(0, cache.EagerActiveCount);
+            Assert.Equal(0, cache.EagerQueuedCount);
+            foreach (string id in ids)
+            {
+                Assert.Equal(1, callCounts[id]);
+                OriginalDownloadState state = cache.GetOriginalDownloadState(id);
+                Assert.True(state.CanOpenQuickLook);
+                Assert.True(File.Exists(state.LocalPath));
+
+                if (!OperatingSystem.IsWindows())
+                {
+                    UnixFileMode fileMode = File.GetUnixFileMode(state.LocalPath!);
+                    Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, fileMode);
+                }
+            }
+
+            if (!OperatingSystem.IsWindows() && cache.DiskCacheDirectory is string cacheDir)
+            {
+                UnixFileMode dirMode = File.GetUnixFileMode(cacheDir);
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, dirMode);
+            }
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public async Task CancelPrefetch_DoesNotCancelEagerOriginalDownload()
+    {
+        string tempDir = CreateTempBaseDir();
+        try
+        {
+            using var cache = new MumboAttachmentCache(diskCacheBaseDirectory: tempDir);
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            byte[] jpegBytes = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+
+            cache.EnqueueEagerOriginalDownloads(
+                [ValidAttachmentId1],
+                async (_, ct) =>
+                {
+                    started.TrySetResult();
+                    return await release.Task.WaitAsync(ct);
+                });
+
+            await started.Task;
+            // Simulating pointer unhover must NOT cancel eager download.
+            cache.CancelPrefetch(ValidAttachmentId1);
+            Assert.Equal(OriginalDownloadStatus.Downloading, cache.GetOriginalDownloadState(ValidAttachmentId1).Status);
+
+            release.SetResult(jpegBytes);
+            await WaitUntilAsync(() => cache.GetOriginalDownloadState(ValidAttachmentId1).IsReady);
+            Assert.True(File.Exists(cache.GetOriginalDownloadState(ValidAttachmentId1).LocalPath));
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public async Task StaleEpochDownload_NeverClobbersOrDeletesNewEpochEntryForSameId()
+    {
+        string tempDir = CreateTempBaseDir();
+        try
+        {
+            using var cache = new MumboAttachmentCache(diskCacheBaseDirectory: tempDir);
+            var oldStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseOld = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var newStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseNew = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            byte[] oldBytes = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1];
+            byte[] newBytes = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 2, 3, 4];
+            int attempt = 0;
+
+            cache.EnqueueEagerOriginalDownloads(
+                [ValidAttachmentId1],
+                async (_, _) =>
+                {
+                    int current = Interlocked.Increment(ref attempt);
+                    if (current == 1)
+                    {
+                        oldStarted.TrySetResult();
+                        return await releaseOld.Task;
+                    }
+
+                    newStarted.TrySetResult();
+                    return await releaseNew.Task;
+                });
+
+            await oldStarted.Task;
+            ulong oldEpoch = cache.CurrentEpoch;
+
+            // Channel switch advances epoch and resets state to Idle.
+            cache.ClearForChannelSwitch();
+            Assert.True(cache.CurrentEpoch > oldEpoch);
+            Assert.Equal(OriginalDownloadStatus.Idle, cache.GetOriginalDownloadState(ValidAttachmentId1).Status);
+
+            // Re-enqueue SAME attachmentId in the new epoch.
+            cache.EnqueueEagerOriginalDownloads(
+                [ValidAttachmentId1],
+                async (_, _) =>
+                {
+                    Interlocked.Increment(ref attempt);
+                    newStarted.TrySetResult();
+                    return await releaseNew.Task;
+                });
+
+            await newStarted.Task;
+
+            // Now let the OLD-epoch download resolve late with old bytes (and ignore cancellation token).
+            releaseOld.SetResult(oldBytes);
+            await Task.Delay(50);
+
+            // New epoch entry MUST remain Downloading (never clobbered by old completion).
+            Assert.Equal(OriginalDownloadStatus.Downloading, cache.GetOriginalDownloadState(ValidAttachmentId1).Status);
+            Assert.Equal(1, cache.EagerActiveCount);
+
+            // Now let the NEW-epoch download complete.
+            releaseNew.SetResult(newBytes);
+            await WaitUntilAsync(() => cache.GetOriginalDownloadState(ValidAttachmentId1).IsReady);
+
+            OriginalDownloadState finalState = cache.GetOriginalDownloadState(ValidAttachmentId1);
+            Assert.True(finalState.IsReady);
+            Assert.True(File.Exists(finalState.LocalPath));
+            Assert.Equal(newBytes, await File.ReadAllBytesAsync(finalState.LocalPath!));
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public async Task DiskLruEviction_EmitsIdleNotDownloadingAndDeletesFile()
+    {
+        string tempDir = CreateTempBaseDir();
+        try
+        {
+            var observed = new System.Collections.Concurrent.ConcurrentQueue<(string Id, OriginalDownloadStatus Status)>();
+            using var cache = new MumboAttachmentCache(
+                maxTotalBytes: 256,
+                maxEntries: 2,
+                maxDiskBytes: 100,
+                maxDiskEntries: 2,
+                diskCacheBaseDirectory: tempDir);
+            using IDisposable sub = cache.SubscribeOriginalStateChanges((id, state) => observed.Enqueue((id, state.Status)));
+
+            byte[] pngA = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, .. new byte[32]];
+            byte[] pngB = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, .. new byte[32]];
+            byte[] pngC = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, .. new byte[32]];
+
+            string? path1 = cache.StoreOriginalFile(ValidAttachmentId1, pngA, "image/png");
+            string? path2 = cache.StoreOriginalFile(ValidAttachmentId2, pngB, "image/png");
+            Assert.NotNull(path1);
+            Assert.NotNull(path2);
+            Assert.True(File.Exists(path1));
+            Assert.True(File.Exists(path2));
+
+            // Storing ID3 exceeds maxDiskBytes (120 > 100) and maxDiskEntries (3 > 2), evicting ID1.
+            string? path3 = cache.StoreOriginalFile(ValidAttachmentId3, pngC, "image/png");
+            Assert.NotNull(path3);
+            Assert.False(File.Exists(path1));
+            Assert.Equal(OriginalDownloadStatus.Idle, cache.GetOriginalDownloadState(ValidAttachmentId1).Status);
+            Assert.Equal(OriginalDownloadStatus.Ready, cache.GetOriginalDownloadState(ValidAttachmentId2).Status);
+            Assert.Equal(OriginalDownloadStatus.Ready, cache.GetOriginalDownloadState(ValidAttachmentId3).Status);
+            Assert.Contains(observed, e => e.Id == ValidAttachmentId1 && e.Status == OriginalDownloadStatus.Idle);
+
+            // External removal of ID2's file also emits Idle (never perpetual spinner).
+            File.Delete(path2!);
+            Assert.Equal(OriginalDownloadStatus.Idle, cache.GetOriginalDownloadState(ValidAttachmentId2).Status);
+            Assert.False(cache.GetOriginalDownloadState(ValidAttachmentId2).IsDownloading);
+            await Task.CompletedTask;
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public void QuickLookOpenGate_MatchesLifecycleState()
+    {
+        Assert.Equal(QuickLookOpenGateDecision.BlockedNotReady, QuickLookOpenGate.Evaluate(OriginalDownloadState.Idle));
+        Assert.Equal(QuickLookOpenGateDecision.BlockedDownloading, QuickLookOpenGate.Evaluate(OriginalDownloadState.Downloading));
+        Assert.Equal(QuickLookOpenGateDecision.RetryRequired, QuickLookOpenGate.Evaluate(OriginalDownloadState.Failed("Request timed out")));
+        Assert.Equal(QuickLookOpenGateDecision.BlockedNotReady, QuickLookOpenGate.Evaluate(OriginalDownloadState.Ready("")));
+        Assert.Equal(QuickLookOpenGateDecision.Allowed, QuickLookOpenGate.Evaluate(OriginalDownloadState.Ready("/tmp/sample.png")));
+    }
+
+    [Fact]
+    public async Task FailedDownload_DoesNotAutoRetryOnEnqueueAndRetryRunsAtFrontOfQueue()
+    {
+        string tempDir = CreateTempBaseDir();
+        try
+        {
+            using var cache = new MumboAttachmentCache(
+                maxConcurrentEagerDownloads: 1,
+                diskCacheBaseDirectory: tempDir);
+
+            byte[] png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7];
+            int id1Calls = 0;
+
+            cache.EnqueueEagerOriginalDownloads(
+                [ValidAttachmentId1],
+                (_, _) =>
+                {
+                    id1Calls++;
+                    throw new HttpRequestException($"boom Bearer {TestJwt} https://internal.example/secret");
+                });
+
+            await WaitUntilAsync(() => cache.GetOriginalDownloadState(ValidAttachmentId1).IsFailed);
+            OriginalDownloadState failed = cache.GetOriginalDownloadState(ValidAttachmentId1);
+            Assert.Equal("Unable to reach server", failed.ErrorMessage);
+            Assert.DoesNotContain(TestJwt, failed.ErrorMessage);
+            Assert.DoesNotContain("internal.example", failed.ErrorMessage);
+            Assert.Equal(1, id1Calls);
+
+            // Passive re-render / re-enqueue must NOT auto-retry a Failed entry.
+            cache.EnqueueEagerOriginalDownloads([ValidAttachmentId1], (_, _) => Task.FromResult(png));
+            await Task.Delay(30);
+            Assert.Equal(OriginalDownloadStatus.Failed, cache.GetOriginalDownloadState(ValidAttachmentId1).Status);
+            Assert.Equal(1, id1Calls);
+
+            // Block concurrency slot with ID2, enqueue ID3 behind it, then Retry ID1 -> ID1 must run before ID3.
+            var releaseId2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var id2Started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var executionOrder = new System.Collections.Concurrent.ConcurrentQueue<string>();
+
+            cache.EnqueueEagerOriginalDownloads(
+                [ValidAttachmentId2, ValidAttachmentId3],
+                async (id, ct) =>
+                {
+                    executionOrder.Enqueue(id);
+                    if (id == ValidAttachmentId2)
+                    {
+                        id2Started.TrySetResult();
+                        await releaseId2.Task.WaitAsync(ct);
+                    }
+
+                    return png;
+                });
+
+            await id2Started.Task;
+            cache.RetryOriginalDownload(
+                ValidAttachmentId1,
+                (id, _) =>
+                {
+                    executionOrder.Enqueue(id);
+                    return Task.FromResult(png);
+                },
+                mimeType: "image/png");
+
+            releaseId2.SetResult();
+            await WaitUntilAsync(() =>
+                cache.GetOriginalDownloadState(ValidAttachmentId1).IsReady
+                && cache.GetOriginalDownloadState(ValidAttachmentId2).IsReady
+                && cache.GetOriginalDownloadState(ValidAttachmentId3).IsReady);
+
+            string[] order = executionOrder.ToArray();
+            Assert.Equal([ValidAttachmentId2, ValidAttachmentId1, ValidAttachmentId3], order);
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public async Task StateObservers_AreInvokedStrictlyOutsideLocks_IncludingQueuedDiskCacheHit()
+    {
+        string tempDir = CreateTempBaseDir();
+        try
+        {
+            using var cache = new MumboAttachmentCache(
+                maxConcurrentEagerDownloads: 1,
+                diskCacheBaseDirectory: tempDir);
+
+            byte[] png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 5, 6];
+            var releaseBlocker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var blockerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            bool sawQueuedDiskHitReady = false;
+            Exception? crossThreadError = null;
+
+            using IDisposable sub = cache.SubscribeOriginalStateChanges((id, state) =>
+            {
+                if (id == ValidAttachmentId2 && state.Status == OriginalDownloadStatus.Ready)
+                {
+                    sawQueuedDiskHitReady = true;
+                }
+
+                // If the cache lock were held during observer callback, a separate thread calling
+                // GetOriginalDownloadState / DiskCount would deadlock beyond 2s.
+                Task probe = Task.Run(() =>
+                {
+                    _ = cache.DiskCount;
+                    _ = cache.EagerActiveCount;
+                    _ = cache.GetOriginalDownloadState(id);
+                });
+                if (!probe.Wait(TimeSpan.FromSeconds(2)))
+                {
+                    crossThreadError = new InvalidOperationException("Deadlock detected: observer invoked while holding cache lock.");
+                }
+            });
+
+            cache.EnqueueEagerOriginalDownloads(
+                [ValidAttachmentId1, ValidAttachmentId2],
+                async (id, ct) =>
+                {
+                    if (id == ValidAttachmentId1)
+                    {
+                        blockerStarted.TrySetResult();
+                        await releaseBlocker.Task.WaitAsync(ct);
+                    }
+
+                    return png;
+                });
+
+            await blockerStarted.Task;
+            // Populate disk cache for ID2 while ID2 is still queued behind ID1.
+            _ = cache.StoreOriginalFile(ValidAttachmentId2, png, "image/png");
+            Assert.True(sawQueuedDiskHitReady);
+
+            // Release blocker so PumpEagerQueue dequeues ID2 and hits disk cache on dequeue.
+            releaseBlocker.SetResult();
+            await WaitUntilAsync(() =>
+                cache.GetOriginalDownloadState(ValidAttachmentId1).IsReady
+                && cache.GetOriginalDownloadState(ValidAttachmentId2).IsReady);
+
+            Assert.Null(crossThreadError);
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public async Task ClearForChannelSwitchAndServerSwitch_CancelsDeletesFilesAndEmitsIdle()
+    {
+        string tempDir = CreateTempBaseDir();
+        try
+        {
+            using var cache = new MumboAttachmentCache(diskCacheBaseDirectory: tempDir);
+            byte[] png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2];
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            string? savedPath = cache.StoreOriginalFile(ValidAttachmentId1, png, "image/png");
+            string? dirPath = cache.DiskCacheDirectory;
+            Assert.NotNull(savedPath);
+            Assert.NotNull(dirPath);
+            Assert.True(File.Exists(savedPath));
+
+            cache.EnqueueEagerOriginalDownloads(
+                [ValidAttachmentId2],
+                async (_, ct) =>
+                {
+                    started.TrySetResult();
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                        return png;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        cancelled.TrySetResult();
+                        throw;
+                    }
+                });
+
+            await started.Task;
+            cache.ClearForChannelSwitch();
+
+            await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.False(File.Exists(savedPath));
+            Assert.False(Directory.Exists(dirPath));
+            Assert.Equal(0, cache.DiskCount);
+            Assert.Equal(0, cache.EagerActiveCount);
+            Assert.Equal(0, cache.EagerQueuedCount);
+            Assert.Equal(OriginalDownloadStatus.Idle, cache.GetOriginalDownloadState(ValidAttachmentId1).Status);
+            Assert.Equal(OriginalDownloadStatus.Idle, cache.GetOriginalDownloadState(ValidAttachmentId2).Status);
+
+            // Stress rapid concurrent Enqueue + ClearForServerSwitch for zero ObjectDisposedException (single-owner CTS).
+            for (int i = 0; i < 20; i++)
+            {
+                cache.EnqueueEagerOriginalDownloads(
+                    [ValidAttachmentId1, ValidAttachmentId2, ValidAttachmentId3],
+                    async (_, ct) =>
+                    {
+                        await Task.Delay(1, ct);
+                        return png;
+                    });
+                cache.ClearForServerSwitch();
+            }
+
+            Assert.Equal(0, cache.EagerActiveCount);
+            Assert.Equal(0, cache.EagerQueuedCount);
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public void SanitizeFailureMessage_NeverLeaksSecrets()
+    {
+        var timeoutMsg = MumboAttachmentCache.SanitizeFailureMessage(new TaskCanceledException($"timeout {TestJwt}"));
+        var api401 = MumboAttachmentCache.SanitizeFailureMessage(new MumboApiException(HttpStatusCode.Unauthorized, "unauthorized", $"bad {TestJwt}"));
+        var api404 = MumboAttachmentCache.SanitizeFailureMessage(new MumboApiException(HttpStatusCode.NotFound, "not_found", $"missing {TestJwt}"));
+        var httpMsg = MumboAttachmentCache.SanitizeFailureMessage(new HttpRequestException($"failed {TestJwt}"));
+        var ioMsg = MumboAttachmentCache.SanitizeFailureMessage(new IOException($"broken pipe {TestJwt}"));
+        var genericMsg = MumboAttachmentCache.SanitizeFailureMessage(new InvalidOperationException($"secret={TestJwt}"));
+
+        Assert.Equal("Request timed out", timeoutMsg);
+        Assert.Equal("Access denied", api401);
+        Assert.Equal("Image not found", api404);
+        Assert.Equal("Unable to reach server", httpMsg);
+        Assert.Equal("Network connection lost", ioMsg);
+        Assert.Equal("Download failed", genericMsg);
+        foreach (string msg in new[] { timeoutMsg, api401, api404, httpMsg, ioMsg, genericMsg })
+        {
+            Assert.DoesNotContain(TestJwt, msg);
+        }
+    }
 }

@@ -227,6 +227,7 @@ public sealed partial class MainWindow : Window
         MessagesPane.LoadAttachmentBytesAsync = (id, variant, ct) =>
             _session.LoadAttachmentBytesAsync(id, variant, ct);
         MessagesPane.AttachmentMetadataProvider = _session.GetAttachmentMetadata;
+        MessagesPane.OriginalDownloadStateProvider = _session.GetOriginalDownloadState;
         MessagesPane.ReadReceiptCaptionProvider = msg =>
         {
             int readers = _session.GetChannelReadReceiptCount(msg.ChannelId, msg.Id, msg.Seq);
@@ -238,6 +239,10 @@ public sealed partial class MainWindow : Window
         MessagesPane.GoLiveRequested += MessagesPane_GoLiveRequested;
         MessagesPane.WatchLiveRequested += MessagesPane_WatchLiveRequested;
         MessagesPane.PrefetchAttachmentOriginalRequested += MessagesPane_PrefetchAttachmentOriginalRequested;
+        MessagesPane.EagerOriginalDownloadRequested += MessagesPane_EagerOriginalDownloadRequested;
+        MessagesPane.RetryAttachmentOriginalRequested += MessagesPane_RetryAttachmentOriginalRequested;
+        MessagesPane.EnqueueAttachmentOriginalRequested += MessagesPane_EnqueueAttachmentOriginalRequested;
+        _session.AttachmentCache.OriginalDownloadStateChanged += AttachmentCache_OriginalDownloadStateChanged;
 
         ToastBanner.Dismissed += ToastBanner_Dismissed;
         FloatingPtt.PttPressed += FloatingPtt_PttPressed;
@@ -270,16 +275,21 @@ public sealed partial class MainWindow : Window
         LiveStageView.FullscreenToggleRequested -= LiveStageView_FullscreenToggleRequested;
         LiveStageView.Shutdown();
 
+        _session.AttachmentCache.OriginalDownloadStateChanged -= AttachmentCache_OriginalDownloadStateChanged;
         MessagesPane.MessageWithAttachmentsSubmitted -= MessagesPane_MessageWithAttachmentsSubmitted;
         MessagesPane.AttachmentGalleryRequested -= MessagesPane_AttachmentGalleryRequested;
         MessagesPane.FeedbackRequested -= MessagesPane_FeedbackRequested;
         MessagesPane.GoLiveRequested -= MessagesPane_GoLiveRequested;
         MessagesPane.WatchLiveRequested -= MessagesPane_WatchLiveRequested;
         MessagesPane.PrefetchAttachmentOriginalRequested -= MessagesPane_PrefetchAttachmentOriginalRequested;
+        MessagesPane.EagerOriginalDownloadRequested -= MessagesPane_EagerOriginalDownloadRequested;
+        MessagesPane.RetryAttachmentOriginalRequested -= MessagesPane_RetryAttachmentOriginalRequested;
+        MessagesPane.EnqueueAttachmentOriginalRequested -= MessagesPane_EnqueueAttachmentOriginalRequested;
         MessagesPane.WindowHandleProvider = null;
         MessagesPane.UploadAttachmentAsync = null;
         MessagesPane.LoadAttachmentBytesAsync = null;
         MessagesPane.AttachmentMetadataProvider = null;
+        MessagesPane.OriginalDownloadStateProvider = null;
         MessagesPane.ReadReceiptCaptionProvider = null;
         MessagesPane.CancelPendingLoads();
 
@@ -997,7 +1007,7 @@ public sealed partial class MainWindow : Window
         {
             if (channelChanged)
             {
-                MessagesPane.ClearPendingAttachments();
+                MessagesPane.ResetForChannelSwitch();
             }
 
             bool canIncrementalAppend =
@@ -1933,6 +1943,39 @@ public sealed partial class MainWindow : Window
         _ = _session.PrefetchAttachmentOriginalAsync(attachmentId);
     }
 
+    private void MessagesPane_EagerOriginalDownloadRequested(object? sender, IReadOnlyList<string> attachmentIds)
+    {
+        _session.EnqueueEagerOriginalDownloads(attachmentIds);
+    }
+
+    private void MessagesPane_RetryAttachmentOriginalRequested(object? sender, string attachmentId)
+    {
+        _session.RetryOriginalDownload(attachmentId);
+    }
+
+    private void MessagesPane_EnqueueAttachmentOriginalRequested(object? sender, string attachmentId)
+    {
+        _session.EnqueueEagerOriginalDownloads([attachmentId]);
+    }
+
+    private void AttachmentCache_OriginalDownloadStateChanged(
+        object? sender,
+        OriginalDownloadStateChangedEventArgs e)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        DispatcherQueue?.TryEnqueue(() =>
+        {
+            if (!_isClosed)
+            {
+                MessagesPane.NotifyOriginalDownloadStateChanged(e.AttachmentId, e.State);
+            }
+        });
+    }
+
     private async void MessagesPane_AttachmentGalleryRequested(object? sender, AttachmentGalleryRequest request)
     {
         if (request.AttachmentIds.Count == 0 || _isGalleryOpen)
@@ -1940,20 +1983,34 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        int safeInitial = PhotoStackMath.ClampIndex(request.InitialIndex, request.AttachmentIds.Count);
+        string initialId = request.AttachmentIds[safeInitial];
+        OriginalDownloadState initialState = _session.GetOriginalDownloadState(initialId);
+
+        switch (QuickLookOpenGate.Evaluate(initialState))
+        {
+            case QuickLookOpenGateDecision.BlockedDownloading:
+                return;
+
+            case QuickLookOpenGateDecision.RetryRequired:
+                _session.RetryOriginalDownload(initialId);
+                return;
+
+            case QuickLookOpenGateDecision.BlockedNotReady:
+                _session.EnqueueEagerOriginalDownloads([initialId]);
+                return;
+
+            case QuickLookOpenGateDecision.Allowed:
+                break;
+        }
+
         _isGalleryOpen = true;
         Control? origin = request.OriginElement;
         try
         {
-            int safeInitial = PhotoStackMath.ClampIndex(request.InitialIndex, request.AttachmentIds.Count);
-            string initialId = request.AttachmentIds[safeInitial];
-            if (!_session.TryGetCachedAttachmentOriginal(initialId, out _))
-            {
-                await _session.PrefetchAttachmentOriginalAsync(initialId);
-            }
-
             var dialog = new ImageGalleryDialog(
                 attachmentIds: request.AttachmentIds,
-                initialIndex: request.InitialIndex,
+                initialIndex: safeInitial,
                 metadataProvider: _session.GetAttachmentMetadata,
                 loadDataAsync: (id, variant, ct) => _session.LoadAttachmentBytesAsync(id, variant, ct),
                 onCleanup: () =>
@@ -1978,7 +2035,8 @@ public sealed partial class MainWindow : Window
                 },
                 originBounds: request.OriginBounds,
                 preloadedBytesProvider: id => _session.TryGetCachedAttachmentOriginal(id, out byte[]? data) ? data : null,
-                dimensionsProvider: _session.ResolveAttachmentDimensions);
+                dimensionsProvider: _session.ResolveAttachmentDimensions,
+                preloadedFilePathProvider: id => _session.TryGetCachedAttachmentOriginalPath(id, out string? path) ? path : null);
             await ShowDialogSafeAsync(dialog);
         }
         finally

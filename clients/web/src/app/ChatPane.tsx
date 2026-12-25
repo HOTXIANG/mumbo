@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import {
   ATTACHMENT_UPLOAD_LIMITS,
+  IDLE_ORIGINAL_DOWNLOAD_STATE,
+  evaluateQuickLookOpenGate,
   isAllowedAttachmentMimeType,
   sanitizeUploadFilename,
 } from "../attachments.ts";
@@ -61,6 +63,8 @@ interface ChatPaneProps {
     options?: { forceRevalidate?: boolean },
   ) => Promise<string | null>;
   onPrefetchOriginal?: (attachmentId: string) => void;
+  onEnqueueOriginal?: (attachmentId: string) => void;
+  onRetryOriginal?: (attachmentId: string) => void;
   getCachedAttachmentUrl?: (attachmentId: string, variant: AttachmentVariant) => string | null;
   getPrefetchedDimensions?: (attachmentId: string) => { width: number; height: number } | null;
   onDownloadAttachment?: (
@@ -146,6 +150,8 @@ export function ChatPane({
   onRemoveAttachment,
   onLoadAttachmentUrl,
   onPrefetchOriginal,
+  onEnqueueOriginal,
+  onRetryOriginal,
   getCachedAttachmentUrl,
   getPrefetchedDimensions,
   onDownloadAttachment,
@@ -416,21 +422,62 @@ export function ChatPane({
   const handleOpenGallery = useCallback(
     (payload: PhotoOpenPayload) => {
       lastGalleryTriggerRef.current = payload.triggerElement;
-      onPrefetchOriginal?.(payload.attachmentId);
-      const ids =
+      const activeState =
+        state.originalDownloadStatesById[payload.attachmentId] ??
+        (() => {
+          const cached = getCachedAttachmentUrl?.(payload.attachmentId, "original");
+          return cached
+            ? ({ status: "ready", objectUrl: cached } as const)
+            : IDLE_ORIGINAL_DOWNLOAD_STATE;
+        })();
+      const gate = evaluateQuickLookOpenGate(activeState);
+      if (gate.kind !== "allowed") {
+        if (gate.kind === "retry_required") {
+          onRetryOriginal?.(payload.attachmentId);
+        } else if (gate.kind === "blocked_not_ready") {
+          onEnqueueOriginal?.(payload.attachmentId);
+        }
+        return;
+      }
+
+      const candidateIds =
         payload.groupIds && payload.groupIds.length > 0
-          ? [...payload.groupIds]
+          ? payload.groupIds
           : channelGalleryIds.length > 0
             ? channelGalleryIds
             : [payload.attachmentId];
-      const idx = Math.max(0, ids.indexOf(payload.attachmentId));
+      // Include active ready image plus already-cached siblings immediately without
+      // blocking on unready siblings.
+      const readyIds: string[] = [];
+      const seen = new Set<string>();
+      for (const id of candidateIds) {
+        if (seen.has(id)) continue;
+        const isTarget = id === payload.attachmentId;
+        const isReady =
+          state.originalDownloadStatesById[id]?.status === "ready" ||
+          Boolean(getCachedAttachmentUrl?.(id, "original"));
+        if (isTarget || isReady) {
+          seen.add(id);
+          readyIds.push(id);
+        }
+      }
+      if (!seen.has(payload.attachmentId)) {
+        readyIds.unshift(payload.attachmentId);
+      }
+      const idx = Math.max(0, readyIds.indexOf(payload.attachmentId));
       setGalleryState({
-        attachmentIds: ids,
+        attachmentIds: readyIds,
         initialIndex: idx,
         originRect: payload.originRect,
       });
     },
-    [channelGalleryIds, onPrefetchOriginal],
+    [
+      channelGalleryIds,
+      getCachedAttachmentUrl,
+      onEnqueueOriginal,
+      onRetryOriginal,
+      state.originalDownloadStatesById,
+    ],
   );
 
   const handleCloseGallery = useCallback(() => {
@@ -704,9 +751,13 @@ export function ChatPane({
                             <PhotoStackView
                               attachmentIds={entry.attachmentIds}
                               metadataById={state.attachmentsById}
+                              originalDownloadStatesById={state.originalDownloadStatesById}
+                              cacheEpoch={state.attachmentCacheEpoch}
                               isSelf={group.isSelf}
                               onLoadAttachmentUrl={onLoadAttachmentUrl}
                               onPrefetchOriginal={onPrefetchOriginal}
+                              onEnqueueOriginal={onEnqueueOriginal}
+                              onRetryOriginal={onRetryOriginal}
                               onOpen={handleOpenGallery}
                               onStackDragChange={handleStackDragChange}
                               onStackInteractionLockChange={handleStackInteractionLockChange}

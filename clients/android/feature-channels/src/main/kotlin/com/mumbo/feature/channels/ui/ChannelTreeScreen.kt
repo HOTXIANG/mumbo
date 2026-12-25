@@ -130,6 +130,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.mumbo.core.network.AttachmentVariant
 import com.mumbo.core.network.Channel
 import com.mumbo.core.network.LiveStreamPreset
+import com.mumbo.core.network.OriginalDownloadState
 import com.mumbo.core.voice.ChannelSwitchStatus
 import com.mumbo.core.voice.ScreenSharePreset
 import com.mumbo.core.voice.TalkingState
@@ -192,6 +193,10 @@ fun ChannelTreeScreen(
     onPickImages: () -> Unit = {},
     onPickFile: () -> Unit = onPickImages,
     onPrefetchOriginal: (suspend (attachmentId: String) -> ByteArray?)? = null,
+    originalStatesById: Map<String, OriginalDownloadState> = emptyMap(),
+    onEnqueueEagerOriginals: ((List<String>) -> Unit)? = null,
+    onEnqueueOriginal: ((String) -> Unit)? = null,
+    onRetryOriginal: ((String) -> Unit)? = null,
     onLocalInputMonitorEnabledChange: (Boolean) -> Unit = {},
     onPasteImage: ((Uri) -> Unit)? = null,
     onPasteError: ((String) -> Unit)? = null,
@@ -437,6 +442,10 @@ fun ChannelTreeScreen(
                                 } ?: 0
                             },
                             onPrefetchOriginal = onPrefetchOriginal,
+                            originalStatesById = originalStatesById,
+                            onEnqueueEagerOriginals = onEnqueueEagerOriginals,
+                            onEnqueueOriginal = onEnqueueOriginal,
+                            onRetryOriginal = onRetryOriginal,
                             onRemovePendingAttachment = onRemovePendingAttachment,
                             onRetryPendingAttachment = onRetryPendingAttachment,
                             loadAttachmentBytes = loadAttachmentBytes,
@@ -523,6 +532,10 @@ fun ChannelTreeScreen(
                                         } ?: 0
                                     },
                                     onPrefetchOriginal = onPrefetchOriginal,
+                                    originalStatesById = originalStatesById,
+                                    onEnqueueEagerOriginals = onEnqueueEagerOriginals,
+                                    onEnqueueOriginal = onEnqueueOriginal,
+                                    onRetryOriginal = onRetryOriginal,
                                     onRemovePendingAttachment = onRemovePendingAttachment,
                                     onRetryPendingAttachment = onRetryPendingAttachment,
                                     loadAttachmentBytes = loadAttachmentBytes,

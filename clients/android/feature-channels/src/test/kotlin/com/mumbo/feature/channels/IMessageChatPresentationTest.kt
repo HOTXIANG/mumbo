@@ -1,17 +1,24 @@
 package com.mumbo.feature.channels
 
+import com.mumbo.core.network.OriginalDownloadState
 import com.mumbo.feature.channels.ui.BubbleCornerRadii
 import com.mumbo.feature.channels.ui.ChatGroupingEntry
+import com.mumbo.feature.channels.ui.GalleryOpenPayload
 import com.mumbo.feature.channels.ui.IMessageBubblePosition
 import com.mumbo.feature.channels.ui.IMessageChatPresentation
+import com.mumbo.feature.channels.ui.OriginalActionDecision
+import com.mumbo.feature.channels.ui.OriginalBadgeKind
 import com.mumbo.feature.channels.ui.PasteClassification
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.util.Calendar
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.pow
 
 class IMessageChatPresentationTest {
 
@@ -205,5 +212,136 @@ class IMessageChatPresentationTest {
             PasteClassification.REJECT_SCHEME,
             IMessageChatPresentation.classifyPasteContent(null, "image/png"),
         )
+    }
+
+    @Test
+    fun originalBadgeAndTapGatingDistinguishIdleDownloadingReadyAndFailed() {
+        val dummyFile = File("/tmp/dummy_ready.jpg")
+        val idle = OriginalDownloadState.Idle
+        val downloading = OriginalDownloadState.Downloading
+        val ready = OriginalDownloadState.Ready(dummyFile)
+        val failed = OriginalDownloadState.Failed("Request timed out")
+
+        // Critical: Idle (including LRU eviction) emits NO perpetual spinner!
+        assertEquals(OriginalBadgeKind.NONE, IMessageChatPresentation.resolveOriginalBadge(idle))
+        assertEquals(OriginalBadgeKind.DOWNLOADING, IMessageChatPresentation.resolveOriginalBadge(downloading))
+        assertEquals(OriginalBadgeKind.NONE, IMessageChatPresentation.resolveOriginalBadge(ready))
+        assertEquals(OriginalBadgeKind.RETRY, IMessageChatPresentation.resolveOriginalBadge(failed))
+
+        assertEquals(OriginalActionDecision.ENQUEUE_ORIGINAL, IMessageChatPresentation.resolveOriginalTapAction(idle))
+        assertEquals(OriginalActionDecision.IGNORE_DOWNLOADING, IMessageChatPresentation.resolveOriginalTapAction(downloading))
+        assertEquals(OriginalActionDecision.OPEN_GALLERY, IMessageChatPresentation.resolveOriginalTapAction(ready))
+        assertEquals(OriginalActionDecision.RETRY_ORIGINAL, IMessageChatPresentation.resolveOriginalTapAction(failed))
+
+        assertFalse(IMessageChatPresentation.canOpenOriginalViewer(idle))
+        assertFalse(IMessageChatPresentation.canOpenOriginalViewer(downloading))
+        assertTrue(IMessageChatPresentation.canOpenOriginalViewer(ready))
+        assertFalse(IMessageChatPresentation.canOpenOriginalViewer(failed))
+
+        assertTrue(IMessageChatPresentation.originalAccessibilitySuffix(downloading).contains("Downloading"))
+        assertTrue(IMessageChatPresentation.originalAccessibilitySuffix(failed).contains("retry"))
+    }
+
+    @Test
+    fun galleryOpenPayloadIncludesReadySiblingsWithoutBlockingOnUnready() {
+        val f1 = File("/tmp/att1.bin")
+        val f3 = File("/tmp/att3.bin")
+        val f4 = File("/tmp/att4.bin")
+        val ids = listOf("att_1", "att_2", "att_3", "att_4")
+        val states = mapOf(
+            "att_1" to OriginalDownloadState.Ready(f1),
+            "att_2" to OriginalDownloadState.Downloading,
+            "att_3" to OriginalDownloadState.Ready(f3),
+            "att_4" to OriginalDownloadState.Failed("Download failed"),
+        )
+
+        // Blocked when active image is Downloading, Failed, or Idle.
+        assertNull(IMessageChatPresentation.resolveGalleryOpenPayload(ids, activeIndex = 1, statesById = states))
+        assertNull(IMessageChatPresentation.resolveGalleryOpenPayload(ids, activeIndex = 3, statesById = states))
+        assertNull(IMessageChatPresentation.resolveGalleryOpenPayload(emptyList(), activeIndex = 0, statesById = states))
+        assertNull(
+            IMessageChatPresentation.resolveGalleryOpenPayload(
+                ids,
+                activeIndex = 0,
+                statesById = mapOf("att_1" to OriginalDownloadState.Idle),
+            ),
+        )
+
+        // Active image att_3 is Ready: opens immediately with Ready siblings [att_1, att_3], initialIndex = 1.
+        val payload = IMessageChatPresentation.resolveGalleryOpenPayload(ids, activeIndex = 2, statesById = states)
+        assertEquals(
+            GalleryOpenPayload(
+                attachmentIds = listOf("att_1", "att_3"),
+                initialIndex = 1,
+                readyFilesById = mapOf("att_1" to f1, "att_3" to f3),
+            ),
+            payload,
+        )
+
+        // Adding att_4 Ready shifts nothing ahead of att_3.
+        val statesWith4 = states + ("att_4" to OriginalDownloadState.Ready(f4))
+        val payload2 = IMessageChatPresentation.resolveGalleryOpenPayload(ids, activeIndex = 3, statesById = statesWith4)
+        assertEquals(listOf("att_1", "att_3", "att_4"), payload2?.attachmentIds)
+        assertEquals(2, payload2?.initialIndex)
+    }
+
+    @Test
+    fun collectNewestFirstAttachmentIdsOrdersDescendingAndDeduplicates() {
+        val now = System.currentTimeMillis()
+        val messages = listOf(
+            (now - 60_000L) to listOf("old_1", "shared"),
+            now to listOf("new_1", "new_2", "   "),
+            (now - 30_000L) to listOf("mid_1", "shared", "new_1"),
+        )
+        assertEquals(
+            listOf("new_1", "new_2", "mid_1", "shared", "old_1"),
+            IMessageChatPresentation.collectNewestFirstAttachmentIds(messages),
+        )
+    }
+
+    @Test
+    fun retryBadgeColorMeetsWcagAaContrastAgainstWhiteTextOverLightAndDarkBackdrops() {
+        // Matches NeoMumblePalette.imessageRetryBadgeBg: Color(0xFFB71C1C).copy(alpha = 0.88f)
+        val fgLum = relativeLuminance(255.0, 255.0, 255.0)
+        val overWhite = compositeOver(0xB7, 0x1C, 0x1C, alpha = 0.88, bgR = 255, bgG = 255, bgB = 255)
+        val overBlack = compositeOver(0xB7, 0x1C, 0x1C, alpha = 0.88, bgR = 0, bgG = 0, bgB = 0)
+        assertTrue(
+            "Retry pill contrast over white must be >= 4.5:1, was ${contrastRatio(fgLum, overWhite)}",
+            contrastRatio(fgLum, overWhite) >= 4.5,
+        )
+        assertTrue(
+            "Retry pill contrast over black must be >= 4.5:1, was ${contrastRatio(fgLum, overBlack)}",
+            contrastRatio(fgLum, overBlack) >= 4.5,
+        )
+    }
+
+    private fun srgbChannelToLinear(channel: Double): Double {
+        val c = (channel / 255.0).coerceIn(0.0, 1.0)
+        return if (c <= 0.04045) c / 12.92 else ((c + 0.055) / 1.055).pow(2.4)
+    }
+
+    private fun relativeLuminance(r: Double, g: Double, b: Double): Double =
+        0.2126 * srgbChannelToLinear(r) +
+            0.7152 * srgbChannelToLinear(g) +
+            0.0722 * srgbChannelToLinear(b)
+
+    private fun compositeOver(
+        fgR: Int,
+        fgG: Int,
+        fgB: Int,
+        alpha: Double,
+        bgR: Int,
+        bgG: Int,
+        bgB: Int,
+    ): Double = relativeLuminance(
+        fgR * alpha + bgR * (1.0 - alpha),
+        fgG * alpha + bgG * (1.0 - alpha),
+        fgB * alpha + bgB * (1.0 - alpha),
+    )
+
+    private fun contrastRatio(l1: Double, l2: Double): Double {
+        val lighter = maxOf(l1, l2)
+        val darker = minOf(l1, l2)
+        return (lighter + 0.05) / (darker + 0.05)
     }
 }

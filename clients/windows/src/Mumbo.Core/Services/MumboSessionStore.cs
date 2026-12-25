@@ -7306,6 +7306,114 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             cancellationToken: cancellationToken);
     }
 
+    /// <summary>Returns the current eager <c>.original</c> download state for an attachment.</summary>
+    public OriginalDownloadState GetOriginalDownloadState(string attachmentId)
+    {
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            return OriginalDownloadState.Idle;
+        }
+
+        string serverKey;
+        string identity;
+        lock (_stateSync)
+        {
+            serverKey = _apiClient?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
+            identity = _activeBookmark?.Identity ?? string.Empty;
+        }
+
+        return _attachmentCache.GetOriginalDownloadState(attachmentId, serverKey, identity);
+    }
+
+    /// <summary>
+    /// Enqueues bounded, deduplicated background <c>.original</c> downloads (pass IDs newest-first).
+    /// Eager downloads are never canceled by unhover.
+    /// </summary>
+    public void EnqueueEagerOriginalDownloads(IReadOnlyList<string> attachmentIds)
+    {
+        ArgumentNullException.ThrowIfNull(attachmentIds);
+        if (attachmentIds.Count == 0)
+        {
+            return;
+        }
+
+        string serverKey;
+        string identity;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                return;
+            }
+
+            serverKey = _apiClient.BaseUri.AbsoluteUri;
+            identity = _activeBookmark?.Identity ?? string.Empty;
+        }
+
+        _attachmentCache.EnqueueEagerOriginalDownloads(
+            attachmentIds,
+            (id, ct) => LoadAttachmentBytesAsync(id, AttachmentVariant.Original, ct),
+            mimeTypeProvider: id => GetAttachmentMetadata(id)?.MimeType,
+            serverUrl: serverKey,
+            identity: identity);
+    }
+
+    /// <summary>Explicitly retries a failed or idle <c>.original</c> download at the front of the queue.</summary>
+    public void RetryOriginalDownload(string attachmentId)
+    {
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            return;
+        }
+
+        string serverKey;
+        string identity;
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                return;
+            }
+
+            serverKey = _apiClient.BaseUri.AbsoluteUri;
+            identity = _activeBookmark?.Identity ?? string.Empty;
+        }
+
+        _attachmentCache.RetryOriginalDownload(
+            attachmentId,
+            (id, ct) => LoadAttachmentBytesAsync(id, AttachmentVariant.Original, ct),
+            mimeType: GetAttachmentMetadata(attachmentId)?.MimeType,
+            serverUrl: serverKey,
+            identity: identity);
+    }
+
+    /// <summary>Resolves the cached <c>.original</c> local file path synchronously if already downloaded.</summary>
+    public bool TryGetCachedAttachmentOriginalPath(string attachmentId, out string? localPath)
+    {
+        localPath = null;
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            return false;
+        }
+
+        string serverKey;
+        string identity;
+        lock (_stateSync)
+        {
+            serverKey = _apiClient?.BaseUri.AbsoluteUri ?? _activeBookmark?.BaseUrl ?? string.Empty;
+            identity = _activeBookmark?.Identity ?? string.Empty;
+        }
+
+        string? resolved = _attachmentCache.GetCachedOriginalFilePath(attachmentId, serverKey, identity);
+        if (!string.IsNullOrEmpty(resolved))
+        {
+            localPath = resolved;
+            return true;
+        }
+
+        return false;
+    }
+
     /// <summary>Resolves cached original attachment bytes synchronously if already prefetched.</summary>
     public bool TryGetCachedAttachmentOriginal(string attachmentId, out byte[]? data)
     {

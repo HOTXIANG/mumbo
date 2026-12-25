@@ -23,6 +23,7 @@ public sealed partial class ImageGalleryDialog : ContentDialog
     private readonly Func<string, AttachmentResponse?> _metadataProvider;
     private readonly Func<string, AttachmentVariant, CancellationToken, Task<byte[]>> _loadDataAsync;
     private readonly Func<string, byte[]?>? _preloadedBytesProvider;
+    private readonly Func<string, string?>? _preloadedFilePathProvider;
     private readonly Func<string, (int Width, int Height)?>? _dimensionsProvider;
     private readonly global::Windows.Foundation.Rect? _originBounds;
     private readonly Action? _onCleanup;
@@ -44,7 +45,8 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         Action? onCleanup = null,
         global::Windows.Foundation.Rect? originBounds = null,
         Func<string, byte[]?>? preloadedBytesProvider = null,
-        Func<string, (int Width, int Height)?>? dimensionsProvider = null)
+        Func<string, (int Width, int Height)?>? dimensionsProvider = null,
+        Func<string, string?>? preloadedFilePathProvider = null)
     {
         ArgumentNullException.ThrowIfNull(attachmentIds);
         ArgumentNullException.ThrowIfNull(metadataProvider);
@@ -55,6 +57,7 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         _metadataProvider = metadataProvider;
         _loadDataAsync = loadDataAsync;
         _preloadedBytesProvider = preloadedBytesProvider;
+        _preloadedFilePathProvider = preloadedFilePathProvider;
         _dimensionsProvider = dimensionsProvider;
         _onCleanup = onCleanup;
         _originBounds = originBounds;
@@ -349,7 +352,38 @@ public sealed partial class ImageGalleryDialog : ContentDialog
             }
             catch (Exception)
             {
-                // Fall through to fresh fetch if preloaded buffer failed to decode.
+                // Fall through to cached file path or fresh fetch if preloaded buffer failed to decode.
+            }
+        }
+
+        string? cachedPath = _preloadedFilePathProvider?.Invoke(attachmentId);
+        if (!string.IsNullOrEmpty(cachedPath) && File.Exists(cachedPath))
+        {
+            try
+            {
+                byte[] diskBytes = await File.ReadAllBytesAsync(cachedPath, cts.Token);
+                if (diskBytes.Length > 0 && !cts.IsCancellationRequested && !_cleanedUp)
+                {
+                    BitmapImage diskBitmap = await WindowsImageCompressor.DecodeBitmapImageAsync(diskBytes, cts.Token);
+                    if (!cts.IsCancellationRequested && !_cleanedUp)
+                    {
+                        _loadedImages[attachmentId] = diskBitmap;
+                        if (string.Equals(CurrentAttachmentId, attachmentId, StringComparison.Ordinal))
+                        {
+                            ShowImage(diskBitmap);
+                        }
+
+                        return;
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception)
+            {
+                // Fall through to fresh fetch if cached file could not be read or decoded.
             }
         }
 

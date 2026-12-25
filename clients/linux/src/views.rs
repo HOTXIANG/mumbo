@@ -735,6 +735,43 @@ const NEOMUMBLE_CSS: &str = r#"
     border: 1px solid rgba(0, 0, 0, 0.08);
     box-shadow: 0 2px 4px rgba(0, 0, 0, 0.08);
 }
+/* Eager `.original` download status & non-nested Retry pill (Apple #555 / #556) */
+.mumbo-original-downloading-badge {
+    border-radius: 999px;
+    padding: 4px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    background-color: rgba(0, 0, 0, 0.46);
+    border: 0.75px solid rgba(255, 255, 255, 0.24);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.24);
+    color: #ffffff;
+}
+.mumbo-original-downloading-badge-compact {
+    padding: 3.5px 7px;
+}
+.mumbo-original-badge-spinner {
+    min-width: 12px;
+    min-height: 12px;
+    color: #ffffff;
+}
+.mumbo-original-retry-btn {
+    border-radius: 999px;
+    padding: 4px 9px;
+    min-width: 0;
+    min-height: 0;
+    font-size: 11px;
+    font-weight: 600;
+    background-color: rgba(215, 0, 21, 0.82);
+    border: 0.75px solid rgba(255, 255, 255, 0.30);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+    color: #ffffff;
+}
+.mumbo-original-retry-btn:hover {
+    background-color: rgba(215, 0, 21, 0.92);
+}
+.mumbo-original-retry-btn-compact {
+    padding: 3.5px 7px;
+}
 .mumbo-composer-dock {
     padding: 0;
 }
@@ -1486,6 +1523,7 @@ struct UiContext {
     attachment_cache: Arc<AttachmentCache>,
     last_cache_epoch: Cell<u64>,
     last_cache_scope: RefCell<(String, String)>,
+    last_cache_channel_id: RefCell<Option<String>>,
     next_pending_id: Cell<u64>,
     last_rendered_msg_sig: RefCell<String>,
     last_rendered_pending_sig: RefCell<String>,
@@ -2141,6 +2179,7 @@ pub fn build_main_window(app: &adw::Application) {
         attachment_cache: Arc::new(AttachmentCache::default()),
         last_cache_epoch: Cell::new(0),
         last_cache_scope: RefCell::new((String::new(), String::new())),
+        last_cache_channel_id: RefCell::new(None),
         next_pending_id: Cell::new(1),
         last_rendered_msg_sig: RefCell::new(String::new()),
         last_rendered_pending_sig: RefCell::new(String::new()),
@@ -2279,6 +2318,7 @@ pub fn build_main_window(app: &adw::Application) {
             return glib::Propagation::Stop;
         }
         stop_active_sse(&ctx_close.sse_stop);
+        ctx_close.attachment_cache.clear_for_disconnect();
         let maybe_mixer = ctx_close.mixer_widgets.borrow_mut().take();
         if let Some(mw) = maybe_mixer {
             mw.window.close();
@@ -2701,6 +2741,9 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
         Err(_) => return,
     };
     let (gen, epoch, snapshot) = optimistic;
+    ctx.attachment_cache.clear_for_channel_switch();
+    *ctx.last_cache_channel_id.borrow_mut() = snapshot.selected_channel_id.clone();
+    ctx.last_rendered_msg_sig.borrow_mut().clear();
     // 0ms optimistic UI feedback before HTTP join token fetch begins.
     apply_snapshot(ctx, snapshot);
 
@@ -3020,6 +3063,7 @@ fn wire_signals(
     ctx.widgets.disconnect_button.connect_clicked(move |_| {
         pop_disc.popdown();
         stop_active_sse(&ctx_c.sse_stop);
+        ctx_c.attachment_cache.clear_for_disconnect();
         spawn_session_task(&ctx_c, |state| state.disconnect());
     });
 
@@ -5019,7 +5063,8 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         ctx.photo_stack_interaction_lock.set(false);
         ctx.last_sse_epoch.set(0);
         ctx.last_sse_scope_gen.set(0);
-        ctx.attachment_cache.clear();
+        ctx.attachment_cache.clear_for_disconnect();
+        ctx.last_cache_channel_id.borrow_mut().take();
         if let Some(stage) = ctx.live_stage.borrow().as_ref() {
             stage.apply_snapshot(&snapshot);
         }
@@ -5103,6 +5148,8 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         Err(_) => (ctx.last_cache_epoch.get(), String::new(), String::new()),
     };
     let scope = (server_url, identity);
+    let channel_changed_for_cache =
+        snapshot.selected_channel_id != *ctx.last_cache_channel_id.borrow();
     if (!snapshot.is_connected && !ctx.attachment_cache.is_empty())
         || epoch != ctx.last_cache_epoch.get()
         || scope != *ctx.last_cache_scope.borrow()
@@ -5113,9 +5160,15 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
             th.backoff.clear();
         }
         ctx.photo_stack_interaction_lock.set(false);
-        ctx.attachment_cache.clear();
+        ctx.attachment_cache.clear_for_server_switch();
         ctx.last_cache_epoch.set(epoch);
         *ctx.last_cache_scope.borrow_mut() = scope;
+        *ctx.last_cache_channel_id.borrow_mut() = snapshot.selected_channel_id.clone();
+        ctx.last_rendered_msg_sig.borrow_mut().clear();
+    } else if channel_changed_for_cache {
+        ctx.photo_stack_interaction_lock.set(false);
+        ctx.attachment_cache.clear_for_channel_switch();
+        *ctx.last_cache_channel_id.borrow_mut() = snapshot.selected_channel_id.clone();
         ctx.last_rendered_msg_sig.borrow_mut().clear();
     }
 
@@ -6664,6 +6717,45 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
         }
 
         *ctx.seen_message_ids.borrow_mut() = next_seen;
+
+        // Auto-enqueue bounded, deduplicated eager `.original` downloads (newest-first)
+        // on message receipt / timeline load. Do NOT enqueue before join token is ready.
+        let mut eager_ids: Vec<String> = Vec::new();
+        let mut eager_seen: HashSet<String> = HashSet::new();
+        for msg in snapshot.messages.iter().rev() {
+            for att_id in &msg.attachment_ids {
+                if is_valid_attachment_id(att_id) && eager_seen.insert(att_id.clone()) {
+                    eager_ids.push(att_id.clone());
+                }
+            }
+        }
+        if !eager_ids.is_empty() {
+            let (server_url, identity, api_client, bearer_token) = match ctx.session.lock() {
+                Ok(guard) => {
+                    let (url, id) = guard
+                        .active_bookmark()
+                        .map(|b| (b.base_url.clone(), b.identity.clone()))
+                        .unwrap_or_default();
+                    (
+                        url,
+                        id,
+                        guard.api_client(),
+                        guard.active_join_token().map(str::to_string),
+                    )
+                }
+                Err(_) => (String::new(), String::new(), None, None),
+            };
+            if api_client.is_some() && bearer_token.is_some() {
+                let downloader =
+                    crate::photo_stack::make_original_downloader(api_client, bearer_token);
+                ctx.attachment_cache.enqueue_eager_original_downloads(
+                    &server_url,
+                    &identity,
+                    &eager_ids,
+                    downloader,
+                );
+            }
+        }
     }
 
     let prev_ch = ctx.last_rendered_channel_id.borrow().clone();
