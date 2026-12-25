@@ -307,7 +307,13 @@ public final class MumboSessionStore: ObservableObject {
             }
         }
     }
-    @Published public var showPTTButton: Bool = false
+    @Published public var showPTTButton: Bool = false {
+        didSet {
+            if preferences.showPTTButton != showPTTButton {
+                preferences.showPTTButton = showPTTButton
+            }
+        }
+    }
     @Published public var channelFilterText: String = ""
     @Published public var toast: MumboToast?
     @Published public private(set) var isLoading: Bool = false
@@ -884,6 +890,13 @@ public final class MumboSessionStore: ObservableObject {
             }
             .store(in: &preferencesCancellables)
 
+        preferences.$showPTTButton
+            .sink { [weak self] show in
+                guard let self, self.showPTTButton != show else { return }
+                self.showPTTButton = show
+            }
+            .store(in: &preferencesCancellables)
+
         preferences.$autoReconnectEnabled
             .combineLatest(preferences.$forceRelayEnabled)
             .sink { [weak self] autoReconnect, forceRelay in
@@ -923,6 +936,9 @@ public final class MumboSessionStore: ObservableObject {
             transmitMode = preferences.transmitMode
         } else {
             voiceTransport.setTransmitMode(transmitMode)
+        }
+        if showPTTButton != preferences.showPTTButton {
+            showPTTButton = preferences.showPTTButton
         }
     }
 

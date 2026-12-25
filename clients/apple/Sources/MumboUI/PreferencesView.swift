@@ -62,16 +62,36 @@ public enum MumboNotificationAuthorizationState: String, Equatable, Sendable {
     }
 }
 
-/// Unified Preferences view (Audio, Audio Rack, Account, Appearance, Notifications, Logging, About).
+/// Identifiers for tabs/destinations inside `PreferencesView`.
+public enum MumboPreferencesTab: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case profile
+    case audio
+    case rack
+    case account
+    case appearance
+    case notifications
+    case logging
+    case advanced
+    case about
+
+    public var id: String { rawValue }
+}
+
+/// Unified Preferences view (Profile, Audio, Audio Rack, Account, Appearance, Notifications, Logging, Advanced, About).
 public struct PreferencesView: View {
     @ObservedObject var store: MumboSessionStore
     @ObservedObject var preferences: MumboPreferencesStore
     @ObservedObject var rackManager: AudioPluginRackManager
     private let logBuffer: MumboDiagnosticsLogBuffer
+    private let externalSelectedTab: Binding<MumboPreferencesTab>?
 
     @Environment(\.openURL) private var openURL
 
+    @State private var internalSelectedTab: MumboPreferencesTab
+    @State private var iosNavigationPath: [MumboPreferencesTab]
+    @State private var isAudioTabVisible = false
     @State private var showingMixer = false
+    @State private var showingE2EESettings = false
     @State private var showingTTSSettings = false
     @State private var showingLogoutConfirmation = false
     @State private var pendingVADToken: MumboAudioPreserveToken?
@@ -89,12 +109,28 @@ public struct PreferencesView: View {
         store: MumboSessionStore,
         preferences: MumboPreferencesStore,
         rackManager: AudioPluginRackManager,
-        logBuffer: MumboDiagnosticsLogBuffer = .shared
+        logBuffer: MumboDiagnosticsLogBuffer = .shared,
+        initialTab: MumboPreferencesTab = .profile,
+        selectedTab: Binding<MumboPreferencesTab>? = nil
     ) {
         self.store = store
         self.preferences = preferences
         self.rackManager = rackManager
         self.logBuffer = logBuffer
+        self.externalSelectedTab = selectedTab
+        let resolvedInitial = selectedTab?.wrappedValue ?? initialTab
+        self._internalSelectedTab = State(initialValue: resolvedInitial)
+        self._iosNavigationPath = State(initialValue: resolvedInitial == .profile ? [] : [resolvedInitial])
+    }
+
+    private var selectedTabBinding: Binding<MumboPreferencesTab> {
+        if let externalSelectedTab {
+            return externalSelectedTab
+        }
+        return Binding(
+            get: { internalSelectedTab },
+            set: { internalSelectedTab = $0 }
+        )
     }
 
     public static var appShortVersion: String {
@@ -130,100 +166,108 @@ public struct PreferencesView: View {
     public var body: some View {
         Group {
             #if os(macOS)
-            TabView {
+            TabView(selection: selectedTabBinding) {
                 profileTab
                     .tabItem { Label(l10n("Profile"), systemImage: "person.crop.circle") }
+                    .tag(MumboPreferencesTab.profile)
 
                 audioTab
                     .tabItem { Label(l10n("Audio"), systemImage: "waveform") }
+                    .tag(MumboPreferencesTab.audio)
 
                 rackTab
                     .tabItem { Label(l10n("Audio Rack"), systemImage: "slider.horizontal.3") }
+                    .tag(MumboPreferencesTab.rack)
 
                 accountTab
                     .tabItem { Label(l10n("Account"), systemImage: "person.crop.circle") }
+                    .tag(MumboPreferencesTab.account)
 
                 appearanceTab
                     .tabItem { Label(l10n("Appearance"), systemImage: "paintbrush") }
+                    .tag(MumboPreferencesTab.appearance)
 
                 notificationsTab
                     .tabItem { Label(l10n("Notifications"), systemImage: "bell.badge") }
+                    .tag(MumboPreferencesTab.notifications)
 
                 loggingTab
                     .tabItem { Label(l10n("Logging"), systemImage: "doc.text.magnifyingglass") }
+                    .tag(MumboPreferencesTab.logging)
 
                 advancedTab
                     .tabItem { Label(l10n("Advanced"), systemImage: "gearshape.2") }
+                    .tag(MumboPreferencesTab.advanced)
 
                 aboutTab
                     .tabItem { Label(l10n("About"), systemImage: "info.circle") }
+                    .tag(MumboPreferencesTab.about)
             }
             .frame(minWidth: 580, minHeight: 480)
             #else
-            NavigationStack {
+            NavigationStack(path: $iosNavigationPath) {
                 List {
-                    NavigationLink {
-                        profileTab.navigationTitle(l10n("Profile"))
-                    } label: {
+                    NavigationLink(value: MumboPreferencesTab.profile) {
                         Label(l10n("Profile"), systemImage: "person.crop.circle")
                     }
 
-                    NavigationLink {
-                        audioTab.navigationTitle(l10n("Audio"))
-                    } label: {
+                    NavigationLink(value: MumboPreferencesTab.audio) {
                         Label(l10n("Audio"), systemImage: "waveform")
                     }
 
-                    NavigationLink {
-                        rackTab.navigationTitle(l10n("Audio Rack"))
-                    } label: {
+                    NavigationLink(value: MumboPreferencesTab.rack) {
                         Label(l10n("Audio Rack"), systemImage: "slider.horizontal.3")
                     }
 
-                    NavigationLink {
-                        accountTab.navigationTitle(l10n("Account"))
-                    } label: {
+                    NavigationLink(value: MumboPreferencesTab.account) {
                         Label(l10n("Account"), systemImage: "person.crop.circle")
                     }
 
-                    NavigationLink {
-                        appearanceTab.navigationTitle(l10n("Appearance"))
-                    } label: {
+                    NavigationLink(value: MumboPreferencesTab.appearance) {
                         Label(l10n("Appearance"), systemImage: "paintbrush")
                     }
 
-                    NavigationLink {
-                        notificationsTab.navigationTitle(l10n("Notifications"))
-                    } label: {
+                    NavigationLink(value: MumboPreferencesTab.notifications) {
                         Label(l10n("Notifications"), systemImage: "bell.badge")
                     }
 
-                    NavigationLink {
-                        loggingTab.navigationTitle(l10n("Logging"))
-                    } label: {
+                    NavigationLink(value: MumboPreferencesTab.logging) {
                         Label(l10n("Logging"), systemImage: "doc.text.magnifyingglass")
                     }
 
-                    NavigationLink {
-                        advancedTab.navigationTitle(l10n("Advanced"))
-                    } label: {
+                    NavigationLink(value: MumboPreferencesTab.advanced) {
                         Label(l10n("Advanced"), systemImage: "gearshape.2")
                     }
 
-                    NavigationLink {
-                        aboutTab.navigationTitle(l10n("About"))
-                    } label: {
+                    NavigationLink(value: MumboPreferencesTab.about) {
                         Label(l10n("About"), systemImage: "info.circle")
                     }
                 }
                 .navigationTitle(l10n("Preferences"))
+                .navigationDestination(for: MumboPreferencesTab.self) { tab in
+                    iosTabDestination(for: tab)
+                }
+            }
+            .onChange(of: selectedTabBinding.wrappedValue) { _, newTab in
+                if newTab == .profile {
+                    iosNavigationPath = []
+                } else if iosNavigationPath.last != newTab {
+                    iosNavigationPath = [newTab]
+                }
             }
             #endif
         }
         .sheet(isPresented: $showingMixer) {
             AudioPluginMixerView(rackManager: rackManager, store: store)
         }
-        .sheet(item: $pendingVADToken) { token in
+        .sheet(isPresented: $showingE2EESettings) {
+            E2EESettingsSheet(store: store)
+        }
+        .sheet(item: $pendingVADToken, onDismiss: {
+            if isAudioTabVisible {
+                try? store.acquireAudioLease(.inputSettings)
+            }
+        }) { token in
             VADOnboardingView(
                 store: store,
                 preferences: preferences,
@@ -252,6 +296,7 @@ public struct PreferencesView: View {
             }
         }
         .onAppear {
+            store.bindPreferences(preferences)
             syncLoggingPolicyToBuffer()
             refreshLogEntries()
         }
@@ -281,17 +326,230 @@ public struct PreferencesView: View {
         SelfProfilePreferencesSection(store: store)
     }
 
+    #if !os(macOS)
+    @ViewBuilder
+    private func iosTabDestination(for tab: MumboPreferencesTab) -> some View {
+        switch tab {
+        case .profile:
+            profileTab.navigationTitle(l10n("Profile"))
+        case .audio:
+            audioTab.navigationTitle(l10n("Audio"))
+        case .rack:
+            rackTab.navigationTitle(l10n("Audio Rack"))
+        case .account:
+            accountTab.navigationTitle(l10n("Account"))
+        case .appearance:
+            appearanceTab.navigationTitle(l10n("Appearance"))
+        case .notifications:
+            notificationsTab.navigationTitle(l10n("Notifications"))
+        case .logging:
+            loggingTab.navigationTitle(l10n("Logging"))
+        case .advanced:
+            advancedTab.navigationTitle(l10n("Advanced"))
+        case .about:
+            aboutTab.navigationTitle(l10n("About"))
+        }
+    }
+    #endif
+
+    private var duckingDescription: String {
+        let factor = preferences.prioritySpeakerDuckFactor
+        let dbText: String = {
+            if factor <= 0.001 { return "mute" }
+            if factor >= 0.999 { return "0 dB" }
+            let db = 20.0 * log10(factor)
+            return String(format: "%.0f dB", db)
+        }()
+        return "Smoothly lowers non-priority remote participants (~40 ms attack, ~350 ms release, \(dbText)). Locally muted priority speakers do not trigger ducking."
+    }
+
+    private var e2eeStatusTitle: String {
+        switch store.e2eeStatus.state {
+        case .active: return "Active (Encrypted)"
+        case .keyMismatch: return "Key Mismatch"
+        case .error: return "Error"
+        case .disabled: return "Disabled"
+        }
+    }
+
+    private var e2eeStatusColor: Color {
+        switch store.e2eeStatus.state {
+        case .active: return .green
+        case .keyMismatch: return .orange
+        case .error: return .red
+        case .disabled: return .secondary
+        }
+    }
+
     // MARK: - Audio
 
     private var audioTab: some View {
         Form {
+            Section("Audio Devices") {
+                if store.inputDevices.isEmpty {
+                    LabeledContent("Input (Microphone)") {
+                        Text("System Default")
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Picker(
+                        "Input (Microphone)",
+                        selection: Binding(
+                            get: { store.selectedInputDeviceID ?? store.inputDevices.first?.id ?? "" },
+                            set: { newID in
+                                Task { await store.selectInputDevice(id: newID) }
+                            }
+                        )
+                    ) {
+                        ForEach(store.inputDevices) { device in
+                            Text(device.isDefault ? "\(device.name) (Default)" : device.name)
+                                .tag(device.id)
+                        }
+                    }
+                }
+
+                if store.outputDevices.isEmpty {
+                    LabeledContent("Output (Speaker)") {
+                        Text("System Default")
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Picker(
+                        "Output (Speaker)",
+                        selection: Binding(
+                            get: { store.selectedOutputDeviceID ?? store.outputDevices.first?.id ?? "" },
+                            set: { newID in
+                                Task { await store.selectOutputDevice(id: newID) }
+                            }
+                        )
+                    ) {
+                        ForEach(store.outputDevices) { device in
+                            Text(device.isDefault ? "\(device.name) (Default)" : device.name)
+                                .tag(device.id)
+                        }
+                    }
+                }
+
+                if store.activeChannelID == nil {
+                    Text("Join a voice channel to populate LiveKit audio devices and live metering.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                #if os(macOS)
+                let channelCount = max(1, store.selectedInputDeviceChannelCount)
+                Picker(
+                    "Input Channel Mapping",
+                    selection: Binding(
+                        get: { preferences.inputChannelMapping.mode },
+                        set: { newMode in
+                            var next = preferences.inputChannelMapping
+                            next.mode = newMode
+                            preferences.inputChannelMapping = next.clamped(forDeviceChannelCount: channelCount)
+                        }
+                    )
+                ) {
+                    ForEach(MumboInputChannelMappingMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+
+                if preferences.inputChannelMapping.mode == .mono {
+                    Picker(
+                        "Mono Channel",
+                        selection: Binding(
+                            get: {
+                                MumboInputChannelMapping.clampIndex(
+                                    preferences.inputChannelMapping.monoChannel,
+                                    deviceChannelCount: channelCount
+                                )
+                            },
+                            set: { newCh in
+                                var next = preferences.inputChannelMapping
+                                next.monoChannel = newCh
+                                preferences.inputChannelMapping = next.clamped(forDeviceChannelCount: channelCount)
+                            }
+                        )
+                    ) {
+                        ForEach(1...channelCount, id: \.self) { ch in
+                            Text("Channel \(ch)").tag(ch)
+                        }
+                    }
+                } else if preferences.inputChannelMapping.mode == .stereoPair {
+                    Picker(
+                        "Left Channel",
+                        selection: Binding(
+                            get: {
+                                MumboInputChannelMapping.clampIndex(
+                                    preferences.inputChannelMapping.stereoLeftChannel,
+                                    deviceChannelCount: channelCount
+                                )
+                            },
+                            set: { newCh in
+                                var next = preferences.inputChannelMapping
+                                next.stereoLeftChannel = newCh
+                                preferences.inputChannelMapping = next.clamped(forDeviceChannelCount: channelCount)
+                            }
+                        )
+                    ) {
+                        ForEach(1...channelCount, id: \.self) { ch in
+                            Text("Channel \(ch)").tag(ch)
+                        }
+                    }
+                    Picker(
+                        "Right Channel",
+                        selection: Binding(
+                            get: {
+                                MumboInputChannelMapping.clampIndex(
+                                    preferences.inputChannelMapping.stereoRightChannel,
+                                    deviceChannelCount: channelCount
+                                )
+                            },
+                            set: { newCh in
+                                var next = preferences.inputChannelMapping
+                                next.stereoRightChannel = newCh
+                                preferences.inputChannelMapping = next.clamped(forDeviceChannelCount: channelCount)
+                            }
+                        )
+                    ) {
+                        ForEach(1...channelCount, id: \.self) { ch in
+                            Text("Channel \(ch)").tag(ch)
+                        }
+                    }
+                }
+
+                if preferences.inputChannelMapping.mode != .stereoMix {
+                    Text("Detected \(channelCount) input channel\(channelCount == 1 ? "" : "s"). Out-of-range selections clamp automatically when switching devices.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                #endif
+
+                LabeledContent("Sample Rate") {
+                    Text("\(MumboPreferencesStore.lockedSampleRateHz / 1000) kHz (locked)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             Section(l10n("Microphone Meter")) {
-                AudioBarView(
-                    level: store.localAudioLevel,
-                    lower: preferences.vadLowerThreshold,
-                    upper: preferences.vadUpperThreshold,
-                    height: 20
-                )
+                VStack(alignment: .leading, spacing: 6) {
+                    AudioBarView(
+                        level: store.localAudioLevel,
+                        lower: preferences.vadLowerThreshold,
+                        upper: preferences.vadUpperThreshold,
+                        height: 20
+                    )
+                    HStack {
+                        Text(store.isMuted ? "Muted" : "Live input")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(Int((Double(store.localAudioLevel) * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 HStack {
                     Text("Input Mic Gain")
                         .font(.caption)
@@ -346,7 +604,9 @@ public struct PreferencesView: View {
                 }
                 Button {
                     InteractionFeedback.action()
-                    pendingVADToken = store.beginVADOnboardingHandoff()
+                    let token = store.beginVADOnboardingHandoff()
+                    store.releaseAudioLease(.inputSettings)
+                    pendingVADToken = token
                 } label: {
                     Label("Show VAD Tutorial Again", systemImage: "waveform.badge.mic")
                 }
@@ -359,11 +619,6 @@ public struct PreferencesView: View {
                     Text("Continuous").tag(MumboTransmitMode.continuous)
                 }
                 .pickerStyle(.segmented)
-                .onChange(of: preferences.transmitMode) { _, mode in
-                    if store.transmitMode != mode {
-                        store.transmitMode = mode
-                    }
-                }
 
                 if preferences.transmitMode == .ptt {
                     #if os(macOS)
@@ -378,9 +633,6 @@ public struct PreferencesView: View {
                     #endif
 
                     Toggle(l10n("Show Floating PTT Button"), isOn: $preferences.showPTTButton)
-                        .onChange(of: preferences.showPTTButton) { _, show in
-                            store.showPTTButton = show
-                        }
                 } else if preferences.transmitMode == .continuous {
                     Text("Continuous mode transmits whenever you are unmuted and not deafened.")
                         .font(.caption)
@@ -419,7 +671,28 @@ public struct PreferencesView: View {
 
                 #if os(iOS)
                 Toggle("Speakerphone", isOn: $preferences.speakerOutputPreferred)
+                Text("Prefers the built-in speaker over the earpiece receiver when no external route is active.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 #endif
+            }
+
+            Section("Priority Speaker Ducking") {
+                Toggle("Duck Others When Priority Speaker Talks", isOn: $preferences.prioritySpeakerDuckingEnabled)
+
+                if preferences.prioritySpeakerDuckingEnabled {
+                    HStack {
+                        Text("Duck Level")
+                            .font(.caption)
+                        Slider(value: $preferences.prioritySpeakerDuckFactor, in: 0.0...1.0, step: 0.05)
+                        Text("\(Int((preferences.prioritySpeakerDuckFactor * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .frame(width: 40, alignment: .trailing)
+                    }
+                    Text(duckingDescription)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Section("Sidetone") {
@@ -471,6 +744,22 @@ public struct PreferencesView: View {
         #if os(macOS)
         .formStyle(.grouped)
         #endif
+        .onAppear {
+            isAudioTabVisible = true
+            if store.selectedInputDeviceChannelCount > 0 {
+                preferences.clampInputChannelMapping(forDeviceChannelCount: store.selectedInputDeviceChannelCount)
+            }
+            try? store.acquireAudioLease(.inputSettings)
+        }
+        .onChange(of: store.selectedInputDeviceID) { _, _ in
+            if store.selectedInputDeviceChannelCount > 0 {
+                preferences.clampInputChannelMapping(forDeviceChannelCount: store.selectedInputDeviceChannelCount)
+            }
+        }
+        .onDisappear {
+            isAudioTabVisible = false
+            store.releaseAudioLease(.inputSettings)
+        }
     }
 
     // MARK: - Audio Rack
@@ -898,6 +1187,23 @@ public struct PreferencesView: View {
                 Text(l10n("Automatically reconnect after transient network drops using Mumbo's fixed backoff schedule."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Section(l10n("Security & Encryption")) {
+                LabeledContent("SFrame E2EE") {
+                    Label(
+                        e2eeStatusTitle,
+                        systemImage: store.e2eeStatus.state == .active ? "lock.shield.fill" : "lock.open"
+                    )
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(e2eeStatusColor)
+                }
+
+                Button {
+                    showingE2EESettings = true
+                } label: {
+                    Label("Configure SFrame E2EE…", systemImage: "lock.shield")
+                }
             }
 
             Section(l10n("Diagnostics")) {
