@@ -1,9 +1,11 @@
 package com.mumbo.feature.channels.ui
 
 import android.graphics.BitmapFactory
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -51,17 +53,21 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -74,10 +80,13 @@ import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.AttachmentVariant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 private data class DecodedGalleryImage(
@@ -105,19 +114,22 @@ fun FullScreenImageGalleryDialog(
     loadAttachmentBytes: suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray,
     onDismiss: () -> Unit,
     onCleanup: () -> Unit = {},
+    originBounds: Rect? = null,
+    reducedMotion: Boolean = false,
 ) {
     if (attachmentIds.isEmpty()) {
         LaunchedEffect(Unit) { onDismiss() }
         return
     }
 
-    val safeInitialIndex = initialIndex.coerceIn(0, attachmentIds.lastIndex)
+    val safeInitialIndex = IMessageChatPresentation.clampPagerIndex(initialIndex, attachmentIds.size)
     val pagerState = rememberPagerState(
         initialPage = safeInitialIndex,
         pageCount = { attachmentIds.size },
     )
     val coroutineScope = rememberCoroutineScope()
     val density = LocalDensity.current
+    val haptics = LocalHapticFeedback.current
     val dismissThresholdPx = with(density) { 120.dp.toPx() }
     val fadeDistancePx = with(density) { 360.dp.toPx() }
 
@@ -128,15 +140,37 @@ fun FullScreenImageGalleryDialog(
     var scale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
     var dismissDragY by remember { mutableFloatStateOf(0f) }
+    var isClosing by remember { mutableStateOf(false) }
+
+    // Shared-transition enter/exit progress (`0f` = origin thumbnail, `1f` = fullscreen stage).
+    val transitionProgress = remember { Animatable(0f) }
+    LaunchedEffect(reducedMotion) {
+        if (reducedMotion) {
+            transitionProgress.animateTo(1f, animationSpec = tween(durationMillis = 150))
+        } else {
+            transitionProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(dampingRatio = 0.84f, stiffness = Spring.StiffnessMediumLow),
+            )
+        }
+    }
 
     val animatedScale by animateFloatAsState(
         targetValue = scale,
-        animationSpec = spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow),
+        animationSpec = if (reducedMotion) {
+            tween(durationMillis = 120)
+        } else {
+            spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow)
+        },
         label = "galleryScale",
     )
     val animatedDismissY by animateFloatAsState(
         targetValue = dismissDragY,
-        animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium),
+        animationSpec = if (reducedMotion) {
+            tween(durationMillis = 120)
+        } else {
+            spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium)
+        },
         label = "galleryDismissY",
     )
 
@@ -145,8 +179,34 @@ fun FullScreenImageGalleryDialog(
     val currentLoadBytes by rememberUpdatedState(loadAttachmentBytes)
 
     val closeGallery: () -> Unit = {
-        currentOnCleanup()
-        currentOnDismiss()
+        if (!isClosing) {
+            isClosing = true
+            coroutineScope.launch {
+                try {
+                    if (reducedMotion) {
+                        transitionProgress.animateTo(0f, animationSpec = tween(durationMillis = 120))
+                    } else {
+                        transitionProgress.animateTo(
+                            targetValue = 0f,
+                            animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMedium),
+                        )
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } finally {
+                    currentOnCleanup()
+                    currentOnDismiss()
+                }
+            }
+        }
+    }
+
+    // Clamp page safely if `attachmentIds` shrinks while open.
+    LaunchedEffect(attachmentIds.size) {
+        val clamped = IMessageChatPresentation.clampPagerIndex(pagerState.currentPage, attachmentIds.size)
+        if (clamped != pagerState.currentPage) {
+            pagerState.scrollToPage(clamped)
+        }
     }
 
     // Reset transform when changing pages.
@@ -154,6 +214,16 @@ fun FullScreenImageGalleryDialog(
         scale = 1f
         panOffset = Offset.Zero
         dismissDragY = 0f
+    }
+
+    // Subtle haptic tick when user settles on a different page.
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.settledPage }
+            .distinctUntilChanged()
+            .drop(1)
+            .collect {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
     }
 
     // Ensure decoded images map is released when dialog leaves composition.
@@ -165,11 +235,20 @@ fun FullScreenImageGalleryDialog(
         }
     }
 
-    val backdropAlpha = (1f - abs(animatedDismissY) / fadeDistancePx.coerceAtLeast(1f))
+    val safeProgress = transitionProgress.value.coerceIn(0f, 1f)
+    val dragFade = (1f - abs(animatedDismissY) / fadeDistancePx.coerceAtLeast(1f))
         .coerceIn(0.35f, 1f)
-    val currentId = attachmentIds.getOrNull(pagerState.currentPage)
+    val backdropAlpha = dragFade * safeProgress
+    val safePageIndex = IMessageChatPresentation.clampPagerIndex(pagerState.currentPage, attachmentIds.size)
+    val currentId = attachmentIds.getOrNull(safePageIndex)
     val currentMeta = currentId?.let { metadataById[it] }
     val currentDecoded = currentId?.let { loadedImages[it] }
+    val validOrigin = originBounds?.takeIf {
+        !it.isEmpty &&
+            it.width > 0f && it.height > 0f &&
+            it.left.isFinite() && it.top.isFinite() &&
+            it.width.isFinite() && it.height.isFinite()
+    }
 
     Dialog(
         onDismissRequest = closeGallery,
@@ -199,7 +278,7 @@ fun FullScreenImageGalleryDialog(
                         color = Color.White.copy(alpha = 0.14f),
                     ) {
                         Text(
-                            text = "${pagerState.currentPage + 1} / ${attachmentIds.size}",
+                            text = "${safePageIndex + 1} / ${attachmentIds.size}",
                             color = Color.White.copy(alpha = 0.90f),
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -235,15 +314,50 @@ fun FullScreenImageGalleryDialog(
                         .offset { IntOffset(0, animatedDismissY.roundToInt()) },
                     contentAlignment = Alignment.Center,
                 ) {
-                    val maxWidthPx = with(density) { maxWidth.toPx() }
-                    val maxHeightPx = with(density) { maxHeight.toPx() }
+                    val stageMaxWidth = maxWidth
+                    val stageMaxHeight = maxHeight
+                    val maxWidthPx = with(density) { stageMaxWidth.toPx() }.coerceAtLeast(1f)
+                    val maxHeightPx = with(density) { stageMaxHeight.toPx() }.coerceAtLeast(1f)
+
+                    // Shared-transition scale & translation from origin thumbnail bounds.
+                    val stageTransitionScale: Float
+                    val stageTransitionTx: Float
+                    val stageTransitionTy: Float
+                    val stageTransitionAlpha: Float
+                    if (reducedMotion || validOrigin == null) {
+                        stageTransitionScale = 1f
+                        stageTransitionTx = 0f
+                        stageTransitionTy = 0f
+                        stageTransitionAlpha = safeProgress
+                    } else {
+                        val originScale = min(
+                            validOrigin.width / maxWidthPx,
+                            validOrigin.height / maxHeightPx,
+                        ).coerceIn(0.15f, 1f)
+                        val stageCenterX = maxWidthPx / 2f
+                        val stageCenterY = maxHeightPx / 2f
+                        val deltaX = validOrigin.center.x - stageCenterX
+                        val deltaY = validOrigin.center.y - stageCenterY
+                        stageTransitionScale = originScale + (1f - originScale) * safeProgress
+                        stageTransitionTx = deltaX * (1f - safeProgress)
+                        stageTransitionTy = deltaY * (1f - safeProgress)
+                        stageTransitionAlpha = safeProgress.coerceIn(0.15f, 1f)
+                    }
 
                     HorizontalPager(
                         state = pagerState,
-                        userScrollEnabled = scale <= 1.05f,
-                        modifier = Modifier.fillMaxSize(),
+                        userScrollEnabled = scale <= 1.05f && !isClosing,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = stageTransitionScale
+                                scaleY = stageTransitionScale
+                                translationX = stageTransitionTx
+                                translationY = stageTransitionTy
+                                alpha = stageTransitionAlpha
+                            },
                     ) { page ->
-                        val id = attachmentIds[page]
+                        val id = attachmentIds.getOrNull(page) ?: return@HorizontalPager
                         val decoded = loadedImages[id]
                         val failed = failedIds[id] == true
                         val retryCount = retryTokens[id] ?: 0

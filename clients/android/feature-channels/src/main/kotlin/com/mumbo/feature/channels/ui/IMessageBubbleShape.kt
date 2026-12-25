@@ -1,0 +1,457 @@
+package com.mumbo.feature.channels.ui
+
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Matrix
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * Relative position of a message inside a consecutive same-sender iMessage bubble group.
+ * Matches `IMessageBubblePosition` in `docs/ui-reference/imessage-chat/README.md` §2.
+ */
+enum class IMessageBubblePosition {
+    SINGLE,
+    FIRST,
+    MIDDLE,
+    LAST,
+}
+
+/**
+ * Logical corner radii (in dp) before RTL mirroring.
+ * Order matches Apple's `[TL, TR, BL, BR]` matrix in LTR layout.
+ */
+data class BubbleCornerRadii(
+    val topStartDp: Float,
+    val topEndDp: Float,
+    val bottomStartDp: Float,
+    val bottomEndDp: Float,
+)
+
+/**
+ * Lightweight, Compose-free entry used for pure JVM unit testing of bubble grouping & separators.
+ */
+data class ChatGroupingEntry(
+    val id: String,
+    val senderId: String,
+    val isSystem: Boolean,
+    val timestampEpochMs: Long,
+    val hasAttachments: Boolean = false,
+)
+
+/**
+ * Classification result for rich-content paste/drop items into the chat composer.
+ */
+enum class PasteClassification {
+    ALLOW_IMAGE,
+    REJECT_UNSUPPORTED_MIME,
+    REJECT_SCHEME,
+}
+
+/**
+ * Pure Kotlin presentation helpers for iMessage grouped bubbles, time separators,
+ * fanned Photo Stack layout, pager index clamping, and clipboard paste MIME/scheme gating.
+ *
+ * Kept strictly free of Android framework classes so JVM unit tests run fast and offline.
+ */
+object IMessageChatPresentation {
+    const val OUTER_CORNER_RADIUS_DP: Float = 18f
+    const val GROUPED_CORNER_RADIUS_DP: Float = 5f
+    const val TAIL_WIDTH_DP: Float = 7f
+    const val TAIL_HEIGHT_DP: Float = 11f
+    const val TIMESTAMP_GAP_MS: Long = 900_000L // 15 minutes
+    const val MAX_STACK_LAYERS: Int = 4
+    const val MAX_PASTE_BYTES: Int = 20 * 1024 * 1024
+
+    val ALLOWED_PASTE_MIME_TYPES: Set<String> = setOf(
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "image/gif",
+    )
+
+    val STACK_FAN_ANGLES_DEGREES: List<Float> = listOf(0f, -4.5f, 4.8f, -3.2f)
+    val STACK_LAYER_OFFSETS_DP: List<Pair<Float, Float>> = listOf(
+        0f to 0f,
+        -10f to 3f,
+        11f to 4f,
+        -6f to 6f,
+    )
+    val STACK_LAYER_SCALES: List<Float> = listOf(1.0f, 0.96f, 0.92f, 0.88f)
+
+    fun dayKeyForEpochMs(epochMs: Long): Int? {
+        if (epochMs <= 0L) return null
+        val cal = Calendar.getInstance()
+        cal.timeInMillis = epochMs
+        return cal.get(Calendar.YEAR) * 1000 + cal.get(Calendar.DAY_OF_YEAR)
+    }
+
+    fun shouldBreakGroup(
+        prev: ChatGroupingEntry?,
+        curr: ChatGroupingEntry,
+        gapMs: Long = TIMESTAMP_GAP_MS,
+    ): Boolean {
+        if (prev == null || prev.isSystem || curr.isSystem) return true
+        if (prev.senderId != curr.senderId) return true
+        if (prev.timestampEpochMs > 0L && curr.timestampEpochMs > 0L) {
+            val prevDay = dayKeyForEpochMs(prev.timestampEpochMs)
+            val currDay = dayKeyForEpochMs(curr.timestampEpochMs)
+            if (prevDay != currDay) return true
+            if (curr.timestampEpochMs - prev.timestampEpochMs >= gapMs) return true
+        }
+        return false
+    }
+
+    fun shouldShowTimeSeparator(
+        prev: ChatGroupingEntry?,
+        curr: ChatGroupingEntry,
+        gapMs: Long = TIMESTAMP_GAP_MS,
+    ): Boolean {
+        if (curr.isSystem) return false
+        if (prev == null || prev.isSystem) return true
+        if (prev.timestampEpochMs > 0L && curr.timestampEpochMs > 0L) {
+            val prevDay = dayKeyForEpochMs(prev.timestampEpochMs)
+            val currDay = dayKeyForEpochMs(curr.timestampEpochMs)
+            if (prevDay != currDay) return true
+            if (curr.timestampEpochMs - prev.timestampEpochMs >= gapMs) return true
+        }
+        return false
+    }
+
+    fun computeBubblePosition(
+        index: Int,
+        entries: List<ChatGroupingEntry>,
+        gapMs: Long = TIMESTAMP_GAP_MS,
+    ): IMessageBubblePosition {
+        val curr = entries.getOrNull(index) ?: return IMessageBubblePosition.SINGLE
+        if (curr.isSystem) return IMessageBubblePosition.SINGLE
+        val prev = entries.getOrNull(index - 1)
+        val next = entries.getOrNull(index + 1)
+        val connectsPrev = !shouldBreakGroup(prev, curr, gapMs)
+        val connectsNext = next != null && !shouldBreakGroup(curr, next, gapMs)
+        return when {
+            connectsPrev && connectsNext -> IMessageBubblePosition.MIDDLE
+            connectsPrev -> IMessageBubblePosition.LAST
+            connectsNext -> IMessageBubblePosition.FIRST
+            else -> IMessageBubblePosition.SINGLE
+        }
+    }
+
+    /**
+     * Tail suppression rule (`docs/ui-reference/imessage-chat/README.md` §2):
+     * suppress the curved tail on a text bubble when the same message also renders image attachments.
+     */
+    fun effectiveShowsTail(
+        position: IMessageBubblePosition,
+        hasAttachmentsInMessage: Boolean,
+    ): Boolean {
+        if (hasAttachmentsInMessage) return false
+        return position == IMessageBubblePosition.SINGLE || position == IMessageBubblePosition.LAST
+    }
+
+    fun computeCornerRadii(
+        position: IMessageBubblePosition,
+        isOutgoing: Boolean,
+        outerRadiusDp: Float = OUTER_CORNER_RADIUS_DP,
+        groupedRadiusDp: Float = GROUPED_CORNER_RADIUS_DP,
+    ): BubbleCornerRadii = when (position) {
+        IMessageBubblePosition.SINGLE -> BubbleCornerRadii(
+            topStartDp = outerRadiusDp,
+            topEndDp = outerRadiusDp,
+            bottomStartDp = outerRadiusDp,
+            bottomEndDp = outerRadiusDp,
+        )
+
+        IMessageBubblePosition.FIRST -> if (isOutgoing) {
+            BubbleCornerRadii(outerRadiusDp, outerRadiusDp, outerRadiusDp, groupedRadiusDp)
+        } else {
+            BubbleCornerRadii(outerRadiusDp, outerRadiusDp, groupedRadiusDp, outerRadiusDp)
+        }
+
+        IMessageBubblePosition.MIDDLE -> if (isOutgoing) {
+            BubbleCornerRadii(outerRadiusDp, groupedRadiusDp, outerRadiusDp, groupedRadiusDp)
+        } else {
+            BubbleCornerRadii(groupedRadiusDp, outerRadiusDp, groupedRadiusDp, outerRadiusDp)
+        }
+
+        IMessageBubblePosition.LAST -> if (isOutgoing) {
+            BubbleCornerRadii(outerRadiusDp, groupedRadiusDp, outerRadiusDp, outerRadiusDp)
+        } else {
+            BubbleCornerRadii(groupedRadiusDp, outerRadiusDp, outerRadiusDp, outerRadiusDp)
+        }
+    }
+
+    fun formatTimeSeparatorLabel(
+        timestampEpochMs: Long,
+        fallbackTimeLabel: String,
+        nowEpochMs: Long = System.currentTimeMillis(),
+        locale: Locale = Locale.getDefault(),
+    ): String {
+        if (timestampEpochMs <= 0L) {
+            return fallbackTimeLabel.ifBlank { "Today" }
+        }
+        val date = Date(timestampEpochMs)
+        val timeText = SimpleDateFormat("HH:mm", locale).format(date)
+
+        val msgCal = Calendar.getInstance().apply { timeInMillis = timestampEpochMs }
+        val nowCal = Calendar.getInstance().apply { timeInMillis = nowEpochMs }
+
+        val sameYear = msgCal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR)
+        val msgDay = msgCal.get(Calendar.DAY_OF_YEAR)
+        val nowDay = nowCal.get(Calendar.DAY_OF_YEAR)
+
+        if (sameYear && msgDay == nowDay) {
+            return "Today $timeText"
+        }
+
+        val yesterdayCal = Calendar.getInstance().apply {
+            timeInMillis = nowEpochMs
+            add(Calendar.DAY_OF_YEAR, -1)
+        }
+        if (msgCal.get(Calendar.YEAR) == yesterdayCal.get(Calendar.YEAR) &&
+            msgCal.get(Calendar.DAY_OF_YEAR) == yesterdayCal.get(Calendar.DAY_OF_YEAR)
+        ) {
+            return "Yesterday $timeText"
+        }
+
+        val ageDays = ((nowEpochMs - timestampEpochMs) / 86_400_000L)
+        if (ageDays in 0L..6L) {
+            val weekday = SimpleDateFormat("EEE", locale).format(date)
+            return "$weekday $timeText"
+        }
+
+        val monthDay = SimpleDateFormat("MMM d", locale).format(date)
+        return "$monthDay, $timeText"
+    }
+
+    fun clampPagerIndex(index: Int, pageCount: Int): Int {
+        if (pageCount <= 0) return 0
+        return index.coerceIn(0, pageCount - 1)
+    }
+
+    fun clampStackIndex(index: Int, count: Int): Int = clampPagerIndex(index, count)
+
+    fun cycleStackIndex(currentIndex: Int, delta: Int, count: Int): Int {
+        if (count <= 0) return 0
+        val clamped = clampStackIndex(currentIndex, count)
+        val mod = ((clamped + delta) % count + count) % count
+        return mod
+    }
+
+    /**
+     * Returns attachment indices ordered **back-to-front** so the active front card draws last.
+     * Safely clamps [activeIndex] when [count] shrinks.
+     */
+    fun orderedStackLayers(
+        count: Int,
+        activeIndex: Int,
+        maxLayers: Int = MAX_STACK_LAYERS,
+    ): List<Pair<Int, Int>> {
+        if (count <= 0 || maxLayers <= 0) return emptyList()
+        val safeActive = clampStackIndex(activeIndex, count)
+        val visibleCount = min(count, maxLayers)
+        // Return pairs of (layerDepth, attachmentIndex) where layerDepth=0 is the frontmost card.
+        return (visibleCount - 1 downTo 0).map { layerDepth ->
+            val attachmentIdx = (safeActive + layerDepth) % count
+            layerDepth to attachmentIdx
+        }
+    }
+
+    fun stackFanAngleDegrees(layerIndex: Int, reducedMotion: Boolean): Float {
+        if (reducedMotion || layerIndex <= 0) return 0f
+        return STACK_FAN_ANGLES_DEGREES.getOrElse(layerIndex) {
+            if (layerIndex % 2 == 1) -3.5f else 3.5f
+        }
+    }
+
+    fun stackLayerOffsetDp(layerIndex: Int, reducedMotion: Boolean): Pair<Float, Float> {
+        if (layerIndex <= 0) return 0f to 0f
+        if (reducedMotion) {
+            return (layerIndex * 4f) to (layerIndex * 3f)
+        }
+        return STACK_LAYER_OFFSETS_DP.getOrElse(layerIndex) {
+            (layerIndex * 4f) to (layerIndex * 3f)
+        }
+    }
+
+    fun stackLayerScale(layerIndex: Int): Float {
+        if (layerIndex <= 0) return 1.0f
+        return STACK_LAYER_SCALES.getOrElse(layerIndex) {
+            max(0.84f, 1.0f - layerIndex * 0.04f)
+        }
+    }
+
+    fun normalizeMimeType(rawMime: String?): String? {
+        if (rawMime.isNullOrBlank()) return null
+        return rawMime.substringBefore(';').trim().lowercase(Locale.US).ifEmpty { null }
+    }
+
+    fun isAllowedPasteMimeType(rawMime: String?): Boolean {
+        val normalized = normalizeMimeType(rawMime) ?: return false
+        return normalized in ALLOWED_PASTE_MIME_TYPES
+    }
+
+    /**
+     * Validates pasted clipboard URI scheme and MIME type per Issue #511 security rules:
+     * - Only `content://` URIs are accepted (rejects `file://`, `http://`, `javascript:`, etc.).
+     * - Only raster MIME types (`image/png`, `image/jpeg`, `image/webp`, `image/gif`) are allowed;
+     *   SVG, HTML, unknown/null MIME types are rejected.
+     */
+    fun classifyPasteContent(scheme: String?, rawMime: String?): PasteClassification {
+        val normalizedScheme = scheme?.trim()?.lowercase(Locale.US)
+        if (normalizedScheme != "content") {
+            return PasteClassification.REJECT_SCHEME
+        }
+        if (!isAllowedPasteMimeType(rawMime)) {
+            return PasteClassification.REJECT_UNSUPPORTED_MIME
+        }
+        return PasteClassification.ALLOW_IMAGE
+    }
+}
+
+/**
+ * Custom Compose [Shape] replicating Apple's `IMessageBubbleShape`
+ * (`docs/ui-reference/imessage-chat/README.md` §2):
+ * - Dynamic grouped corner radii (`18.dp` outer / `5.dp` grouped sender edge)
+ * - Smooth curved Bézier tail (`7.dp × 11.dp`) protruding past the sender edge of the bubble body
+ * - Full RTL mirroring when `layoutDirection == LayoutDirection.Rtl`
+ */
+class IMessageBubbleShape(
+    val position: IMessageBubblePosition,
+    val isOutgoing: Boolean,
+    val showsTail: Boolean,
+    val outerRadius: Dp = NeoMumbleTokens.IMessageOuterCornerRadius,
+    val groupedRadius: Dp = NeoMumbleTokens.IMessageGroupedCornerRadius,
+    val tailWidth: Dp = NeoMumbleTokens.IMessageTailWidth,
+    val tailHeight: Dp = NeoMumbleTokens.IMessageTailHeight,
+) : Shape {
+    override fun createOutline(
+        size: Size,
+        layoutDirection: LayoutDirection,
+        density: Density,
+    ): Outline {
+        val width = size.width.coerceAtLeast(1f)
+        val height = size.height.coerceAtLeast(1f)
+        val tailW = with(density) { tailWidth.toPx() }.coerceAtMost(width * 0.25f)
+        val tailH = with(density) { tailHeight.toPx() }.coerceAtMost(height * 0.7f)
+        val outerPx = with(density) { outerRadius.toPx() }
+        val groupedPx = with(density) { groupedRadius.toPx() }
+
+        // Reserve tail slot on the sender edge so body edges stay razor-straight across groups.
+        val bodyWidth = (width - tailW).coerceAtLeast(1f)
+        val maxRadius = min(bodyWidth, height) / 2f
+
+        val logical = IMessageChatPresentation.computeCornerRadii(
+            position = position,
+            isOutgoing = isOutgoing,
+            outerRadiusDp = outerPx,
+            groupedRadiusDp = groupedPx,
+        )
+
+        // Build physical right-edge (outgoing LTR) bubble first, then mirror if on the left edge.
+        val tl = (if (isOutgoing) logical.topStartDp else logical.topEndDp).coerceIn(0f, maxRadius)
+        val tr = (if (isOutgoing) logical.topEndDp else logical.topStartDp).coerceIn(0f, maxRadius)
+        val bl = (if (isOutgoing) logical.bottomStartDp else logical.bottomEndDp).coerceIn(0f, maxRadius)
+        val br = (if (isOutgoing) logical.bottomEndDp else logical.bottomStartDp).coerceIn(0f, maxRadius)
+
+        val minX = 0f
+        val maxX = bodyWidth
+        val minY = 0f
+        val maxY = height
+
+        val path = Path().apply {
+            // Start at top edge after top-left corner.
+            moveTo(minX + tl, minY)
+            // Top edge to top-right corner.
+            lineTo(maxX - tr, minY)
+            if (tr > 0f) {
+                arcTo(
+                    rect = Rect(maxX - 2f * tr, minY, maxX, minY + 2f * tr),
+                    startAngleDegrees = -90f,
+                    sweepAngleDegrees = 90f,
+                    forceMoveTo = false,
+                )
+            }
+
+            if (showsTail) {
+                val tailStartY = (maxY - tailH).coerceAtLeast(minY + tr)
+                val bottomJoinX = max(minX + bl, maxX - max(br, tailW + with(density) { 7.dp.toPx() }))
+                lineTo(maxX, tailStartY)
+                // Outer sweep curve to tip.
+                cubicTo(
+                    maxX, maxY - tailH * 0.42f,
+                    maxX + tailW * 0.48f, maxY - tailH * 0.14f,
+                    maxX + tailW, maxY - with(density) { 0.5.dp.toPx() },
+                )
+                // Concave inner return.
+                cubicTo(
+                    maxX + tailW * 0.48f, maxY + with(density) { 0.35.dp.toPx() },
+                    maxX + tailW * 0.04f, maxY - with(density) { 0.85.dp.toPx() },
+                    maxX - with(density) { 1.6.dp.toPx() }, maxY - with(density) { 2.6.dp.toPx() },
+                )
+                // Smooth roll onto bottom baseline.
+                cubicTo(
+                    maxX - with(density) { 4.2.dp.toPx() }, maxY - with(density) { 0.15.dp.toPx() },
+                    bottomJoinX + (maxX - bottomJoinX) * 0.45f, maxY,
+                    bottomJoinX, maxY,
+                )
+            } else {
+                lineTo(maxX, maxY - br)
+                if (br > 0f) {
+                    arcTo(
+                        rect = Rect(maxX - 2f * br, maxY - 2f * br, maxX, maxY),
+                        startAngleDegrees = 0f,
+                        sweepAngleDegrees = 90f,
+                        forceMoveTo = false,
+                    )
+                }
+            }
+
+            // Bottom edge to bottom-left corner.
+            lineTo(minX + bl, maxY)
+            if (bl > 0f) {
+                arcTo(
+                    rect = Rect(minX, maxY - 2f * bl, minX + 2f * bl, maxY),
+                    startAngleDegrees = 90f,
+                    sweepAngleDegrees = 90f,
+                    forceMoveTo = false,
+                )
+            }
+
+            // Left edge to top-left corner.
+            lineTo(minX, minY + tl)
+            if (tl > 0f) {
+                arcTo(
+                    rect = Rect(minX, minY, minX + 2f * tl, minY + 2f * tl),
+                    startAngleDegrees = 180f,
+                    sweepAngleDegrees = 90f,
+                    forceMoveTo = false,
+                )
+            }
+            close()
+        }
+
+        // Physical side of tail: right for outgoing in LTR (and incoming in RTL); left otherwise.
+        val tailOnRight = if (layoutDirection == LayoutDirection.Rtl) !isOutgoing else isOutgoing
+        if (!tailOnRight) {
+            val mirror = Matrix().apply {
+                translate(x = width, y = 0f)
+                scale(x = -1f, y = 1f)
+            }
+            path.transform(mirror)
+        }
+
+        return Outline.Generic(path)
+    }
+}

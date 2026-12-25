@@ -63,6 +63,10 @@ data class NeoMumblePalette(
     val chatBubbleFailedBorder: Color,
     val chatGlassPillBackground: Color,
     val chatGlassPillBorder: Color,
+    val imessagePhotoBadgeBg: Color = Color.Black.copy(alpha = 0.48f),
+    val imessagePhotoBadgeBorder: Color = Color.White.copy(alpha = 0.24f),
+    val imessagePhotoStackShadow: Color = Color.Black.copy(alpha = 0.14f),
+    val imessageSingleImageBorder: Color = Color.Black.copy(alpha = 0.08f),
     val systemGray2: Color,
     val systemGray3: Color,
     val systemGray4: Color,
@@ -130,6 +134,29 @@ object NeoMumbleTokens {
     val ChatComposerFieldCornerRadius: Dp = 20.dp
     val ChatOppositeBubbleMinSpacer: Dp = 48.dp
 
+    // iMessage grouped bubbles, motion & Photo Stack metrics (`docs/ui-reference/imessage-chat/README.md`)
+    val IMessageOuterCornerRadius: Dp = 18.dp
+    val IMessageGroupedCornerRadius: Dp = 5.dp
+    val IMessageTailWidth: Dp = 7.dp
+    val IMessageTailHeight: Dp = 11.dp
+    const val IMessageTimestampGapMs: Long = 900_000L
+    val IMessageSwipeTimestampMax: Dp = 56.dp
+    val IMessageTypingDotDiameter: Dp = 6.5.dp
+    val IMessageTypingDotSpacing: Dp = 4.dp
+    val IMessageTypingDotWaveOffset: Dp = (-3.5).dp
+    val IMessageScrollToBottomSize: Dp = 36.dp
+    const val IMessageStackMaxLayers: Int = 4
+    val IMessageStackCornerRadius: Dp = 18.dp
+    val IMessageStackCardMaxWidth: Dp = 248.dp
+    val IMessageStackCardMaxHeight: Dp = 212.dp
+    val IMessageStackSwipeThreshold: Dp = 48.dp
+    val IMessageGridSpacing: Dp = 6.dp
+    val IMessageGridCornerRadius: Dp = 12.dp
+    val IMessageGridTileWidth: Dp = 136.dp
+    val IMessageGridTileHeight: Dp = 120.dp
+    val IMessageSingleImageStrokeWidth: Dp = 0.75.dp
+    const val IMessageMaxPasteBytes: Int = 20 * 1024 * 1024
+
     // LiveStage & WHIP tokens (`docs/ui-reference/live-stage-whip/README.md` §3)
     val LiveStageCornerRadius: Dp = 14.dp
     val LiveCardCornerRadius: Dp = 12.dp
@@ -193,14 +220,18 @@ object NeoMumbleTokens {
         chatBubbleOutgoingBorder = Color.White.copy(alpha = 0.22f),
         chatBubbleIncomingGlass = Color(0xFF2C2C2E).copy(alpha = 0.88f),
         chatBubbleIncomingBorder = Color.White.copy(alpha = 0.12f),
-        chatBubbleFriendTint = Color(0xFFFF375F).copy(alpha = 0.18f),
+        chatBubbleFriendTint = Color(0xFFFF375F).copy(alpha = 0.20f),
         chatBubbleFriendBorder = Color(0xFFFF375F).copy(alpha = 0.36f),
-        chatBubblePmTint = Color(0xFFBF5AF2).copy(alpha = 0.18f),
+        chatBubblePmTint = Color(0xFFBF5AF2).copy(alpha = 0.22f),
         chatBubblePmBorder = Color(0xFFBF5AF2).copy(alpha = 0.42f),
-        chatBubbleFailedTint = Color(0xFFFF453A).copy(alpha = 0.18f),
+        chatBubbleFailedTint = Color(0xFFFF453A).copy(alpha = 0.20f),
         chatBubbleFailedBorder = Color(0xFFFF453A).copy(alpha = 0.48f),
         chatGlassPillBackground = Color(0xFF2C2C2E).copy(alpha = 0.82f),
         chatGlassPillBorder = Color.White.copy(alpha = 0.12f),
+        imessagePhotoBadgeBg = Color.Black.copy(alpha = 0.52f),
+        imessagePhotoBadgeBorder = Color.White.copy(alpha = 0.24f),
+        imessagePhotoStackShadow = Color.Black.copy(alpha = 0.35f),
+        imessageSingleImageBorder = Color.White.copy(alpha = 0.14f),
         systemGray2 = Color(0xFF8E8E93).copy(alpha = 0.65f),
         systemGray3 = Color(0xFF8E8E93).copy(alpha = 0.50f),
         systemGray4 = Color(0xFF8E8E93).copy(alpha = 0.35f),
@@ -251,15 +282,19 @@ object NeoMumbleTokens {
         chatBubbleOutgoingEnd = Color(0xFF0570F5),
         chatBubbleOutgoingBorder = Color.White.copy(alpha = 0.30f),
         chatBubbleIncomingGlass = Color(0xFFE9E9EC).copy(alpha = 0.88f),
-        chatBubbleIncomingBorder = Color.Black.copy(alpha = 0.08f),
-        chatBubbleFriendTint = Color(0xFFFF2D55).copy(alpha = 0.12f),
+        chatBubbleIncomingBorder = Color.Black.copy(alpha = 0.07f),
+        chatBubbleFriendTint = Color(0xFFFF2D55).copy(alpha = 0.13f),
         chatBubbleFriendBorder = Color(0xFFFF2D55).copy(alpha = 0.36f),
-        chatBubblePmTint = Color(0xFFAF52DE).copy(alpha = 0.12f),
+        chatBubblePmTint = Color(0xFFAF52DE).copy(alpha = 0.14f),
         chatBubblePmBorder = Color(0xFFAF52DE).copy(alpha = 0.42f),
         chatBubbleFailedTint = Color(0xFFFF3B30).copy(alpha = 0.12f),
         chatBubbleFailedBorder = Color(0xFFFF3B30).copy(alpha = 0.48f),
         chatGlassPillBackground = Color.White.copy(alpha = 0.86f),
         chatGlassPillBorder = Color.Black.copy(alpha = 0.08f),
+        imessagePhotoBadgeBg = Color.Black.copy(alpha = 0.42f),
+        imessagePhotoBadgeBorder = Color.White.copy(alpha = 0.24f),
+        imessagePhotoStackShadow = Color.Black.copy(alpha = 0.14f),
+        imessageSingleImageBorder = Color.Black.copy(alpha = 0.08f),
         systemGray2 = Color(0xFF8E8E93).copy(alpha = 0.65f),
         systemGray3 = Color(0xFF8E8E93).copy(alpha = 0.50f),
         systemGray4 = Color(0xFF8E8E93).copy(alpha = 0.35f),

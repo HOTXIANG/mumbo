@@ -1,16 +1,36 @@
 package com.mumbo.feature.channels.ui
 
 import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.content.MediaType
+import androidx.compose.foundation.content.ReceiveContentListener
+import androidx.compose.foundation.content.TransferableContent
+import androidx.compose.foundation.content.consume
+import androidx.compose.foundation.content.contentReceiver
+import androidx.compose.foundation.content.hasMediaType
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,9 +58,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.clearText
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BrokenImage
@@ -67,6 +91,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -80,12 +105,14 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -95,6 +122,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -108,8 +136,11 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -140,6 +171,7 @@ import com.mumbo.feature.channels.ChannelChatMessage
 import com.mumbo.feature.channels.ChannelTab
 import com.mumbo.feature.channels.FeedbackMessage
 import com.mumbo.feature.channels.FeedbackType
+import com.mumbo.feature.channels.MessageDeliveryState
 import com.mumbo.feature.channels.PendingAttachment
 import com.mumbo.feature.channels.PendingAttachmentStatus
 import com.mumbo.feature.channels.TransmitMode
@@ -147,11 +179,14 @@ import com.mumbo.feature.channels.UserAudioOverride
 import com.mumbo.feature.channels.VadDetectionMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * 3-zone VAD audio level meter replicated from `docs/ui-reference/neomumble/design-tokens.md` §3.3
@@ -530,6 +565,7 @@ private fun BorderStrokeSafe(
 private data class GallerySelection(
     val attachmentIds: List<String>,
     val initialIndex: Int,
+    val originBounds: Rect? = null,
 )
 
 private enum class ChatBubbleTone {
@@ -562,7 +598,7 @@ private fun formatChatBodyWithLinks(
     }
 }
 
-private data class AspectFittedSize(
+internal data class AspectFittedSize(
     val width: Dp,
     val height: Dp,
 )
@@ -571,7 +607,7 @@ private data class AspectFittedSize(
  * Mirrors Apple's `MumboImageAspectSizer`: preserves exact natural aspect ratio inside
  * `[maxWidth, maxHeight]` without upscaling past 1×, guarding against `0`/negative/`NaN`/`Inf`.
  */
-private fun computeAspectFittedSize(
+internal fun computeAspectFittedSize(
     sourceWidth: Float,
     sourceHeight: Float,
     maxWidth: Dp,
@@ -596,12 +632,20 @@ private fun computeAspectFittedSize(
 }
 
 /**
- * Room chat pane replicated from `docs/ui-reference/chat-liquid-glass-quicklook/README.md`
- * and `screenshots/macos-messages-chat-{light,dark}.png`.
- * Supports continuous rounded Liquid Glass bubbles, centered system-event pills, aspect-ratio-preserving
- * pending tiles (`84×58dp` max) & inline image cards (`280×240dp` max), floating capsule composer
- * without a hard divider, and full-screen gallery preview.
+ * Room chat pane faithfully replicating Apple's iMessage benchmark
+ * (`docs/ui-reference/imessage-chat/README.md` & `screenshots/macos-imessage-chat-{light,dark}.png`):
+ * - Grouped bubbles (`IMessageBubbleShape`: `single`/`first`/`middle`/`last` dynamic radii + tail)
+ * - Centered time-separator headers above sender pills
+ * - Left-swipe / tap per-message timestamp peek & lightweight delivery captions
+ * - Spring send/receive entrance motion (honoring `reducedMotion`)
+ * - 3-dot wave typing indicator capsule (`0.45` static opacity under `reducedMotion`)
+ * - Floating glass scroll-to-bottom pill with unread counter badge
+ * - Fanned multi-image `IMessagePhotoStack` + shared-transition fullscreen gallery launch
+ * - Direct rich-content paste (`Modifier.contentReceiver` on `BasicTextField(state = ...)`,
+ *   NO standalone "Paste image" button)
+ * - Blank-area tap-to-blur clearing composer focus and dismissing IME
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun RoomChatPane(
     channelName: String,
@@ -614,14 +658,70 @@ fun RoomChatPane(
     onRemovePendingAttachment: (String) -> Unit = {},
     onRetryPendingAttachment: (String) -> Unit = {},
     loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)? = null,
+    reducedMotion: Boolean = false,
+    typingUsers: List<String> = emptyList(),
+    onPasteImage: ((Uri) -> Unit)? = null,
+    onPasteError: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
-    var draft by remember { mutableStateOf("") }
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val coroutineScope = rememberCoroutineScope()
+
+    val textFieldState = rememberTextFieldState()
     var isComposerFocused by remember { mutableStateOf(false) }
     var gallerySelection by remember { mutableStateOf<GallerySelection?>(null) }
+    var isPhotoStackDragging by remember { mutableStateOf(false) }
+    var revealedTimestampMsgId by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
 
+    val swipeRevealMaxPx = with(density) { NeoMumbleTokens.IMessageSwipeTimestampMax.toPx() }
+    val swipeRevealOffset = remember { Animatable(0f) }
+
+    val currentOnPasteImage by rememberUpdatedState(onPasteImage)
+    val currentOnPasteError by rememberUpdatedState(onPasteError)
+
+    // Direct rich-content paste (Gboard / Android system clipboard images) with MIME & scheme guard.
+    val receiveContentListener = remember(context) {
+        object : ReceiveContentListener {
+            override fun onReceive(transferableContent: TransferableContent): TransferableContent? {
+                if (currentOnPasteImage == null && currentOnPasteError == null) {
+                    return transferableContent
+                }
+                if (!transferableContent.hasMediaType(MediaType.Image)) {
+                    return transferableContent
+                }
+                val resolver = context.contentResolver
+                return transferableContent.consume { item ->
+                    val uri = item.uri ?: return@consume false
+                    val mimeType = runCatching { resolver.getType(uri) }.getOrNull()
+                    when (IMessageChatPresentation.classifyPasteContent(uri.scheme, mimeType)) {
+                        PasteClassification.ALLOW_IMAGE -> {
+                            currentOnPasteImage?.invoke(uri)
+                            true
+                        }
+
+                        PasteClassification.REJECT_SCHEME -> {
+                            currentOnPasteError?.invoke("Only content:// image pastes are supported.")
+                            true
+                        }
+
+                        PasteClassification.REJECT_UNSUPPORTED_MIME -> {
+                            currentOnPasteError?.invoke(
+                                "Unsupported image format. Paste PNG, JPEG, WebP, or GIF.",
+                            )
+                            true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val draftText = textFieldState.text.toString()
     val hasInFlightAttachment = pendingAttachments.any {
         it.status == PendingAttachmentStatus.Compressing ||
             it.status == PendingAttachmentStatus.Uploading
@@ -629,20 +729,70 @@ fun RoomChatPane(
     val hasReadyAttachment = pendingAttachments.any {
         it.status == PendingAttachmentStatus.Ready && !it.attachmentId.isNullOrBlank()
     }
-    val canSend = !hasInFlightAttachment && (draft.isNotBlank() || hasReadyAttachment)
+    val canSend = !hasInFlightAttachment && (draftText.isNotBlank() || hasReadyAttachment)
     val canPickMore = pendingAttachments.size < AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE
 
+    // Track pre-existing history IDs per channel so only newly arriving messages animate in.
+    val initialMessageIds = remember(channelName) { messages.mapTo(HashSet()) { it.id } }
+
+    // Scroll-to-bottom tracking & unseen counter for floating glass jump button.
+    val isAtBottom by remember(messages.size, typingUsers.size) {
+        derivedStateOf {
+            val layoutInfo = listState.layoutInfo
+            val totalItems = layoutInfo.totalItemsCount
+            if (totalItems == 0) return@derivedStateOf true
+            val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf true
+            lastVisible.index >= totalItems - 1
+        }
+    }
+    var lastSeenMessageCount by remember { mutableIntStateOf(messages.size) }
+    var unseenBelowCount by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(isAtBottom, messages.size) {
+        if (isAtBottom) {
+            unseenBelowCount = 0
+            lastSeenMessageCount = messages.size
+        } else if (messages.size > lastSeenMessageCount) {
+            unseenBelowCount += (messages.size - lastSeenMessageCount)
+            lastSeenMessageCount = messages.size
+        }
+    }
+
     LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+        if (messages.isEmpty()) return@LaunchedEffect
+        val latest = messages.last()
+        if (isAtBottom || latest.isLocal) {
+            if (reducedMotion) {
+                listState.scrollToItem(messages.lastIndex)
+            } else {
+                listState.animateScrollToItem(messages.lastIndex)
+            }
         }
     }
 
     val send = {
-        if (canSend) {
-            onSendMessage(draft.trim())
-            draft = ""
+        val trimmed = textFieldState.text.toString().trim()
+        if (!hasInFlightAttachment && (trimmed.isNotEmpty() || hasReadyAttachment)) {
+            onSendMessage(trimmed)
+            textFieldState.clearText()
         }
+    }
+
+    val groupingEntries = remember(messages) {
+        messages.map {
+            ChatGroupingEntry(
+                id = it.id,
+                senderId = it.senderId,
+                isSystem = it.isSystem,
+                timestampEpochMs = it.timestampEpochMs,
+                hasAttachments = it.attachmentIds.isNotEmpty(),
+            )
+        }
+    }
+    val latestSentOutgoingId = remember(messages) {
+        messages.lastOrNull {
+            it.isLocal && !it.isSystem && it.deliveryState == MessageDeliveryState.SENT
+        }?.id
     }
 
     val listBottomPadding = when {
@@ -652,53 +802,226 @@ fun RoomChatPane(
         else -> 76.dp
     }
 
+    val scrollJumpBottomPadding = when {
+        bottomInsetForTabs && pendingAttachments.isNotEmpty() -> 208.dp
+        bottomInsetForTabs -> 136.dp
+        pendingAttachments.isNotEmpty() -> 136.dp
+        else -> 68.dp
+    }
+
+    val currentPhotoStackDragging by rememberUpdatedState(isPhotoStackDragging)
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(palette.background)
             .imePadding(),
     ) {
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(
-                start = 16.dp,
-                end = 16.dp,
-                top = 12.dp,
-                bottom = listBottomPadding,
-            ),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            itemsIndexed(
-                items = messages,
-                key = { _, msg -> msg.id },
-            ) { index, msg ->
-                if (msg.isSystem) {
-                    SystemChatPill(message = msg)
-                } else {
-                    val prev = messages.getOrNull(index - 1)
-                    val next = messages.getOrNull(index + 1)
-                    val showSenderHeader = prev == null || prev.isSystem || prev.senderId != msg.senderId
-                    val showTimestamp = next == null || next.isSystem || next.senderId != msg.senderId ||
-                        next.timestampLabel != msg.timestampLabel
-                    ChatBubbleGroupItem(
-                        message = msg,
-                        showSenderHeader = showSenderHeader,
-                        showTimestamp = showTimestamp,
-                        attachmentMetadataById = attachmentMetadataById,
-                        loadAttachmentBytes = loadAttachmentBytes,
-                        onOpenGallery = { ids, initialIndex ->
-                            if (loadAttachmentBytes != null && ids.isNotEmpty()) {
-                                gallerySelection = GallerySelection(ids, initialIndex)
-                            }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                // Tap-to-blur on blank timeline whitespace without stealing clicks on links/buttons/cards.
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onTap = {
+                            revealedTimestampMsgId = null
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
                         },
-                        modifier = Modifier.padding(top = if (showSenderHeader && index > 0) 8.dp else 0.dp),
                     )
+                }
+                // Horizontal left-swipe gesture reveals per-message timestamps simultaneously (`<= 56dp`).
+                .pointerInput(reducedMotion, swipeRevealMaxPx) {
+                    val touchSlop = viewConfiguration.touchSlop
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        if (currentPhotoStackDragging) return@awaitEachGesture
+                        var swipeActive = false
+                        var totalDx = 0f
+                        var totalDy = 0f
+
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            if (currentPhotoStackDragging) {
+                                swipeActive = false
+                                break
+                            }
+                            val change = event.changes.firstOrNull() ?: break
+                            if (!change.pressed) break
+                            val delta = change.position - change.previousPosition
+                            totalDx += delta.x
+                            totalDy += delta.y
+
+                            if (!swipeActive) {
+                                if (totalDx < -touchSlop && abs(totalDx) > abs(totalDy) * 1.4f) {
+                                    swipeActive = true
+                                } else if (abs(totalDy) > touchSlop && abs(totalDy) > abs(totalDx)) {
+                                    // Vertical scroll owns this gesture.
+                                    break
+                                }
+                            }
+
+                            if (swipeActive) {
+                                val nextShift = totalDx.coerceIn(-swipeRevealMaxPx, 0f)
+                                coroutineScope.launch {
+                                    swipeRevealOffset.snapTo(nextShift)
+                                }
+                                change.consume()
+                            }
+                        }
+
+                        if (swipeRevealOffset.value != 0f) {
+                            coroutineScope.launch {
+                                if (reducedMotion) {
+                                    swipeRevealOffset.snapTo(0f)
+                                } else {
+                                    swipeRevealOffset.animateTo(
+                                        targetValue = 0f,
+                                        animationSpec = spring(
+                                            dampingRatio = 0.82f,
+                                            stiffness = Spring.StiffnessMedium,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
+        ) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 12.dp,
+                    bottom = listBottomPadding,
+                ),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                itemsIndexed(
+                    items = messages,
+                    key = { _, msg -> msg.id },
+                ) { index, msg ->
+                    if (msg.isSystem) {
+                        SystemChatPill(message = msg)
+                    } else {
+                        val prevEntry = groupingEntries.getOrNull(index - 1)
+                        val currEntry = groupingEntries[index]
+                        val position = IMessageChatPresentation.computeBubblePosition(index, groupingEntries)
+                        val showTimeSeparator = IMessageChatPresentation.shouldShowTimeSeparator(prevEntry, currEntry)
+                        val showSenderHeader = !msg.isLocal &&
+                            (position == IMessageBubblePosition.SINGLE || position == IMessageBubblePosition.FIRST)
+                        val showDeliverySubtitle = msg.isLocal && (
+                            msg.deliveryState == MessageDeliveryState.SENDING ||
+                                msg.deliveryState == MessageDeliveryState.FAILED ||
+                                msg.id == latestSentOutgoingId
+                            )
+                        val isNewArrival = msg.id !in initialMessageIds
+                        val isTimestampRevealed = revealedTimestampMsgId == msg.id
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(
+                                    top = when {
+                                        showTimeSeparator && index > 0 -> 10.dp
+                                        position == IMessageBubblePosition.SINGLE ||
+                                            position == IMessageBubblePosition.FIRST -> 6.dp
+                                        else -> 0.dp
+                                    },
+                                ),
+                        ) {
+                            if (showTimeSeparator) {
+                                TimeSeparatorHeader(
+                                    label = IMessageChatPresentation.formatTimeSeparatorLabel(
+                                        timestampEpochMs = msg.timestampEpochMs,
+                                        fallbackTimeLabel = msg.timestampLabel,
+                                    ),
+                                )
+                            }
+
+                            ChatBubbleGroupItem(
+                                message = msg,
+                                position = position,
+                                showSenderHeader = showSenderHeader,
+                                showDeliverySubtitle = showDeliverySubtitle,
+                                swipeOffsetPx = swipeRevealOffset.value,
+                                isTimestampRevealed = isTimestampRevealed,
+                                animateEntrance = isNewArrival,
+                                reducedMotion = reducedMotion,
+                                attachmentMetadataById = attachmentMetadataById,
+                                loadAttachmentBytes = loadAttachmentBytes,
+                                onToggleTimestampReveal = {
+                                    revealedTimestampMsgId =
+                                        if (revealedTimestampMsgId == msg.id) null else msg.id
+                                },
+                                onPhotoStackDragActiveChange = { dragging ->
+                                    isPhotoStackDragging = dragging
+                                },
+                                onOpenGallery = { ids, initialIndex, originBounds ->
+                                    if (loadAttachmentBytes != null && ids.isNotEmpty()) {
+                                        gallerySelection = GallerySelection(ids, initialIndex, originBounds)
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+
+                if (typingUsers.isNotEmpty()) {
+                    item(key = "imessage-typing-indicator") {
+                        IMessageTypingIndicatorBubble(
+                            typingUsers = typingUsers,
+                            reducedMotion = reducedMotion,
+                            modifier = Modifier.padding(top = 6.dp, bottom = 4.dp),
+                        )
+                    }
                 }
             }
         }
 
-        // Floating rounded Liquid Glass composer bar with soft vertical fade (no hard divider)
+        // Floating glass scroll-to-bottom pill (`36.dp`, unread badge when new messages arrive below).
+        AnimatedVisibility(
+            visible = !isAtBottom && messages.isNotEmpty(),
+            enter = if (reducedMotion) {
+                fadeIn(tween(150))
+            } else {
+                fadeIn(tween(150)) + scaleIn(
+                    initialScale = 0.85f,
+                    animationSpec = spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMedium),
+                )
+            },
+            exit = if (reducedMotion) {
+                fadeOut(tween(120))
+            } else {
+                fadeOut(tween(120)) + scaleOut(targetScale = 0.85f, animationSpec = tween(120))
+            },
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 16.dp, bottom = scrollJumpBottomPadding),
+        ) {
+            FloatingScrollToBottomButton(
+                unreadCount = unseenBelowCount,
+                onClick = {
+                    val targetIndex = if (typingUsers.isNotEmpty()) {
+                        messages.size
+                    } else {
+                        (messages.size - 1).coerceAtLeast(0)
+                    }
+                    coroutineScope.launch {
+                        if (reducedMotion) {
+                            listState.scrollToItem(targetIndex)
+                        } else {
+                            listState.animateScrollToItem(targetIndex)
+                        }
+                    }
+                },
+            )
+        }
+
+        // Floating rounded Liquid Glass composer bar with soft vertical fade (no hard divider).
+        // Zero standalone "Paste image" button: rich images paste directly via `Modifier.contentReceiver`.
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -783,34 +1106,43 @@ fun RoomChatPane(
                         .heightIn(min = NeoMumbleTokens.ChatComposerControlSize)
                         .neoGlassShadow(palette, fieldShape, elevation = 3.dp),
                 ) {
-                    Box(
-                        contentAlignment = Alignment.CenterStart,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    ) {
-                        if (draft.isEmpty()) {
-                            Text(
-                                text = "Message #$channelName",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = palette.labelTertiary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        BasicTextField(
-                            value = draft,
-                            onValueChange = { draft = it },
-                            textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                color = palette.labelPrimary,
-                            ),
-                            cursorBrush = SolidColor(palette.accentBlue),
-                            maxLines = 5,
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                            keyboardActions = KeyboardActions(onSend = { send() }),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .onFocusChanged { isComposerFocused = it.isFocused },
-                        )
-                    }
+                    BasicTextField(
+                        state = textFieldState,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                            color = palette.labelPrimary,
+                        ),
+                        cursorBrush = SolidColor(palette.accentBlue),
+                        lineLimits = TextFieldLineLimits.MultiLine(
+                            minHeightInLines = 1,
+                            maxHeightInLines = 5,
+                        ),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        onKeyboardAction = { _ -> send() },
+                        decorator = { innerTextField ->
+                            Box(
+                                contentAlignment = Alignment.CenterStart,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                            ) {
+                                if (draftText.isEmpty()) {
+                                    Text(
+                                        text = "Message #$channelName",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = palette.labelTertiary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                // `innerTextField()` must always be invoked unconditionally.
+                                innerTextField()
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .contentReceiver(receiveContentListener)
+                            .onFocusChanged { isComposerFocused = it.isFocused },
+                    )
                 }
 
                 Box(
@@ -865,8 +1197,184 @@ fun RoomChatPane(
             initialIndex = activeGallery.initialIndex,
             metadataById = attachmentMetadataById,
             loadAttachmentBytes = loadAttachmentBytes,
+            originBounds = activeGallery.originBounds,
+            reducedMotion = reducedMotion,
             onDismiss = { gallerySelection = null },
         )
+    }
+}
+
+@Composable
+private fun TimeSeparatorHeader(label: String) {
+    val palette = rememberNeoMumblePalette()
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp, bottom = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            color = palette.labelSecondary,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFeatureSettings = "tnum",
+            ),
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
+private fun IMessageTypingIndicatorBubble(
+    typingUsers: List<String>,
+    reducedMotion: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val palette = rememberNeoMumblePalette()
+    val bubbleShape = remember {
+        IMessageBubbleShape(
+            position = IMessageBubblePosition.SINGLE,
+            isOutgoing = false,
+            showsTail = true,
+        )
+    }
+    val wavePhase = if (reducedMotion) {
+        0f
+    } else {
+        val transition = rememberInfiniteTransition(label = "imessageTypingWave")
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 960, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "typingPhase",
+        ).value
+    }
+
+    val description = when (typingUsers.size) {
+        0 -> "Typing"
+        1 -> "${typingUsers.first()} is typing"
+        else -> "${typingUsers.joinToString(", ")} are typing"
+    }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .semantics { contentDescription = description },
+        horizontalArrangement = Arrangement.Start,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .neoGlassShadow(palette, bubbleShape, elevation = 2.dp)
+                .clip(bubbleShape)
+                .background(palette.chatBubbleIncomingGlass)
+                .border(
+                    width = 1.dp,
+                    color = palette.chatBubbleIncomingBorder,
+                    shape = bubbleShape,
+                )
+                .padding(
+                    start = NeoMumbleTokens.IMessageTailWidth + 12.dp,
+                    end = 12.dp,
+                    top = 10.dp,
+                    bottom = 10.dp,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(NeoMumbleTokens.IMessageTypingDotSpacing),
+            ) {
+                repeat(3) { dotIndex ->
+                    val dotOffsetY: Dp
+                    val dotAlpha: Float
+                    if (reducedMotion) {
+                        dotOffsetY = 0.dp
+                        dotAlpha = 0.45f
+                    } else {
+                        val staggered = (wavePhase - dotIndex * (0.16f / 0.96f) + 1f) % 1f
+                        val pulse = (sin(staggered * 2.0 * PI) * 0.5 + 0.5).toFloat()
+                        dotOffsetY = NeoMumbleTokens.IMessageTypingDotWaveOffset * pulse
+                        dotAlpha = 0.36f + (0.90f - 0.36f) * pulse
+                    }
+                    Box(
+                        modifier = Modifier
+                            .offset(y = dotOffsetY)
+                            .size(NeoMumbleTokens.IMessageTypingDotDiameter)
+                            .clip(CircleShape)
+                            .background(palette.labelSecondary.copy(alpha = dotAlpha)),
+                    )
+                }
+                if (reducedMotion) {
+                    Text(
+                        text = "Typing…",
+                        fontSize = 11.sp,
+                        color = palette.labelSecondary,
+                        modifier = Modifier.padding(start = 4.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FloatingScrollToBottomButton(
+    unreadCount: Int,
+    onClick: () -> Unit,
+) {
+    val palette = rememberNeoMumblePalette()
+    Box(contentAlignment = Alignment.TopEnd) {
+        Surface(
+            shape = CircleShape,
+            color = palette.glassElevated,
+            border = palette.glassBorderStroke(palette.chatGlassPillBorder),
+            modifier = Modifier
+                .size(NeoMumbleTokens.IMessageScrollToBottomSize)
+                .neoGlassShadow(palette, CircleShape, elevation = 5.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onClick)
+                .semantics {
+                    contentDescription = if (unreadCount > 0) {
+                        "Scroll to bottom, $unreadCount unread messages"
+                    } else {
+                        "Scroll to bottom"
+                    }
+                },
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Default.ArrowDownward,
+                    contentDescription = null,
+                    tint = palette.labelPrimary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+
+        if (unreadCount > 0) {
+            Surface(
+                shape = CircleShape,
+                color = palette.accentBlue,
+                modifier = Modifier.offset(x = 4.dp, y = (-6).dp),
+            ) {
+                Text(
+                    text = if (unreadCount > 99) "99+" else unreadCount.toString(),
+                    color = Color.White,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFeatureSettings = "tnum",
+                    ),
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                )
+            }
+        }
     }
 }
 
@@ -997,143 +1505,6 @@ private fun PendingAttachmentThumbnail(
 }
 
 @Composable
-private fun InlineAttachmentCard(
-    attachmentId: String,
-    metadata: AttachmentResponse?,
-    loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)?,
-    onTap: () -> Unit,
-) {
-    val palette = rememberNeoMumblePalette()
-    val shape = RoundedCornerShape(NeoMumbleTokens.ChatImageCornerRadius)
-    var bitmap by remember(attachmentId) { mutableStateOf<ImageBitmap?>(null) }
-    var isLoading by remember(attachmentId) { mutableStateOf(false) }
-    var didFail by remember(attachmentId) { mutableStateOf(false) }
-    var reloadNonce by remember(attachmentId) { mutableIntStateOf(0) }
-
-    LaunchedEffect(attachmentId, reloadNonce, loadAttachmentBytes) {
-        if (loadAttachmentBytes == null) {
-            didFail = true
-            return@LaunchedEffect
-        }
-        isLoading = true
-        didFail = false
-        try {
-            val bytes = loadAttachmentBytes(attachmentId, AttachmentVariant.THUMB)
-            val decoded = withContext(Dispatchers.Default) {
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-            }
-            if (decoded != null) {
-                bitmap = decoded
-            } else {
-                didFail = true
-            }
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (_: Throwable) {
-            didFail = true
-        } finally {
-            isLoading = false
-        }
-    }
-
-    val loadedBitmap = bitmap
-    val sourceW = when {
-        metadata != null && metadata.width > 0 -> metadata.width.toFloat()
-        loadedBitmap != null -> loadedBitmap.width.toFloat()
-        else -> 0f
-    }
-    val sourceH = when {
-        metadata != null && metadata.height > 0 -> metadata.height.toFloat()
-        loadedBitmap != null -> loadedBitmap.height.toFloat()
-        else -> 0f
-    }
-    val fitted = computeAspectFittedSize(
-        sourceWidth = sourceW,
-        sourceHeight = sourceH,
-        maxWidth = NeoMumbleTokens.ChatImageMaxWidth,
-        maxHeight = NeoMumbleTokens.ChatImageMaxHeight,
-        fallbackWidth = 180.dp,
-        fallbackHeight = 135.dp,
-    )
-
-    val cardWidth = fitted.width.coerceIn(
-        NeoMumbleTokens.MinTouchTarget,
-        NeoMumbleTokens.ChatImageMaxWidth,
-    )
-    val cardHeight = fitted.height.coerceIn(
-        NeoMumbleTokens.MinTouchTarget,
-        NeoMumbleTokens.ChatImageMaxHeight,
-    )
-
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = Modifier
-            .size(width = cardWidth, height = cardHeight)
-            .neoGlassShadow(palette, shape, elevation = 3.dp)
-            .clip(shape)
-            .background(palette.clearGlassSurface)
-            .border(
-                width = 1.dp,
-                color = palette.labelPrimary.copy(alpha = 0.10f),
-                shape = shape,
-            )
-            .clickable {
-                if (didFail) {
-                    reloadNonce += 1
-                } else {
-                    onTap()
-                }
-            }
-            .semantics {
-                contentDescription = if (didFail) {
-                    "Failed to load image attachment, tap to retry"
-                } else {
-                    "Image attachment, tap to open full-screen gallery"
-                }
-            },
-    ) {
-        val loaded = bitmap
-        when {
-            loaded != null -> {
-                Image(
-                    bitmap = loaded,
-                    contentDescription = "Image attachment",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
-
-            didFail -> {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.BrokenImage,
-                        contentDescription = null,
-                        tint = palette.labelSecondary,
-                        modifier = Modifier.size(24.dp),
-                    )
-                    Text(
-                        text = "Failed to load",
-                        fontSize = 11.sp,
-                        color = palette.labelSecondary,
-                    )
-                }
-            }
-
-            isLoading -> {
-                CircularProgressIndicator(
-                    color = palette.labelSecondary,
-                    strokeWidth = 2.dp,
-                    modifier = Modifier.size(22.dp),
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun SystemChatPill(message: ChannelChatMessage) {
     val palette = rememberNeoMumblePalette()
     Box(
@@ -1174,17 +1545,62 @@ private fun SystemChatPill(message: ChannelChatMessage) {
 @Composable
 private fun ChatBubbleGroupItem(
     message: ChannelChatMessage,
+    position: IMessageBubblePosition,
     showSenderHeader: Boolean,
-    showTimestamp: Boolean,
+    showDeliverySubtitle: Boolean,
+    swipeOffsetPx: Float,
+    isTimestampRevealed: Boolean,
+    animateEntrance: Boolean,
+    reducedMotion: Boolean,
     attachmentMetadataById: Map<String, AttachmentResponse>,
     loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)?,
-    onOpenGallery: (attachmentIds: List<String>, initialIndex: Int) -> Unit,
+    onToggleTimestampReveal: () -> Unit,
+    onPhotoStackDragActiveChange: (Boolean) -> Unit,
+    onOpenGallery: (attachmentIds: List<String>, initialIndex: Int, originBounds: Rect?) -> Unit,
     modifier: Modifier = Modifier,
-    tone: ChatBubbleTone = if (message.isLocal) ChatBubbleTone.OUTGOING else ChatBubbleTone.INCOMING,
+    tone: ChatBubbleTone = when {
+        message.deliveryState == MessageDeliveryState.FAILED -> ChatBubbleTone.FAILED
+        message.isLocal -> ChatBubbleTone.OUTGOING
+        else -> ChatBubbleTone.INCOMING
+    },
 ) {
     val palette = rememberNeoMumblePalette()
+    val density = LocalDensity.current
     val alignment = if (message.isLocal) Alignment.End else Alignment.Start
-    val bubbleShape = RoundedCornerShape(NeoMumbleTokens.ChatBubbleCornerRadius)
+    val showsTail = IMessageChatPresentation.effectiveShowsTail(
+        position = position,
+        hasAttachmentsInMessage = message.attachmentIds.isNotEmpty(),
+    )
+    val bubbleShape = remember(position, message.isLocal, showsTail) {
+        IMessageBubbleShape(
+            position = position,
+            isOutgoing = message.isLocal,
+            showsTail = showsTail,
+        )
+    }
+
+    // Spring entrance animation for newly arriving messages (opacity fade only when `reducedMotion`).
+    val entranceProgress = remember(message.id) { Animatable(if (animateEntrance) 0f else 1f) }
+    LaunchedEffect(message.id, animateEntrance, reducedMotion) {
+        if (!animateEntrance) return@LaunchedEffect
+        if (reducedMotion) {
+            entranceProgress.animateTo(1f, animationSpec = tween(durationMillis = 150))
+        } else {
+            val damping = if (message.isLocal) 0.78f else 0.80f
+            entranceProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(dampingRatio = damping, stiffness = Spring.StiffnessMediumLow),
+            )
+        }
+    }
+    val p = entranceProgress.value.coerceIn(0f, 1f)
+    val enterTxPx = if (reducedMotion) 0f else with(density) { (if (message.isLocal) 14.dp else (-10).dp).toPx() } * (1f - p)
+    val enterTyPx = if (reducedMotion) 0f else with(density) { (if (message.isLocal) 18.dp else 8.dp).toPx() } * (1f - p)
+    val enterScale = if (reducedMotion) 1f else {
+        val start = if (message.isLocal) 0.92f else 0.94f
+        start + (1f - start) * p
+    }
+
     val isOutgoingRegular = tone == ChatBubbleTone.OUTGOING
     val textColor = if (isOutgoingRegular) Color.White else palette.labelPrimary
     val linkColor = if (isOutgoingRegular) Color.White else palette.accentBlue
@@ -1211,7 +1627,12 @@ private fun ChatBubbleGroupItem(
             )
             .border(
                 width = 0.75.dp,
-                color = palette.chatBubbleOutgoingBorder,
+                brush = Brush.verticalGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = 0.32f),
+                        Color.White.copy(alpha = 0.08f),
+                    ),
+                ),
                 shape = bubbleShape,
             )
 
@@ -1256,118 +1677,193 @@ private fun ChatBubbleGroupItem(
             )
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(
-                start = if (message.isLocal) NeoMumbleTokens.ChatOppositeBubbleMinSpacer else 0.dp,
-                end = if (message.isLocal) 0.dp else NeoMumbleTokens.ChatOppositeBubbleMinSpacer,
-            ),
-        horizontalAlignment = alignment,
-    ) {
-        if (showSenderHeader) {
-            Surface(
-                shape = CircleShape,
-                color = palette.chatGlassPillBackground,
-                border = palette.glassBorderStroke(palette.chatGlassPillBorder),
-                modifier = Modifier
-                    .padding(bottom = 4.dp, top = 2.dp)
-                    .neoGlassShadow(palette, CircleShape, elevation = 2.dp),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (message.isLocal) {
-                        Text(
-                            text = message.timestampLabel,
-                            fontSize = 10.sp,
-                            color = palette.labelTertiary,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontFeatureSettings = "tnum",
-                            ),
-                        )
-                        Text(
-                            text = message.senderName,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.labelPrimary,
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .size(18.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (message.isLocal) palette.accentBlue else palette.systemGray3,
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Person,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(12.dp),
-                        )
-                    }
-                    if (!message.isLocal) {
-                        Text(
-                            text = message.senderName,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.labelPrimary,
-                        )
-                        Text(
-                            text = message.timestampLabel,
-                            fontSize = 10.sp,
-                            color = palette.labelTertiary,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontFeatureSettings = "tnum",
-                            ),
-                        )
-                    }
-                }
-            }
-        }
-        if (message.body.isNotBlank()) {
-            Box(
-                modifier = bubbleModifier,
-            ) {
-                Text(
-                    text = formattedBody,
-                    color = textColor,
-                    style = MaterialTheme.typography.bodyLarge,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                )
-            }
-        }
-        if (message.attachmentIds.isNotEmpty()) {
-            Column(
-                horizontalAlignment = alignment,
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.padding(top = if (message.body.isNotBlank()) 6.dp else 0.dp),
-            ) {
-                message.attachmentIds.forEachIndexed { index, attachmentId ->
-                    InlineAttachmentCard(
-                        attachmentId = attachmentId,
-                        metadata = attachmentMetadataById[attachmentId],
-                        loadAttachmentBytes = loadAttachmentBytes,
-                        onTap = { onOpenGallery(message.attachmentIds, index) },
-                    )
-                }
-            }
-        }
-        if (showTimestamp && !showSenderHeader) {
+    val revealAlpha = ((abs(swipeOffsetPx) / with(density) { 40.dp.toPx() }).coerceIn(0f, 1f))
+        .let { if (isTimestampRevealed) 1f else it }
+
+    Box(modifier = modifier.fillMaxWidth()) {
+        // Revealed monospaced timestamp pinned to trailing edge on left-swipe.
+        if (revealAlpha > 0.02f) {
             Text(
                 text = message.timestampLabel,
-                fontSize = 11.sp,
-                color = palette.labelTertiary,
+                fontSize = 10.sp,
+                color = palette.labelTertiary.copy(alpha = revealAlpha),
                 style = MaterialTheme.typography.labelSmall.copy(
                     fontFeatureSettings = "tnum",
                 ),
-                modifier = Modifier.padding(top = 2.dp, start = 6.dp, end = 6.dp),
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 2.dp),
             )
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .graphicsLayer {
+                    translationX = swipeOffsetPx + enterTxPx
+                    translationY = enterTyPx
+                    scaleX = enterScale
+                    scaleY = enterScale
+                    alpha = p
+                }
+                .padding(
+                    start = if (message.isLocal) NeoMumbleTokens.ChatOppositeBubbleMinSpacer else 0.dp,
+                    end = if (message.isLocal) 0.dp else NeoMumbleTokens.ChatOppositeBubbleMinSpacer,
+                ),
+            horizontalAlignment = alignment,
+        ) {
+            if (showSenderHeader) {
+                Surface(
+                    shape = CircleShape,
+                    color = palette.chatGlassPillBackground,
+                    border = palette.glassBorderStroke(palette.chatGlassPillBorder),
+                    modifier = Modifier
+                        .padding(
+                            start = NeoMumbleTokens.IMessageTailWidth,
+                            bottom = 4.dp,
+                            top = 2.dp,
+                        )
+                        .neoGlassShadow(palette, CircleShape, elevation = 2.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(18.dp)
+                                .clip(CircleShape)
+                                .background(palette.systemGray3),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Person,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
+                        Text(
+                            text = message.senderName,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.labelPrimary,
+                        )
+                        Text(
+                            text = message.timestampLabel,
+                            fontSize = 10.sp,
+                            color = palette.labelTertiary,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFeatureSettings = "tnum",
+                            ),
+                        )
+                    }
+                }
+            }
+
+            if (message.body.isNotBlank()) {
+                Box(
+                    modifier = bubbleModifier.pointerInput(message.id) {
+                        detectTapGestures(
+                            onLongPress = { onToggleTimestampReveal() },
+                        )
+                    },
+                ) {
+                    Text(
+                        text = formattedBody,
+                        color = textColor,
+                        style = MaterialTheme.typography.bodyLarge,
+                        modifier = Modifier.padding(
+                            start = if (message.isLocal) 14.dp else 14.dp + NeoMumbleTokens.IMessageTailWidth,
+                            end = if (message.isLocal) 14.dp + NeoMumbleTokens.IMessageTailWidth else 14.dp,
+                            top = 9.dp,
+                            bottom = 9.dp,
+                        ),
+                    )
+                }
+            }
+
+            if (message.attachmentIds.isNotEmpty()) {
+                IMessagePhotoStack(
+                    attachmentIds = message.attachmentIds,
+                    metadataById = attachmentMetadataById,
+                    loadAttachmentBytes = loadAttachmentBytes,
+                    reducedMotion = reducedMotion,
+                    isOutgoing = message.isLocal,
+                    onOpenGallery = onOpenGallery,
+                    onDragActiveChange = onPhotoStackDragActiveChange,
+                    modifier = Modifier.padding(
+                        top = if (message.body.isNotBlank()) 6.dp else 0.dp,
+                        start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth,
+                        end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth else 0.dp,
+                    ),
+                )
+            }
+
+            if (showDeliverySubtitle) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(
+                        top = 2.dp,
+                        end = NeoMumbleTokens.IMessageTailWidth + 4.dp,
+                    ),
+                ) {
+                    when (message.deliveryState) {
+                        MessageDeliveryState.SENDING -> {
+                            CircularProgressIndicator(
+                                color = palette.labelTertiary,
+                                strokeWidth = 1.5.dp,
+                                modifier = Modifier.size(10.dp),
+                            )
+                            Text(
+                                text = "Sending…",
+                                fontSize = 11.sp,
+                                color = palette.labelTertiary,
+                            )
+                        }
+
+                        MessageDeliveryState.SENT -> {
+                            Text(
+                                text = "Delivered",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.labelTertiary,
+                            )
+                        }
+
+                        MessageDeliveryState.FAILED -> {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = null,
+                                tint = palette.dangerRed,
+                                modifier = Modifier.size(11.dp),
+                            )
+                            Text(
+                                text = message.deliveryError?.ifBlank { null } ?: "Not sent",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.dangerRed,
+                            )
+                        }
+                    }
+                }
+            } else if (isTimestampRevealed && !showSenderHeader) {
+                Text(
+                    text = message.timestampLabel,
+                    fontSize = 11.sp,
+                    color = palette.labelTertiary,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFeatureSettings = "tnum",
+                    ),
+                    modifier = Modifier.padding(
+                        top = 2.dp,
+                        start = if (message.isLocal) 6.dp else NeoMumbleTokens.IMessageTailWidth + 6.dp,
+                        end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth + 6.dp else 6.dp,
+                    ),
+                )
+            }
         }
     }
 }

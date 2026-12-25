@@ -27,9 +27,13 @@ import com.mumbo.core.voice.VoiceNotificationActionListener
 import com.mumbo.feature.channels.AndroidImageCompressor
 import com.mumbo.feature.channels.ChannelSessionViewModel
 import com.mumbo.feature.channels.ui.ChannelTreeScreen
+import com.mumbo.feature.channels.ui.IMessageChatPresentation
+import com.mumbo.feature.channels.ui.PasteClassification
 import com.mumbo.feature.channels.ui.ServerListScreen
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
@@ -223,6 +227,48 @@ class MainActivity : ComponentActivity() {
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                             )
                         },
+                        onPasteImage = { uri ->
+                            lifecycleScope.launch {
+                                val mimeType = withContext(Dispatchers.IO) {
+                                    runCatching { contentResolver.getType(uri) }.getOrNull()
+                                }
+                                when (IMessageChatPresentation.classifyPasteContent(uri.scheme, mimeType)) {
+                                    PasteClassification.ALLOW_IMAGE -> {
+                                        try {
+                                            val source = AndroidImageCompressor.readUriBytes(
+                                                contentResolver = contentResolver,
+                                                uri = uri,
+                                                maxReadBytes = IMessageChatPresentation.MAX_PASTE_BYTES,
+                                            )
+                                            viewModel.addPendingImage(
+                                                rawBytes = source.bytes,
+                                                displayName = source.displayName,
+                                                mimeType = source.mimeType,
+                                            )
+                                        } catch (cancel: CancellationException) {
+                                            throw cancel
+                                        } catch (err: Throwable) {
+                                            viewModel.reportAttachmentError(
+                                                err.message ?: "Unable to read pasted image.",
+                                            )
+                                        }
+                                    }
+
+                                    PasteClassification.REJECT_SCHEME -> {
+                                        viewModel.reportAttachmentError(
+                                            "Only content:// image pastes are supported.",
+                                        )
+                                    }
+
+                                    PasteClassification.REJECT_UNSUPPORTED_MIME -> {
+                                        viewModel.reportAttachmentError(
+                                            "Unsupported image format. Paste PNG, JPEG, WebP, or GIF.",
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        onPasteError = viewModel::reportAttachmentError,
                         onRemovePendingAttachment = viewModel::removePendingAttachment,
                         onRetryPendingAttachment = viewModel::retryPendingAttachment,
                         loadAttachmentBytes = viewModel::loadAttachmentBytes,

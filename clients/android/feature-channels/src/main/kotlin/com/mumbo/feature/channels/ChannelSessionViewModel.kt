@@ -230,6 +230,7 @@ class ChannelSessionViewModel(
                                     body = "Welcome to ${serverInfo.name}. Room chat is ready.",
                                     timestampLabel = formatTimestamp(),
                                     isSystem = true,
+                                    timestampEpochMs = System.currentTimeMillis(),
                                 ),
                             )
                             )
@@ -822,6 +823,7 @@ class ChannelSessionViewModel(
             isLocal = true,
             isSystem = false,
             attachmentIds = attachmentIds,
+            timestampEpochMs = System.currentTimeMillis(),
         )
         val sentLocalIds = readyAttachments.map { it.localId }.toSet()
         sentLocalIds.forEach { pendingUploadSources.remove(it) }
@@ -1738,6 +1740,7 @@ class ChannelSessionViewModel(
             body = body,
             timestampLabel = formatTimestamp(),
             isSystem = true,
+            timestampEpochMs = System.currentTimeMillis(),
         )
         return existing + (channelId to (currentList + msg))
     }
