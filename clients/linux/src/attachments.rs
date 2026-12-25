@@ -4,7 +4,8 @@
 //! This module contains zero GTK/GLib dependencies so all logic and unit tests
 //! run offline with `--no-default-features`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -164,7 +165,10 @@ pub struct ReadCursorDto {
     pub identity: String,
     pub channel_id: String,
     pub last_read_message_id: String,
-    pub unread_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read_seq: Option<u64>,
+    #[serde(default)]
+    pub unread_count: u64,
     pub updated_at: String,
 }
 
@@ -177,6 +181,8 @@ pub struct MessageListResponse {
     pub has_more: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_cursor: Option<ReadCursorDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_cursors: Option<Vec<ReadCursorDto>>,
 }
 
 /// Sanitized, downscaled image payload produced off the GTK main thread.
@@ -406,6 +412,142 @@ pub fn compute_scaled_dimensions(width: u32, height: u32, max_dim: u32) -> (u32,
     let nw = ((f64::from(w) * scale).round() as u32).max(1).min(bound);
     let nh = ((f64::from(h) * scale).round() as u32).max(1).min(bound);
     (nw, nh)
+}
+
+/// Parses intrinsic raster image pixel dimensions `(width, height)` directly
+/// from PNG, GIF, JPEG, or WebP headers without decoding full pixel buffers.
+pub fn resolve_image_dimensions_from_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    match sniff_image_mime(bytes)? {
+        "image/png" => {
+            if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+                return None;
+            }
+            let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+            let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+            (w > 0 && h > 0).then_some((w, h))
+        }
+        "image/gif" => {
+            if bytes.len() < 10 {
+                return None;
+            }
+            let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+            let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+            (w > 0 && h > 0).then_some((w, h))
+        }
+        "image/jpeg" => parse_jpeg_dimensions(bytes),
+        "image/webp" => parse_webp_dimensions(bytes),
+        _ => None,
+    }
+}
+
+fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 1 < bytes.len() {
+        while i < bytes.len() && bytes[i] != 0xFF {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            return None;
+        }
+        if i + 2 > bytes.len() {
+            return None;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            return None;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0 | 0xC1
+                | 0xC2
+                | 0xC3
+                | 0xC5
+                | 0xC6
+                | 0xC7
+                | 0xC9
+                | 0xCA
+                | 0xCB
+                | 0xCD
+                | 0xCE
+                | 0xCF
+        );
+        if is_sof && seg_len >= 7 {
+            let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
+            let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        i += seg_len;
+    }
+    None
+}
+
+fn parse_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 30 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    let chunk = &bytes[12..16];
+    if chunk == b"VP8X" && bytes.len() >= 30 {
+        let w = 1 + u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]);
+        let h = 1 + u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    if chunk == b"VP8L" && bytes.len() >= 25 && bytes[20] == 0x2F {
+        let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+        let w = (bits & 0x3FFF) + 1;
+        let h = ((bits >> 14) & 0x3FFF) + 1;
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    if chunk == b"VP8 "
+        && bytes.len() >= 30
+        && bytes[23] == 0x9D
+        && bytes[24] == 0x01
+        && bytes[25] == 0x2A
+    {
+        let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
+        let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    None
+}
+
+/// Computes an initial Quick Look window size fitted to `(img_w, img_h)` so the
+/// gallery opens at its final size with zero resize jump.
+pub fn compute_gallery_window_size(
+    img_w: u32,
+    img_h: u32,
+    min_w: i32,
+    min_h: i32,
+    default_w: i32,
+    default_h: i32,
+) -> (i32, i32) {
+    const CHROME_H: i32 = 110;
+    const STAGE_PAD_W: i32 = 48;
+    let Some((fit_w, fit_h)) = compute_aspect_fit_dimensions(
+        img_w,
+        img_h,
+        (default_w - STAGE_PAD_W).max(1) as u32,
+        (default_h - CHROME_H).max(1) as u32,
+    ) else {
+        return (default_w, default_h);
+    };
+    (
+        (fit_w as i32 + STAGE_PAD_W).clamp(min_w, default_w),
+        (fit_h as i32 + CHROME_H).clamp(min_h, default_h),
+    )
 }
 
 /// Computes aspect-ratio-preserving display dimensions that fit within
@@ -668,6 +810,8 @@ impl CacheKey {
 struct CacheInner {
     entries: HashMap<CacheKey, CachedAttachment>,
     order: VecDeque<CacheKey>,
+    temp_files: HashMap<CacheKey, PathBuf>,
+    tracked_temp_paths: HashSet<PathBuf>,
     total_bytes: usize,
     max_bytes: usize,
     max_entries: usize,
@@ -688,6 +832,10 @@ impl CacheInner {
         if let Some(pos) = self.order.iter().position(|k| k == key) {
             self.order.remove(pos);
         }
+        if let Some(path) = self.temp_files.remove(key) {
+            self.tracked_temp_paths.remove(&path);
+            let _ = std::fs::remove_file(path);
+        }
         Some(removed)
     }
 
@@ -699,6 +847,17 @@ impl CacheInner {
             if let Some(entry) = self.entries.remove(&oldest) {
                 self.total_bytes = self.total_bytes.saturating_sub(entry.bytes.len());
             }
+            if let Some(path) = self.temp_files.remove(&oldest) {
+                self.tracked_temp_paths.remove(&path);
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    fn remove_all_temp_files(&mut self) {
+        self.temp_files.clear();
+        for path in self.tracked_temp_paths.drain() {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -708,9 +867,19 @@ impl CacheInner {
 ///
 /// Tracks a monotonic generation bumped on every [`AttachmentCache::clear`] so
 /// in-flight downloads from a previous connection epoch cannot repopulate the
-/// cache after a server or identity switch.
+/// cache after a server or identity switch. Any materialized `0600` preview
+/// temp files are deterministically deleted on eviction, [`Self::clear`], and
+/// [`Drop`].
 pub struct AttachmentCache {
     inner: Mutex<CacheInner>,
+}
+
+impl Drop for AttachmentCache {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.remove_all_temp_files();
+        }
+    }
 }
 
 impl Default for AttachmentCache {
@@ -727,12 +896,114 @@ impl AttachmentCache {
             inner: Mutex::new(CacheInner {
                 entries: HashMap::new(),
                 order: VecDeque::new(),
+                temp_files: HashMap::new(),
+                tracked_temp_paths: HashSet::new(),
                 total_bytes: 0,
                 max_bytes,
                 max_entries,
                 generation: 0,
             }),
         }
+    }
+
+    /// Returns `true` when `(server_url, identity, id, variant)` is already cached.
+    pub fn contains(
+        &self,
+        server_url: &str,
+        identity: &str,
+        id: &str,
+        variant: AttachmentVariant,
+    ) -> bool {
+        if !is_valid_attachment_id(id) {
+            return false;
+        }
+        let key = CacheKey::new(server_url, identity, id, variant);
+        self.inner
+            .lock()
+            .map(|inner| inner.entries.contains_key(&key))
+            .unwrap_or(false)
+    }
+
+    /// Writes `bytes` to a private `0600` temp file tied to this cache scope and
+    /// tracks it for deterministic deletion on eviction, clear, or drop.
+    pub fn materialize_temp_file(
+        &self,
+        server_url: &str,
+        identity: &str,
+        id: &str,
+        variant: AttachmentVariant,
+        bytes: &[u8],
+        mime_type: &str,
+    ) -> std::io::Result<PathBuf> {
+        if !is_valid_attachment_id(id) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid attachment id",
+            ));
+        }
+        let ext = match normalize_image_mime_type(mime_type) {
+            Some("image/png") => "png",
+            Some("image/jpeg") => "jpg",
+            Some("image/webp") => "webp",
+            Some("image/gif") => "gif",
+            _ => "bin",
+        };
+        let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join("mumbo-linux-previews");
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let path = dir.join(format!(
+            "preview-{}-{}-{}-{}.{ext}",
+            std::process::id(),
+            variant.as_query_value(),
+            id,
+            seq
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        use std::io::Write;
+        let mut file = opts.open(&path)?;
+        if let Err(err) = file.write_all(bytes).and_then(|_| file.flush()) {
+            let _ = std::fs::remove_file(&path);
+            return Err(err);
+        }
+        drop(file);
+
+        let key = CacheKey::new(server_url, identity, id, variant);
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("attachment cache lock poisoned"))?;
+        if let Some(prev) = inner.temp_files.insert(key, path.clone()) {
+            inner.tracked_temp_paths.remove(&prev);
+            let _ = std::fs::remove_file(prev);
+        }
+        inner.tracked_temp_paths.insert(path.clone());
+        Ok(path)
+    }
+
+    /// Deletes all tracked `0600` temp preview files without clearing in-memory bytes.
+    pub fn cleanup_temp_files(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.remove_all_temp_files();
+        }
+    }
+
+    /// Returns the number of currently tracked temp preview files.
+    pub fn tracked_temp_file_count(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|i| i.tracked_temp_paths.len())
+            .unwrap_or(0)
     }
 
     /// Returns the current monotonic cache generation counter.
@@ -879,6 +1150,7 @@ impl AttachmentCache {
         if let Ok(mut inner) = self.inner.lock() {
             inner.entries.clear();
             inner.order.clear();
+            inner.remove_all_temp_files();
             inner.total_bytes = 0;
             inner.generation = inner.generation.wrapping_add(1);
         }
@@ -1453,5 +1725,48 @@ mod tests {
             None
         );
         assert_eq!(compute_aspect_fit_dimensions(200, 200, 0, 240), None);
+    }
+
+    #[test]
+    fn resolves_image_dimensions_and_cleans_up_0600_temp_files() {
+        // Minimal PNG header (640x360)
+        let mut png = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ];
+        png.extend_from_slice(&640u32.to_be_bytes());
+        png.extend_from_slice(&360u32.to_be_bytes());
+        assert_eq!(resolve_image_dimensions_from_bytes(&png), Some((640, 360)));
+
+        // Minimal GIF header (320x240)
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&320u16.to_le_bytes());
+        gif.extend_from_slice(&240u16.to_le_bytes());
+        assert_eq!(resolve_image_dimensions_from_bytes(&gif), Some((320, 240)));
+
+        let (win_w, win_h) = compute_gallery_window_size(640, 360, 680, 500, 900, 640);
+        assert_eq!((win_w, win_h), (688, 500));
+
+        let cache = AttachmentCache::new(1024, 8);
+        let path = cache
+            .materialize_temp_file(
+                "http://127.0.0.1:8080",
+                "alice",
+                VALID_ID_1,
+                AttachmentVariant::Original,
+                &png,
+                "image/png",
+            )
+            .expect("materialize");
+        assert!(path.exists());
+        assert_eq!(cache.tracked_temp_file_count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        cache.clear();
+        assert!(!path.exists());
+        assert_eq!(cache.tracked_temp_file_count(), 0);
     }
 }

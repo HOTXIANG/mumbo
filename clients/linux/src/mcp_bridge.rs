@@ -196,6 +196,9 @@ mod tests {
             preferences_tab: None,
             local_mic_preview_active: false,
             local_mic_preview_level: 0.0,
+            local_audio_level: 0.0,
+            local_input_monitor_level: 0.0,
+            local_input_monitor_dbfs: mumbo_voice::METER_FLOOR_DBFS,
             mic_preview_error: None,
             ptt_active: true,
             local_processor_active: true,
@@ -229,6 +232,14 @@ mod tests {
             has_ephemeral_whip_session: false,
             live_tracks: crate::state::LiveTracksSnapshot::default(),
             live_error: None,
+            channel_unread_counts: HashMap::new(),
+            direct_unread_counts: HashMap::new(),
+            channel_read_cursors: HashMap::new(),
+            direct_peer_receipts: HashMap::new(),
+            session_scope_generation: 0,
+            event_sequence_applied: 0,
+            server_key: String::new(),
+            local_identity: Some("alice".to_string()),
         };
 
         let mcp_snap = snapshot_from_session(&session_snap, "mumbo-voice-livekit");
