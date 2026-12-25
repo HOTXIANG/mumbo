@@ -178,6 +178,26 @@ public enum MumboImageCompressor {
         #endif
     }
 
+    /// Decodes a crisp point-for-point Retina image sized to `ceil(logicalSize × displayScale)`
+    /// via `MumboImageIODecoder` (`CGImageSourceCreateThumbnailAtIndex`) with EXIF orientation applied.
+    public static func decodeRetinaImage(
+        from data: Data,
+        logicalSize: CGSize,
+        displayScale: CGFloat,
+        mimeType: String? = nil
+    ) -> PlatformImage? {
+        let maxPixel = MumboRetinaDecodeTarget.maxPixelDimension(
+            logicalSize: logicalSize,
+            displayScale: displayScale
+        )
+        return MumboImageIODecoder.decodeThumbnail(
+            from: data,
+            maxPixelSize: maxPixel,
+            displayScale: displayScale,
+            mimeType: mimeType
+        )
+    }
+
     public static func fileExtension(forMIMEType mimeType: String?) -> String {
         switch mimeType?.lowercased() {
         case "image/png": return "png"
@@ -1081,12 +1101,13 @@ public struct ImageAttachmentCardView: View {
     public let cornerRadius: CGFloat
     public let isOpening: Bool
     public let frameStore: MumboQuickLookFrameStore?
+    public let prefetchCache: AttachmentPrefetchCache?
     public let onHoverChange: ((Bool) -> Void)?
     public let loadData: (String, MumboAttachmentVariant) async throws -> Data
     public let onTap: () -> Void
 
+    @Environment(\.displayScale) private var displayScale
     @State private var image: PlatformImage?
-    @State private var isLoading: Bool = false
     @State private var didFail: Bool = false
 
     public init(
@@ -1097,6 +1118,7 @@ public struct ImageAttachmentCardView: View {
         cornerRadius: CGFloat = 16,
         isOpening: Bool = false,
         frameStore: MumboQuickLookFrameStore? = nil,
+        prefetchCache: AttachmentPrefetchCache? = .shared,
         onHoverChange: ((Bool) -> Void)? = nil,
         loadData: @escaping (String, MumboAttachmentVariant) async throws -> Data,
         onTap: @escaping () -> Void
@@ -1108,6 +1130,7 @@ public struct ImageAttachmentCardView: View {
         self.cornerRadius = cornerRadius
         self.isOpening = isOpening
         self.frameStore = frameStore
+        self.prefetchCache = prefetchCache
         self.onHoverChange = onHoverChange
         self.loadData = loadData
         self.onTap = onTap
@@ -1209,6 +1232,15 @@ public struct ImageAttachmentCardView: View {
         #if os(macOS)
         .onHover { isHovering in
             onHoverChange?(isHovering)
+            if isHovering {
+                prefetchCache?.prefetchOriginal(
+                    attachmentID: attachmentID,
+                    metadata: metadata,
+                    loadData: loadData
+                )
+            } else {
+                prefetchCache?.cancelPrefetch(attachmentID: attachmentID)
+            }
         }
         #endif
         .onAppear {
@@ -1218,11 +1250,12 @@ public struct ImageAttachmentCardView: View {
         }
         .onDisappear {
             onHoverChange?(false)
+            prefetchCache?.cancelPrefetch(attachmentID: attachmentID)
             frameStore?.unregister(attachmentID: attachmentID)
         }
         .accessibilityLabel(accessibilityLabelText)
         .accessibilityHint(accessibilityHintText)
-        .task(id: attachmentID) {
+        .task(id: "\(attachmentID)|\(MumboRetinaDecodeTarget.normalizedScale(displayScale))") {
             await loadThumbnail()
         }
     }
@@ -1243,20 +1276,218 @@ public struct ImageAttachmentCardView: View {
     }
 
     private func loadThumbnail() async {
-        guard !isLoading else { return }
-        isLoading = true
         didFail = false
-        defer { isLoading = false }
+
+        let effectiveScale = MumboRetinaDecodeTarget.normalizedScale(displayScale)
+        let mimeType = metadata?.mimeType
+        let initialLogicalSize = resolvedLogicalSize(for: nil)
+        let initialMaxPixel = MumboRetinaDecodeTarget.maxPixelDimension(
+            logicalSize: initialLogicalSize,
+            displayScale: effectiveScale
+        )
+
+        // 1. Prefer an already-cached crisp Retina `.original` decode or disk file.
+        if let cachedOriginalImage = prefetchCache?.cachedImage(
+            attachmentID: attachmentID,
+            variant: .original,
+            maxPixelSize: initialMaxPixel
+        ) {
+            image = cachedOriginalImage
+            frameStore?.updateImage(attachmentID: attachmentID, image: cachedOriginalImage)
+            return
+        }
+        if let cachedOrigURL = prefetchCache?.cachedOriginalFileURL(for: attachmentID) {
+            let origPixels = prefetchCache?.cachedOriginalPixelSize(for: attachmentID)
+                ?? MumboImageIODecoder.pixelDimensions(at: cachedOrigURL, mimeType: mimeType)
+            let origLogicalSize = resolvedLogicalSize(for: origPixels)
+            let origMaxPixel = MumboRetinaDecodeTarget.maxPixelDimension(
+                logicalSize: origLogicalSize,
+                displayScale: effectiveScale
+            )
+            if let decodedOriginal = MumboImageIODecoder.decodeThumbnail(
+                at: cachedOrigURL,
+                maxPixelSize: origMaxPixel,
+                displayScale: effectiveScale,
+                mimeType: mimeType
+            ) {
+                prefetchCache?.storeImage(
+                    decodedOriginal,
+                    attachmentID: attachmentID,
+                    variant: .original,
+                    maxPixelSize: origMaxPixel
+                )
+                image = decodedOriginal
+                frameStore?.updateImage(attachmentID: attachmentID, image: decodedOriginal)
+                return
+            }
+        }
+
         do {
-            let data = try await loadData(attachmentID, .thumb)
-            if let decoded = MumboImageCompressor.decodePlatformImage(from: data) {
-                image = decoded
-                frameStore?.updateImage(attachmentID: attachmentID, image: decoded)
-            } else {
+            // 2. Fetch `.thumb`, measure its physical dimensions, and decode point-for-point.
+            let thumbData = try await loadData(attachmentID, .thumb)
+            guard !Task.isCancelled else { return }
+
+            let thumbPixels = MumboImageIODecoder.pixelDimensions(from: thumbData, mimeType: mimeType)
+            let logicalSize = resolvedLogicalSize(for: thumbPixels)
+            let targetMaxPixel = MumboRetinaDecodeTarget.maxPixelDimension(
+                logicalSize: logicalSize,
+                displayScale: effectiveScale
+            )
+
+            let decodedThumb = MumboImageIODecoder.decodeThumbnail(
+                from: thumbData,
+                maxPixelSize: targetMaxPixel,
+                displayScale: effectiveScale,
+                mimeType: mimeType
+            ) ?? MumboImageCompressor.decodePlatformImage(from: thumbData)
+
+            if let decodedThumb {
+                image = decodedThumb
+                frameStore?.updateImage(attachmentID: attachmentID, image: decodedThumb)
+                prefetchCache?.storeImage(
+                    decodedThumb,
+                    attachmentID: attachmentID,
+                    variant: .thumb,
+                    maxPixelSize: targetMaxPixel
+                )
+            }
+
+            // 3. Automatically upgrade to `.original` when `.thumb` is softer than `logicalSize × displayScale`
+            //    and the known original metadata indicates higher resolution is actually available.
+            let thumbAlreadyMatchesOriginal = thumbPixels.map { tp in
+                guard let metadata, metadata.width > 0, metadata.height > 0 else {
+                    return false
+                }
+                let thumbMin = min(tp.width, tp.height)
+                let thumbMax = max(tp.width, tp.height)
+                let metaMin = min(CGFloat(metadata.width), CGFloat(metadata.height))
+                let metaMax = max(CGFloat(metadata.width), CGFloat(metadata.height))
+                return thumbMin >= metaMin && thumbMax >= metaMax
+            } ?? false
+
+            let needsUpgrade = thumbPixels.map {
+                !thumbAlreadyMatchesOriginal && MumboRetinaDecodeTarget.shouldUpgradeToOriginal(
+                    thumbPixelSize: $0,
+                    logicalSize: logicalSize,
+                    displayScale: effectiveScale
+                )
+            } ?? (decodedThumb == nil)
+
+            if needsUpgrade {
+                let upgraded = await loadUpgradedOriginalImage(
+                    effectiveScale: effectiveScale,
+                    fallbackLogicalSize: logicalSize,
+                    mimeType: mimeType
+                )
+                guard !Task.isCancelled else { return }
+                if let upgraded {
+                    image = upgraded
+                    frameStore?.updateImage(attachmentID: attachmentID, image: upgraded)
+                }
+            }
+
+            if image == nil {
                 didFail = true
             }
         } catch {
-            didFail = true
+            guard !Task.isCancelled else { return }
+            if image == nil {
+                didFail = true
+            }
+        }
+    }
+
+    private func resolvedLogicalSize(for pixelSize: CGSize?) -> CGSize {
+        if let metadata, metadata.width > 0, metadata.height > 0 {
+            return MumboImageAspectSizer.fittedSize(
+                width: CGFloat(metadata.width),
+                height: CGFloat(metadata.height),
+                maxWidth: maxWidth,
+                maxHeight: maxHeight
+            )
+        }
+        if let pixelSize, pixelSize.width > 0, pixelSize.height > 0 {
+            return MumboImageAspectSizer.fittedSize(
+                width: pixelSize.width,
+                height: pixelSize.height,
+                maxWidth: maxWidth,
+                maxHeight: maxHeight
+            )
+        }
+        return resolvedCardSize
+    }
+
+    private func loadUpgradedOriginalImage(
+        effectiveScale: CGFloat,
+        fallbackLogicalSize: CGSize,
+        mimeType: String?
+    ) async -> PlatformImage? {
+        do {
+            if let cache = prefetchCache {
+                switch try await cache.loadOriginalResult(
+                    attachmentID: attachmentID,
+                    metadata: metadata,
+                    loadData: loadData
+                ) {
+                case let .cached(origURL):
+                    let origPixels = cache.cachedOriginalPixelSize(for: attachmentID)
+                        ?? MumboImageIODecoder.pixelDimensions(at: origURL, mimeType: mimeType)
+                    let targetLogical = origPixels.map { resolvedLogicalSize(for: $0) } ?? fallbackLogicalSize
+                    let maxPixel = MumboRetinaDecodeTarget.maxPixelDimension(
+                        logicalSize: targetLogical,
+                        displayScale: effectiveScale
+                    )
+                    if let decoded = MumboImageIODecoder.decodeThumbnail(
+                        at: origURL,
+                        maxPixelSize: maxPixel,
+                        displayScale: effectiveScale,
+                        mimeType: mimeType
+                    ) {
+                        cache.storeImage(
+                            decoded,
+                            attachmentID: attachmentID,
+                            variant: .original,
+                            maxPixelSize: maxPixel
+                        )
+                        return decoded
+                    }
+                    return nil
+                case let .uncached(origData):
+                    guard !Task.isCancelled else { return nil }
+                    let origPixels = MumboImageIODecoder.pixelDimensions(from: origData, mimeType: mimeType)
+                    let targetLogical = origPixels.map { resolvedLogicalSize(for: $0) } ?? fallbackLogicalSize
+                    let maxPixel = MumboRetinaDecodeTarget.maxPixelDimension(
+                        logicalSize: targetLogical,
+                        displayScale: effectiveScale
+                    )
+                    return MumboImageIODecoder.decodeThumbnail(
+                        from: origData,
+                        maxPixelSize: maxPixel,
+                        displayScale: effectiveScale,
+                        mimeType: mimeType
+                    )
+                case .cancelled:
+                    return nil
+                }
+            }
+
+            let origData = try await loadData(attachmentID, .original)
+            guard !Task.isCancelled else { return nil }
+            let origPixels = MumboImageIODecoder.pixelDimensions(from: origData, mimeType: mimeType)
+            let targetLogical = origPixels.map { resolvedLogicalSize(for: $0) } ?? fallbackLogicalSize
+            let maxPixel = MumboRetinaDecodeTarget.maxPixelDimension(
+                logicalSize: targetLogical,
+                displayScale: effectiveScale
+            )
+            return MumboImageIODecoder.decodeThumbnail(
+                from: origData,
+                maxPixelSize: maxPixel,
+                displayScale: effectiveScale,
+                mimeType: mimeType
+            )
+        } catch {
+            // Preserve the visible thumbnail if upgrading to `.original` fails transiently.
+            return nil
         }
     }
 }

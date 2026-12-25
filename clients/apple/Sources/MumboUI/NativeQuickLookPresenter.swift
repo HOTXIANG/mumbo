@@ -352,15 +352,25 @@ final class FrameProbeUIView: UIView {
 // MARK: - macOS In-App Quartz.QLPreviewPanel Controller
 
 #if os(macOS)
-private final class MacQuickLookPreviewItem: NSObject, QLPreviewItem {
+final class MacQuickLookPreviewItem: NSObject, QLPreviewItem {
     let attachmentID: String
     let orderIndex: Int
     let fileURL: URL
+    let pixelSize: CGSize
+    let transitionImage: PlatformImage?
 
-    init(attachmentID: String, orderIndex: Int, fileURL: URL) {
+    init(
+        attachmentID: String,
+        orderIndex: Int,
+        fileURL: URL,
+        pixelSize: CGSize = .zero,
+        transitionImage: PlatformImage? = nil
+    ) {
         self.attachmentID = attachmentID
         self.orderIndex = orderIndex
         self.fileURL = fileURL
+        self.pixelSize = pixelSize
+        self.transitionImage = transitionImage
         super.init()
     }
 
@@ -379,6 +389,13 @@ protocol MacQuickLookPanelPointerTarget: AnyObject {
     var qlDelegateObject: AnyObject? { get set }
     func orderOutPanel()
     func updatePanelAfterPresent(selectIndex: Int)
+    func currentPreviewIndex() -> Int?
+    func reloadPreviewItemsOnly(preservingIndex index: Int?)
+}
+
+extension MacQuickLookPanelPointerTarget {
+    func currentPreviewIndex() -> Int? { nil }
+    func reloadPreviewItemsOnly(preservingIndex index: Int?) {}
 }
 
 extension QLPreviewPanel: MacQuickLookPanelPointerTarget {
@@ -401,6 +418,17 @@ extension QLPreviewPanel: MacQuickLookPanelPointerTarget {
         currentPreviewItemIndex = selectIndex
         makeKeyAndOrderFront(nil)
     }
+
+    func currentPreviewIndex() -> Int? {
+        currentPreviewItemIndex
+    }
+
+    func reloadPreviewItemsOnly(preservingIndex index: Int?) {
+        reloadData()
+        if let index {
+            currentPreviewItemIndex = index
+        }
+    }
 }
 
 /// Manages an in-app `Quartz.QLPreviewPanel` session with panel-scoped `0600` temp files,
@@ -408,10 +436,14 @@ extension QLPreviewPanel: MacQuickLookPanelPointerTarget {
 /// transitions, Spacebar/Esc toggle, and Left/Right sibling navigation.
 @MainActor
 public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
+    public static let defaultTransitionMaxLogicalSize = CGSize(width: 960, height: 720)
+    public static let maxTransitionPixelDimension = 2048
+
     @Published public private(set) var openingAttachmentID: String?
     @Published public private(set) var lastErrorMessage: String?
 
     public weak var frameStore: MumboQuickLookFrameStore?
+    public let prefetchCache: AttachmentPrefetchCache?
     weak var anchorView: MacQuickLookAnchorNSView?
     var activePanelForTesting: (() -> MacQuickLookPanelPointerTarget?)?
 
@@ -428,7 +460,12 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
     public var onSpacebarOpenRequest: ((String) -> Void)?
     public var onStateChanged: ((Bool) -> Void)?
 
-    public override init() {
+    public override convenience init() {
+        self.init(prefetchCache: nil)
+    }
+
+    public init(prefetchCache: AttachmentPrefetchCache?) {
+        self.prefetchCache = prefetchCache
         super.init()
     }
 
@@ -475,8 +512,10 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         case stepPanel(Int)
     }
 
-    /// Presents the in-app `QLPreviewPanel` for `attachmentIDs[initialIndex]`, exporting the
-    /// initial image first for low-latency display and lazily exporting sibling images.
+    /// Presents the in-app `QLPreviewPanel` for `attachmentIDs[initialIndex]` only after the
+    /// complete `.original` file on disk, true pixel `CGSize`, and crisp `transitionImage` are
+    /// ready. Already-cached sibling attachments are loaded before the single initial
+    /// `makeKeyAndOrderFront(nil)` call to prevent reload flicker and window-size jumps.
     public func present(
         attachmentIDs: [String],
         initialIndex: Int,
@@ -507,6 +546,8 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         }
         onStateChanged?(true)
 
+        let backingScale = resolvedBackingScale()
+
         fetchTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
@@ -517,39 +558,71 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
             }
 
             do {
-                let data = try await loadData(targetID, .original)
-                guard !Task.isCancelled, self.stateMachine.shouldApplyAsyncResult(for: generation) else {
-                    exporter.cleanup()
-                    return
-                }
-
+                // Pre-present gate prerequisite 1: complete `.original` file at `0600` on disk.
                 let meta = metadataByID[targetID]
-                let fileURL = try exporter.exportPreviewData(
-                    data,
-                    preferredName: "mumbo-\(targetID)",
-                    mimeType: meta?.mimeType
+                let fileURL = try await self.resolveOriginalFileURL(
+                    attachmentID: targetID,
+                    metadata: meta,
+                    exporter: exporter,
+                    loadData: loadData
                 )
-
                 guard !Task.isCancelled, self.stateMachine.shouldApplyAsyncResult(for: generation) else {
                     exporter.cleanup()
                     return
                 }
 
-                let initialItem = MacQuickLookPreviewItem(
+                // Pre-present gate prerequisites 2 & 3: true EXIF pixel `CGSize` and crisp `transitionImage`.
+                let initialItem = self.buildPreviewItem(
                     attachmentID: targetID,
                     orderIndex: initialIndex,
-                    fileURL: fileURL
+                    fileURL: fileURL,
+                    metadata: meta,
+                    backingScale: backingScale
                 )
-                self.previewItems = [initialItem]
-                self.showSharedPanel(selectIndex: 0)
 
-                if attachmentIDs.count > 1 {
+                guard !Task.isCancelled, self.stateMachine.shouldApplyAsyncResult(for: generation) else {
+                    exporter.cleanup()
+                    return
+                }
+
+                // Preload already-cached siblings before the single initial `makeKeyAndOrderFront(nil)`.
+                var initialItems: [MacQuickLookPreviewItem] = [initialItem]
+                var uncachedSiblings: [(Int, String)] = []
+
+                if attachmentIDs.count > 1, let cache = self.prefetchCache {
+                    for (idx, attID) in attachmentIDs.enumerated() where idx != initialIndex {
+                        if let cachedURL = cache.cachedOriginalFileURL(for: attID) {
+                            let siblingItem = self.buildPreviewItem(
+                                attachmentID: attID,
+                                orderIndex: idx,
+                                fileURL: cachedURL,
+                                metadata: metadataByID[attID],
+                                backingScale: backingScale
+                            )
+                            initialItems.append(siblingItem)
+                        } else {
+                            uncachedSiblings.append((idx, attID))
+                        }
+                    }
+                } else if attachmentIDs.count > 1 {
+                    for (idx, attID) in attachmentIDs.enumerated() where idx != initialIndex {
+                        uncachedSiblings.append((idx, attID))
+                    }
+                }
+
+                initialItems.sort { $0.orderIndex < $1.orderIndex }
+                let selectedPreviewIndex = initialItems.firstIndex(where: { $0.attachmentID == targetID }) ?? 0
+
+                self.previewItems = initialItems
+                self.showSharedPanel(selectIndex: selectedPreviewIndex)
+
+                if !uncachedSiblings.isEmpty {
                     self.loadSiblings(
-                        attachmentIDs: attachmentIDs,
-                        initialIndex: initialIndex,
+                        uncachedSiblings: uncachedSiblings,
                         generation: generation,
                         exporter: exporter,
                         metadataByID: metadataByID,
+                        backingScale: backingScale,
                         loadData: loadData
                     )
                 }
@@ -571,10 +644,18 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         cleanupSession(closePanelIfOwned: true)
     }
 
-    /// Dismisses any active preview and clears hover/selection state when changing channels.
+    /// Dismisses any active preview, clears hover/selection state, and clears channel-scoped prefetch cache.
     public func resetForChannelSwitch() {
         cleanupSession(closePanelIfOwned: true)
         stateMachine.resetForChannelSwitch()
+        prefetchCache?.clearForChannelSwitch()
+    }
+
+    /// Dismisses any active preview and clears the prefetch cache deterministically on server switch.
+    public func clearPrefetchCacheForServerSwitch() {
+        cleanupSession(closePanelIfOwned: true)
+        stateMachine.resetForChannelSwitch()
+        prefetchCache?.clearForServerSwitch()
     }
 
     func installKeyMonitorIfNeeded() {
@@ -750,56 +831,239 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         }
     }
 
+    private func resolvedBackingScale() -> CGFloat {
+        let raw = anchorView?.window?.backingScaleFactor
+            ?? NSScreen.main?.backingScaleFactor
+            ?? 2.0
+        return MumboRetinaDecodeTarget.normalizedScale(raw)
+    }
+
+    private func resolveOriginalFileURL(
+        attachmentID: String,
+        metadata: MumboAttachment?,
+        exporter: MumboPreviewFileExporter,
+        loadData: @escaping (String, MumboAttachmentVariant) async throws -> Data
+    ) async throws -> URL {
+        if let cache = prefetchCache {
+            if let cachedURL = cache.cachedOriginalFileURL(for: attachmentID) {
+                return cachedURL
+            }
+            switch try await cache.loadOriginalResult(
+                attachmentID: attachmentID,
+                metadata: metadata,
+                loadData: loadData
+            ) {
+            case let .cached(storedURL):
+                return storedURL
+            case let .uncached(data):
+                guard !Task.isCancelled else {
+                    throw CancellationError()
+                }
+                return try exporter.exportPreviewData(
+                    data,
+                    preferredName: "mumbo-\(attachmentID)",
+                    mimeType: metadata?.mimeType
+                )
+            case .cancelled:
+                throw CancellationError()
+            }
+        }
+
+        let data = try await loadData(attachmentID, .original)
+        guard !Task.isCancelled else {
+            throw CancellationError()
+        }
+        return try exporter.exportPreviewData(
+            data,
+            preferredName: "mumbo-\(attachmentID)",
+            mimeType: metadata?.mimeType
+        )
+    }
+
+    private func buildPreviewItem(
+        attachmentID: String,
+        orderIndex: Int,
+        fileURL: URL,
+        metadata: MumboAttachment?,
+        backingScale: CGFloat
+    ) -> MacQuickLookPreviewItem {
+        let mimeType = metadata?.mimeType
+        var pixelSize = prefetchCache?.cachedOriginalPixelSize(for: attachmentID)
+            ?? MumboImageIODecoder.pixelDimensions(at: fileURL, mimeType: mimeType)
+            ?? .zero
+        if (pixelSize.width <= 0 || pixelSize.height <= 0),
+           let metadata, metadata.width > 0, metadata.height > 0 {
+            pixelSize = CGSize(width: metadata.width, height: metadata.height)
+        }
+
+        let transitionLogicalSize: CGSize
+        if pixelSize.width > 0 && pixelSize.height > 0 {
+            transitionLogicalSize = MumboImageAspectSizer.fittedSize(
+                width: pixelSize.width,
+                height: pixelSize.height,
+                maxWidth: Self.defaultTransitionMaxLogicalSize.width,
+                maxHeight: Self.defaultTransitionMaxLogicalSize.height
+            )
+        } else {
+            transitionLogicalSize = Self.defaultTransitionMaxLogicalSize
+        }
+        let transitionMaxPixel = min(
+            Self.maxTransitionPixelDimension,
+            MumboRetinaDecodeTarget.maxPixelDimension(
+                logicalSize: transitionLogicalSize,
+                displayScale: backingScale
+            )
+        )
+
+        var transitionImage: PlatformImage?
+        if let cache = prefetchCache {
+            transitionImage = cache.cachedTransitionImage(
+                for: attachmentID,
+                maxPixelSize: transitionMaxPixel,
+                displayScale: backingScale
+            )
+        }
+        if transitionImage == nil {
+            transitionImage = MumboImageIODecoder.decodeThumbnail(
+                at: fileURL,
+                maxPixelSize: transitionMaxPixel,
+                displayScale: backingScale,
+                mimeType: mimeType
+            )
+            if let transitionImage {
+                prefetchCache?.storeImage(
+                    transitionImage,
+                    attachmentID: attachmentID,
+                    variant: .original,
+                    maxPixelSize: transitionMaxPixel
+                )
+            }
+        }
+        if transitionImage == nil {
+            transitionImage = frameStore?.image(for: attachmentID)
+        }
+        if let transitionImage {
+            frameStore?.updateImage(attachmentID: attachmentID, image: transitionImage)
+            if (pixelSize.width <= 0 || pixelSize.height <= 0),
+               let inferred = MumboImageAspectSizer.pixelSize(of: transitionImage) {
+                pixelSize = inferred
+            }
+        }
+
+        return MacQuickLookPreviewItem(
+            attachmentID: attachmentID,
+            orderIndex: orderIndex,
+            fileURL: fileURL,
+            pixelSize: pixelSize,
+            transitionImage: transitionImage
+        )
+    }
+
+    static func fittedTransitionContentRect(
+        pixelSize: CGSize,
+        transitionImage: PlatformImage?
+    ) -> NSRect {
+        if let transitionImage,
+           transitionImage.size.width.isFinite,
+           transitionImage.size.height.isFinite,
+           transitionImage.size.width > 0,
+           transitionImage.size.height > 0 {
+            return NSRect(origin: .zero, size: transitionImage.size)
+        }
+        guard pixelSize.width.isFinite,
+              pixelSize.height.isFinite,
+              pixelSize.width > 0,
+              pixelSize.height > 0 else {
+            return .zero
+        }
+        let fitted = MumboImageAspectSizer.fittedSize(
+            width: pixelSize.width,
+            height: pixelSize.height,
+            maxWidth: defaultTransitionMaxLogicalSize.width,
+            maxHeight: defaultTransitionMaxLogicalSize.height
+        )
+        return NSRect(origin: .zero, size: fitted)
+    }
+
     private func loadSiblings(
-        attachmentIDs: [String],
-        initialIndex: Int,
+        uncachedSiblings: [(Int, String)],
         generation: UInt64,
         exporter: MumboPreviewFileExporter,
         metadataByID: [String: MumboAttachment],
+        backingScale: CGFloat,
         loadData: @escaping (String, MumboAttachmentVariant) async throws -> Data
     ) {
         siblingTask = Task { @MainActor [weak self] in
-            for (idx, attID) in attachmentIDs.enumerated() where idx != initialIndex {
+            var loadedBatch: [MacQuickLookPreviewItem] = []
+            for (idx, attID) in uncachedSiblings {
                 guard let self,
                       !Task.isCancelled,
                       self.stateMachine.shouldApplyAsyncResult(for: generation) else {
                     return
                 }
-                guard let siblingData = try? await loadData(attID, .original),
+                guard let siblingURL = try? await self.resolveOriginalFileURL(
+                    attachmentID: attID,
+                    metadata: metadataByID[attID],
+                    exporter: exporter,
+                    loadData: loadData
+                ),
                       !Task.isCancelled,
-                      self.stateMachine.shouldApplyAsyncResult(for: generation),
-                      let siblingURL = try? exporter.exportPreviewData(
-                        siblingData,
-                        preferredName: "mumbo-\(attID)",
-                        mimeType: metadataByID[attID]?.mimeType
-                      ) else {
+                      self.stateMachine.shouldApplyAsyncResult(for: generation) else {
                     continue
                 }
 
-                let item = MacQuickLookPreviewItem(
+                let item = self.buildPreviewItem(
                     attachmentID: attID,
                     orderIndex: idx,
-                    fileURL: siblingURL
+                    fileURL: siblingURL,
+                    metadata: metadataByID[attID],
+                    backingScale: backingScale
                 )
-                self.insertSiblingItemAndReload(item)
+                loadedBatch.append(item)
             }
+
+            guard let self,
+                  !loadedBatch.isEmpty,
+                  !Task.isCancelled,
+                  self.stateMachine.shouldApplyAsyncResult(for: generation) else {
+                return
+            }
+            // Insert all newly fetched siblings in a single pass to prevent repeated reload flicker.
+            self.insertSiblingItemsAndReload(loadedBatch)
         }
     }
 
-    private func insertSiblingItemAndReload(_ newItem: MacQuickLookPreviewItem) {
-        guard QLPreviewPanel.sharedPreviewPanelExists(),
-              let panel = QLPreviewPanel.shared() else { return }
-        let activeAttachmentID = previewItems.indices.contains(panel.currentPreviewItemIndex)
-            ? previewItems[panel.currentPreviewItemIndex].attachmentID
-            : nil
+    private func insertSiblingItemsAndReload(_ newItems: [MacQuickLookPreviewItem]) {
+        guard !newItems.isEmpty else { return }
 
-        previewItems.append(newItem)
+        let targetPanel: MacQuickLookPanelPointerTarget?
+        if let testPanel = activePanelForTesting?() {
+            targetPanel = testPanel
+        } else if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared() {
+            targetPanel = panel
+        } else {
+            return
+        }
+        guard let panel = targetPanel else { return }
+
+        let currentIdx = panel.currentPreviewIndex()
+        let activeAttachmentID = currentIdx.flatMap { idx in
+            previewItems.indices.contains(idx) ? previewItems[idx].attachmentID : nil
+        }
+
+        let existingIDs = Set(previewItems.map(\.attachmentID))
+        let uniqueNew = newItems.filter { !existingIDs.contains($0.attachmentID) }
+        guard !uniqueNew.isEmpty else { return }
+
+        previewItems.append(contentsOf: uniqueNew)
         previewItems.sort { $0.orderIndex < $1.orderIndex }
 
-        panel.reloadData()
-        if let activeAttachmentID,
-           let preservedIdx = previewItems.firstIndex(where: { $0.attachmentID == activeAttachmentID }) {
-            panel.currentPreviewItemIndex = preservedIdx
+        let preservedIdx = activeAttachmentID.flatMap { activeID in
+            previewItems.firstIndex(where: { $0.attachmentID == activeID })
+        }
+        panel.reloadPreviewItemsOnly(preservingIndex: preservedIdx)
+        if let preservedIdx {
+            stateMachine.syncCurrentIndex(previewItems[preservedIdx].orderIndex)
         }
     }
 
@@ -908,11 +1172,20 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         contentRect: UnsafeMutablePointer<NSRect>!
     ) -> Any! {
         MainActor.assumeIsolated {
-            guard let qlItem = item as? MacQuickLookPreviewItem,
-                  let frameStore else {
+            guard let qlItem = item as? MacQuickLookPreviewItem else {
                 return nil
             }
-            return frameStore.image(for: qlItem.attachmentID)
+            let image = qlItem.transitionImage ?? frameStore?.image(for: qlItem.attachmentID)
+            if let contentRect {
+                let resolvedRect = Self.fittedTransitionContentRect(
+                    pixelSize: qlItem.pixelSize,
+                    transitionImage: image
+                )
+                if resolvedRect.width > 0 && resolvedRect.height > 0 {
+                    contentRect.pointee = resolvedRect
+                }
+            }
+            return image
         }
     }
 
@@ -1027,20 +1300,28 @@ public struct NativeQuickLookSession: Identifiable, Equatable {
 public struct NativeQuickLookItem: Equatable, Sendable {
     public let attachmentID: String
     public let fileURL: URL
+    public let pixelSize: CGSize?
 
-    public init(attachmentID: String, fileURL: URL) {
+    public init(
+        attachmentID: String,
+        fileURL: URL,
+        pixelSize: CGSize? = nil
+    ) {
         self.attachmentID = attachmentID
         self.fileURL = fileURL
+        self.pixelSize = pixelSize
     }
 }
 
 private final class IOSQuickLookPreviewItem: NSObject, QLPreviewItem {
     let attachmentID: String
     let fileURL: URL
+    let pixelSize: CGSize?
 
-    init(attachmentID: String, fileURL: URL) {
+    init(attachmentID: String, fileURL: URL, pixelSize: CGSize? = nil) {
         self.attachmentID = attachmentID
         self.fileURL = fileURL
+        self.pixelSize = pixelSize
         super.init()
     }
 
@@ -1100,6 +1381,7 @@ public struct NativeQuickLookSheet: UIViewControllerRepresentable {
         var items: [NativeQuickLookItem]
         var frameStore: MumboQuickLookFrameStore
         var onDismiss: () -> Void
+        private var transitionImages: [String: UIImage] = [:]
 
         init(
             items: [NativeQuickLookItem],
@@ -1117,7 +1399,11 @@ public struct NativeQuickLookSheet: UIViewControllerRepresentable {
 
         public func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
             let entry = items[index]
-            return IOSQuickLookPreviewItem(attachmentID: entry.attachmentID, fileURL: entry.fileURL)
+            return IOSQuickLookPreviewItem(
+                attachmentID: entry.attachmentID,
+                fileURL: entry.fileURL,
+                pixelSize: entry.pixelSize
+            )
         }
 
         public func previewController(
@@ -1141,13 +1427,64 @@ public struct NativeQuickLookSheet: UIViewControllerRepresentable {
             transitionImageFor item: QLPreviewItem,
             contentRect: UnsafeMutablePointer<CGRect>
         ) -> UIImage? {
-            guard let qlItem = item as? IOSQuickLookPreviewItem else {
+            guard let qlItem = item as? IOSQuickLookPreviewItem,
+                  FileManager.default.fileExists(atPath: qlItem.fileURL.path) else {
                 return nil
             }
-            return frameStore.image(for: qlItem.attachmentID)
+            let pixelSize = qlItem.pixelSize
+                ?? MumboImageIODecoder.pixelDimensions(at: qlItem.fileURL)
+                ?? .zero
+            let scale = MumboRetinaDecodeTarget.normalizedScale(
+                controller.traitCollection.displayScale
+            )
+            let image: UIImage?
+            if let cached = transitionImages[qlItem.attachmentID] {
+                image = cached
+            } else {
+                let boundsSize = controller.view.window?.bounds.size ?? CGSize(width: 430, height: 932)
+                let fitted = (pixelSize.width > 0 && pixelSize.height > 0)
+                    ? MumboImageAspectSizer.fittedSize(
+                        width: pixelSize.width,
+                        height: pixelSize.height,
+                        maxWidth: max(1, boundsSize.width),
+                        maxHeight: max(1, boundsSize.height)
+                    )
+                    : boundsSize
+                let maxPixel = min(
+                    2048,
+                    MumboRetinaDecodeTarget.maxPixelDimension(
+                        logicalSize: fitted,
+                        displayScale: scale
+                    )
+                )
+                let decoded = MumboImageIODecoder.decodeThumbnail(
+                    at: qlItem.fileURL,
+                    maxPixelSize: maxPixel,
+                    displayScale: scale
+                )
+                if let decoded {
+                    transitionImages[qlItem.attachmentID] = decoded
+                    image = decoded
+                } else {
+                    image = frameStore.image(for: qlItem.attachmentID)
+                }
+            }
+            if let image, image.size.width > 0, image.size.height > 0 {
+                contentRect.pointee = CGRect(origin: .zero, size: image.size)
+            } else if pixelSize.width > 0, pixelSize.height > 0 {
+                let fitted = MumboImageAspectSizer.fittedSize(
+                    width: pixelSize.width,
+                    height: pixelSize.height,
+                    maxWidth: max(1, controller.view.bounds.width),
+                    maxHeight: max(1, controller.view.bounds.height)
+                )
+                contentRect.pointee = CGRect(origin: .zero, size: fitted)
+            }
+            return image
         }
 
         public func previewControllerDidDismiss(_ controller: QLPreviewController) {
+            transitionImages.removeAll()
             onDismiss()
         }
     }
