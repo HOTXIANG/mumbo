@@ -745,7 +745,11 @@ export class MumboWebClientController {
         if (this.sessionConnectClaimGen === gen) {
           this.sessionConnectClaimGen = 0;
           try {
-            await this.session.disconnect();
+            if (this.channelSwitchAbort !== null && this.channelSwitchGen > gen) {
+              await this.transport.disconnect({ preserveE2EE: true });
+            } else {
+              await this.session.disconnect();
+            }
           } catch {
             // Swallow teardown errors from cancelled switch.
           }
@@ -1628,6 +1632,7 @@ export class MumboWebClientController {
     void this.stopLoopback();
     this.clearChannelSwitchResetTimer();
     this.channelSwitchGen += 1;
+    this.sessionConnectClaimGen = 0;
     this.channelSwitchAbort?.abort();
     this.channelSwitchAbort = null;
     this.stopEventStream();

@@ -512,6 +512,20 @@ test("channelSwitch initial state, phase labels, and error redaction/cap match A
     assert.equal(urlCleaned.includes(leaked), false, `expected ${leaked} to be redacted in: ${urlCleaned}`);
   }
   assert.ok(urlCleaned.includes("token=[REDACTED]"));
+
+  // URL fragments, bracketed pairs, and quoted values with spaces must be scrubbed too.
+  for (const sample of [
+    { input: "wss://lk.example.com/rtc#token=fragSecret", leak: "fragSecret" },
+    { input: "https://example.com/#access_token=fragAcc&id_token=fragId", leak: "fragAcc" },
+    { input: "https://example.com/#access_token=fragAcc&id_token=fragId", leak: "fragId" },
+    { input: "https://example.com/?x=1#sig=fragSig", leak: "fragSig" },
+    { input: "auth failed [token=brkSecret]", leak: "brkSecret" },
+    { input: 'bad token="spaced secret"', leak: "spaced secret" },
+  ]) {
+    const out = sanitizeSwitchErrorMessage(sample.input);
+    assert.equal(out.includes(sample.leak), false, `expected ${sample.leak} redacted in: ${out}`);
+    assert.ok(out.includes("[REDACTED]"), `expected [REDACTED] marker in: ${out}`);
+  }
 });
 
 class MockSwitchRoom implements LiveKitRoomLike {
@@ -893,6 +907,23 @@ test("MumboWebClientController clears phantom room on failed warm switch, tears 
     );
     assert.equal(await switchWhileLeaving, false);
     assert.equal(controller.getState().joinedChannelId, null);
+
+    // 4. Cancelled switch A finishing session.connect() must NOT disconnect succeeding switch B.
+    deferTokenFor = null;
+    shouldHoldConnect = true;
+    const staleSwitchA = controller.joinChannel("ch-a");
+    for (let i = 0; i < 50 && heldResolvers.length < 2; i += 1) {
+      await new Promise((r) => setTimeout(r, 1));
+    }
+    assert.equal(heldResolvers.length, 2);
+    shouldHoldConnect = false;
+    assert.equal(await controller.joinChannel("ch-b"), true);
+    const winningRoomB = rooms[rooms.length - 1];
+    const roomBDisconnectsBefore = winningRoomB.disconnectCalls;
+    heldResolvers[1]();
+    assert.equal(await staleSwitchA, false);
+    assert.equal(winningRoomB.disconnectCalls, roomBDisconnectsBefore);
+    assert.equal(controller.getState().joinedChannelId, "ch-b");
   } finally {
     controller.dispose();
   }

@@ -869,4 +869,54 @@ test("LiveKitWebVoiceTransport isolates E2EE keyProvider per room and never reus
   assert.equal(binTransport.getExtendedSnapshot().e2ee_enabled, false);
   assert.equal(binTransport.getExtendedSnapshot().e2ee_key_derivation, null);
   assert.equal(rawKeyBytes.every((b) => b === 0), true);
+
+  // Raw ArrayBuffer must also be zeroized on explicit disconnect().
+  const rawBuf = new ArrayBuffer(16);
+  const rawBufView = new Uint8Array(rawBuf);
+  rawBufView.fill(0xab);
+  const bufTransport = new LiveKitWebVoiceTransport({
+    roomFactory: factory,
+    e2ee: {
+      mode: "sframe_shared_key",
+      key: rawBuf,
+    },
+  });
+  await bufTransport.connect({
+    url: "wss://lk.example.com",
+    token: "tok-buf",
+    channel_id: "ch-buf",
+    room_name: "mumbo-buf",
+    identity: "alice",
+    display_name: "Alice",
+  });
+  assert.equal(bufTransport.getExtendedSnapshot().e2ee_enabled, true);
+  await bufTransport.disconnect();
+  assert.equal(bufTransport.getExtendedSnapshot().e2ee_enabled, false);
+  assert.equal(bufTransport.getExtendedSnapshot().e2ee_key_derivation, null);
+  assert.equal(rawBufView.every((b) => b === 0), true);
+
+  // Missing keyProvider/worker throw path must reset e2ee_enabled and keyDerivation.
+  const noWorkerTransport = new LiveKitWebVoiceTransport({
+    roomFactory: {
+      createRoom: () => new FakeRoom(),
+    },
+    e2ee: {
+      mode: "sframe_shared_key",
+      key: "missing-worker-secret",
+    },
+  });
+  await assert.rejects(
+    noWorkerTransport.connect({
+      url: "wss://lk.example.com",
+      token: "tok-no-worker",
+      channel_id: "ch-nw",
+      room_name: "mumbo-nw",
+      identity: "alice",
+      display_name: "Alice",
+    }),
+    /ExternalE2EEKeyProvider/,
+  );
+  assert.equal(noWorkerTransport.getExtendedSnapshot().e2ee_enabled, false);
+  assert.equal(noWorkerTransport.getExtendedSnapshot().e2ee_key_derivation, null);
+  assert.equal(noWorkerTransport.getExtendedSnapshot().switch_phase, "failed");
 });

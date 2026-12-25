@@ -1423,6 +1423,7 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       const worker =
         this.e2eeConfig.workerFactory?.() ?? this.roomFactory.createE2EEWorker?.();
       if (!localKeyProvider || !worker) {
+        this.e2eeMeta = { ...this.e2eeMeta, enabled: false, keyDerivation: null };
         this.switchPhase = "failed";
         this.emit();
         throw new Error(
@@ -1502,10 +1503,14 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     }
   }
 
-  async disconnect(): Promise<void> {
+  async disconnect(options?: { preserveE2EE?: boolean }): Promise<void> {
     this.connectGeneration += 1;
     const room = this.detachActiveRoom();
-    this.clearE2EEState();
+    if (!options?.preserveE2EE) {
+      this.clearE2EEState();
+    } else {
+      this.e2eeMeta = { ...this.e2eeMeta, enabled: false };
+    }
     if (room) {
       await room.disconnect(true);
     }
