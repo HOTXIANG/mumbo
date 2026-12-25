@@ -105,6 +105,120 @@ impl Default for ChannelCapabilities {
     }
 }
 
+/// Caller effective permissions summary matching `protocol/openapi.yaml`,
+/// including the `#531` `move` ACL flag (defaults to `false` when omitted by
+/// older servers) without modifying `mumbo_core::EffectivePermissions`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectivePermissions {
+    #[serde(default)]
+    pub traverse: bool,
+    #[serde(default)]
+    pub enter: bool,
+    #[serde(default)]
+    pub speak: bool,
+    #[serde(default)]
+    pub text_message: bool,
+    #[serde(default)]
+    pub screen_share: bool,
+    #[serde(default)]
+    pub screen_share_audio: bool,
+    #[serde(default)]
+    pub camera: bool,
+    #[serde(default)]
+    pub write_acl: bool,
+    #[serde(default, rename = "move")]
+    pub move_perm: bool,
+}
+
+impl EffectivePermissions {
+    /// Returns whether the caller holds the `move` ACL permission on this channel.
+    pub fn can_move(&self) -> bool {
+        self.move_perm
+    }
+}
+
+/// Request payload for `POST /api/v1/channels/{id}/participants/{identity}/move`.
+/// `Debug` strictly redacts `password`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveChannelParticipantRequest {
+    pub target_channel_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+impl fmt::Debug for MoveChannelParticipantRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MoveChannelParticipantRequest")
+            .field("target_channel_id", &self.target_channel_id)
+            .field("reason", &self.reason)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// Request payload for `POST /api/v1/admin/rooms/{roomName}/participants/{identity}/move`.
+/// Matches `AdminMoveRequest` (`additionalProperties: false` — no password field).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AdminMoveParticipantRequest {
+    target_channel_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+/// Response payload for ACL and admin participant move endpoints (aligned with
+/// `AdminModerationResponse` in `protocol/openapi.yaml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveChannelParticipantResponse {
+    pub room_name: String,
+    pub identity: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_room: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// Target-channel password failure returned by the ACL move endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelPasswordError {
+    Required,
+    Invalid,
+}
+
+/// Returns `true` when `err` is `403 move_permission_denied`.
+pub fn is_move_permission_denied(err: &ApiError) -> bool {
+    matches!(
+        err,
+        ApiError::Http {
+            status: 403,
+            code,
+            ..
+        } if code == "move_permission_denied"
+    )
+}
+
+/// Classifies `403 channel_password_required` / `invalid_channel_password` errors.
+pub fn channel_password_error(err: &ApiError) -> Option<ChannelPasswordError> {
+    match err {
+        ApiError::Http {
+            status: 403, code, ..
+        } if code == "channel_password_required" => Some(ChannelPasswordError::Required),
+        ApiError::Http {
+            status: 403, code, ..
+        } if code == "invalid_channel_password" => Some(ChannelPasswordError::Invalid),
+        _ => None,
+    }
+}
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_SSE_READ_TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -1458,6 +1572,7 @@ pub struct ChannelsWithMetadata {
     pub channels: Vec<Channel>,
     pub capabilities: HashMap<String, ChannelCapabilities>,
     pub read_summaries: HashMap<String, ChannelReadSummary>,
+    pub move_permissions: HashMap<String, bool>,
 }
 
 impl MumboApiClient {
@@ -1576,6 +1691,7 @@ impl MumboApiClient {
         let mut channels = Vec::with_capacity(items.len());
         let mut capabilities = HashMap::with_capacity(items.len());
         let mut read_summaries = HashMap::with_capacity(items.len());
+        let mut move_permissions = HashMap::with_capacity(items.len());
         for item in items {
             let channel: Channel = serde_json::from_value(item.clone())
                 .map_err(|err| ApiError::Json(format!("decode channel: {err}")))?;
@@ -1583,6 +1699,11 @@ impl MumboApiClient {
                 serde_json::from_value(item.clone()).unwrap_or_default();
             let summary: ChannelReadSummary =
                 serde_json::from_value(item.clone()).unwrap_or_default();
+            let can_move = item
+                .get("my_permissions")
+                .and_then(|v| serde_json::from_value::<EffectivePermissions>(v.clone()).ok())
+                .is_some_and(|p| p.can_move());
+            move_permissions.insert(channel.id.clone(), can_move);
             capabilities.insert(channel.id.clone(), caps);
             if summary.unread_count.is_some() || summary.last_read_message_id.is_some() {
                 read_summaries.insert(channel.id.clone(), summary);
@@ -1593,6 +1714,7 @@ impl MumboApiClient {
             channels,
             capabilities,
             read_summaries,
+            move_permissions,
         })
     }
 
@@ -1651,6 +1773,138 @@ impl MumboApiClient {
         }
         let encoded = percent_encode_path_segment(trimmed);
         self.post_json(&format!("/api/v1/channels/{encoded}/token"), request)
+    }
+
+    /// `POST /api/v1/channels/{id}/participants/{identity}/move`
+    ///
+    /// Authenticates strictly via `Authorization: Bearer <join_jwt>` header
+    /// (zero query-string tokens, zero `X-Mumbo-Identity`, zero body identity).
+    /// Redacts both `join_jwt` and optional target `password` from any error.
+    pub fn move_channel_participant(
+        &self,
+        source_channel_id: &str,
+        identity: &str,
+        request: &MoveChannelParticipantRequest,
+        join_jwt: &str,
+    ) -> Result<MoveChannelParticipantResponse, ApiError> {
+        let src = source_channel_id.trim();
+        if src.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "source channel id must not be empty".to_string(),
+            ));
+        }
+        let target_identity = identity.trim();
+        if target_identity.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "participant identity must not be empty".to_string(),
+            ));
+        }
+        let target_channel = request.target_channel_id.trim();
+        if target_channel.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "target channel id must not be empty".to_string(),
+            ));
+        }
+        if let Some(reason) = request.reason.as_deref() {
+            if reason.chars().count() > 256 {
+                return Err(ApiError::InvalidArgument(
+                    "move reason must be at most 256 characters".to_string(),
+                ));
+            }
+        }
+        let auth_header = build_bearer_header(join_jwt)?;
+        let encoded_channel = percent_encode_path_segment(src);
+        let encoded_identity = percent_encode_path_segment(target_identity);
+        let body = serde_json::to_vec(&MoveChannelParticipantRequest {
+            target_channel_id: target_channel.to_string(),
+            reason: request
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            password: request.password.as_ref().filter(|s| !s.is_empty()).cloned(),
+        })
+        .map_err(|err| ApiError::Json(format!("encode move request: {err}")))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: format!(
+                "{}/api/v1/channels/{encoded_channel}/participants/{encoded_identity}/move",
+                self.base_url
+            ),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secrets(&resp, &[Some(join_jwt), request.password.as_deref()])
+    }
+
+    /// `POST /api/v1/admin/rooms/{roomName}/participants/{identity}/move`
+    ///
+    /// Moderator fallback when `can_moderate_participants` is true and either
+    /// `active_join_token` is absent or the ACL move endpoint returned
+    /// `403 move_permission_denied`.
+    pub fn admin_move_channel_participant(
+        &self,
+        room_name: &str,
+        identity: &str,
+        target_channel_id: &str,
+        reason: Option<&str>,
+        admin_bearer_token: &str,
+    ) -> Result<MoveChannelParticipantResponse, ApiError> {
+        let room = room_name.trim();
+        if room.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "room name must not be empty".to_string(),
+            ));
+        }
+        let target_identity = identity.trim();
+        if target_identity.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "participant identity must not be empty".to_string(),
+            ));
+        }
+        let target_channel = target_channel_id.trim();
+        if target_channel.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "target channel id must not be empty".to_string(),
+            ));
+        }
+        if let Some(r) = reason {
+            if r.chars().count() > 256 {
+                return Err(ApiError::InvalidArgument(
+                    "move reason must be at most 256 characters".to_string(),
+                ));
+            }
+        }
+        let auth_header = build_bearer_header(admin_bearer_token)?;
+        let encoded_room = percent_encode_path_segment(room);
+        let encoded_identity = percent_encode_path_segment(target_identity);
+        let body = serde_json::to_vec(&AdminMoveParticipantRequest {
+            target_channel_id: target_channel.to_string(),
+            reason: reason
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        })
+        .map_err(|err| ApiError::Json(format!("encode admin move request: {err}")))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: format!(
+                "{}/api/v1/admin/rooms/{encoded_room}/participants/{encoded_identity}/move",
+                self.base_url
+            ),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secrets(&resp, &[Some(admin_bearer_token)])
     }
 
     /// `GET /api/v1/presence`
@@ -2277,6 +2531,29 @@ fn decode_json_response_with_secret<T: DeserializeOwned>(
     secret: Option<&str>,
 ) -> Result<T, ApiError> {
     ensure_success_with_secret(resp, secret)?;
+    serde_json::from_slice(&resp.body)
+        .map_err(|err| ApiError::Json(format!("decode response: {err}")))
+}
+
+fn decode_json_response_with_secrets<T: DeserializeOwned>(
+    resp: &HttpResponse,
+    secrets: &[Option<&str>],
+) -> Result<T, ApiError> {
+    if !(200..300).contains(&resp.status) {
+        let mut err = build_http_error_redacted(resp, None);
+        if let ApiError::Http {
+            ref mut message, ..
+        } = err
+        {
+            for secret in secrets.iter().flatten() {
+                let trimmed = secret.trim();
+                if !trimmed.is_empty() {
+                    *message = message.replace(trimmed, "[REDACTED]");
+                }
+            }
+        }
+        return Err(err);
+    }
     serde_json::from_slice(&resp.body)
         .map_err(|err| ApiError::Json(format!("decode response: {err}")))
 }
@@ -3867,5 +4144,171 @@ mod tests {
         assert_eq!(reader.last_event_id(), Some("11"));
         assert!(reader.next_event().expect("eof").is_none());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn effective_permissions_defaults_move_to_false_when_omitted() {
+        let legacy: EffectivePermissions =
+            serde_json::from_str(r#"{"traverse":true,"enter":true,"speak":true}"#)
+                .expect("decode legacy permissions");
+        assert!(!legacy.move_perm);
+        assert!(!legacy.can_move());
+
+        let with_move: EffectivePermissions =
+            serde_json::from_str(r#"{"traverse":true,"enter":true,"move":true}"#)
+                .expect("decode move permissions");
+        assert!(with_move.move_perm);
+        assert!(with_move.can_move());
+
+        let encoded = serde_json::to_string(&with_move).expect("serialize");
+        assert!(encoded.contains(r#""move":true"#));
+    }
+
+    #[test]
+    fn list_channels_with_metadata_decodes_move_permissions() {
+        let body = r#"{"channels":[
+            {"id":"root","parent_id":null,"name":"Lobby","room_name":"mumbo-root","created_at":"2026-12-25T00:00:00Z","my_permissions":{"traverse":true,"enter":true,"move":true}},
+            {"id":"ops","parent_id":"root","name":"Ops","room_name":"mumbo-ops","created_at":"2026-12-25T00:00:00Z","my_permissions":{"traverse":true,"enter":true}},
+            {"id":"legacy","parent_id":"root","name":"Legacy","room_name":"mumbo-legacy","created_at":"2026-12-25T00:00:00Z"}
+        ]}"#;
+        let mock = Arc::new(MockTransport::with_responses(vec![json_response(
+            200, body,
+        )]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock).unwrap();
+        let meta = client
+            .list_channels_with_metadata(Some("join-jwt-1"))
+            .unwrap();
+        assert_eq!(meta.move_permissions.get("root"), Some(&true));
+        assert_eq!(meta.move_permissions.get("ops"), Some(&false));
+        assert_eq!(meta.move_permissions.get("legacy"), Some(&false));
+    }
+
+    #[test]
+    fn move_channel_participant_uses_header_only_auth_and_redacts_secrets() {
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            json_response(
+                200,
+                r#"{"room_name":"mumbo-root","identity":"bob smith","action":"move","ok":true,"target_channel_id":"ops","destination_room":"mumbo-ops","move_mode":"rpc_switch","request_id":"req-1"}"#,
+            ),
+            json_response(
+                403,
+                r#"{"error":{"code":"invalid_channel_password","message":"bad password super-secret-pw and secret-join-jwt"}}"#,
+            ),
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock.clone()).unwrap();
+        let req = MoveChannelParticipantRequest {
+            target_channel_id: "ops".to_string(),
+            reason: Some("team sync".to_string()),
+            password: Some("super-secret-pw".to_string()),
+        };
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("super-secret-pw"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let res = client
+            .move_channel_participant("root/a", "bob smith", &req, "secret-join-jwt")
+            .expect("move ok");
+        assert!(res.ok);
+        assert_eq!(res.move_mode.as_deref(), Some("rpc_switch"));
+
+        let err = client
+            .move_channel_participant("root/a", "bob smith", &req, "secret-join-jwt")
+            .expect_err("expected 403");
+        assert_eq!(
+            channel_password_error(&err),
+            Some(ChannelPasswordError::Invalid)
+        );
+        let msg = err.to_string();
+        assert!(!msg.contains("super-secret-pw"));
+        assert!(!msg.contains("secret-join-jwt"));
+        assert!(msg.contains("[REDACTED]"));
+
+        let recorded = mock.recorded();
+        assert_eq!(recorded.len(), 2);
+        let r0 = &recorded[0];
+        assert_eq!(r0.method, "POST");
+        assert_eq!(
+            r0.url,
+            "http://127.0.0.1:8080/api/v1/channels/root%2Fa/participants/bob%20smith/move"
+        );
+        assert!(!r0.url.contains("secret-join-jwt"));
+        assert!(!r0.url.contains("identity="));
+        assert!(
+            r0.headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("authorization")
+                    && v == "Bearer secret-join-jwt")
+        );
+        assert!(!r0
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("x-mumbo-identity")));
+        let body_json: serde_json::Value =
+            serde_json::from_slice(r0.body.as_deref().unwrap()).unwrap();
+        assert!(body_json.get("identity").is_none());
+        assert_eq!(body_json["target_channel_id"], "ops");
+        assert_eq!(body_json["reason"], "team sync");
+        assert_eq!(body_json["password"], "super-secret-pw");
+    }
+
+    #[test]
+    fn move_channel_participant_rejects_malformed_token_and_long_reason() {
+        let mock = Arc::new(MockTransport::with_responses(vec![]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock).unwrap();
+        let req = MoveChannelParticipantRequest {
+            target_channel_id: "ops".to_string(),
+            reason: None,
+            password: None,
+        };
+        assert!(client
+            .move_channel_participant("root", "bob", &req, "")
+            .is_err());
+        assert!(client
+            .move_channel_participant("root", "bob", &req, "bad\ntoken")
+            .is_err());
+        let long_req = MoveChannelParticipantRequest {
+            target_channel_id: "ops".to_string(),
+            reason: Some("x".repeat(257)),
+            password: None,
+        };
+        assert!(client
+            .move_channel_participant("root", "bob", &long_req, "valid-token")
+            .is_err());
+    }
+
+    #[test]
+    fn admin_move_channel_participant_uses_admin_endpoint_without_password_field() {
+        let mock = Arc::new(MockTransport::with_responses(vec![json_response(
+            200,
+            r#"{"room_name":"mumbo-root","identity":"bob","action":"move","ok":true,"target_channel_id":"ops","destination_room":"mumbo-ops","move_mode":"sfu_move"}"#,
+        )]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock.clone()).unwrap();
+        let res = client
+            .admin_move_channel_participant(
+                "mumbo-root",
+                "bob",
+                "ops",
+                Some("mod move"),
+                "admin-tok-1",
+            )
+            .expect("admin move ok");
+        assert!(res.ok);
+        assert_eq!(res.move_mode.as_deref(), Some("sfu_move"));
+
+        let recorded = mock.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].url,
+            "http://127.0.0.1:8080/api/v1/admin/rooms/mumbo-root/participants/bob/move"
+        );
+        assert!(recorded[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer admin-tok-1"));
+        let body_json: serde_json::Value =
+            serde_json::from_slice(recorded[0].body.as_deref().unwrap()).unwrap();
+        assert!(body_json.get("password").is_none());
+        assert_eq!(body_json["target_channel_id"], "ops");
+        assert_eq!(body_json["reason"], "mod move");
     }
 }

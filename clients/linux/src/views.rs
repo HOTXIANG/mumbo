@@ -60,13 +60,13 @@ use crate::attachments::{
     PENDING_TILE_MAX_HEIGHT, PENDING_TILE_MAX_WIDTH,
 };
 use crate::chat_presentation::{
-    classify_message_positions, decide_clipboard_paste, format_time_separator_label,
-    format_unread_badge, partition_image_filenames, paste_rejection_message,
-    resolve_delivery_caption_with_receipts, should_allow_timeline_timestamp_swipe,
-    should_show_scroll_to_bottom, should_show_send_button, should_show_time_separator,
-    typing_accessibility_summary, typing_dot_offset, typing_dot_opacity, BubblePosition,
-    PasteDecision, SCROLL_TO_BOTTOM_BUTTON_SIZE, TAIL_HEIGHT, TAIL_WIDTH, TYPING_DOT_DIAMETER,
-    TYPING_DOT_SPACING,
+    classify_message_positions, decide_clipboard_paste, default_sender_pill_metrics,
+    format_time_separator_label, format_unread_badge, partition_image_filenames,
+    paste_rejection_message, resolve_delivery_caption_with_receipts,
+    should_allow_timeline_timestamp_swipe, should_show_scroll_to_bottom, should_show_send_button,
+    should_show_time_separator, typing_accessibility_summary, typing_dot_offset,
+    typing_dot_opacity, BubblePosition, PasteDecision, SCROLL_TO_BOTTOM_BUTTON_SIZE, TAIL_HEIGHT,
+    TAIL_WIDTH, TYPING_DOT_DIAMETER, TYPING_DOT_SPACING,
 };
 use crate::hotkey::{PttReleaseReason, PttSource};
 use crate::image_gallery::{
@@ -78,12 +78,15 @@ use crate::live_stage_view::{
 };
 use crate::photo_stack::{build_media_group, PhotoStackOptions};
 use crate::state::{
-    derive_tray_menu_state, device_picker_selection, format_bitrate_tier_label,
-    format_dbfs_percent_label, format_user_count, format_volume_percent, ping_quality_class,
+    derive_tray_menu_state, describe_move_error, device_picker_selection,
+    execute_participant_move_with_fallback, format_bitrate_tier_label, format_dbfs_percent_label,
+    format_user_count, format_volume_percent, move_error_needs_password_prompt,
+    participant_move_scope_matches, ping_quality_class, resolve_participant_move_action,
     selectable_bitrate_tiers_bps, should_show_message_header, system_default_display_label,
-    AppearanceMode, ChannelMessage, MumboSessionState, PreferencesTab, ServerBookmark,
-    SessionError, SessionSnapshot, ToastMessage, ToastSeverity, TrayVoiceStatus, VadDetectionMode,
-    MAX_VAD_HOLD_MS, SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
+    AppearanceMode, ChannelMessage, DraggedParticipant, MoveScopeGuard, MumboSessionState,
+    ParticipantMoveAction, PreferencesTab, ServerBookmark, SessionError, SessionSnapshot,
+    SidebarSearchState, ToastMessage, ToastSeverity, TrayVoiceStatus, VadDetectionMode,
+    MAX_VAD_HOLD_MS, SIDEBAR_SEARCH_PULL_THRESHOLD_PX, SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
 };
 use crate::voice::{
     default_voice_transport, sanitize_switch_error, ChannelSwitchPhase, LoopbackMode,
@@ -189,17 +192,77 @@ const NEOMUMBLE_CSS: &str = r#"
     min-height: 22px;
     padding: 2px 8px;
     margin: 1px 8px;
+    background-color: transparent;
+    border: none;
 }
-.mumbo-speaking-ring {
+/* Loaded circular avatar image talking ring & soft glow (zero row fill) */
+.mumbo-avatar-circle-idle {
     border-radius: 999px;
-    padding: 2px;
-    border: 2px solid #34c759;
-    box-shadow: 0 0 6px rgba(52, 199, 89, 0.45);
+    padding: 0;
+    border: 1.75px solid transparent;
+    box-shadow: none;
 }
-.mumbo-idle-ring {
+.mumbo-light .mumbo-avatar-circle-speaking {
     border-radius: 999px;
-    padding: 2px;
-    border: 2px solid transparent;
+    padding: 0;
+    border: 1.75px solid #34c759;
+    box-shadow: 0 0 8px rgba(52, 199, 89, 0.68);
+    transition: border-color 100ms ease-out, box-shadow 100ms ease-out;
+}
+.mumbo-dark .mumbo-avatar-circle-speaking {
+    border-radius: 999px;
+    padding: 0;
+    border: 1.75px solid #30d158;
+    box-shadow: 0 0 8px rgba(48, 209, 88, 0.68);
+    transition: border-color 100ms ease-out, box-shadow 100ms ease-out;
+}
+/* Avatar-less bare silhouette icon (strictly zero background circle or ring) */
+.mumbo-avatar-bare-idle {
+    background: none;
+    border: none;
+    padding: 0;
+    box-shadow: none;
+    color: alpha(@window_fg_color, 0.55);
+}
+.mumbo-light .mumbo-avatar-bare-speaking {
+    background: none;
+    border: none;
+    padding: 0;
+    box-shadow: none;
+    color: #34c759;
+    filter: drop-shadow(0 0 5px rgba(52, 199, 89, 0.72));
+    transition: color 100ms ease-out, filter 100ms ease-out;
+}
+.mumbo-dark .mumbo-avatar-bare-speaking {
+    background: none;
+    border: none;
+    padding: 0;
+    box-shadow: none;
+    color: #30d158;
+    filter: drop-shadow(0 0 5px rgba(48, 209, 88, 0.72));
+    transition: color 100ms ease-out, filter 100ms ease-out;
+}
+.mumbo-channel-drop-target {
+    background-color: rgba(10, 132, 255, 0.14);
+}
+.mumbo-light .mumbo-channel-drop-target {
+    border: 1.75px solid #0066cc;
+}
+.mumbo-dark .mumbo-channel-drop-target {
+    border: 1.75px solid #0a84ff;
+}
+.mumbo-search-capsule {
+    border-radius: 999px;
+    min-height: 30px;
+    padding: 0 10px;
+}
+.mumbo-dark .mumbo-search-capsule {
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+}
+.mumbo-light .mumbo-search-capsule {
+    background-color: rgba(0, 0, 0, 0.06);
+    border: 1px solid rgba(0, 0, 0, 0.08);
 }
 
 .mumbo-pill {
@@ -218,9 +281,13 @@ const NEOMUMBLE_CSS: &str = r#"
     background-color: rgba(255, 59, 48, 0.22);
     color: #ff3b30;
 }
-.mumbo-badge-e2ee {
+.mumbo-dark .mumbo-badge-e2ee {
     background-color: rgba(10, 132, 255, 0.18);
-    color: #0a84ff;
+    color: #66b2ff;
+}
+.mumbo-light .mumbo-badge-e2ee {
+    background-color: rgba(0, 102, 204, 0.14);
+    color: #0066cc;
 }
 .mumbo-badge-warn {
     background-color: rgba(255, 149, 0, 0.18);
@@ -274,15 +341,25 @@ const NEOMUMBLE_CSS: &str = r#"
     background-color: rgba(255, 59, 48, 0.24);
     color: #ff3b30;
 }
-.mumbo-red-capsule {
-    background-color: rgba(255, 59, 48, 0.62);
-    color: #ffffff;
+/* Icon-only red hangup inside #474 minimal 3-button audio pill (zero solid capsule) */
+.mumbo-leave-icon-btn {
+    background: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
     border-radius: 999px;
+    min-width: 28px;
     min-height: 28px;
-    padding: 0 10px;
+    padding: 0 6px;
 }
-.mumbo-red-capsule:hover {
-    background-color: rgba(255, 59, 48, 0.78);
+.mumbo-light .mumbo-leave-icon-btn {
+    color: #ff3b30;
+}
+.mumbo-dark .mumbo-leave-icon-btn {
+    color: #ff453a;
+}
+.mumbo-leave-icon-btn:hover {
+    background-color: rgba(255, 59, 48, 0.12);
 }
 
 .mumbo-ptt-btn {
@@ -308,11 +385,18 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 6px 10px;
 }
 
+/* Concentric sender header pill: equal leading/top/bottom inset (3px), trailing (10px) */
 .mumbo-sender-pill {
     border-radius: 999px;
-    padding: 3px 10px;
+    padding: 3px 10px 3px 3px;
     font-size: 11px;
     font-weight: 600;
+}
+.mumbo-sender-pill-local {
+    padding: 3px 3px 3px 10px;
+}
+.mumbo-sender-pill-pm {
+    padding: 4px 10px;
 }
 .mumbo-dark .mumbo-sender-pill {
     background-color: rgba(255, 255, 255, 0.09);
@@ -324,6 +408,27 @@ const NEOMUMBLE_CSS: &str = r#"
     border: 1px solid rgba(0, 0, 0, 0.08);
     box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
     color: rgba(28, 28, 30, 0.86);
+}
+.mumbo-sender-avatar {
+    border-radius: 999px;
+    font-size: 9px;
+    font-weight: 700;
+    color: #ffffff;
+    background-color: #636366;
+}
+.mumbo-sender-avatar-local {
+    background-color: #0066cc;
+    color: #ffffff;
+}
+.mumbo-light .mumbo-sender-name-local {
+    color: #0066cc;
+}
+.mumbo-dark .mumbo-sender-name-local {
+    color: #66b2ff;
+}
+.mumbo-sender-time {
+    color: alpha(@window_fg_color, 0.58);
+    font-weight: 400;
 }
 
 .mumbo-system-pill {
@@ -985,7 +1090,10 @@ const NEOMUMBLE_CSS: &str = r#"
     background-color: #0a84ff;
 }
 .mumbo-reduced-motion .mumbo-channel-row-switching,
-.mumbo-reduced-motion .mumbo-switch-pill {
+.mumbo-reduced-motion .mumbo-switch-pill,
+.mumbo-reduced-motion .mumbo-avatar-circle-speaking,
+.mumbo-reduced-motion .mumbo-avatar-bare-speaking,
+.mumbo-reduced-motion .mumbo-channel-drop-target {
     transition: none;
     animation: none;
 }
@@ -1031,6 +1139,15 @@ const SNI_INTERFACE_XML: &str = r#"
 struct UiUpdate {
     snapshot: SessionSnapshot,
     toast: Option<ToastMessage>,
+}
+
+#[derive(Debug)]
+struct MovePasswordPrompt {
+    scope: MoveScopeGuard,
+    source_channel_id: String,
+    identity: String,
+    target_channel_id: String,
+    invalid_retry: bool,
 }
 
 struct TraySharedState {
@@ -1283,6 +1400,8 @@ struct Widgets {
     favourites_box: gtk::Box,
     recent_box: gtk::Box,
     recent_heading: gtk::Label,
+    search_revealer: gtk::Revealer,
+    search_entry: gtk::SearchEntry,
     channel_tree_box: gtk::Box,
     server_url_entry: gtk::Entry,
     identity_entry: gtk::Entry,
@@ -1374,6 +1493,10 @@ struct UiContext {
     typing_participants: RefCell<Vec<String>>,
     typing_tick_id: RefCell<Option<gtk::TickCallbackId>>,
     typing_phase_start: Cell<Option<i64>>,
+    search_state: RefCell<SidebarSearchState>,
+    search_pull_accum: Cell<f64>,
+    move_password_tx: mpsc::Sender<MovePasswordPrompt>,
+    move_password_rx: RefCell<mpsc::Receiver<MovePasswordPrompt>>,
     #[cfg(debug_assertions)]
     _mcp_bridge: RefCell<Option<mumbo_core::mcp_http::McpHttpBridgeHandle>>,
 }
@@ -1392,6 +1515,7 @@ pub fn build_main_window(app: &adw::Application) {
         .unwrap_or_else(ServerBookmark::default_local);
     let session = Arc::new(Mutex::new(initial_session));
     let (tx, rx) = mpsc::channel::<UiUpdate>();
+    let (move_password_tx, move_password_rx) = mpsc::channel::<MovePasswordPrompt>();
 
     #[cfg(debug_assertions)]
     let mcp_bridge = spawn_debug_mcp_bridge();
@@ -1473,13 +1597,21 @@ pub fn build_main_window(app: &adw::Application) {
     welcome_scroll.set_vexpand(true);
     welcome_scroll.set_child(Some(&welcome_sidebar));
 
-    // Connected sidebar: search + indented channel tree with nested participants + create + PTT.
+    // Connected sidebar: hidden-by-default pull-to-reveal / Ctrl+F capsule search + channel tree.
     let search_entry = gtk::SearchEntry::new();
-    search_entry.set_placeholder_text(Some("Filter channels…"));
+    search_entry.set_placeholder_text(Some("Filter channels or users"));
+    search_entry.add_css_class("mumbo-search-capsule");
+    search_entry.update_property(&[gtk::accessible::Property::Label("Filter channels or users")]);
     search_entry.set_margin_start(10);
     search_entry.set_margin_end(10);
     search_entry.set_margin_top(8);
     search_entry.set_margin_bottom(6);
+
+    let search_revealer = gtk::Revealer::new();
+    search_revealer.set_transition_type(gtk::RevealerTransitionType::SlideDown);
+    search_revealer.set_transition_duration(if animations_enabled() { 180 } else { 0 });
+    search_revealer.set_reveal_child(false);
+    search_revealer.set_child(Some(&search_entry));
 
     let channel_tree_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
     channel_tree_box.set_margin_start(6);
@@ -1514,7 +1646,7 @@ pub fn build_main_window(app: &adw::Application) {
     ptt_button.set_visible(false);
 
     let connected_sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    connected_sidebar.append(&search_entry);
+    connected_sidebar.append(&search_revealer);
     connected_sidebar.append(&channel_scroll);
     connected_sidebar.append(&create_row);
     connected_sidebar.append(&ptt_button);
@@ -1621,7 +1753,9 @@ pub fn build_main_window(app: &adw::Application) {
 
     let leave_button = gtk::Button::from_icon_name("call-stop-symbolic");
     leave_button.set_tooltip_text(Some("Leave Voice"));
-    leave_button.add_css_class("mumbo-red-capsule");
+    leave_button.update_property(&[gtk::accessible::Property::Label("Leave Voice")]);
+    leave_button.add_css_class("flat");
+    leave_button.add_css_class("mumbo-leave-icon-btn");
     leave_button.set_sensitive(false);
     leave_button.set_visible(false);
 
@@ -1930,6 +2064,8 @@ pub fn build_main_window(app: &adw::Application) {
         favourites_box,
         recent_box,
         recent_heading,
+        search_revealer: search_revealer.clone(),
+        search_entry: search_entry.clone(),
         channel_tree_box,
         server_url_entry,
         identity_entry,
@@ -2012,6 +2148,10 @@ pub fn build_main_window(app: &adw::Application) {
         typing_participants: RefCell::new(Vec::new()),
         typing_tick_id: RefCell::new(None),
         typing_phase_start: Cell::new(None),
+        search_state: RefCell::new(SidebarSearchState::default()),
+        search_pull_accum: Cell::new(0.0),
+        move_password_tx,
+        move_password_rx: RefCell::new(move_password_rx),
         #[cfg(debug_assertions)]
         _mcp_bridge: RefCell::new(mcp_bridge),
     });
@@ -2215,6 +2355,26 @@ pub fn build_main_window(app: &adw::Application) {
         while let Ok(update) = rx.try_recv() {
             apply_update(&ctx_poll, update);
         }
+        let mut pending_prompts = Vec::new();
+        while let Ok(prompt) = ctx_poll.move_password_rx.borrow().try_recv() {
+            pending_prompts.push(prompt);
+        }
+        for prompt in pending_prompts {
+            let scope_ok = ctx_poll
+                .session
+                .lock()
+                .map(|g| participant_move_scope_matches(&g, &prompt.scope))
+                .unwrap_or(false);
+            if scope_ok {
+                open_move_password_dialog(
+                    &ctx_poll,
+                    prompt.source_channel_id,
+                    prompt.identity,
+                    prompt.target_channel_id,
+                    prompt.invalid_retry,
+                );
+            }
+        }
         let maybe_voice_snapshot = if let Ok(mut guard) = ctx_poll.session.try_lock() {
             let _ = guard.check_ptt_failsafe();
             let preview_active = guard.is_local_mic_preview_active();
@@ -2275,6 +2435,57 @@ pub fn build_main_window(app: &adw::Application) {
     install_blank_area_blur(&ctx.widgets.messages_scroll, &window);
     install_blank_area_blur(&switch_status_bar, &window);
     install_blank_area_blur(&connected_sidebar, &window);
+
+    // Pull-to-reveal capsule search on channel sidebar overscroll / top wheel pull.
+    {
+        let ctx_ov = Rc::clone(&ctx);
+        channel_scroll.connect_edge_overshot(move |_, pos| {
+            if pos == gtk::PositionType::Top {
+                let changed = ctx_ov
+                    .search_state
+                    .borrow_mut()
+                    .reveal_from_pull(SIDEBAR_SEARCH_PULL_THRESHOLD_PX);
+                if changed {
+                    sync_sidebar_search_visibility(&ctx_ov);
+                }
+            }
+        });
+        let scroll_ctrl =
+            gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        let ctx_sc = Rc::clone(&ctx);
+        let cs_weak = channel_scroll.downgrade();
+        scroll_ctrl.connect_scroll(move |_, _dx, dy| {
+            let Some(cs) = cs_weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let at_top = cs.vadjustment().value() <= 0.5;
+            if at_top && dy < 0.0 {
+                let next_accum = ctx_sc.search_pull_accum.get() + (-dy) * 24.0;
+                ctx_sc.search_pull_accum.set(next_accum);
+                let revealed = ctx_sc
+                    .search_state
+                    .borrow_mut()
+                    .reveal_from_pull(next_accum);
+                if revealed {
+                    ctx_sc.search_pull_accum.set(0.0);
+                    sync_sidebar_search_visibility(&ctx_sc);
+                }
+            } else if dy > 0.0 {
+                ctx_sc.search_pull_accum.set(0.0);
+                let was_shown = ctx_sc.search_state.borrow().should_show();
+                let (is_empty, is_focused) = {
+                    let st = ctx_sc.search_state.borrow();
+                    (st.query.is_empty(), st.is_focused)
+                };
+                if was_shown && is_empty && !is_focused {
+                    ctx_sc.search_state.borrow_mut().dismiss_if_empty();
+                    sync_sidebar_search_visibility(&ctx_sc);
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        channel_scroll.add_controller(scroll_ctrl);
+    }
 
     // Timeline left-swipe timestamp peek, strictly deconflicted against Photo Stack drags.
     {
@@ -2616,6 +2827,16 @@ fn wire_app_actions(app: &adw::Application, ctx: &Rc<UiContext>) {
     app.add_action(&prefs_action);
     app.set_accels_for_action("app.preferences", &["<Ctrl>comma"]);
 
+    let focus_search_action = gio::SimpleAction::new("focus-search", None);
+    let ctx_fs = Rc::clone(ctx);
+    focus_search_action.connect_activate(move |_, _| {
+        ctx_fs.search_state.borrow_mut().activate_shortcut();
+        sync_sidebar_search_visibility(&ctx_fs);
+        ctx_fs.widgets.search_entry.grab_focus();
+    });
+    app.add_action(&focus_search_action);
+    app.set_accels_for_action("app.focus-search", &["<Ctrl>f"]);
+
     let quit_action = gio::SimpleAction::new("quit", None);
     let ctx_q = Rc::clone(ctx);
     let app_q = app.clone();
@@ -2851,6 +3072,7 @@ fn wire_signals(
                 }
                 guard.apply_refreshed_channels(meta.channels);
                 guard.set_channel_capabilities(meta.capabilities);
+                guard.set_channel_move_permissions(meta.move_permissions);
                 guard.apply_channel_read_summaries(&meta.read_summaries);
                 if let Some(p) = presence {
                     guard.apply_refreshed_presence(p);
@@ -2871,10 +3093,12 @@ fn wire_signals(
         });
     });
 
-    // Search filter (ancestor-preserving filter in state.rs).
+    // Search filter (ancestor-preserving filter in state.rs + v3 collapsible capsule).
     let ctx_c = Rc::clone(ctx);
     search_entry.connect_search_changed(move |entry| {
         let query = entry.text().to_string();
+        ctx_c.search_state.borrow_mut().set_query(query.clone());
+        sync_sidebar_search_visibility(&ctx_c);
         if let Ok(mut state) = ctx_c.session.lock() {
             state.set_search_query(query);
             let snapshot = state.snapshot();
@@ -2882,6 +3106,31 @@ fn wire_signals(
             apply_snapshot(&ctx_c, snapshot);
         }
     });
+    let search_focus = gtk::EventControllerFocus::new();
+    let ctx_sf_in = Rc::clone(ctx);
+    search_focus.connect_enter(move |_| {
+        ctx_sf_in.search_state.borrow_mut().set_focused(true);
+        sync_sidebar_search_visibility(&ctx_sf_in);
+    });
+    let ctx_sf_out = Rc::clone(ctx);
+    search_focus.connect_leave(move |_| {
+        ctx_sf_out.search_state.borrow_mut().set_focused(false);
+        sync_sidebar_search_visibility(&ctx_sf_out);
+    });
+    search_entry.add_controller(search_focus);
+    let search_key = gtk::EventControllerKey::new();
+    let ctx_sk = Rc::clone(ctx);
+    search_key.connect_key_pressed(move |_, key, _, _| {
+        if key == gdk::Key::Escape {
+            ctx_sk.search_state.borrow_mut().clear_and_dismiss();
+            ctx_sk.widgets.search_entry.set_text("");
+            sync_sidebar_search_visibility(&ctx_sk);
+            gtk::prelude::GtkWindowExt::set_focus(&ctx_sk.widgets.window, None::<&gtk::Widget>);
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    search_entry.add_controller(search_key);
 
     // Switch failure pill Retry & Dismiss buttons.
     let ctx_retry = Rc::clone(ctx);
@@ -2976,6 +3225,7 @@ fn wire_signals(
                 }
                 guard.apply_created_channel(created, meta.channels);
                 guard.set_channel_capabilities(meta.capabilities);
+                guard.set_channel_move_permissions(meta.move_permissions);
                 guard.apply_channel_read_summaries(&meta.read_summaries);
                 Ok(())
             })();
@@ -3254,6 +3504,7 @@ fn initiate_connect(ctx: &Rc<UiContext>, bookmark: ServerBookmark) {
             )?;
             guard.set_server_capabilities(server_caps);
             guard.set_channel_capabilities(meta.capabilities);
+            guard.set_channel_move_permissions(meta.move_permissions);
             guard.apply_channel_read_summaries(&meta.read_summaries);
             connected_sse = Some((
                 client,
@@ -4753,6 +5004,12 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         ctx.widgets.content_title.set_subtitle("Welcome");
         ctx.widgets.leave_button.set_visible(false);
         ctx.widgets.leave_button.set_sensitive(false);
+        ctx.search_state.borrow_mut().reset();
+        ctx.search_pull_accum.set(0.0);
+        if !ctx.widgets.search_entry.text().is_empty() {
+            ctx.widgets.search_entry.set_text("");
+        }
+        sync_sidebar_search_visibility(ctx);
         ctx.last_live_fetch_channel.borrow_mut().take();
         cancel_read_cursor_debounce(ctx);
         if let Ok(mut th) = ctx.read_cursor_throttle.lock() {
@@ -5396,9 +5653,86 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
             popover.popup();
         });
         row_btn.add_controller(right_click);
+
+        // Drop target for dragging a participant row onto this channel (#534).
+        let drop_target = gtk::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
+        let row_enter = row_btn.downgrade();
+        drop_target.connect_enter(move |_, _, _| {
+            if let Some(btn) = row_enter.upgrade() {
+                btn.add_css_class("mumbo-channel-drop-target");
+            }
+            gdk::DragAction::MOVE
+        });
+        let row_leave = row_btn.downgrade();
+        drop_target.connect_leave(move |_| {
+            if let Some(btn) = row_leave.upgrade() {
+                btn.remove_css_class("mumbo-channel-drop-target");
+            }
+        });
+        let row_drop = row_btn.downgrade();
+        let ctx_drop = Rc::clone(ctx);
+        let target_ch_id = ch.id.clone();
+        drop_target.connect_drop(move |_, value, _, _| {
+            if let Some(btn) = row_drop.upgrade() {
+                btn.remove_css_class("mumbo-channel-drop-target");
+            }
+            let Ok(raw) = value.get::<String>() else {
+                return false;
+            };
+            let Some(payload) = DraggedParticipant::decode_payload(&raw) else {
+                return false;
+            };
+            let (local_id, can_mod, move_perms) = {
+                let snap = ctx_drop.latest_snapshot.borrow();
+                (
+                    snap.local_identity.clone(),
+                    snap.can_moderate_participants,
+                    snap.channel_move_permissions.clone(),
+                )
+            };
+            match resolve_participant_move_action(
+                local_id.as_deref(),
+                &payload.identity,
+                &payload.source_channel_id,
+                &target_ch_id,
+                can_mod,
+                &move_perms,
+            ) {
+                Ok(ParticipantMoveAction::JoinSelf { target_channel_id }) => {
+                    initiate_channel_switch(&ctx_drop, target_channel_id);
+                    true
+                }
+                Ok(ParticipantMoveAction::MovePeer {
+                    source_channel_id,
+                    identity,
+                    target_channel_id,
+                }) => {
+                    execute_participant_move_async(
+                        &ctx_drop,
+                        source_channel_id,
+                        identity,
+                        target_channel_id,
+                        None,
+                    );
+                    true
+                }
+                Err(reject) => {
+                    if reject != crate::state::MoveRejectReason::SameChannel {
+                        let toast = adw::Toast::builder()
+                            .title(reject.user_message())
+                            .use_markup(false)
+                            .build();
+                        ctx_drop.widgets.toast_overlay.add_toast(toast);
+                    }
+                    false
+                }
+            }
+        });
+        row_btn.add_controller(drop_target);
+
         ctx.widgets.channel_tree_box.append(&row_btn);
 
-        // Nested participant sub-rows with speaking ring + per-user audio popover.
+        // Nested participant sub-rows with avatar-only speaking glow + drag-to-move.
         let mut rendered_ids = std::collections::HashSet::<String>::new();
         for p in snapshot.presence.iter().filter(|p| p.channel_id == ch.id) {
             rendered_ids.insert(p.identity.clone());
@@ -5419,6 +5753,7 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
             let row = build_participant_row(
                 ctx,
                 snapshot,
+                &ch.id,
                 &p.identity,
                 &p.display_name,
                 is_speaking,
@@ -5437,6 +5772,7 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
                 let row = build_participant_row(
                     ctx,
                     snapshot,
+                    &ch.id,
                     &lp.identity,
                     &lp.display_name,
                     if lp.is_local {
@@ -5458,6 +5794,7 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
 fn build_participant_row(
     ctx: &Rc<UiContext>,
     snapshot: &SessionSnapshot,
+    source_channel_id: &str,
     identity: &str,
     display_name: &str,
     is_speaking: bool,
@@ -5469,16 +5806,31 @@ fn build_participant_row(
     row.add_css_class("mumbo-user-row");
     row.set_margin_start(6 + indent);
 
-    let avatar_wrap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    avatar_wrap.add_css_class(if is_speaking {
-        "mumbo-speaking-ring"
+    // Avatar-only speaking glow: bare silhouette icon when no avatar image URL exists
+    // (zero circle behind it); circular edge ring + soft glow when an avatar image exists.
+    if snapshot.participant_avatar_url(identity).is_some() {
+        let avatar_wrap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        avatar_wrap.set_valign(gtk::Align::Center);
+        avatar_wrap.add_css_class(if is_speaking {
+            "mumbo-avatar-circle-speaking"
+        } else {
+            "mumbo-avatar-circle-idle"
+        });
+        let avatar = gtk::Image::from_icon_name("avatar-default-symbolic");
+        avatar.set_pixel_size(16);
+        avatar_wrap.append(&avatar);
+        row.append(&avatar_wrap);
     } else {
-        "mumbo-idle-ring"
-    });
-    let avatar = gtk::Image::from_icon_name("avatar-default-symbolic");
-    avatar.set_pixel_size(14);
-    avatar_wrap.append(&avatar);
-    row.append(&avatar_wrap);
+        let avatar = gtk::Image::from_icon_name("avatar-default-symbolic");
+        avatar.set_pixel_size(14);
+        avatar.set_valign(gtk::Align::Center);
+        avatar.add_css_class(if is_speaking {
+            "mumbo-avatar-bare-speaking"
+        } else {
+            "mumbo-avatar-bare-idle"
+        });
+        row.append(&avatar);
+    }
 
     let name_lbl = gtk::Label::new(Some(display_name));
     name_lbl.set_xalign(0.0);
@@ -5505,6 +5857,66 @@ fn build_participant_row(
         row.append(&state_icon);
     }
 
+    // Drag-to-move source + right-click "Move to Channel…" fallback when allowed.
+    let can_move_anywhere = snapshot.can_move_any_participant(identity, source_channel_id);
+    if can_move_anywhere {
+        let payload = DraggedParticipant {
+            identity: identity.to_string(),
+            source_channel_id: source_channel_id.to_string(),
+            display_name: display_name.to_string(),
+        }
+        .encode_payload();
+        let drag_source = gtk::DragSource::new();
+        drag_source.set_actions(gdk::DragAction::MOVE);
+        drag_source.connect_prepare(move |_, _, _| {
+            Some(gdk::ContentProvider::for_value(&payload.to_value()))
+        });
+        row.add_controller(drag_source);
+
+        let right_click = gtk::GestureClick::new();
+        right_click.set_button(3);
+        let row_weak = row.downgrade();
+        let ctx_menu = Rc::clone(ctx);
+        let id_menu = identity.to_string();
+        let name_menu = display_name.to_string();
+        let src_menu = source_channel_id.to_string();
+        right_click.connect_pressed(move |_, _, x, y| {
+            let Some(anchor) = row_weak.upgrade() else {
+                return;
+            };
+            let menu_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            menu_box.set_margin_start(6);
+            menu_box.set_margin_end(6);
+            menu_box.set_margin_top(6);
+            menu_box.set_margin_bottom(6);
+            let popover = gtk::Popover::new();
+            popover.set_parent(&anchor);
+            popover.set_has_arrow(false);
+            popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+
+            let move_item = make_overflow_menu_button("Move to Channel…", false);
+            let a11y_label = format!("Move {name_menu} to channel");
+            move_item.update_property(&[gtk::accessible::Property::Label(&a11y_label)]);
+            let pop_m = popover.clone();
+            let ctx_m = Rc::clone(&ctx_menu);
+            let id_m = id_menu.clone();
+            let name_m = name_menu.clone();
+            let src_m = src_menu.clone();
+            move_item.connect_clicked(move |_| {
+                pop_m.popdown();
+                open_move_participant_dialog(&ctx_m, id_m.clone(), name_m.clone(), src_m.clone());
+            });
+            menu_box.append(&move_item);
+
+            popover.set_child(Some(&menu_box));
+            popover.connect_closed(|p| {
+                p.unparent();
+            });
+            popover.popup();
+        });
+        row.add_controller(right_click);
+    }
+
     // Per-user audio settings popover button (0%-300% magnetic snap, local mute, reset).
     let popover_btn = gtk::MenuButton::new();
     popover_btn.set_icon_name("audio-volume-high-symbolic");
@@ -5515,6 +5927,332 @@ fn build_participant_row(
     row.append(&popover_btn);
 
     row
+}
+
+fn sync_sidebar_search_visibility(ctx: &Rc<UiContext>) {
+    let show = ctx.search_state.borrow().should_show();
+    let duration = if animations_enabled() { 180 } else { 0 };
+    ctx.widgets
+        .search_revealer
+        .set_transition_duration(duration);
+    ctx.widgets.search_revealer.set_reveal_child(show);
+}
+
+fn execute_participant_move_async(
+    ctx: &Rc<UiContext>,
+    source_channel_id: String,
+    identity: String,
+    target_channel_id: String,
+    password: Option<String>,
+) {
+    let (client, scope, source_room_name, join_token, can_moderate, admin_token) =
+        match ctx.session.lock() {
+            Ok(guard) => {
+                let Some(client) = guard.api_client() else {
+                    return;
+                };
+                let source_room_name = guard
+                    .flat_channels()
+                    .iter()
+                    .find(|e| e.channel.id == source_channel_id)
+                    .map(|e| e.channel.room_name.clone())
+                    .unwrap_or_default();
+                let scope = MoveScopeGuard {
+                    epoch: guard.connection_epoch(),
+                    scope_gen: guard.session_scope_generation(),
+                    server_key: guard.server_key(),
+                    local_identity: guard.local_identity().map(str::to_string),
+                    active_join_token: guard.active_join_token().map(str::to_string),
+                };
+                let join_token = scope.active_join_token.clone();
+                let can_moderate = guard.can_moderate_participants();
+                let admin_token = guard.admin_move_bearer_token().map(str::to_string);
+                (
+                    client,
+                    scope,
+                    source_room_name,
+                    join_token,
+                    can_moderate,
+                    admin_token,
+                )
+            }
+            Err(_) => return,
+        };
+
+    let pw_tx = ctx.move_password_tx.clone();
+    spawn_background_task(ctx, move |session, tx| {
+        let move_res = execute_participant_move_with_fallback(
+            &client,
+            &source_channel_id,
+            &source_room_name,
+            &identity,
+            &target_channel_id,
+            None,
+            password.as_deref(),
+            join_token.as_deref(),
+            can_moderate,
+            admin_token.as_deref(),
+        );
+        drop(password);
+
+        match move_res {
+            Ok(_) => {
+                let meta = client
+                    .list_channels_with_metadata(join_token.as_deref())
+                    .ok();
+                let presence = client.list_presence().ok();
+                let snapshot = match session.lock() {
+                    Ok(mut guard) => {
+                        if !participant_move_scope_matches(&guard, &scope) {
+                            return;
+                        }
+                        if let Some(m) = meta {
+                            guard.apply_refreshed_channels(m.channels);
+                            guard.set_channel_capabilities(m.capabilities);
+                            guard.set_channel_move_permissions(m.move_permissions);
+                            guard.apply_channel_read_summaries(&m.read_summaries);
+                        }
+                        if let Some(p) = presence {
+                            guard.apply_refreshed_presence(p);
+                        }
+                        guard.snapshot()
+                    }
+                    Err(_) => return,
+                };
+                let _ = tx.send(UiUpdate {
+                    snapshot,
+                    toast: Some(ToastMessage {
+                        title: "Participant moved".to_string(),
+                        message: "Moved participant to target channel.".to_string(),
+                        severity: ToastSeverity::Info,
+                    }),
+                });
+            }
+            Err(err) => {
+                let snapshot = match session.lock() {
+                    Ok(guard) => {
+                        if !participant_move_scope_matches(&guard, &scope) {
+                            return;
+                        }
+                        guard.snapshot()
+                    }
+                    Err(_) => return,
+                };
+                if let Some(pw_err) = move_error_needs_password_prompt(&err) {
+                    let _ = pw_tx.send(MovePasswordPrompt {
+                        scope,
+                        source_channel_id,
+                        identity,
+                        target_channel_id,
+                        invalid_retry: pw_err == crate::api::ChannelPasswordError::Invalid,
+                    });
+                    return;
+                }
+                let _ = tx.send(UiUpdate {
+                    snapshot,
+                    toast: Some(ToastMessage {
+                        title: "Move failed".to_string(),
+                        message: describe_move_error(&err),
+                        severity: ToastSeverity::Error,
+                    }),
+                });
+            }
+        }
+    });
+}
+
+fn open_move_participant_dialog(
+    ctx: &Rc<UiContext>,
+    identity: String,
+    display_name: String,
+    source_channel_id: String,
+) {
+    let win = adw::Window::builder()
+        .transient_for(&ctx.widgets.window)
+        .modal(true)
+        .default_width(340)
+        .default_height(400)
+        .title(format!("Move {display_name}"))
+        .build();
+
+    let header = adw::HeaderBar::new();
+    let cancel_btn = gtk::Button::with_label("Cancel");
+    let win_cancel = win.clone();
+    cancel_btn.connect_clicked(move |_| win_cancel.close());
+    header.pack_start(&cancel_btn);
+
+    let filter_entry = gtk::SearchEntry::new();
+    filter_entry.set_placeholder_text(Some("Filter channels…"));
+    filter_entry.add_css_class("mumbo-search-capsule");
+    filter_entry.set_margin_start(12);
+    filter_entry.set_margin_end(12);
+    filter_entry.set_margin_top(8);
+    filter_entry.set_margin_bottom(6);
+
+    let list_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    list_box.set_margin_start(8);
+    list_box.set_margin_end(8);
+    list_box.set_margin_bottom(8);
+
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroll.set_vexpand(true);
+    scroll.set_child(Some(&list_box));
+
+    let populate = {
+        let ctx_p = Rc::clone(ctx);
+        let list_weak = list_box.downgrade();
+        let win_p = win.clone();
+        let id_p = identity.clone();
+        let src_p = source_channel_id.clone();
+        move |query: &str| {
+            let Some(lb) = list_weak.upgrade() else {
+                return;
+            };
+            while let Some(child) = lb.first_child() {
+                lb.remove(&child);
+            }
+            let snap = ctx_p.latest_snapshot.borrow().clone();
+            let q = query.trim().to_ascii_lowercase();
+            for entry in &snap.flat_channels {
+                let ch = &entry.channel;
+                if !q.is_empty() && !ch.name.to_ascii_lowercase().contains(&q) {
+                    continue;
+                }
+                let is_current = ch.id == src_p;
+                let allowed = snap.can_move_participant(&id_p, &src_p, &ch.id);
+                let btn = gtk::Button::new();
+                btn.add_css_class("flat");
+                btn.add_css_class("mumbo-menu-item");
+                btn.set_sensitive(!is_current && allowed);
+
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                row.set_margin_start((entry.depth.min(6) as i32) * 12);
+                let label_box = gtk::Box::new(gtk::Orientation::Vertical, 1);
+                label_box.set_hexpand(true);
+                let name = gtk::Label::new(Some(&ch.name));
+                name.set_xalign(0.0);
+                name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                label_box.append(&name);
+                if is_current {
+                    let sub = gtk::Label::new(Some("Current channel"));
+                    sub.add_css_class("caption");
+                    sub.add_css_class("dim-label");
+                    sub.set_xalign(0.0);
+                    label_box.append(&sub);
+                }
+                row.append(&label_box);
+                if ch.has_password {
+                    let lock = gtk::Image::from_icon_name("changes-prevent-symbolic");
+                    lock.set_pixel_size(13);
+                    row.append(&lock);
+                }
+                btn.set_child(Some(&row));
+
+                let ctx_c = Rc::clone(&ctx_p);
+                let win_c = win_p.clone();
+                let id_c = id_p.clone();
+                let src_c = src_p.clone();
+                let dst_c = ch.id.clone();
+                let local_id = snap.local_identity.clone();
+                btn.connect_clicked(move |_| {
+                    win_c.close();
+                    if local_id.as_deref() == Some(id_c.as_str()) {
+                        initiate_channel_switch(&ctx_c, dst_c.clone());
+                    } else {
+                        execute_participant_move_async(
+                            &ctx_c,
+                            src_c.clone(),
+                            id_c.clone(),
+                            dst_c.clone(),
+                            None,
+                        );
+                    }
+                });
+                lb.append(&btn);
+            }
+        }
+    };
+    populate("");
+    filter_entry.connect_search_changed(move |entry| {
+        populate(&entry.text());
+    });
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    body.append(&filter_entry);
+    body.append(&scroll);
+
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&body));
+    win.set_content(Some(&toolbar));
+    win.present();
+}
+
+fn open_move_password_dialog(
+    ctx: &Rc<UiContext>,
+    source_channel_id: String,
+    identity: String,
+    target_channel_id: String,
+    invalid_retry: bool,
+) {
+    let win = adw::Window::builder()
+        .transient_for(&ctx.widgets.window)
+        .modal(true)
+        .default_width(320)
+        .title("Channel Password Required")
+        .build();
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    body.set_margin_start(18);
+    body.set_margin_end(18);
+    body.set_margin_top(18);
+    body.set_margin_bottom(18);
+
+    let prompt = gtk::Label::new(Some(if invalid_retry {
+        "Incorrect password. Enter the target channel password:"
+    } else {
+        "Enter the target channel password to move this participant:"
+    }));
+    prompt.set_wrap(true);
+    prompt.set_xalign(0.0);
+    body.append(&prompt);
+
+    let pw_entry = gtk::PasswordEntry::new();
+    pw_entry.set_show_peek_icon(true);
+    pw_entry.update_property(&[gtk::accessible::Property::Label("Channel password")]);
+    body.append(&pw_entry);
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_halign(gtk::Align::End);
+    let cancel_btn = gtk::Button::with_label("Cancel");
+    let win_cancel = win.clone();
+    cancel_btn.connect_clicked(move |_| win_cancel.close());
+    let move_btn = gtk::Button::with_label("Move");
+    move_btn.add_css_class("suggested-action");
+    let ctx_m = Rc::clone(ctx);
+    let win_m = win.clone();
+    let pw_m = pw_entry.clone();
+    move_btn.connect_clicked(move |_| {
+        let entered = pw_m.text().to_string();
+        pw_m.set_text("");
+        win_m.close();
+        if entered.is_empty() {
+            return;
+        }
+        execute_participant_move_async(
+            &ctx_m,
+            source_channel_id.clone(),
+            identity.clone(),
+            target_channel_id.clone(),
+            Some(entered),
+        );
+    });
+    actions.append(&cancel_btn);
+    actions.append(&move_btn);
+    body.append(&actions);
+    win.set_content(Some(&body));
+    win.present();
 }
 
 fn build_user_audio_popover(
@@ -5705,8 +6443,8 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
             }
 
             if show_header {
-                let header_text = if msg.is_direct {
-                    if msg.is_local {
+                if msg.is_direct {
+                    let header_text = if msg.is_local {
                         let peer = msg.direct_peer.as_deref().unwrap_or("User");
                         format!("PM to {peer} · {}", msg.timestamp_label)
                     } else {
@@ -5714,23 +6452,78 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                             "PM from {} · {}",
                             msg.sender_display_name, msg.timestamp_label
                         )
+                    };
+                    let header = gtk::Label::new(Some(&header_text));
+                    header.add_css_class("mumbo-sender-pill");
+                    header.add_css_class("mumbo-sender-pill-pm");
+                    header.set_halign(if msg.is_local {
+                        gtk::Align::End
+                    } else {
+                        gtk::Align::Start
+                    });
+                    if msg.is_local {
+                        header.set_margin_end(TAIL_WIDTH);
+                    } else {
+                        header.set_margin_start(TAIL_WIDTH);
                     }
+                    group.append(&header);
                 } else {
-                    format!("{} · {}", msg.sender_display_name, msg.timestamp_label)
-                };
-                let header = gtk::Label::new(Some(&header_text));
-                header.add_css_class("mumbo-sender-pill");
-                header.set_halign(if msg.is_local {
-                    gtk::Align::End
-                } else {
-                    gtk::Align::Start
-                });
-                if msg.is_local {
-                    header.set_margin_end(TAIL_WIDTH);
-                } else {
-                    header.set_margin_start(TAIL_WIDTH);
+                    // Concentric sender pill: D = H - 2p, equal top/bottom/outer-side inset (3px),
+                    // mirrored for outgoing/local messages.
+                    let metrics = default_sender_pill_metrics();
+                    let avatar_px = metrics.avatar_diameter.round() as i32;
+                    let pill = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                    pill.add_css_class("mumbo-sender-pill");
+                    if msg.is_local {
+                        pill.add_css_class("mumbo-sender-pill-local");
+                    }
+                    pill.set_halign(if msg.is_local {
+                        gtk::Align::End
+                    } else {
+                        gtk::Align::Start
+                    });
+                    if msg.is_local {
+                        pill.set_margin_end(TAIL_WIDTH);
+                    } else {
+                        pill.set_margin_start(TAIL_WIDTH);
+                    }
+
+                    let initial = msg
+                        .sender_display_name
+                        .trim()
+                        .chars()
+                        .next()
+                        .map(|c| c.to_uppercase().to_string())
+                        .unwrap_or_else(|| "?".to_string());
+                    let avatar_badge = gtk::Label::new(Some(&initial));
+                    avatar_badge.set_size_request(avatar_px, avatar_px);
+                    avatar_badge.set_valign(gtk::Align::Center);
+                    avatar_badge.set_halign(gtk::Align::Center);
+                    avatar_badge.add_css_class("mumbo-sender-avatar");
+                    if msg.is_local {
+                        avatar_badge.add_css_class("mumbo-sender-avatar-local");
+                    }
+
+                    let name_lbl = gtk::Label::new(Some(&msg.sender_display_name));
+                    name_lbl.set_valign(gtk::Align::Center);
+                    if msg.is_local {
+                        name_lbl.add_css_class("mumbo-sender-name-local");
+                    }
+                    let time_lbl = gtk::Label::new(Some(&msg.timestamp_label));
+                    time_lbl.set_valign(gtk::Align::Center);
+                    time_lbl.add_css_class("mumbo-sender-time");
+
+                    if msg.is_local {
+                        pill.append(&time_lbl);
+                        pill.append(&name_lbl);
+                        pill.append(&avatar_badge);
+                    } else {
+                        pill.append(&avatar_badge);
+                        pill.append(&name_lbl);
+                        pill.append(&time_lbl);
+                    }
+                    group.append(&pill);
                 }
-                group.append(&header);
             }
 
             let valid_ids: Vec<String> = msg
@@ -6537,6 +7330,7 @@ fn open_delete_channel_confirm_dialog(ctx: &Rc<UiContext>, channel_id: String, n
                     return Ok(());
                 }
                 guard.set_channel_capabilities(meta.capabilities);
+                guard.set_channel_move_permissions(meta.move_permissions);
                 guard.apply_channel_read_summaries(&meta.read_summaries);
                 guard.apply_deleted_channel(&ch_id, meta.channels)
             })();
@@ -7531,6 +8325,7 @@ fn fallback_poll_sync(
             }
             guard.apply_refreshed_channels(meta.channels);
             guard.set_channel_capabilities(meta.capabilities);
+            guard.set_channel_move_permissions(meta.move_permissions);
             guard.apply_channel_read_summaries(&meta.read_summaries);
             if let Some(p) = presence {
                 guard.apply_refreshed_presence(p);

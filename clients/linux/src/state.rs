@@ -21,15 +21,20 @@ use mumbo_voice::{
 };
 
 use crate::api::{
-    ApiError, ChannelLiveResponse, ChannelReadCursorsResponse, ChannelReadSummary,
+    channel_password_error, is_move_permission_denied, ApiError, ChannelLiveResponse,
+    ChannelPasswordError, ChannelReadCursorsResponse, ChannelReadSummary,
     CreateLoopbackSessionRequest, CreateWhipIngressResponse, DecodedSseEvent,
     DirectMessageListResponse, DirectReadCursor, DirectReadCursorResponse, HttpTransport,
-    LiveStream, LiveStreamPreset, MumboApiClient, PeerReadReceipt, ReadCursor, ReadCursorScope,
+    LiveStream, LiveStreamPreset, MoveChannelParticipantRequest, MoveChannelParticipantResponse,
+    MumboApiClient, PeerReadReceipt, ReadCursor, ReadCursorScope,
 };
-pub use crate::api::{ChannelCapabilities, ServerCapabilities};
+pub use crate::api::{ChannelCapabilities, EffectivePermissions, ServerCapabilities};
 use crate::attachments::{
     is_valid_attachment_id, AttachmentResponse, CompressedImage, MessageDto, MessageListResponse,
     PendingAttachmentItem, PendingAttachmentStatus, MAX_ATTACHMENTS_PER_MESSAGE,
+};
+pub use crate::chat_presentation::{
+    default_sender_pill_metrics, sender_pill_metrics, SenderPillMetrics,
 };
 use crate::hotkey::{
     probe_current_ptt_backend, GlobalHotkeyBinding, PttAction, PttBackend, PttHotkeyController,
@@ -979,6 +984,9 @@ pub struct SessionSnapshot {
     pub last_ping_ms: HashMap<String, u64>,
     pub flat_channels: Vec<FlatChannelEntry>,
     pub channel_capabilities: HashMap<String, ChannelCapabilities>,
+    pub channel_move_permissions: HashMap<String, bool>,
+    pub participant_avatar_urls: HashMap<String, Option<String>>,
+    pub can_moderate_participants: bool,
     pub search_query: String,
     pub selected_channel_id: Option<String>,
     pub active_channel_id: Option<String>,
@@ -1041,6 +1049,48 @@ impl SessionSnapshot {
             .get(channel_id)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Returns whether the caller holds `move` ACL permission on `channel_id`
+    /// (`false` when omitted by older servers).
+    pub fn channel_can_move(&self, channel_id: &str) -> bool {
+        self.channel_move_permissions
+            .get(channel_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Returns the optional avatar URL for `identity` (`None` until served).
+    pub fn participant_avatar_url(&self, identity: &str) -> Option<&str> {
+        self.participant_avatar_urls
+            .get(identity)
+            .and_then(|u| u.as_deref())
+    }
+
+    /// Returns whether the local user may move `identity` from
+    /// `source_channel_id` to `target_channel_id`.
+    pub fn can_move_participant(
+        &self,
+        identity: &str,
+        source_channel_id: &str,
+        target_channel_id: &str,
+    ) -> bool {
+        resolve_participant_move_action(
+            self.local_identity.as_deref(),
+            identity,
+            source_channel_id,
+            target_channel_id,
+            self.can_moderate_participants,
+            &self.channel_move_permissions,
+        )
+        .is_ok()
+    }
+
+    /// Returns whether `identity` can be moved to at least one other channel.
+    pub fn can_move_any_participant(&self, identity: &str, source_channel_id: &str) -> bool {
+        self.flat_channels
+            .iter()
+            .any(|entry| self.can_move_participant(identity, source_channel_id, &entry.channel.id))
     }
 
     /// Counts distinct non-self readers whose cursor covers `message` in `channel_id`.
@@ -1196,6 +1246,12 @@ pub struct MumboSessionState {
     server_capabilities: ServerCapabilities,
     channels: Vec<Channel>,
     channel_capabilities: HashMap<String, ChannelCapabilities>,
+    channel_move_permissions: HashMap<String, bool>,
+    participant_avatar_urls: HashMap<String, Option<String>>,
+    can_moderate_participants: bool,
+    /// Optional moderator/admin bearer token held strictly in memory for
+    /// `#532` move fallback. Never logged, persisted, or exposed in snapshots.
+    admin_bearer_token: Option<String>,
     channel_tree: Vec<ChannelNode>,
     flat_channels: Vec<FlatChannelEntry>,
     presence: Vec<PresenceParticipant>,
@@ -1284,6 +1340,10 @@ impl MumboSessionState {
             server_capabilities: ServerCapabilities::default(),
             channels: Vec::new(),
             channel_capabilities: HashMap::new(),
+            channel_move_permissions: HashMap::new(),
+            participant_avatar_urls: HashMap::new(),
+            can_moderate_participants: false,
+            admin_bearer_token: None,
             channel_tree: Vec::new(),
             flat_channels: Vec::new(),
             presence: Vec::new(),
@@ -1393,6 +1453,62 @@ impl MumboSessionState {
     /// Updates the optional per-channel E2EE/media-ACL capability map.
     pub fn set_channel_capabilities(&mut self, capabilities: HashMap<String, ChannelCapabilities>) {
         self.channel_capabilities = capabilities;
+    }
+
+    /// Updates per-channel `move` ACL flags decoded from `GET /api/v1/channels`.
+    pub fn set_channel_move_permissions(&mut self, permissions: HashMap<String, bool>) {
+        self.channel_move_permissions = permissions;
+    }
+
+    /// Returns whether the caller holds `move` ACL permission on `channel_id`.
+    pub fn channel_can_move(&self, channel_id: &str) -> bool {
+        self.channel_move_permissions
+            .get(channel_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Stores an optional avatar URL slot for `identity` (`None` by default).
+    pub fn set_participant_avatar_url(&mut self, identity: &str, avatar_url: Option<String>) {
+        let key = identity.trim();
+        if key.is_empty() {
+            return;
+        }
+        let cleaned = avatar_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
+        self.participant_avatar_urls
+            .insert(key.to_string(), cleaned);
+    }
+
+    /// Returns the optional avatar URL for `identity`.
+    pub fn participant_avatar_url(&self, identity: &str) -> Option<&str> {
+        self.participant_avatar_urls
+            .get(identity)
+            .and_then(|u| u.as_deref())
+    }
+
+    /// Configures moderator fallback context for participant moves.
+    /// The bearer token stays strictly in memory and is never copied to snapshots.
+    pub fn set_moderator_move_context(
+        &mut self,
+        can_moderate: bool,
+        admin_bearer_token: Option<String>,
+    ) {
+        self.can_moderate_participants = can_moderate;
+        self.admin_bearer_token = admin_bearer_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+    }
+
+    /// Returns whether moderator fallback moves are enabled for this session.
+    pub fn can_moderate_participants(&self) -> bool {
+        self.can_moderate_participants
+    }
+
+    /// Returns the in-memory admin bearer token for moderator move fallback, if set.
+    pub fn admin_move_bearer_token(&self) -> Option<&str> {
+        self.admin_bearer_token.as_deref()
     }
 
     pub fn channel_tree(&self) -> &[ChannelNode] {
@@ -2820,6 +2936,8 @@ impl MumboSessionState {
         self.messages_by_channel.clear();
         self.pending_attachments.clear();
         self.attachment_metadata.clear();
+        self.channel_move_permissions.clear();
+        self.participant_avatar_urls.clear();
         self.apply_channels(channels);
         self.selected_channel_id = Some(root_id.clone());
         self.append_system_message(&root_id, format!("Connected to {server_name}"));
@@ -3659,6 +3777,10 @@ impl MumboSessionState {
         self.is_connected = false;
         self.selected_channel_id = None;
         self.channel_capabilities.clear();
+        self.channel_move_permissions.clear();
+        self.participant_avatar_urls.clear();
+        self.can_moderate_participants = false;
+        self.admin_bearer_token = None;
         self.live_streams_by_channel.clear();
         self.live_config_by_channel.clear();
         self.stream_audio_overrides.clear();
@@ -3870,6 +3992,9 @@ impl MumboSessionState {
             last_ping_ms: self.last_ping_ms.clone(),
             flat_channels: self.flat_channels.clone(),
             channel_capabilities: self.channel_capabilities.clone(),
+            channel_move_permissions: self.channel_move_permissions.clone(),
+            participant_avatar_urls: self.participant_avatar_urls.clone(),
+            can_moderate_participants: self.can_moderate_participants,
             search_query: self.search_query.clone(),
             selected_channel_id: self.selected_channel_id.clone(),
             active_channel_id: self.voice.active_channel_id().map(str::to_string),
@@ -5832,5 +5957,700 @@ mod tests {
         assert!(!session.should_report_channel_read_cursor("root", "msg-4", Some(4)));
         // Newer message msg-6 still arms cleanly.
         assert!(session.should_report_channel_read_cursor("root", "msg-6", Some(6)));
+    }
+}
+
+/// Top pull-down / overscroll threshold (px) that reveals the hidden capsule search bar.
+pub const SIDEBAR_SEARCH_PULL_THRESHOLD_PX: f64 = 28.0;
+
+/// Hidden-by-default collapsible capsule search bar state machine matching
+/// `docs/ui-reference/neomumble-chrome-v3/README.md`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SidebarSearchState {
+    pub query: String,
+    pub is_focused: bool,
+    pub is_revealed: bool,
+}
+
+impl SidebarSearchState {
+    /// Returns whether the search capsule should currently be revealed (`> 0px` height).
+    pub fn should_show(&self) -> bool {
+        self.is_revealed || self.is_focused || !self.query.is_empty()
+    }
+
+    /// Reveals the capsule when top pull-down / overscroll reaches `>= 28px`.
+    /// Returns `true` if the bar became visible from this pull.
+    pub fn reveal_from_pull(&mut self, overscroll_px: f64) -> bool {
+        if overscroll_px.is_finite() && overscroll_px >= SIDEBAR_SEARCH_PULL_THRESHOLD_PX {
+            let was_hidden = !self.should_show();
+            self.is_revealed = true;
+            return was_hidden;
+        }
+        false
+    }
+
+    /// Reveals and focuses the capsule when the user presses `Ctrl+F`.
+    pub fn activate_shortcut(&mut self) {
+        self.is_revealed = true;
+        self.is_focused = true;
+    }
+
+    /// Updates the current query text; pins visibility while non-empty.
+    pub fn set_query(&mut self, query: String) {
+        self.query = query;
+        if !self.query.is_empty() {
+            self.is_revealed = true;
+        }
+    }
+
+    /// Updates focus state; collapses smoothly when unfocused with an empty query.
+    pub fn set_focused(&mut self, focused: bool) {
+        self.is_focused = focused;
+        if !focused && self.query.is_empty() {
+            self.is_revealed = false;
+        }
+    }
+
+    /// Collapses the bar when empty (e.g., blank-area click or scroll down).
+    pub fn dismiss_if_empty(&mut self) {
+        if self.query.is_empty() {
+            self.is_focused = false;
+            self.is_revealed = false;
+        }
+    }
+
+    /// Clears query text and immediately collapses and blurs the search bar (`Escape`).
+    pub fn clear_and_dismiss(&mut self) {
+        self.query.clear();
+        self.is_focused = false;
+        self.is_revealed = false;
+    }
+
+    /// Resets search bar state on disconnect.
+    pub fn reset(&mut self) {
+        self.clear_and_dismiss();
+    }
+}
+
+/// Safe drag-and-drop payload carried when dragging a participant row onto a channel.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DraggedParticipant {
+    pub identity: String,
+    pub source_channel_id: String,
+    pub display_name: String,
+}
+
+const MAX_DRAG_PAYLOAD_BYTES: usize = 4096;
+
+impl DraggedParticipant {
+    /// Encodes the drag payload as compact JSON (safe for arbitrary UTF-8 display names).
+    pub fn encode_payload(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// Safely decodes a drag payload string, rejecting oversized, empty, or
+    /// control-character-bearing identity/channel fields.
+    pub fn decode_payload(raw: &str) -> Option<Self> {
+        if raw.is_empty() || raw.len() > MAX_DRAG_PAYLOAD_BYTES {
+            return None;
+        }
+        let parsed: Self = serde_json::from_str(raw).ok()?;
+        let identity = parsed.identity.trim();
+        let source_channel_id = parsed.source_channel_id.trim();
+        if identity.is_empty()
+            || source_channel_id.is_empty()
+            || identity.chars().any(|c| c.is_control())
+            || source_channel_id.chars().any(|c| c.is_control())
+        {
+            return None;
+        }
+        Some(Self {
+            identity: identity.to_string(),
+            source_channel_id: source_channel_id.to_string(),
+            display_name: parsed.display_name.trim().to_string(),
+        })
+    }
+}
+
+/// Action resolved when dropping a participant onto a target channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParticipantMoveAction {
+    /// Dropping oneself joins the target channel via `join_channel`.
+    JoinSelf { target_channel_id: String },
+    /// Dropping another participant invokes the ACL move endpoint (or moderator fallback).
+    MovePeer {
+        source_channel_id: String,
+        identity: String,
+        target_channel_id: String,
+    },
+}
+
+/// Reason a drag-to-move drop was rejected before any network call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveRejectReason {
+    InvalidTarget,
+    SameChannel,
+    PermissionDenied,
+}
+
+impl MoveRejectReason {
+    pub fn user_message(self) -> &'static str {
+        match self {
+            Self::InvalidTarget => "Invalid channel or participant.",
+            Self::SameChannel => "Participant is already in that channel.",
+            Self::PermissionDenied => {
+                "You need Move permission on both the source and target channels."
+            }
+        }
+    }
+}
+
+/// Resolves whether dropping `dragged_identity` from `source_channel_id` onto
+/// `target_channel_id` joins self, moves a peer, or is rejected cleanly.
+pub fn resolve_participant_move_action(
+    local_identity: Option<&str>,
+    dragged_identity: &str,
+    source_channel_id: &str,
+    target_channel_id: &str,
+    can_moderate: bool,
+    move_permissions: &HashMap<String, bool>,
+) -> Result<ParticipantMoveAction, MoveRejectReason> {
+    let identity = dragged_identity.trim();
+    let src = source_channel_id.trim();
+    let dst = target_channel_id.trim();
+    if identity.is_empty() || src.is_empty() || dst.is_empty() {
+        return Err(MoveRejectReason::InvalidTarget);
+    }
+    if src == dst {
+        return Err(MoveRejectReason::SameChannel);
+    }
+    let is_self = local_identity
+        .map(str::trim)
+        .is_some_and(|local| !local.is_empty() && local == identity);
+    if is_self {
+        return Ok(ParticipantMoveAction::JoinSelf {
+            target_channel_id: dst.to_string(),
+        });
+    }
+    if can_moderate
+        || (move_permissions.get(src).copied().unwrap_or(false)
+            && move_permissions.get(dst).copied().unwrap_or(false))
+    {
+        return Ok(ParticipantMoveAction::MovePeer {
+            source_channel_id: src.to_string(),
+            identity: identity.to_string(),
+            target_channel_id: dst.to_string(),
+        });
+    }
+    Err(MoveRejectReason::PermissionDenied)
+}
+
+/// Captured 5-field session scope for guarding async participant move/refresh callbacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveScopeGuard {
+    pub epoch: u64,
+    pub scope_gen: u64,
+    pub server_key: String,
+    pub local_identity: Option<String>,
+    pub active_join_token: Option<String>,
+}
+
+/// Returns `true` only when all 5 session scope fields still match `expected`.
+pub fn participant_move_scope_matches(
+    state: &MumboSessionState,
+    expected: &MoveScopeGuard,
+) -> bool {
+    state.connection_epoch() == expected.epoch
+        && state.session_scope_generation() == expected.scope_gen
+        && state.server_key() == expected.server_key
+        && state.local_identity() == expected.local_identity.as_deref()
+        && state.active_join_token() == expected.active_join_token.as_deref()
+}
+
+/// Outcome of executing a participant move with moderator fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParticipantMoveOutcome {
+    pub response: MoveChannelParticipantResponse,
+    pub used_admin_fallback: bool,
+}
+
+/// Executes a peer participant move, cleanly falling back to the admin move
+/// endpoint when `can_moderate` is true (with an in-memory `admin_token`) and
+/// either `join_token` is absent or the ACL move endpoint returns
+/// `403 move_permission_denied`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_participant_move_with_fallback(
+    client: &MumboApiClient,
+    source_channel_id: &str,
+    source_room_name: &str,
+    identity: &str,
+    target_channel_id: &str,
+    reason: Option<&str>,
+    password: Option<&str>,
+    join_token: Option<&str>,
+    can_moderate: bool,
+    admin_token: Option<&str>,
+) -> Result<ParticipantMoveOutcome, ApiError> {
+    let clean_join = join_token.map(str::trim).filter(|s| !s.is_empty());
+    let clean_admin = admin_token.map(str::trim).filter(|s| !s.is_empty());
+    let moderator_ready = can_moderate && clean_admin.is_some();
+
+    let Some(jwt) = clean_join else {
+        if moderator_ready {
+            let response = client.admin_move_channel_participant(
+                source_room_name,
+                identity,
+                target_channel_id,
+                reason,
+                clean_admin.unwrap_or_default(),
+            )?;
+            return Ok(ParticipantMoveOutcome {
+                response,
+                used_admin_fallback: true,
+            });
+        }
+        return Err(ApiError::InvalidArgument(
+            "Join a voice channel before moving participants.".to_string(),
+        ));
+    };
+
+    let req = MoveChannelParticipantRequest {
+        target_channel_id: target_channel_id.to_string(),
+        reason: reason.map(str::to_string),
+        password: password.map(str::to_string),
+    };
+    match client.move_channel_participant(source_channel_id, identity, &req, jwt) {
+        Ok(response) => Ok(ParticipantMoveOutcome {
+            response,
+            used_admin_fallback: false,
+        }),
+        Err(err) if is_move_permission_denied(&err) && moderator_ready => {
+            let response = client.admin_move_channel_participant(
+                source_room_name,
+                identity,
+                target_channel_id,
+                reason,
+                clean_admin.unwrap_or_default(),
+            )?;
+            Ok(ParticipantMoveOutcome {
+                response,
+                used_admin_fallback: true,
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Maps all participant-move API error codes from `protocol/openapi.yaml` to
+/// concise, secret-free user-facing copy.
+pub fn describe_move_error(err: &ApiError) -> String {
+    match err {
+        ApiError::Http {
+            status,
+            code,
+            message,
+        } => match (*status, code.as_str()) {
+            (400, "invalid_channel_id") => "Invalid source or target channel.".to_string(),
+            (400, "invalid_identity") => "Invalid participant identity.".to_string(),
+            (400, "invalid_reason") => "Move reason must be at most 256 characters.".to_string(),
+            (400, "invalid_request") => {
+                if message.is_empty() {
+                    "Invalid move request.".to_string()
+                } else {
+                    message.clone()
+                }
+            }
+            (401, "unauthorized") => {
+                "Your voice session expired. Rejoin a channel and try again.".to_string()
+            }
+            (403, "move_permission_denied") => {
+                "You need Move permission on both the source and target channels.".to_string()
+            }
+            (403, "permission_denied") => {
+                "That participant does not have permission to enter the target channel.".to_string()
+            }
+            (403, "user_deactivated") => {
+                "Cannot move because the user account is deactivated.".to_string()
+            }
+            (403, "channel_password_required") => {
+                "Enter the target channel password to move this participant.".to_string()
+            }
+            (403, "invalid_channel_password") => {
+                "Incorrect password for the target channel.".to_string()
+            }
+            (403, "forbidden") => "Channel move is forbidden for this session.".to_string(),
+            (403, _) => {
+                if message.is_empty() {
+                    "You are not permitted to move this participant.".to_string()
+                } else {
+                    message.clone()
+                }
+            }
+            (404, "channel_not_found") => {
+                "The source or target channel no longer exists.".to_string()
+            }
+            (404, "participant_not_found") => {
+                "That participant is no longer in the source channel.".to_string()
+            }
+            (409, "channel_full") => "Target channel is full.".to_string(),
+            (409, "rpc_switch_rejected") => {
+                "The participant's client rejected the channel switch request.".to_string()
+            }
+            (429, "rate_limited") => {
+                "Too many move requests. Please wait a moment and try again.".to_string()
+            }
+            (501, "livekit_rpc_unsupported") => {
+                "This voice server does not support moving participants.".to_string()
+            }
+            (502, "livekit_error") => {
+                "Voice server failed while moving the participant.".to_string()
+            }
+            (503, "auth_unavailable") => {
+                "Authentication service is temporarily unavailable.".to_string()
+            }
+            (503, "livekit_unavailable") => "Voice server is temporarily unavailable.".to_string(),
+            (504, "rpc_timeout") => {
+                "Timed out waiting for the participant's client to switch channels.".to_string()
+            }
+            _ => {
+                if message.is_empty() {
+                    format!("Move failed (HTTP {status}).")
+                } else {
+                    message.clone()
+                }
+            }
+        },
+        ApiError::InvalidArgument(msg) => msg.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Returns `true` when `err` should open the channel password retry prompt.
+pub fn move_error_needs_password_prompt(err: &ApiError) -> Option<ChannelPasswordError> {
+    channel_password_error(err)
+}
+
+#[cfg(test)]
+mod v3_chrome_tests {
+    use super::*;
+    use crate::api::HttpResponse;
+    use crate::voice::MockVoiceTransport;
+
+    #[test]
+    fn sidebar_search_state_machine_matches_v3_spec() {
+        let mut s = SidebarSearchState::default();
+        assert!(!s.should_show());
+
+        // Sub-threshold pull keeps bar hidden.
+        assert!(!s.reveal_from_pull(27.9));
+        assert!(!s.should_show());
+
+        // >= 28px pull reveals without grabbing focus.
+        assert!(s.reveal_from_pull(SIDEBAR_SEARCH_PULL_THRESHOLD_PX));
+        assert!(s.should_show());
+        assert!(!s.is_focused);
+
+        // Dismissing when empty collapses cleanly.
+        s.dismiss_if_empty();
+        assert!(!s.should_show());
+
+        // Ctrl+F reveals and focuses.
+        s.activate_shortcut();
+        assert!(s.should_show());
+        assert!(s.is_focused);
+
+        // Non-empty query keeps bar pinned even when unfocused.
+        s.set_query("ops".to_string());
+        s.set_focused(false);
+        assert!(s.should_show());
+        s.dismiss_if_empty();
+        assert!(s.should_show());
+
+        // Clearing query while unfocused collapses on next blur/dismiss.
+        s.set_query(String::new());
+        s.set_focused(false);
+        assert!(!s.should_show());
+
+        // Escape clears and collapses even while focused with text.
+        s.activate_shortcut();
+        s.set_query("lobby".to_string());
+        s.clear_and_dismiss();
+        assert!(!s.should_show());
+        assert!(!s.is_focused);
+        assert!(s.query.is_empty());
+    }
+
+    #[test]
+    fn dragged_participant_payload_round_trips_and_rejects_invalid_data() {
+        let p = DraggedParticipant {
+            identity: "maya".to_string(),
+            source_channel_id: "root".to_string(),
+            display_name: "Maya: Lead\n(Ops)".to_string(),
+        };
+        let encoded = p.encode_payload();
+        assert_eq!(DraggedParticipant::decode_payload(&encoded), Some(p));
+        assert_eq!(DraggedParticipant::decode_payload(""), None);
+        assert_eq!(DraggedParticipant::decode_payload("{not-json"), None);
+        assert_eq!(
+            DraggedParticipant::decode_payload(
+                r#"{"identity":"a\nb","source_channel_id":"root","display_name":"A"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            DraggedParticipant::decode_payload(&"x".repeat(MAX_DRAG_PAYLOAD_BYTES + 1)),
+            None
+        );
+    }
+
+    #[test]
+    fn drag_to_move_action_resolver_enforces_acl_self_and_same_channel() {
+        let mut perms = HashMap::new();
+        perms.insert("root".to_string(), true);
+        perms.insert("ops".to_string(), true);
+        perms.insert("stage".to_string(), false);
+
+        // Same channel always rejected.
+        assert_eq!(
+            resolve_participant_move_action(Some("alice"), "alice", "root", "root", false, &perms),
+            Err(MoveRejectReason::SameChannel)
+        );
+        // Self move always allowed across different channels even with zero ACL.
+        assert_eq!(
+            resolve_participant_move_action(Some("alice"), "alice", "root", "stage", false, &perms),
+            Ok(ParticipantMoveAction::JoinSelf {
+                target_channel_id: "stage".to_string()
+            })
+        );
+        // Peer move allowed with move ACL on both source and target.
+        assert_eq!(
+            resolve_participant_move_action(Some("alice"), "bob", "root", "ops", false, &perms),
+            Ok(ParticipantMoveAction::MovePeer {
+                source_channel_id: "root".to_string(),
+                identity: "bob".to_string(),
+                target_channel_id: "ops".to_string()
+            })
+        );
+        // Peer move denied when target lacks move ACL.
+        assert_eq!(
+            resolve_participant_move_action(Some("alice"), "bob", "root", "stage", false, &perms),
+            Err(MoveRejectReason::PermissionDenied)
+        );
+        // Moderator bypasses missing ACL.
+        assert_eq!(
+            resolve_participant_move_action(Some("alice"), "bob", "root", "stage", true, &perms),
+            Ok(ParticipantMoveAction::MovePeer {
+                source_channel_id: "root".to_string(),
+                identity: "bob".to_string(),
+                target_channel_id: "stage".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn moderator_fallback_handles_missing_token_and_403_move_permission_denied() {
+        let transport = Arc::new(RecordingMockTransport::new(vec![
+            // Case 1: missing join token -> direct admin move
+            HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: br#"{"room_name":"mumbo-root","identity":"bob","action":"move","ok":true,"target_channel_id":"ops","destination_room":"mumbo-ops","move_mode":"sfu_move"}"#.to_vec(),
+            },
+            // Case 2: ACL move returns 403 move_permission_denied -> admin fallback
+            HttpResponse {
+                status: 403,
+                headers: Vec::new(),
+                body: br#"{"error":{"code":"move_permission_denied","message":"missing move ACL"}}"#.to_vec(),
+            },
+            HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: br#"{"room_name":"mumbo-root","identity":"bob","action":"move","ok":true,"target_channel_id":"ops","destination_room":"mumbo-ops","move_mode":"rpc_switch"}"#.to_vec(),
+            },
+            // Case 3: non-moderator gets 403 move_permission_denied -> no fallback
+            HttpResponse {
+                status: 403,
+                headers: Vec::new(),
+                body: br#"{"error":{"code":"move_permission_denied","message":"missing move ACL"}}"#.to_vec(),
+            },
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", transport.clone())
+            .expect("client");
+
+        // Case 1: no join token, moderator ready
+        let out1 = execute_participant_move_with_fallback(
+            &client,
+            "root",
+            "mumbo-root",
+            "bob",
+            "ops",
+            None,
+            None,
+            None,
+            true,
+            Some("admin-tok"),
+        )
+        .expect("direct admin fallback");
+        assert!(out1.used_admin_fallback);
+        assert_eq!(out1.response.move_mode.as_deref(), Some("sfu_move"));
+
+        // Case 2: join token present, 403 move_permission_denied -> fallback
+        let out2 = execute_participant_move_with_fallback(
+            &client,
+            "root",
+            "mumbo-root",
+            "bob",
+            "ops",
+            Some("relocate"),
+            None,
+            Some("join-jwt"),
+            true,
+            Some("admin-tok"),
+        )
+        .expect("403 admin fallback");
+        assert!(out2.used_admin_fallback);
+        assert_eq!(out2.response.move_mode.as_deref(), Some("rpc_switch"));
+
+        // Case 3: non-moderator -> returns error without calling admin endpoint
+        let err = execute_participant_move_with_fallback(
+            &client,
+            "root",
+            "mumbo-root",
+            "bob",
+            "ops",
+            None,
+            None,
+            Some("join-jwt"),
+            false,
+            Some("admin-tok"),
+        )
+        .expect_err("non-moderator denied");
+        assert!(is_move_permission_denied(&err));
+
+        // Case 4: no join token and no moderator -> InvalidArgument
+        assert!(execute_participant_move_with_fallback(
+            &client,
+            "root",
+            "mumbo-root",
+            "bob",
+            "ops",
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .is_err());
+
+        let urls = transport.urls();
+        assert_eq!(urls.len(), 4);
+        assert!(urls[0].ends_with("/api/v1/admin/rooms/mumbo-root/participants/bob/move"));
+        assert!(urls[1].ends_with("/api/v1/channels/root/participants/bob/move"));
+        assert!(urls[2].ends_with("/api/v1/admin/rooms/mumbo-root/participants/bob/move"));
+        assert!(urls[3].ends_with("/api/v1/channels/root/participants/bob/move"));
+    }
+
+    #[test]
+    fn move_error_mapper_covers_openapi_codes_and_scope_guard_checks_all_5_fields() {
+        let cases = [
+            (400, "invalid_channel_id"),
+            (400, "invalid_identity"),
+            (400, "invalid_reason"),
+            (400, "invalid_request"),
+            (401, "unauthorized"),
+            (403, "forbidden"),
+            (403, "user_deactivated"),
+            (403, "move_permission_denied"),
+            (403, "permission_denied"),
+            (403, "channel_password_required"),
+            (403, "invalid_channel_password"),
+            (404, "channel_not_found"),
+            (404, "participant_not_found"),
+            (409, "channel_full"),
+            (409, "rpc_switch_rejected"),
+            (429, "rate_limited"),
+            (501, "livekit_rpc_unsupported"),
+            (502, "livekit_error"),
+            (503, "auth_unavailable"),
+            (503, "livekit_unavailable"),
+            (504, "rpc_timeout"),
+        ];
+        for (status, code) in cases {
+            let err = ApiError::Http {
+                status,
+                code: code.to_string(),
+                message: String::new(),
+            };
+            assert!(!describe_move_error(&err).is_empty(), "missing {code}");
+        }
+
+        let voice = Box::new(MockVoiceTransport::default());
+        let mut state = MumboSessionState::new(voice);
+        let guard = MoveScopeGuard {
+            epoch: state.connection_epoch(),
+            scope_gen: state.session_scope_generation(),
+            server_key: state.server_key(),
+            local_identity: state.local_identity().map(str::to_string),
+            active_join_token: state.active_join_token().map(str::to_string),
+        };
+        assert!(participant_move_scope_matches(&state, &guard));
+
+        let mut wrong_epoch = guard.clone();
+        wrong_epoch.epoch += 1;
+        assert!(!participant_move_scope_matches(&state, &wrong_epoch));
+
+        let mut wrong_scope = guard.clone();
+        wrong_scope.scope_gen += 1;
+        assert!(!participant_move_scope_matches(&state, &wrong_scope));
+
+        let mut wrong_server = guard.clone();
+        wrong_server.server_key = "http://other:8080".to_string();
+        assert!(!participant_move_scope_matches(&state, &wrong_server));
+
+        let mut wrong_id = guard.clone();
+        wrong_id.local_identity = Some("other".to_string());
+        assert!(!participant_move_scope_matches(&state, &wrong_id));
+
+        let mut wrong_token = guard;
+        wrong_token.active_join_token = Some("stale-jwt".to_string());
+        assert!(!participant_move_scope_matches(&state, &wrong_token));
+
+        state.set_moderator_move_context(true, Some("secret-admin-tok".to_string()));
+        let snap = state.snapshot();
+        assert!(snap.can_moderate_participants);
+        assert!(!format!("{snap:?}").contains("secret-admin-tok"));
+    }
+
+    struct RecordingMockTransport {
+        responses: std::sync::Mutex<std::collections::VecDeque<HttpResponse>>,
+        urls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl RecordingMockTransport {
+        fn new(responses: Vec<HttpResponse>) -> Self {
+            Self {
+                responses: std::sync::Mutex::new(std::collections::VecDeque::from(responses)),
+                urls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        fn urls(&self) -> Vec<String> {
+            self.urls.lock().unwrap().clone()
+        }
+    }
+
+    impl HttpTransport for RecordingMockTransport {
+        fn send(&self, request: &crate::api::HttpRequest) -> Result<HttpResponse, ApiError> {
+            self.urls.lock().unwrap().push(request.url.clone());
+            Ok(self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(HttpResponse {
+                    status: 500,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                }))
+        }
     }
 }
