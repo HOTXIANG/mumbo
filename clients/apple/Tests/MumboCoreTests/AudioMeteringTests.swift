@@ -378,4 +378,150 @@ final class AudioMeteringTests: XCTestCase {
         XCTAssertFalse(snap.isGateOpen)
         XCTAssertTrue(samples.allSatisfy { $0 == 0.0 })
     }
+
+    func testLocalTalkingStateResolverTruthTable() {
+        func resolve(
+            mediaPlaneState: MediaPlaneState = .connected,
+            isMicrophoneEnabled: Bool = true,
+            isChannelUplinkPaused: Bool = false,
+            loopbackMode: MumboLoopbackMode = .off,
+            isLocallyMuted: Bool = false,
+            isLocallyDeafened: Bool = false,
+            isServerMuted: Bool = false,
+            isServerDeafened: Bool = false,
+            transmitMode: MumboTransmitMode = .vad,
+            isPTTActive: Bool = false,
+            isProcessorActive: Bool = true,
+            isGateOpen: Bool = true
+        ) -> MumboTalkingState {
+            MumboLocalTalkingStateResolver.resolve(
+                mediaPlaneState: mediaPlaneState,
+                isMicrophoneEnabled: isMicrophoneEnabled,
+                isChannelUplinkPaused: isChannelUplinkPaused,
+                loopbackMode: loopbackMode,
+                isLocallyMuted: isLocallyMuted,
+                isLocallyDeafened: isLocallyDeafened,
+                isServerMuted: isServerMuted,
+                isServerDeafened: isServerDeafened,
+                transmitMode: transmitMode,
+                isPTTActive: isPTTActive,
+                isProcessorActive: isProcessorActive,
+                isGateOpen: isGateOpen
+            )
+        }
+
+        // VAD mode: strictly gated on processor active + isGateOpen.
+        XCTAssertEqual(resolve(transmitMode: .vad, isGateOpen: false), .passive)
+        XCTAssertEqual(resolve(transmitMode: .vad, isGateOpen: true), .talking)
+        XCTAssertEqual(resolve(transmitMode: .vad, isProcessorActive: false, isGateOpen: true), .passive)
+        XCTAssertEqual(resolve(transmitMode: .vad, isProcessorActive: false, isGateOpen: false), .passive)
+
+        // PTT mode: strictly gated on isPTTActive && processor active && isGateOpen.
+        XCTAssertEqual(resolve(transmitMode: .ptt, isPTTActive: false, isGateOpen: true), .passive)
+        XCTAssertEqual(resolve(transmitMode: .ptt, isPTTActive: true, isGateOpen: false), .passive)
+        XCTAssertEqual(resolve(transmitMode: .ptt, isPTTActive: true, isProcessorActive: false, isGateOpen: true), .passive)
+        XCTAssertEqual(resolve(transmitMode: .ptt, isPTTActive: true, isGateOpen: true), .talking)
+
+        // Continuous mode: strict gate when processor is active; unmuted+micEnabled fallback only when bypassed/inactive.
+        XCTAssertEqual(resolve(transmitMode: .continuous, isProcessorActive: true, isGateOpen: false), .passive)
+        XCTAssertEqual(resolve(transmitMode: .continuous, isProcessorActive: true, isGateOpen: true), .talking)
+        XCTAssertEqual(resolve(transmitMode: .continuous, isProcessorActive: false, isGateOpen: false), .talking)
+        XCTAssertEqual(resolve(isLocallyMuted: true, transmitMode: .continuous, isProcessorActive: false, isGateOpen: false), .passive)
+        XCTAssertEqual(resolve(isMicrophoneEnabled: false, transmitMode: .continuous, isProcessorActive: false, isGateOpen: false), .passive)
+
+        // Mute/deafen suppression (local and server) forces .passive across all modes even with open gate.
+        for mode in MumboTransmitMode.allCases {
+            XCTAssertEqual(resolve(isLocallyMuted: true, transmitMode: mode, isPTTActive: true, isGateOpen: true), .passive)
+            XCTAssertEqual(resolve(isLocallyDeafened: true, transmitMode: mode, isPTTActive: true, isGateOpen: true), .passive)
+            XCTAssertEqual(resolve(isServerMuted: true, transmitMode: mode, isPTTActive: true, isGateOpen: true), .passive)
+            XCTAssertEqual(resolve(isServerDeafened: true, transmitMode: mode, isPTTActive: true, isGateOpen: true), .passive)
+        }
+
+        // Loopback, uplink pause, disconnected/reconnecting, and disabled mic force .passive.
+        XCTAssertEqual(resolve(loopbackMode: .local, isGateOpen: true), .passive)
+        XCTAssertEqual(resolve(loopbackMode: .server, isGateOpen: true), .passive)
+        XCTAssertEqual(resolve(isChannelUplinkPaused: true, isGateOpen: true), .passive)
+        XCTAssertEqual(resolve(isMicrophoneEnabled: false, isGateOpen: true), .passive)
+        XCTAssertEqual(resolve(mediaPlaneState: .disconnected, isGateOpen: true), .passive)
+        XCTAssertEqual(resolve(mediaPlaneState: .connecting, isGateOpen: true), .passive)
+        XCTAssertEqual(resolve(mediaPlaneState: .sdkReconnecting, isGateOpen: true), .passive)
+        XCTAssertEqual(resolve(mediaPlaneState: .refreshingToken, isGateOpen: true), .passive)
+        XCTAssertEqual(resolve(mediaPlaneState: .reconnecting(attempt: 1, nextRetryAt: nil), isGateOpen: true), .passive)
+    }
+
+    func testLocalTalkingStateDecoupledFromPreVADMicMeterAndFollowsHoldExpiry() {
+        let vadConfig = MumboVADConfiguration(
+            lowerThreshold: 0.08,
+            upperThreshold: 0.25,
+            holdDurationSeconds: 0.02, // 20 ms hold = 2 frames of 10 ms at 48 kHz
+            minAttackSamples: 2
+        )
+        let gate = MumboInStreamAudioGate(mode: .vad, vadConfiguration: vadConfig, blankingSeconds: 0.0)
+        let frames = 480 // 10 ms @ 48 kHz
+        let sampleRate = 48_000
+
+        func run(amplitude: Float) -> MumboAudioGateMeterSnapshot {
+            var buf = [Float](repeating: amplitude * 32_768.0, count: frames)
+            buf.withUnsafeMutableBufferPointer { raw in
+                var ptrs: [UnsafeMutablePointer<Float>] = [raw.baseAddress!]
+                ptrs.withUnsafeMutableBufferPointer { table in
+                    _ = gate.processInPlace(
+                        channels: table.baseAddress!,
+                        channelCount: 1,
+                        frameCount: frames,
+                        sampleRateHz: sampleRate,
+                        sampleScale: MumboAudioDSPHelpers.int16ToUnit
+                    )
+                }
+            }
+            return gate.meterSnapshot()
+        }
+
+        func talkingState(for snap: MumboAudioGateMeterSnapshot) -> MumboTalkingState {
+            MumboLocalTalkingStateResolver.resolve(
+                mediaPlaneState: .connected,
+                isMicrophoneEnabled: true,
+                isChannelUplinkPaused: false,
+                loopbackMode: .off,
+                isLocallyMuted: false,
+                isLocallyDeafened: false,
+                isServerMuted: false,
+                isServerDeafened: false,
+                transmitMode: .vad,
+                isPTTActive: false,
+                isProcessorActive: true,
+                isGateOpen: snap.isGateOpen
+            )
+        }
+
+        // Loud pre-VAD signal below upperThreshold: calibration meter sees live RMS (> talkingOnThreshold 0.045),
+        // yet gate remains closed so avatar talkingState must remain .passive.
+        let subThreshold = run(amplitude: 0.18)
+        XCTAssertGreaterThan(subThreshold.rawInputRMS, MumboAudioLevelBallistics.local.talkingOnThreshold)
+        XCTAssertEqual(subThreshold.outputRMS, 0.0)
+        XCTAssertFalse(subThreshold.isGateOpen)
+        XCTAssertEqual(talkingState(for: subThreshold), .passive)
+
+        // First attack frame above upperThreshold: gate still closed -> .passive.
+        let attack1 = run(amplitude: 0.40)
+        XCTAssertFalse(attack1.isGateOpen)
+        XCTAssertEqual(talkingState(for: attack1), .passive)
+
+        // Second attack frame opens gate -> .talking.
+        let opened = run(amplitude: 0.40)
+        XCTAssertTrue(opened.isGateOpen)
+        XCTAssertGreaterThan(opened.outputRMS, 0.35)
+        XCTAssertEqual(talkingState(for: opened), .talking)
+
+        // Silence inside 20 ms hold window: gate stays open -> .talking.
+        let hold1 = run(amplitude: 0.0)
+        XCTAssertTrue(hold1.isGateOpen)
+        XCTAssertEqual(talkingState(for: hold1), .talking)
+
+        // Hold expiry closes gate -> immediately .passive.
+        let expired = run(amplitude: 0.0)
+        XCTAssertFalse(expired.isGateOpen)
+        XCTAssertEqual(expired.outputRMS, 0.0)
+        XCTAssertEqual(talkingState(for: expired), .passive)
+    }
 }
