@@ -40,7 +40,7 @@ public struct AudioPluginMixerView: View {
     @State private var audioMode: MumboAudioSessionCategoryMode = .idleAmbient
     @State private var isMixerVisible = false
     #if os(macOS)
-    @State private var hostingWindow: NSWindow?
+    @State private var hostingWindowBox = MumboWeakWindowBox()
     #endif
     @State private var permissionErrorMessage: String?
     @State private var showingPicker = false
@@ -181,13 +181,11 @@ public struct AudioPluginMixerView: View {
         }
         #if os(macOS)
         .background(
-            MumboMixerWindowObserver { window in
-                hostingWindow = window
-            }
+            MumboMixerWindowObserver(windowBox: hostingWindowBox)
         )
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { notification in
             guard let closingWindow = notification.object as? NSWindow,
-                  let hostingWindow,
+                  let hostingWindow = hostingWindowBox.window,
                   closingWindow === hostingWindow else {
                 return
             }
@@ -1162,29 +1160,33 @@ public struct AudioPluginMixerView: View {
 }
 
 #if os(macOS)
+private final class MumboWeakWindowBox {
+    weak var window: NSWindow?
+}
+
 private struct MumboMixerWindowObserver: NSViewRepresentable {
-    let onWindowResolved: (NSWindow) -> Void
+    let windowBox: MumboWeakWindowBox
 
     func makeNSView(context: Context) -> ObserverView {
         let view = ObserverView()
-        view.onWindowResolved = onWindowResolved
+        view.windowBox = windowBox
         return view
     }
 
     func updateNSView(_ nsView: ObserverView, context: Context) {
-        nsView.onWindowResolved = onWindowResolved
-        if let window = nsView.window {
-            onWindowResolved(window)
+        nsView.windowBox = windowBox
+        if let window = nsView.window, windowBox.window !== window {
+            windowBox.window = window
         }
     }
 
     final class ObserverView: NSView {
-        var onWindowResolved: ((NSWindow) -> Void)?
+        weak var windowBox: MumboWeakWindowBox?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            if let window {
-                onWindowResolved?(window)
+            if let window, windowBox?.window !== window {
+                windowBox?.window = window
             }
         }
     }

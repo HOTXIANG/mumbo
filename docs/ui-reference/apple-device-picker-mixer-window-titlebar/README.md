@@ -8,7 +8,9 @@
 
 ## 1. Screenshots Status
 
-GUI screenshot capture (`Light` / `Dark` 2× Retina PNGs) was **not** run in this headless CLI build environment. Per repository policy, no placeholder PNG files were committed. Updated Light/Dark captures should be added in a follow-up GUI verification pass once rendered on a windowed macOS host.
+GUI screenshot capture (`Light` / `Dark` 2× Retina PNGs) was **not** run in this headless CLI build environment. Per repository policy (`docs/UI_DESIGN_RULES.md` §3), no placeholder PNG files were committed.
+
+Follow-up screenshots: #403
 
 ---
 

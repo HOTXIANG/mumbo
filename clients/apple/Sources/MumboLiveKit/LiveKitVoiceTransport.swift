@@ -3734,6 +3734,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             let channels = queryMacOSDeviceChannelCount(deviceID: deviceID, isInput: isInput)
             guard channels > 0,
                   let uid = queryMacOSDeviceUID(deviceID: deviceID),
+                  uid != MumboAudioDevice.systemDefaultID,
                   seenUIDs.insert(uid).inserted else {
                 continue
             }
