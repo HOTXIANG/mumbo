@@ -1843,7 +1843,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 switchToken).ConfigureAwait(false);
             if (!IsCurrentSwitchGeneration(generation, switchToken))
             {
-                await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
+                if (transportGen != 0UL)
+                {
+                    await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
+                }
+
                 return;
             }
 
@@ -1857,7 +1861,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 .ConfigureAwait(false);
             if (!IsCurrentSwitchGeneration(generation, switchToken))
             {
-                await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
+                if (transportGen != 0UL)
+                {
+                    await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
+                }
+
                 return;
             }
 
@@ -1874,7 +1882,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             await StopLoopbackAsync(switchToken).ConfigureAwait(false);
             if (!IsCurrentSwitchGeneration(generation, switchToken))
             {
-                await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
+                if (transportGen != 0UL)
+                {
+                    await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
+                }
+
                 return;
             }
 
@@ -1883,7 +1895,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 await _transport.StopLocalMicPreviewAsync(switchToken).ConfigureAwait(false);
                 if (!IsCurrentSwitchGeneration(generation, switchToken))
                 {
-                    await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
+                    if (transportGen != 0UL)
+                    {
+                        await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
+                    }
+
                     return;
                 }
             }
@@ -1906,7 +1922,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     await _transport.DisconnectAsync(switchToken).ConfigureAwait(false);
                     if (!IsCurrentSwitchGeneration(generation, switchToken))
                     {
-                        await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
+                        if (transportGen != 0UL)
+                        {
+                            await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
+                        }
+
                         return;
                     }
                 }
@@ -1914,7 +1934,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 await _transport.ConnectAsync(token, switchToken).ConfigureAwait(false);
                 if (!IsCurrentSwitchGeneration(generation, switchToken))
                 {
-                    await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
+                    if (transportGen != 0UL)
+                    {
+                        await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
+                    }
+
                     return;
                 }
             }
@@ -1971,7 +1995,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
         catch (OperationCanceledException)
         {
-            await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
+            if (transportGen != 0UL)
+            {
+                await CancelChannelSwitchSafeAsync(transportGen).ConfigureAwait(false);
+            }
+
             ResetChannelSwitchIfCurrent(generation);
         }
         catch (Exception ex)
@@ -3167,7 +3195,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
 
         TryCancel(ctsToCancel);
-        _ = CancelChannelSwitchSafeAsync(0UL);
+        if (hadStatus || _transport.ChannelSwitchStatus.IsInFlight)
+        {
+            _ = CancelChannelSwitchSafeAsync(0UL);
+        }
+
         if (hadStatus)
         {
             NotifyChannelSwitchStatusChanged();

@@ -597,6 +597,113 @@ public sealed class ChannelSwitchUxTests
         Assert.Equal("ch-b", session.ActiveChannelId);
     }
 
+    [Fact]
+    public async Task SupersededSwitch_BeforeBeginAssignsGeneration_NeverCallsWildcardCancelZero()
+    {
+        var beginStartedB = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var beginGateB = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var transport = new WarmSpyVoiceTransport
+        {
+            OnBeginAsync = async (channelId, ct) =>
+            {
+                if (channelId == "ch-b")
+                {
+                    beginStartedB.TrySetResult(true);
+                    await beginGateB.Task;
+                    ct.ThrowIfCancellationRequested();
+                }
+            },
+        };
+
+        var handler = new DelegateHttpMessageHandler((request, _) =>
+        {
+            string path = request.RequestUri?.AbsolutePath ?? string.Empty;
+            if (path == "/healthz") return Task.FromResult(JsonOk(new HealthResponse("ok")));
+            if (path == "/api/v1/server") return Task.FromResult(JsonOk(DefaultServerInfo()));
+            if (path == "/api/v1/channels") return Task.FromResult(JsonOk(new ChannelsResponse(DefaultChannels())));
+            if (path == "/api/v1/presence") return Task.FromResult(JsonOk(new PresenceResponse([])));
+            if (path == "/api/v1/channels/ch-a/token") return Task.FromResult(JsonOk(MakeToken("ch-a", "mumbo-lobby", FakeJwtA)));
+            if (path == "/api/v1/channels/ch-b/token") return Task.FromResult(JsonOk(MakeToken("ch-b", "mumbo-studio-b", FakeJwtB)));
+            if (path == "/api/v1/channels/ch-c/token") return Task.FromResult(JsonOk(MakeToken("ch-c", "mumbo-studio-c", FakeJwtC)));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        });
+
+        using var session = CreateSession(handler, transport);
+        await session.ConnectAsync(DefaultBookmark());
+        await session.JoinChannelAsync("ch-a");
+        transport.Ops.Clear();
+
+        // Start switch B and pause inside BeginChannelSwitchAsync so B's transportGen is still 0.
+        Task switchB = session.JoinChannelAsync("ch-b");
+        await beginStartedB.Task;
+
+        // Supersede B with C; C completes and commits while B is still waiting in begin.
+        await session.JoinChannelAsync("ch-c");
+        Assert.Equal("ch-c", session.ActiveChannelId);
+
+        // Release B so it observes cancellation with transportGen == 0.
+        beginGateB.SetResult(true);
+        await switchB;
+
+        // Critical: stale B must NEVER emit wildcard cancel(0) against C.
+        Assert.DoesNotContain("cancel:0", transport.Ops);
+        Assert.Equal("ch-c", session.ActiveChannelId);
+    }
+
+    [Fact]
+    public async Task NativeVoiceTransport_CancelledNativeNoOp_IdleSameGeneration_DoesNotCommitOrOverwriteActiveRoom()
+    {
+        string? currentJson = null;
+        using var transport = new NativeVoiceTransport(
+            handle: new nint(77),
+            connectNative: (_, _) => 0,
+            disconnectNative: _ => 0,
+            destroyNative: _ => { },
+            switchBeginNative: (_, channelId, roomName, _) =>
+            {
+                currentJson = JsonSerializer.Serialize(new
+                {
+                    phase = "requesting_token",
+                    switch_generation = 1UL,
+                    progress = 0.15f,
+                    target_channel_id = channelId,
+                    target_room_name = roomName,
+                    warm_audio_retained = false,
+                    same_server = true,
+                    updated_at_ms = 10UL,
+                });
+                return 1UL;
+            },
+            switchConnectNative: (_, gen, _) =>
+            {
+                // Simulate Rust reset_to_idle() no-op: returns OK (0), phase=idle, switch_generation stays equal to gen.
+                currentJson = JsonSerializer.Serialize(new
+                {
+                    phase = "idle",
+                    switch_generation = gen,
+                    progress = 0.0f,
+                    warm_audio_retained = false,
+                    same_server = false,
+                    updated_at_ms = 20UL,
+                });
+                return 0;
+            },
+            switchCancelNative: (_, _) => 0,
+            switchStatusJsonNative: _ => currentJson);
+
+        await transport.ConnectAsync(MakeToken("ch-a", "mumbo-lobby", FakeJwtA));
+        ulong gen = await transport.BeginChannelSwitchAsync("ch-b", "mumbo-studio-b", LiveKitUrl);
+        Assert.Equal(1UL, gen);
+
+        bool committed = await transport.ConnectChannelSwitchAsync(gen, MakeToken("ch-b", "mumbo-studio-b", FakeJwtB));
+        Assert.False(committed);
+        Assert.Equal(VoiceConnectionState.Connected, transport.ConnectionState);
+        Assert.Equal("ch-a", transport.ActiveChannelId);
+        Assert.Equal("mumbo-lobby", transport.ActiveRoomName);
+        Assert.Equal(ChannelSwitchPhase.Idle, transport.ChannelSwitchStatus.Phase);
+        Assert.NotEqual(ChannelSwitchPhase.Ready, transport.ChannelSwitchStatus.Phase);
+    }
+
     private static MumboSessionStore CreateSession(HttpMessageHandler handler, IVoiceTransport transport)
     {
         return new MumboSessionStore(
@@ -665,12 +772,19 @@ public sealed class ChannelSwitchUxTests
             remove => _inner.SwitchStatusChanged -= value;
         }
 
+        public Func<string, CancellationToken, Task>? OnBeginAsync { get; init; }
+
         public async Task<ulong> BeginChannelSwitchAsync(
             string targetChannelId,
             string targetRoomName,
             string? targetServerUrl,
             CancellationToken cancellationToken = default)
         {
+            if (OnBeginAsync is not null)
+            {
+                await OnBeginAsync(targetChannelId, cancellationToken);
+            }
+
             ulong gen = await _inner.BeginChannelSwitchAsync(targetChannelId, targetRoomName, targetServerUrl, cancellationToken);
             Ops.Add($"begin:{gen}:{targetChannelId}");
             return gen;

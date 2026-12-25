@@ -802,13 +802,23 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                     }
 
                     ChannelSwitchStatus? postSnap = ReadSwitchStatusLocked();
-                    if (postSnap is not null
-                        && postSnap.SwitchGeneration != 0
-                        && postSnap.SwitchGeneration != generation)
+                    if (postSnap is not null)
                     {
-                        // Superseded natively while connecting; leave active room untouched.
-                        committed = false;
-                        return;
+                        bool superseded = postSnap.SwitchGeneration != 0 && postSnap.SwitchGeneration != generation;
+                        bool cancelledOrFailed = postSnap.Phase is ChannelSwitchPhase.Idle or ChannelSwitchPhase.Failed;
+                        if (superseded || cancelledOrFailed)
+                        {
+                            // Cancelled or superseded natively while connecting; leave active room untouched.
+                            if (!superseded && _activeSwitchGeneration == generation)
+                            {
+                                _activeSwitchGeneration = 0;
+                                _switchStatus = postSnap;
+                                finalStatus = postSnap;
+                            }
+
+                            committed = false;
+                            return;
+                        }
                     }
 
                     bool sameServer = _connectionState != VoiceConnectionState.Disconnected
