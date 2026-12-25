@@ -1853,99 +1853,176 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (_mixerWindow is not null && _mixerView is not null)
+        AudioMixerView? createdView = null;
+        Window? createdWindow = null;
+        Action? detachAppWindowChanged = null;
+        try
         {
-            _mixerView.SetRemoteUsers(_session.Participants);
+            if (_mixerWindow is not null && _mixerView is not null)
+            {
+                _mixerView.SetRemoteUsers(_session.Participants);
+                if (!string.IsNullOrWhiteSpace(focusParticipantIdentity))
+                {
+                    _mixerView.SelectTrack(focusParticipantIdentity);
+                }
+
+                _mixerWindow.Activate();
+                return;
+            }
+
+            var mixerView = new AudioMixerView();
+            createdView = mixerView;
+            mixerView.SetRemoteUsers(_session.Participants);
             if (!string.IsNullOrWhiteSpace(focusParticipantIdentity))
             {
-                _mixerView.SelectTrack(focusParticipantIdentity);
+                mixerView.SelectTrack(focusParticipantIdentity);
             }
 
-            _mixerWindow.Activate();
-            return;
-        }
+            mixerView.TrackChanged += MixerView_TrackChanged;
+            mixerView.ResetRequested += MixerView_ResetRequested;
 
-        var mixerView = new AudioMixerView();
-        mixerView.SetRemoteUsers(_session.Participants);
-        if (!string.IsNullOrWhiteSpace(focusParticipantIdentity))
-        {
-            mixerView.SelectTrack(focusParticipantIdentity);
-        }
-
-        mixerView.TrackChanged += MixerView_TrackChanged;
-        mixerView.ResetRequested += MixerView_ResetRequested;
-
-        var mixerWindow = new Window
-        {
-            Title = "Mumbo — Audio Mixer",
-            SystemBackdrop = new MicaBackdrop(),
-            Content = mixerView,
-        };
-
-        bool isEnforcingMixerMinSize = false;
-        void OnMixerAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
-        {
-            if (isEnforcingMixerMinSize || !args.DidSizeChange)
+            var mixerWindow = new Window
             {
-                return;
-            }
+                Title = "Mumbo — Audio Mixer",
+                Content = mixerView,
+            };
+            createdWindow = mixerWindow;
 
-            global::Windows.Graphics.SizeInt32 size = sender.Size;
-            if (size.Width >= 780 && size.Height >= 520)
-            {
-                return;
-            }
-
-            isEnforcingMixerMinSize = true;
             try
             {
-                sender.Resize(new global::Windows.Graphics.SizeInt32(
-                    Math.Max(size.Width, 780),
-                    Math.Max(size.Height, 520)));
+                mixerWindow.SystemBackdrop = new MicaBackdrop();
+            }
+            catch
+            {
+                // MicaBackdrop can fail on secondary WinUI 3 windows on some Windows 10/11 hosts.
+            }
+
+            bool isEnforcingMixerMinSize = false;
+            void OnMixerAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
+            {
+                if (isEnforcingMixerMinSize || !args.DidSizeChange)
+                {
+                    return;
+                }
+
+                global::Windows.Graphics.SizeInt32 size = sender.Size;
+                if (size.Width >= 780 && size.Height >= 520)
+                {
+                    return;
+                }
+
+                isEnforcingMixerMinSize = true;
+                try
+                {
+                    sender.Resize(new global::Windows.Graphics.SizeInt32(
+                        Math.Max(size.Width, 780),
+                        Math.Max(size.Height, 520)));
+                }
+                catch
+                {
+                    // Ignore resize errors on constrained hosts.
+                }
+                finally
+                {
+                    isEnforcingMixerMinSize = false;
+                }
+            }
+
+            try
+            {
+                mixerWindow.AppWindow.Resize(new global::Windows.Graphics.SizeInt32(960, 640));
+                mixerWindow.AppWindow.Changed += OnMixerAppWindowChanged;
+                detachAppWindowChanged = () =>
+                {
+                    try
+                    {
+                        mixerWindow.AppWindow.Changed -= OnMixerAppWindowChanged;
+                    }
+                    catch
+                    {
+                        // Ignore AppWindow teardown errors.
+                    }
+                };
             }
             catch
             {
                 // Ignore resize errors on constrained hosts.
             }
-            finally
-            {
-                isEnforcingMixerMinSize = false;
-            }
-        }
 
-        try
-        {
-            mixerWindow.AppWindow.Resize(new global::Windows.Graphics.SizeInt32(960, 640));
-            mixerWindow.AppWindow.Changed += OnMixerAppWindowChanged;
-        }
-        catch
-        {
-            // Ignore resize errors on constrained hosts.
-        }
-
-        mixerWindow.Closed += (_, _) =>
-        {
-            try
+            mixerWindow.Closed += (_, _) =>
             {
-                mixerWindow.AppWindow.Changed -= OnMixerAppWindowChanged;
-            }
-            catch
+                detachAppWindowChanged?.Invoke();
+                detachAppWindowChanged = null;
+
+                mixerView.TrackChanged -= MixerView_TrackChanged;
+                mixerView.ResetRequested -= MixerView_ResetRequested;
+                if (ReferenceEquals(_mixerWindow, mixerWindow))
+                {
+                    _mixerWindow = null;
+                    _mixerView = null;
+                }
+            };
+
+            _mixerView = mixerView;
+            _mixerWindow = mixerWindow;
+            mixerWindow.Activate();
+        }
+        catch (Exception ex)
+        {
+            detachAppWindowChanged?.Invoke();
+            detachAppWindowChanged = null;
+
+            if (createdView is not null)
             {
-                // Ignore AppWindow teardown errors during close.
+                createdView.TrackChanged -= MixerView_TrackChanged;
+                createdView.ResetRequested -= MixerView_ResetRequested;
             }
 
-            mixerView.TrackChanged -= MixerView_TrackChanged;
-            mixerView.ResetRequested -= MixerView_ResetRequested;
-            if (ReferenceEquals(_mixerWindow, mixerWindow))
+            if (ReferenceEquals(_mixerWindow, createdWindow))
             {
                 _mixerWindow = null;
                 _mixerView = null;
             }
-        };
 
-        _mixerView = mixerView;
-        _mixerWindow = mixerWindow;
-        mixerWindow.Activate();
+            if (createdWindow is not null)
+            {
+                try
+                {
+                    createdWindow.Close();
+                }
+                catch
+                {
+                    // Ignore close errors on a partially initialized window.
+                }
+            }
+
+            LogCrash("OpenMixerWindow", ex);
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "Audio Mixer error", ex.Message);
+            }
+        }
+    }
+
+    private static void LogCrash(string context, Exception ex)
+    {
+        try
+        {
+            string logDir = System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Mumbo",
+                "logs");
+            System.IO.Directory.CreateDirectory(logDir);
+            string logPath = System.IO.Path.Combine(logDir, "crash.log");
+            string entry = string.Create(
+                CultureInfo.InvariantCulture,
+                $"[{DateTimeOffset.UtcNow:O}] {context}: {ex.GetType().FullName} (0x{ex.HResult:X8}): {ex.Message}{Environment.NewLine}{ex}{Environment.NewLine}{Environment.NewLine}");
+            System.IO.File.AppendAllText(logPath, entry);
+        }
+        catch
+        {
+            // Never throw while logging a crash.
+        }
     }
 
     private void MixerView_TrackChanged(object? sender, AudioMixerTrackChangedEventArgs e)
