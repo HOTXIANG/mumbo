@@ -67,6 +67,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private string? _selectedInputDeviceId;
     private string? _selectedOutputDeviceId;
     private AudioQualityProfile _audioQualityProfile = AudioQualityProfile.Voice;
+    private bool _hasLocalAudioQualityOverride;
     private uint _audioBitrateBps = AudioQualityDefaults.DefaultBitrateBps;
     private bool _hiResAudioEnabled;
     private bool _autoGainControlEnabled = true;
@@ -1735,6 +1736,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 _hiResAudioEnabled = hiResAudio;
                 _autoGainControlEnabled = postVadAgcEnabled;
                 _audioQualityProfile = AudioQualityDefaults.InferProfile(storedBitrate, hiResAudio);
+                _hasLocalAudioQualityOverride = true;
             }
         }, cancellationToken).ConfigureAwait(false);
 
@@ -2187,7 +2189,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             : _localIdentity;
         bool nextPostVadGateOpen = snapshot.Participants.FirstOrDefault(p => p.IsLocal)?.IsSpeaking ?? false;
         AudioQualityProfile nextAudioQualityProfile = _audioQualityProfile;
-        if (!string.IsNullOrWhiteSpace(snapshot.AudioProfileWire))
+        if (!_hasLocalAudioQualityOverride && !string.IsNullOrWhiteSpace(snapshot.AudioProfileWire))
         {
             string currentEngineWire = AudioQualityDefaults.ToVoiceEngineProfileWireName(
                 _audioQualityProfile,

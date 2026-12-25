@@ -676,6 +676,55 @@ public sealed class AudioDeviceTests
             expectedAgc: true);
     }
 
+    [Fact]
+    public async Task NativeVoiceTransport_StaleNativeAudioProfile_DoesNotRevertLocalOverride()
+    {
+        nint fakeHandle = new(99998);
+        string? lastConnectJson = null;
+        string stateJson = """{"state":"Connected","channel_id":"ch-1","room_name":"mumbo-ch-1","identity":"alice","audio_profile":"voice"}""";
+
+        using var transport = new NativeVoiceTransport(
+            fakeHandle,
+            connectNative: (_, json) =>
+            {
+                lastConnectJson = json;
+                return 0;
+            },
+            disconnectNative: _ => 0,
+            destroyNative: _ => { },
+            stateJsonProvider: () => stateJson);
+
+        // Before any local override, native snapshot profile is adopted.
+        Assert.True(transport.SyncFromNativeState());
+        Assert.Equal(AudioQualityProfile.Voice, transport.AudioQualityProfile);
+
+        // After explicit local override, a stale native "voice" snapshot must not revert MusicHiFi.
+        await transport.SetAudioQualityAsync(256_000, hiResAudio: true, postVadAgcEnabled: true);
+        Assert.Equal(AudioQualityProfile.MusicHiFi, transport.AudioQualityProfile);
+
+        stateJson = """{"state":"Connected","channel_id":"ch-1","room_name":"mumbo-ch-1","identity":"alice","audio_profile":"voice","muted":false,"deafened":false}""";
+        transport.SyncFromNativeState();
+        Assert.Equal(AudioQualityProfile.MusicHiFi, transport.AudioQualityProfile);
+
+        // Subsequent reconnect must still emit the overridden "music_hifi" profile.
+        var token = new JoinTokenResponse(
+            Url: "wss://livekit.example.com",
+            Token: "tok-test",
+            ChannelId: "ch-2",
+            RoomName: "mumbo-ch-2",
+            Identity: "alice",
+            DisplayName: "Alice",
+            ExpiresAt: "2030-01-01T00:00:00Z");
+        await transport.ConnectAsync(token);
+        Assert.NotNull(lastConnectJson);
+        AssertValidConnectOptions(
+            lastConnectJson!,
+            expectedProfile: "music_hifi",
+            expectedBitrate: 256_000,
+            expectedHiRes: true,
+            expectedAgc: true);
+    }
+
     private static void AssertValidConnectOptions(
         string payloadJson,
         string expectedProfile,
