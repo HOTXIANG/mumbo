@@ -727,6 +727,11 @@ public struct PreferencesView: View {
 
             Section(l10n("Voice Processing")) {
                 Toggle(l10n("Echo Cancellation / Noise Suppression"), isOn: $preferences.voiceProcessingEnabled)
+                Toggle("Auto Gain Control", isOn: $preferences.autoGainControlEnabled)
+                    .disabled(isMusicHiFiProfileActive)
+                Text(autoGainControlDescription)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
             Section(l10n("Audio Loopback Test")) {
@@ -773,6 +778,17 @@ public struct PreferencesView: View {
             isAudioTabVisible = false
             store.releaseAudioLease(.inputSettings)
         }
+    }
+
+    private var isMusicHiFiProfileActive: Bool {
+        store.voiceTransport.audioProcessingConfig.profile == .musicHiFi
+    }
+
+    private var autoGainControlDescription: String {
+        if isMusicHiFiProfileActive {
+            return "Automatically bypassed in Music Hi-Fi mode to preserve dynamic range."
+        }
+        return "Applies speech-only gain leveling after the VAD gate so continuous speech never decays below threshold or pumps during silence."
     }
 
     private var microphoneMeterStatusLabel: String {

@@ -585,7 +585,7 @@ public final class LiveKitAudioRackBridge: @unchecked Sendable {
     public let masterBus1Ducker = MumboSidechainDucker(config: .disabled)
     public let masterBus2Ducker = MumboSidechainDucker(config: .disabled)
     public let sidetoneRingBuffer = MumboLockFreePCMRingBuffer(maxChannels: 2, capacityFrames: 16_384)
-    public let inputGate = MumboInStreamAudioGate(mode: .vad)
+    public let inputGate = MumboInStreamAudioGate(mode: .vad, postVADAGCEnabled: true)
     public let localLoopbackRingBuffer = MumboLockFreeMonitorRingBuffer(capacityFrames: 16_384, maxChannels: 2)
     public let healthTracker = MumboAudioCallbackHealthTracker()
     public let inputChannelMapping = MumboAtomicInputChannelMapping()

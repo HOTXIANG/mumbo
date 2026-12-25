@@ -7,6 +7,9 @@ import MumboCore
 ///
 /// OSS / Cloud Boundary:
 /// - Does NOT import or hard-depend on LiveKit Cloud Krisp / BVC.
+/// - WebRTC pre-VAD capture-side `autoGainControl` is unconditionally forced to `false`
+///   so capture AGC never attenuates continuous speech below the VAD threshold or pumps
+///   gain during silence; Mumbo applies speech-only post-VAD AGC inside `MumboInStreamAudioGate`.
 /// - `music_hifi` disables DTX (emitting LiveKit `TF_NO_DTX`), sets high-bitrate
 ///   Opus encoding (`256 kbps`, ceiling `510 kbps`), enables RED, and bypasses
 ///   voice NS/AGC to remain safe alongside a DAW AUv3 rack.
@@ -14,7 +17,7 @@ public enum LiveKitAudioProfileMapper {
     public static func makeAudioProcessingOptions(from config: AudioProcessingConfig) -> AudioProcessingOptions {
         AudioProcessingOptions(
             echoCancellation: config.echoCancellation,
-            autoGainControl: config.autoGainControl,
+            autoGainControl: false,
             noiseSuppression: config.effectiveWebRTCNoiseSuppression,
             highpassFilter: config.highpassFilter,
             echoCancellationMode: .automatic,
@@ -27,7 +30,7 @@ public enum LiveKitAudioProfileMapper {
     public static func makeCaptureOptions(from config: AudioProcessingConfig) -> AudioCaptureOptions {
         AudioCaptureOptions(
             echoCancellation: config.echoCancellation,
-            autoGainControl: config.autoGainControl,
+            autoGainControl: false,
             noiseSuppression: config.effectiveWebRTCNoiseSuppression,
             highpassFilter: config.highpassFilter,
             typingNoiseDetection: false,
