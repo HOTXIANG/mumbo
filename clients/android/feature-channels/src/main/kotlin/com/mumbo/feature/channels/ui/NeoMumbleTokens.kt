@@ -130,6 +130,20 @@ object NeoMumbleTokens {
     val ChatComposerFieldCornerRadius: Dp = 20.dp
     val ChatOppositeBubbleMinSpacer: Dp = 48.dp
 
+    // LiveStage & WHIP tokens (`docs/ui-reference/live-stage-whip/README.md` §3)
+    val LiveStageCornerRadius: Dp = 14.dp
+    val LiveCardCornerRadius: Dp = 12.dp
+    val LiveThumbnailCornerRadius: Dp = 10.dp
+    val LiveStatsHudCornerRadius: Dp = 10.dp
+    val LiveOuterPadding: Dp = 12.dp
+    val LiveControlSpacing: Dp = 8.dp
+    val LiveInlinePlayerHeight: Dp = 240.dp
+    val LiveTheatrePlayerHeight: Dp = 400.dp
+    val LiveThumbnailWidth: Dp = 144.dp
+    val LiveThumbnailHeight: Dp = 81.dp
+    val LiveRed: Color = Color(0xFFEB3845)
+    val LiveCyanAccent: Color = Color(0xFF32ADE6)
+
     // Latency thresholds (`design-tokens.md` §3.2)
     const val PING_GOOD_MAX_MS = 125.0
     const val PING_FAIR_MAX_MS = 250.0
