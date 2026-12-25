@@ -2000,16 +2000,25 @@ export class MumboWebClientController {
       };
     }
 
+    const api = this.api;
+    const serverGen = this.serverConnectGen;
     this.wipeEphemeralWhipSession();
     try {
-      const res = await this.api.createWhipIngress(channelId, token, {
+      const res = await api.createWhipIngress(channelId, token, {
         title,
         preset,
         password,
       });
-      // Guard against modal closing or channel changing while in flight.
-      if (this.disposed || this.state.joinedChannelId !== channelId || !this.state.goLiveModalOpen) {
-        void this.api?.deleteWhipIngress(res.channel_id, token, res.ingress_id).catch(() => undefined);
+      // Guard against modal closing, channel changing, server switching, or dispose while in flight.
+      // Always send best-effort cleanup DELETE via the captured origin `api` client so a stale
+      // join JWT is never sent to a newly connected server.
+      if (
+        this.disposed ||
+        serverGen !== this.serverConnectGen ||
+        this.state.joinedChannelId !== channelId ||
+        !this.state.goLiveModalOpen
+      ) {
+        void api.deleteWhipIngress(res.channel_id, token, res.ingress_id).catch(() => undefined);
         return { ok: false, error: "WHIP session discarded because the modal closed or channel changed." };
       }
       const session: EphemeralWhipSession = {

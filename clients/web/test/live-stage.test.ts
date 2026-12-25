@@ -998,3 +998,127 @@ test("Regression: loopback subRoom auto-subscribes, direct server switch wipes W
   await env.transport.disconnect();
   assert.deepEqual(env.transport.getStreamAudioMix("whip-1"), { volume: 1, muted: false });
 });
+
+test("Regression: late createWhipIngress sends cleanup DELETE only to origin server API client on direct server switch", async () => {
+  const { factory, transport } = makeRoomEnv();
+  const deleteRequests: Array<{ url: string; auth: string | null }> = [];
+  let resolveCreate!: (res: Response) => void;
+  const createPromise = new Promise<Response>((resolve) => {
+    resolveCreate = resolve;
+  });
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const headers = new Headers(init?.headers);
+    if (method === "DELETE" && url.includes("/live/whip/")) {
+      deleteRequests.push({ url, auth: headers.get("authorization") });
+      return new Response(
+        JSON.stringify({ ingress_id: "IN_late", channel_id: "studio-a", room_name: "mumbo-studio-a", deleted: true }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/healthz")) return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+    if (url.endsWith("/api/v1/server")) {
+      return new Response(
+        JSON.stringify({
+          name: url.includes("second.demo.local") ? "Second" : "First",
+          version: "1",
+          protocol_version: "1",
+          livekit_url: "wss://lk.demo.local",
+          root_channel_id: "studio-a",
+          channel_count: 1,
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/api/v1/channels")) {
+      return new Response(JSON.stringify({ channels: [makeChannel({ id: "studio-a", name: "Studio A" })] }), { status: 200 });
+    }
+    if (url.endsWith("/api/v1/presence")) {
+      return new Response(JSON.stringify({ participants: [] }), { status: 200 });
+    }
+    if (url.includes("/token")) {
+      return new Response(
+        JSON.stringify({
+          url: "wss://lk.demo.local",
+          token: "origin-jwt-secret",
+          channel_id: "studio-a",
+          room_name: "mumbo-studio-a",
+          identity: "alice",
+          display_name: "Alice",
+          expires_at: "2026-12-25T12:00:00Z",
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/live")) {
+      return new Response(
+        JSON.stringify({
+          channel_id: "studio-a",
+          room_name: "mumbo-studio-a",
+          e2ee_enabled: false,
+          whip_available: true,
+          max_concurrent_streams: 2,
+          active_count: 0,
+          streams: [],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/live/whip") && method === "POST") {
+      return createPromise;
+    }
+    return new Response("{}", { status: 200 });
+  };
+
+  const ctrl = new MumboWebClientController({ transport, roomFactory: factory, fetchImpl });
+  try {
+    await ctrl.connectToServer("https://first.demo.local");
+    await ctrl.joinChannel("studio-a");
+    ctrl.openGoLiveModal("whip");
+
+    // Start WHIP creation on first.demo.local and leave it pending.
+    const inflight = ctrl.createWhipIngress("OBS", "bypass");
+
+    // Switch directly to second.demo.local while POST /live/whip is still in flight.
+    await ctrl.connectToServer("https://second.demo.local");
+
+    // Now resolve the stale POST /live/whip response from first.demo.local.
+    resolveCreate(
+      new Response(
+        JSON.stringify({
+          ingress_id: "IN_late",
+          channel_id: "studio-a",
+          room_name: "mumbo-studio-a",
+          participant_identity: "whip-alice",
+          owner_identity: "alice",
+          title: "OBS",
+          preset: "bypass",
+          enable_transcoding: false,
+          whip_url: "https://whip.first.local/w",
+          stream_key: "late-secret-key",
+          has_stream_key: true,
+          status: "pending",
+          created_at: "2026-12-25T10:00:00Z",
+          idle_expires_at: "2026-12-25T10:15:00Z",
+        }),
+        { status: 201 },
+      ),
+    );
+    const result = await inflight;
+    assert.equal(result.ok, false);
+    assert.equal(ctrl.getState().ephemeralWhipSession, null);
+
+    // Flush microtask for fire-and-forget DELETE.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    assert.equal(deleteRequests.length, 1);
+    assert.equal(deleteRequests[0].url, "https://first.demo.local/api/v1/channels/studio-a/live/whip/IN_late");
+    assert.equal(deleteRequests[0].auth, "Bearer origin-jwt-secret");
+    assert.equal(deleteRequests.some((r) => r.url.includes("second.demo.local")), false);
+  } finally {
+    ctrl.dispose();
+  }
+});
