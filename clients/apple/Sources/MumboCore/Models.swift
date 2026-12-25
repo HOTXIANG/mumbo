@@ -204,6 +204,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
     public let e2eeMode: E2EEMode?
     public let createdAt: String
     public let myPermissions: EffectivePermissions?
+    public let unreadCount: Int?
+    public let lastReadMessageID: String?
 
     public var isTemporary: Bool {
         temporary ?? false
@@ -267,6 +269,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         case e2eeMode = "e2ee_mode"
         case createdAt = "created_at"
         case myPermissions = "my_permissions"
+        case unreadCount = "unread_count"
+        case lastReadMessageID = "last_read_message_id"
     }
 
     public init(
@@ -285,7 +289,9 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         e2eeEnabled: Bool? = nil,
         e2eeMode: E2EEMode? = nil,
         createdAt: String,
-        myPermissions: EffectivePermissions? = nil
+        myPermissions: EffectivePermissions? = nil,
+        unreadCount: Int? = nil,
+        lastReadMessageID: String? = nil
     ) {
         self.id = id
         self.parentID = parentID
@@ -303,6 +309,8 @@ public struct MumboChannel: Codable, Identifiable, Equatable, Hashable, Sendable
         self.e2eeMode = e2eeMode
         self.createdAt = createdAt
         self.myPermissions = myPermissions
+        self.unreadCount = unreadCount
+        self.lastReadMessageID = lastReadMessageID
     }
 }
 
@@ -1580,6 +1588,7 @@ public struct MumboReadCursor: Codable, Equatable, Sendable {
     public let identity: String
     public let channelID: String
     public let lastReadMessageID: String
+    public let lastReadSeq: UInt64?
     public let unreadCount: Int
     public let updatedAt: String
 
@@ -1587,6 +1596,7 @@ public struct MumboReadCursor: Codable, Equatable, Sendable {
         case identity
         case channelID = "channel_id"
         case lastReadMessageID = "last_read_message_id"
+        case lastReadSeq = "last_read_seq"
         case unreadCount = "unread_count"
         case updatedAt = "updated_at"
     }
@@ -1595,14 +1605,291 @@ public struct MumboReadCursor: Codable, Equatable, Sendable {
         identity: String,
         channelID: String,
         lastReadMessageID: String,
+        lastReadSeq: UInt64? = nil,
         unreadCount: Int,
         updatedAt: String
     ) {
         self.identity = identity
         self.channelID = channelID
         self.lastReadMessageID = lastReadMessageID
+        self.lastReadSeq = lastReadSeq
         self.unreadCount = unreadCount
         self.updatedAt = updatedAt
+    }
+}
+
+public struct MumboChannelReadCursorsResponse: Codable, Equatable, Sendable {
+    public let channelID: String
+    public let readCursors: [MumboReadCursor]
+    public let totalReaders: Int
+
+    enum CodingKeys: String, CodingKey {
+        case channelID = "channel_id"
+        case readCursors = "read_cursors"
+        case totalReaders = "total_readers"
+    }
+
+    public init(
+        channelID: String,
+        readCursors: [MumboReadCursor],
+        totalReaders: Int
+    ) {
+        self.channelID = channelID
+        self.readCursors = readCursors
+        self.totalReaders = totalReaders
+    }
+}
+
+public struct MumboDirectReadCursor: Codable, Equatable, Sendable {
+    public let identity: String
+    public let peerIdentity: String
+    public let lastReadMessageID: String
+    public let lastReadSeq: UInt64?
+    public let unreadCount: Int
+    public let updatedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case identity
+        case peerIdentity = "peer_identity"
+        case lastReadMessageID = "last_read_message_id"
+        case lastReadSeq = "last_read_seq"
+        case unreadCount = "unread_count"
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        identity: String,
+        peerIdentity: String,
+        lastReadMessageID: String,
+        lastReadSeq: UInt64? = nil,
+        unreadCount: Int,
+        updatedAt: String? = nil
+    ) {
+        self.identity = identity
+        self.peerIdentity = peerIdentity
+        self.lastReadMessageID = lastReadMessageID
+        self.lastReadSeq = lastReadSeq
+        self.unreadCount = unreadCount
+        self.updatedAt = updatedAt
+    }
+}
+
+/// DM peer's read receipt — intentionally omits `unread_count` to match the server privacy contract.
+public struct MumboPeerReadReceipt: Codable, Equatable, Sendable {
+    public let identity: String
+    public let lastReadMessageID: String
+    public let lastReadSeq: UInt64?
+    public let updatedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case identity
+        case lastReadMessageID = "last_read_message_id"
+        case lastReadSeq = "last_read_seq"
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        identity: String,
+        lastReadMessageID: String,
+        lastReadSeq: UInt64? = nil,
+        updatedAt: String? = nil
+    ) {
+        self.identity = identity
+        self.lastReadMessageID = lastReadMessageID
+        self.lastReadSeq = lastReadSeq
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct MumboDirectReadCursorResponse: Codable, Equatable, Sendable {
+    public let peerIdentity: String
+    public let selfCursor: MumboDirectReadCursor
+    public let peerCursor: MumboPeerReadReceipt?
+
+    enum CodingKeys: String, CodingKey {
+        case peerIdentity = "peer_identity"
+        case selfCursor = "self_cursor"
+        case peerCursor = "peer_cursor"
+    }
+
+    public init(
+        peerIdentity: String,
+        selfCursor: MumboDirectReadCursor,
+        peerCursor: MumboPeerReadReceipt? = nil
+    ) {
+        self.peerIdentity = peerIdentity
+        self.selfCursor = selfCursor
+        self.peerCursor = peerCursor
+    }
+}
+
+public struct DirectMessageListResponse: Codable, Equatable, Sendable {
+    public let messages: [MumboMessage]
+    public let nextCursor: String?
+    public let hasMore: Bool
+    public let selfCursor: MumboDirectReadCursor?
+    public let peerCursor: MumboPeerReadReceipt?
+
+    enum CodingKeys: String, CodingKey {
+        case messages
+        case nextCursor = "next_cursor"
+        case hasMore = "has_more"
+        case selfCursor = "self_cursor"
+        case peerCursor = "peer_cursor"
+    }
+
+    public init(
+        messages: [MumboMessage],
+        nextCursor: String? = nil,
+        hasMore: Bool,
+        selfCursor: MumboDirectReadCursor? = nil,
+        peerCursor: MumboPeerReadReceipt? = nil
+    ) {
+        self.messages = messages
+        self.nextCursor = nextCursor
+        self.hasMore = hasMore
+        self.selfCursor = selfCursor
+        self.peerCursor = peerCursor
+    }
+}
+
+/// Payload emitted inside `read_cursor_updated` SSE frames.
+/// Intentionally omits `unread_count` so private badge counts are never broadcast.
+public struct MumboReadCursorEventPayload: Codable, Equatable, Sendable {
+    public let scope: String // "channel" | "direct"
+    public let identity: String
+    public let channelID: String?
+    public let peerIdentity: String?
+    public let lastReadMessageID: String
+    public let lastReadSeq: UInt64?
+    public let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case scope
+        case identity
+        case channelID = "channel_id"
+        case peerIdentity = "peer_identity"
+        case lastReadMessageID = "last_read_message_id"
+        case lastReadSeq = "last_read_seq"
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        scope: String,
+        identity: String,
+        channelID: String? = nil,
+        peerIdentity: String? = nil,
+        lastReadMessageID: String,
+        lastReadSeq: UInt64? = nil,
+        updatedAt: String
+    ) {
+        self.scope = scope
+        self.identity = identity
+        self.channelID = channelID
+        self.peerIdentity = peerIdentity
+        self.lastReadMessageID = lastReadMessageID
+        self.lastReadSeq = lastReadSeq
+        self.updatedAt = updatedAt
+    }
+}
+
+/// Pure read-receipt policy helpers enforcing monotonic cursor advancement,
+/// fail-closed DM privacy isolation, and reader-count calculation.
+public enum MumboReadReceiptPolicy {
+    /// Fail-closed check for `scope == "direct"` SSE `read_cursor_updated` payloads.
+    /// Rejects any event when `localIdentity` is missing/empty or is neither `identity` nor `peer_identity`.
+    public static func isAuthorizedDirectEvent(
+        _ payload: MumboReadCursorEventPayload,
+        localIdentity: String?
+    ) -> Bool {
+        guard payload.scope == "direct",
+              let local = localIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !local.isEmpty else {
+            return false
+        }
+        let reader = payload.identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        let peer = payload.peerIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !reader.isEmpty, !peer.isEmpty else { return false }
+        return local == reader || local == peer
+    }
+
+    /// Returns `true` when `candidate` strictly advances past `current` (monotonic guard).
+    public static func shouldAdvance(
+        currentMessageID: String?,
+        currentSeq: UInt64?,
+        candidateMessageID: String,
+        candidateSeq: UInt64?
+    ) -> Bool {
+        let trimmedCandidate = candidateMessageID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCandidate.isEmpty else { return false }
+        let trimmedCurrent = currentMessageID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmedCurrent.isEmpty {
+            return true
+        }
+        if let curSeq = currentSeq, let candSeq = candidateSeq {
+            return candSeq > curSeq
+        }
+        if currentSeq == nil, let candSeq = candidateSeq, candSeq > 0 {
+            return true
+        }
+        return trimmedCandidate != trimmedCurrent && candidateSeq == nil
+    }
+
+    /// Returns `true` when a reader cursor at `(cursorMessageID, cursorSeq)` covers the message
+    /// at `(messageID, messageSeq)`.
+    public static func cursorCoversMessage(
+        cursorMessageID: String,
+        cursorSeq: UInt64?,
+        messageID: String,
+        messageSeq: UInt64?
+    ) -> Bool {
+        guard !cursorMessageID.isEmpty, !messageID.isEmpty else { return false }
+        if cursorMessageID == messageID {
+            return true
+        }
+        if let curSeq = cursorSeq, curSeq > 0, let msgSeq = messageSeq, msgSeq > 0 {
+            return curSeq >= msgSeq
+        }
+        return false
+    }
+
+    /// Counts distinct non-self readers whose cursor covers the given channel message.
+    public static func channelReaderCount(
+        cursors: [MumboReadCursor],
+        messageID: String,
+        messageSeq: UInt64?,
+        excludingIdentity: String?
+    ) -> Int {
+        let excluded = excludingIdentity?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var readers = Set<String>()
+        for cursor in cursors {
+            let reader = cursor.identity.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !reader.isEmpty, reader != excluded else { continue }
+            if cursorCoversMessage(
+                cursorMessageID: cursor.lastReadMessageID,
+                cursorSeq: cursor.lastReadSeq,
+                messageID: messageID,
+                messageSeq: messageSeq
+            ) {
+                readers.insert(reader)
+            }
+        }
+        return readers.count
+    }
+
+    /// Returns `true` when a DM peer receipt covers the given outgoing DM message.
+    public static func isMessageReadByPeer(
+        receipt: MumboPeerReadReceipt?,
+        messageID: String,
+        messageSeq: UInt64?
+    ) -> Bool {
+        guard let receipt else { return false }
+        return cursorCoversMessage(
+            cursorMessageID: receipt.lastReadMessageID,
+            cursorSeq: receipt.lastReadSeq,
+            messageID: messageID,
+            messageSeq: messageSeq
+        )
     }
 }
 
@@ -1626,24 +1913,28 @@ public struct MessageListResponse: Codable, Equatable, Sendable {
     public let nextCursor: String?
     public let hasMore: Bool
     public let readCursor: MumboReadCursor?
+    public let readCursors: [MumboReadCursor]?
 
     enum CodingKeys: String, CodingKey {
         case messages
         case nextCursor = "next_cursor"
         case hasMore = "has_more"
         case readCursor = "read_cursor"
+        case readCursors = "read_cursors"
     }
 
     public init(
         messages: [MumboMessage],
         nextCursor: String? = nil,
         hasMore: Bool,
-        readCursor: MumboReadCursor? = nil
+        readCursor: MumboReadCursor? = nil,
+        readCursors: [MumboReadCursor]? = nil
     ) {
         self.messages = messages
         self.nextCursor = nextCursor
         self.hasMore = hasMore
         self.readCursor = readCursor
+        self.readCursors = readCursors
     }
 }
 
@@ -1659,6 +1950,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
     public let participants: [PresenceParticipant]?
     public let message: MumboMessage?
     public let liveStream: LiveStream?
+    public let readCursor: MumboReadCursorEventPayload?
     public let reason: String?
     public let dropped: UInt64?
 
@@ -1674,6 +1966,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
         case participants
         case message
         case liveStream = "live_stream"
+        case readCursor = "read_cursor"
         case reason
         case dropped
     }
@@ -1690,6 +1983,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
         participants: [PresenceParticipant]? = nil,
         message: MumboMessage? = nil,
         liveStream: LiveStream? = nil,
+        readCursor: MumboReadCursorEventPayload? = nil,
         reason: String? = nil,
         dropped: UInt64? = nil
     ) {
@@ -1704,6 +1998,7 @@ public struct MumboServerEvent: Codable, Equatable, Sendable {
         self.participants = participants
         self.message = message
         self.liveStream = liveStream
+        self.readCursor = readCursor
         self.reason = reason
         self.dropped = dropped
     }
@@ -1785,6 +2080,7 @@ public struct MumboSSEEventParser: Sendable {
             participants: decoded.participants,
             message: decoded.message,
             liveStream: decoded.liveStream,
+            readCursor: decoded.readCursor,
             reason: decoded.reason,
             dropped: decoded.dropped
         )
@@ -2512,6 +2808,24 @@ public struct MumboUnreadTracker: Equatable, Sendable {
         let next = (directPeerCounts[peerID] ?? 0) + 1
         directPeerCounts[peerID] = next
         return next
+    }
+
+    public mutating func setChannelCount(_ count: Int, for channelID: String) {
+        let clamped = max(0, count)
+        if clamped == 0 {
+            channelCounts.removeValue(forKey: channelID)
+        } else {
+            channelCounts[channelID] = clamped
+        }
+    }
+
+    public mutating func setDirectPeerCount(_ count: Int, for peerID: String) {
+        let clamped = max(0, count)
+        if clamped == 0 {
+            directPeerCounts.removeValue(forKey: peerID)
+        } else {
+            directPeerCounts[peerID] = clamped
+        }
     }
 
     public mutating func clearChannel(_ channelID: String) {

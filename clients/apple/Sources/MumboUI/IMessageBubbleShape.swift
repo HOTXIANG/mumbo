@@ -176,76 +176,31 @@ public struct IMessageCornerRadii: Equatable, Sendable {
         self.bottomTrailing = bottomTrailing
     }
 
+    /// Returns uniform corner radii where all four corners share the exact same radius.
+    public static func uniform(
+        radius: CGFloat = IMessageBubbleMetrics.outerCornerRadius
+    ) -> IMessageCornerRadii {
+        IMessageCornerRadii(
+            topLeading: radius,
+            topTrailing: radius,
+            bottomLeading: radius,
+            bottomTrailing: radius
+        )
+    }
+
+    /// Resolves logical corner radii for a bubble.
+    /// In the Apple-First v2 benchmark, all four corners share identical `outerRadius`
+    /// (`18pt` default) across `.single`, `.first`, `.middle`, and `.last` on both sides.
     public static func resolve(
         position: IMessageBubblePosition,
         side: IMessageBubbleSide,
         outerRadius: CGFloat = IMessageBubbleMetrics.outerCornerRadius,
         groupedRadius: CGFloat = IMessageBubbleMetrics.groupedCornerRadius
     ) -> IMessageCornerRadii {
-        switch side {
-        case .trailing:
-            switch position {
-            case .single:
-                return IMessageCornerRadii(
-                    topLeading: outerRadius,
-                    topTrailing: outerRadius,
-                    bottomLeading: outerRadius,
-                    bottomTrailing: outerRadius
-                )
-            case .first:
-                return IMessageCornerRadii(
-                    topLeading: outerRadius,
-                    topTrailing: outerRadius,
-                    bottomLeading: outerRadius,
-                    bottomTrailing: groupedRadius
-                )
-            case .middle:
-                return IMessageCornerRadii(
-                    topLeading: outerRadius,
-                    topTrailing: groupedRadius,
-                    bottomLeading: outerRadius,
-                    bottomTrailing: groupedRadius
-                )
-            case .last:
-                return IMessageCornerRadii(
-                    topLeading: outerRadius,
-                    topTrailing: groupedRadius,
-                    bottomLeading: outerRadius,
-                    bottomTrailing: outerRadius
-                )
-            }
-        case .leading:
-            switch position {
-            case .single:
-                return IMessageCornerRadii(
-                    topLeading: outerRadius,
-                    topTrailing: outerRadius,
-                    bottomLeading: outerRadius,
-                    bottomTrailing: outerRadius
-                )
-            case .first:
-                return IMessageCornerRadii(
-                    topLeading: outerRadius,
-                    topTrailing: outerRadius,
-                    bottomLeading: groupedRadius,
-                    bottomTrailing: outerRadius
-                )
-            case .middle:
-                return IMessageCornerRadii(
-                    topLeading: groupedRadius,
-                    topTrailing: outerRadius,
-                    bottomLeading: groupedRadius,
-                    bottomTrailing: outerRadius
-                )
-            case .last:
-                return IMessageCornerRadii(
-                    topLeading: groupedRadius,
-                    topTrailing: outerRadius,
-                    bottomLeading: outerRadius,
-                    bottomTrailing: outerRadius
-                )
-            }
-        }
+        _ = position
+        _ = side
+        _ = groupedRadius
+        return uniform(radius: outerRadius)
     }
 }
 
@@ -511,17 +466,23 @@ public enum IMessageTimeSeparatorHelper {
     }
 }
 
-/// Lightweight delivery status subtitle for outgoing messages.
+/// Lightweight delivery & read-receipt status subtitle for outgoing messages.
 public enum IMessageDeliveryCaption: Equatable, Sendable {
     case none
     case sending
     case delivered
+    case read
+    case readBy(count: Int)
     case failed(reason: String)
 
     public static func resolve(
         for message: MumboChatMessage,
         isMine: Bool,
-        latestSentOutgoingMessageID: UUID?
+        latestSentOutgoingMessageID: UUID?,
+        directPeerReceipt: MumboPeerReadReceipt? = nil,
+        channelReadCursors: [MumboReadCursor] = [],
+        localIdentity: String? = nil,
+        latestReadOutgoingMessageID: UUID? = nil
     ) -> IMessageDeliveryCaption {
         switch message.deliveryState {
         case .sending:
@@ -529,7 +490,35 @@ public enum IMessageDeliveryCaption: Equatable, Sendable {
         case .failed:
             return .failed(reason: message.failureReason ?? "Not sent")
         case .sent:
-            if isMine, let latestSentOutgoingMessageID, message.id == latestSentOutgoingMessageID {
+            guard isMine else { return .none }
+            if let serverMsgID = message.serverMessageID, !serverMsgID.isEmpty {
+                if message.kind == .directMessage {
+                    if MumboReadReceiptPolicy.isMessageReadByPeer(
+                        receipt: directPeerReceipt,
+                        messageID: serverMsgID,
+                        messageSeq: message.seq
+                    ) {
+                        if latestReadOutgoingMessageID == nil || message.id == latestReadOutgoingMessageID {
+                            return .read
+                        }
+                        return .none
+                    }
+                } else {
+                    let count = MumboReadReceiptPolicy.channelReaderCount(
+                        cursors: channelReadCursors,
+                        messageID: serverMsgID,
+                        messageSeq: message.seq,
+                        excludingIdentity: localIdentity ?? message.senderID
+                    )
+                    if count > 0 {
+                        if latestReadOutgoingMessageID == nil || message.id == latestReadOutgoingMessageID {
+                            return .readBy(count: count)
+                        }
+                        return .none
+                    }
+                }
+            }
+            if let latestSentOutgoingMessageID, message.id == latestSentOutgoingMessageID {
                 return .delivered
             }
             return .none

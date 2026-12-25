@@ -79,6 +79,9 @@ public struct ChannelTreeView: View {
     public let onCreateSubchannel: ((MumboChannel) -> Void)?
     public let onCopyChannelLink: ((MumboChannel) -> Void)?
     public let onEditChannel: ((MumboChannel) -> Void)?
+    public let onOpenACL: ((MumboChannel) -> Void)?
+    public let onOpenE2EE: ((MumboChannel) -> Void)?
+    public let canManageACL: Bool
     public let onShowChannelInfo: ((MumboChannel) -> Void)?
     public let onTogglePinChannel: ((MumboChannel) -> Void)?
     public let onToggleHideChannel: ((MumboChannel) -> Void)?
@@ -145,6 +148,9 @@ public struct ChannelTreeView: View {
         onCreateSubchannel: ((MumboChannel) -> Void)? = nil,
         onCopyChannelLink: ((MumboChannel) -> Void)? = nil,
         onEditChannel: ((MumboChannel) -> Void)? = nil,
+        onOpenACL: ((MumboChannel) -> Void)? = nil,
+        onOpenE2EE: ((MumboChannel) -> Void)? = nil,
+        canManageACL: Bool = false,
         onShowChannelInfo: ((MumboChannel) -> Void)? = nil,
         onTogglePinChannel: ((MumboChannel) -> Void)? = nil,
         onToggleHideChannel: ((MumboChannel) -> Void)? = nil,
@@ -203,6 +209,9 @@ public struct ChannelTreeView: View {
         self.onCreateSubchannel = onCreateSubchannel
         self.onCopyChannelLink = onCopyChannelLink
         self.onEditChannel = onEditChannel
+        self.onOpenACL = onOpenACL
+        self.onOpenE2EE = onOpenE2EE
+        self.canManageACL = canManageACL
         self.onShowChannelInfo = onShowChannelInfo
         self.onTogglePinChannel = onTogglePinChannel
         self.onToggleHideChannel = onToggleHideChannel
@@ -345,6 +354,9 @@ public struct ChannelTreeView: View {
                                 onCreateSubchannel: onCreateSubchannel.map { handler in { handler(channel) } },
                                 onCopyChannelLink: onCopyChannelLink.map { handler in { handler(channel) } },
                                 onEdit: onEditChannel.map { handler in { handler(channel) } },
+                                onOpenACL: onOpenACL.map { handler in { handler(channel) } },
+                                onOpenE2EE: onOpenE2EE.map { handler in { handler(channel) } },
+                                canManageACL: canManageACL,
                                 onShowInfo: onShowChannelInfo.map { handler in { handler(channel) } },
                                 onTogglePin: onTogglePinChannel.map { handler in { handler(channel) } },
                                 onToggleHide: onToggleHideChannel.map { handler in { handler(channel) } },
@@ -439,6 +451,13 @@ public struct ChannelTreeView: View {
                             onEdit: onEditChannel.map { handler in
                                 { handler(channel) }
                             },
+                            onOpenACL: onOpenACL.map { handler in
+                                { handler(channel) }
+                            },
+                            onOpenE2EE: onOpenE2EE.map { handler in
+                                { handler(channel) }
+                            },
+                            canManageACL: canManageACL,
                             onShowInfo: onShowChannelInfo.map { handler in
                                 { handler(channel) }
                             },
@@ -595,6 +614,9 @@ private struct ChannelRowView: View {
     let onCreateSubchannel: (() -> Void)?
     let onCopyChannelLink: (() -> Void)?
     let onEdit: (() -> Void)?
+    let onOpenACL: (() -> Void)?
+    let onOpenE2EE: (() -> Void)?
+    let canManageACL: Bool
     let onShowInfo: (() -> Void)?
     let onTogglePin: (() -> Void)?
     let onToggleHide: (() -> Void)?
@@ -822,6 +844,17 @@ private struct ChannelRowView: View {
                         Label("Edit Channel…", systemImage: "pencil")
                     }
                 }
+                if let onOpenACL {
+                    Button(action: onOpenACL) {
+                        Label("Roles & ACL…", systemImage: "shield.lefthalf.filled")
+                    }
+                    .disabled(!canManageACL)
+                }
+                if let onOpenE2EE {
+                    Button(action: onOpenE2EE) {
+                        Label("E2EE Settings…", systemImage: "lock.shield")
+                    }
+                }
                 if let onCreateSubchannel {
                     Button(action: onCreateSubchannel) {
                         Label("Create Sub-channel", systemImage: "plus.circle")
@@ -829,7 +862,7 @@ private struct ChannelRowView: View {
                 }
                 if let onCopyChannelLink {
                     Button(action: onCopyChannelLink) {
-                        Label("Copy Channel Link", systemImage: "link")
+                        Label("Copy Channel Invite Link", systemImage: "link")
                     }
                 }
                 if let onDelete {

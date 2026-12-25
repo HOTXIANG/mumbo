@@ -70,40 +70,24 @@ final class IMessageChatAndStackTests: XCTestCase {
         XCTAssertEqual(IMessageBubbleMetrics.timestampGapInterval, 900)
         XCTAssertEqual(IMessageBubbleMetrics.swipeTimestampRevealMax, 56)
 
-        // Outgoing (.trailing) corners
-        XCTAssertEqual(
-            IMessageCornerRadii.resolve(position: .single, side: .trailing),
-            IMessageCornerRadii(topLeading: 18, topTrailing: 18, bottomLeading: 18, bottomTrailing: 18)
-        )
-        XCTAssertEqual(
-            IMessageCornerRadii.resolve(position: .first, side: .trailing),
-            IMessageCornerRadii(topLeading: 18, topTrailing: 18, bottomLeading: 18, bottomTrailing: 5)
-        )
-        XCTAssertEqual(
-            IMessageCornerRadii.resolve(position: .middle, side: .trailing),
-            IMessageCornerRadii(topLeading: 18, topTrailing: 5, bottomLeading: 18, bottomTrailing: 5)
-        )
-        XCTAssertEqual(
-            IMessageCornerRadii.resolve(position: .last, side: .trailing),
-            IMessageCornerRadii(topLeading: 18, topTrailing: 5, bottomLeading: 18, bottomTrailing: 18)
-        )
+        // Uniform 4-corner radii across all positions and sides (Apple-First v2 benchmark).
+        let uniform18 = IMessageCornerRadii.uniform(radius: 18)
+        XCTAssertEqual(uniform18, IMessageCornerRadii(topLeading: 18, topTrailing: 18, bottomLeading: 18, bottomTrailing: 18))
 
-        // Incoming (.leading) corners
+        for side: IMessageBubbleSide in [.trailing, .leading] {
+            for position in IMessageBubblePosition.allCases {
+                let resolved = IMessageCornerRadii.resolve(position: position, side: side)
+                XCTAssertEqual(resolved, uniform18, "Expected uniform 18pt corners for \(position) \(side)")
+                XCTAssertEqual(resolved.topLeading, resolved.topTrailing)
+                XCTAssertEqual(resolved.topTrailing, resolved.bottomLeading)
+                XCTAssertEqual(resolved.bottomLeading, resolved.bottomTrailing)
+            }
+        }
+
+        // Custom outerRadius also produces identical corners on all four corners.
         XCTAssertEqual(
-            IMessageCornerRadii.resolve(position: .single, side: .leading),
-            IMessageCornerRadii(topLeading: 18, topTrailing: 18, bottomLeading: 18, bottomTrailing: 18)
-        )
-        XCTAssertEqual(
-            IMessageCornerRadii.resolve(position: .first, side: .leading),
-            IMessageCornerRadii(topLeading: 18, topTrailing: 18, bottomLeading: 5, bottomTrailing: 18)
-        )
-        XCTAssertEqual(
-            IMessageCornerRadii.resolve(position: .middle, side: .leading),
-            IMessageCornerRadii(topLeading: 5, topTrailing: 18, bottomLeading: 5, bottomTrailing: 18)
-        )
-        XCTAssertEqual(
-            IMessageCornerRadii.resolve(position: .last, side: .leading),
-            IMessageCornerRadii(topLeading: 5, topTrailing: 18, bottomLeading: 18, bottomTrailing: 18)
+            IMessageCornerRadii.resolve(position: .middle, side: .leading, outerRadius: 20, groupedRadius: 4),
+            IMessageCornerRadii.uniform(radius: 20)
         )
     }
 
@@ -260,6 +244,146 @@ final class IMessageChatAndStackTests: XCTestCase {
             IMessageDeliveryCaption.resolve(for: failedCustom, isMine: true, latestSentOutgoingMessageID: latestSent.id),
             .failed(reason: "Offline")
         )
+
+        // Read receipts: channel "Read by N" excluding self, and DM "Read".
+        let chMsg1 = MumboChatMessage(
+            id: UUID(),
+            clientMsgID: "c1",
+            serverMessageID: "srv-1",
+            seq: 1,
+            senderID: "me",
+            senderName: "Me",
+            channelID: "ch-1",
+            body: "Hi team",
+            deliveryState: .sent,
+            kind: .channel,
+            sentAt: Date()
+        )
+        let chMsg2 = MumboChatMessage(
+            id: UUID(),
+            clientMsgID: "c2",
+            serverMessageID: "srv-2",
+            seq: 2,
+            senderID: "me",
+            senderName: "Me",
+            channelID: "ch-1",
+            body: "Second",
+            deliveryState: .sent,
+            kind: .channel,
+            sentAt: Date()
+        )
+        let cursors = [
+            MumboReadCursor(identity: "me", channelID: "ch-1", lastReadMessageID: "srv-2", lastReadSeq: 2, unreadCount: 0, updatedAt: "2026-12-26T00:00:00Z"),
+            MumboReadCursor(identity: "alice", channelID: "ch-1", lastReadMessageID: "srv-2", lastReadSeq: 2, unreadCount: 0, updatedAt: "2026-12-26T00:00:01Z"),
+            MumboReadCursor(identity: "bob", channelID: "ch-1", lastReadMessageID: "srv-2", lastReadSeq: 2, unreadCount: 0, updatedAt: "2026-12-26T00:00:02Z")
+        ]
+        XCTAssertEqual(
+            IMessageDeliveryCaption.resolve(
+                for: chMsg1,
+                isMine: true,
+                latestSentOutgoingMessageID: chMsg2.id,
+                channelReadCursors: cursors,
+                localIdentity: "me",
+                latestReadOutgoingMessageID: chMsg2.id
+            ),
+            .none
+        )
+        XCTAssertEqual(
+            IMessageDeliveryCaption.resolve(
+                for: chMsg2,
+                isMine: true,
+                latestSentOutgoingMessageID: chMsg2.id,
+                channelReadCursors: cursors,
+                localIdentity: "me",
+                latestReadOutgoingMessageID: chMsg2.id
+            ),
+            .readBy(count: 2)
+        )
+
+        let dmMsg = MumboChatMessage(
+            id: UUID(),
+            clientMsgID: "dm-1",
+            serverMessageID: "dm-srv-5",
+            seq: 5,
+            senderID: "me",
+            senderName: "Me",
+            recipientID: "alice",
+            channelID: "ch-1",
+            body: "Ping",
+            deliveryState: .sent,
+            kind: .directMessage,
+            sentAt: Date()
+        )
+        let peerReceipt = MumboPeerReadReceipt(identity: "alice", lastReadMessageID: "dm-srv-5", lastReadSeq: 5, updatedAt: "2026-12-26T00:00:05Z")
+        XCTAssertEqual(
+            IMessageDeliveryCaption.resolve(
+                for: dmMsg,
+                isMine: true,
+                latestSentOutgoingMessageID: dmMsg.id,
+                directPeerReceipt: peerReceipt,
+                localIdentity: "me",
+                latestReadOutgoingMessageID: dmMsg.id
+            ),
+            .read
+        )
+    }
+
+    // MARK: - Photo Stack Gesture Lock & iMessage v2 Composer Layout
+
+    func testPhotoStackGestureDeconflictionRules() {
+        XCTAssertEqual(
+            IMessagePhotoStackGestureLock.resolveDirection(translation: CGSize(width: 3, height: 2)),
+            .undecided
+        )
+        XCTAssertEqual(
+            IMessagePhotoStackGestureLock.resolveDirection(translation: CGSize(width: -18, height: 4)),
+            .horizontal
+        )
+        XCTAssertEqual(
+            IMessagePhotoStackGestureLock.resolveDirection(translation: CGSize(width: 4, height: 22)),
+            .vertical
+        )
+
+        XCTAssertTrue(
+            IMessagePhotoStackGestureLock.shouldAllowTimelineSwipe(
+                isPointerInsideStack: false,
+                isDraggingStack: false,
+                dragStartInStackBounds: false
+            )
+        )
+        XCTAssertFalse(
+            IMessagePhotoStackGestureLock.shouldAllowTimelineSwipe(
+                isPointerInsideStack: true,
+                isDraggingStack: false,
+                dragStartInStackBounds: false
+            )
+        )
+        XCTAssertFalse(
+            IMessagePhotoStackGestureLock.shouldAllowTimelineSwipe(
+                isPointerInsideStack: false,
+                isDraggingStack: true,
+                dragStartInStackBounds: false
+            )
+        )
+        XCTAssertFalse(
+            IMessagePhotoStackGestureLock.shouldAllowTimelineSwipe(
+                isPointerInsideStack: false,
+                isDraggingStack: false,
+                dragStartInStackBounds: true
+            )
+        )
+    }
+
+    func testIMessageV2ComposerLayoutRules() {
+        XCTAssertEqual(
+            MumboComposerLayout.plusMenuItems,
+            [.goLive, .screenShare, .whipStream, .camera, .sendImage, .sendFile, .streams]
+        )
+        XCTAssertFalse(MumboComposerLayout.showsEmbeddedSendButton(canSubmit: false))
+        XCTAssertTrue(MumboComposerLayout.showsEmbeddedSendButton(canSubmit: true))
+        XCTAssertEqual(MumboChatStyle.composerEmbeddedSendButtonSize, 28)
+        XCTAssertEqual(MumboChatStyle.composerPlusButtonSize, 34)
+        XCTAssertLessThan(MumboChatStyle.composerEmbeddedSendButtonSize, MumboChatStyle.composerFieldCornerRadius * 2)
     }
 
     // MARK: - Photo Stack Metrics & State Machine

@@ -127,6 +127,9 @@ final class PersistentChatAndAttachmentsTests: XCTestCase {
             if path.hasSuffix("/live") {
                 return (self.httpResponse(url: req.url!, status: 200), Data(#"{"channel_id":"root","room_name":"mumbo-root","e2ee_enabled":false,"whip_available":false,"max_concurrent_streams":2,"active_count":0,"streams":[]}"#.utf8))
             }
+            if path.hasSuffix("/events") {
+                return (self.httpResponse(url: req.url!, status: 404), Data(#"{"error":{"code":"not_found","message":"no sse"}}"#.utf8))
+            }
             let components = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)
             let before = components?.queryItems?.first(where: { $0.name == "before" })?.value
             requestedBefore.append(before)

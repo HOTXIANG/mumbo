@@ -61,6 +61,38 @@ public enum IMessagePhotoStackLayoutMode: String, Equatable, Sendable {
     }
 }
 
+/// Pure gesture-deconfliction helpers ensuring drags originating inside an
+/// `IMessagePhotoStackView` never trigger the outer chat timeline's left-swipe timestamp reveal.
+public enum IMessagePhotoStackGestureLock {
+    public enum Direction: Equatable, Sendable {
+        case undecided
+        case horizontal
+        case vertical
+    }
+
+    /// Classifies initial drag axis once magnitude reaches `lockThreshold`.
+    public static func resolveDirection(
+        translation: CGSize,
+        lockThreshold: CGFloat = 6
+    ) -> Direction {
+        let absX = abs(translation.width)
+        let absY = abs(translation.height)
+        guard max(absX, absY) >= lockThreshold else {
+            return .undecided
+        }
+        return absX >= absY * 0.9 ? .horizontal : .vertical
+    }
+
+    /// Returns `true` only when the outer timeline left-swipe gesture is safe to process.
+    public static func shouldAllowTimelineSwipe(
+        isPointerInsideStack: Bool,
+        isDraggingStack: Bool,
+        dragStartInStackBounds: Bool
+    ) -> Bool {
+        !isPointerInsideStack && !isDraggingStack && !dragStartInStackBounds
+    }
+}
+
 /// Pure, offline-testable state helper governing Photo Stack cycling, badge formatting,
 /// mode toggling, Reduce Motion flattening, and VoiceOver summaries.
 public struct IMessagePhotoStackState: Equatable, Sendable {
@@ -198,21 +230,26 @@ public struct IMessagePhotoStackView: View {
     public let isOutgoing: Bool
     public let openingAttachmentID: String?
     public let frameStore: MumboQuickLookFrameStore?
+    public let prefetchCache: AttachmentPrefetchCache?
     public let preloadedImages: [String: PlatformImage]
     public let onHoverChange: ((String, Bool) -> Void)?
     public let onDragActiveChange: ((Bool) -> Void)?
+    public let onInteractionLockChange: ((Bool) -> Void)?
     public let loadData: ((String, MumboAttachmentVariant) async throws -> Data)?
     public let onOpenQuickLook: (([String], Int) -> Void)?
 
     @State private var stackState: IMessagePhotoStackState
     @GestureState private var dragOffsetX: CGFloat = 0
     @GestureState private var isGestureDragging: Bool = false
+    @State private var lockedDragDirection: IMessagePhotoStackGestureLock.Direction = .undecided
     @State private var isHovered: Bool = false
     @State private var decodedImages: [String: PlatformImage] = [:]
+    @State private var upgradedOriginalIDs: Set<String> = []
     @State private var failedIDs: Set<String> = []
     @State private var loadingIDs: Set<String> = []
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
 
     public init(
         attachmentIDs: [String],
@@ -220,11 +257,13 @@ public struct IMessagePhotoStackView: View {
         isOutgoing: Bool = false,
         openingAttachmentID: String? = nil,
         frameStore: MumboQuickLookFrameStore? = nil,
+        prefetchCache: AttachmentPrefetchCache? = nil,
         initialMode: IMessagePhotoStackLayoutMode = .stack,
         initialActiveIndex: Int = 0,
         preloadedImages: [String: PlatformImage] = [:],
         onHoverChange: ((String, Bool) -> Void)? = nil,
         onDragActiveChange: ((Bool) -> Void)? = nil,
+        onInteractionLockChange: ((Bool) -> Void)? = nil,
         loadData: ((String, MumboAttachmentVariant) async throws -> Data)? = nil,
         onOpenQuickLook: (([String], Int) -> Void)? = nil
     ) {
@@ -233,9 +272,11 @@ public struct IMessagePhotoStackView: View {
         self.isOutgoing = isOutgoing
         self.openingAttachmentID = openingAttachmentID
         self.frameStore = frameStore
+        self.prefetchCache = prefetchCache
         self.preloadedImages = preloadedImages
         self.onHoverChange = onHoverChange
         self.onDragActiveChange = onDragActiveChange
+        self.onInteractionLockChange = onInteractionLockChange
         self.loadData = loadData
         self.onOpenQuickLook = onOpenQuickLook
         self._stackState = State(
@@ -292,9 +333,12 @@ public struct IMessagePhotoStackView: View {
             }
         }
         .onDisappear {
+            lockedDragDirection = .undecided
             onDragActiveChange?(false)
+            onInteractionLockChange?(false)
             for attID in attachmentIDs {
                 onHoverChange?(attID, false)
+                prefetchCache?.cancelPrefetch(attachmentID: attID)
                 frameStore?.unregister(attachmentID: attID)
             }
         }
@@ -386,6 +430,8 @@ public struct IMessagePhotoStackView: View {
         #if os(macOS)
         .onHover { hovering in
             onHoverChange?(attachmentID, hovering)
+            onInteractionLockChange?(hovering)
+            handleOriginalPrefetch(attachmentID: attachmentID, hovering: hovering)
         }
         #endif
         .onAppear {
@@ -393,8 +439,8 @@ public struct IMessagePhotoStackView: View {
                 frameStore?.updateImage(attachmentID: attachmentID, image: image)
             }
         }
-        .task(id: attachmentID) {
-            await loadThumbnailIfNeeded(attachmentID)
+        .task(id: "\(attachmentID)-\(Int(cardSize.width))x\(Int(cardSize.height))-\(Int(MumboRetinaDecodeTarget.normalizedScale(displayScale) * 10))") {
+            await loadThumbnailIfNeeded(attachmentID, logicalSize: cardSize)
         }
         .accessibilityLabel(singleImageAccessibilityLabel(metadata: metadata))
         .accessibilityHint(quickLookAccessibilityHint)
@@ -459,8 +505,8 @@ public struct IMessagePhotoStackView: View {
                     y: layerOffset.height
                 )
                 .zIndex(Double(visibleIndices.count - layer))
-                .task(id: attID) {
-                    await loadThumbnailIfNeeded(attID)
+                .task(id: "\(attID)-\(Int(cardSize.width))x\(Int(cardSize.height))-\(Int(MumboRetinaDecodeTarget.normalizedScale(displayScale) * 10))") {
+                    await loadThumbnailIfNeeded(attID, logicalSize: cardSize)
                 }
             }
         }
@@ -499,17 +545,39 @@ public struct IMessagePhotoStackView: View {
         }
         #endif
         .contentShape(Rectangle())
-        .gesture(
-            DragGesture(minimumDistance: 12)
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 6)
                 .updating($dragOffsetX) { value, state, _ in
-                    guard abs(value.translation.width) > abs(value.translation.height) * 0.9 else { return }
+                    let resolved = lockedDragDirection == .undecided
+                        ? IMessagePhotoStackGestureLock.resolveDirection(translation: value.translation)
+                        : lockedDragDirection
+                    guard resolved == .horizontal else { return }
                     state = value.translation.width
                 }
                 .updating($isGestureDragging) { value, state, _ in
-                    guard abs(value.translation.width) > abs(value.translation.height) * 0.9 else { return }
-                    state = true
+                    let resolved = lockedDragDirection == .undecided
+                        ? IMessagePhotoStackGestureLock.resolveDirection(translation: value.translation)
+                        : lockedDragDirection
+                    if resolved != .undecided {
+                        state = true
+                    }
+                }
+                .onChanged { value in
+                    if lockedDragDirection == .undecided {
+                        let resolved = IMessagePhotoStackGestureLock.resolveDirection(translation: value.translation)
+                        if resolved != .undecided {
+                            lockedDragDirection = resolved
+                        }
+                    }
+                    onInteractionLockChange?(true)
                 }
                 .onEnded { value in
+                    let resolved = lockedDragDirection == .undecided
+                        ? IMessagePhotoStackGestureLock.resolveDirection(translation: value.translation)
+                        : lockedDragDirection
+                    lockedDragDirection = .undecided
+                    onInteractionLockChange?(isHovered)
+                    guard resolved == .horizontal else { return }
                     let translation = value.translation.width
                     guard abs(translation) >= IMessagePhotoStackMetrics.swipeCommitThreshold else { return }
                     var updated = effectiveState
@@ -525,6 +593,8 @@ public struct IMessagePhotoStackView: View {
                         if isHovered {
                             onHoverChange?(activeID, false)
                             onHoverChange?(newActiveID, true)
+                            handleOriginalPrefetch(attachmentID: activeID, hovering: false)
+                            handleOriginalPrefetch(attachmentID: newActiveID, hovering: true)
                         }
                         triggerSelectionHaptic()
                     }
@@ -532,15 +602,19 @@ public struct IMessagePhotoStackView: View {
         )
         .onChange(of: isGestureDragging) { _, dragging in
             onDragActiveChange?(dragging)
+            onInteractionLockChange?(dragging || isHovered)
         }
         #if os(macOS)
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.14)) {
                 isHovered = hovering
             }
+            onInteractionLockChange?(hovering || isGestureDragging)
             let currentIndex = effectiveState.activeIndex
             if attachmentIDs.indices.contains(currentIndex) {
-                onHoverChange?(attachmentIDs[currentIndex], hovering)
+                let currentID = attachmentIDs[currentIndex]
+                onHoverChange?(currentID, hovering)
+                handleOriginalPrefetch(attachmentID: currentID, hovering: hovering)
             }
         }
         #endif
@@ -648,9 +722,13 @@ public struct IMessagePhotoStackView: View {
 
             LazyVGrid(columns: columns, spacing: IMessagePhotoStackMetrics.gridSpacing) {
                 ForEach(Array(attachmentIDs.enumerated()), id: \.offset) { index, attID in
+                    let tileSize = CGSize(
+                        width: IMessagePhotoStackMetrics.gridTileWidth,
+                        height: IMessagePhotoStackMetrics.gridTileHeight
+                    )
                     gridTile(attachmentID: attID, index: index)
-                        .task(id: attID) {
-                            await loadThumbnailIfNeeded(attID)
+                        .task(id: "\(attID)-grid-\(Int(MumboRetinaDecodeTarget.normalizedScale(displayScale) * 10))") {
+                            await loadThumbnailIfNeeded(attID, logicalSize: tileSize)
                         }
                 }
             }
@@ -725,6 +803,8 @@ public struct IMessagePhotoStackView: View {
         #if os(macOS)
         .onHover { hovering in
             onHoverChange?(attachmentID, hovering)
+            onInteractionLockChange?(hovering)
+            handleOriginalPrefetch(attachmentID: attachmentID, hovering: hovering)
         }
         #endif
         .accessibilityLabel("Photo \(index + 1) of \(attachmentIDs.count)")
@@ -855,24 +935,156 @@ public struct IMessagePhotoStackView: View {
         return CGSize(width: 224, height: 196)
     }
 
-    private func loadThumbnailIfNeeded(_ attachmentID: String) async {
-        if resolvedImage(for: attachmentID) != nil || loadingIDs.contains(attachmentID) {
+    private func handleOriginalPrefetch(attachmentID: String, hovering: Bool) {
+        guard let prefetchCache, let loadData else { return }
+        if hovering {
+            prefetchCache.prefetchOriginal(
+                attachmentID: attachmentID,
+                metadata: attachmentsByID[attachmentID],
+                loadData: loadData
+            )
+        } else {
+            prefetchCache.cancelPrefetch(attachmentID: attachmentID)
+        }
+    }
+
+    private func loadThumbnailIfNeeded(_ attachmentID: String, logicalSize: CGSize) async {
+        let scale = MumboRetinaDecodeTarget.normalizedScale(displayScale)
+        let maxPixel = MumboRetinaDecodeTarget.maxPixelDimension(
+            logicalSize: logicalSize,
+            displayScale: scale
+        )
+        let metadata = attachmentsByID[attachmentID]
+
+        if let cachedOriginal = prefetchCache?.cachedImage(
+            attachmentID: attachmentID,
+            variant: .original,
+            maxPixelSize: maxPixel
+        ) {
+            decodedImages[attachmentID] = cachedOriginal
+            upgradedOriginalIDs.insert(attachmentID)
+            frameStore?.updateImage(attachmentID: attachmentID, image: cachedOriginal)
+            return
+        }
+
+        if resolvedImage(for: attachmentID) != nil && (prefetchCache == nil || upgradedOriginalIDs.contains(attachmentID)) {
+            return
+        }
+
+        if loadingIDs.contains(attachmentID) {
             return
         }
         guard let loadData else { return }
         loadingIDs.insert(attachmentID)
         failedIDs.remove(attachmentID)
         defer { loadingIDs.remove(attachmentID) }
+
+        if let cachedThumb = prefetchCache?.cachedImage(
+            attachmentID: attachmentID,
+            variant: .thumb,
+            maxPixelSize: maxPixel
+        ) {
+            decodedImages[attachmentID] = cachedThumb
+            frameStore?.updateImage(attachmentID: attachmentID, image: cachedThumb)
+            let thumbPixels = MumboImageAspectSizer.pixelSize(of: cachedThumb) ?? .zero
+            if !MumboRetinaDecodeTarget.shouldUpgradeToOriginal(
+                thumbPixelSize: thumbPixels,
+                logicalSize: logicalSize,
+                displayScale: scale
+            ) {
+                return
+            }
+        } else {
+            do {
+                let data = try await loadData(attachmentID, .thumb)
+                let decoded = MumboImageIODecoder.decodeThumbnail(
+                    from: data,
+                    maxPixelSize: maxPixel,
+                    displayScale: scale,
+                    mimeType: metadata?.mimeType
+                ) ?? MumboImageCompressor.decodePlatformImage(from: data)
+                if let decoded {
+                    decodedImages[attachmentID] = decoded
+                    frameStore?.updateImage(attachmentID: attachmentID, image: decoded)
+                    prefetchCache?.storeImage(
+                        decoded,
+                        attachmentID: attachmentID,
+                        variant: .thumb,
+                        maxPixelSize: maxPixel
+                    )
+                    let thumbPixels = MumboImageIODecoder.pixelDimensions(
+                        from: data,
+                        mimeType: metadata?.mimeType
+                    ) ?? MumboImageAspectSizer.pixelSize(of: decoded) ?? .zero
+                    if !MumboRetinaDecodeTarget.shouldUpgradeToOriginal(
+                        thumbPixelSize: thumbPixels,
+                        logicalSize: logicalSize,
+                        displayScale: scale
+                    ) {
+                        return
+                    }
+                } else {
+                    failedIDs.insert(attachmentID)
+                    return
+                }
+            } catch {
+                if resolvedImage(for: attachmentID) == nil {
+                    failedIDs.insert(attachmentID)
+                }
+                return
+            }
+        }
+
+        // Upgrade .thumb -> .original via AttachmentPrefetchCache when physical pixels fall short.
+        guard let prefetchCache, !upgradedOriginalIDs.contains(attachmentID) else { return }
+        if let crisp = prefetchCache.cachedTransitionImage(
+            for: attachmentID,
+            maxPixelSize: maxPixel,
+            displayScale: scale
+        ) {
+            decodedImages[attachmentID] = crisp
+            upgradedOriginalIDs.insert(attachmentID)
+            frameStore?.updateImage(attachmentID: attachmentID, image: crisp)
+            return
+        }
         do {
-            let data = try await loadData(attachmentID, .thumb)
-            if let decoded = MumboImageCompressor.decodePlatformImage(from: data) {
-                decodedImages[attachmentID] = decoded
-                frameStore?.updateImage(attachmentID: attachmentID, image: decoded)
-            } else {
-                failedIDs.insert(attachmentID)
+            let result = try await prefetchCache.loadOriginalResult(
+                attachmentID: attachmentID,
+                metadata: metadata,
+                loadData: loadData
+            )
+            let crisp: PlatformImage?
+            switch result {
+            case let .cached(fileURL):
+                crisp = MumboImageIODecoder.decodeThumbnail(
+                    at: fileURL,
+                    maxPixelSize: maxPixel,
+                    displayScale: scale,
+                    mimeType: metadata?.mimeType
+                )
+            case let .uncached(data):
+                crisp = MumboImageIODecoder.decodeThumbnail(
+                    from: data,
+                    maxPixelSize: maxPixel,
+                    displayScale: scale,
+                    mimeType: metadata?.mimeType
+                )
+            case .cancelled:
+                crisp = nil
+            }
+            if let crisp {
+                decodedImages[attachmentID] = crisp
+                upgradedOriginalIDs.insert(attachmentID)
+                frameStore?.updateImage(attachmentID: attachmentID, image: crisp)
+                prefetchCache.storeImage(
+                    crisp,
+                    attachmentID: attachmentID,
+                    variant: .original,
+                    maxPixelSize: maxPixel
+                )
             }
         } catch {
-            failedIDs.insert(attachmentID)
+            // Keep decoded thumbnail on transient original upgrade failure.
         }
     }
 
