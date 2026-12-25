@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
-import { OpsAPIError } from "../../api/client.ts";
+import { OpsAPIError, hasRole } from "../../api/client.ts";
 import type { OpsAPIClient } from "../../api/client.ts";
-import type { AdminRole, AdminRoomSummary, Channel } from "../../api/types.ts";
+import type { AdminRole, AdminRoomSummary, AudioProfile, Channel } from "../../api/types.ts";
 import type { Locale } from "../../i18n/messages.ts";
 import { t } from "../../i18n/messages.ts";
 import { formatCapacityLabel } from "../rooms/roomModel.ts";
+import { ChannelACLPanel } from "./ChannelACLPanel.tsx";
+import { ChannelTokenPanel } from "./ChannelTokenPanel.tsx";
 import {
   buildChannelUpdatePatch,
   canEditChannels,
@@ -338,6 +340,32 @@ export function ChannelsView({
                 </div>
               </div>
 
+              <div class="badge-group" style={{ marginTop: "0.75rem" }}>
+                <span class="badge badge-neutral mono">
+                  {selectedNode.channel.audio_profile ?? "voice"}
+                </span>
+                {selectedNode.channel.temporary ? (
+                  <span class="badge badge-warn">{t(locale, "channels.badge.temporary")}</span>
+                ) : null}
+                {selectedNode.channel.has_password ? (
+                  <span class="badge badge-info">{t(locale, "channels.badge.passwordProtected")}</span>
+                ) : null}
+                {selectedNode.channel.e2ee_enabled ? (
+                  <span class="badge badge-ok">
+                    {t(locale, "channels.badge.e2ee")}
+                    {selectedNode.channel.e2ee_mode && selectedNode.channel.e2ee_mode !== "none"
+                      ? ` (${selectedNode.channel.e2ee_mode})`
+                      : ""}
+                  </span>
+                ) : null}
+                {selectedNode.channel.allow_screen_share === false ? (
+                  <span class="badge badge-neutral">{t(locale, "channels.badge.noScreenShare")}</span>
+                ) : null}
+                {selectedNode.channel.allow_video === false ? (
+                  <span class="badge badge-neutral">{t(locale, "channels.badge.noVideo")}</span>
+                ) : null}
+              </div>
+
               {formError ? (
                 <div class="callout callout-danger" role="alert">
                   <span>{formError}</span>
@@ -470,6 +498,131 @@ export function ChannelsView({
                     />
                   </div>
 
+                  <div class="form-grid">
+                    <div class="field">
+                      <label class="field-label" htmlFor="ch-audio-profile">
+                        {t(locale, "channels.field.audioProfile")}
+                      </label>
+                      <select
+                        id="ch-audio-profile"
+                        class="select"
+                        disabled={saving}
+                        value={draft.audioProfile}
+                        onChange={(event) =>
+                          setDraft({
+                            ...draft,
+                            audioProfile: (event.currentTarget as HTMLSelectElement).value as AudioProfile,
+                          })
+                        }
+                      >
+                        <option value="voice">voice</option>
+                        <option value="low_bandwidth">low_bandwidth</option>
+                        <option value="music_hifi">music_hifi</option>
+                      </select>
+                    </div>
+
+                    <div class="field">
+                      <label class="field-label" htmlFor="ch-new-password">
+                        {t(locale, "channels.field.newPassword")}
+                      </label>
+                      <input
+                        id="ch-new-password"
+                        class="input"
+                        type="password"
+                        autoComplete="new-password"
+                        placeholder={t(locale, "channels.field.passwordPlaceholder")}
+                        disabled={saving || draft.clearPassword}
+                        value={draft.newPassword}
+                        onInput={(event) =>
+                          setDraft({
+                            ...draft,
+                            newPassword: (event.currentTarget as HTMLInputElement).value,
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+
+                  <div class="badge-group">
+                    {!selectedNode.isRoot ? (
+                      <label class="checkbox-inline">
+                        <input
+                          type="checkbox"
+                          checked={draft.temporary}
+                          disabled={saving}
+                          onChange={(event) =>
+                            setDraft({
+                              ...draft,
+                              temporary: (event.currentTarget as HTMLInputElement).checked,
+                            })
+                          }
+                        />
+                        <span>{t(locale, "channels.field.temporary")}</span>
+                      </label>
+                    ) : null}
+                    <label class="checkbox-inline">
+                      <input
+                        type="checkbox"
+                        checked={draft.e2eeEnabled}
+                        disabled={saving}
+                        onChange={(event) =>
+                          setDraft({
+                            ...draft,
+                            e2eeEnabled: (event.currentTarget as HTMLInputElement).checked,
+                          })
+                        }
+                      />
+                      <span>{t(locale, "channels.field.e2ee")}</span>
+                    </label>
+                    <label class="checkbox-inline">
+                      <input
+                        type="checkbox"
+                        checked={draft.allowScreenShare}
+                        disabled={saving}
+                        onChange={(event) =>
+                          setDraft({
+                            ...draft,
+                            allowScreenShare: (event.currentTarget as HTMLInputElement).checked,
+                          })
+                        }
+                      />
+                      <span>{t(locale, "channels.field.screenShare")}</span>
+                    </label>
+                    <label class="checkbox-inline">
+                      <input
+                        type="checkbox"
+                        checked={draft.allowVideo}
+                        disabled={saving}
+                        onChange={(event) =>
+                          setDraft({
+                            ...draft,
+                            allowVideo: (event.currentTarget as HTMLInputElement).checked,
+                          })
+                        }
+                      />
+                      <span>{t(locale, "channels.field.video")}</span>
+                    </label>
+                    {selectedNode.channel.has_password ? (
+                      <label class="checkbox-inline">
+                        <input
+                          type="checkbox"
+                          checked={draft.clearPassword}
+                          disabled={saving}
+                          onChange={(event) =>
+                            setDraft({
+                              ...draft,
+                              clearPassword: (event.currentTarget as HTMLInputElement).checked,
+                              newPassword: (event.currentTarget as HTMLInputElement).checked
+                                ? ""
+                                : draft.newPassword,
+                            })
+                          }
+                        />
+                        <span>{t(locale, "channels.field.clearPassword")}</span>
+                      </label>
+                    ) : null}
+                  </div>
+
                   {selectedNode.isRoot ? (
                     <p class="field-hint">{t(locale, "channels.rootProtectedHint")}</p>
                   ) : null}
@@ -522,6 +675,21 @@ export function ChannelsView({
                   </div>
                 </div>
               )}
+
+              <ChannelACLPanel
+                client={client}
+                channelId={selectedNode.channel.id}
+                role={role}
+                locale={locale}
+              />
+
+              {hasRole(role, "admin") ? (
+                <ChannelTokenPanel
+                  client={client}
+                  channel={selectedNode.channel}
+                  locale={locale}
+                />
+              ) : null}
             </>
           )}
         </div>

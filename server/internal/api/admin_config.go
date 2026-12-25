@@ -39,6 +39,8 @@ type adminConfigResponse struct {
 	ProtocolVersion          adminStringField  `json:"protocol_version"`
 	ListenAddr               adminStringField  `json:"listen_addr"`
 	DataPath                 adminStringField  `json:"data_path"`
+	DBDriver                 adminStringField  `json:"db_driver"`
+	DBDSN                    adminSecretField  `json:"db_dsn"`
 	TokenTTLSeconds          adminIntField     `json:"token_ttl_seconds"`
 	IdentityConflictPolicy   adminStringField  `json:"identity_conflict_policy"`
 	ShutdownTimeoutSeconds   adminIntField     `json:"shutdown_timeout_seconds"`
@@ -56,8 +58,13 @@ type adminConfigResponse struct {
 	MCPAuthToken             adminSecretField  `json:"mcp_auth_token"`
 	AdminEnabled             adminBoolField    `json:"admin_enabled"`
 	AdminListenAddr          adminStringField  `json:"admin_listen_addr"`
+	AdminMountPath           adminStringField  `json:"admin_mount_path"`
 	AdminCookieSecure        adminBoolField    `json:"admin_cookie_secure"`
 	AdminBootstrapToken      adminSecretField  `json:"admin_bootstrap_token"`
+	MetricsAddr              adminStringField  `json:"metrics_addr"`
+	RedisAddr                adminStringField  `json:"redis_addr"`
+	ServerLoopbackEnabled    adminBoolField    `json:"server_loopback_enabled"`
+	PublicStatsEnabled       adminBoolField    `json:"public_stats_enabled"`
 	AuthMode                 adminStringField  `json:"auth_mode"`
 	InstancePassphraseHash   adminSecretField  `json:"instance_passphrase_hash"`
 	AuthAccessTokenTTLSecs   adminIntField     `json:"auth_access_token_ttl_seconds"`
@@ -99,6 +106,15 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, _ *http.Request) {
 		DataPath: adminStringField{
 			Value:  cfg.DataPath,
 			Source: cfg.FieldSource("MUMBO_DATA_PATH"),
+		},
+		DBDriver: adminStringField{
+			Value:  cfg.EffectiveDBDriver(),
+			Source: cfg.FieldSource("MUMBO_DB_DRIVER"),
+		},
+		DBDSN: adminSecretField{
+			Configured: strings.TrimSpace(cfg.DBDSN) != "",
+			Redacted:   true,
+			Source:     cfg.FieldSource("MUMBO_DB_DSN"),
 		},
 		TokenTTLSeconds: adminIntField{
 			Value:  int64(cfg.TokenTTL.Seconds()),
@@ -172,6 +188,10 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, _ *http.Request) {
 			Value:  cfg.AdminListenAddr,
 			Source: cfg.FieldSource("MUMBO_ADMIN_LISTEN_ADDR"),
 		},
+		AdminMountPath: adminStringField{
+			Value:  cfg.AdminMountPath,
+			Source: cfg.FieldSource("MUMBO_ADMIN_MOUNT_PATH"),
+		},
 		AdminCookieSecure: adminBoolField{
 			Value:  cfg.AdminCookieSecure,
 			Source: cfg.FieldSource("MUMBO_ADMIN_COOKIE_SECURE"),
@@ -180,6 +200,22 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, _ *http.Request) {
 			Configured: strings.TrimSpace(cfg.AdminBootstrapToken) != "",
 			Redacted:   true,
 			Source:     bootstrapSource,
+		},
+		MetricsAddr: adminStringField{
+			Value:  cfg.MetricsAddr,
+			Source: cfg.FieldSource("MUMBO_METRICS_ADDR"),
+		},
+		RedisAddr: adminStringField{
+			Value:  cfg.RedisAddr,
+			Source: cfg.FieldSource("MUMBO_REDIS_ADDR"),
+		},
+		ServerLoopbackEnabled: adminBoolField{
+			Value:  cfg.ServerLoopbackEnabled,
+			Source: cfg.FieldSource("MUMBO_SERVER_LOOPBACK_ENABLED"),
+		},
+		PublicStatsEnabled: adminBoolField{
+			Value:  cfg.PublicStatsEnabled,
+			Source: cfg.FieldSource("MUMBO_PUBLIC_STATS_ENABLED"),
 		},
 		AuthMode: adminStringField{
 			Value:  string(cfg.EffectiveAuthMode()),

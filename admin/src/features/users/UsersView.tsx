@@ -24,6 +24,7 @@ function formatDate(iso: string): string {
 
 export function UsersView({ client, role, locale }: UsersViewProps) {
   const isAdmin = hasRole(role, "admin");
+  const canModerate = hasRole(role, "moderator");
 
   const [users, setUsers] = useState<RegisteredUser[]>([]);
   const [total, setTotal] = useState(0);
@@ -48,6 +49,7 @@ export function UsersView({ client, role, locale }: UsersViewProps) {
 
   // Confirm delete dialog
   const [deleteTarget, setDeleteTarget] = useState<RegisteredUser | null>(null);
+  const [bioResetTarget, setBioResetTarget] = useState<RegisteredUser | null>(null);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -184,6 +186,30 @@ export function UsersView({ client, role, locale }: UsersViewProps) {
     }
   };
 
+  const handleConfirmBioReset = async (reason?: string) => {
+    if (!canModerate || !bioResetTarget) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      const res = await client.resetUserBio(bioResetTarget.id, reason ? { reason } : undefined);
+      setNotice(
+        t(locale, res.had_bio ? "users.notice.bioResetHadBio" : "users.notice.bioResetEmpty", {
+          identity: bioResetTarget.identity,
+        }),
+      );
+      setBioResetTarget(null);
+    } catch (err) {
+      if (err instanceof OpsAPIError) {
+        setError({ message: err.message, isConflict: err.status === 409 });
+      } else {
+        setError({ message: t(locale, "app.offlineBanner") });
+      }
+      setBioResetTarget(null);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const handleConfirmDelete = async (reason: string) => {
     if (!deleteTarget) return;
     setSubmitting(true);
@@ -280,13 +306,13 @@ export function UsersView({ client, role, locale }: UsersViewProps) {
                 <th>{t(locale, "users.col.roles")}</th>
                 <th>{t(locale, "users.col.status")}</th>
                 <th>{t(locale, "users.col.updated")}</th>
-                {isAdmin && <th>{t(locale, "users.col.actions")}</th>}
+                {canModerate && <th>{t(locale, "users.col.actions")}</th>}
               </tr>
             </thead>
             <tbody>
               {users.length === 0 ? (
                 <tr>
-                  <td colSpan={isAdmin ? 6 : 5} class="muted">
+                  <td colSpan={canModerate ? 6 : 5} class="muted">
                     {t(locale, "users.empty")}
                   </td>
                 </tr>
@@ -309,38 +335,50 @@ export function UsersView({ client, role, locale }: UsersViewProps) {
                       </span>
                     </td>
                     <td>{formatDate(u.updated_at)}</td>
-                    {isAdmin && (
+                    {canModerate && (
                       <td>
                         <div class="btn-group">
                           <button
                             type="button"
                             class="btn btn-sm"
-                            onClick={() => beginEdit(u)}
+                            onClick={() => setBioResetTarget(u)}
                             disabled={submitting}
                           >
-                            {t(locale, "users.action.edit")}
+                            {t(locale, "users.action.resetBio")}
                           </button>
-                          <button
-                            type="button"
-                            class="btn btn-sm"
-                            onClick={() => void handleToggleStatus(u)}
-                            disabled={submitting}
-                          >
-                            {t(
-                              locale,
-                              u.status === "active"
-                                ? "users.action.deactivate"
-                                : "users.action.reactivate",
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            class="btn btn-sm btn-danger"
-                            onClick={() => setDeleteTarget(u)}
-                            disabled={submitting}
-                          >
-                            {t(locale, "users.action.delete")}
-                          </button>
+                          {isAdmin && (
+                            <>
+                              <button
+                                type="button"
+                                class="btn btn-sm"
+                                onClick={() => beginEdit(u)}
+                                disabled={submitting}
+                              >
+                                {t(locale, "users.action.edit")}
+                              </button>
+                              <button
+                                type="button"
+                                class="btn btn-sm"
+                                onClick={() => void handleToggleStatus(u)}
+                                disabled={submitting}
+                              >
+                                {t(
+                                  locale,
+                                  u.status === "active"
+                                    ? "users.action.deactivate"
+                                    : "users.action.reactivate",
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                class="btn btn-sm btn-danger"
+                                onClick={() => setDeleteTarget(u)}
+                                disabled={submitting}
+                              >
+                                {t(locale, "users.action.delete")}
+                              </button>
+                            </>
+                          )}
                         </div>
                       </td>
                     )}
@@ -428,6 +466,24 @@ export function UsersView({ client, role, locale }: UsersViewProps) {
             </button>
           </div>
         </form>
+      )}
+
+      {bioResetTarget && (
+        <ConfirmDialog
+          open={true}
+          locale={locale}
+          title={t(locale, "users.dialog.resetBioTitle", { identity: bioResetTarget.identity })}
+          description={t(locale, "users.dialog.resetBioDesc", { identity: bioResetTarget.identity })}
+          confirmLabel={t(locale, "users.action.resetBio")}
+          cancelLabel={t(locale, "users.action.cancel")}
+          tone="danger"
+          showReason={true}
+          reasonLabel={t(locale, "users.dialog.reasonLabel")}
+          reasonPlaceholder={t(locale, "users.dialog.reasonPlaceholder")}
+          busy={submitting}
+          onConfirm={(reason) => void handleConfirmBioReset(reason)}
+          onCancel={() => setBioResetTarget(null)}
+        />
       )}
 
       {deleteTarget && (
