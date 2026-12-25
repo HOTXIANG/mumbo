@@ -414,22 +414,39 @@ public sealed class NativeVoiceAiBackend : IVoiceAiBackend, IDisposable
         }
 
         string tempPath = Path.Combine(_cacheDirectory, $".{modelId}.{Guid.NewGuid():N}.part");
+        bool downloadStageActive = true;
         try
         {
             Directory.CreateDirectory(_cacheDirectory);
 
-            var relayProgress = new Progress<VoiceModelDownloadState>(state =>
+            var relayProgress = new SynchronousRelayProgress(state =>
             {
+                bool shouldForward = false;
                 lock (_sync)
                 {
-                    _downloads[modelId] = state;
+                    if (downloadStageActive
+                        && _activeDownloads.TryGetValue(modelId, out CancellationTokenSource? current)
+                        && ReferenceEquals(current, linkedCts)
+                        && !linkedCts.IsCancellationRequested)
+                    {
+                        _downloads[modelId] = state;
+                        shouldForward = true;
+                    }
                 }
 
-                progress?.Report(state);
+                if (shouldForward)
+                {
+                    progress?.Report(state);
+                }
             });
 
             string downloadedFile = await _downloader(entry, candidateUrls, tempPath, relayProgress, linkedCts.Token)
                 .ConfigureAwait(false);
+            lock (_sync)
+            {
+                downloadStageActive = false;
+            }
+
             linkedCts.Token.ThrowIfCancellationRequested();
 
             var verifying = new VoiceModelDownloadState(
@@ -495,6 +512,7 @@ public sealed class NativeVoiceAiBackend : IVoiceAiBackend, IDisposable
             TryDeleteFileQuietly(tempPath);
             lock (_sync)
             {
+                downloadStageActive = false;
                 if (_activeDownloads.TryGetValue(modelId, out CancellationTokenSource? current)
                     && ReferenceEquals(current, linkedCts))
                 {
@@ -1321,5 +1339,11 @@ public sealed class NativeVoiceAiBackend : IVoiceAiBackend, IDisposable
 
         [JsonPropertyName("progress")]
         public NativeDownloadProgressDto? Progress { get; set; }
+    }
+
+    private sealed class SynchronousRelayProgress(Action<VoiceModelDownloadState> onReport)
+        : IProgress<VoiceModelDownloadState>
+    {
+        public void Report(VoiceModelDownloadState value) => onReport(value);
     }
 }
