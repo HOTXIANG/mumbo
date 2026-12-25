@@ -456,6 +456,86 @@ public struct AudioProcessingConfig: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// Serializes dynamic audio track republishes across rapid preference changes
+/// (e.g. `A -> B -> A`) and invalidates `lastPublishedConfig` before disabling
+/// the microphone so cancellation, errors, or superseded tasks can never leave
+/// an unmuted call silently stuck with the microphone disabled.
+@MainActor
+public final class AudioRepublishCoordinator {
+    public private(set) var lastPublishedConfig: AudioProcessingConfig?
+    public private(set) var generation: UInt64 = 0
+    private var inFlightTask: Task<Void, Never>?
+
+    public init() {}
+
+    public func markPublished(_ config: AudioProcessingConfig?) {
+        lastPublishedConfig = config?.normalized()
+    }
+
+    public func reset() {
+        generation &+= 1
+        inFlightTask?.cancel()
+        inFlightTask = nil
+        lastPublishedConfig = nil
+    }
+
+    public func needsRepublish(for config: AudioProcessingConfig) -> Bool {
+        let normalized = config.normalized()
+        return lastPublishedConfig?.requiresRepublish(comparedTo: normalized) ?? true
+    }
+
+    /// Cancels any previous task, awaits its completion to prevent interleaved
+    /// disable/enable calls, and runs `operation` only if it is still the latest
+    /// generation.
+    @discardableResult
+    public func enqueue(
+        _ operation: @escaping @MainActor (UInt64) async -> Void
+    ) -> Task<Void, Never> {
+        generation &+= 1
+        let expectedGeneration = generation
+        let previous = inFlightTask
+        previous?.cancel()
+        let task = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self, expectedGeneration == self.generation else { return }
+            await operation(expectedGeneration)
+        }
+        inFlightTask = task
+        return task
+    }
+
+    public func republishIfNeeded(
+        target config: AudioProcessingConfig,
+        expectedGeneration: UInt64?,
+        canPublish: @MainActor () -> Bool,
+        disableMicrophone: @MainActor () async throws -> Void,
+        enableMicrophone: @MainActor (AudioProcessingConfig) async throws -> Void
+    ) async throws {
+        let normalized = config.normalized()
+        if let expectedGeneration, expectedGeneration != generation {
+            return
+        }
+        guard canPublish(), needsRepublish(for: normalized) else {
+            return
+        }
+        // Clear lastPublishedConfig BEFORE disabling the microphone so any
+        // error, cancellation, or subsequent A -> B -> A switch is guaranteed
+        // to see needsRepublish == true and re-enable the microphone.
+        lastPublishedConfig = nil
+        try await disableMicrophone()
+        guard canPublish() else {
+            return
+        }
+        if let expectedGeneration, expectedGeneration != generation {
+            return
+        }
+        try await enableMicrophone(normalized)
+        if expectedGeneration == nil || expectedGeneration == generation {
+            lastPublishedConfig = normalized
+        }
+    }
+}
+
 /// Pluggable, LiveKit-independent noise cancellation plugin boundary.
 /// Implementations must be safe to call on real-time audio capture buffers and
 /// must clearly report `isCloudOnly` so OSS builds never hard-depend on Krisp.

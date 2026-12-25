@@ -282,4 +282,160 @@ final class AudioProfileTests: XCTestCase {
         XCTAssertEqual(decoded.maxBitrateBps, 128_000)
         XCTAssertTrue(decoded.inBandFEC)
     }
+
+    @MainActor
+    func testAudioRepublishCoordinatorRapidABASwitchNeverLeavesMicDisabled() async {
+        let coordinator = AudioRepublishCoordinator()
+        let configA = AudioProcessingConfig.preset(.voice)
+        let configB = configA.applyingUserPreferences(
+            UserAudioQualityPreferences(targetBitrateBps: 320_000, hiResAudioEnabled: true)
+        )
+        coordinator.markPublished(configA)
+
+        var micEnabled = true
+        var events: [String] = []
+        var disableCallCount = 0
+        var enteredFirstDisable = false
+        var firstDisableEnteredContinuation: CheckedContinuation<Void, Never>?
+        var releaseFirstDisableContinuation: CheckedContinuation<Void, Never>?
+
+        // Task 1: A -> B, suspends inside disableMicrophone().
+        coordinator.enqueue { expectedGen in
+            try? await coordinator.republishIfNeeded(
+                target: configB,
+                expectedGeneration: expectedGen,
+                canPublish: { true },
+                disableMicrophone: {
+                    disableCallCount += 1
+                    micEnabled = false
+                    events.append("disable-\(disableCallCount)")
+                    if disableCallCount == 1 {
+                        enteredFirstDisable = true
+                        firstDisableEnteredContinuation?.resume()
+                        firstDisableEnteredContinuation = nil
+                        await withCheckedContinuation { cont in
+                            releaseFirstDisableContinuation = cont
+                        }
+                    }
+                },
+                enableMicrophone: { cfg in
+                    micEnabled = true
+                    events.append("enable-\(cfg.maxBitrateBps)")
+                }
+            )
+        }
+
+        // Wait until Task 1 has invalidated lastPublishedConfig and entered disableMicrophone().
+        if !enteredFirstDisable {
+            await withCheckedContinuation { cont in
+                firstDisableEnteredContinuation = cont
+            }
+        }
+        XCTAssertNil(coordinator.lastPublishedConfig)
+        XCTAssertFalse(micEnabled)
+
+        // Task 2: B -> A while Task 1 is suspended.
+        let task2 = coordinator.enqueue { expectedGen in
+            try? await coordinator.republishIfNeeded(
+                target: configA,
+                expectedGeneration: expectedGen,
+                canPublish: { true },
+                disableMicrophone: {
+                    disableCallCount += 1
+                    micEnabled = false
+                    events.append("disable-\(disableCallCount)")
+                },
+                enableMicrophone: { cfg in
+                    micEnabled = true
+                    events.append("enable-\(cfg.maxBitrateBps)")
+                }
+            )
+        }
+
+        // Release Task 1; it must abort without enabling B, and Task 2 must restore A.
+        releaseFirstDisableContinuation?.resume()
+        await task2.value
+
+        XCTAssertTrue(micEnabled)
+        XCTAssertEqual(coordinator.lastPublishedConfig, configA)
+        XCTAssertEqual(events, ["disable-1", "disable-2", "enable-128000"])
+    }
+
+    @MainActor
+    func testAudioRepublishCoordinatorInvalidatesOnErrorAndMute() async {
+        struct SyntheticError: Error {}
+        let coordinator = AudioRepublishCoordinator()
+        let configA = AudioProcessingConfig.preset(.voice)
+        let configB = AudioProcessingConfig.preset(.musicHiFi)
+        var micEnabled = true
+        var canPublish = true
+
+        // Error during disable clears lastPublishedConfig so retry runs.
+        coordinator.markPublished(configA)
+        do {
+            try await coordinator.republishIfNeeded(
+                target: configB,
+                expectedGeneration: nil,
+                canPublish: { canPublish },
+                disableMicrophone: {
+                    micEnabled = false
+                    throw SyntheticError()
+                },
+                enableMicrophone: { _ in micEnabled = true }
+            )
+            XCTFail("expected SyntheticError")
+        } catch is SyntheticError {
+            XCTAssertNil(coordinator.lastPublishedConfig)
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+
+        // Retrying configA after failed disable must re-enable the microphone.
+        try? await coordinator.republishIfNeeded(
+            target: configA,
+            expectedGeneration: nil,
+            canPublish: { canPublish },
+            disableMicrophone: { micEnabled = false },
+            enableMicrophone: { _ in micEnabled = true }
+        )
+        XCTAssertTrue(micEnabled)
+        XCTAssertEqual(coordinator.lastPublishedConfig, configA)
+
+        // Error during enable also leaves lastPublishedConfig nil.
+        do {
+            try await coordinator.republishIfNeeded(
+                target: configB,
+                expectedGeneration: nil,
+                canPublish: { canPublish },
+                disableMicrophone: { micEnabled = false },
+                enableMicrophone: { _ in throw SyntheticError() }
+            )
+            XCTFail("expected SyntheticError")
+        } catch is SyntheticError {
+            XCTAssertNil(coordinator.lastPublishedConfig)
+            XCTAssertFalse(micEnabled)
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+
+        // If user mutes or disconnects mid-disable, enableMicrophone is not called.
+        coordinator.markPublished(configA)
+        var enableCalled = false
+        try? await coordinator.republishIfNeeded(
+            target: configB,
+            expectedGeneration: nil,
+            canPublish: { canPublish },
+            disableMicrophone: {
+                micEnabled = false
+                canPublish = false
+            },
+            enableMicrophone: { _ in
+                enableCalled = true
+                micEnabled = true
+            }
+        )
+        XCTAssertFalse(enableCalled)
+        XCTAssertFalse(micEnabled)
+        XCTAssertNil(coordinator.lastPublishedConfig)
+    }
 }

@@ -342,12 +342,14 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var activeRoomName: String = ""
     private var noiseCancellationProvider: (any NoiseCancellationProvider)?
     private var ncProcessor: LiveKitNoiseCancellationProcessor?
-    private var lastPublishedAudioConfig: AudioProcessingConfig?
+    private let audioRepublishCoordinator = AudioRepublishCoordinator()
+    private var lastPublishedAudioConfig: AudioProcessingConfig? {
+        get { audioRepublishCoordinator.lastPublishedConfig }
+        set { audioRepublishCoordinator.markPublished(newValue) }
+    }
     private var baseChannelAudioProcessingConfig: AudioProcessingConfig = .preset(.voice)
     private var activePolicyCeilingBps: Int?
     private var userAudioQualityPreferences: UserAudioQualityPreferences?
-    private var audioConfigApplyGeneration: UInt64 = 0
-    private var audioConfigApplyTask: Task<Void, Never>?
     private var activeServerURL: String = ""
     private var lastIdentity: String = ""
     private var lastDisplayName: String = ""
@@ -816,11 +818,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             clearE2EEKeysSync(nextState: effectiveE2EE.enabled ? .error : .disabled)
             self.room = nil
             self.delegateProxy = nil
-            self.lastPublishedAudioConfig = nil
+            self.audioRepublishCoordinator.reset()
             self.activePolicyCeilingBps = nil
             self.baseChannelAudioProcessingConfig = .preset(.voice)
-            self.audioConfigApplyTask?.cancel()
-            self.audioConfigApplyTask = nil
             self.configuredChannelMediaACL = .audioOnly
             self.sfuChannelMediaACL = nil
             self.isScreenShareEnabled = false
@@ -871,11 +871,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
         room = nil
         delegateProxy = nil
-        lastPublishedAudioConfig = nil
+        audioRepublishCoordinator.reset()
         activePolicyCeilingBps = nil
         baseChannelAudioProcessingConfig = .preset(.voice)
-        audioConfigApplyTask?.cancel()
-        audioConfigApplyTask = nil
         configuredChannelMediaACL = .audioOnly
         sfuChannelMediaACL = nil
         isServerMuted = false
@@ -2227,11 +2225,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             return
         }
 
-        audioConfigApplyGeneration &+= 1
-        let expectedGeneration = audioConfigApplyGeneration
-        audioConfigApplyTask?.cancel()
-        audioConfigApplyTask = Task { @MainActor [weak self] in
-            guard let self, expectedGeneration == self.audioConfigApplyGeneration else { return }
+        audioRepublishCoordinator.enqueue { [weak self] expectedGeneration in
+            guard let self else { return }
             try? await self.applyAudioProcessingConfig(updated, expectedGeneration: expectedGeneration)
         }
     }
@@ -2247,7 +2242,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             onStateChange?()
             return
         }
-        if let expectedGeneration, expectedGeneration != audioConfigApplyGeneration {
+        if let expectedGeneration, expectedGeneration != audioRepublishCoordinator.generation {
             return
         }
 
@@ -2261,26 +2256,30 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             }
         }
 
-        let shouldRepublish = !isMuted && !isDeafened && !isChannelUplinkPaused && loopbackMode != .server
-            && (lastPublishedAudioConfig?.requiresRepublish(comparedTo: normalized) ?? true)
-        if shouldRepublish {
-            try await room.localParticipant.setMicrophone(enabled: false)
-            if let expectedGeneration, expectedGeneration != audioConfigApplyGeneration {
-                return
-            }
-            guard self.room === room, case .connected = connectionState, !isMuted, !isDeafened, !isChannelUplinkPaused, loopbackMode != .server else {
-                return
-            }
-            try await room.localParticipant.setMicrophone(
-                enabled: true,
-                captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: normalized),
-                publishOptions: LiveKitAudioProfileMapper.makePublishOptions(
-                    from: normalized,
-                    policyCeilingBps: activePolicyCeilingBps
+        let policyCeiling = activePolicyCeilingBps
+        try await audioRepublishCoordinator.republishIfNeeded(
+            target: normalized,
+            expectedGeneration: expectedGeneration,
+            canPublish: { [weak self] in
+                guard let self, self.room === room, case .connected = self.connectionState else {
+                    return false
+                }
+                return !self.isMuted && !self.isDeafened && !self.isChannelUplinkPaused && self.loopbackMode != .server
+            },
+            disableMicrophone: {
+                try await room.localParticipant.setMicrophone(enabled: false)
+            },
+            enableMicrophone: { target in
+                try await room.localParticipant.setMicrophone(
+                    enabled: true,
+                    captureOptions: LiveKitAudioProfileMapper.makeCaptureOptions(from: target),
+                    publishOptions: LiveKitAudioProfileMapper.makePublishOptions(
+                        from: target,
+                        policyCeilingBps: policyCeiling
+                    )
                 )
-            )
-            lastPublishedAudioConfig = normalized
-        }
+            }
+        )
 
         onStateChange?()
     }
@@ -4119,11 +4118,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         resetRemoteVolumeQueue()
         self.room = nil
         delegateProxy = nil
-        lastPublishedAudioConfig = nil
+        audioRepublishCoordinator.reset()
         activePolicyCeilingBps = nil
         baseChannelAudioProcessingConfig = .preset(.voice)
-        audioConfigApplyTask?.cancel()
-        audioConfigApplyTask = nil
         configuredChannelMediaACL = .audioOnly
         sfuChannelMediaACL = nil
         isServerMuted = false

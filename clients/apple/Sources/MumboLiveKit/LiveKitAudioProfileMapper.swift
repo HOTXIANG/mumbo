@@ -52,8 +52,9 @@ public enum LiveKitAudioProfileMapper {
     }
 
     /// Note: LiveKit Swift SDK v2 `AudioPublishOptions` has no explicit `stereo`
-    /// parameter; stereo transmission is negotiated via Opus SDP (`stereo=1` /
-    /// `sprop-stereo=1`), which LiveKit Swift SDK v2 enables on offer/answer.
+    /// parameter; the SDK's `mungeOpusStereoForAllAudio` only declares `stereo=1`
+    /// on the receive side for single-PC offers. Actual stereo uplink depends on
+    /// dual-channel capture and `sprop-stereo=1` / Opus SDP negotiation.
     /// When `config.dtx == false`, LiveKit emits `TF_NO_DTX` on publish.
     public static func makePublishOptions(
         from config: AudioProcessingConfig,
