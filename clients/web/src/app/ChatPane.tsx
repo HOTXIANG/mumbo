@@ -11,6 +11,7 @@ import {
   canSendComposerDraft,
   collectChannelGalleryAttachmentIds,
   computeImagePreviewSize,
+  getActiveLiveStreams,
   getInitials,
   groupChatMessages,
   hasInFlightPendingAttachments,
@@ -20,9 +21,11 @@ import type { ToastTone, WebAppViewState } from "./state.ts";
 import { ImageGalleryModal } from "./ImageGalleryModal.tsx";
 import {
   IconAlert,
+  IconBroadcast,
   IconClose,
   IconHash,
   IconImagePlus,
+  IconPlay,
   IconRefresh,
   IconSend,
 } from "./Icons.tsx";
@@ -30,6 +33,8 @@ import {
 interface ChatPaneProps {
   state: WebAppViewState;
   onJoinChannel: (channelId: string) => void;
+  onOpenGoLive?: () => void;
+  onWatchStream?: (streamId: string) => void;
   onSendMessage: (body: string, retryId?: string) => void;
   onUploadImage?: (channelId: string, file: Blob, filename?: string) => void;
   onRetryAttachment?: (channelId: string, localId: string) => void;
@@ -153,6 +158,8 @@ const FILE_ACCEPT = ATTACHMENT_UPLOAD_LIMITS.allowedMimeTypes.join(",");
 export function ChatPane({
   state,
   onJoinChannel,
+  onOpenGoLive,
+  onWatchStream,
   onSendMessage,
   onUploadImage,
   onRetryAttachment,
@@ -330,6 +337,17 @@ export function ChatPane({
     setGalleryAttachmentId(null);
   }, []);
 
+  const activeStreams = activeChannelId
+    ? getActiveLiveStreams(state.liveStreamsByChannel[activeChannelId])
+    : [];
+  const hasUnwatchedLive = activeStreams.some(
+    (s) => !state.subscribedStreamIds.includes(s.stream_id),
+  );
+  const canGoLiveHere =
+    isInVoiceChannel &&
+    activeChannel?.allow_screen_share !== false &&
+    Boolean(onOpenGoLive);
+
   return (
     <section
       class={`chat-pane${isDragOver ? " drag-over" : ""}${pendingAttachments.length > 0 ? " has-pending" : ""}${intakeError ? " has-intake-error" : ""}`}
@@ -358,15 +376,44 @@ export function ChatPane({
           </span>
         </div>
 
-        {activeChannel && !isInVoiceChannel && (
-          <button
-            type="button"
-            class="btn-primary"
-            onClick={() => onJoinChannel(activeChannel.id)}
-          >
-            Join Voice
-          </button>
-        )}
+        <div class="chat-header-actions">
+          {hasUnwatchedLive && onWatchStream && activeStreams[0] && (
+            <button
+              type="button"
+              class="chat-watch-live-btn"
+              onClick={() => {
+                const target = activeStreams.find(
+                  (s) => !state.subscribedStreamIds.includes(s.stream_id),
+                );
+                if (target) onWatchStream(target.stream_id);
+              }}
+              aria-label="Watch live stream"
+            >
+              <IconPlay size={11} />
+              <span>Watch Live</span>
+            </button>
+          )}
+          {canGoLiveHere && (
+            <button
+              type="button"
+              class={`chat-golive-btn${state.isScreenSharing ? " active" : ""}`}
+              onClick={onOpenGoLive}
+              aria-label={state.isScreenSharing ? "Manage live stream" : "Go Live"}
+            >
+              <IconBroadcast size={13} />
+              <span>{state.isScreenSharing ? "Live" : "Go Live"}</span>
+            </button>
+          )}
+          {activeChannel && !isInVoiceChannel && (
+            <button
+              type="button"
+              class="btn-primary"
+              onClick={() => onJoinChannel(activeChannel.id)}
+            >
+              Join Voice
+            </button>
+          )}
+        </div>
       </header>
 
       <div class="chat-scroll" ref={scrollRef} onScroll={handleScroll}>

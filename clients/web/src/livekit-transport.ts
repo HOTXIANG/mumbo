@@ -19,7 +19,7 @@ import {
   MUMBO_STREAM_LIMITS,
   isValidMumboTopic,
 } from "./index.ts";
-import type { E2EEMode, MumboTextMessagePayload } from "./index.ts";
+import type { E2EEMode, MumboTextMessagePayload, ScreenSharePreset } from "./index.ts";
 import type {
   MediaConnectionQuality,
   MediaICEState,
@@ -467,8 +467,14 @@ export interface RTCStatsReportLike {
 export interface LiveKitTrackLike {
   sid?: string;
   kind?: string;
+  source?: string;
   isMuted?: boolean;
   getRTCStatsReport?(): Promise<RTCStatsReportLike | undefined>;
+  attach?(element?: HTMLMediaElement): HTMLMediaElement;
+  detach?(element?: HTMLMediaElement): HTMLMediaElement[];
+  mediaStreamTrack?: {
+    getSettings?(): { width?: number; height?: number; frameRate?: number };
+  };
 }
 
 export interface LiveKitRemoteAudioTrackLike extends LiveKitTrackLike {
@@ -476,9 +482,25 @@ export interface LiveKitRemoteAudioTrackLike extends LiveKitTrackLike {
   setVolume?(volume: number): void;
 }
 
+export interface LiveKitRemoteVideoTrackLike extends LiveKitTrackLike {
+  attach?(element?: HTMLMediaElement): HTMLMediaElement;
+  detach?(element?: HTMLMediaElement): HTMLMediaElement[];
+}
+
 export interface LiveKitLocalAudioTrackLike extends LiveKitTrackLike {
   setProcessor?(processor: unknown): Promise<void>;
   setAudioContext?(audioContext: WebAudioContextLike): void;
+}
+
+export interface LiveKitTrackPublicationLike {
+  track?: LiveKitTrackLike | undefined;
+  trackSid?: string;
+  kind?: string;
+  source?: string;
+  isSubscribed?: boolean;
+  isMuted?: boolean;
+  setSubscribed?(subscribed: boolean): void | Promise<void>;
+  setVideoQuality?(quality: unknown): void;
 }
 
 export interface LiveKitParticipantLike {
@@ -486,7 +508,8 @@ export interface LiveKitParticipantLike {
   name?: string;
   isSpeaking?: boolean;
   connectionQuality?: unknown;
-  audioTrackPublications?: Map<string, { track?: LiveKitTrackLike | undefined; trackSid?: string }>;
+  audioTrackPublications?: Map<string, LiveKitTrackPublicationLike>;
+  videoTrackPublications?: Map<string, LiveKitTrackPublicationLike>;
 }
 
 export interface LiveKitLocalParticipantLike extends LiveKitParticipantLike {
@@ -495,8 +518,17 @@ export interface LiveKitLocalParticipantLike extends LiveKitParticipantLike {
     captureOptions?: Record<string, unknown>,
     publishOptions?: Record<string, unknown>,
   ): Promise<unknown>;
+  setScreenShareEnabled?(
+    enabled: boolean,
+    options?: Record<string, unknown>,
+    publishOptions?: Record<string, unknown>,
+  ): Promise<unknown>;
   sendText?(text: string, options: { topic: string; destinationIdentities?: string[] }): Promise<unknown>;
   sendFile?(file: unknown, options: { topic: string; destinationIdentities?: string[] }): Promise<unknown>;
+}
+
+export interface LiveKitRoomConnectOptions {
+  autoSubscribe?: boolean;
 }
 
 export interface LiveKitTextStreamReaderLike {
@@ -515,7 +547,7 @@ export interface LiveKitRoomLike {
   readonly isRecording?: boolean;
   readonly localParticipant?: LiveKitLocalParticipantLike;
   readonly remoteParticipants?: Map<string, LiveKitParticipantLike>;
-  connect(url: string, token: string): Promise<void>;
+  connect(url: string, token: string, options?: LiveKitRoomConnectOptions): Promise<void>;
   disconnect(stopTracks?: boolean): Promise<void>;
   setE2EEEnabled?(enabled: boolean): Promise<void>;
   on(event: string, handler: LiveKitEventHandler): unknown;
@@ -607,6 +639,44 @@ export type TransportSwitchPhase =
   | "ready"
   | "failed";
 
+export interface ScreenSharePublishOptions {
+  preset?: ScreenSharePreset;
+  includeAudio?: boolean;
+  audio?: boolean;
+  showCursor?: boolean;
+}
+
+export interface StreamAudioMixSettings {
+  volume: number;
+  muted: boolean;
+}
+
+export interface RemoteVideoTrackInfo {
+  trackSid: string;
+  participantIdentity: string;
+  source: "screen_share" | "whip" | "camera" | "unknown";
+  isSubscribed: boolean;
+  track: LiveKitRemoteVideoTrackLike | null;
+}
+
+/**
+ * Sanitized per-video-track QoS snapshot for the LiveStage stats HUD.
+ * Strictly omits candidate IPs, ports, TURN URLs, and room JWTs.
+ */
+export interface VideoQoSSnapshot {
+  track_sid: string | null;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  bitrate_kbps: number | null;
+  codec: string | null;
+  packet_loss_ratio: number | null;
+  jitter_ms: number | null;
+  rtt_ms: number | null;
+  layer: string | null;
+  updated_at: string;
+}
+
 export interface LiveKitExtendedSnapshot extends WebVoiceSessionSnapshot {
   is_recording: boolean;
   is_local_speaking: boolean;
@@ -615,6 +685,7 @@ export interface LiveKitExtendedSnapshot extends WebVoiceSessionSnapshot {
   duplicate_identity_kicked: boolean;
   e2ee_enabled: boolean;
   e2ee_key_derivation: E2EEKeyDerivation | null;
+  is_screen_sharing?: boolean;
   switch_phase?: TransportSwitchPhase;
   switch_target_channel_id?: string | null;
 }
@@ -855,6 +926,184 @@ function mapTransportType(
   if (proto === "tcp") return "tcp";
   if (proto === "udp") return "udp";
   return "unknown";
+}
+
+export function buildScreenShareCaptureOptions(
+  options: ScreenSharePublishOptions = {},
+): {
+  captureOptions: Record<string, unknown>;
+  publishOptions: Record<string, unknown>;
+} {
+  const preset: ScreenSharePreset = options.preset ?? "1080p60";
+  const includeAudio = Boolean(options.includeAudio ?? options.audio ?? false);
+  const videoConstraints: Record<string, unknown> =
+    preset === "720p30"
+      ? { width: 1280, height: 720, frameRate: 30 }
+      : preset === "source"
+        ? {}
+        : { width: 1920, height: 1080, frameRate: 60 };
+  if (options.showCursor !== undefined) {
+    videoConstraints.cursor = options.showCursor ? "always" : "never";
+  }
+  const captureOptions: Record<string, unknown> = {
+    audio: includeAudio,
+    selfBrowserSurface: "exclude",
+    video: Object.keys(videoConstraints).length > 0 ? videoConstraints : true,
+    resolution:
+      preset === "720p30"
+        ? { width: 1280, height: 720, frameRate: 30 }
+        : preset === "source"
+          ? undefined
+          : { width: 1920, height: 1080, frameRate: 60 },
+    contentHint: preset === "source" ? "detail" : "motion",
+  };
+  const maxBitrate =
+    preset === "720p30" ? 2_500_000 : preset === "source" ? 8_000_000 : 6_000_000;
+  const maxFramerate = preset === "720p30" ? 30 : 60;
+  const publishOptions: Record<string, unknown> = {
+    videoEncoding: {
+      maxBitrate,
+      maxFramerate,
+    },
+    simulcast: true,
+    videoCodec: "h264",
+  };
+  return { captureOptions, publishOptions };
+}
+
+/**
+ * Aggregates a single video track's `RTCStatsReport` into a sanitized
+ * `VideoQoSSnapshot` for the LiveStage stats HUD. Strictly omits candidate
+ * IPs, ports, TURN URLs, and JWTs.
+ */
+export function aggregateVideoQoSReports(
+  reports: readonly (RTCStatsReportLike | undefined)[],
+  options: {
+    trackSid?: string | null;
+    now?: () => Date;
+  } = {},
+): VideoQoSSnapshot {
+  let width: number | null = null;
+  let height: number | null = null;
+  let fps: number | null = null;
+  let bitrateKbps: number | null = null;
+  let codec: string | null = null;
+  let totalLost = 0;
+  let totalPackets = 0;
+  let jitterMs: number | null = null;
+  let rttMs: number | null = null;
+  let layer: string | null = null;
+
+  const codecById = new Map<string, string>();
+  const entries: Record<string, unknown>[] = [];
+  for (const report of reports) {
+    if (!report) continue;
+    for (const stat of report.values()) {
+      entries.push(stat);
+      if (stat.type === "codec" && typeof stat.id === "string" && typeof stat.mimeType === "string") {
+        codecById.set(stat.id, stat.mimeType);
+      }
+    }
+  }
+
+  for (const stat of entries) {
+    const type = typeof stat.type === "string" ? stat.type : "";
+    if (type === "candidate-pair") {
+      const isSelected =
+        stat.nominated === true || stat.selected === true || stat.state === "succeeded";
+      if (
+        isSelected &&
+        typeof stat.currentRoundTripTime === "number" &&
+        Number.isFinite(stat.currentRoundTripTime)
+      ) {
+        const candidateRtt = Math.round(stat.currentRoundTripTime * 1000 * 100) / 100;
+        rttMs = rttMs === null ? candidateRtt : Math.min(rttMs, candidateRtt);
+      }
+    } else if (type === "inbound-rtp" || type === "outbound-rtp") {
+      if (stat.kind !== "video" && stat.mediaType !== "video") continue;
+      if (typeof stat.frameWidth === "number" && Number.isFinite(stat.frameWidth) && stat.frameWidth > 0) {
+        width = Math.round(stat.frameWidth);
+      }
+      if (typeof stat.frameHeight === "number" && Number.isFinite(stat.frameHeight) && stat.frameHeight > 0) {
+        height = Math.round(stat.frameHeight);
+      }
+      if (typeof stat.framesPerSecond === "number" && Number.isFinite(stat.framesPerSecond) && stat.framesPerSecond >= 0) {
+        fps = Math.round(stat.framesPerSecond);
+      }
+      if (typeof stat.jitter === "number" && Number.isFinite(stat.jitter)) {
+        jitterMs = Math.round(stat.jitter * 1000 * 10) / 10;
+      }
+      if (type === "inbound-rtp") {
+        const lost =
+          typeof stat.packetsLost === "number" && stat.packetsLost > 0 ? stat.packetsLost : 0;
+        const recv =
+          typeof stat.packetsReceived === "number" && stat.packetsReceived > 0
+            ? stat.packetsReceived
+            : 0;
+        totalLost += lost;
+        totalPackets += lost + recv;
+      }
+      if (typeof stat.bitrateKbps === "number" && Number.isFinite(stat.bitrateKbps) && stat.bitrateKbps >= 0) {
+        bitrateKbps = Math.round(stat.bitrateKbps * 10) / 10;
+      } else if (typeof stat.targetBitrate === "number" && Number.isFinite(stat.targetBitrate) && stat.targetBitrate > 0) {
+        bitrateKbps = Math.round((stat.targetBitrate / 1000) * 10) / 10;
+      }
+      if (typeof stat.rid === "string" && stat.rid.length > 0) {
+        layer = stat.rid;
+      }
+      if (codec === null && typeof stat.codecId === "string") {
+        const mime = codecById.get(stat.codecId);
+        if (mime) {
+          const slashIdx = mime.indexOf("/");
+          codec = (slashIdx >= 0 ? mime.slice(slashIdx + 1) : mime).toUpperCase();
+        }
+      }
+    }
+  }
+
+  const now = options.now ?? (() => new Date());
+  return {
+    track_sid: options.trackSid ?? null,
+    width,
+    height,
+    fps,
+    bitrate_kbps: bitrateKbps,
+    codec,
+    packet_loss_ratio:
+      totalPackets > 0 ? Math.round((totalLost / totalPackets) * 10_000) / 10_000 : null,
+    jitter_ms: jitterMs,
+    rtt_ms: rttMs,
+    layer,
+    updated_at: now().toISOString(),
+  };
+}
+
+function isScreenShareAudioSource(source: unknown): boolean {
+  if (typeof source !== "string") return false;
+  const normalized = source.trim().toLowerCase();
+  return normalized === "screen_share_audio" || normalized === "screenshareaudio";
+}
+
+function isScreenShareVideoSource(source: unknown): boolean {
+  if (typeof source !== "string") return false;
+  const normalized = source.trim().toLowerCase();
+  return normalized === "screen_share" || normalized === "screenshare";
+}
+
+interface RemoteVideoPublicationRecord {
+  trackSid: string;
+  participantIdentity: string;
+  source: "screen_share" | "whip" | "camera" | "unknown";
+  publication: LiveKitTrackPublicationLike;
+  track: LiveKitRemoteVideoTrackLike | null;
+}
+
+interface RemoteStreamAudioRecord {
+  trackSid: string;
+  participantIdentity: string;
+  publication: LiveKitTrackPublicationLike | null;
+  track: LiveKitRemoteAudioTrackLike | null;
+  gainNode: WebAudioGainNodeLike | null;
 }
 
 /**
@@ -1133,6 +1382,7 @@ export class RemoteTrackAudioMixer {
 export class LiveKitWebVoiceTransport implements WebVoiceTransport {
   private readonly roomFactory: LiveKitRoomFactory;
   private readonly baseRoomOptions: Partial<LiveKitRoomOptions>;
+  private readonly audioContextFactory: () => WebAudioContextLike;
   private readonly mixer: RemoteTrackAudioMixer;
   private readonly onQoSUpdate?: (snapshot: MediaQoSSnapshot) => void;
   private readonly qosPollIntervalMs: number;
@@ -1140,10 +1390,19 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
 
   private readonly listeners = new Set<(snapshot: WebVoiceSessionSnapshot) => void>();
   private readonly extendedListeners = new Set<(snapshot: LiveKitExtendedSnapshot) => void>();
+  private readonly videoTrackListeners = new Set<() => void>();
   private readonly subscribedTracks = new Map<string, LiveKitTrackLike>();
   private readonly localTracks = new Set<LiveKitLocalAudioTrackLike>();
+  private readonly remoteVideoPublications = new Map<string, RemoteVideoPublicationRecord>();
+  private readonly remoteStreamAudioRecords = new Map<string, RemoteStreamAudioRecord>();
+  private readonly desiredSubscribedVideoSids = new Set<string>();
+  private readonly streamAudioMixByKey = new Map<string, StreamAudioMixSettings>();
+  private readonly whipParticipantIdentities = new Set<string>();
   private readonly boundHandlers: Array<{ event: string; handler: LiveKitEventHandler }> = [];
 
+  private streamAudioContext: WebAudioContextLike | null = null;
+  private isScreenSharing = false;
+  private autoWatchLive = false;
   private room: LiveKitRoomLike | null = null;
   private keyProvider: ExternalE2EEKeyProviderLike | null = null;
   private e2eeConfig: E2EEConfig | null;
@@ -1188,6 +1447,17 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
   constructor(options: LiveKitWebVoiceTransportOptions) {
     this.roomFactory = options.roomFactory;
     this.baseRoomOptions = options.roomOptions ?? {};
+    this.audioContextFactory =
+      options.audioContextFactory ??
+      (() => {
+        const AudioCtx = (
+          globalThis as { AudioContext?: new () => WebAudioContextLike }
+        ).AudioContext;
+        if (typeof AudioCtx !== "function") {
+          throw new Error("AudioContext is not available; pass audioContextFactory");
+        }
+        return new AudioCtx();
+      });
     this.mixer = new RemoteTrackAudioMixer({
       audioContextFactory: options.audioContextFactory,
       enableSpatialAudio: options.enableSpatialAudio,
@@ -1291,9 +1561,174 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       duplicate_identity_kicked: this.duplicateIdentityKicked,
       e2ee_enabled: this.e2eeMeta.enabled,
       e2ee_key_derivation: this.e2eeMeta.keyDerivation,
+      is_screen_sharing: this.isScreenSharing,
       switch_phase: this.switchPhase,
       switch_target_channel_id: this.switchTargetChannelId,
     };
+  }
+
+  subscribeVideoTracks(listener: () => void): () => void {
+    this.videoTrackListeners.add(listener);
+    return () => {
+      this.videoTrackListeners.delete(listener);
+    };
+  }
+
+  getRemoteVideoTracks(): RemoteVideoTrackInfo[] {
+    const out: RemoteVideoTrackInfo[] = [];
+    for (const rec of this.remoteVideoPublications.values()) {
+      out.push({
+        trackSid: rec.trackSid,
+        participantIdentity: rec.participantIdentity,
+        source: rec.source,
+        isSubscribed: Boolean(rec.publication.isSubscribed ?? rec.track !== null),
+        track: rec.track,
+      });
+    }
+    return out;
+  }
+
+  setAutoWatchLive(enabled: boolean): void {
+    this.autoWatchLive = Boolean(enabled);
+  }
+
+  setWhipParticipantIdentities(identities: readonly string[]): void {
+    this.whipParticipantIdentities.clear();
+    for (const id of identities) {
+      if (typeof id === "string" && id.trim().length > 0) {
+        this.whipParticipantIdentities.add(id.trim());
+      }
+    }
+    // Re-tag any already-seen video publication sources accurately.
+    let changed = false;
+    for (const rec of this.remoteVideoPublications.values()) {
+      if (this.whipParticipantIdentities.has(rec.participantIdentity) && rec.source !== "whip") {
+        rec.source = "whip";
+        changed = true;
+      }
+    }
+    if (changed) this.emitVideoTracks();
+  }
+
+  async setScreenShareEnabled(
+    enabled: boolean,
+    options: ScreenSharePublishOptions = {},
+  ): Promise<void> {
+    const local = this.room?.localParticipant;
+    if (!local || typeof local.setScreenShareEnabled !== "function") {
+      if (!enabled) {
+        this.isScreenSharing = false;
+        this.emit();
+        return;
+      }
+      throw new Error("Screen sharing is unavailable in this room.");
+    }
+    if (enabled) {
+      const { captureOptions, publishOptions } = buildScreenShareCaptureOptions(options);
+      await local.setScreenShareEnabled(true, captureOptions, publishOptions);
+      this.isScreenSharing = true;
+    } else {
+      await local.setScreenShareEnabled(false);
+      this.isScreenSharing = false;
+    }
+    this.emit();
+  }
+
+  async setVideoTrackSubscribed(trackSid: string, subscribed: boolean): Promise<void> {
+    const trimmed = trackSid.trim();
+    if (!trimmed) return;
+    if (subscribed) {
+      this.desiredSubscribedVideoSids.add(trimmed);
+    } else {
+      this.desiredSubscribedVideoSids.delete(trimmed);
+    }
+    const rec = this.remoteVideoPublications.get(trimmed);
+    if (rec) {
+      await rec.publication.setSubscribed?.(subscribed);
+      if (!subscribed) {
+        rec.track = null;
+      }
+      // Match companion stream audio publication for the same participant.
+      for (const audioRec of this.remoteStreamAudioRecords.values()) {
+        if (audioRec.participantIdentity === rec.participantIdentity) {
+          await audioRec.publication?.setSubscribed?.(subscribed);
+          if (!subscribed) {
+            this.detachStreamAudioNode(audioRec);
+            audioRec.track = null;
+          }
+        }
+      }
+      this.emitVideoTracks();
+    }
+  }
+
+  setStreamAudioMix(key: string, mix: Partial<StreamAudioMixSettings>): void {
+    const current = this.streamAudioMixByKey.get(key) ?? { volume: 1, muted: false };
+    const updated: StreamAudioMixSettings = {
+      volume: mix.volume !== undefined ? clamp(mix.volume, MIN_AUDIO_GAIN, MAX_AUDIO_GAIN) : current.volume,
+      muted: mix.muted !== undefined ? Boolean(mix.muted) : current.muted,
+    };
+    this.streamAudioMixByKey.set(key, updated);
+    this.applyStreamAudioMixForAll();
+  }
+
+  setStreamAudioVolume(trackSidOrStreamId: string, volume: number): void {
+    this.setStreamAudioMix(trackSidOrStreamId, { volume });
+  }
+
+  setStreamAudioMuted(trackSidOrStreamId: string, muted: boolean): void {
+    this.setStreamAudioMix(trackSidOrStreamId, { muted });
+  }
+
+  getStreamAudioMix(trackSidOrStreamId: string): StreamAudioMixSettings {
+    return this.streamAudioMixByKey.get(trackSidOrStreamId) ?? { volume: 1, muted: false };
+  }
+
+  attachVideoTrack(trackSid: string, element: HTMLMediaElement): boolean {
+    const rec = this.remoteVideoPublications.get(trackSid);
+    if (!rec?.track || typeof rec.track.attach !== "function") {
+      return false;
+    }
+    rec.track.attach(element);
+    return true;
+  }
+
+  detachVideoTrack(trackSid: string, element?: HTMLMediaElement): void {
+    const rec = this.remoteVideoPublications.get(trackSid);
+    if (!rec?.track || typeof rec.track.detach !== "function") {
+      return;
+    }
+    if (element) {
+      rec.track.detach(element);
+    } else {
+      rec.track.detach();
+    }
+  }
+
+  async collectVideoQoS(): Promise<VideoQoSSnapshot[]> {
+    const snapshots: VideoQoSSnapshot[] = [];
+    for (const rec of this.remoteVideoPublications.values()) {
+      const track = rec.track;
+      if (!track) continue;
+      let report: RTCStatsReportLike | undefined;
+      if (typeof track.getRTCStatsReport === "function") {
+        report = await track.getRTCStatsReport();
+      }
+      const snap = aggregateVideoQoSReports([report], {
+        trackSid: rec.trackSid,
+        now: this.now,
+      });
+      if ((snap.width === null || snap.height === null) && track.mediaStreamTrack?.getSettings) {
+        const settings = track.mediaStreamTrack.getSettings();
+        if (typeof settings.width === "number" && settings.width > 0) snap.width = settings.width;
+        if (typeof settings.height === "number" && settings.height > 0) snap.height = settings.height;
+        if (snap.fps === null && typeof settings.frameRate === "number" && settings.frameRate > 0) {
+          snap.fps = Math.round(settings.frameRate);
+        }
+      }
+      snapshots.push(snap);
+    }
+    return snapshots;
   }
 
   subscribe(listener: (snapshot: WebVoiceSessionSnapshot) => void): () => void {
@@ -1469,7 +1904,9 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
           return;
         }
       }
-      await room.connect(params.url, params.token);
+      // Always join with autoSubscribe: false so video tracks stay unsubscribed
+      // until explicitly watched; audio voice tracks are subscribed selectively.
+      await room.connect(params.url, params.token, { autoSubscribe: false });
       if (generation !== this.connectGeneration || this.room !== room) {
         this.fireAndForgetRoomDisconnect(room);
         return;
@@ -1550,6 +1987,7 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     }
     this.syncActiveSpeakers();
     this.mixer.setGlobalDeafened(deafened);
+    this.applyStreamAudioMixForAll();
     if (deafened) {
       await this.room?.localParticipant?.setMicrophoneEnabled?.(false);
     }
@@ -1723,6 +2161,7 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
 
     on("connected", () => {
       this.isRecording = Boolean(room.isRecording);
+      this.scanExistingRemotePublications(room);
       if (this.snapshot.room_name) {
         this.snapshot = {
           ...this.snapshot,
@@ -1746,6 +2185,7 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     on("reconnected", () => {
       if (this.duplicateIdentityKicked) return;
       this.isRecording = Boolean(room.isRecording);
+      this.scanExistingRemotePublications(room);
       if (this.snapshot.room_name) {
         this.snapshot = {
           ...this.snapshot,
@@ -1759,6 +2199,7 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       const duplicate = isDuplicateIdentityReason(reason);
       this.cleanupRoomResources();
       this.isRecording = false;
+      this.isScreenSharing = false;
       this.rawActiveSpeakerIdentities = [];
       this.activeSpeakerIdentities = [];
       this.isGateOpen = false;
@@ -1815,21 +2256,96 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       }
     });
 
-    on("trackSubscribed", (track, publication, participant) => {
-      if (!track || typeof track !== "object") return;
-      const lkTrack = track as LiveKitRemoteAudioTrackLike;
-      if (lkTrack.kind !== "audio") return;
-      const trackId =
-        lkTrack.sid ??
-        (publication && typeof publication === "object" && "trackSid" in publication
-          ? String((publication as { trackSid: unknown }).trackSid)
-          : `track-${this.subscribedTracks.size + 1}`);
+    on("trackPublished", (publication, participant) => {
+      if (!publication || typeof publication !== "object") return;
+      const pub = publication as LiveKitTrackPublicationLike;
       const participantId =
         participant && typeof participant === "object" && "identity" in participant
           ? String((participant as { identity: unknown }).identity)
           : "unknown";
-      this.subscribedTracks.set(trackId, lkTrack);
-      this.mixer.attach(trackId, participantId, lkTrack);
+      this.handleRemotePublicationDiscovered(pub, participantId);
+    });
+
+    on("trackUnpublished", (publication) => {
+      if (!publication || typeof publication !== "object") return;
+      const pub = publication as LiveKitTrackPublicationLike;
+      const trackSid = pub.trackSid ?? pub.track?.sid;
+      if (!trackSid) return;
+      if (this.remoteVideoPublications.delete(trackSid)) {
+        this.desiredSubscribedVideoSids.delete(trackSid);
+        this.emitVideoTracks();
+      }
+      const audioRec = this.remoteStreamAudioRecords.get(trackSid);
+      if (audioRec) {
+        this.detachStreamAudioNode(audioRec);
+        this.remoteStreamAudioRecords.delete(trackSid);
+      }
+    });
+
+    on("trackSubscribed", (track, publication, participant) => {
+      if (!track || typeof track !== "object") return;
+      const lkTrack = track as LiveKitTrackLike;
+      const pub =
+        publication && typeof publication === "object"
+          ? (publication as LiveKitTrackPublicationLike)
+          : undefined;
+      const trackId =
+        lkTrack.sid ??
+        pub?.trackSid ??
+        `track-${this.subscribedTracks.size + this.remoteVideoPublications.size + 1}`;
+      const participantId =
+        participant && typeof participant === "object" && "identity" in participant
+          ? String((participant as { identity: unknown }).identity)
+          : "unknown";
+      const source = pub?.source ?? lkTrack.source;
+
+      if (lkTrack.kind === "video") {
+        // On-demand gating: immediately unsubscribe video tracks the viewer has not requested.
+        if (!this.desiredSubscribedVideoSids.has(trackId) && !this.autoWatchLive) {
+          void Promise.resolve(pub?.setSubscribed?.(false)).catch(() => undefined);
+          return;
+        }
+        const resolvedSource = this.resolveVideoSource(participantId, source);
+        const existing = this.remoteVideoPublications.get(trackId);
+        if (existing) {
+          existing.track = lkTrack as LiveKitRemoteVideoTrackLike;
+          existing.source = resolvedSource;
+        } else if (pub) {
+          this.remoteVideoPublications.set(trackId, {
+            trackSid: trackId,
+            participantIdentity: participantId,
+            source: resolvedSource,
+            publication: pub,
+            track: lkTrack as LiveKitRemoteVideoTrackLike,
+          });
+        }
+        this.emitVideoTracks();
+        return;
+      }
+
+      if (lkTrack.kind !== "audio") return;
+
+      const audioTrack = lkTrack as LiveKitRemoteAudioTrackLike;
+      if (this.isStreamAudioTrack(participantId, source)) {
+        const existing = this.remoteStreamAudioRecords.get(trackId);
+        const rec: RemoteStreamAudioRecord = existing ?? {
+          trackSid: trackId,
+          participantIdentity: participantId,
+          publication: pub ?? null,
+          track: null,
+          gainNode: null,
+        };
+        this.detachStreamAudioNode(rec);
+        rec.track = audioTrack;
+        if (pub) rec.publication = pub;
+        this.attachStreamAudioNode(rec);
+        this.remoteStreamAudioRecords.set(trackId, rec);
+        this.applyStreamAudioGain(rec);
+        return;
+      }
+
+      this.subscribedTracks.set(trackId, audioTrack);
+      this.mixer.attach(trackId, participantId, audioTrack);
     });
 
     on("trackUnsubscribed", (track, publication) => {
@@ -1842,24 +2358,47 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       if (trackId) {
         this.subscribedTracks.delete(trackId);
         this.mixer.detach(trackId);
+        const videoRec = this.remoteVideoPublications.get(trackId);
+        if (videoRec) {
+          videoRec.track = null;
+          this.emitVideoTracks();
+        }
+        const streamAudioRec = this.remoteStreamAudioRecords.get(trackId);
+        if (streamAudioRec) {
+          this.detachStreamAudioNode(streamAudioRec);
+          streamAudioRec.track = null;
+        }
       }
     });
 
     on("localTrackPublished", (publication) => {
-      if (
-        publication &&
-        typeof publication === "object" &&
-        "track" in publication &&
-        (publication as { track?: LiveKitLocalAudioTrackLike }).track?.kind === "audio"
-      ) {
-        const track = (publication as { track: LiveKitLocalAudioTrackLike }).track;
-        this.localTracks.add(track);
+      if (publication && typeof publication === "object") {
+        const pub = publication as LiveKitTrackPublicationLike;
+        const track = pub.track as LiveKitLocalAudioTrackLike | undefined;
+        if (track?.kind === "audio") {
+          this.localTracks.add(track);
+        }
+        if (track?.kind === "video" && isScreenShareVideoSource(pub.source ?? track.source)) {
+          this.isScreenSharing = true;
+          this.emit();
+        }
       }
     });
 
     on("localTrackUnpublished", (publication) => {
-      if (publication && typeof publication === "object" && "track" in publication) {
-        this.localTracks.delete((publication as { track: LiveKitLocalAudioTrackLike }).track);
+      if (publication && typeof publication === "object") {
+        const pub = publication as LiveKitTrackPublicationLike;
+        const track = pub.track as LiveKitLocalAudioTrackLike | undefined;
+        if (track) {
+          this.localTracks.delete(track);
+        }
+        if (
+          pub.kind === "video" && isScreenShareVideoSource(pub.source) ||
+          track?.kind === "video" && isScreenShareVideoSource(pub.source ?? track.source)
+        ) {
+          this.isScreenSharing = false;
+          this.emit();
+        }
       }
     });
 
@@ -1949,8 +2488,166 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     this.keyProvider = null;
     this.subscribedTracks.clear();
     this.localTracks.clear();
+    this.remoteVideoPublications.clear();
+    this.desiredSubscribedVideoSids.clear();
+    for (const rec of this.remoteStreamAudioRecords.values()) {
+      this.detachStreamAudioNode(rec);
+    }
+    this.remoteStreamAudioRecords.clear();
+    this.whipParticipantIdentities.clear();
+    this.streamAudioMixByKey.clear();
+    this.isScreenSharing = false;
     this.mixer.detachAll();
+    this.emitVideoTracks();
     return room;
+  }
+
+  private isStreamAudioTrack(participantIdentity: string, source: unknown): boolean {
+    if (isScreenShareAudioSource(source)) return true;
+    return this.whipParticipantIdentities.has(participantIdentity);
+  }
+
+  private resolveVideoSource(
+    participantIdentity: string,
+    source: unknown,
+  ): "screen_share" | "whip" | "camera" | "unknown" {
+    if (this.whipParticipantIdentities.has(participantIdentity)) return "whip";
+    if (isScreenShareVideoSource(source)) return "screen_share";
+    if (typeof source === "string" && source.toLowerCase() === "camera") return "camera";
+    return "unknown";
+  }
+
+  private scanExistingRemotePublications(room: LiveKitRoomLike): void {
+    const remotes = room.remoteParticipants;
+    if (!remotes) return;
+    for (const participant of remotes.values()) {
+      if (participant.audioTrackPublications) {
+        for (const pub of participant.audioTrackPublications.values()) {
+          this.handleRemotePublicationDiscovered(pub, participant.identity);
+        }
+      }
+      if (participant.videoTrackPublications) {
+        for (const pub of participant.videoTrackPublications.values()) {
+          this.handleRemotePublicationDiscovered(pub, participant.identity);
+        }
+      }
+    }
+  }
+
+  private handleRemotePublicationDiscovered(
+    pub: LiveKitTrackPublicationLike,
+    participantIdentity: string,
+  ): void {
+    const trackSid = pub.trackSid ?? pub.track?.sid;
+    const kind = pub.kind ?? pub.track?.kind;
+    const source = pub.source ?? pub.track?.source;
+    if (!trackSid) return;
+
+    if (kind === "video") {
+      this.remoteVideoPublications.set(trackSid, {
+        trackSid,
+        participantIdentity,
+        source: this.resolveVideoSource(participantIdentity, source),
+        publication: pub,
+        track: pub.isSubscribed && pub.track ? (pub.track as LiveKitRemoteVideoTrackLike) : null,
+      });
+      if (this.desiredSubscribedVideoSids.has(trackSid) || this.autoWatchLive) {
+        void Promise.resolve(pub.setSubscribed?.(true)).catch(() => undefined);
+      } else if (pub.isSubscribed) {
+        void Promise.resolve(pub.setSubscribed?.(false)).catch(() => undefined);
+      }
+      this.emitVideoTracks();
+      return;
+    }
+
+    if (kind === "audio") {
+      if (this.isStreamAudioTrack(participantIdentity, source)) {
+        const existing = this.remoteStreamAudioRecords.get(trackSid);
+        if (!existing) {
+          this.remoteStreamAudioRecords.set(trackSid, {
+            trackSid,
+            participantIdentity,
+            publication: pub,
+            track: null,
+            gainNode: null,
+          });
+        } else {
+          existing.publication = pub;
+        }
+        // Subscribe stream audio only when viewer is actively watching this participant.
+        const watchingParticipant = Array.from(this.remoteVideoPublications.values()).some(
+          (v) =>
+            v.participantIdentity === participantIdentity &&
+            this.desiredSubscribedVideoSids.has(v.trackSid),
+        );
+        if (watchingParticipant) {
+          void Promise.resolve(pub.setSubscribed?.(true)).catch(() => undefined);
+        }
+        return;
+      }
+      // Normal voice microphone tracks always auto-subscribe selectively.
+      if (!pub.isSubscribed) {
+        void Promise.resolve(pub.setSubscribed?.(true)).catch(() => undefined);
+      }
+    }
+  }
+
+  private attachStreamAudioNode(rec: RemoteStreamAudioRecord): void {
+    if (!rec.track) return;
+    if (typeof rec.track.setWebAudioPlugins === "function") {
+      try {
+        if (!this.streamAudioContext) {
+          this.streamAudioContext = this.audioContextFactory();
+        }
+        const gainNode = this.streamAudioContext.createGain();
+        rec.gainNode = gainNode;
+        rec.track.setWebAudioPlugins([gainNode]);
+      } catch {
+        // Fallback to direct setVolume() if AudioContext is unavailable in env.
+        rec.gainNode = null;
+      }
+    }
+  }
+
+  private detachStreamAudioNode(rec: RemoteStreamAudioRecord): void {
+    if (rec.gainNode) {
+      rec.track?.setWebAudioPlugins?.([]);
+      try {
+        rec.gainNode.disconnect();
+      } catch {
+        // Ignore disconnect errors.
+      }
+      rec.gainNode = null;
+    }
+  }
+
+  private applyStreamAudioMixForAll(): void {
+    for (const rec of this.remoteStreamAudioRecords.values()) {
+      this.applyStreamAudioGain(rec);
+    }
+  }
+
+  private applyStreamAudioGain(rec: RemoteStreamAudioRecord): void {
+    const mix =
+      this.streamAudioMixByKey.get(rec.trackSid) ??
+      this.streamAudioMixByKey.get(rec.participantIdentity) ??
+      { volume: 1, muted: false };
+    const effective =
+      this.snapshot.is_deafened || mix.muted
+        ? 0
+        : clamp(mix.volume, MIN_AUDIO_GAIN, MAX_AUDIO_GAIN);
+    if (rec.gainNode) {
+      rec.gainNode.gain.value = effective;
+    }
+    if (typeof rec.track?.setVolume === "function") {
+      rec.track.setVolume(effective);
+    }
+  }
+
+  private emitVideoTracks(): void {
+    for (const listener of this.videoTrackListeners) {
+      listener();
+    }
   }
 
   private cleanupRoomResources(): void {

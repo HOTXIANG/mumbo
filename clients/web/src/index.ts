@@ -18,6 +18,87 @@ import type {
   MessageMutationResponse,
   SendChannelMessageRequest,
 } from "./attachments.ts";
+import { sanitizeLiveStream } from "./events.ts";
+
+export type LiveStreamSource = "screen_share" | "whip";
+
+export type LiveStreamPreset = "bypass" | "720p30" | "1080p60";
+
+export type LiveStreamStatus = "pending" | "buffering" | "live" | "ending" | "error";
+
+export type ScreenSharePreset = "720p30" | "1080p60" | "source";
+
+/**
+ * Sanitized channel live stream summary matching `ChannelLiveStream` in
+ * `protocol/openapi.yaml`. Strictly omits `stream_key` and `whip_url`.
+ */
+export interface LiveStream {
+  stream_id: string;
+  channel_id: string;
+  room_name: string;
+  source: LiveStreamSource;
+  ingress_id?: string;
+  participant_identity: string;
+  owner_identity?: string;
+  title?: string;
+  preset?: LiveStreamPreset;
+  enable_transcoding?: boolean;
+  status: LiveStreamStatus;
+  has_stream_key?: boolean;
+  track_sid?: string;
+  has_audio: boolean;
+  has_video: boolean;
+  started_at?: string;
+  updated_at?: string;
+}
+
+/**
+ * Response payload from `GET /api/v1/channels/{id}/live`.
+ * Strictly omits `stream_key` and `whip_url`.
+ */
+export interface ChannelLiveResponse {
+  channel_id: string;
+  room_name: string;
+  e2ee_enabled: boolean;
+  whip_available: boolean;
+  max_concurrent_streams: number;
+  active_count: number;
+  streams: LiveStream[];
+}
+
+export interface CreateWhipIngressRequest {
+  title?: string;
+  preset?: LiveStreamPreset;
+  password?: string;
+}
+
+/**
+ * Ephemeral one-time response payload from `POST /api/v1/channels/{id}/live/whip`.
+ * `stream_key` MUST stay strictly in volatile memory and never be persisted or logged.
+ */
+export interface CreateWhipIngressResponse {
+  ingress_id: string;
+  channel_id: string;
+  room_name: string;
+  participant_identity: string;
+  owner_identity: string;
+  title: string;
+  preset: LiveStreamPreset;
+  enable_transcoding: boolean;
+  whip_url: string;
+  stream_key: string;
+  has_stream_key: boolean;
+  status: string;
+  created_at: string;
+  idle_expires_at?: string;
+}
+
+export interface DeleteWhipIngressResponse {
+  ingress_id: string;
+  channel_id: string;
+  room_name: string;
+  deleted: boolean;
+}
 
 export interface HealthResponse {
   status: string;
@@ -325,6 +406,131 @@ export class MumboAPIClient {
   async listPresence(): Promise<PresenceParticipant[]> {
     const res = await this.request<PresenceResponse>("GET", "/api/v1/presence");
     return res.participants;
+  }
+
+  async listChannelLiveStreams(
+    channelId: string,
+    token?: string,
+  ): Promise<ChannelLiveResponse> {
+    const trimmedChannelId = channelId.trim();
+    if (!trimmedChannelId) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Channel ID is required.");
+    }
+    const trimmedToken = token?.trim() ?? "";
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (trimmedToken.length > 0) {
+      headers.Authorization = `Bearer ${trimmedToken}`;
+    }
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(trimmedChannelId)}/live`,
+      {
+        method: "GET",
+        headers,
+        cache: "no-store",
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, trimmedToken ? [trimmedToken] : []);
+    }
+    const raw = (await res.json()) as Partial<ChannelLiveResponse>;
+    const streams: LiveStream[] = [];
+    if (Array.isArray(raw.streams)) {
+      for (const item of raw.streams) {
+        const sanitized = sanitizeLiveStream(item);
+        if (sanitized) streams.push(sanitized);
+      }
+    }
+    return {
+      channel_id: typeof raw.channel_id === "string" ? raw.channel_id : trimmedChannelId,
+      room_name: typeof raw.room_name === "string" ? raw.room_name : "",
+      e2ee_enabled: Boolean(raw.e2ee_enabled),
+      whip_available: Boolean(raw.whip_available),
+      max_concurrent_streams:
+        typeof raw.max_concurrent_streams === "number" && raw.max_concurrent_streams >= 1
+          ? Math.floor(raw.max_concurrent_streams)
+          : 2,
+      active_count:
+        typeof raw.active_count === "number" && raw.active_count >= 0
+          ? Math.floor(raw.active_count)
+          : streams.length,
+      streams,
+    };
+  }
+
+  async createWhipIngress(
+    channelId: string,
+    token: string,
+    body: CreateWhipIngressRequest = {},
+  ): Promise<CreateWhipIngressResponse> {
+    const trimmedChannelId = channelId.trim();
+    if (!trimmedChannelId) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Channel ID is required.");
+    }
+    const trimmedToken = token.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const payload: CreateWhipIngressRequest = {
+      preset: body.preset ?? "bypass",
+    };
+    if (typeof body.title === "string" && body.title.trim().length > 0) {
+      payload.title = body.title.trim();
+    }
+    if (typeof body.password === "string" && body.password.length > 0) {
+      payload.password = body.password;
+    }
+    const secretsToRedact = [trimmedToken, payload.password];
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(trimmedChannelId)}/live/whip`,
+      {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, secretsToRedact);
+    }
+    return (await res.json()) as CreateWhipIngressResponse;
+  }
+
+  async deleteWhipIngress(
+    channelId: string,
+    token: string,
+    ingressId: string,
+  ): Promise<DeleteWhipIngressResponse> {
+    const trimmedChannelId = channelId.trim();
+    const trimmedIngressId = ingressId.trim();
+    if (!trimmedChannelId) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Channel ID is required.");
+    }
+    if (!trimmedIngressId) {
+      throw new MumboAPIError(400, "invalid_ingress_id", "Ingress ID is required.");
+    }
+    const trimmedToken = token.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(trimmedChannelId)}/live/whip/${encodeURIComponent(trimmedIngressId)}`,
+      {
+        method: "DELETE",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    return (await res.json()) as DeleteWhipIngressResponse;
   }
 
   async createLoopbackSession(
@@ -694,6 +900,7 @@ export {
   MumboEventStreamClient,
   PUBLIC_EVENT_TYPES,
   buildEventsStreamUrl,
+  sanitizeLiveStream,
 } from "./events.ts";
 export type {
   EventSourceFactory,
@@ -720,9 +927,11 @@ export {
   RemoteTrackAudioMixer,
   SUPPORTED_BITRATE_TIERS_BPS,
   aggregateRtcStatsReports,
+  aggregateVideoQoSReports,
   buildAudioCaptureDefaults,
   buildAudioPublishDefaults,
   buildLiveKitRoomOptions,
+  buildScreenShareCaptureOptions,
   clampBitrateBps,
   createPostVADAGCState,
   effectivePostVADAGCEnabled,
@@ -747,19 +956,26 @@ export type {
   LiveKitLocalParticipantLike,
   LiveKitParticipantLike,
   LiveKitRemoteAudioTrackLike,
+  LiveKitRemoteVideoTrackLike,
+  LiveKitRoomConnectOptions,
   LiveKitRoomFactory,
   LiveKitRoomLike,
   LiveKitRoomOptions,
   LiveKitTextStreamReaderLike,
   LiveKitTrackLike,
+  LiveKitTrackPublicationLike,
   LiveKitWebVoiceTransportOptions,
   LocalSpeakingStateInput,
   PostVADAGCConfig,
   PostVADAGCFrameInput,
   PostVADAGCFrameResult,
   PostVADAGCState,
+  RemoteVideoTrackInfo,
   RTCStatsReportLike,
+  ScreenSharePublishOptions,
+  StreamAudioMixSettings,
   ValidatedE2EEMetadata,
+  VideoQoSSnapshot,
   WebAudioContextLike,
   WebAudioGainNodeLike,
   WebAudioMixSettings,

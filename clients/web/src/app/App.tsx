@@ -16,8 +16,11 @@ import { ConnectionStatsModal } from "./ConnectionStatsModal.tsx";
 import { ParticipantAudioModal } from "./ParticipantAudioModal.tsx";
 import { FloatingPttButton } from "./FloatingPttButton.tsx";
 import { LoopbackBanner } from "./LoopbackPanel.tsx";
+import { LiveStageView } from "./LiveStageView.tsx";
+import { GoLiveModal } from "./GoLiveModal.tsx";
 import {
   IconAlert,
+  IconBroadcast,
   IconCheck,
   IconClose,
   IconInfo,
@@ -244,13 +247,40 @@ export function App({ controller, onRefreshQoS }: AppProps) {
             void controller.connectToServer();
           }}
         />
-        {renderToasts()}
+        {state.goLiveModalOpen && (
+        <GoLiveModal
+          state={state}
+          onSelectTab={(tab) => controller.setGoLiveTab(tab)}
+          onStartScreenShare={(preset, includeAudio, showCursor) =>
+            controller.startScreenShare(preset, includeAudio, showCursor)
+          }
+          onStopScreenShare={() => controller.stopScreenShare()}
+          onCreateWhip={(title, preset, password) =>
+            controller.createWhipIngress(title, preset, password)
+          }
+          onStopWhip={(ingressId) => controller.stopWhipIngress(ingressId)}
+          onResetWhip={(title, preset, password) =>
+            controller.resetWhipIngress(title, preset, password)
+          }
+          onClose={() => controller.closeGoLiveModal()}
+        />
+      )}
+
+      {renderToasts()}
       </>
     );
   }
 
   const rttTone = classifyLatencyTone(state.serverRttMs);
   const inVoice = state.connectionState.status === "connected";
+  const joinedChannel = state.joinedChannelId
+    ? (state.channels.find((c) => c.id === state.joinedChannelId) ?? null)
+    : null;
+  const canGoLive = inVoice && joinedChannel?.allow_screen_share !== false;
+  const activeChannelId = state.selectedChannelId ?? state.joinedChannelId;
+  const activeChannelName = activeChannelId
+    ? (state.channels.find((c) => c.id === activeChannelId)?.name ?? activeChannelId)
+    : "channel";
   const failedVoice =
     state.connectionState.status === "failed" ? state.connectionState.message : null;
   const sw = state.channelSwitch;
@@ -330,6 +360,20 @@ export function App({ controller, onRefreshQoS }: AppProps) {
 
             {moreMenuOpen && (
               <div class="toolbar-more-menu" role="menu" aria-label="More actions">
+                <button
+                  type="button"
+                  role="menuitem"
+                  class={`toolbar-more-item${state.isScreenSharing || state.goLiveModalOpen ? " active-accent" : ""}`}
+                  disabled={!canGoLive}
+                  onClick={() => {
+                    setMoreMenuOpen(false);
+                    controller.openGoLiveModal();
+                  }}
+                >
+                  <IconBroadcast size={14} />
+                  <span>{state.isScreenSharing ? "Manage Live Stream" : "Go Live / Share Screen"}</span>
+                </button>
+                <div class="toolbar-more-divider" role="separator" />
                 <button
                   type="button"
                   role="menuitem"
@@ -511,21 +555,58 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                   if (!splitEnabled) setCompactPane("chat");
                 }}
                 onOpenParticipantAudio={(p) => setAudioModalUser(p)}
+                onOpenGoLive={(channelId) => {
+                  if (state.joinedChannelId === channelId) {
+                    controller.openGoLiveModal();
+                  }
+                }}
+                onWatchLive={(channelId) => {
+                  controller.selectChannel(channelId);
+                  const first = (state.liveStreamsByChannel[channelId] ?? []).find(
+                    (s) => s.status === "live" || s.status === "buffering",
+                  );
+                  if (first) {
+                    void controller.watchStream(first.stream_id);
+                  }
+                  if (!splitEnabled) setCompactPane("chat");
+                }}
               />
             )}
 
             {(splitEnabled || compactPane === "chat") && (
-              <ChatPane
-                state={state}
-                onJoinChannel={handleJoinChannel}
-                onSendMessage={handleSendMessage}
-                onUploadImage={handleUploadImage}
-                onRetryAttachment={handleRetryAttachment}
-                onRemoveAttachment={handleRemoveAttachment}
-                onLoadAttachmentUrl={handleLoadAttachmentUrl}
-                onDownloadAttachment={handleDownloadAttachment}
-                onNotify={handleNotify}
-              />
+              <div class="content-pane-stack">
+                {activeChannelId && (
+                  <LiveStageView
+                    state={state}
+                    channelId={activeChannelId}
+                    channelName={activeChannelName}
+                    onWatchStream={(streamId) => void controller.watchStream(streamId)}
+                    onStopWatching={(streamId) => void controller.stopWatchingStream(streamId)}
+                    onSelectStream={(streamId) => controller.selectActiveStageStream(streamId)}
+                    onSetStreamAudio={(streamId, vol, muted) =>
+                      controller.setStreamAudio(streamId, vol, muted)
+                    }
+                    onStopScreenShare={() => void controller.stopScreenShare()}
+                    onAttachVideo={(trackSid, el) => controller.attachVideoTrack(trackSid, el)}
+                    onDetachVideo={(trackSid, el) => controller.detachVideoTrack(trackSid, el)}
+                    resolveTrackSid={(streamId) => controller.resolveStreamTrackSid(streamId)}
+                    onRefreshVideoQoS={() => void controller.refreshVideoQoS()}
+                  />
+                )}
+                <ChatPane
+                  state={state}
+                  onJoinChannel={handleJoinChannel}
+                  onOpenGoLive={() => controller.openGoLiveModal()}
+                  onWatchStream={(streamId) => void controller.watchStream(streamId)}
+                  onSendMessage={handleSendMessage}
+                  onUploadImage={handleUploadImage}
+                  onRetryAttachment={handleRetryAttachment}
+                  onRemoveAttachment={handleRemoveAttachment}
+                  onLoadAttachmentUrl={handleLoadAttachmentUrl}
+                  onDownloadAttachment={handleDownloadAttachment}
+                  onNotify={handleNotify}
+                />
+              </div>
             )}
           </main>
         </>
@@ -592,6 +673,25 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           onChange={(partial) => controller.setParticipantAudio(audioModalUser.identity, partial)}
           onReset={() => controller.resetParticipantAudio(audioModalUser.identity)}
           onClose={() => setAudioModalUser(null)}
+        />
+      )}
+
+      {state.goLiveModalOpen && (
+        <GoLiveModal
+          state={state}
+          onSelectTab={(tab) => controller.setGoLiveTab(tab)}
+          onStartScreenShare={(preset, includeAudio, showCursor) =>
+            controller.startScreenShare(preset, includeAudio, showCursor)
+          }
+          onStopScreenShare={() => controller.stopScreenShare()}
+          onCreateWhip={(title, preset, password) =>
+            controller.createWhipIngress(title, preset, password)
+          }
+          onStopWhip={(ingressId) => controller.stopWhipIngress(ingressId)}
+          onResetWhip={(title, preset, password) =>
+            controller.resetWhipIngress(title, preset, password)
+          }
+          onClose={() => controller.closeGoLiveModal()}
         />
       )}
 

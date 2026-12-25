@@ -1,18 +1,22 @@
+import { useEffect, useState } from "preact/hooks";
 import type { ChannelNode, PresenceParticipant } from "../index.ts";
 import {
   buildFilteredChannelTree,
   buildParticipantMapByChannel,
   formatAudioProfileBadge,
+  getActiveLiveStreams,
   getInitials,
   isChannelFull,
 } from "./state.ts";
 import type { WebAppViewState } from "./state.ts";
 import {
+  IconBroadcast,
   IconChevronDown,
   IconChevronRight,
   IconHash,
   IconLock,
   IconMicOff,
+  IconPlay,
   IconSearch,
   IconSliders,
   IconSpeakerOff,
@@ -25,6 +29,8 @@ interface ChannelTreePaneProps {
   onSelectChannel: (channelId: string) => void;
   onJoinChannel: (channelId: string) => void;
   onOpenParticipantAudio: (participant: PresenceParticipant) => void;
+  onOpenGoLive?: (channelId: string) => void;
+  onWatchLive?: (channelId: string) => void;
 }
 
 export function ChannelTreePane({
@@ -34,7 +40,28 @@ export function ChannelTreePane({
   onSelectChannel,
   onJoinChannel,
   onOpenParticipantAudio,
+  onOpenGoLive,
+  onWatchLive,
 }: ChannelTreePaneProps) {
+  const [contextMenu, setContextMenu] = useState<{
+    channelId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
+    window.addEventListener("click", close);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [contextMenu]);
   const participantMap = buildParticipantMapByChannel(state.participants);
   const tree = buildFilteredChannelTree(
     state.channels,
@@ -60,6 +87,8 @@ export function ChannelTreePane({
     const isSwitching = switchingTargetId === ch.id;
     const full = isChannelFull(ch, members.length);
     const profileBadge = formatAudioProfileBadge(ch.audio_profile);
+    const activeStreams = getActiveLiveStreams(state.liveStreamsByChannel[ch.id]);
+    const liveCount = activeStreams.length;
     const countLabel = ch.max_users > 0 ? `${members.length}/${ch.max_users}` : `${members.length}`;
 
     return (
@@ -69,6 +98,14 @@ export function ChannelTreePane({
           style={{ paddingLeft: `calc(var(--row-pad-h) + ${depth} * var(--indent-unit))` }}
           onClick={() => onSelectChannel(ch.id)}
           onDblClick={() => onJoinChannel(ch.id)}
+          onContextMenu={(e) => {
+            const canShowGoLive = isCurrent && ch.allow_screen_share !== false && Boolean(onOpenGoLive);
+            const canShowWatch = liveCount > 0 && Boolean(onWatchLive);
+            if (!canShowGoLive && !canShowWatch) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setContextMenu({ channelId: ch.id, x: e.clientX, y: e.clientY });
+          }}
           role="treeitem"
           aria-expanded={hasChildren ? isExpanded : undefined}
           aria-selected={isSelected}
@@ -112,6 +149,16 @@ export function ChannelTreePane({
           {ch.e2ee_enabled && (
             <span class="channel-badge e2ee" title={`E2EE: ${ch.e2ee_mode ?? "enabled"}`}>
               <IconLock />
+            </span>
+          )}
+          {liveCount > 0 && (
+            <span
+              class="live-badge-pill channel-live-badge"
+              aria-label={liveCount === 1 ? "1 live stream active" : `${liveCount} live streams active`}
+              title={liveCount === 1 ? "1 live stream active" : `${liveCount} live streams active`}
+            >
+              <span class="live-badge-dot" aria-hidden="true" />
+              {liveCount > 1 ? `LIVE ${liveCount}` : "LIVE"}
             </span>
           )}
           {profileBadge && <span class="channel-badge">{profileBadge}</span>}
@@ -222,6 +269,51 @@ export function ChannelTreePane({
         </span>
         {state.e2eeEnabled && <span class="tone-good">E2EE On</span>}
       </footer>
+
+      {contextMenu && (() => {
+        const ch = state.channels.find((c) => c.id === contextMenu.channelId);
+        if (!ch) return null;
+        const activeCount = getActiveLiveStreams(state.liveStreamsByChannel[ch.id]).length;
+        const canGoLive = state.joinedChannelId === ch.id && ch.allow_screen_share !== false && Boolean(onOpenGoLive);
+        return (
+          <div
+            class="channel-context-menu"
+            role="menu"
+            aria-label={`Actions for ${ch.name}`}
+            style={{ top: `${contextMenu.y}px`, left: `${contextMenu.x}px` }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {canGoLive && (
+              <button
+                type="button"
+                role="menuitem"
+                class="toolbar-more-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  onOpenGoLive?.(ch.id);
+                }}
+              >
+                <IconBroadcast size={13} />
+                <span>Go Live…</span>
+              </button>
+            )}
+            {activeCount > 0 && onWatchLive && (
+              <button
+                type="button"
+                role="menuitem"
+                class="toolbar-more-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  onWatchLive(ch.id);
+                }}
+              >
+                <IconPlay size={12} />
+                <span>Watch Live{activeCount > 1 ? ` (${activeCount})` : ""}</span>
+              </button>
+            )}
+          </div>
+        );
+      })()}
     </section>
   );
 }
