@@ -1,6 +1,7 @@
 package com.mumbo.feature.channels.ui
 
 import android.content.Context
+import android.net.Uri
 import android.provider.Settings
 import android.view.View
 import androidx.compose.animation.AnimatedVisibility
@@ -15,6 +16,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -87,9 +89,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -159,6 +164,8 @@ fun ChannelTreeScreen(
     onSelectTab: (ChannelTab) -> Unit = {},
     onSendChatMessage: (String) -> Unit = {},
     onPickImages: () -> Unit = {},
+    onPasteImage: ((Uri) -> Unit)? = null,
+    onPasteError: ((String) -> Unit)? = null,
     onRemovePendingAttachment: (String) -> Unit = {},
     onRetryPendingAttachment: (String) -> Unit = {},
     loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)? = null,
@@ -374,6 +381,9 @@ fun ChannelTreeScreen(
                             onRemovePendingAttachment = onRemovePendingAttachment,
                             onRetryPendingAttachment = onRetryPendingAttachment,
                             loadAttachmentBytes = loadAttachmentBytes,
+                            reducedMotion = reducedMotion,
+                            onPasteImage = onPasteImage,
+                            onPasteError = onPasteError,
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth(),
@@ -430,6 +440,9 @@ fun ChannelTreeScreen(
                                     onRemovePendingAttachment = onRemovePendingAttachment,
                                     onRetryPendingAttachment = onRetryPendingAttachment,
                                     loadAttachmentBytes = loadAttachmentBytes,
+                                    reducedMotion = reducedMotion,
+                                    onPasteImage = onPasteImage,
+                                    onPasteError = onPasteError,
                                     modifier = Modifier
                                         .weight(1f)
                                         .fillMaxWidth(),
@@ -812,11 +825,22 @@ private fun ChannelListPane(
 ) {
     val palette = rememberNeoMumblePalette()
     val reducedMotion = rememberReducedMotionEnabled()
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val rootId = state.serverInfo?.rootChannelId ?: "root"
     val rows = state.visibleChannelRows
     val participantsMap = state.participantsByChannel
 
-    Column(modifier = modifier) {
+    Column(
+        modifier = modifier.pointerInput(Unit) {
+            detectTapGestures(
+                onTap = {
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                },
+            )
+        },
+    ) {
         // Glass search field filtering channels & participants live
         OutlinedTextField(
             value = state.searchQuery,

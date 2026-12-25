@@ -292,6 +292,12 @@ data class PendingAttachment(
     }
 }
 
+enum class MessageDeliveryState {
+    SENDING,
+    SENT,
+    FAILED,
+}
+
 /**
  * Local in-channel chat message model for the replicated NeoMumble Messages pane.
  */
@@ -305,6 +311,9 @@ data class ChannelChatMessage(
     val isLocal: Boolean = false,
     val isSystem: Boolean = false,
     val attachmentIds: List<String> = emptyList(),
+    val timestampEpochMs: Long = 0L,
+    val deliveryState: MessageDeliveryState = MessageDeliveryState.SENT,
+    val deliveryError: String? = null,
 )
 
 data class ChannelSessionUiState(
