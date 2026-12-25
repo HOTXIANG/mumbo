@@ -438,4 +438,6 @@ data class VoiceSessionSnapshot(
     val screenSharePreset: ScreenSharePreset = ScreenSharePreset.P1080_60,
     val participants: List<VoiceParticipant> = emptyList(),
     val switchStatus: ChannelSwitchStatus = ChannelSwitchStatus(),
+    val localInputMonitorLevel: Float = 0f,
+    val localInputMonitorDbfs: Float = -60f,
 )

@@ -56,6 +56,7 @@ interface MumboControlPlaneClient {
     suspend fun healthz(): HealthResponse
     suspend fun getServerInfo(): ServerInfo
     suspend fun listChannels(): List<Channel>
+    suspend fun listChannels(bearerToken: String?): List<Channel> = listChannels()
     suspend fun createChannel(request: CreateChannelRequest): Channel
     suspend fun deleteChannel(id: String)
     suspend fun createChannelToken(channelId: String, request: CreateTokenRequest): JoinTokenResponse
@@ -64,10 +65,13 @@ interface MumboControlPlaneClient {
     /**
      * Subscribes to the real-time Server-Sent Events stream at `GET /api/v1/events`.
      * Implementations should reconnect with exponential backoff and send `Last-Event-ID`.
+     * When [bearerToken] is provided, it must be sent strictly via `Authorization: Bearer` header
+     * (never as a URL query parameter).
      */
     fun streamEvents(
         lastEventId: String? = null,
         types: List<String> = emptyList(),
+        bearerToken: String? = null,
     ): Flow<PublicEvent> = emptyFlow()
 
     /**
@@ -118,6 +122,70 @@ interface MumboControlPlaneClient {
         joinToken: String? = null,
     ): MessageListResponse {
         throw UnsupportedOperationException("listChannelMessages is not implemented")
+    }
+
+    /**
+     * Gets the authenticated caller's read cursor via `GET /api/v1/channels/{id}/read-cursor`.
+     */
+    suspend fun getChannelReadCursor(
+        channelId: String,
+        bearerToken: String,
+    ): ReadCursorDto {
+        throw UnsupportedOperationException("getChannelReadCursor is not implemented")
+    }
+
+    /**
+     * Updates the authenticated caller's read cursor via `PUT /api/v1/channels/{id}/read-cursor`.
+     */
+    suspend fun putChannelReadCursor(
+        channelId: String,
+        request: SetReadCursorRequest,
+        bearerToken: String,
+    ): ReadCursorDto {
+        throw UnsupportedOperationException("putChannelReadCursor is not implemented")
+    }
+
+    /**
+     * Lists all reader cursors for a channel via `GET /api/v1/channels/{id}/read-cursors`.
+     */
+    suspend fun getChannelReadCursors(
+        channelId: String,
+        bearerToken: String,
+    ): ChannelReadCursorsResponse {
+        throw UnsupportedOperationException("getChannelReadCursors is not implemented")
+    }
+
+    /**
+     * Lists paginated direct messages via `GET /api/v1/direct-messages/{identity}`.
+     */
+    suspend fun listDirectMessages(
+        peerIdentity: String,
+        before: String? = null,
+        limit: Int = 50,
+        bearerToken: String,
+    ): DirectMessageListResponse {
+        throw UnsupportedOperationException("listDirectMessages is not implemented")
+    }
+
+    /**
+     * Gets direct-message read cursors via `GET /api/v1/direct-messages/{identity}/read-cursor`.
+     */
+    suspend fun getDirectReadCursor(
+        peerIdentity: String,
+        bearerToken: String,
+    ): DirectReadCursorResponse {
+        throw UnsupportedOperationException("getDirectReadCursor is not implemented")
+    }
+
+    /**
+     * Updates direct-message read cursor via `PUT /api/v1/direct-messages/{identity}/read-cursor`.
+     */
+    suspend fun putDirectReadCursor(
+        peerIdentity: String,
+        request: SetReadCursorRequest,
+        bearerToken: String,
+    ): DirectReadCursorResponse {
+        throw UnsupportedOperationException("putDirectReadCursor is not implemented")
     }
 
     /**
@@ -175,7 +243,19 @@ class MumboApiClient(
     }
 
     override suspend fun listChannels(): List<Channel> {
-        return get(ChannelListResponse.serializer(), "api", "v1", "channels").channels
+        return listChannels(bearerToken = null)
+    }
+
+    override suspend fun listChannels(bearerToken: String?): List<Channel> {
+        val cleanToken = bearerToken?.trim()?.takeIf { it.isNotEmpty() }
+        val reqBuilder = Request.Builder()
+            .url(buildUrl("api", "v1", "channels"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .get()
+        // Never send spoofable ?identity= or X-Mumbo-Identity; optional Bearer join JWT only.
+        cleanToken?.let { reqBuilder.header("Authorization", "Bearer $it") }
+        val body = execute(reqBuilder.build(), cleanToken)
+        return decode(ChannelListResponse.serializer(), body).channels
     }
 
     override suspend fun createChannel(request: CreateChannelRequest): Channel {
@@ -387,6 +467,129 @@ class MumboApiClient(
         return decode(MessageListResponse.serializer(), body)
     }
 
+    override suspend fun getChannelReadCursor(
+        channelId: String,
+        bearerToken: String,
+    ): ReadCursorDto {
+        require(channelId.isNotBlank()) { "Channel id must not be blank" }
+        val cleanToken = bearerToken.trim()
+        require(cleanToken.isNotEmpty()) { "Bearer token must not be blank" }
+        val request = Request.Builder()
+            .url(buildUrl("api", "v1", "channels", channelId, "read-cursor"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .get()
+            .build()
+        val body = execute(request, cleanToken)
+        return decode(ReadCursorDto.serializer(), body)
+    }
+
+    override suspend fun putChannelReadCursor(
+        channelId: String,
+        request: SetReadCursorRequest,
+        bearerToken: String,
+    ): ReadCursorDto {
+        require(channelId.isNotBlank()) { "Channel id must not be blank" }
+        require(request.lastReadMessageId.isNotBlank()) { "lastReadMessageId must not be blank" }
+        val cleanToken = bearerToken.trim()
+        require(cleanToken.isNotEmpty()) { "Bearer token must not be blank" }
+        val encoded = json.encodeToString(SetReadCursorRequest.serializer(), request)
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "channels", channelId, "read-cursor"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .put(encoded.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val body = execute(httpRequest, cleanToken)
+        return decode(ReadCursorDto.serializer(), body)
+    }
+
+    override suspend fun getChannelReadCursors(
+        channelId: String,
+        bearerToken: String,
+    ): ChannelReadCursorsResponse {
+        require(channelId.isNotBlank()) { "Channel id must not be blank" }
+        val cleanToken = bearerToken.trim()
+        require(cleanToken.isNotEmpty()) { "Bearer token must not be blank" }
+        val request = Request.Builder()
+            .url(buildUrl("api", "v1", "channels", channelId, "read-cursors"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .get()
+            .build()
+        val body = execute(request, cleanToken)
+        return decode(ChannelReadCursorsResponse.serializer(), body)
+    }
+
+    override suspend fun listDirectMessages(
+        peerIdentity: String,
+        before: String?,
+        limit: Int,
+        bearerToken: String,
+    ): DirectMessageListResponse {
+        require(peerIdentity.isNotBlank()) { "Peer identity must not be blank" }
+        val cleanToken = bearerToken.trim()
+        require(cleanToken.isNotEmpty()) { "Bearer token must not be blank" }
+        val boundedLimit = limit.coerceIn(1, 100)
+        val urlBuilder = buildUrl("api", "v1", "direct-messages", peerIdentity)
+            .newBuilder()
+            .addQueryParameter("limit", boundedLimit.toString())
+        before?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            urlBuilder.addQueryParameter("before", it)
+        }
+        val request = Request.Builder()
+            .url(urlBuilder.build())
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .get()
+            .build()
+        val body = execute(request, cleanToken)
+        return decode(DirectMessageListResponse.serializer(), body)
+    }
+
+    override suspend fun getDirectReadCursor(
+        peerIdentity: String,
+        bearerToken: String,
+    ): DirectReadCursorResponse {
+        require(peerIdentity.isNotBlank()) { "Peer identity must not be blank" }
+        val cleanToken = bearerToken.trim()
+        require(cleanToken.isNotEmpty()) { "Bearer token must not be blank" }
+        val request = Request.Builder()
+            .url(buildUrl("api", "v1", "direct-messages", peerIdentity, "read-cursor"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .get()
+            .build()
+        val body = execute(request, cleanToken)
+        return decode(DirectReadCursorResponse.serializer(), body)
+    }
+
+    override suspend fun putDirectReadCursor(
+        peerIdentity: String,
+        request: SetReadCursorRequest,
+        bearerToken: String,
+    ): DirectReadCursorResponse {
+        require(peerIdentity.isNotBlank()) { "Peer identity must not be blank" }
+        require(request.lastReadMessageId.isNotBlank()) { "lastReadMessageId must not be blank" }
+        val cleanToken = bearerToken.trim()
+        require(cleanToken.isNotEmpty()) { "Bearer token must not be blank" }
+        val encoded = json.encodeToString(SetReadCursorRequest.serializer(), request)
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "direct-messages", peerIdentity, "read-cursor"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .put(encoded.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val body = execute(httpRequest, cleanToken)
+        return decode(DirectReadCursorResponse.serializer(), body)
+    }
+
     override suspend fun listChannelLiveStreams(
         channelId: String,
         bearerToken: String?,
@@ -459,44 +662,67 @@ class MumboApiClient(
         return decode(DeleteWhipIngressResponse.serializer(), body)
     }
 
+    internal fun buildEventStreamRequest(
+        lastEventId: String?,
+        types: List<String>,
+        bearerToken: String?,
+    ): Request {
+        val urlBuilder = parsedBaseUrl.newBuilder()
+            .addPathSegment("api")
+            .addPathSegment("v1")
+            .addPathSegment("events")
+        val cleanTypes = types.map { it.trim() }.filter { it.isNotEmpty() }
+        if (cleanTypes.isNotEmpty()) {
+            urlBuilder.addQueryParameter("types", cleanTypes.joinToString(","))
+        }
+        val reqBuilder = Request.Builder()
+            .url(urlBuilder.build())
+            .header("Accept", SSE_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-cache")
+            .get()
+        lastEventId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            reqBuilder.header("Last-Event-ID", it)
+        }
+        // Strictly send Bearer join JWT in Authorization header only (never URL query parameter).
+        bearerToken?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            reqBuilder.header("Authorization", "Bearer $it")
+        }
+        return reqBuilder.build()
+    }
+
     override fun streamEvents(
         lastEventId: String?,
         types: List<String>,
+        bearerToken: String?,
     ): Flow<PublicEvent> = flow {
         val sseClient = client.newBuilder()
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .build()
 
+        val cleanToken = bearerToken?.trim()?.takeIf { it.isNotEmpty() }
         var cursor: String? = lastEventId?.takeIf { it.isNotBlank() }
         var attempt = 0
 
         while (currentCoroutineContext().isActive) {
-            val urlBuilder = parsedBaseUrl.newBuilder()
-                .addPathSegment("api")
-                .addPathSegment("v1")
-                .addPathSegment("events")
-            val cleanTypes = types.map { it.trim() }.filter { it.isNotEmpty() }
-            if (cleanTypes.isNotEmpty()) {
-                urlBuilder.addQueryParameter("types", cleanTypes.joinToString(","))
-            }
-
-            val reqBuilder = Request.Builder()
-                .url(urlBuilder.build())
-                .header("Accept", SSE_MEDIA_TYPE_VALUE)
-                .header("Cache-Control", "no-cache")
-                .get()
-            cursor?.let { reqBuilder.header("Last-Event-ID", it) }
+            val request = buildEventStreamRequest(
+                lastEventId = cursor,
+                types = types,
+                bearerToken = cleanToken,
+            )
 
             var retryDelayMs = computeBackoffMs(attempt)
             try {
-                val response = sseClient.newCall(reqBuilder.build()).await()
+                val response = sseClient.newCall(request).await()
                 response.use { res ->
                     if (!res.isSuccessful) {
                         val rawBody = res.body?.string().orEmpty()
                         throw MumboApiException.HttpError(
                             statusCode = res.code,
                             code = if (res.code == 404 || res.code == 405) "sse_unsupported" else "http_error",
-                            detailMessage = rawBody.ifBlank { res.message.ifBlank { "SSE request failed" } },
+                            detailMessage = scrubSecrets(
+                                rawBody.ifBlank { res.message.ifBlank { "SSE request failed" } },
+                                cleanToken,
+                            ),
                         )
                     }
                     attempt = 0
@@ -510,10 +736,13 @@ class MumboApiClient(
                             frameLines.clear()
                             if (frame != null) {
                                 frame.retryMillis?.let { retryDelayMs = it.coerceIn(250L, MAX_SSE_BACKOFF_MS) }
+                                // Preserve existing cursor when an SSE frame omits `id:` (e.g. DM read_cursor_updated).
                                 frame.id?.takeIf { it.isNotBlank() }?.let { cursor = it }
                                 if (frame.data.isNotBlank()) {
                                     val event = decode(PublicEvent.serializer(), frame.data)
-                                    if (cursor == null) {
+                                    val isDirectReceipt = event.type == PublicEvent.TYPE_READ_CURSOR_UPDATED &&
+                                        event.readCursor?.scope == "direct"
+                                    if (!isDirectReceipt && frame.id.isNullOrBlank() && cursor == null && event.id > 0L) {
                                         cursor = event.id.toString()
                                     }
                                     emit(event)

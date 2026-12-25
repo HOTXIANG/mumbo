@@ -1,10 +1,16 @@
 package com.mumbo.core.network
 
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermission
+import java.util.EnumSet
+
 /**
- * Thread-safe bounded in-memory LRU cache for authenticated image attachments.
+ * Thread-safe bounded in-memory LRU cache (with optional `0600` private-file cleanup tracking)
+ * for authenticated image attachments.
  *
  * Entries are scoped by `(serverUrl, identity, attachmentId, variant)` — never by bearer tokens.
- * Call [clear] on disconnect or channel switch so prior-room imagery is not retained.
+ * Call [clear] on disconnect, server switch, or identity switch so prior-room imagery is not retained.
  */
 class AttachmentCache(
     private val maxBytes: Long = DEFAULT_MAX_BYTES,
@@ -46,6 +52,8 @@ class AttachmentCache(
 
     private val lock = Any()
     private val entries = LinkedHashMap<CacheKey, CacheEntry>(16, 0.75f, true)
+    private val dimensionsByKey = LinkedHashMap<CacheKey, Pair<Int, Int>>(16, 0.75f, true)
+    private val privateFiles = LinkedHashMap<CacheKey, File>()
     private var currentBytes: Long = 0L
 
     val entryCount: Int
@@ -92,6 +100,8 @@ class AttachmentCache(
             ) {
                 val eldest = iterator.next()
                 currentBytes -= eldest.value.sizeBytes
+                dimensionsByKey.remove(eldest.key)
+                privateFiles.remove(eldest.key)?.let { runCatching { it.delete() } }
                 iterator.remove()
             }
             entries[key] = CacheEntry(
@@ -101,6 +111,91 @@ class AttachmentCache(
             )
             currentBytes += incomingBytes
         }
+    }
+
+    /**
+     * Caches decoded pixel dimensions alongside an attachment entry so gallery launch can
+     * resolve real dimensions without size/aspect-ratio jumps.
+     */
+    fun putDimensions(
+        attachmentId: String,
+        variant: AttachmentVariant,
+        width: Int,
+        height: Int,
+        serverUrl: String = "",
+        identity: String = "",
+    ) {
+        if (width <= 0 || height <= 0) return
+        val key = buildKey(serverUrl, identity, attachmentId, variant)
+        synchronized(lock) {
+            dimensionsByKey[key] = width to height
+            while (dimensionsByKey.size > maxEntries.coerceAtLeast(1)) {
+                val eldest = dimensionsByKey.entries.iterator().next()
+                dimensionsByKey.remove(eldest.key)
+            }
+        }
+    }
+
+    fun getDimensions(
+        attachmentId: String,
+        variant: AttachmentVariant,
+        serverUrl: String = "",
+        identity: String = "",
+    ): Pair<Int, Int>? {
+        val key = buildKey(serverUrl, identity, attachmentId, variant)
+        return synchronized(lock) { dimensionsByKey[key] }
+    }
+
+    /**
+     * Writes an attachment payload to a `0600`-mode app-private file tracked for deterministic
+     * deletion on [remove] or [clear].
+     */
+    fun putPrivateFile(
+        dir: File,
+        attachmentId: String,
+        variant: AttachmentVariant,
+        bytes: ByteArray,
+        serverUrl: String = "",
+        identity: String = "",
+    ): File? {
+        if (bytes.isEmpty() || maxBytes <= 0L || bytes.size.toLong() > maxBytes) return null
+        val key = buildKey(serverUrl, identity, attachmentId, variant)
+        if (!dir.exists() && !dir.mkdirs()) return null
+        val safeId = attachmentId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        val file = File(dir, "mumbo_${safeId}_${variant.wireValue}.bin")
+        return runCatching {
+            file.writeBytes(bytes)
+            restrictOwnerOnlyPermissions(file)
+            synchronized(lock) {
+                privateFiles.put(key, file)?.takeIf { it != file }?.let { runCatching { it.delete() } }
+            }
+            file
+        }.getOrNull()
+    }
+
+    /**
+     * Bounded LRU prefetch helper for [AttachmentVariant.ORIGINAL] (or any variant): skips the
+     * network call when a fresh entry already exists in memory.
+     */
+    suspend fun prefetch(
+        attachmentId: String,
+        variant: AttachmentVariant = AttachmentVariant.ORIGINAL,
+        serverUrl: String = "",
+        identity: String = "",
+        loader: suspend () -> CacheEntry?,
+    ): CacheEntry? {
+        get(attachmentId, variant, serverUrl, identity)?.let { return it }
+        val loaded = loader() ?: return null
+        put(
+            attachmentId = attachmentId,
+            variant = variant,
+            bytes = loaded.bytes,
+            mimeType = loaded.mimeType,
+            eTag = loaded.eTag,
+            serverUrl = serverUrl,
+            identity = identity,
+        )
+        return loaded
     }
 
     fun remove(
@@ -114,13 +209,37 @@ class AttachmentCache(
             entries.remove(key)?.let { removed ->
                 currentBytes -= removed.sizeBytes
             }
+            dimensionsByKey.remove(key)
+            privateFiles.remove(key)?.let { runCatching { it.delete() } }
         }
     }
 
     fun clear() {
+        val toDelete: List<File>
         synchronized(lock) {
             entries.clear()
+            dimensionsByKey.clear()
+            toDelete = privateFiles.values.toList()
+            privateFiles.clear()
             currentBytes = 0L
+        }
+        toDelete.forEach { file ->
+            runCatching { file.delete() }
+        }
+    }
+
+    private fun restrictOwnerOnlyPermissions(file: File) {
+        runCatching {
+            val perms = EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)
+            Files.setPosixFilePermissions(file.toPath(), perms)
+        }.onFailure {
+            runCatching {
+                file.setReadable(false, false)
+                file.setWritable(false, false)
+                file.setExecutable(false, false)
+                file.setReadable(true, true)
+                file.setWritable(true, true)
+            }
         }
     }
 

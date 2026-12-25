@@ -13,13 +13,19 @@ import com.mumbo.core.network.CreateChannelRequest
 import com.mumbo.core.network.CreateMessageRequest
 import com.mumbo.core.network.CreateTokenRequest
 import com.mumbo.core.network.CreateWhipIngressRequest
+import com.mumbo.core.network.DirectReadCursor
 import com.mumbo.core.network.LiveStream
 import com.mumbo.core.network.LiveStreamPreset
+import com.mumbo.core.network.MessageDto
 import com.mumbo.core.network.MumboApiClient
 import com.mumbo.core.network.MumboApiException
 import com.mumbo.core.network.MumboControlPlaneClient
+import com.mumbo.core.network.PeerReadReceipt
 import com.mumbo.core.network.PublicEvent
+import com.mumbo.core.network.ReadCursorDto
+import com.mumbo.core.network.ReadCursorUpdatedPayload
 import com.mumbo.core.network.ServerBookmark
+import com.mumbo.core.network.SetReadCursorRequest
 import com.mumbo.core.network.isValidAttachmentId
 import com.mumbo.core.voice.ChannelSwitchPhase
 import com.mumbo.core.voice.ChannelSwitchStatus
@@ -69,12 +75,25 @@ class ChannelSessionViewModel(
         val mimeType: String?,
     )
 
+    private data class SessionScope(
+        val generation: Long,
+        val serverKey: String,
+        val identity: String,
+        val joinToken: String?,
+    )
+
     private val _uiState = MutableStateFlow(ChannelSessionUiState(bookmarks = initialBookmarks))
     val uiState: StateFlow<ChannelSessionUiState> = _uiState.asStateFlow()
 
     private var apiClient: MumboControlPlaneClient? = null
     // Strictly private in-memory bearer token; never expose in UI state, logs, or cache keys.
     private var activeJoinToken: String? = null
+    private var sessionScopeGeneration: Long = 0L
+    private var eventSequenceApplied: Long = 0L
+    private val channelReadCursorJobs = mutableMapOf<String, Job>()
+    private val directReadCursorJobs = mutableMapOf<String, Job>()
+    private val lastReportedChannelCursorByChannel = mutableMapOf<String, Pair<String, Long?>>()
+    private val lastReportedDirectCursorByPeer = mutableMapOf<String, Pair<String, Long?>>()
     private val pendingUploadSources = mutableMapOf<String, PendingUploadSource>()
     private val attachmentUploadJobs = mutableMapOf<String, Job>()
     private var sseJob: Job? = null
@@ -136,13 +155,21 @@ class ChannelSessionViewModel(
                         isStoppingWhip = if (disconnectedFromActive) false else current.isStoppingWhip,
                         goLiveError = if (disconnectedFromActive) null else current.goLiveError,
                         ephemeralWhipSession = if (disconnectedFromActive) null else current.ephemeralWhipSession,
+                        localInputMonitorLevel = if (disconnectedFromActive) 0f else snapshot.localInputMonitorLevel,
+                        localInputMonitorDbfs = if (disconnectedFromActive) -60f else snapshot.localInputMonitorDbfs,
+                        directUnreadCountsByPeer = if (disconnectedFromActive) emptyMap() else current.directUnreadCountsByPeer,
+                        directSelfCursorsByPeer = if (disconnectedFromActive) emptyMap() else current.directSelfCursorsByPeer,
+                        directPeerReceiptsByPeer = if (disconnectedFromActive) emptyMap() else current.directPeerReceiptsByPeer,
                     )
                 }
                 if (disconnectedFromActive) {
                     whipRequestGen += 1L
                     unsubscribeStreams(previousSubscribed)
                     cancelAllAttachmentUploads()
+                    clearDirectReadState()
                     clearSensitiveAttachmentState()
+                    // Restart SSE without stale Bearer join token so DM receipts stop immediately.
+                    apiClient?.let { startEventSync(it) }
                 }
             }
         }
@@ -182,14 +209,19 @@ class ChannelSessionViewModel(
         val hadActiveVoice = _uiState.value.activeChannelId != null ||
             _uiState.value.connectionState is VoiceConnectionState.Connected ||
             _uiState.value.switchStatus.isActive
+        advanceSessionScope()
+        stopEventSync()
         cancelActiveSwitch(resetStatus = true)
         clearLiveStageState(clearCatalog = true)
+        clearAllReadReceiptState()
         cancelAllAttachmentUploads()
         clearSensitiveAttachmentState()
+        val connectGen = sessionScopeGeneration
         viewModelScope.launch {
             if (hadActiveVoice) {
                 voiceTransport.disconnect()
             }
+            if (sessionScopeGeneration != connectGen) return@launch
             _uiState.update {
                 it.copy(
                     isLoading = true,
@@ -197,6 +229,11 @@ class ChannelSessionViewModel(
                     activeChannelId = null,
                     pendingAttachments = emptyList(),
                     attachmentMetadataById = emptyMap(),
+                    unreadCountsByChannel = emptyMap(),
+                    channelReadCursorsByChannel = emptyMap(),
+                    directUnreadCountsByPeer = emptyMap(),
+                    directSelfCursorsByPeer = emptyMap(),
+                    directPeerReceiptsByPeer = emptyMap(),
                     switchStatus = ChannelSwitchStatus(generation = channelSwitchGen),
                     feedback = null,
                 )
@@ -206,17 +243,20 @@ class ChannelSessionViewModel(
                 apiClient = client
                 client.healthz()
                 val serverInfo = client.getServerInfo()
-                val channels = client.listChannels()
+                val channels = client.listChannels(bearerToken = null)
                 val presence = runCatching { client.listPresence() }.getOrDefault(emptyList())
                 Triple(serverInfo, channels, presence)
             }
+            if (sessionScopeGeneration != connectGen) return@launch
             result.onSuccess { (serverInfo, channels, presence) ->
+                var initialChannelId: String? = null
                 _uiState.update { current ->
                     val selected = current.selectedChannelId?.takeIf { id ->
                         channels.any { it.id == id }
                     } ?: serverInfo.rootChannelId.takeIf { id ->
                         channels.any { it.id == id }
                     } ?: channels.firstOrNull()?.id
+                    initialChannelId = selected
                     val welcomeChannelId = selected ?: serverInfo.rootChannelId
                     val existingMessages = current.chatMessagesByChannel[welcomeChannelId].orEmpty()
                     val nextMessages = if (existingMessages.isEmpty()) {
@@ -237,16 +277,20 @@ class ChannelSessionViewModel(
                     } else {
                         current.chatMessagesByChannel
                     }
+                    val nextUnread = mergeAuthoritativeChannelUnread(current.unreadCountsByChannel, channels)
                     current.copy(
                         serverInfo = serverInfo,
                         channels = channels,
                         presenceParticipants = presence,
                         selectedChannelId = selected,
                         chatMessagesByChannel = nextMessages,
+                        unreadCountsByChannel = nextUnread,
                         isLoading = false,
                     )
                 }
-                startEventSync(apiClient ?: return@onSuccess)
+                val client = apiClient ?: return@onSuccess
+                startEventSync(client)
+                initialChannelId?.let { loadChannelHistory(it) }
             }.onFailure { err ->
                 apiClient = null
                 _uiState.update {
@@ -267,10 +311,13 @@ class ChannelSessionViewModel(
     }
 
     fun disconnectFromServer() {
+        advanceSessionScope()
         cancelActiveSwitch(resetStatus = true)
         stopEventSync()
         releasePtt()
+        voiceTransport.setLocalInputMonitorEnabled(false)
         clearLiveStageState(clearCatalog = true)
+        clearAllReadReceiptState()
         cancelAllAttachmentUploads()
         clearSensitiveAttachmentState()
         viewModelScope.launch {
@@ -289,6 +336,13 @@ class ChannelSessionViewModel(
                     chatMessagesByChannel = emptyMap(),
                     pendingAttachments = emptyList(),
                     attachmentMetadataById = emptyMap(),
+                    unreadCountsByChannel = emptyMap(),
+                    channelReadCursorsByChannel = emptyMap(),
+                    directUnreadCountsByPeer = emptyMap(),
+                    directSelfCursorsByPeer = emptyMap(),
+                    directPeerReceiptsByPeer = emptyMap(),
+                    localInputMonitorLevel = 0f,
+                    localInputMonitorDbfs = -60f,
                     activeTab = ChannelTab.CHANNELS,
                     isPttPressed = false,
                     isScreenSharing = false,
@@ -309,29 +363,46 @@ class ChannelSessionViewModel(
 
     fun refreshChannels() {
         val client = apiClient ?: return
+        val scope = captureScope() ?: return
+        val eventSeqAtStart = eventSequenceApplied
         viewModelScope.launch {
             _uiState.update { it.copy(isRefreshingChannels = true) }
             runCatching {
-                val channels = client.listChannels()
+                val channels = client.listChannels(bearerToken = scope.joinToken)
                 val presence = runCatching { client.listPresence() }.getOrDefault(emptyList())
                 channels to presence
             }.onSuccess { (channels, presence) ->
-                _uiState.update {
-                    it.copy(
+                if (!isScopeValid(scope)) return@onSuccess
+                val canOverwriteUnread = eventSequenceApplied == eventSeqAtStart
+                _uiState.update { current ->
+                    current.copy(
                         channels = channels,
                         presenceParticipants = presence,
+                        unreadCountsByChannel = if (canOverwriteUnread) {
+                            mergeAuthoritativeChannelUnread(current.unreadCountsByChannel, channels)
+                        } else {
+                            current.unreadCountsByChannel
+                        },
                         isRefreshingChannels = false,
                     )
                 }
             }.onFailure { err ->
+                if (!isScopeValid(scope)) return@onFailure
                 _uiState.update { it.copy(isRefreshingChannels = false) }
-                showFeedback(FeedbackType.Error, err.message ?: "Failed to refresh channels")
+                showFeedback(
+                    FeedbackType.Error,
+                    redactToken(err.message ?: "Failed to refresh channels", scope.joinToken),
+                )
             }
         }
     }
 
     fun selectChannel(channelId: String) {
+        val previous = _uiState.value.selectedChannelId
         _uiState.update { it.copy(selectedChannelId = channelId) }
+        if (channelId != previous || _uiState.value.chatMessagesByChannel[channelId].orEmpty().none { !it.isSystem }) {
+            loadChannelHistory(channelId)
+        }
     }
 
     fun updateSearchQuery(query: String) {
@@ -427,6 +498,7 @@ class ChannelSessionViewModel(
 
                 // Clear prior room's uploads, attachment cache, watched video, and any ephemeral WHIP secret as the new room commits.
                 clearLiveStageState(clearCatalog = false)
+                clearDirectReadState()
                 cancelAllAttachmentUploads()
                 clearSensitiveAttachmentState()
                 activeJoinToken = joinToken.token
@@ -460,6 +532,10 @@ class ChannelSessionViewModel(
                     if (gen != channelSwitchGen) return@update current
                     current.copy(switchStatus = ChannelSwitchStatus(generation = gen))
                 }
+                // Restart SSE with rotated join token via Authorization: Bearer header only.
+                startEventSync(client)
+                loadChannelHistory(channel.id)
+                refreshChannels()
                 refreshChannelLive(channel.id)
                 showFeedback(FeedbackType.Success, "Joined ${channel.name}.")
             } catch (cancel: CancellationException) {
@@ -502,8 +578,11 @@ class ChannelSessionViewModel(
         cancelActiveSwitch(resetStatus = true)
         releasePtt()
         clearLiveStageState(clearCatalog = false)
+        clearDirectReadState()
         cancelAllAttachmentUploads()
         clearSensitiveAttachmentState()
+        // Restart SSE immediately without stale Bearer token so DM receipts cease.
+        apiClient?.let { startEventSync(it) }
         viewModelScope.launch {
             if (_uiState.value.isScreenSharing) {
                 runCatching { voiceTransport.stopScreenShare() }
@@ -524,6 +603,9 @@ class ChannelSessionViewModel(
                     isPttPressed = false,
                     mediaQoS = null,
                     pendingAttachments = emptyList(),
+                    directUnreadCountsByPeer = emptyMap(),
+                    directSelfCursorsByPeer = emptyMap(),
+                    directPeerReceiptsByPeer = emptyMap(),
                     switchStatus = ChannelSwitchStatus(generation = channelSwitchGen),
                     chatMessagesByChannel = nextMsgs,
                 )
@@ -790,6 +872,279 @@ class ChannelSessionViewModel(
         }
     }
 
+    fun setLocalInputMonitorEnabled(enabled: Boolean) {
+        voiceTransport.setLocalInputMonitorEnabled(enabled)
+        if (!enabled) {
+            _uiState.update { it.copy(localInputMonitorLevel = 0f, localInputMonitorDbfs = -60f) }
+        }
+    }
+
+    /**
+     * Prefetches `AttachmentVariant.ORIGINAL` into the scoped [attachmentCache] before launching
+     * the fullscreen gallery so opening avoids two-stage flicker and aspect-ratio jumps.
+     */
+    suspend fun prefetchAttachmentOriginal(attachmentId: String): ByteArray? {
+        if (!isValidAttachmentId(attachmentId)) return null
+        val scope = captureScope() ?: return null
+        val token = scope.joinToken?.takeIf { it.isNotBlank() } ?: return null
+        val client = apiClient ?: return null
+        return try {
+            val entry = attachmentCache.prefetch(
+                attachmentId = attachmentId,
+                variant = AttachmentVariant.ORIGINAL,
+                serverUrl = scope.serverKey,
+                identity = scope.identity,
+            ) {
+                if (!isScopeValid(scope, requireJoinToken = true)) return@prefetch null
+                when (
+                    val result = client.downloadAttachment(
+                        joinToken = token,
+                        attachmentId = attachmentId,
+                        variant = AttachmentVariant.ORIGINAL,
+                        ifNoneMatch = null,
+                    )
+                ) {
+                    is AttachmentDownloadResult.Data -> {
+                        if (!isScopeValid(scope, requireJoinToken = true)) null
+                        else AttachmentCache.CacheEntry(result.bytes, result.mimeType, result.eTag)
+                    }
+                    is AttachmentDownloadResult.NotModified -> null
+                }
+            }
+            if (!isScopeValid(scope, requireJoinToken = true)) null else entry?.bytes
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun loadChannelHistory(
+        channelId: String,
+        before: String? = null,
+        limit: Int = 50,
+    ) {
+        if (channelId.isBlank()) return
+        val client = apiClient ?: return
+        val scope = captureScope() ?: return
+        val eventSeqAtStart = eventSequenceApplied
+        viewModelScope.launch {
+            runCatching {
+                client.listChannelMessages(
+                    channelId = channelId,
+                    before = before,
+                    limit = limit,
+                    joinToken = scope.joinToken,
+                )
+            }.onSuccess { response ->
+                if (!isScopeValid(scope)) return@onSuccess
+                val converted = response.messages.map { dto ->
+                    messageDtoToUi(dto, defaultChannelId = channelId, localIdentity = scope.identity)
+                }
+                val canOverwriteUnread = eventSequenceApplied == eventSeqAtStart
+                _uiState.update { current ->
+                    val existing = current.chatMessagesByChannel[channelId].orEmpty()
+                    val merged = ReadReceiptPolicy.mergeChannelMessages(existing, converted)
+                    val nextCursors = mergeChannelReadCursorsMap(
+                        existing = current.channelReadCursorsByChannel,
+                        channelId = channelId,
+                        incoming = buildList {
+                            response.readCursor?.let { add(it) }
+                            response.readCursors?.let { addAll(it) }
+                        },
+                    )
+                    val nextUnread = if (canOverwriteUnread && response.readCursor != null) {
+                        current.unreadCountsByChannel + (channelId to response.readCursor.unreadCount.coerceAtLeast(0))
+                    } else {
+                        current.unreadCountsByChannel
+                    }
+                    current.copy(
+                        chatMessagesByChannel = current.chatMessagesByChannel + (channelId to merged),
+                        channelReadCursorsByChannel = nextCursors,
+                        unreadCountsByChannel = nextUnread,
+                    )
+                }
+                if (canOverwriteUnread && !scope.joinToken.isNullOrBlank()) {
+                    val latestServerMsg = response.messages.maxByOrNull { it.seq }
+                    if (latestServerMsg != null && _uiState.value.currentChatChannelId == channelId) {
+                        scheduleChannelReadCursor(channelId, latestServerMsg.id, latestServerMsg.seq)
+                    }
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                if (err is UnsupportedOperationException) return@onFailure
+                if (err is MumboApiException.HttpError && (err.statusCode == 404 || err.statusCode == 405)) {
+                    return@onFailure
+                }
+            }
+        }
+    }
+
+    fun refreshChannelReadCursors(channelId: String) {
+        if (channelId.isBlank()) return
+        val client = apiClient ?: return
+        val scope = captureScope() ?: return
+        val token = scope.joinToken?.takeIf { it.isNotBlank() } ?: return
+        viewModelScope.launch {
+            runCatching {
+                client.getChannelReadCursors(channelId = channelId, bearerToken = token)
+            }.onSuccess { response ->
+                if (!isScopeValid(scope, requireJoinToken = true)) return@onSuccess
+                _uiState.update { current ->
+                    current.copy(
+                        channelReadCursorsByChannel = mergeChannelReadCursorsMap(
+                            existing = current.channelReadCursorsByChannel,
+                            channelId = channelId,
+                            incoming = response.readCursors,
+                        ),
+                    )
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+            }
+        }
+    }
+
+    fun scheduleChannelReadCursor(channelId: String, messageId: String, messageSeq: Long? = null) {
+        if (channelId.isBlank() || messageId.isBlank()) return
+        val scope = captureScope() ?: return
+        val token = scope.joinToken?.takeIf { it.isNotBlank() } ?: return
+        val client = apiClient ?: return
+        val currentReported = lastReportedChannelCursorByChannel[channelId]
+        if (!ReadReceiptPolicy.shouldAdvance(currentReported?.first, currentReported?.second, messageId, messageSeq)) {
+            return
+        }
+        channelReadCursorJobs.remove(channelId)?.cancel()
+        channelReadCursorJobs[channelId] = viewModelScope.launch {
+            delay(ReadReceiptPolicy.READ_CURSOR_DEBOUNCE_MS)
+            if (!isScopeValid(scope, requireJoinToken = true)) return@launch
+            val latestReported = lastReportedChannelCursorByChannel[channelId]
+            if (!ReadReceiptPolicy.shouldAdvance(latestReported?.first, latestReported?.second, messageId, messageSeq)) {
+                return@launch
+            }
+            val eventSeqAtStart = eventSequenceApplied
+            runCatching {
+                client.putChannelReadCursor(
+                    channelId = channelId,
+                    request = SetReadCursorRequest(lastReadMessageId = messageId),
+                    bearerToken = token,
+                )
+            }.onSuccess { cursor ->
+                if (!isScopeValid(scope, requireJoinToken = true)) return@onSuccess
+                lastReportedChannelCursorByChannel[channelId] = cursor.lastReadMessageId to cursor.lastReadSeq
+                val canOverwriteUnread = eventSequenceApplied == eventSeqAtStart
+                _uiState.update { current ->
+                    current.copy(
+                        channelReadCursorsByChannel = mergeChannelReadCursorsMap(
+                            existing = current.channelReadCursorsByChannel,
+                            channelId = channelId,
+                            incoming = listOf(cursor),
+                        ),
+                        unreadCountsByChannel = if (canOverwriteUnread) {
+                            current.unreadCountsByChannel + (channelId to cursor.unreadCount.coerceAtLeast(0))
+                        } else {
+                            current.unreadCountsByChannel
+                        },
+                    )
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+            }
+        }
+    }
+
+    fun loadDirectMessages(peerIdentity: String, before: String? = null, limit: Int = 50) {
+        val cleanPeer = peerIdentity.trim()
+        if (cleanPeer.isEmpty()) return
+        val client = apiClient ?: return
+        val scope = captureScope() ?: return
+        val token = scope.joinToken?.takeIf { it.isNotBlank() } ?: return
+        val eventSeqAtStart = eventSequenceApplied
+        viewModelScope.launch {
+            runCatching {
+                client.listDirectMessages(
+                    peerIdentity = cleanPeer,
+                    before = before,
+                    limit = limit,
+                    bearerToken = token,
+                )
+            }.onSuccess { response ->
+                if (!isScopeValid(scope, requireJoinToken = true)) return@onSuccess
+                applyDirectCursorState(
+                    peerIdentity = cleanPeer,
+                    selfCursor = response.selfCursor,
+                    peerCursor = response.peerCursor,
+                    canOverwriteUnread = eventSequenceApplied == eventSeqAtStart,
+                )
+            }.onFailure {
+                // Silent fail-safe; never log DM cursors or receipts.
+            }
+        }
+    }
+
+    fun refreshDirectReadCursor(peerIdentity: String) {
+        val cleanPeer = peerIdentity.trim()
+        if (cleanPeer.isEmpty()) return
+        val client = apiClient ?: return
+        val scope = captureScope() ?: return
+        val token = scope.joinToken?.takeIf { it.isNotBlank() } ?: return
+        val eventSeqAtStart = eventSequenceApplied
+        viewModelScope.launch {
+            runCatching {
+                client.getDirectReadCursor(peerIdentity = cleanPeer, bearerToken = token)
+            }.onSuccess { response ->
+                if (!isScopeValid(scope, requireJoinToken = true)) return@onSuccess
+                applyDirectCursorState(
+                    peerIdentity = cleanPeer,
+                    selfCursor = response.selfCursor,
+                    peerCursor = response.peerCursor,
+                    canOverwriteUnread = eventSequenceApplied == eventSeqAtStart,
+                )
+            }.onFailure {
+                // Silent fail-safe; never log DM cursors or receipts.
+            }
+        }
+    }
+
+    fun scheduleDirectReadCursor(peerIdentity: String, messageId: String, messageSeq: Long? = null) {
+        val cleanPeer = peerIdentity.trim()
+        if (cleanPeer.isEmpty() || messageId.isBlank()) return
+        val client = apiClient ?: return
+        val scope = captureScope() ?: return
+        val token = scope.joinToken?.takeIf { it.isNotBlank() } ?: return
+        val currentReported = lastReportedDirectCursorByPeer[cleanPeer]
+        if (!ReadReceiptPolicy.shouldAdvance(currentReported?.first, currentReported?.second, messageId, messageSeq)) {
+            return
+        }
+        directReadCursorJobs.remove(cleanPeer)?.cancel()
+        directReadCursorJobs[cleanPeer] = viewModelScope.launch {
+            delay(ReadReceiptPolicy.READ_CURSOR_DEBOUNCE_MS)
+            if (!isScopeValid(scope, requireJoinToken = true)) return@launch
+            val latestReported = lastReportedDirectCursorByPeer[cleanPeer]
+            if (!ReadReceiptPolicy.shouldAdvance(latestReported?.first, latestReported?.second, messageId, messageSeq)) {
+                return@launch
+            }
+            val eventSeqAtStart = eventSequenceApplied
+            runCatching {
+                client.putDirectReadCursor(
+                    peerIdentity = cleanPeer,
+                    request = SetReadCursorRequest(lastReadMessageId = messageId),
+                    bearerToken = token,
+                )
+            }.onSuccess { response ->
+                if (!isScopeValid(scope, requireJoinToken = true)) return@onSuccess
+                applyDirectCursorState(
+                    peerIdentity = cleanPeer,
+                    selfCursor = response.selfCursor,
+                    peerCursor = response.peerCursor,
+                    canOverwriteUnread = eventSequenceApplied == eventSeqAtStart,
+                )
+            }.onFailure {
+                // Silent fail-safe; never log DM cursors or receipts.
+            }
+        }
+    }
+
     fun sendChatMessage(rawBody: String) {
         val body = rawBody.trim()
         val state = _uiState.value
@@ -813,6 +1168,9 @@ class ChannelSessionViewModel(
         val senderId = state.activeBookmark?.identity ?: "local"
         val senderName = state.activeBookmark?.displayName ?: "You"
         val clientMsgId = UUID.randomUUID().toString()
+        val client = apiClient
+        val token = activeJoinToken
+        val hasServerSync = client != null && !token.isNullOrBlank()
         val message = ChannelChatMessage(
             id = clientMsgId,
             channelId = channelId,
@@ -824,6 +1182,8 @@ class ChannelSessionViewModel(
             isSystem = false,
             attachmentIds = attachmentIds,
             timestampEpochMs = System.currentTimeMillis(),
+            deliveryState = if (hasServerSync) MessageDeliveryState.SENDING else MessageDeliveryState.SENT,
+            clientMsgId = clientMsgId,
         )
         val sentLocalIds = readyAttachments.map { it.localId }.toSet()
         sentLocalIds.forEach { pendingUploadSources.remove(it) }
@@ -835,9 +1195,8 @@ class ChannelSessionViewModel(
             )
         }
 
-        val client = apiClient
-        val token = activeJoinToken
-        if (client != null && !token.isNullOrBlank()) {
+        val scope = captureScope()
+        if (hasServerSync && client != null && token != null && scope != null) {
             viewModelScope.launch {
                 runCatching {
                     client.sendChannelMessage(
@@ -852,18 +1211,40 @@ class ChannelSessionViewModel(
                             attachmentIds = attachmentIds,
                         ),
                     )
+                }.onSuccess { response ->
+                    if (!isScopeValid(scope)) return@onSuccess
+                    val confirmed = messageDtoToUi(
+                        response.message,
+                        defaultChannelId = channelId,
+                        localIdentity = scope.identity,
+                    ).copy(
+                        isLocal = true,
+                        deliveryState = MessageDeliveryState.SENT,
+                    )
+                    _uiState.update { current ->
+                        val merged = ReadReceiptPolicy.mergeChannelMessages(
+                            existing = current.chatMessagesByChannel[channelId].orEmpty(),
+                            incoming = listOf(confirmed),
+                        )
+                        current.copy(
+                            chatMessagesByChannel = current.chatMessagesByChannel + (channelId to merged),
+                        )
+                    }
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
-                    if (err is UnsupportedOperationException) return@onFailure
+                    if (err is UnsupportedOperationException) {
+                        markLocalMessageState(channelId, clientMsgId, MessageDeliveryState.SENT, null)
+                        return@onFailure
+                    }
                     if (err is MumboApiException.HttpError &&
                         (err.statusCode == 404 || err.statusCode == 405)
                     ) {
+                        markLocalMessageState(channelId, clientMsgId, MessageDeliveryState.SENT, null)
                         return@onFailure
                     }
-                    showFeedback(
-                        FeedbackType.Error,
-                        redactToken(err.message ?: "Failed to sync message to server.", token),
-                    )
+                    val safeErr = redactToken(err.message ?: "Failed to sync message to server.", token)
+                    markLocalMessageState(channelId, clientMsgId, MessageDeliveryState.FAILED, safeErr)
+                    showFeedback(FeedbackType.Error, safeErr)
                 }
             }
         }
@@ -1336,9 +1717,12 @@ class ChannelSessionViewModel(
     fun rotateE2EEKey(): Int? = voiceTransport.rotateE2EEKey()
 
     override fun onCleared() {
+        advanceSessionScope()
         cancelActiveSwitch(resetStatus = false)
         stopEventSync()
+        voiceTransport.setLocalInputMonitorEnabled(false)
         clearLiveStageState(clearCatalog = true)
+        clearAllReadReceiptState()
         cancelAllAttachmentUploads()
         clearSensitiveAttachmentState()
         super.onCleared()
@@ -1554,15 +1938,26 @@ class ChannelSessionViewModel(
 
     private fun startEventSync(client: MumboControlPlaneClient) {
         stopEventSync()
+        val scope = captureScope() ?: return
         sseJob = viewModelScope.launch {
             try {
-                client.streamEvents(lastEventId = lastEventId).collect { event ->
-                    lastEventId = event.id.toString()
+                client.streamEvents(
+                    lastEventId = lastEventId,
+                    bearerToken = scope.joinToken,
+                ).collect { event ->
+                    if (!isScopeValid(scope)) return@collect
+                    val isDirectReceipt = event.type == PublicEvent.TYPE_READ_CURSOR_UPDATED &&
+                        event.readCursor?.scope == "direct"
+                    if (!isDirectReceipt && event.id > 0L) {
+                        lastEventId = event.id.toString()
+                    }
                     applyPublicEvent(event)
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Throwable) {
+                if (!isScopeValid(scope)) return@launch
+                _uiState.value.currentChatChannelId?.let { loadChannelHistory(it) }
                 startPollingFallback(client)
             }
         }
@@ -1570,12 +1965,18 @@ class ChannelSessionViewModel(
 
     private fun startPollingFallback(client: MumboControlPlaneClient) {
         if (pollingJob?.isActive == true) return
+        val scope = captureScope() ?: return
         pollingJob = viewModelScope.launch {
-            while (isActive && apiClient === client) {
+            while (isActive && apiClient === client && isScopeValid(scope)) {
                 delay(PRESENCE_POLL_INTERVAL_MS)
+                if (!isScopeValid(scope)) break
                 val presence = runCatching { client.listPresence() }.getOrNull()
-                if (presence != null) {
+                if (presence != null && isScopeValid(scope)) {
                     _uiState.update { it.copy(presenceParticipants = presence) }
+                }
+                val chatChannel = _uiState.value.currentChatChannelId
+                if (chatChannel != null && isScopeValid(scope)) {
+                    loadChannelHistory(chatChannel)
                 }
             }
         }
@@ -1613,21 +2014,30 @@ class ChannelSessionViewModel(
                     cancelActiveSwitch(resetStatus = true)
                     releasePtt()
                     clearLiveStageState(clearCatalog = false)
+                    clearDirectReadState()
                     cancelAllAttachmentUploads()
                     clearSensitiveAttachmentState()
                 }
+                channelReadCursorJobs.remove(deletedId)?.cancel()
+                lastReportedChannelCursorByChannel.remove(deletedId)
                 _uiState.update { current ->
                     current.copy(
                         channels = current.channels.filterNot { it.id == deletedId },
                         presenceParticipants = current.presenceParticipants.filterNot { it.channelId == deletedId },
                         liveStreamsByChannel = current.liveStreamsByChannel - deletedId,
                         liveConfigByChannel = current.liveConfigByChannel - deletedId,
+                        unreadCountsByChannel = current.unreadCountsByChannel - deletedId,
+                        channelReadCursorsByChannel = current.channelReadCursorsByChannel - deletedId,
+                        directUnreadCountsByPeer = if (isDeletingActive) emptyMap() else current.directUnreadCountsByPeer,
+                        directSelfCursorsByPeer = if (isDeletingActive) emptyMap() else current.directSelfCursorsByPeer,
+                        directPeerReceiptsByPeer = if (isDeletingActive) emptyMap() else current.directPeerReceiptsByPeer,
                         activeChannelId = if (isDeletingActive) null else current.activeChannelId,
                         mediaQoS = if (isDeletingActive) null else current.mediaQoS,
                         pendingAttachments = if (isDeletingActive) emptyList() else current.pendingAttachments,
                     )
                 }
                 if (isDeletingActive) {
+                    apiClient?.let { startEventSync(it) }
                     viewModelScope.launch {
                         runCatching { voiceTransport.disconnect() }
                     }
@@ -1636,6 +2046,7 @@ class ChannelSessionViewModel(
 
             PublicEvent.TYPE_PRESENCE_UPDATED -> {
                 val nextParticipants = event.participants ?: return
+                eventSequenceApplied += 1L
                 val targetChannelId = event.channelId
                 _uiState.update { current ->
                     val merged = if (targetChannelId.isNullOrBlank()) {
@@ -1645,6 +2056,47 @@ class ChannelSessionViewModel(
                     }
                     current.copy(presenceParticipants = merged)
                 }
+            }
+
+            PublicEvent.TYPE_MESSAGE_CREATED -> {
+                val dto = event.message ?: return
+                if (dto.scope == "direct") return
+                eventSequenceApplied += 1L
+                val targetChannelId = event.channelId?.takeIf { it.isNotBlank() }
+                    ?: dto.channelId.ifBlank { _uiState.value.currentChatChannelId ?: return }
+                val localIdentity = _uiState.value.activeBookmark?.identity
+                val converted = messageDtoToUi(dto, defaultChannelId = targetChannelId, localIdentity = localIdentity)
+                val isFromSelf = !localIdentity.isNullOrBlank() && dto.senderIdentity == localIdentity
+                val isCurrentlyViewed = _uiState.value.currentChatChannelId == targetChannelId &&
+                    _uiState.value.activeTab == ChannelTab.MESSAGES
+                _uiState.update { current ->
+                    val existing = current.chatMessagesByChannel[targetChannelId].orEmpty()
+                    val alreadyPresent = existing.any {
+                        it.id == converted.id ||
+                            (converted.clientMsgId.isNotBlank() &&
+                                (it.clientMsgId == converted.clientMsgId || it.id == converted.clientMsgId))
+                    }
+                    val merged = ReadReceiptPolicy.mergeChannelMessages(existing, listOf(converted))
+                    val nextUnread = if (!alreadyPresent && !isFromSelf && !isCurrentlyViewed) {
+                        val prevCount = current.unreadCountsByChannel[targetChannelId] ?: 0
+                        current.unreadCountsByChannel + (targetChannelId to (prevCount + 1))
+                    } else {
+                        current.unreadCountsByChannel
+                    }
+                    current.copy(
+                        chatMessagesByChannel = current.chatMessagesByChannel + (targetChannelId to merged),
+                        unreadCountsByChannel = nextUnread,
+                    )
+                }
+                if (isCurrentlyViewed && !isFromSelf && !activeJoinToken.isNullOrBlank()) {
+                    scheduleChannelReadCursor(targetChannelId, converted.id, converted.seq)
+                }
+            }
+
+            PublicEvent.TYPE_READ_CURSOR_UPDATED -> {
+                val payload = event.readCursor ?: return
+                eventSequenceApplied += 1L
+                applyReadCursorUpdatedEvent(event, payload)
             }
 
             PublicEvent.TYPE_LIVE_STREAM_STARTED,
@@ -1716,6 +2168,278 @@ class ChannelSessionViewModel(
                 }
             }
         }
+    }
+
+    private fun advanceSessionScope() {
+        sessionScopeGeneration += 1L
+        eventSequenceApplied = 0L
+    }
+
+    private fun captureScope(): SessionScope? {
+        val bookmark = _uiState.value.activeBookmark ?: return null
+        val serverKey = bookmark.baseUrl.trim().trimEnd('/').lowercase(Locale.US)
+        val identity = bookmark.identity.trim()
+        if (serverKey.isEmpty() || identity.isEmpty()) return null
+        return SessionScope(
+            generation = sessionScopeGeneration,
+            serverKey = serverKey,
+            identity = identity,
+            joinToken = activeJoinToken?.trim()?.takeIf { it.isNotEmpty() },
+        )
+    }
+
+    private fun isScopeValid(scope: SessionScope, requireJoinToken: Boolean = false): Boolean {
+        if (sessionScopeGeneration != scope.generation) return false
+        val bookmark = _uiState.value.activeBookmark ?: return false
+        val currentServerKey = bookmark.baseUrl.trim().trimEnd('/').lowercase(Locale.US)
+        val currentIdentity = bookmark.identity.trim()
+        if (currentServerKey != scope.serverKey || currentIdentity != scope.identity) return false
+        if (requireJoinToken) {
+            val currentToken = activeJoinToken?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+            if (currentToken != scope.joinToken) return false
+        }
+        return true
+    }
+
+    private fun clearDirectReadState() {
+        directReadCursorJobs.values.forEach { it.cancel() }
+        directReadCursorJobs.clear()
+        lastReportedDirectCursorByPeer.clear()
+    }
+
+    private fun clearAllReadReceiptState() {
+        channelReadCursorJobs.values.forEach { it.cancel() }
+        channelReadCursorJobs.clear()
+        lastReportedChannelCursorByChannel.clear()
+        clearDirectReadState()
+    }
+
+    private fun mergeAuthoritativeChannelUnread(
+        existing: Map<String, Int>,
+        channels: List<Channel>,
+    ): Map<String, Int> {
+        var next: MutableMap<String, Int>? = null
+        for (channel in channels) {
+            val count = channel.unreadCount ?: continue
+            val map = next ?: existing.toMutableMap().also { next = it }
+            map[channel.id] = count.coerceAtLeast(0)
+        }
+        return next ?: existing
+    }
+
+    private fun mergeChannelReadCursorsMap(
+        existing: Map<String, List<ReadCursorDto>>,
+        channelId: String,
+        incoming: List<ReadCursorDto>,
+    ): Map<String, List<ReadCursorDto>> {
+        if (incoming.isEmpty()) return existing
+        val byReader = LinkedHashMap<String, ReadCursorDto>()
+        existing[channelId].orEmpty().forEach { cursor ->
+            byReader[cursor.identity] = cursor
+        }
+        var changed = false
+        for (cursor in incoming) {
+            val reader = cursor.identity.trim()
+            if (reader.isEmpty() || cursor.lastReadMessageId.isBlank()) continue
+            val current = byReader[reader]
+            if (current == null ||
+                ReadReceiptPolicy.shouldAdvance(
+                    currentMessageId = current.lastReadMessageId,
+                    currentSeq = current.lastReadSeq,
+                    candidateMessageId = cursor.lastReadMessageId,
+                    candidateSeq = cursor.lastReadSeq,
+                ) ||
+                (cursor.lastReadMessageId == current.lastReadMessageId && cursor.unreadCount != current.unreadCount)
+            ) {
+                byReader[reader] = cursor
+                changed = true
+            }
+        }
+        if (!changed) return existing
+        val sorted = byReader.values.sortedWith(
+            compareByDescending<ReadCursorDto> { it.updatedAt }
+                .thenBy { it.identity },
+        )
+        val localIdentity = _uiState.value.activeBookmark?.identity
+        if (!localIdentity.isNullOrBlank()) {
+            byReader[localIdentity]?.let { selfCursor ->
+                val cur = lastReportedChannelCursorByChannel[channelId]
+                if (ReadReceiptPolicy.shouldAdvance(cur?.first, cur?.second, selfCursor.lastReadMessageId, selfCursor.lastReadSeq)) {
+                    lastReportedChannelCursorByChannel[channelId] = selfCursor.lastReadMessageId to selfCursor.lastReadSeq
+                }
+            }
+        }
+        return existing + (channelId to sorted)
+    }
+
+    private fun applyDirectCursorState(
+        peerIdentity: String,
+        selfCursor: DirectReadCursor?,
+        peerCursor: PeerReadReceipt?,
+        canOverwriteUnread: Boolean,
+    ) {
+        _uiState.update { current ->
+            var nextSelfMap = current.directSelfCursorsByPeer
+            var nextUnreadMap = current.directUnreadCountsByPeer
+            var nextPeerMap = current.directPeerReceiptsByPeer
+
+            if (selfCursor != null) {
+                val existingSelf = current.directSelfCursorsByPeer[peerIdentity]
+                val shouldUpdateSelf = existingSelf == null || ReadReceiptPolicy.shouldAdvance(
+                    currentMessageId = existingSelf.lastReadMessageId,
+                    currentSeq = existingSelf.lastReadSeq,
+                    candidateMessageId = selfCursor.lastReadMessageId,
+                    candidateSeq = selfCursor.lastReadSeq,
+                )
+                if (shouldUpdateSelf) {
+                    nextSelfMap = current.directSelfCursorsByPeer + (peerIdentity to selfCursor)
+                    if (canOverwriteUnread) {
+                        nextUnreadMap = current.directUnreadCountsByPeer + (peerIdentity to selfCursor.unreadCount.coerceAtLeast(0))
+                    }
+                }
+                if (selfCursor.lastReadMessageId.isNotBlank()) {
+                    val cur = lastReportedDirectCursorByPeer[peerIdentity]
+                    if (ReadReceiptPolicy.shouldAdvance(cur?.first, cur?.second, selfCursor.lastReadMessageId, selfCursor.lastReadSeq)) {
+                        lastReportedDirectCursorByPeer[peerIdentity] = selfCursor.lastReadMessageId to selfCursor.lastReadSeq
+                    }
+                }
+            }
+
+            if (peerCursor != null && peerCursor.lastReadMessageId.isNotBlank()) {
+                val existingPeer = current.directPeerReceiptsByPeer[peerIdentity]
+                if (existingPeer == null || ReadReceiptPolicy.shouldAdvance(
+                        currentMessageId = existingPeer.lastReadMessageId,
+                        currentSeq = existingPeer.lastReadSeq,
+                        candidateMessageId = peerCursor.lastReadMessageId,
+                        candidateSeq = peerCursor.lastReadSeq,
+                    )
+                ) {
+                    nextPeerMap = current.directPeerReceiptsByPeer + (peerIdentity to peerCursor)
+                }
+            }
+
+            current.copy(
+                directSelfCursorsByPeer = nextSelfMap,
+                directUnreadCountsByPeer = nextUnreadMap,
+                directPeerReceiptsByPeer = nextPeerMap,
+            )
+        }
+    }
+
+    private fun applyReadCursorUpdatedEvent(event: PublicEvent, payload: ReadCursorUpdatedPayload) {
+        when (payload.scope) {
+            "channel" -> {
+                val channelId = (payload.channelId ?: event.channelId).orEmpty().trim()
+                if (channelId.isEmpty() || payload.identity.isBlank() || payload.lastReadMessageId.isBlank()) return
+                val existingUnread = _uiState.value.channelReadCursorsByChannel[channelId]
+                    ?.firstOrNull { it.identity == payload.identity }
+                    ?.unreadCount
+                    ?: 0
+                val cursor = ReadCursorDto(
+                    identity = payload.identity,
+                    channelId = channelId,
+                    lastReadMessageId = payload.lastReadMessageId,
+                    lastReadSeq = payload.lastReadSeq,
+                    unreadCount = existingUnread,
+                    updatedAt = payload.updatedAt,
+                )
+                _uiState.update { current ->
+                    current.copy(
+                        channelReadCursorsByChannel = mergeChannelReadCursorsMap(
+                            existing = current.channelReadCursorsByChannel,
+                            channelId = channelId,
+                            incoming = listOf(cursor),
+                        ),
+                    )
+                }
+            }
+
+            "direct" -> {
+                val localIdentity = _uiState.value.activeBookmark?.identity
+                // Fail closed: reject any DM read cursor event unless localIdentity is a participant.
+                if (!ReadReceiptPolicy.isAuthorizedDirectEvent(payload, localIdentity)) return
+                val local = localIdentity!!.trim()
+                val peerField = payload.peerIdentity!!.trim()
+                if (payload.identity == local) {
+                    val existing = _uiState.value.directSelfCursorsByPeer[peerField]
+                    val updatedSelf = DirectReadCursor(
+                        identity = local,
+                        peerIdentity = peerField,
+                        lastReadMessageId = payload.lastReadMessageId,
+                        lastReadSeq = payload.lastReadSeq,
+                        unreadCount = existing?.unreadCount ?: 0,
+                        updatedAt = payload.updatedAt,
+                    )
+                    applyDirectCursorState(
+                        peerIdentity = peerField,
+                        selfCursor = updatedSelf,
+                        peerCursor = null,
+                        canOverwriteUnread = false,
+                    )
+                } else {
+                    val receipt = PeerReadReceipt(
+                        identity = payload.identity,
+                        lastReadMessageId = payload.lastReadMessageId,
+                        lastReadSeq = payload.lastReadSeq,
+                        updatedAt = payload.updatedAt,
+                    )
+                    applyDirectCursorState(
+                        peerIdentity = payload.identity,
+                        selfCursor = null,
+                        peerCursor = receipt,
+                        canOverwriteUnread = false,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun markLocalMessageState(
+        channelId: String,
+        clientMsgId: String,
+        state: MessageDeliveryState,
+        error: String?,
+    ) {
+        _uiState.update { current ->
+            val updated = current.chatMessagesByChannel[channelId].orEmpty().map { msg ->
+                if (msg.clientMsgId == clientMsgId || msg.id == clientMsgId) {
+                    msg.copy(deliveryState = state, deliveryError = error)
+                } else {
+                    msg
+                }
+            }
+            current.copy(chatMessagesByChannel = current.chatMessagesByChannel + (channelId to updated))
+        }
+    }
+
+    private fun messageDtoToUi(
+        dto: MessageDto,
+        defaultChannelId: String,
+        localIdentity: String?,
+    ): ChannelChatMessage {
+        val epochMs = ReadReceiptPolicy.parseIsoTimestampMillis(dto.createdAt)
+        val label = if (epochMs > 0L) {
+            SimpleDateFormat("HH:mm", Locale.US).format(Date(epochMs))
+        } else {
+            formatTimestamp()
+        }
+        val isLocal = !localIdentity.isNullOrBlank() && dto.senderIdentity == localIdentity
+        return ChannelChatMessage(
+            id = dto.id,
+            channelId = dto.channelId.ifBlank { defaultChannelId },
+            senderId = dto.senderIdentity,
+            senderName = dto.senderDisplayName.ifBlank { dto.senderIdentity },
+            body = dto.body,
+            timestampLabel = label,
+            isLocal = isLocal,
+            isSystem = false,
+            attachmentIds = dto.attachmentIds,
+            timestampEpochMs = epochMs,
+            deliveryState = MessageDeliveryState.SENT,
+            deliveryError = null,
+            seq = dto.seq,
+            clientMsgId = dto.clientMsgId,
+        )
     }
 
     private fun showFeedback(type: FeedbackType, message: String) {

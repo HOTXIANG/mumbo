@@ -26,6 +26,7 @@ import com.mumbo.core.voice.VoiceForegroundService
 import com.mumbo.core.voice.VoiceNotificationActionListener
 import com.mumbo.feature.channels.AndroidImageCompressor
 import com.mumbo.feature.channels.ChannelSessionViewModel
+import com.mumbo.feature.channels.ReadReceiptPolicy
 import com.mumbo.feature.channels.ui.ChannelTreeScreen
 import com.mumbo.feature.channels.ui.IMessageChatPresentation
 import com.mumbo.feature.channels.ui.PasteClassification
@@ -77,6 +78,47 @@ class MainActivity : ComponentActivity() {
                 } catch (err: Throwable) {
                     viewModel.reportAttachmentError(err.message ?: "Unable to read selected image.")
                 }
+            }
+        }
+    }
+
+    // Distinct file picker for "Send File" menu action; validates MIME types off the UI thread.
+    private val pickFileLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        lifecycleScope.launch {
+            try {
+                // Strictly avoid synchronous ContentResolver IPC on the UI thread.
+                // Check MIME type off-main BEFORE reading up to 32 MiB of file bytes.
+                val quickMime = withContext(Dispatchers.IO) {
+                    runCatching { contentResolver.getType(uri) }.getOrNull()
+                }
+                if (!quickMime.isNullOrBlank() &&
+                    !ReadReceiptPolicy.isSupportedFileAttachment("", quickMime)
+                ) {
+                    viewModel.reportAttachmentError(
+                        "Unsupported file type ($quickMime). This server currently accepts PNG, JPEG, WebP, and GIF images.",
+                    )
+                    return@launch
+                }
+                val source = AndroidImageCompressor.readUriBytes(contentResolver, uri)
+                if (!ReadReceiptPolicy.isSupportedFileAttachment(source.displayName, source.mimeType)) {
+                    val mimeLabel = source.mimeType?.takeIf { it.isNotBlank() } ?: "unknown type"
+                    viewModel.reportAttachmentError(
+                        "Unsupported file type ($mimeLabel). This server currently accepts PNG, JPEG, WebP, and GIF images.",
+                    )
+                    return@launch
+                }
+                viewModel.addPendingImage(
+                    rawBytes = source.bytes,
+                    displayName = source.displayName,
+                    mimeType = source.mimeType,
+                )
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                viewModel.reportAttachmentError(err.message ?: "Unable to read selected file.")
             }
         }
     }
@@ -179,6 +221,7 @@ class MainActivity : ComponentActivity() {
                         onMicVolumeChange = viewModel::updateMicVolume,
                         onStereoInputChange = viewModel::setStereoInput,
                         onSelectAudioDevice = viewModel::selectAudioDevice,
+                        onLocalInputMonitorEnabledChange = viewModel::setLocalInputMonitorEnabled,
                     )
                 } else {
                     ChannelTreeScreen(
@@ -227,6 +270,11 @@ class MainActivity : ComponentActivity() {
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                             )
                         },
+                        onPickFile = {
+                            pickFileLauncher.launch(arrayOf("*/*"))
+                        },
+                        onPrefetchOriginal = viewModel::prefetchAttachmentOriginal,
+                        onLocalInputMonitorEnabledChange = viewModel::setLocalInputMonitorEnabled,
                         onPasteImage = { uri ->
                             lifecycleScope.launch {
                                 val mimeType = withContext(Dispatchers.IO) {

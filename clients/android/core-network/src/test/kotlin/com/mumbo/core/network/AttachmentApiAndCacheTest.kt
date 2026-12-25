@@ -471,4 +471,56 @@ class AttachmentApiAndCacheTest {
         assertEquals(0, cache.entryCount)
         assertEquals(0L, cache.totalBytes)
     }
+
+    @Test
+    fun `AttachmentCache prefetch dimensions and private file cleanup work deterministically`() = runTest {
+        val cache = AttachmentCache(maxBytes = 1024L, maxEntries = 8)
+        var loaderCalls = 0
+        val first = cache.prefetch(
+            attachmentId = validId1,
+            variant = AttachmentVariant.ORIGINAL,
+            serverUrl = "https://mumbo.example",
+            identity = "maya",
+        ) {
+            loaderCalls += 1
+            AttachmentCache.CacheEntry(byteArrayOf(7, 8, 9), "image/jpeg", "\"e-orig\"")
+        }
+        assertNotNull(first)
+        assertEquals(1, loaderCalls)
+
+        // Second prefetch hits warm cache without calling loader.
+        val second = cache.prefetch(
+            attachmentId = validId1,
+            variant = AttachmentVariant.ORIGINAL,
+            serverUrl = "https://mumbo.example",
+            identity = "maya",
+        ) {
+            loaderCalls += 1
+            null
+        }
+        assertNotNull(second)
+        assertEquals(1, loaderCalls)
+
+        cache.putDimensions(validId1, AttachmentVariant.ORIGINAL, 1280, 720, "https://mumbo.example", "maya")
+        assertEquals(1280 to 720, cache.getDimensions(validId1, AttachmentVariant.ORIGINAL, "https://mumbo.example", "maya"))
+
+        val tempDir = kotlin.io.path.createTempDirectory("mumbo-att-cache-test").toFile()
+        try {
+            val file = cache.putPrivateFile(
+                dir = tempDir,
+                attachmentId = validId1,
+                variant = AttachmentVariant.ORIGINAL,
+                bytes = byteArrayOf(1, 2, 3, 4),
+                serverUrl = "https://mumbo.example",
+                identity = "maya",
+            )
+            assertNotNull(file)
+            assertTrue(file!!.exists())
+            cache.clear()
+            assertFalse(file.exists())
+            assertNull(cache.getDimensions(validId1, AttachmentVariant.ORIGINAL, "https://mumbo.example", "maya"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

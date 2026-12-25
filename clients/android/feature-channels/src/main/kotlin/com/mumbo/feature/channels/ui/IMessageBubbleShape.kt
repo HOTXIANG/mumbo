@@ -160,37 +160,24 @@ object IMessageChatPresentation {
         return position == IMessageBubblePosition.SINGLE || position == IMessageBubblePosition.LAST
     }
 
+    /**
+     * v2 uniform bubble corner radii (`docs/ui-reference/imessage-chat-v2/README.md` §2):
+     * all four corners use `outerRadiusDp` (`18dp` default) across SINGLE, FIRST, MIDDLE, and LAST
+     * on both incoming and outgoing sides (zero inner-corner pinching).
+     * [groupedRadiusDp] is retained for source compatibility only.
+     */
+    @Suppress("UNUSED_PARAMETER")
     fun computeCornerRadii(
         position: IMessageBubblePosition,
         isOutgoing: Boolean,
         outerRadiusDp: Float = OUTER_CORNER_RADIUS_DP,
         groupedRadiusDp: Float = GROUPED_CORNER_RADIUS_DP,
-    ): BubbleCornerRadii = when (position) {
-        IMessageBubblePosition.SINGLE -> BubbleCornerRadii(
-            topStartDp = outerRadiusDp,
-            topEndDp = outerRadiusDp,
-            bottomStartDp = outerRadiusDp,
-            bottomEndDp = outerRadiusDp,
-        )
-
-        IMessageBubblePosition.FIRST -> if (isOutgoing) {
-            BubbleCornerRadii(outerRadiusDp, outerRadiusDp, outerRadiusDp, groupedRadiusDp)
-        } else {
-            BubbleCornerRadii(outerRadiusDp, outerRadiusDp, groupedRadiusDp, outerRadiusDp)
-        }
-
-        IMessageBubblePosition.MIDDLE -> if (isOutgoing) {
-            BubbleCornerRadii(outerRadiusDp, groupedRadiusDp, outerRadiusDp, groupedRadiusDp)
-        } else {
-            BubbleCornerRadii(groupedRadiusDp, outerRadiusDp, groupedRadiusDp, outerRadiusDp)
-        }
-
-        IMessageBubblePosition.LAST -> if (isOutgoing) {
-            BubbleCornerRadii(outerRadiusDp, groupedRadiusDp, outerRadiusDp, outerRadiusDp)
-        } else {
-            BubbleCornerRadii(groupedRadiusDp, outerRadiusDp, outerRadiusDp, outerRadiusDp)
-        }
-    }
+    ): BubbleCornerRadii = BubbleCornerRadii(
+        topStartDp = outerRadiusDp,
+        topEndDp = outerRadiusDp,
+        bottomStartDp = outerRadiusDp,
+        bottomEndDp = outerRadiusDp,
+    )
 
     fun formatTimeSeparatorLabel(
         timestampEpochMs: Long,

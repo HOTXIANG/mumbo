@@ -40,6 +40,10 @@ data class Channel(
     val roomName: String,
     @SerialName("created_at")
     val createdAt: String,
+    @SerialName("unread_count")
+    val unreadCount: Int? = null,
+    @SerialName("last_read_message_id")
+    val lastReadMessageId: String? = null,
 )
 
 @Serializable
@@ -127,12 +131,17 @@ data class PublicEvent(
     val participants: List<PresenceParticipant>? = null,
     @SerialName("live_stream")
     val liveStream: LiveStream? = null,
+    val message: MessageDto? = null,
+    @SerialName("read_cursor")
+    val readCursor: ReadCursorUpdatedPayload? = null,
 ) {
     companion object {
         const val TYPE_CHANNEL_CREATED = "channel_created"
         const val TYPE_CHANNEL_UPDATED = "channel_updated"
         const val TYPE_CHANNEL_DELETED = "channel_deleted"
         const val TYPE_PRESENCE_UPDATED = "presence_updated"
+        const val TYPE_MESSAGE_CREATED = "message_created"
+        const val TYPE_READ_CURSOR_UPDATED = "read_cursor_updated"
         const val TYPE_LIVE_STREAM_STARTED = "live_stream_started"
         const val TYPE_LIVE_STREAM_UPDATED = "live_stream_updated"
         const val TYPE_LIVE_STREAM_ENDED = "live_stream_ended"
@@ -521,10 +530,120 @@ data class ReadCursorDto(
     val channelId: String,
     @SerialName("last_read_message_id")
     val lastReadMessageId: String,
+    @SerialName("last_read_seq")
+    val lastReadSeq: Long? = null,
     @SerialName("unread_count")
     val unreadCount: Int = 0,
     @SerialName("updated_at")
     val updatedAt: String = "",
+)
+
+/** Alias matching `protocol/openapi.yaml` schema name `ReadCursor`. */
+typealias ReadCursor = ReadCursorDto
+
+@Serializable
+data class SetReadCursorRequest(
+    val identity: String? = null,
+    @SerialName("last_read_message_id")
+    val lastReadMessageId: String,
+)
+
+@Serializable
+data class ChannelReadCursorsResponse(
+    @SerialName("channel_id")
+    val channelId: String,
+    @SerialName("read_cursors")
+    val readCursors: List<ReadCursorDto> = emptyList(),
+    @SerialName("total_readers")
+    val totalReaders: Int = 0,
+)
+
+@Serializable
+data class DirectReadCursor(
+    val identity: String,
+    @SerialName("peer_identity")
+    val peerIdentity: String,
+    @SerialName("last_read_message_id")
+    val lastReadMessageId: String,
+    @SerialName("last_read_seq")
+    val lastReadSeq: Long? = null,
+    @SerialName("unread_count")
+    val unreadCount: Int = 0,
+    @SerialName("updated_at")
+    val updatedAt: String? = null,
+) {
+    /** Redacts DM read-cursor details from accidental log formatting. */
+    override fun toString(): String = "DirectReadCursor(<redacted>)"
+}
+
+/**
+ * DM peer's read receipt — intentionally omits `unread_count` to match `protocol/openapi.yaml`.
+ */
+@Serializable
+data class PeerReadReceipt(
+    val identity: String,
+    @SerialName("last_read_message_id")
+    val lastReadMessageId: String,
+    @SerialName("last_read_seq")
+    val lastReadSeq: Long? = null,
+    @SerialName("updated_at")
+    val updatedAt: String? = null,
+) {
+    /** Redacts DM peer receipt details from accidental log formatting. */
+    override fun toString(): String = "PeerReadReceipt(<redacted>)"
+}
+
+@Serializable
+data class DirectReadCursorResponse(
+    @SerialName("peer_identity")
+    val peerIdentity: String,
+    @SerialName("self_cursor")
+    val selfCursor: DirectReadCursor,
+    @SerialName("peer_cursor")
+    val peerCursor: PeerReadReceipt? = null,
+) {
+    override fun toString(): String = "DirectReadCursorResponse(<redacted>)"
+}
+
+/**
+ * SSE `read_cursor_updated` payload — intentionally omits `unread_count`.
+ */
+@Serializable
+data class ReadCursorUpdatedPayload(
+    val scope: String,
+    val identity: String,
+    @SerialName("channel_id")
+    val channelId: String? = null,
+    @SerialName("peer_identity")
+    val peerIdentity: String? = null,
+    @SerialName("last_read_message_id")
+    val lastReadMessageId: String,
+    @SerialName("last_read_seq")
+    val lastReadSeq: Long? = null,
+    @SerialName("updated_at")
+    val updatedAt: String = "",
+) {
+    override fun toString(): String =
+        if (scope == "direct") {
+            "ReadCursorUpdatedPayload(scope=direct, <redacted>)"
+        } else {
+            "ReadCursorUpdatedPayload(scope=$scope, identity=$identity, channelId=$channelId, " +
+                "lastReadMessageId=$lastReadMessageId, lastReadSeq=$lastReadSeq, updatedAt=$updatedAt)"
+        }
+}
+
+@Serializable
+data class ReadCursorUpdatedEvent(
+    val id: Long = 0L,
+    val timestamp: String = "",
+    val type: String = PublicEvent.TYPE_READ_CURSOR_UPDATED,
+    @SerialName("channel_id")
+    val channelId: String? = null,
+    @SerialName("room_name")
+    val roomName: String? = null,
+    val identity: String? = null,
+    @SerialName("read_cursor")
+    val readCursor: ReadCursorUpdatedPayload,
 )
 
 @Serializable
@@ -536,7 +655,24 @@ data class MessageListResponse(
     val hasMore: Boolean = false,
     @SerialName("read_cursor")
     val readCursor: ReadCursorDto? = null,
+    @SerialName("read_cursors")
+    val readCursors: List<ReadCursorDto>? = null,
 )
+
+@Serializable
+data class DirectMessageListResponse(
+    val messages: List<MessageDto>,
+    @SerialName("next_cursor")
+    val nextCursor: String? = null,
+    @SerialName("has_more")
+    val hasMore: Boolean = false,
+    @SerialName("self_cursor")
+    val selfCursor: DirectReadCursor? = null,
+    @SerialName("peer_cursor")
+    val peerCursor: PeerReadReceipt? = null,
+) {
+    override fun toString(): String = "DirectMessageListResponse(count=${messages.size}, hasMore=$hasMore, cursors=<redacted>)"
+}
 
 // Client-side bookmark model for saved Mumbo servers.
 

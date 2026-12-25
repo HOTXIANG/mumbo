@@ -7,6 +7,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -98,5 +99,105 @@ class MumboSseStreamTest {
     fun `streamEvents throws HttpError on 404 so caller can fall back to polling`() = runTest {
         server.enqueue(MockResponse().setResponseCode(404).setBody("Not Found"))
         client.streamEvents().take(1).toList()
+    }
+
+    @Test
+    fun `buildEventStreamRequest sends Bearer token strictly in header and never in query string`() {
+        val token = "eyJhbGciOiJIUzI1NiJ9.payload123.sig456"
+        val request = client.buildEventStreamRequest(
+            lastEventId = "42",
+            types = listOf(PublicEvent.TYPE_MESSAGE_CREATED, PublicEvent.TYPE_READ_CURSOR_UPDATED),
+            bearerToken = token,
+        )
+        assertEquals("Bearer $token", request.header("Authorization"))
+        assertEquals("42", request.header("Last-Event-ID"))
+        assertEquals("text/event-stream", request.header("Accept"))
+        assertNull(request.url.queryParameter("token"))
+        assertNull(request.url.queryParameter("access_token"))
+        assertFalse(request.url.toString().contains(token))
+    }
+
+    @Test
+    fun `streamEvents decodes message_created and read_cursor_updated and preserves cursor when direct frame omits id`() = runTest {
+        val token = "eyJhbGciOiJIUzI1NiJ9.ssejwt.sig"
+        val firstBatch = buildString {
+            append("id: 50\n")
+            append("event: message_created\n")
+            append(
+                """data: {"id":50,"timestamp":"2026-12-25T12:00:00Z","type":"message_created","channel_id":"lobby","message":{"id":"msg_50","seq":5,"client_msg_id":"cid-50","scope":"channel","channel_id":"lobby","sender_identity":"maya","sender_display_name":"Maya","body":"Hello from macOS","attachment_ids":[],"created_at":"2026-12-25T12:00:00Z"}}"""
+            )
+            append("\n\n")
+            // Ephemeral DM read_cursor_updated frame intentionally omits SSE `id:` line and `unread_count`.
+            append("event: read_cursor_updated\n")
+            append(
+                """data: {"id":0,"timestamp":"2026-12-25T12:00:01Z","type":"read_cursor_updated","identity":"alex","read_cursor":{"scope":"direct","identity":"alex","peer_identity":"maya","last_read_message_id":"dm_9","last_read_seq":9,"updated_at":"2026-12-25T12:00:01Z"}}"""
+            )
+            append("\n\n")
+        }
+        val secondBatch = buildString {
+            append("id: 51\n")
+            append("event: read_cursor_updated\n")
+            append(
+                """data: {"id":51,"timestamp":"2026-12-25T12:00:02Z","type":"read_cursor_updated","channel_id":"lobby","identity":"alex","read_cursor":{"scope":"channel","identity":"alex","channel_id":"lobby","last_read_message_id":"msg_50","last_read_seq":5,"updated_at":"2026-12-25T12:00:02Z"}}"""
+            )
+            append("\n\n")
+        }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(firstBatch),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody(secondBatch),
+        )
+
+        val events = client.streamEvents(
+            lastEventId = "49",
+            bearerToken = token,
+        ).take(3).toList()
+
+        assertEquals(3, events.size)
+        assertEquals(PublicEvent.TYPE_MESSAGE_CREATED, events[0].type)
+        assertEquals("msg_50", events[0].message?.id)
+        assertEquals("Hello from macOS", events[0].message?.body)
+
+        assertEquals(PublicEvent.TYPE_READ_CURSOR_UPDATED, events[1].type)
+        assertEquals(0L, events[1].id)
+        assertEquals("direct", events[1].readCursor?.scope)
+        assertEquals("dm_9", events[1].readCursor?.lastReadMessageId)
+        assertTrue(events[1].readCursor.toString().contains("<redacted>"))
+
+        assertEquals(PublicEvent.TYPE_READ_CURSOR_UPDATED, events[2].type)
+        assertEquals("channel", events[2].readCursor?.scope)
+        assertEquals(5L, events[2].readCursor?.lastReadSeq)
+
+        val req1 = server.takeRequest()
+        assertEquals("49", req1.getHeader("Last-Event-ID"))
+        assertEquals("Bearer $token", req1.getHeader("Authorization"))
+        assertFalse(req1.path!!.contains("token="))
+
+        // Reconnect MUST send Last-Event-ID: 50 (NOT overwritten by omitted id: or 0 from DM frame).
+        val req2 = server.takeRequest()
+        assertEquals("50", req2.getHeader("Last-Event-ID"))
+        assertEquals("Bearer $token", req2.getHeader("Authorization"))
+        assertFalse(req2.path!!.contains("token="))
+    }
+
+    @Test
+    fun `streamEvents redacts bearer token from 401 error detail`() = runTest {
+        val token = "eyJhbGciOiJIUzI1NiJ9.secretpayload.sig"
+        server.enqueue(MockResponse().setResponseCode(401).setBody("rejected $token"))
+        try {
+            client.streamEvents(bearerToken = token).take(1).toList()
+            throw AssertionError("Expected HttpError")
+        } catch (err: MumboApiException.HttpError) {
+            assertEquals(401, err.statusCode)
+            assertFalse(err.detailMessage.contains(token))
+            assertTrue(err.detailMessage.contains("<redacted>"))
+        }
     }
 }

@@ -13,9 +13,11 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -49,6 +51,7 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Headset
 import androidx.compose.material.icons.filled.HeadsetOff
+import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.MoreHoriz
@@ -57,6 +60,7 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.StopScreenShare
 import androidx.compose.material.icons.filled.Tag
 import androidx.compose.material.icons.filled.Tune
@@ -114,6 +118,7 @@ import com.mumbo.core.voice.VoiceParticipant
 import com.mumbo.feature.channels.ChannelSessionUiState
 import com.mumbo.feature.channels.ChannelTab
 import com.mumbo.feature.channels.GoLiveTab
+import com.mumbo.feature.channels.ReadReceiptPolicy
 import com.mumbo.feature.channels.TransmitMode
 import com.mumbo.feature.channels.UserAudioOverride
 import com.mumbo.feature.channels.VadDetectionMode
@@ -164,6 +169,9 @@ fun ChannelTreeScreen(
     onSelectTab: (ChannelTab) -> Unit = {},
     onSendChatMessage: (String) -> Unit = {},
     onPickImages: () -> Unit = {},
+    onPickFile: () -> Unit = onPickImages,
+    onPrefetchOriginal: (suspend (attachmentId: String) -> ByteArray?)? = null,
+    onLocalInputMonitorEnabledChange: (Boolean) -> Unit = {},
     onPasteImage: ((Uri) -> Unit)? = null,
     onPasteError: ((String) -> Unit)? = null,
     onRemovePendingAttachment: (String) -> Unit = {},
@@ -338,6 +346,14 @@ fun ChannelTreeScreen(
                         onSearchQueryChange = onSearchQueryChange,
                         onJoinChannel = onRequestJoinChannel,
                         onDeleteChannel = onDeleteChannel,
+                        onOpenGoLive = onOpenGoLive,
+                        onWatchChannelStream = { channel ->
+                            val firstStream = state.liveStreamsByChannel[channel.id]
+                                ?.firstOrNull { it.isActive }
+                            if (firstStream != null) {
+                                onWatchStream(firstStream.streamId)
+                            }
+                        },
                         onTapParticipant = { selectedUserForAudio = it },
                         modifier = Modifier
                             .width(sidebarWidth)
@@ -378,6 +394,25 @@ fun ChannelTreeScreen(
                             pendingAttachments = state.pendingAttachments,
                             attachmentMetadataById = state.attachmentMetadataById,
                             onPickImages = onPickImages,
+                            onPickFile = onPickFile,
+                            onOpenGoLive = onOpenGoLive,
+                            onOpenStreams = {
+                                val first = state.currentChannelLiveStreams.firstOrNull()
+                                if (first != null) {
+                                    onWatchStream(first.streamId)
+                                } else {
+                                    onOpenGoLive()
+                                }
+                            },
+                            isInVoiceChannel = state.activeChannelId != null && state.allowScreenShare,
+                            isScreenSharing = state.isScreenSharing,
+                            activeStreamCount = state.currentChannelLiveStreams.size,
+                            readCountLookup = { msg ->
+                                state.currentChatChannelId?.let { chId ->
+                                    state.readCountForChannelMessage(chId, msg)
+                                } ?: 0
+                            },
+                            onPrefetchOriginal = onPrefetchOriginal,
                             onRemovePendingAttachment = onRemovePendingAttachment,
                             onRetryPendingAttachment = onRetryPendingAttachment,
                             loadAttachmentBytes = loadAttachmentBytes,
@@ -406,6 +441,14 @@ fun ChannelTreeScreen(
                                 onSearchQueryChange = onSearchQueryChange,
                                 onJoinChannel = onRequestJoinChannel,
                                 onDeleteChannel = onDeleteChannel,
+                                onOpenGoLive = onOpenGoLive,
+                                onWatchChannelStream = { channel ->
+                                    val firstStream = state.liveStreamsByChannel[channel.id]
+                                        ?.firstOrNull { it.isActive }
+                                    if (firstStream != null) {
+                                        onWatchStream(firstStream.streamId)
+                                    }
+                                },
                                 onTapParticipant = { selectedUserForAudio = it },
                                 modifier = Modifier.fillMaxSize(),
                             )
@@ -437,6 +480,25 @@ fun ChannelTreeScreen(
                                     pendingAttachments = state.pendingAttachments,
                                     attachmentMetadataById = state.attachmentMetadataById,
                                     onPickImages = onPickImages,
+                                    onPickFile = onPickFile,
+                                    onOpenGoLive = onOpenGoLive,
+                                    onOpenStreams = {
+                                        val first = state.currentChannelLiveStreams.firstOrNull()
+                                        if (first != null) {
+                                            onWatchStream(first.streamId)
+                                        } else {
+                                            onOpenGoLive()
+                                        }
+                                    },
+                                    isInVoiceChannel = state.activeChannelId != null && state.allowScreenShare,
+                                    isScreenSharing = state.isScreenSharing,
+                                    activeStreamCount = state.currentChannelLiveStreams.size,
+                                    readCountLookup = { msg ->
+                                        state.currentChatChannelId?.let { chId ->
+                                            state.readCountForChannelMessage(chId, msg)
+                                        } ?: 0
+                                    },
+                                    onPrefetchOriginal = onPrefetchOriginal,
                                     onRemovePendingAttachment = onRemovePendingAttachment,
                                     onRetryPendingAttachment = onRetryPendingAttachment,
                                     loadAttachmentBytes = loadAttachmentBytes,
@@ -501,6 +563,10 @@ fun ChannelTreeScreen(
             onMicVolumeChange = onMicVolumeChange,
             onStereoInputChange = onStereoInputChange,
             onSelectAudioDevice = onSelectAudioDevice,
+            localInputMonitorLevel = state.localInputMonitorLevel,
+            localInputMonitorDbfs = state.localInputMonitorDbfs,
+            isMuted = state.isMuted,
+            onLocalInputMonitorEnabledChange = onLocalInputMonitorEnabledChange,
             onDismiss = { showAudioSettings = false },
         )
     }
@@ -820,6 +886,8 @@ private fun ChannelListPane(
     onSearchQueryChange: (String) -> Unit,
     onJoinChannel: (Channel) -> Unit,
     onDeleteChannel: (String) -> Unit,
+    onOpenGoLive: () -> Unit = {},
+    onWatchChannelStream: (Channel) -> Unit = {},
     onTapParticipant: (VoiceParticipant) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -905,10 +973,14 @@ private fun ChannelListPane(
                     hasChildren = hasChildren,
                     canDelete = row.channel.id != rootId && !hasChildren,
                     liveStreamCount = state.activeLiveCountForChannel(row.channel.id),
+                    unreadCount = state.unreadCountForChannel(row.channel.id),
+                    allowScreenShare = state.allowScreenShare,
                     participants = participants,
                     audioOverrideLookup = { state.userAudioOverride(it) },
                     onJoin = { onJoinChannel(row.channel) },
                     onDelete = { onDeleteChannel(row.channel.id) },
+                    onOpenGoLive = onOpenGoLive,
+                    onWatchLive = { onWatchChannelStream(row.channel) },
                     onTapParticipant = onTapParticipant,
                 )
             }
@@ -1122,6 +1194,7 @@ private fun ChannelSwitchRowIndicator(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChannelRowCard(
     channel: Channel,
@@ -1133,14 +1206,21 @@ private fun ChannelRowCard(
     hasChildren: Boolean,
     canDelete: Boolean,
     liveStreamCount: Int = 0,
+    unreadCount: Int = 0,
+    allowScreenShare: Boolean = true,
     participants: List<VoiceParticipant>,
     audioOverrideLookup: (String) -> UserAudioOverride,
     onJoin: () -> Unit,
     onDelete: () -> Unit,
+    onOpenGoLive: () -> Unit = {},
+    onWatchLive: () -> Unit = {},
     onTapParticipant: (VoiceParticipant) -> Unit,
 ) {
     val palette = rememberNeoMumblePalette()
+    val haptics = LocalHapticFeedback.current
     val shape = glassRoundedShape(metrics.rowCornerRadius)
+    var showContextMenu by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
     val rowBg = when {
         isActive || isSwitchingTarget -> palette.activeChannelTint
         else -> palette.normalRowTint
@@ -1156,6 +1236,7 @@ private fun ChannelRowCard(
         isSwitchingTarget -> palette.accentBlue
         else -> palette.labelPrimary
     }
+    val unreadBadgeText = ReadReceiptPolicy.formatUnreadBadge(unreadCount)
 
     Column(
         modifier = Modifier
@@ -1163,108 +1244,229 @@ private fun ChannelRowCard(
             .padding(start = metrics.indentUnit * depth),
         verticalArrangement = Arrangement.spacedBy(metrics.rowSpacing),
     ) {
-        Surface(
-            shape = shape,
-            color = rowBg,
-            border = palette.glassBorderStroke(borderColor),
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = metrics.rowMinHeight)
-                .neoGlassShadow(palette, shape, elevation = 3.dp)
-                .clickable(onClick = onJoin),
-        ) {
-            Row(
+        Box {
+            Surface(
+                shape = shape,
+                color = rowBg,
+                border = palette.glassBorderStroke(borderColor),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(
-                        horizontal = metrics.rowPaddingHorizontal,
-                        vertical = metrics.rowPaddingVertical,
+                    .heightIn(min = metrics.rowMinHeight)
+                    .neoGlassShadow(palette, shape, elevation = 3.dp)
+                    .combinedClickable(
+                        onClick = onJoin,
+                        onLongClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            showContextMenu = true
+                        },
                     ),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (hasChildren) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(
+                            horizontal = metrics.rowPaddingHorizontal,
+                            vertical = metrics.rowPaddingVertical,
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (hasChildren) {
+                        Icon(
+                            imageVector = Icons.Default.ExpandMore,
+                            contentDescription = null,
+                            tint = if (isActive) palette.labelPrimary else palette.labelTertiary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    } else {
+                        Spacer(modifier = Modifier.width(16.dp))
+                    }
                     Icon(
-                        imageVector = Icons.Default.ExpandMore,
+                        imageVector = Icons.Default.Tag,
                         contentDescription = null,
-                        tint = if (isActive) palette.labelPrimary else palette.labelTertiary,
+                        tint = channelTitleColor,
                         modifier = Modifier.size(16.dp),
                     )
-                } else {
-                    Spacer(modifier = Modifier.width(16.dp))
-                }
-                Icon(
-                    imageVector = Icons.Default.Tag,
-                    contentDescription = null,
-                    tint = channelTitleColor,
-                    modifier = Modifier.size(16.dp),
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = channel.name,
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = if (isActive || isSwitchingTarget) FontWeight.SemiBold else FontWeight.Medium,
-                        color = channelTitleColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (channel.description.isNotBlank()) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = channel.description,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.labelSecondary,
+                            text = channel.name,
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = if (isActive || isSwitchingTarget || unreadBadgeText != null) {
+                                FontWeight.SemiBold
+                            } else {
+                                FontWeight.Medium
+                            },
+                            color = channelTitleColor,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                    }
-                }
-                if (isSwitchingTarget) {
-                    ChannelSwitchRowIndicator(
-                        reducedMotion = reducedMotion,
-                        tint = palette.accentBlue,
-                    )
-                }
-                if (liveStreamCount > 0) {
-                    LiveBadgePill(count = liveStreamCount)
-                }
-                if (channel.maxUsers > 0 || participants.isNotEmpty()) {
-                    val badgeText = if (channel.maxUsers > 0) {
-                        "${participants.size}/${channel.maxUsers}"
-                    } else {
-                        participants.size.toString()
-                    }
-                    Surface(
-                        shape = CircleShape,
-                        color = if (isFull) palette.redGlassCapsule else palette.countBadgeBackground,
-                        modifier = Modifier.heightIn(min = NeoMumbleTokens.CountBadgeMinHeight),
-                    ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                        ) {
+                        if (channel.description.isNotBlank()) {
                             Text(
-                                text = badgeText,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (isFull) palette.dangerRed else palette.countBadgeContent,
+                                text = channel.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.labelSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
-                }
-                if (canDelete) {
-                    IconButton(
-                        onClick = onDelete,
-                        modifier = Modifier.size(28.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Delete,
-                            contentDescription = "Delete ${channel.name}",
-                            tint = palette.labelTertiary,
-                            modifier = Modifier.size(15.dp),
+                    if (isSwitchingTarget) {
+                        ChannelSwitchRowIndicator(
+                            reducedMotion = reducedMotion,
+                            tint = palette.accentBlue,
                         )
+                    }
+                    if (liveStreamCount > 0) {
+                        LiveBadgePill(count = liveStreamCount)
+                    }
+                    if (unreadBadgeText != null) {
+                        Surface(
+                            shape = CircleShape,
+                            color = palette.unreadBadgeBackground,
+                            modifier = Modifier
+                                .heightIn(min = NeoMumbleTokens.CountBadgeMinHeight)
+                                .semantics {
+                                    contentDescription = "$unreadCount unread messages"
+                                },
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = unreadBadgeText,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.unreadBadgeContent,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    if (channel.maxUsers > 0 || participants.isNotEmpty()) {
+                        val badgeText = if (channel.maxUsers > 0) {
+                            "${participants.size}/${channel.maxUsers}"
+                        } else {
+                            participants.size.toString()
+                        }
+                        Surface(
+                            shape = CircleShape,
+                            color = if (isFull) palette.redGlassCapsule else palette.countBadgeBackground,
+                            modifier = Modifier.heightIn(min = NeoMumbleTokens.CountBadgeMinHeight),
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = badgeText,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isFull) palette.dangerRed else palette.countBadgeContent,
+                                )
+                            }
+                        }
                     }
                 }
             }
+
+            DropdownMenu(
+                expanded = showContextMenu,
+                onDismissRequest = { showContextMenu = false },
+                containerColor = palette.secondaryBackground,
+            ) {
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = if (isActive) "Rejoin Channel" else "Join Channel",
+                            color = palette.labelPrimary,
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(Icons.Default.Login, contentDescription = null, tint = palette.accentBlue)
+                    },
+                    onClick = {
+                        showContextMenu = false
+                        onJoin()
+                    },
+                )
+                if (isActive && allowScreenShare) {
+                    DropdownMenuItem(
+                        text = { Text("Go Live…", color = palette.labelPrimary) },
+                        leadingIcon = {
+                            Icon(Icons.Default.Sensors, contentDescription = null, tint = palette.labelPrimary)
+                        },
+                        onClick = {
+                            showContextMenu = false
+                            onOpenGoLive()
+                        },
+                    )
+                }
+                if (liveStreamCount > 0) {
+                    DropdownMenuItem(
+                        text = { Text("Watch Live", color = palette.labelPrimary) },
+                        leadingIcon = {
+                            Icon(Icons.Default.ScreenShare, contentDescription = null, tint = NeoMumbleTokens.LiveRed)
+                        },
+                        onClick = {
+                            showContextMenu = false
+                            onWatchLive()
+                        },
+                    )
+                }
+                HorizontalDivider(color = palette.glassBorder)
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = "Delete Channel",
+                            color = if (canDelete) palette.dangerRed else palette.labelTertiary,
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Delete,
+                            contentDescription = null,
+                            tint = if (canDelete) palette.dangerRed else palette.labelTertiary,
+                        )
+                    },
+                    enabled = canDelete,
+                    onClick = {
+                        showContextMenu = false
+                        showDeleteConfirm = true
+                    },
+                )
+            }
+        }
+
+        if (showDeleteConfirm) {
+            AlertDialog(
+                onDismissRequest = { showDeleteConfirm = false },
+                containerColor = palette.secondaryBackground,
+                title = { Text("Delete Channel?", color = palette.labelPrimary) },
+                text = {
+                    Text(
+                        text = "This will permanently delete #${channel.name}.",
+                        color = palette.labelSecondary,
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            showDeleteConfirm = false
+                            onDelete()
+                        },
+                    ) {
+                        Text("Delete", color = palette.dangerRed, fontWeight = FontWeight.SemiBold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showDeleteConfirm = false }) {
+                        Text("Cancel", color = palette.labelSecondary)
+                    }
+                },
+            )
         }
 
         // Participant glass rows with speaking rings & per-user gain badges

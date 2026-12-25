@@ -417,7 +417,11 @@ private class FakeLiveMumboApiClient : MumboControlPlaneClient {
 
     override suspend fun listPresence(): List<PresenceParticipant> = emptyList()
 
-    override fun streamEvents(lastEventId: String?, types: List<String>): Flow<PublicEvent> = sseEvents
+    override fun streamEvents(
+        lastEventId: String?,
+        types: List<String>,
+        bearerToken: String?,
+    ): Flow<PublicEvent> = sseEvents
 
     override suspend fun listChannelLiveStreams(
         channelId: String,

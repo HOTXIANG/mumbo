@@ -668,12 +668,18 @@ class ChannelSessionViewModelTest {
         override fun streamEvents(
             lastEventId: String?,
             types: List<String>,
+            bearerToken: String?,
         ): Flow<PublicEvent> {
+            lastSseBearerToken = bearerToken
+            sseTokensSeen.add(bearerToken)
             failSseWith?.let { err ->
                 return flow { throw err }
             }
             return sseEvents
         }
+
+        var lastSseBearerToken: String? = null
+        val sseTokensSeen: MutableList<String?> = mutableListOf()
 
         override suspend fun uploadAttachment(
             joinToken: String,

@@ -65,35 +65,20 @@ class IMessageChatPresentationTest {
     }
 
     @Test
-    fun cornerRadiiMatchAppleMatrix() {
-        assertEquals(
-            BubbleCornerRadii(18f, 18f, 18f, 18f),
-            IMessageChatPresentation.computeCornerRadii(IMessageBubblePosition.SINGLE, isOutgoing = true),
-        )
-        assertEquals(
-            BubbleCornerRadii(18f, 18f, 18f, 5f),
-            IMessageChatPresentation.computeCornerRadii(IMessageBubblePosition.FIRST, isOutgoing = true),
-        )
-        assertEquals(
-            BubbleCornerRadii(18f, 5f, 18f, 5f),
-            IMessageChatPresentation.computeCornerRadii(IMessageBubblePosition.MIDDLE, isOutgoing = true),
-        )
-        assertEquals(
-            BubbleCornerRadii(18f, 5f, 18f, 18f),
-            IMessageChatPresentation.computeCornerRadii(IMessageBubblePosition.LAST, isOutgoing = true),
-        )
-        assertEquals(
-            BubbleCornerRadii(18f, 18f, 5f, 18f),
-            IMessageChatPresentation.computeCornerRadii(IMessageBubblePosition.FIRST, isOutgoing = false),
-        )
-        assertEquals(
-            BubbleCornerRadii(5f, 18f, 5f, 18f),
-            IMessageChatPresentation.computeCornerRadii(IMessageBubblePosition.MIDDLE, isOutgoing = false),
-        )
-        assertEquals(
-            BubbleCornerRadii(5f, 18f, 18f, 18f),
-            IMessageChatPresentation.computeCornerRadii(IMessageBubblePosition.LAST, isOutgoing = false),
-        )
+    fun cornerRadiiAreUniformAcrossAllFourCorners() {
+        val expected = BubbleCornerRadii(18f, 18f, 18f, 18f)
+        for (position in IMessageBubblePosition.entries) {
+            assertEquals(
+                "Outgoing $position must have uniform 18dp corners",
+                expected,
+                IMessageChatPresentation.computeCornerRadii(position, isOutgoing = true),
+            )
+            assertEquals(
+                "Incoming $position must have uniform 18dp corners",
+                expected,
+                IMessageChatPresentation.computeCornerRadii(position, isOutgoing = false),
+            )
+        }
     }
 
     @Test

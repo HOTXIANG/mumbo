@@ -154,4 +154,50 @@ class FakeVoiceTransportTest {
         assertEquals(before, transport.lastCancelledGeneration)
         assertEquals(before + 1L, transport.currentSwitchGeneration)
     }
+
+    @Test
+    fun `local input monitor emits clamped levels while muted and clears on disable and disconnect`() = runTest {
+        val transport = FakeVoiceTransport()
+        transport.setMuted(true)
+        transport.setLocalInputMonitorEnabled(true)
+        assertTrue(transport.localInputMonitorEnabled)
+        assertTrue(transport.state.value.isMuted)
+
+        transport.emitLocalInputMonitorLevel(0.65f, -18.5f)
+        assertEquals(0.65f, transport.state.value.localInputMonitorLevel, 0.001f)
+        assertEquals(-18.5f, transport.state.value.localInputMonitorDbfs, 0.001f)
+
+        transport.emitLocalInputMonitorLevel(1.5f, 12f)
+        assertEquals(1f, transport.state.value.localInputMonitorLevel, 0.001f)
+        assertEquals(0f, transport.state.value.localInputMonitorDbfs, 0.001f)
+
+        transport.setLocalInputMonitorEnabled(false)
+        assertFalse(transport.localInputMonitorEnabled)
+        assertEquals(0f, transport.state.value.localInputMonitorLevel, 0.001f)
+        assertEquals(-60f, transport.state.value.localInputMonitorDbfs, 0.001f)
+
+        transport.setLocalInputMonitorEnabled(true)
+        transport.emitLocalInputMonitorLevel(0.4f, -30f)
+        transport.disconnect()
+        assertFalse(transport.localInputMonitorEnabled)
+        assertEquals(0f, transport.state.value.localInputMonitorLevel, 0.001f)
+        assertEquals(-60f, transport.state.value.localInputMonitorDbfs, 0.001f)
+    }
+
+    @Test
+    fun `computeMicRmsLevelAndDbfs handles silence and full scale PCM safely`() {
+        val silent = ShortArray(256)
+        val (silentLevel, silentDbfs) = computeMicRmsLevelAndDbfs(silent, silent.size)
+        assertEquals(0f, silentLevel, 0.001f)
+        assertEquals(-60f, silentDbfs, 0.001f)
+
+        val loud = ShortArray(256) { Short.MAX_VALUE }
+        val (loudLevel, loudDbfs) = computeMicRmsLevelAndDbfs(loud, loud.size)
+        assertTrue(loudLevel > 0.95f)
+        assertTrue(loudDbfs > -1f && loudDbfs <= 0f)
+
+        val (emptyLevel, emptyDbfs) = computeMicRmsLevelAndDbfs(ShortArray(0), 0)
+        assertEquals(0f, emptyLevel, 0.001f)
+        assertEquals(-60f, emptyDbfs, 0.001f)
+    }
 }

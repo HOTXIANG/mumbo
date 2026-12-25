@@ -142,9 +142,35 @@ fun FullScreenImageGalleryDialog(
     var dismissDragY by remember { mutableFloatStateOf(0f) }
     var isClosing by remember { mutableStateOf(false) }
 
-    // Shared-transition enter/exit progress (`0f` = origin thumbnail, `1f` = fullscreen stage).
+    // Preload ORIGINAL image and real pixel dimensions BEFORE running the open animation so
+    // gallery presentation is single-phase with zero two-stage flicker and zero size jump.
+    val initialAttachmentId = attachmentIds.getOrNull(safeInitialIndex)
+    var initialPreloadReady by remember(initialAttachmentId) { mutableStateOf(false) }
+
     val transitionProgress = remember { Animatable(0f) }
-    LaunchedEffect(reducedMotion) {
+    LaunchedEffect(initialAttachmentId) {
+        if (initialAttachmentId != null && !loadedImages.containsKey(initialAttachmentId)) {
+            try {
+                val bytes = currentLoadBytes(initialAttachmentId, AttachmentVariant.ORIGINAL)
+                val image = withContext(Dispatchers.Default) {
+                    decodeGalleryImage(bytes)
+                }
+                if (image != null) {
+                    loadedImages[initialAttachmentId] = image
+                } else {
+                    failedIds[initialAttachmentId] = true
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                failedIds[initialAttachmentId] = true
+            }
+        }
+        initialPreloadReady = true
+    }
+
+    LaunchedEffect(initialPreloadReady, reducedMotion) {
+        if (!initialPreloadReady) return@LaunchedEffect
         if (reducedMotion) {
             transitionProgress.animateTo(1f, animationSpec = tween(durationMillis = 150))
         } else {
@@ -238,6 +264,7 @@ fun FullScreenImageGalleryDialog(
         onDispose {
             loadedImages.clear()
             failedIds.clear()
+            retryTokens.clear()
             invokeCleanupOnce()
         }
     }
@@ -370,20 +397,14 @@ fun FullScreenImageGalleryDialog(
                         val retryCount = retryTokens[id] ?: 0
                         val isCurrentPage = page == pagerState.currentPage
 
-                        LaunchedEffect(id, retryCount) {
+                        LaunchedEffect(id, retryCount, initialPreloadReady) {
+                            if (id == initialAttachmentId && !initialPreloadReady) return@LaunchedEffect
                             if (loadedImages.containsKey(id)) return@LaunchedEffect
                             failedIds.remove(id)
                             try {
                                 val bytes = currentLoadBytes(id, AttachmentVariant.ORIGINAL)
                                 val image = withContext(Dispatchers.Default) {
-                                    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                                        ?: return@withContext null
-                                    DecodedGalleryImage(
-                                        bitmap = bitmap.asImageBitmap(),
-                                        width = bitmap.width,
-                                        height = bitmap.height,
-                                        sizeBytes = bytes.size.toLong(),
-                                    )
+                                    decodeGalleryImage(bytes)
                                 }
                                 if (image != null) {
                                     loadedImages[id] = image
@@ -645,6 +666,21 @@ fun FullScreenImageGalleryDialog(
             }
         }
     }
+}
+
+private fun decodeGalleryImage(bytes: ByteArray): DecodedGalleryImage? {
+    if (bytes.isEmpty()) return null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+    val width = if (bounds.outWidth > 0) bounds.outWidth else bitmap.width
+    val height = if (bounds.outHeight > 0) bounds.outHeight else bitmap.height
+    return DecodedGalleryImage(
+        bitmap = bitmap.asImageBitmap(),
+        width = width,
+        height = height,
+        sizeBytes = bytes.size.toLong(),
+    )
 }
 
 internal fun formatAttachmentByteCount(bytes: Long): String {
