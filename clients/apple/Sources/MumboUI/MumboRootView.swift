@@ -713,11 +713,14 @@ public struct MumboWorkspaceView: View {
                     },
                     onWatchLive: { channel in
                         selectedChannelID = channel.id
+                        guard store.activeChannelID == channel.id else {
+                            Task { await store.joinChannel(channel, isUserInitiated: true) }
+                            return
+                        }
                         if let firstStream = store.activeLiveStreams(for: channel.id).first,
                            let trackSID = firstStream.trackSID {
                             Task { await store.watchLiveTrack(trackID: trackSID) }
-                        } else if store.activeChannelID == channel.id,
-                                  let firstTrack = store.remoteVideoTracks.first {
+                        } else if let firstTrack = store.remoteVideoTracks.first {
                             Task { await store.watchLiveTrack(trackID: firstTrack.id) }
                         }
                     },

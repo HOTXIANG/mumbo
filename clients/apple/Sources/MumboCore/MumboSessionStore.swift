@@ -1678,6 +1678,7 @@ public final class MumboSessionStore: ObservableObject {
             }
             if activeChannelID != nil || connectionState != .disconnected || isSwitchingServerOrIdentity {
                 cancelActiveChannelSwitch()
+                resetLiveStageSessionState()
                 await voiceTransport.disconnect()
                 activeChannelID = nil
             }
@@ -2118,6 +2119,10 @@ public final class MumboSessionStore: ObservableObject {
                     generation: generation
                 )
 
+                let previousChannelID = self.activeChannelID
+                if previousChannelID != channel.id {
+                    self.resetLiveStageSessionState()
+                }
                 self.activeChannelID = channel.id
                 self.activeJoinToken = tokenResponse.token
                 self.voiceTransport.setChannelMediaACL(channel.mediaACL)
@@ -2237,14 +2242,7 @@ public final class MumboSessionStore: ObservableObject {
     public func leaveChannel() async {
         cancelActiveChannelSwitch()
         guard activeChannelID != nil || connectionState != .disconnected else { return }
-        wipeActiveWhipSecret()
-        activeWhipSession = nil
-        whipError = nil
-        whipPasswordRequiredChannelID = nil
-        isGoLiveSheetPresented = false
-        activeWatchedTrackIDs = []
-        focusedStageTrackID = nil
-        stageLayoutMode = .hidden
+        resetLiveStageSessionState()
         if loopbackMode.isActive {
             await stopLoopback(silent: true)
         }
@@ -2609,6 +2607,7 @@ public final class MumboSessionStore: ObservableObject {
         defer { isLoading = false }
 
         if activeChannelID == id {
+            resetLiveStageSessionState()
             await voiceTransport.disconnect()
             activeChannelID = nil
             syncFromTransport()
@@ -3845,14 +3844,26 @@ public final class MumboSessionStore: ObservableObject {
         screenShareCaptureBackend = voiceTransport.screenShareCaptureBackend
         remoteVideoTracks = voiceTransport.remoteVideoTracks
         let presentIDs = Set(remoteVideoTracks.map(\.id))
-        let subscribedIDs = Set(remoteVideoTracks.filter(\.isSubscribed).map(\.id))
-        activeWatchedTrackIDs = activeWatchedTrackIDs.intersection(presentIDs).union(subscribedIDs)
+        // Do NOT union transport-side `isSubscribed` unconditionally into `activeWatchedTrackIDs`;
+        // keep watch intent strictly controlled by explicit `watchLiveTrack` / capped `autoWatchLiveStreams`.
+        activeWatchedTrackIDs = activeWatchedTrackIDs.intersection(presentIDs)
         if let focused = focusedStageTrackID, !presentIDs.contains(focused) {
             focusedStageTrackID = activeWatchedTrackIDs.first ?? remoteVideoTracks.first?.id
         }
         if !remoteVideoTracks.isEmpty && stageLayoutMode == .hidden {
             stageLayoutMode = .inline
         }
+    }
+
+    private func resetLiveStageSessionState() {
+        wipeActiveWhipSecret()
+        activeWhipSession = nil
+        whipError = nil
+        whipPasswordRequiredChannelID = nil
+        isGoLiveSheetPresented = false
+        activeWatchedTrackIDs = []
+        focusedStageTrackID = nil
+        stageLayoutMode = .hidden
     }
 
     // MARK: - LiveStage & WHIP Controls (#486)
@@ -3904,7 +3915,7 @@ public final class MumboSessionStore: ObservableObject {
             channelLiveMetaByChannel[channelID] = response.meta
             if channelID == activeChannelID {
                 applyAutoWatchPolicyIfNeeded(for: channelID, maxConcurrent: response.maxConcurrentStreams)
-                if !response.streams.isEmpty && stageLayoutMode == .hidden {
+                if response.streams.contains(where: \.isActive) && stageLayoutMode == .hidden {
                     stageLayoutMode = .inline
                 }
             }
@@ -4745,6 +4756,7 @@ public final class MumboSessionStore: ObservableObject {
            voiceTransport.mediaPlaneState == .disconnected {
             // Retain activeChannelID continuity during an in-flight warm switch so the UI never flashes disconnected.
             if activeChannelID != nil, !channelSwitchTransition.isSwitching {
+                resetLiveStageSessionState()
                 activeChannelID = nil
             }
             if isRecording {
@@ -5419,6 +5431,7 @@ public final class MumboSessionStore: ObservableObject {
             if let targetID, !targetID.isEmpty {
                 channels.removeAll { $0.id == targetID }
                 if activeChannelID == targetID {
+                    resetLiveStageSessionState()
                     await voiceTransport.disconnect()
                     activeChannelID = nil
                     syncFromTransport()

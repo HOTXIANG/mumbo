@@ -423,7 +423,7 @@ public struct LiveStageView: View {
                     .frame(width: 26, height: 26)
             }
             .buttonStyle(.plain)
-            .foregroundStyle(showStatsHUD ? Color.accentColor : .white)
+            .foregroundStyle(showStatsHUD ? .cyan : .white)
             .help("Toggle video QoS stats")
             .accessibilityLabel(showStatsHUD ? "Hide stream stats" : "Show stream stats")
 

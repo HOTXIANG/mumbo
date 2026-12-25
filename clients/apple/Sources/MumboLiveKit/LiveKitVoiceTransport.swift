@@ -458,7 +458,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     public static func makeConnectOptions(from options: VoiceConnectionOptions) -> ConnectOptions {
         ConnectOptions(
-            autoSubscribe: true,
+            autoSubscribe: false,
             reconnectAttempts: options.autoReconnect ? 10 : 0,
             iceTransportPolicy: options.forceRelay ? .relay : .all
         )
@@ -857,6 +857,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 await newRoom.disconnect()
                 return
             }
+
+            // Enforce on-demand video subscription: auto-subscribe audio tracks only.
+            await subscribeExistingAudioTracks(in: newRoom)
 
             try await registerStructuredHandlers(on: newRoom)
             LiveKitAudioRackBridge.shared.attachProcessors()
@@ -2228,26 +2231,55 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     private func applyRemoteStreamAudioState(trackID: String) {
         guard let room else { return }
-        let uiVolume = remoteStreamAudioVolumes[trackID] ?? 1.0
-        let isMuted = remoteStreamAudioMutedIDs.contains(trackID)
-        let liveKitVolume = isMuted ? 0.0 : min(10.0, max(0.0, uiVolume))
-
+        var updates: [(RemoteAudioTrack, Double)] = []
         for remote in room.remoteParticipants.values {
-            // Match either directly by audio track SID or by associated video track SID on same participant.
             let matchedVideo = remote.trackPublications.values.first {
                 $0.kind == .video && $0.sid.stringValue == trackID
             }
             for pub in remote.trackPublications.values where pub.kind == .audio {
                 let isDirectAudioMatch = pub.sid.stringValue == trackID
-                let isStreamAudioForVideo = (matchedVideo != nil) && (
-                    pub.source == .screenShareAudio || Self.isWhipParticipant(remote)
-                )
+                let isStreamAudioForVideo = (matchedVideo != nil) && Self.isStreamAudioPublication(pub, on: remote)
                 guard isDirectAudioMatch || isStreamAudioForVideo else { continue }
                 if let audioTrack = pub.track as? RemoteAudioTrack {
-                    audioTrack.volume = liveKitVolume
+                    let volume = effectiveStreamAudioVolume(for: pub, on: remote)
+                    updates.append((audioTrack, volume))
                 }
             }
         }
+        // Route through the serial volume update queue so there is zero race with voice/ducking updates.
+        enqueueRemoteVolumeUpdates(updates)
+    }
+
+    private func subscribeExistingAudioTracks(in room: Room) async {
+        for remote in room.remoteParticipants.values {
+            for publication in remote.trackPublications.values {
+                guard publication.kind == .audio, !publication.isSubscribed else { continue }
+                if let remotePub = publication as? RemoteTrackPublication {
+                    try? await remotePub.set(subscribed: true)
+                }
+            }
+        }
+    }
+
+    private static func isStreamAudioPublication(_ publication: TrackPublication, on participant: RemoteParticipant) -> Bool {
+        publication.source == .screenShareAudio || isWhipParticipant(participant)
+    }
+
+    private func effectiveStreamAudioVolume(for publication: TrackPublication, on participant: RemoteParticipant) -> Double {
+        if isDeafened {
+            return 0.0
+        }
+        let audioSID = publication.sid.stringValue
+        let associatedVideoSID = participant.trackPublications.values.first { $0.kind == .video }?.sid.stringValue
+        let isMuted = remoteStreamAudioMutedIDs.contains(audioSID)
+            || (associatedVideoSID.map { remoteStreamAudioMutedIDs.contains($0) } ?? false)
+        if isMuted {
+            return 0.0
+        }
+        let uiVolume = remoteStreamAudioVolumes[audioSID]
+            ?? associatedVideoSID.flatMap { remoteStreamAudioVolumes[$0] }
+            ?? 1.0
+        return min(10.0, max(0.0, uiVolume.isFinite ? uiVolume : 1.0))
     }
 
     private static func isWhipParticipant(_ participant: RemoteParticipant) -> Bool {
@@ -4524,6 +4556,26 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         updateDuckingAndPlayoutVolumes(in: room)
     }
 
+    fileprivate func handleRoomDidPublishRemoteTrack(
+        sourceRoom: Room?,
+        participant: RemoteParticipant,
+        publication: RemoteTrackPublication
+    ) {
+        guard let room, let sourceRoom, sourceRoom === room else { return }
+        if publication.kind == .audio && !publication.isSubscribed {
+            // Auto-subscribe audio tracks only; video tracks remain on-demand.
+            Task { @MainActor [weak self, weak sourceRoom] in
+                try? await publication.set(subscribed: true)
+                guard let self, let activeRoom = self.room, let sourceRoom, sourceRoom === activeRoom else { return }
+                self.rebuildParticipants()
+                self.updateDuckingAndPlayoutVolumes(in: activeRoom)
+            }
+            return
+        }
+        rebuildParticipants()
+        updateDuckingAndPlayoutVolumes(in: room)
+    }
+
     fileprivate func handleRoomDidSubscribeRemoteTrack(
         sourceRoom: Room?,
         participant: RemoteParticipant,
@@ -5533,6 +5585,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             return participant.trackPublications.values.compactMap { publication -> (RemoteAudioTrack, Double)? in
                 guard publication.kind == .audio,
                       let track = publication.track as? RemoteAudioTrack else { return nil }
+                // Keep stream audio (screenShareAudio / WHIP) independent from voice playout & priority ducking.
+                if Self.isStreamAudioPublication(publication, on: participant) {
+                    return (track, effectiveStreamAudioVolume(for: publication, on: participant))
+                }
                 return (track, volume)
             }
         }
@@ -5751,7 +5807,9 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
     }
 
     func room(_ room: Room, participant: RemoteParticipant, didPublishTrack publication: RemoteTrackPublication) {
-        notifyParticipantsChanged(from: room)
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleRoomDidPublishRemoteTrack(sourceRoom: sourceRoom, participant: participant, publication: publication)
+        }
     }
 
     func room(_ room: Room, participant: RemoteParticipant, didUnpublishTrack publication: RemoteTrackPublication) {

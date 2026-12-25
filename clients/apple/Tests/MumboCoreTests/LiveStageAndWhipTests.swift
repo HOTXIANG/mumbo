@@ -302,6 +302,120 @@ final class LiveStageAndWhipTests: XCTestCase {
         XCTAssertTrue(started3)
         await store.handleApplicationWillTerminate()
         XCTAssertNil(store.activeWhipSession)
+
+        // Recreate & verify unexpected disconnect wipes secret and clears session
+        await store.joinChannel(channel, isUserInitiated: true)
+        let started4 = await store.startWhipIngress(title: "Demo 4", preset: .bypass)
+        XCTAssertTrue(started4)
+        XCTAssertTrue(store.activeWhipSession?.hasLiveSecret == true)
+        await mockTransport.disconnect()
+        XCTAssertNil(store.activeWhipSession)
+    }
+
+    @MainActor
+    func testChannelSwitchWipesWhipSecretAndReconnectClearsSession() async throws {
+        StubLiveStageURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            let statusCode = (path.hasSuffix("/live/whip") && request.httpMethod == "POST") ? 201 : 200
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: statusCode,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            if path.hasSuffix("/live/whip") && request.httpMethod == "POST" {
+                let body = """
+                {"ingress_id":"IN_sw","channel_id":"studio-a","room_name":"mumbo-studio-a","participant_identity":"whip-sw","owner_identity":"alice","title":"Switch Test","preset":"bypass","enable_transcoding":false,"whip_url":"https://whip.demo.local/w","stream_key":"secret_before_switch","has_stream_key":true,"status":"pending","created_at":"2026-12-25T12:00:00Z"}
+                """
+                return (response, Data(body.utf8))
+            }
+            if path.contains("/live") {
+                let body = """
+                {"channel_id":"studio-a","room_name":"mumbo-studio-a","e2ee_enabled":false,"whip_available":true,"max_concurrent_streams":2,"active_count":0,"streams":[]}
+                """
+                return (response, Data(body.utf8))
+            }
+            if path.hasSuffix("/token") {
+                let ch = path.contains("studio-b") ? "studio-b" : "studio-a"
+                let body = """
+                {"url":"ws://demo.local:7880","token":"jwt-\(ch)","room_name":"mumbo-\(ch)","channel_id":"\(ch)","identity":"alice","display_name":"Alice","expires_at":"2026-12-25T13:00:00Z"}
+                """
+                return (response, Data(body.utf8))
+            }
+            if path.hasSuffix("/channels") {
+                let body = """
+                {"channels":[{"id":"studio-a","parent_id":"","name":"Studio A","description":"","position":0,"max_users":0,"temporary":false,"has_password":false,"room_name":"mumbo-studio-a","allow_screen_share":true,"allow_video":false,"e2ee_enabled":false,"created_at":"2026-12-25T00:00:00Z"},{"id":"studio-b","parent_id":"","name":"Studio B","description":"","position":1,"max_users":0,"temporary":false,"has_password":false,"room_name":"mumbo-studio-b","allow_screen_share":true,"allow_video":false,"e2ee_enabled":false,"created_at":"2026-12-25T00:00:00Z"}]}
+                """
+                return (response, Data(body.utf8))
+            }
+            if path.hasSuffix("/presence") {
+                return (response, Data("{\"participants\":[]}".utf8))
+            }
+            if path.hasSuffix("/server") {
+                let body = """
+                {"server_id":"srv-1","name":"Demo Server","version":"1.0","protocol_version":"1","livekit_url":"ws://demo.local:7880","root_channel_id":"studio-a","channel_count":2}
+                """
+                return (response, Data(body.utf8))
+            }
+            return (response, Data("{}".utf8))
+        }
+
+        let defaults = UserDefaults(suiteName: "mumbo.livestage.switch.\(UUID().uuidString)")!
+        let prefs = MumboPreferencesStore(userDefaults: defaults)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubLiveStageURLProtocol.self]
+        let stubSession = URLSession(configuration: config)
+        let mockTransport = MockVoiceTransport()
+        let store = MumboSessionStore(
+            voiceTransport: mockTransport,
+            userDefaults: defaults,
+            preferences: prefs,
+            eventStreamFactory: { _, _ in AsyncThrowingStream { $0.finish() } },
+            apiClientFactory: { MumboAPIClient(baseURL: $0, session: stubSession) }
+        )
+        let bookmark = MumboServerBookmark(name: "Demo Server", baseURLString: "http://demo.local:8080", identity: "alice", displayName: "Alice")
+        await store.connect(to: bookmark, autoJoinRoot: false)
+        let chA = store.channels[0]
+        let chB = store.channels[1]
+
+        // Channel switch wipes active WHIP session & secret
+        await store.joinChannel(chA, isUserInitiated: true)
+        let started = await store.startWhipIngress(title: "Switch Test", preset: .bypass)
+        XCTAssertTrue(started)
+        XCTAssertTrue(store.activeWhipSession?.hasLiveSecret == true)
+        await store.joinChannel(chB, isUserInitiated: true)
+        XCTAssertEqual(store.activeChannelID, "studio-b")
+        XCTAssertNil(store.activeWhipSession)
+
+        // Same-server reconnect wipes active WHIP session & secret
+        let started2 = await store.startWhipIngress(title: "Reconnect Test", preset: .bypass)
+        XCTAssertTrue(started2)
+        await store.connect(to: bookmark, autoJoinRoot: false)
+        XCTAssertNil(store.activeWhipSession)
+    }
+
+    @MainActor
+    func testSyncMediaDoesNotAutoWatchTransportSubscribedVideoTracks() async throws {
+        let defaults = UserDefaults(suiteName: "mumbo.livestage.sync.\(UUID().uuidString)")!
+        let prefs = MumboPreferencesStore(userDefaults: defaults)
+        XCTAssertFalse(prefs.autoWatchLiveStreams)
+        let mockTransport = MockVoiceTransport()
+        let store = MumboSessionStore(voiceTransport: mockTransport, userDefaults: defaults, preferences: prefs)
+        let token = JoinTokenResponse(
+            url: "ws://demo.local:7880",
+            token: "jwt",
+            channelID: "studio-a",
+            roomName: "mumbo-studio-a",
+            identity: "alice",
+            displayName: "Alice",
+            expiresAt: "2026-12-25T13:00:00Z"
+        )
+        try await mockTransport.connect(using: token)
+        store.applyJoinedChannel(channelID: "studio-a")
+        mockTransport.simulateRemoteVideoTrack(
+            RemoteVideoTrackInfo(id: "TR_auto", participantID: "bob", source: .screenShare, isSubscribed: true)
+        )
+        XCTAssertTrue(store.activeWatchedTrackIDs.isEmpty)
     }
 
     @MainActor
