@@ -292,6 +292,373 @@ public sealed class MumboApiClient
         }
     }
 
+    /// <summary>
+    /// Uploads an image attachment via <c>POST /api/v1/attachments</c> using <c>multipart/form-data</c>.
+    /// Sends the bearer join token strictly to the configured server origin and never leaks it in errors.
+    /// </summary>
+    public async Task<AttachmentResponse> UploadAttachmentAsync(
+        byte[] data,
+        string mimeType,
+        string fileName,
+        string bearerToken,
+        string? channelId = null,
+        string? recipientIdentity = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(data);
+        if (data.Length == 0)
+        {
+            throw new ArgumentException("Attachment payload must not be empty.", nameof(data));
+        }
+
+        if (data.Length > AttachmentUploadLimits.MaxUploadBytes)
+        {
+            throw new MumboApiException(
+                HttpStatusCode.RequestEntityTooLarge,
+                "payload_too_large",
+                $"Attachment exceeds maximum allowed size of {AttachmentUploadLimits.FormatFileSize(AttachmentUploadLimits.MaxUploadBytes)}.");
+        }
+
+        string normalizedMime = AttachmentUploadLimits.NormalizeMimeType(mimeType);
+        if (!AttachmentUploadLimits.IsAllowedMimeType(normalizedMime))
+        {
+            throw new MumboApiException(
+                HttpStatusCode.UnsupportedMediaType,
+                "unsupported_media_type",
+                "Only PNG, JPEG, WebP, and GIF image attachments are supported.");
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        Uri targetUri = BuildUri("api/v1/attachments");
+        EnsureSameOrigin(targetUri);
+
+        using var form = new MultipartFormDataContent();
+        if (!string.IsNullOrWhiteSpace(channelId))
+        {
+            form.Add(new StringContent(channelId.Trim()), "channel_id");
+        }
+
+        if (!string.IsNullOrWhiteSpace(recipientIdentity))
+        {
+            form.Add(new StringContent(recipientIdentity.Trim()), "recipient_identity");
+        }
+
+        var fileContent = new ByteArrayContent(data);
+        fileContent.Headers.ContentType = new MediaTypeHeaderValue(normalizedMime);
+        form.Add(fileContent, "file", SanitizeUploadFileName(fileName));
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, targetUri)
+        {
+            Content = form,
+        };
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        AttachmentResponse attachment = await ReadJsonOrThrowAsync<AttachmentResponse>(
+            response, cancellationToken, rawToken).ConfigureAwait(false);
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachment.Id))
+        {
+            throw new InvalidDataException("Server returned an invalid attachment ID.");
+        }
+
+        return attachment;
+    }
+
+    /// <summary>
+    /// Downloads an authenticated attachment (<c>original</c> or <c>thumb</c>) via
+    /// <c>GET /api/v1/attachments/{id}?variant=...</c>, supporting <c>If-None-Match</c> ETag revalidation,
+    /// <c>X-Content-Type-Options: nosniff</c>, MIME allowlist validation, and bounded byte streaming.
+    /// </summary>
+    public async Task<AttachmentDownloadResult> DownloadAttachmentAsync(
+        string attachmentId,
+        string bearerToken,
+        AttachmentVariant variant = AttachmentVariant.Original,
+        string? ifNoneMatch = null,
+        int maxResponseBytes = AttachmentUploadLimits.MaxUploadBytes,
+        CancellationToken cancellationToken = default)
+    {
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            throw new ArgumentException("Attachment ID must match ^att_[0-9a-f]{32}$.", nameof(attachmentId));
+        }
+
+        if (maxResponseBytes <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxResponseBytes), "Maximum response bytes must be positive.");
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        string encodedId = Uri.EscapeDataString(attachmentId);
+        Uri targetUri = BuildUri($"api/v1/attachments/{encodedId}?variant={variant.ToWireName()}");
+        EnsureSameOrigin(targetUri);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, targetUri);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+        if (!string.IsNullOrWhiteSpace(ifNoneMatch))
+        {
+            string sanitizedEtag = SanitizeHeaderValue(ifNoneMatch);
+            if (sanitizedEtag.Length > 0)
+            {
+                request.Headers.TryAddWithoutValidation("If-None-Match", sanitizedEtag);
+            }
+        }
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(
+            request,
+            HttpCompletionOption.ResponseHeadersRead,
+            cancellationToken).ConfigureAwait(false);
+
+        string? eTag = ReadETag(response);
+        if (response.StatusCode == HttpStatusCode.NotModified)
+        {
+            return AttachmentDownloadResult.NotModified(eTag);
+        }
+
+        if (!response.IsSuccessStatusCode)
+        {
+            throw await BuildApiExceptionAsync(response, cancellationToken, rawToken).ConfigureAwait(false);
+        }
+
+        if (response.Headers.TryGetValues("X-Content-Type-Options", out IEnumerable<string>? nosniffValues)
+            && !nosniffValues.Any(v => string.Equals(v.Trim(), "nosniff", StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new InvalidDataException("Attachment response violated X-Content-Type-Options: nosniff policy.");
+        }
+
+        string normalizedMime = AttachmentUploadLimits.NormalizeMimeType(
+            response.Content.Headers.ContentType?.MediaType);
+        if (!AttachmentUploadLimits.IsAllowedMimeType(normalizedMime))
+        {
+            throw new MumboApiException(
+                HttpStatusCode.UnsupportedMediaType,
+                "unsupported_media_type",
+                "Server returned a disallowed attachment content type.");
+        }
+
+        if (response.Content.Headers.ContentLength is long contentLength && contentLength > maxResponseBytes)
+        {
+            throw new MumboApiException(
+                HttpStatusCode.RequestEntityTooLarge,
+                "payload_too_large",
+                $"Attachment download exceeds maximum allowed size of {AttachmentUploadLimits.FormatFileSize(maxResponseBytes)}.");
+        }
+
+        byte[] bytes = await ReadBoundedBytesAsync(response.Content, maxResponseBytes, cancellationToken)
+            .ConfigureAwait(false);
+        return AttachmentDownloadResult.FromData(bytes, normalizedMime, eTag);
+    }
+
+    /// <summary>Posts a persistent channel message with optional validated image attachment IDs.</summary>
+    public async Task<MessageMutationResponse> SendChannelMessageAsync(
+        string channelId,
+        CreateMessageRequest request,
+        string bearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        ArgumentNullException.ThrowIfNull(request);
+        if (string.IsNullOrWhiteSpace(request.ClientMsgId))
+        {
+            throw new ArgumentException("client_msg_id must not be empty.", nameof(request));
+        }
+
+        int attachmentCount = request.AttachmentIds?.Count ?? 0;
+        if (attachmentCount > AttachmentUploadLimits.MaxAttachmentsPerMessage)
+        {
+            throw new ArgumentException(
+                $"A message may include at most {AttachmentUploadLimits.MaxAttachmentsPerMessage} attachments.",
+                nameof(request));
+        }
+
+        if (request.AttachmentIds is not null)
+        {
+            foreach (string id in request.AttachmentIds)
+            {
+                if (!AttachmentUploadLimits.IsValidAttachmentId(id))
+                {
+                    throw new ArgumentException($"Invalid attachment ID '{id}'.", nameof(request));
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(request.Body) && attachmentCount == 0)
+        {
+            throw new ArgumentException("Message body or at least one attachment is required.", nameof(request));
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        string encodedId = Uri.EscapeDataString(channelId.Trim());
+        Uri targetUri = BuildUri($"api/v1/channels/{encodedId}/messages");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
+        {
+            Content = JsonContent.Create(request, options: JsonOptions),
+        };
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<MessageMutationResponse>(response, cancellationToken, rawToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Lists paginated channel message history (newest-first).</summary>
+    public async Task<MessageListResponse> ListChannelMessagesAsync(
+        string channelId,
+        string? before = null,
+        int limit = 50,
+        string? bearerToken = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        int boundedLimit = Math.Clamp(limit, 1, 100);
+        string encodedId = Uri.EscapeDataString(channelId.Trim());
+        string query = string.IsNullOrWhiteSpace(before)
+            ? $"limit={boundedLimit}"
+            : $"before={Uri.EscapeDataString(before.Trim())}&limit={boundedLimit}";
+        Uri targetUri = BuildUri($"api/v1/channels/{encodedId}/messages?{query}");
+        EnsureSameOrigin(targetUri);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, targetUri);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        string? rawToken = null;
+        if (!string.IsNullOrWhiteSpace(bearerToken))
+        {
+            rawToken = ExtractBearerToken(bearerToken);
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+        }
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<MessageListResponse>(response, cancellationToken, rawToken)
+            .ConfigureAwait(false);
+    }
+
+    private void EnsureSameOrigin(Uri targetUri)
+    {
+        if (Uri.Compare(
+                _baseUri,
+                targetUri,
+                UriComponents.SchemeAndServer,
+                UriFormat.Unescaped,
+                StringComparison.OrdinalIgnoreCase) != 0)
+        {
+            throw new InvalidOperationException("Refusing to send request to a different server origin.");
+        }
+    }
+
+    private static string ExtractBearerToken(string bearerToken)
+    {
+        string trimmed = (bearerToken ?? string.Empty).Trim();
+        if (trimmed.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed["Bearer ".Length..].Trim();
+        }
+
+        if (trimmed.Length == 0 || trimmed.Contains('\r') || trimmed.Contains('\n'))
+        {
+            throw new MumboApiException(
+                HttpStatusCode.Unauthorized,
+                "unauthorized",
+                "A valid bearer join token is required.");
+        }
+
+        return trimmed;
+    }
+
+    private static string SanitizeUploadFileName(string? fileName)
+    {
+        string baseName = string.IsNullOrWhiteSpace(fileName) ? "image.jpg" : Path.GetFileName(fileName);
+        var chars = new char[baseName.Length];
+        int count = 0;
+        foreach (char c in baseName)
+        {
+            if (c is '"' or '\r' or '\n' or '/' or '\\')
+            {
+                chars[count++] = '_';
+            }
+            else if (!char.IsControl(c))
+            {
+                chars[count++] = c;
+            }
+        }
+
+        string cleaned = new string(chars, 0, count).Trim();
+        return cleaned.Length > 0 ? cleaned : "image.jpg";
+    }
+
+    private static string SanitizeHeaderValue(string value) =>
+        value.Replace("\r", string.Empty, StringComparison.Ordinal)
+            .Replace("\n", string.Empty, StringComparison.Ordinal)
+            .Trim();
+
+    private static string? ReadETag(HttpResponseMessage response)
+    {
+        if (response.Headers.ETag is { } parsed)
+        {
+            return parsed.ToString();
+        }
+
+        return response.Headers.TryGetValues("ETag", out IEnumerable<string>? values)
+            ? values.FirstOrDefault()?.Trim()
+            : null;
+    }
+
+    private static async Task<byte[]> ReadBoundedBytesAsync(
+        HttpContent content,
+        int maxBytes,
+        CancellationToken cancellationToken)
+    {
+        await using Stream stream = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var output = new MemoryStream();
+        byte[] buffer = new byte[16 * 1024];
+        long total = 0;
+
+        while (true)
+        {
+            int read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                break;
+            }
+
+            total += read;
+            if (total > maxBytes)
+            {
+                throw new MumboApiException(
+                    HttpStatusCode.RequestEntityTooLarge,
+                    "payload_too_large",
+                    $"Attachment download exceeds maximum allowed size of {AttachmentUploadLimits.FormatFileSize(maxBytes)}.");
+            }
+
+            output.Write(buffer, 0, read);
+        }
+
+        return output.ToArray();
+    }
+
+    private static string RedactToken(string text, string? secretToken)
+    {
+        if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(secretToken))
+        {
+            return text;
+        }
+
+        return text.Replace(secretToken, "[REDACTED]", StringComparison.Ordinal);
+    }
+
     private Uri BuildUri(string relativePath) => new(_baseUri, relativePath);
 
     private static string NormalizeBaseUrl(string baseUrl)
@@ -302,11 +669,12 @@ public sealed class MumboApiClient
 
     private static async Task<T> ReadJsonOrThrowAsync<T>(
         HttpResponseMessage response,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? redactedToken = null)
     {
         if (!response.IsSuccessStatusCode)
         {
-            throw await BuildApiExceptionAsync(response, cancellationToken).ConfigureAwait(false);
+            throw await BuildApiExceptionAsync(response, cancellationToken, redactedToken).ConfigureAwait(false);
         }
 
         T? value = await response.Content.ReadFromJsonAsync<T>(JsonOptions, cancellationToken)
@@ -317,7 +685,8 @@ public sealed class MumboApiClient
 
     private static async Task<MumboApiException> BuildApiExceptionAsync(
         HttpResponseMessage response,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? redactedToken = null)
     {
         string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -325,7 +694,10 @@ public sealed class MumboApiClient
             ApiErrorEnvelope? envelope = JsonSerializer.Deserialize<ApiErrorEnvelope>(body, JsonOptions);
             if (envelope?.Error is not null)
             {
-                return new MumboApiException(response.StatusCode, envelope.Error.Code, envelope.Error.Message);
+                return new MumboApiException(
+                    response.StatusCode,
+                    envelope.Error.Code,
+                    RedactToken(envelope.Error.Message, redactedToken));
             }
         }
         catch (JsonException)
@@ -334,6 +706,6 @@ public sealed class MumboApiClient
         }
 
         string fallback = string.IsNullOrWhiteSpace(body) ? response.ReasonPhrase ?? "Request failed" : body;
-        return new MumboApiException(response.StatusCode, "http_error", fallback);
+        return new MumboApiException(response.StatusCode, "http_error", RedactToken(fallback, redactedToken));
     }
 }

@@ -63,13 +63,18 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private readonly Func<string, MumboApiClient> _clientFactory;
     private readonly TimeSpan _presencePollInterval;
     private readonly ReconnectPolicy _eventReconnectPolicy;
+    private readonly MumboAttachmentCache _attachmentCache;
     private readonly List<ServerBookmark> _bookmarks = [];
     private readonly Dictionary<string, List<ChatMessage>> _chatMessagesByChannel =
+        new(StringComparer.Ordinal);
+    private readonly Dictionary<string, AttachmentResponse> _attachmentMetadataById =
         new(StringComparer.Ordinal);
     private readonly Dictionary<string, ParticipantAudioPreference> _participantAudioPreferences =
         new(StringComparer.Ordinal);
 
     private MumboApiClient? _apiClient;
+    private string? _activeJoinToken;
+    private string? _activeJoinTokenChannelId;
     private CancellationTokenSource? _presencePollCts;
     private Task? _presencePollTask;
     private bool _disposed;
@@ -144,12 +149,14 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         ReconnectPolicy? eventReconnectPolicy = null,
         TimeSpan? presencePollInterval = null,
         IAudioDevicePreferenceStore? audioDevicePreferenceStore = null,
-        IAudioDeviceEnumerator? audioDeviceEnumerator = null)
+        IAudioDeviceEnumerator? audioDeviceEnumerator = null,
+        MumboAttachmentCache? attachmentCache = null)
     {
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
         _bookmarkStore = bookmarkStore;
         _audioDevicePreferenceStore = audioDevicePreferenceStore;
         _audioDeviceEnumerator = audioDeviceEnumerator;
+        _attachmentCache = attachmentCache ?? new MumboAttachmentCache();
         _clientFactory = clientFactory ?? (url => new MumboApiClient(url));
         TimeSpan resolvedInterval = presencePollInterval ?? DefaultPresencePollInterval;
         if (resolvedInterval <= TimeSpan.Zero)
@@ -1021,6 +1028,267 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         return true;
     }
 
+    public MumboAttachmentCache AttachmentCache => _attachmentCache;
+
+    internal bool HasActiveJoinToken
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return !string.IsNullOrEmpty(_activeJoinToken);
+            }
+        }
+    }
+
+    public AttachmentResponse? GetAttachmentMetadata(string? attachmentId)
+    {
+        if (string.IsNullOrWhiteSpace(attachmentId))
+        {
+            return null;
+        }
+
+        lock (_stateSync)
+        {
+            return _attachmentMetadataById.TryGetValue(attachmentId, out AttachmentResponse? meta)
+                ? meta
+                : null;
+        }
+    }
+
+    public void RememberAttachmentMetadata(AttachmentResponse attachment)
+    {
+        ArgumentNullException.ThrowIfNull(attachment);
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachment.Id))
+        {
+            return;
+        }
+
+        lock (_stateSync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _attachmentMetadataById[attachment.Id] = attachment;
+        }
+    }
+
+    /// <summary>
+    /// Uploads an image attachment using the in-memory channel join JWT without logging or caching the token.
+    /// </summary>
+    public async Task<AttachmentResponse> UploadPendingAttachmentAsync(
+        byte[] data,
+        string mimeType,
+        string fileName,
+        string? channelId = null,
+        CancellationToken cancellationToken = default)
+    {
+        MumboApiClient client = RequireClient();
+        string token = RequireJoinToken();
+        string? targetChannelId = !string.IsNullOrWhiteSpace(channelId) ? channelId.Trim() : ActiveChannelId;
+
+        AttachmentResponse uploaded = await client.UploadAttachmentAsync(
+            data: data,
+            mimeType: mimeType,
+            fileName: fileName,
+            bearerToken: token,
+            channelId: targetChannelId,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        RememberAttachmentMetadata(uploaded);
+        return uploaded;
+    }
+
+    /// <summary>
+    /// Downloads an authenticated attachment variant (<c>thumb</c> or <c>original</c>),
+    /// reusing <see cref="MumboAttachmentCache"/> with <c>If-None-Match</c> ETag revalidation.
+    /// </summary>
+    public async Task<byte[]> LoadAttachmentBytesAsync(
+        string attachmentId,
+        AttachmentVariant variant = AttachmentVariant.Thumb,
+        CancellationToken cancellationToken = default)
+    {
+        if (!AttachmentUploadLimits.IsValidAttachmentId(attachmentId))
+        {
+            throw new ArgumentException("Attachment ID must match ^att_[0-9a-f]{32}$.", nameof(attachmentId));
+        }
+
+        bool hasCached = _attachmentCache.TryGet(attachmentId, variant, out CachedAttachmentEntry? cached);
+        MumboApiClient? client = _apiClient;
+        string? token = GetActiveJoinToken();
+
+        if (client is null || string.IsNullOrEmpty(token))
+        {
+            if (hasCached && cached is not null)
+            {
+                return cached.Data;
+            }
+
+            throw new InvalidOperationException("Join a channel to load image attachments.");
+        }
+
+        AttachmentDownloadResult result = await client.DownloadAttachmentAsync(
+            attachmentId: attachmentId,
+            bearerToken: token,
+            variant: variant,
+            ifNoneMatch: hasCached ? cached?.ETag : null,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        if (result.IsNotModified)
+        {
+            if (hasCached && cached is not null)
+            {
+                return cached.Data;
+            }
+
+            // Server returned 304 without a local entry; refetch unconditionally once.
+            result = await client.DownloadAttachmentAsync(
+                attachmentId: attachmentId,
+                bearerToken: token,
+                variant: variant,
+                ifNoneMatch: null,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+
+        if (result.Data is null || string.IsNullOrWhiteSpace(result.MimeType))
+        {
+            throw new InvalidDataException("Attachment download returned empty data.");
+        }
+
+        _attachmentCache.Set(attachmentId, variant, result.Data, result.MimeType, result.ETag);
+        return result.Data;
+    }
+
+    /// <summary>
+    /// Sends a chat message with optional image attachment IDs (up to 10; body optional when attachments exist).
+    /// Posts to the control plane when an active join JWT is present, and appends locally in offline sessions.
+    /// </summary>
+    public async Task<bool> SendChatMessageAsync(
+        string channelId,
+        string body,
+        IReadOnlyList<string>? attachmentIds = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            return false;
+        }
+
+        string trimmed = (body ?? string.Empty).Trim();
+        var validatedIds = new List<string>();
+        if (attachmentIds is not null)
+        {
+            if (attachmentIds.Count > AttachmentUploadLimits.MaxAttachmentsPerMessage)
+            {
+                PushToast(
+                    "Too many attachments",
+                    $"A message can include at most {AttachmentUploadLimits.MaxAttachmentsPerMessage} images.",
+                    ToastSeverity.Warning);
+                return false;
+            }
+
+            foreach (string id in attachmentIds)
+            {
+                if (!AttachmentUploadLimits.IsValidAttachmentId(id))
+                {
+                    PushToast("Invalid attachment", "One or more attachment IDs are invalid.", ToastSeverity.Error);
+                    return false;
+                }
+
+                validatedIds.Add(id);
+            }
+        }
+
+        if (trimmed.Length == 0 && validatedIds.Count == 0)
+        {
+            return false;
+        }
+
+        if (VoiceState != VoiceConnectionState.Connected
+            || !string.Equals(ActiveChannelId, channelId, StringComparison.Ordinal))
+        {
+            PushToast("Chat unavailable", "Join this channel to send messages.", ToastSeverity.Warning);
+            return false;
+        }
+
+        string identity = _activeBookmark?.Identity ?? "local";
+        string displayName = !string.IsNullOrWhiteSpace(_activeBookmark?.DisplayName)
+            ? _activeBookmark.DisplayName
+            : identity;
+        IReadOnlyList<string>? payloadAttachments = validatedIds.Count > 0 ? validatedIds : null;
+
+        MumboApiClient? client = _apiClient;
+        string? token = GetActiveJoinToken();
+        if (client is not null && !string.IsNullOrEmpty(token))
+        {
+            try
+            {
+                var request = new CreateMessageRequest(
+                    ClientMsgId: Guid.NewGuid().ToString("D"),
+                    Body: trimmed,
+                    Format: "plain",
+                    SenderIdentity: identity,
+                    SenderDisplayName: displayName,
+                    AttachmentIds: payloadAttachments);
+
+                MessageMutationResponse response = await client.SendChannelMessageAsync(
+                    channelId: channelId,
+                    request: request,
+                    bearerToken: token,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                MessageDto dto = response.Message;
+                DateTimeOffset sentAt = DateTimeOffset.TryParse(dto.CreatedAt, out DateTimeOffset parsed)
+                    ? parsed
+                    : DateTimeOffset.Now;
+                var persisted = new ChatMessage(
+                    Id: string.IsNullOrWhiteSpace(dto.Id) ? Guid.NewGuid().ToString("N") : dto.Id,
+                    ChannelId: string.IsNullOrWhiteSpace(dto.ChannelId) ? channelId : dto.ChannelId,
+                    SenderIdentity: string.IsNullOrWhiteSpace(dto.SenderIdentity) ? identity : dto.SenderIdentity,
+                    SenderDisplayName: string.IsNullOrWhiteSpace(dto.SenderDisplayName) ? displayName : dto.SenderDisplayName,
+                    Body: dto.Body ?? trimmed,
+                    SentAt: sentAt,
+                    IsSystem: false,
+                    AttachmentIds: dto.AttachmentIds ?? payloadAttachments);
+
+                AppendChatMessageLocked(persisted);
+                OnPropertyChanged("ChatMessages");
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                PushToast("Message failed", ex.Message, ToastSeverity.Error);
+                return false;
+            }
+        }
+
+        var localMessage = new ChatMessage(
+            Id: Guid.NewGuid().ToString("N"),
+            ChannelId: channelId,
+            SenderIdentity: identity,
+            SenderDisplayName: displayName,
+            Body: trimmed,
+            SentAt: DateTimeOffset.Now,
+            IsSystem: false,
+            AttachmentIds: payloadAttachments);
+
+        AppendChatMessageLocked(localMessage);
+        OnPropertyChanged("ChatMessages");
+        return true;
+    }
+
+    public override string ToString()
+    {
+        bool hasToken = HasActiveJoinToken;
+        return $"MumboSessionStore(Connected={IsConnected}, Channel={ActiveChannelId ?? "none"}, TokenPresent={hasToken})";
+    }
+
     public void AppendSystemChatMessage(string channelId, string text)
     {
         if (string.IsNullOrWhiteSpace(channelId) || string.IsNullOrWhiteSpace(text))
@@ -1215,6 +1483,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     public async Task DisconnectAsync(CancellationToken cancellationToken = default)
     {
+        ClearJoinTokenAndAttachmentState();
         await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
         await StopPresencePollingAsync().ConfigureAwait(false);
         await StopEventStreamAsync().ConfigureAwait(false);
@@ -1301,6 +1570,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             await client.DeleteChannelAsync(channelId, cancellationToken).ConfigureAwait(false);
             if (ActiveChannelId == channelId)
             {
+                ClearJoinTokenAndAttachmentState();
                 await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
             }
 
@@ -1347,6 +1617,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             JoinTokenResponse token = await client.RequestJoinTokenAsync(channelId, tokenRequest, cancellationToken)
                 .ConfigureAwait(false);
+            ClearJoinTokenAndAttachmentState();
             if (_transport.ConnectionState != VoiceConnectionState.Disconnected)
             {
                 await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
@@ -1359,6 +1630,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
 
             await _transport.ConnectAsync(token, cancellationToken).ConfigureAwait(false);
+            SetActiveJoinToken(token.Token, channelId);
             SelectedChannelId = channelId;
             if (_transmitMode == TransmitMode.VoiceActivity && !_transport.IsMuted && !_transport.IsDeafened)
             {
@@ -1384,6 +1656,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            ClearJoinTokenAndAttachmentState();
             PushToast("Join failed", ex.Message, ToastSeverity.Error);
             throw;
         }
@@ -1395,6 +1668,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     public async Task LeaveChannelAsync(CancellationToken cancellationToken = default)
     {
+        ClearJoinTokenAndAttachmentState();
         await StopLoopbackAsync(cancellationToken).ConfigureAwait(false);
         string? previousChannelId = ActiveChannelId;
         string? previousName = ActiveChannel?.Name;
@@ -1750,8 +2024,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _serverParticipants = [];
             _participantsByChannel = new Dictionary<string, IReadOnlyList<ParticipantState>>(StringComparer.Ordinal);
             _chatMessagesByChannel.Clear();
+            _attachmentMetadataById.Clear();
+            _activeJoinToken = null;
+            _activeJoinTokenChannelId = null;
             _participantAudioPreferences.Clear();
         }
+        _attachmentCache.Clear();
 
         CancelAndDisposeWhenDone(pollCts, pollTask);
         _transport.StateChanged -= OnTransportStateChanged;
@@ -2388,6 +2666,58 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private MumboApiClient RequireClient() =>
         _apiClient ?? throw new InvalidOperationException("Not connected to a Mumbo server.");
 
+    private string? GetActiveJoinToken()
+    {
+        lock (_stateSync)
+        {
+            if (string.IsNullOrEmpty(_activeJoinToken) || string.IsNullOrEmpty(_activeJoinTokenChannelId))
+            {
+                return null;
+            }
+
+            return _activeJoinToken;
+        }
+    }
+
+    private string RequireJoinToken()
+    {
+        string? token = GetActiveJoinToken();
+        if (string.IsNullOrEmpty(token))
+        {
+            throw new InvalidOperationException("Join a channel to authenticate image attachment requests.");
+        }
+
+        return token;
+    }
+
+    private void SetActiveJoinToken(string? token, string channelId)
+    {
+        lock (_stateSync)
+        {
+            if (_disposed || string.IsNullOrWhiteSpace(token))
+            {
+                _activeJoinToken = null;
+                _activeJoinTokenChannelId = null;
+                return;
+            }
+
+            _activeJoinToken = token.Trim();
+            _activeJoinTokenChannelId = channelId;
+        }
+    }
+
+    private void ClearJoinTokenAndAttachmentState()
+    {
+        lock (_stateSync)
+        {
+            _activeJoinToken = null;
+            _activeJoinTokenChannelId = null;
+            _attachmentMetadataById.Clear();
+        }
+
+        _attachmentCache.Clear();
+    }
+
     private async Task SyncTransmitModeSafeAsync(TransmitMode mode)
     {
         try
@@ -2443,6 +2773,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         VoiceConnectionState voiceState = _transport.ConnectionState;
         if (voiceState == VoiceConnectionState.Disconnected)
         {
+            ClearJoinTokenAndAttachmentState();
             IsScreenShareEnabled = false;
             IsCameraEnabled = false;
             SetLocalAudioLevel(0f);
