@@ -925,6 +925,7 @@ public sealed partial class ChannelTreePane : UserControl
     private static bool IsEffectivelySpeaking(ParticipantState participant) =>
         participant.IsSpeaking
         && !participant.IsMuted
+        && !participant.IsDeafened
         && !participant.IsServerMuted
         && !participant.IsServerDeafened;
 

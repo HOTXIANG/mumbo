@@ -1109,9 +1109,18 @@ public sealed partial class MainWindow : Window
             || _session.IsLocalServerMuted
             || _session.IsLocalServerDeafened;
 
+        bool canCaptureCallMic = inCallActive
+            && !hardMuted
+            && _session.IsTransmitting
+            && _session.LoopbackMode == LoopbackMode.Off
+            && !_session.IsLoopbackUplinkPaused
+            && (_session.TransmitMode != TransmitMode.PushToTalk || _session.IsPttActive);
+        float callMonitorLevel = canCaptureCallMic ? _micLevelMonitor.CurrentLevel : 0f;
+        _session.ReportLocalCaptureLevel(callMonitorLevel, deltaMs);
+
         float transportLevel = (!inCallActive || hardMuted || !_session.IsTransmitting)
             ? 0f
-            : _session.LocalAudioLevel;
+            : Math.Max(_session.LocalAudioLevel, callMonitorLevel);
         float previewLevel = isPreviewOpen
             ? Math.Max(_session.LocalMicPreviewLevel, _micLevelMonitor.CurrentLevel)
             : 0f;

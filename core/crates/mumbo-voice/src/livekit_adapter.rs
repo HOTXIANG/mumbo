@@ -537,6 +537,18 @@ impl SharedRoomState {
         let Some(join) = &self.active_join else {
             return;
         };
+        let connected = matches!(self.state, VoiceConnectionState::Connected);
+        let local_speaking = resolve_local_speaking(LocalSpeakingInputs {
+            connected,
+            is_muted: self.options.muted,
+            is_deafened: self.options.deafened,
+            transmitting: self.transmitting,
+            loopback_active: self.loopback_active,
+            transmit_mode: self.input_gate.mode(),
+            ptt_active: self.input_gate.is_ptt_active(),
+            processor_active: self.input_gate_processed,
+            gate_open: self.input_gate_processed && self.input_gate.is_gate_open(),
+        });
         if let Some(local) = self
             .participants
             .iter_mut()
@@ -544,8 +556,13 @@ impl SharedRoomState {
         {
             local.is_muted = self.options.muted;
             local.is_deafened = self.options.deafened;
-            if self.options.muted || self.options.deafened || !self.transmitting {
-                local.is_speaking = false;
+            local.is_speaking = local_speaking;
+            if !local_speaking
+                || self.options.muted
+                || self.options.deafened
+                || !self.transmitting
+                || self.loopback_active
+            {
                 local.audio_level = 0.0;
             }
         }
@@ -5149,5 +5166,130 @@ mod tests {
         );
 
         let _ = remote_audio.clear_all(true);
+    }
+
+    #[test]
+    fn sync_local_participant_clears_speaking_when_silent_muted_deafened_or_loopback() {
+        let mut state = SharedRoomState::new(ReconnectPolicy::default());
+        state.state = VoiceConnectionState::Connected;
+        state.active_join = Some(sample_join("room-a"));
+        state.transmitting = true;
+        state.input_gate_processed = true;
+        state.upsert_participant(ParticipantState {
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            is_muted: false,
+            is_speaking: true,
+            is_deafened: false,
+            audio_level: 0.72,
+        });
+        state.upsert_participant(ParticipantState {
+            identity: "bob".to_string(),
+            display_name: "Bob".to_string(),
+            is_muted: false,
+            is_speaking: true,
+            is_deafened: false,
+            audio_level: 0.55,
+        });
+
+        let assert_remote_untouched = |s: &SharedRoomState| {
+            let bob = s
+                .participants
+                .iter()
+                .find(|p| p.identity == "bob")
+                .expect("bob present");
+            assert!(bob.is_speaking);
+            assert!((bob.audio_level - 0.55).abs() < f32::EPSILON);
+        };
+
+        // Silent (VAD gate closed) must immediately clear stale local speaking & level.
+        state.sync_local_participant();
+        let alice = state
+            .participants
+            .iter()
+            .find(|p| p.identity == "alice")
+            .expect("alice present");
+        assert!(!alice.is_speaking);
+        assert_eq!(alice.audio_level, 0.0);
+        assert_remote_untouched(&state);
+
+        // Open gate via consecutive frames above upper threshold.
+        assert!(
+            state.input_gate.evaluate_frame(0.8, 20.0)
+                || state.input_gate.evaluate_frame(0.8, 20.0)
+        );
+        assert!(state.input_gate.is_gate_open());
+        if let Some(alice_mut) = state
+            .participants
+            .iter_mut()
+            .find(|p| p.identity == "alice")
+        {
+            alice_mut.audio_level = 0.65;
+        }
+        state.sync_local_participant();
+        let alice = state
+            .participants
+            .iter()
+            .find(|p| p.identity == "alice")
+            .expect("alice present");
+        assert!(alice.is_speaking);
+        assert!((alice.audio_level - 0.65).abs() < f32::EPSILON);
+        assert_remote_untouched(&state);
+
+        // Muted clears local speaking and audio level.
+        state.options.muted = true;
+        state.sync_local_participant();
+        let alice = state
+            .participants
+            .iter()
+            .find(|p| p.identity == "alice")
+            .expect("alice present");
+        assert!(alice.is_muted);
+        assert!(!alice.is_speaking);
+        assert_eq!(alice.audio_level, 0.0);
+        assert_remote_untouched(&state);
+
+        // Deafened clears local speaking and audio level.
+        state.options.muted = false;
+        state.options.deafened = true;
+        if let Some(alice_mut) = state
+            .participants
+            .iter_mut()
+            .find(|p| p.identity == "alice")
+        {
+            alice_mut.is_speaking = true;
+            alice_mut.audio_level = 0.5;
+        }
+        state.sync_local_participant();
+        let alice = state
+            .participants
+            .iter()
+            .find(|p| p.identity == "alice")
+            .expect("alice present");
+        assert!(alice.is_deafened);
+        assert!(!alice.is_speaking);
+        assert_eq!(alice.audio_level, 0.0);
+        assert_remote_untouched(&state);
+
+        // Loopback active clears local speaking and audio level even when unmuted/undeafened.
+        state.options.deafened = false;
+        state.loopback_active = true;
+        if let Some(alice_mut) = state
+            .participants
+            .iter_mut()
+            .find(|p| p.identity == "alice")
+        {
+            alice_mut.is_speaking = true;
+            alice_mut.audio_level = 0.45;
+        }
+        state.sync_local_participant();
+        let alice = state
+            .participants
+            .iter()
+            .find(|p| p.identity == "alice")
+            .expect("alice present");
+        assert!(!alice.is_speaking);
+        assert_eq!(alice.audio_level, 0.0);
+        assert_remote_untouched(&state);
     }
 }
