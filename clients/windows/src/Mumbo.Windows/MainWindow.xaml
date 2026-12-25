@@ -9,7 +9,8 @@
 
     <Grid x:Name="RootGrid"
           RequestedTheme="Dark"
-          Background="{ThemeResource NeoWindowBackgroundBrush}">
+          Background="{ThemeResource NeoWindowBackgroundBrush}"
+          PreviewKeyDown="RootGrid_PreviewKeyDown">
 
         <Grid x:Name="LayoutRoot" RowSpacing="0">
             <Grid.RowDefinitions>
@@ -139,23 +140,21 @@
                         </ToggleButton>
 
                         <Button x:Name="LeaveVoiceButton"
+                                Width="28"
                                 Height="28"
-                                Padding="10,0"
-                                CornerRadius="14"
-                                Background="{ThemeResource NeoRedGlassCapsuleBrush}"
-                                Foreground="White"
+                                MinWidth="28"
+                                MinHeight="28"
+                                Padding="0"
+                                CornerRadius="8"
+                                Background="Transparent"
                                 BorderThickness="0"
                                 Visibility="Collapsed"
                                 AutomationProperties.Name="Leave voice channel"
-                                ToolTipService.ToolTip="Leave active voice channel"
+                                ToolTipService.ToolTip="Leave voice channel"
                                 Click="LeaveVoiceButton_Click">
-                            <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                                <FontIcon Glyph="&#xE778;" FontSize="12" Foreground="White" />
-                                <TextBlock Text="Leave"
-                                           FontSize="11"
-                                           FontWeight="SemiBold"
-                                           Foreground="White" />
-                            </StackPanel>
+                            <FontIcon Glyph="&#xE778;"
+                                      FontSize="16"
+                                      Foreground="{ThemeResource NeoSemanticRedBrush}" />
                         </Button>
 
                         <Button x:Name="MoreButton"

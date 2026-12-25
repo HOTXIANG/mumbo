@@ -8,10 +8,40 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
+using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Shapes;
 using Mumbo.Core.Models;
+using Mumbo.Windows.Services;
+using global::Windows.ApplicationModel.DataTransfer;
+using global::Windows.Foundation;
+using global::Windows.System;
 
 namespace Mumbo.Windows.Views;
+
+/// <summary>Event args raised when the user drops or picks a destination channel for a participant move.</summary>
+public sealed class ParticipantMoveRequestEventArgs(
+    string sourceChannelId,
+    string targetChannelId,
+    string identity,
+    string displayName,
+    bool isLocal) : EventArgs
+{
+    public string SourceChannelId { get; } = sourceChannelId;
+    public string TargetChannelId { get; } = targetChannelId;
+    public string Identity { get; } = identity;
+    public string DisplayName { get; } = displayName;
+    public bool IsLocal { get; } = isLocal;
+}
+
+/// <summary>Event args raised when the user selects "Move to Channel…" from a participant context menu.</summary>
+public sealed class ParticipantMovePickerRequestEventArgs(
+    string sourceChannelId,
+    ParticipantState participant) : EventArgs
+{
+    public string SourceChannelId { get; } = sourceChannelId;
+    public ParticipantState Participant { get; } = participant;
+}
 
 /// <summary>
 /// NeoMumble-aligned hierarchical channel tree pane for WinUI 3.
@@ -52,25 +82,33 @@ public sealed partial class ChannelTreePane : UserControl
 
     private static readonly SolidColorBrush BrushLocalUserBg = BrushFromArgb(0x2E, 0x5E, 0x5C, 0xE6);
     private static readonly SolidColorBrush BrushLocalUserBorder = BrushFromArgb(0x66, 0x5E, 0x5C, 0xE6);
-    private static readonly SolidColorBrush BrushSpeakingUserBg = BrushFromArgb(0x24, 0x30, 0xD1, 0x58);
-    private static readonly SolidColorBrush BrushSpeakingUserBorder = BrushFromArgb(0x66, 0x30, 0xD1, 0x58);
     private static readonly SolidColorBrush BrushLocalTagBg = BrushFromArgb(0x28, 0x64, 0xD2, 0xFF);
+    private static readonly SolidColorBrush BrushDropTargetBgDark = BrushFromArgb(0x28, 0x0A, 0x84, 0xFF);
+    private static readonly SolidColorBrush BrushDropTargetBorderDark = BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF);
+    private static readonly SolidColorBrush BrushDropTargetBgLight = BrushFromArgb(0x24, 0x00, 0x7A, 0xFF);
+    private static readonly SolidColorBrush BrushDropTargetBorderLight = BrushFromArgb(0xFF, 0x00, 0x7A, 0xFF);
 
     private static readonly SolidColorBrush BrushPillBg = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
-    private static readonly SolidColorBrush BrushAvatarBg = BrushFromArgb(0xFF, 0x32, 0x34, 0x3A);
-    private static readonly SolidColorBrush BrushSubtleBorder = BrushFromArgb(0x26, 0xFF, 0xFF, 0xFF);
     // Unread badge colors: Light #005EC4 (6.18:1) and Dark #0066CC (5.57:1) both meet WCAG AA >= 4.5:1 vs #FFFFFF.
     private static readonly SolidColorBrush BrushUnreadLightBg = BrushFromArgb(0xFF, 0x00, 0x5E, 0xC4);
     private static readonly SolidColorBrush BrushUnreadDarkBg = BrushFromArgb(0xFF, 0x00, 0x66, 0xCC);
     private static readonly SolidColorBrush BrushWhite = new(Colors.White);
     private static readonly SolidColorBrush BrushTransparent = new(Colors.Transparent);
+    private static readonly global::Windows.UI.Color ColorSpeakingGlowDark = global::Windows.UI.Color.FromArgb(0xB8, 0x30, 0xD1, 0x58);
+    private static readonly global::Windows.UI.Color ColorSpeakingGlowLight = global::Windows.UI.Color.FromArgb(0xB8, 0x34, 0xC7, 0x59);
+    private static readonly global::Windows.UI.Color ColorSpeakingGlowAvatarDark = global::Windows.UI.Color.FromArgb(0xAD, 0x30, 0xD1, 0x58);
+    private static readonly global::Windows.UI.Color ColorSpeakingGlowAvatarLight = global::Windows.UI.Color.FromArgb(0xAD, 0x34, 0xC7, 0x59);
+    private static readonly global::Windows.UI.Color ColorSpeakingGlowFadeDark = global::Windows.UI.Color.FromArgb(0x00, 0x30, 0xD1, 0x58);
+    private static readonly global::Windows.UI.Color ColorSpeakingGlowFadeLight = global::Windows.UI.Color.FromArgb(0x00, 0x34, 0xC7, 0x59);
 
     private static readonly IReadOnlyList<ParticipantState> EmptyParticipants = [];
 
     private readonly HashSet<string> _collapsedChannelIds = new(StringComparer.Ordinal);
     private readonly Dictionary<(string ChannelId, string Identity), ParticipantRowVisual> _participantVisuals = new();
+    private readonly SidebarSearchState _searchState = new();
 
     private IReadOnlyList<ChannelNode> _channelTree = [];
+    private List<Channel> _flatChannels = [];
     private IReadOnlyDictionary<string, IReadOnlyList<ParticipantState>> _participantsByChannel =
         new Dictionary<string, IReadOnlyList<ParticipantState>>(StringComparer.Ordinal);
     private IReadOnlyDictionary<string, int> _liveStreamCountsByChannel =
@@ -78,12 +116,17 @@ public sealed partial class ChannelTreePane : UserControl
     private IReadOnlyDictionary<string, int> _unreadCountsByChannel =
         new Dictionary<string, int>(StringComparer.Ordinal);
     private Func<string, bool>? _canDeleteChannel;
+    private DraggedParticipantPayload? _activeDragPayload;
+    private bool _hasActiveJoinToken;
+    private bool _canModerateParticipants;
     private string _searchQuery = string.Empty;
     private string _lastStructuralSignature = string.Empty;
     private bool _isUpdatingSearchBox;
     private int _openFlyoutCount;
     private bool _pendingRebuild;
     private bool _animationsEnabled = true;
+    private double _pullWheelDelta;
+    private int _searchTransitionGeneration;
 
     public ChannelTreePane()
     {
@@ -117,6 +160,12 @@ public sealed partial class ChannelTreePane : UserControl
 
     /// <summary>Raised when the user picks Watch Live from a channel's context menu.</summary>
     public event EventHandler<Channel>? WatchLiveRequested;
+
+    /// <summary>Raised when the user drops a participant onto a valid target channel.</summary>
+    public event EventHandler<ParticipantMoveRequestEventArgs>? ParticipantMoveRequested;
+
+    /// <summary>Raised when the user chooses "Move to Channel…" from a participant context menu.</summary>
+    public event EventHandler<ParticipantMovePickerRequestEventArgs>? ParticipantMovePickerRequested;
 
     /// <summary>Currently active voice channel ID highlighted in semantic green.</summary>
     public string? ActiveChannelId { get; private set; }
@@ -175,11 +224,14 @@ public sealed partial class ChannelTreePane : UserControl
         bool animationsEnabled = true,
         IReadOnlyDictionary<string, int>? liveStreamCounts = null,
         IReadOnlyDictionary<string, int>? unreadCountsByChannel = null,
-        Func<string, bool>? canDeleteChannel = null)
+        Func<string, bool>? canDeleteChannel = null,
+        bool hasActiveJoinToken = false,
+        bool canModerateParticipants = false)
     {
         ArgumentNullException.ThrowIfNull(channelTree);
 
         _channelTree = channelTree;
+        _flatChannels = FlattenChannels(channelTree);
         _participantsByChannel = participantsByChannel
             ?? new Dictionary<string, IReadOnlyList<ParticipantState>>(StringComparer.Ordinal);
         _liveStreamCountsByChannel = liveStreamCounts
@@ -187,6 +239,8 @@ public sealed partial class ChannelTreePane : UserControl
         _unreadCountsByChannel = unreadCountsByChannel
             ?? new Dictionary<string, int>(StringComparer.Ordinal);
         _canDeleteChannel = canDeleteChannel;
+        _hasActiveJoinToken = hasActiveJoinToken;
+        _canModerateParticipants = canModerateParticipants;
         ActiveChannelId = activeChannelId;
         SelectedChannelId = selectedChannelId;
         SwitchingChannelId = switchingChannelId;
@@ -203,8 +257,20 @@ public sealed partial class ChannelTreePane : UserControl
         RebuildOrUpdateInPlace(forceRebuild: false);
     }
 
-    /// <summary>Clears the active search filter.</summary>
-    public void ClearSearch() => SearchQuery = string.Empty;
+    /// <summary>Reveals and focuses the pull-to-reveal capsule search bar (triggered by Ctrl+F).</summary>
+    public void ShowAndFocusSearch()
+    {
+        _searchState.OnShortcutTriggered();
+        ApplySearchBarVisibility(focusSearchBox: true);
+    }
+
+    /// <summary>Clears the active search filter and collapses the search capsule if unfocused.</summary>
+    public void ClearSearch()
+    {
+        SearchQuery = string.Empty;
+        _searchState.ClearAndCollapse();
+        ApplySearchBarVisibility(focusSearchBox: false);
+    }
 
     /// <summary>Expands all nested channels in the tree.</summary>
     public void ExpandAll()
@@ -253,7 +319,176 @@ public sealed partial class ChannelTreePane : UserControl
         }
 
         _searchQuery = SearchBox.Text ?? string.Empty;
+        _searchState.OnQueryChanged(_searchQuery);
+        SearchClearButton.Visibility = string.IsNullOrEmpty(_searchQuery)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+        ApplySearchBarVisibility(focusSearchBox: false);
         RebuildOrUpdateInPlace(forceRebuild: true);
+    }
+
+    private void SearchBox_GotFocus(object sender, RoutedEventArgs e)
+    {
+        _searchState.OnFocusChanged(true);
+        ApplySearchBarVisibility(focusSearchBox: false);
+    }
+
+    private void SearchBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        _searchState.OnFocusChanged(false);
+        ApplySearchBarVisibility(focusSearchBox: false);
+    }
+
+    private void SearchBox_KeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Escape)
+        {
+            _searchState.Dismiss();
+            SidebarFocusSink.Focus(FocusState.Programmatic);
+            ApplySearchBarVisibility(focusSearchBox: false);
+            e.Handled = true;
+        }
+    }
+
+    private void SearchClearButton_Click(object sender, RoutedEventArgs e)
+    {
+        SearchQuery = string.Empty;
+        SearchClearButton.Visibility = Visibility.Collapsed;
+        _searchState.ClearAndCollapse();
+        SidebarFocusSink.Focus(FocusState.Programmatic);
+        ApplySearchBarVisibility(focusSearchBox: false);
+    }
+
+    private void TreeScrollViewer_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    {
+        if (TreeScrollViewer.VerticalOffset > 0.5)
+        {
+            _pullWheelDelta = 0;
+            return;
+        }
+
+        int delta = e.GetCurrentPoint(TreeScrollViewer).Properties.MouseWheelDelta;
+        if (delta > 0)
+        {
+            _pullWheelDelta = Math.Min(80.0, _pullWheelDelta + (delta * 0.25));
+            if (_searchState.OnPullOffsetChanged(_pullWheelDelta))
+            {
+                ApplySearchBarVisibility(focusSearchBox: false);
+            }
+        }
+    }
+
+    private void TreeScrollViewer_ManipulationDelta(object sender, ManipulationDeltaRoutedEventArgs e)
+    {
+        if (TreeScrollViewer.VerticalOffset > 0.5)
+        {
+            return;
+        }
+
+        double pullY = e.Cumulative.Translation.Y;
+        if (pullY > 0 && _searchState.OnPullOffsetChanged(pullY))
+        {
+            ApplySearchBarVisibility(focusSearchBox: false);
+        }
+    }
+
+    private void TreeScrollViewer_ViewChanged(object sender, ScrollViewerViewChangedEventArgs e)
+    {
+        if (TreeScrollViewer.VerticalOffset > 4.0)
+        {
+            _pullWheelDelta = 0;
+        }
+    }
+
+    private void ApplySearchBarVisibility(bool focusSearchBox)
+    {
+        bool show = _searchState.ShouldShowBar;
+        int gen = ++_searchTransitionGeneration;
+
+        if (show)
+        {
+            SearchBarHost.Visibility = Visibility.Visible;
+            SearchBarHost.Height = 36;
+            SearchBarHost.Margin = new Thickness(0, 0, 0, 8);
+            SearchClearButton.Visibility = string.IsNullOrEmpty(_searchQuery)
+                ? Visibility.Collapsed
+                : Visibility.Visible;
+
+            if (_animationsEnabled)
+            {
+                var duration = new Duration(TimeSpan.FromMilliseconds(SidebarSearchState.GetTransitionDurationMs(true)));
+                var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+
+                var opacityAnim = new DoubleAnimation { To = 1.0, Duration = duration, EasingFunction = ease };
+                Storyboard.SetTarget(opacityAnim, SearchBarHost);
+                Storyboard.SetTargetProperty(opacityAnim, "Opacity");
+
+                var slideAnim = new DoubleAnimation { To = 0.0, Duration = duration, EasingFunction = ease };
+                Storyboard.SetTarget(slideAnim, SearchBarTransform);
+                Storyboard.SetTargetProperty(slideAnim, "Y");
+
+                var sb = new Storyboard();
+                sb.Children.Add(opacityAnim);
+                sb.Children.Add(slideAnim);
+                sb.Begin();
+            }
+            else
+            {
+                SearchBarHost.Opacity = 1.0;
+                SearchBarTransform.Y = 0.0;
+            }
+
+            if (focusSearchBox)
+            {
+                DispatcherQueue?.TryEnqueue(() =>
+                {
+                    if (_searchTransitionGeneration == gen && _searchState.ShouldShowBar)
+                    {
+                        SearchBox.Focus(FocusState.Programmatic);
+                        SearchBox.SelectAll();
+                    }
+                });
+            }
+
+            return;
+        }
+
+        _pullWheelDelta = 0;
+        if (_animationsEnabled && SearchBarHost.Visibility == Visibility.Visible)
+        {
+            var duration = new Duration(TimeSpan.FromMilliseconds(SidebarSearchState.GetTransitionDurationMs(true)));
+            var ease = new CubicEase { EasingMode = EasingMode.EaseIn };
+
+            var opacityAnim = new DoubleAnimation { To = 0.0, Duration = duration, EasingFunction = ease };
+            Storyboard.SetTarget(opacityAnim, SearchBarHost);
+            Storyboard.SetTargetProperty(opacityAnim, "Opacity");
+
+            var slideAnim = new DoubleAnimation { To = -8.0, Duration = duration, EasingFunction = ease };
+            Storyboard.SetTarget(slideAnim, SearchBarTransform);
+            Storyboard.SetTargetProperty(slideAnim, "Y");
+
+            var sb = new Storyboard();
+            sb.Children.Add(opacityAnim);
+            sb.Children.Add(slideAnim);
+            sb.Completed += (_, _) =>
+            {
+                if (_searchTransitionGeneration == gen && !_searchState.ShouldShowBar)
+                {
+                    SearchBarHost.Visibility = Visibility.Collapsed;
+                    SearchBarHost.Height = 0;
+                    SearchBarHost.Margin = new Thickness(0);
+                }
+            };
+            sb.Begin();
+        }
+        else
+        {
+            SearchBarHost.Opacity = 0.0;
+            SearchBarTransform.Y = -8.0;
+            SearchBarHost.Height = 0;
+            SearchBarHost.Margin = new Thickness(0);
+            SearchBarHost.Visibility = Visibility.Collapsed;
+        }
     }
 
     private void BlankArea_PointerPressed(object sender, PointerRoutedEventArgs e)
@@ -299,6 +534,8 @@ public sealed partial class ChannelTreePane : UserControl
         if (QuickLookKeyboardGuard.ShouldClearFocusOnBlankPointer(insideInput, insideInteractive, hasActiveTextSelection: false))
         {
             SidebarFocusSink.Focus(FocusState.Programmatic);
+            _searchState.Dismiss();
+            ApplySearchBarVisibility(focusSearchBox: false);
         }
     }
 
@@ -322,7 +559,9 @@ public sealed partial class ChannelTreePane : UserControl
             .Append(SelectedChannelId ?? string.Empty).Append('|')
             .Append(SwitchingChannelId ?? string.Empty).Append('|')
             .Append(SwitchPhase?.ToWireName() ?? string.Empty).Append('|')
-            .Append(_animationsEnabled ? '1' : '0').Append('|')
+            .Append(_animationsEnabled ? '1' : '0')
+            .Append(_hasActiveJoinToken ? '1' : '0')
+            .Append(_canModerateParticipants ? '1' : '0').Append('|')
             .Append(_searchQuery.Trim()).Append('|');
 
         foreach (ChannelNode root in _channelTree)
@@ -347,6 +586,7 @@ public sealed partial class ChannelTreePane : UserControl
             .Append(ch.E2eeEnabled ? '1' : '0')
             .Append(ch.AllowScreenShare ? '1' : '0')
             .Append(ch.AllowVideo ? '1' : '0')
+            .Append(ch.MyPermissions?.Move == true ? '1' : '0')
             .Append(collapsed ? '1' : '0').Append(';');
 
         foreach (ParticipantState p in GetParticipants(ch.Id))
@@ -358,6 +598,8 @@ public sealed partial class ChannelTreePane : UserControl
                 .Append(p.IsServerMuted ? '1' : '0')
                 .Append(p.IsServerDeafened ? '1' : '0')
                 .Append(p.IsLocalMuted ? '1' : '0')
+                .Append(':').Append(p.AvatarUrl ?? string.Empty)
+                .Append(':').Append(p.AvatarBytes?.Length ?? 0)
                 .Append(':').Append((int)Math.Round(p.LocalVolume * 100.0)).Append(';');
         }
 
@@ -526,23 +768,117 @@ public sealed partial class ChannelTreePane : UserControl
             && sp.IsInFlight();
         double leftIndent = Math.Min(depth, MaxVisualIndentDepth) * DesktopIndentUnit;
 
+        SolidColorBrush normalBg = isActive
+            ? BrushActiveChannelBg
+            : (isSwitching
+                ? BrushSwitchingChannelBg
+                : (isSelected ? BrushSelectedChannelBg : BrushIdleRowBg));
+        SolidColorBrush normalBorder = isActive
+            ? BrushActiveChannelBorder
+            : (isSwitching
+                ? BrushSwitchingChannelBorder
+                : (isSelected ? BrushSelectedChannelBorder : BrushIdleRowBorder));
+        var normalThickness = new Thickness(1);
+
         var card = new Border
         {
             Margin = new Thickness(leftIndent, 0, 0, 0),
             Padding = new Thickness(8, 4, 8, 4),
             MinHeight = RowMinHeight,
             CornerRadius = new CornerRadius(RowCornerRadius),
-            Background = isActive
-                ? BrushActiveChannelBg
-                : (isSwitching
-                    ? BrushSwitchingChannelBg
-                    : (isSelected ? BrushSelectedChannelBg : BrushIdleRowBg)),
-            BorderBrush = isActive
-                ? BrushActiveChannelBorder
-                : (isSwitching
-                    ? BrushSwitchingChannelBorder
-                    : (isSelected ? BrushSelectedChannelBorder : BrushIdleRowBorder)),
-            BorderThickness = new Thickness(1),
+            Background = normalBg,
+            BorderBrush = normalBorder,
+            BorderThickness = normalThickness,
+            AllowDrop = true,
+        };
+
+        void RestoreChannelCardStyle()
+        {
+            card.Background = normalBg;
+            card.BorderBrush = normalBorder;
+            card.BorderThickness = normalThickness;
+        }
+
+        card.DragOver += (_, e) =>
+        {
+            DraggedParticipantPayload? payload = _activeDragPayload;
+            if (payload is null)
+            {
+                e.AcceptedOperation = DataPackageOperation.None;
+                return;
+            }
+
+            ParticipantMoveActionKind action = ResolveDropAction(payload, channel.Id);
+            if (IsExecutableMoveAction(action))
+            {
+                e.AcceptedOperation = DataPackageOperation.Move;
+                if (e.DragUIOverride is not null)
+                {
+                    e.DragUIOverride.Caption = payload.IsLocal
+                        ? $"Move to {channel.Name}"
+                        : $"Move {payload.DisplayName} to {channel.Name}";
+                    e.DragUIOverride.IsCaptionVisible = true;
+                }
+
+                bool isLight = ActualTheme == ElementTheme.Light;
+                card.Background = isLight ? BrushDropTargetBgLight : BrushDropTargetBgDark;
+                card.BorderBrush = isLight ? BrushDropTargetBorderLight : BrushDropTargetBorderDark;
+                card.BorderThickness = new Thickness(1.75);
+            }
+            else
+            {
+                e.AcceptedOperation = DataPackageOperation.None;
+                RestoreChannelCardStyle();
+            }
+
+            e.Handled = true;
+        };
+
+        card.DragLeave += (_, _) => RestoreChannelCardStyle();
+
+        card.Drop += async (_, e) =>
+        {
+            RestoreChannelCardStyle();
+            DraggedParticipantPayload? payload = _activeDragPayload;
+            _activeDragPayload = null;
+
+            if (payload is null)
+            {
+                try
+                {
+                    if (e.DataView.Contains(ParticipantMoveResolver.DragDataFormat))
+                    {
+                        object raw = await e.DataView.GetDataAsync(ParticipantMoveResolver.DragDataFormat);
+                        if (raw is string json)
+                        {
+                            ParticipantMoveResolver.TryDeserializePayload(json, out payload);
+                        }
+                    }
+                }
+                catch
+                {
+                    payload = null;
+                }
+            }
+
+            if (payload is null)
+            {
+                return;
+            }
+
+            ParticipantMoveActionKind action = ResolveDropAction(payload, channel.Id);
+            if (IsExecutableMoveAction(action))
+            {
+                e.Handled = true;
+                ParticipantMoveRequested?.Invoke(
+                    this,
+                    new ParticipantMoveRequestEventArgs(
+                        payload.SourceChannelId,
+                        channel.Id,
+                        payload.Identity,
+                        payload.DisplayName,
+                        payload.IsLocal));
+            }
         };
 
         var grid = new Grid { ColumnSpacing = 4 };
@@ -908,6 +1244,10 @@ public sealed partial class ChannelTreePane : UserControl
     {
         bool speaking = IsEffectivelySpeaking(participant);
         double leftIndent = Math.Min(channelDepth, MaxVisualIndentDepth) * DesktopIndentUnit + ParticipantExtraIndent;
+        bool hasAvatar = !string.IsNullOrWhiteSpace(participant.AvatarUrl)
+            || (participant.AvatarBytes is { Length: > 0 });
+        bool canDrag = ParticipantMoveResolver.CanDragParticipant(
+            participant.IsLocal, channelId, _flatChannels, _canModerateParticipants);
 
         var rowBorder = new Border
         {
@@ -916,32 +1256,122 @@ public sealed partial class ChannelTreePane : UserControl
             MinHeight = RowMinHeight,
             CornerRadius = new CornerRadius(RowCornerRadius),
             BorderThickness = new Thickness(1),
+            CanDrag = canDrag,
         };
+
+        if (canDrag)
+        {
+            var payload = new DraggedParticipantPayload(
+                SourceChannelId: channelId,
+                Identity: participant.Identity,
+                DisplayName: participant.DisplayName,
+                IsLocal: participant.IsLocal);
+            rowBorder.DragStarting += (_, args) =>
+            {
+                _activeDragPayload = payload;
+                args.AllowedOperations = DataPackageOperation.Move;
+                args.Data.RequestedOperation = DataPackageOperation.Move;
+                args.Data.SetData(
+                    ParticipantMoveResolver.DragDataFormat,
+                    ParticipantMoveResolver.SerializePayload(payload));
+                args.Data.SetText(participant.DisplayName);
+            };
+            rowBorder.DropCompleted += (_, _) => _activeDragPayload = null;
+        }
 
         var grid = new Grid { ColumnSpacing = 6 };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        // Column 0: Compact avatar with speaking ring
-        var initialText = new TextBlock
+        // Column 0: Avatar-only speaking glow (no circle behind missing avatar; green ring + glow only on avatar)
+        bool isLight = ActualTheme == ElementTheme.Light;
+        var avatarHost = new Grid
         {
-            Text = WorkspaceFormatting.GetAvatarInitial(participant.DisplayName, participant.Identity),
-            FontSize = 10,
-            FontWeight = FontWeights.Bold,
+            Width = 22,
+            Height = 22,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        var avatar = new Border
+
+        var glowBrush = new RadialGradientBrush
         {
-            Width = 20,
-            Height = 20,
-            CornerRadius = new CornerRadius(10),
-            Background = BrushAvatarBg,
-            Child = initialText,
+            Center = new Point(0.5, 0.5),
+            GradientOrigin = new Point(0.5, 0.5),
+            RadiusX = 0.5,
+            RadiusY = 0.5,
         };
-        Grid.SetColumn(avatar, 0);
-        grid.Children.Add(avatar);
+        global::Windows.UI.Color glowStart = hasAvatar
+            ? (isLight ? ColorSpeakingGlowAvatarLight : ColorSpeakingGlowAvatarDark)
+            : (isLight ? ColorSpeakingGlowLight : ColorSpeakingGlowDark);
+        global::Windows.UI.Color glowEnd = isLight ? ColorSpeakingGlowFadeLight : ColorSpeakingGlowFadeDark;
+        glowBrush.GradientStops.Add(new GradientStop { Color = glowStart, Offset = 0.0 });
+        glowBrush.GradientStops.Add(new GradientStop { Color = glowStart, Offset = 0.35 });
+        glowBrush.GradientStops.Add(new GradientStop { Color = glowEnd, Offset = 1.0 });
+
+        double haloSize = hasAvatar ? 32.0 : 26.0;
+        double haloMargin = (22.0 - haloSize) / 2.0;
+        var glowHalo = new Ellipse
+        {
+            Width = haloSize,
+            Height = haloSize,
+            Margin = new Thickness(haloMargin),
+            Fill = glowBrush,
+            IsHitTestVisible = false,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Opacity = speaking ? 1.0 : 0.0,
+        };
+        avatarHost.Children.Add(glowHalo);
+
+        Ellipse? avatarCircle = null;
+        ImageBrush? avatarImageBrush = null;
+        FontIcon? bareSilhouette = null;
+
+        if (hasAvatar)
+        {
+            avatarImageBrush = new ImageBrush { Stretch = Stretch.UniformToFill };
+            avatarCircle = new Ellipse
+            {
+                Width = 22,
+                Height = 22,
+                Fill = avatarImageBrush,
+                Stroke = speaking ? BrushGreen : BrushTransparent,
+                StrokeThickness = speaking ? 1.75 : 0,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            avatarHost.Children.Add(avatarCircle);
+
+            if (!string.IsNullOrWhiteSpace(participant.AvatarUrl)
+                && Uri.TryCreate(participant.AvatarUrl, UriKind.Absolute, out Uri? avatarUri)
+                && avatarUri.Scheme is "http" or "https" or "ms-appx")
+            {
+                try
+                {
+                    avatarImageBrush.ImageSource = new BitmapImage(avatarUri);
+                }
+                catch
+                {
+                    // Invalid image URI falls back gracefully without crashing the tree.
+                }
+            }
+        }
+        else
+        {
+            bareSilhouette = new FontIcon
+            {
+                Glyph = "\uE77B",
+                FontSize = 14,
+                Foreground = speaking ? BrushGreen : BrushMuted,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            avatarHost.Children.Add(bareSilhouette);
+        }
+
+        Grid.SetColumn(avatarHost, 0);
+        grid.Children.Add(avatarHost);
 
         // Column 1: Participant display name + optional local user tag & volume pill
         var namePanel = new StackPanel
@@ -998,23 +1428,13 @@ public sealed partial class ChannelTreePane : UserControl
         Grid.SetColumn(namePanel, 1);
         grid.Children.Add(namePanel);
 
-        // Column 2: Speaking dot + mute/deafen status glyphs
+        // Column 2: Mute/deafen status glyphs (no speaking dot in NeoMumble v3)
         var statusIcons = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             Spacing = 4,
             VerticalAlignment = VerticalAlignment.Center,
         };
-
-        var speakingDot = new Ellipse
-        {
-            Width = 6,
-            Height = 6,
-            Fill = BrushGreen,
-            VerticalAlignment = VerticalAlignment.Center,
-            Visibility = speaking ? Visibility.Visible : Visibility.Collapsed,
-        };
-        statusIcons.Children.Add(speakingDot);
 
         if (participant.IsLocalMuted)
         {
@@ -1054,15 +1474,21 @@ public sealed partial class ChannelTreePane : UserControl
         Grid.SetColumn(statusIcons, 2);
         grid.Children.Add(statusIcons);
 
-        var visual = new ParticipantRowVisual(rowBorder, avatar, initialText, nameText, speakingDot)
+        var visual = new ParticipantRowVisual(rowBorder, glowHalo, avatarCircle, bareSilhouette, nameText, hasAvatar)
         {
             LastSpeaking = speaking,
         };
         ApplyParticipantSpeakingStyle(visual, participant, speaking);
         _participantVisuals[(channelId, participant.Identity)] = visual;
 
+        if (participant.AvatarBytes is { Length: > 0 } avatarBytes && avatarImageBrush is not null)
+        {
+            int loadGen = ++visual.AvatarLoadGeneration;
+            _ = LoadParticipantAvatarBytesAsync(visual, avatarImageBrush, avatarBytes, loadGen);
+        }
+
         rowBorder.Child = grid;
-        rowBorder.ContextFlyout = BuildParticipantContextFlyout(participant);
+        rowBorder.ContextFlyout = BuildParticipantContextFlyout(channelId, participant, canDrag);
         string statusLabel = WorkspaceFormatting.FormatParticipantStatusLabel(participant);
         ToolTipService.SetToolTip(rowBorder, statusLabel);
         AutomationProperties.SetName(rowBorder, statusLabel);
@@ -1070,10 +1496,24 @@ public sealed partial class ChannelTreePane : UserControl
         return rowBorder;
     }
 
-    private MenuFlyout BuildParticipantContextFlyout(ParticipantState participant)
+    private MenuFlyout BuildParticipantContextFlyout(string channelId, ParticipantState participant, bool canMove)
     {
         var flyout = new MenuFlyout();
         AttachFlyoutLifecycle(flyout);
+
+        if (canMove)
+        {
+            var moveItem = new MenuFlyoutItem
+            {
+                Text = "Move to Channel…",
+                Icon = new FontIcon { Glyph = "\uE8AB" },
+            };
+            AutomationProperties.SetName(moveItem, $"Move {participant.DisplayName} to channel");
+            moveItem.Click += (_, _) =>
+                ParticipantMovePickerRequested?.Invoke(this, new ParticipantMovePickerRequestEventArgs(channelId, participant));
+            flyout.Items.Add(moveItem);
+            flyout.Items.Add(new MenuFlyoutSeparator());
+        }
 
         var audioSettingsItem = new MenuFlyoutItem
         {
@@ -1122,17 +1562,72 @@ public sealed partial class ChannelTreePane : UserControl
         && !participant.IsServerMuted
         && !participant.IsServerDeafened;
 
-    private static void ApplyParticipantSpeakingStyle(
+    private static List<Channel> FlattenChannels(IReadOnlyList<ChannelNode> nodes)
+    {
+        var list = new List<Channel>();
+        static void Walk(IReadOnlyList<ChannelNode> items, List<Channel> acc)
+        {
+            foreach (ChannelNode item in items)
+            {
+                acc.Add(item.Channel);
+                if (item.Children.Count > 0)
+                {
+                    Walk(item.Children, acc);
+                }
+            }
+        }
+
+        Walk(nodes, list);
+        return list;
+    }
+
+    private ParticipantMoveActionKind ResolveDropAction(DraggedParticipantPayload payload, string targetChannelId)
+    {
+        Channel? source = _flatChannels.FirstOrDefault(c => string.Equals(c.Id, payload.SourceChannelId, StringComparison.Ordinal));
+        Channel? target = _flatChannels.FirstOrDefault(c => string.Equals(c.Id, targetChannelId, StringComparison.Ordinal));
+        return ParticipantMoveResolver.ResolveDrop(
+            sourceChannelId: payload.SourceChannelId,
+            targetChannelId: targetChannelId,
+            identity: payload.Identity,
+            isLocal: payload.IsLocal,
+            sourceAllowsMove: source?.MyPermissions?.Move == true,
+            targetAllowsMove: target?.MyPermissions?.Move == true,
+            hasActiveJoinToken: _hasActiveJoinToken,
+            canModerateParticipants: _canModerateParticipants);
+    }
+
+    private static bool IsExecutableMoveAction(ParticipantMoveActionKind action) =>
+        action is ParticipantMoveActionKind.JoinSelf
+            or ParticipantMoveActionKind.AclMovePeer
+            or ParticipantMoveActionKind.AdminMovePeer;
+
+    private static async Task LoadParticipantAvatarBytesAsync(
+        ParticipantRowVisual visual,
+        ImageBrush brush,
+        byte[] bytes,
+        int expectedGeneration)
+    {
+        try
+        {
+            BitmapImage bitmap = await WindowsImageCompressor.DecodeBitmapImageAsync(bytes);
+            if (visual.AvatarLoadGeneration == expectedGeneration)
+            {
+                brush.ImageSource = bitmap;
+            }
+        }
+        catch
+        {
+            // Ignore malformed avatar payloads gracefully.
+        }
+    }
+
+    private void ApplyParticipantSpeakingStyle(
         ParticipantRowVisual visual,
         ParticipantState participant,
         bool speaking)
     {
-        if (speaking)
-        {
-            visual.RowBorder.Background = BrushSpeakingUserBg;
-            visual.RowBorder.BorderBrush = BrushSpeakingUserBorder;
-        }
-        else if (participant.IsLocal)
+        // NeoMumble v3: ZERO full-row green background/border. Preserve subtle indigo tint on local row only when NOT speaking.
+        if (participant.IsLocal && !speaking)
         {
             visual.RowBorder.Background = BrushLocalUserBg;
             visual.RowBorder.BorderBrush = BrushLocalUserBorder;
@@ -1143,18 +1638,40 @@ public sealed partial class ChannelTreePane : UserControl
             visual.RowBorder.BorderBrush = BrushTransparent;
         }
 
-        visual.Avatar.BorderBrush = speaking ? BrushGreen : BrushSubtleBorder;
-        visual.Avatar.BorderThickness = new Thickness(speaking ? 2 : 1);
-        visual.InitialText.Foreground = speaking
-            ? BrushGreen
-            : (participant.IsLocal ? BrushCyan : BrushPrimaryText);
+        if (_animationsEnabled)
+        {
+            var anim = new DoubleAnimation
+            {
+                To = speaking ? 1.0 : 0.0,
+                Duration = new Duration(TimeSpan.FromMilliseconds(100)),
+            };
+            Storyboard.SetTarget(anim, visual.GlowHalo);
+            Storyboard.SetTargetProperty(anim, "Opacity");
+            var sb = new Storyboard();
+            sb.Children.Add(anim);
+            sb.Begin();
+        }
+        else
+        {
+            visual.GlowHalo.Opacity = speaking ? 1.0 : 0.0;
+        }
+
+        if (visual.HasAvatarImage && visual.AvatarCircle is not null)
+        {
+            visual.AvatarCircle.Stroke = speaking ? BrushGreen : BrushTransparent;
+            visual.AvatarCircle.StrokeThickness = speaking ? 1.75 : 0;
+        }
+        else if (visual.BareSilhouette is not null)
+        {
+            visual.BareSilhouette.Foreground = speaking ? BrushGreen : BrushMuted;
+        }
+
         visual.NameText.FontWeight = participant.IsLocal || speaking
             ? FontWeights.SemiBold
             : FontWeights.Medium;
-        visual.NameText.Foreground = participant.IsLocal
-            ? BrushCyan
-            : (speaking ? BrushGreen : BrushPrimaryText);
-        visual.SpeakingDot.Visibility = speaking ? Visibility.Visible : Visibility.Collapsed;
+        visual.NameText.Foreground = speaking
+            ? BrushGreen
+            : (participant.IsLocal ? BrushCyan : BrushPrimaryText);
     }
 
     private static void CopyTextToClipboard(string text)
@@ -1176,16 +1693,19 @@ public sealed partial class ChannelTreePane : UserControl
 
     private sealed class ParticipantRowVisual(
         Border rowBorder,
-        Border avatar,
-        TextBlock initialText,
+        Ellipse glowHalo,
+        Ellipse? avatarCircle,
+        FontIcon? bareSilhouette,
         TextBlock nameText,
-        Ellipse speakingDot)
+        bool hasAvatarImage)
     {
         public Border RowBorder { get; } = rowBorder;
-        public Border Avatar { get; } = avatar;
-        public TextBlock InitialText { get; } = initialText;
+        public Ellipse GlowHalo { get; } = glowHalo;
+        public Ellipse? AvatarCircle { get; } = avatarCircle;
+        public FontIcon? BareSilhouette { get; } = bareSilhouette;
         public TextBlock NameText { get; } = nameText;
-        public Ellipse SpeakingDot { get; } = speakingDot;
+        public bool HasAvatarImage { get; } = hasAvatarImage;
         public bool LastSpeaking { get; set; }
+        public int AvatarLoadGeneration { get; set; }
     }
 }

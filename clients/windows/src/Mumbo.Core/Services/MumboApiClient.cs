@@ -894,6 +894,119 @@ public sealed class MumboApiClient
             .ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Moves a live participant between channels using the ACL-authorized endpoint
+    /// <c>POST /api/v1/channels/{id}/participants/{identity}/move</c>.
+    /// Authenticates strictly via <c>Authorization: Bearer &lt;joinJwt&gt;</c> header.
+    /// Never sends caller identity via headers, query parameters, or request body.
+    /// Never logs or exposes <c>password</c> or bearer tokens in errors.
+    /// </summary>
+    public async Task<MoveChannelParticipantResponse> MoveChannelParticipantAsync(
+        string sourceChannelId,
+        string identity,
+        MoveChannelParticipantRequest request,
+        string joinJwt,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(sourceChannelId))
+        {
+            throw new ArgumentException("Source channel ID must not be empty.", nameof(sourceChannelId));
+        }
+
+        if (string.IsNullOrWhiteSpace(identity))
+        {
+            throw new ArgumentException("Participant identity must not be empty.", nameof(identity));
+        }
+
+        ArgumentNullException.ThrowIfNull(request);
+        if (string.IsNullOrWhiteSpace(request.TargetChannelId))
+        {
+            throw new ArgumentException("Target channel ID must not be empty.", nameof(request));
+        }
+
+        string rawToken = ExtractBearerToken(joinJwt);
+        string encodedChannelId = Uri.EscapeDataString(sourceChannelId.Trim());
+        string encodedIdentity = Uri.EscapeDataString(identity.Trim());
+        Uri targetUri = BuildUri($"api/v1/channels/{encodedChannelId}/participants/{encodedIdentity}/move");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
+        {
+            Content = JsonContent.Create(request, options: JsonOptions),
+        };
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<MoveChannelParticipantResponse>(
+            response, cancellationToken, rawToken, request.Password)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Moves a live participant between channels using the moderator endpoint
+    /// <c>POST /api/v1/admin/rooms/{roomName}/participants/{identity}/move</c>.
+    /// Used as fallback when a moderator lacks an active join JWT or receives <c>403 move_permission_denied</c>.
+    /// </summary>
+    public async Task<MoveChannelParticipantResponse> AdminMoveParticipantAsync(
+        string roomName,
+        string identity,
+        AdminMoveRequest request,
+        string? adminBearerToken = null,
+        string? csrfToken = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(roomName))
+        {
+            throw new ArgumentException("Room name must not be empty.", nameof(roomName));
+        }
+
+        if (string.IsNullOrWhiteSpace(identity))
+        {
+            throw new ArgumentException("Participant identity must not be empty.", nameof(identity));
+        }
+
+        ArgumentNullException.ThrowIfNull(request);
+        if (string.IsNullOrWhiteSpace(request.TargetChannelId))
+        {
+            throw new ArgumentException("Target channel ID must not be empty.", nameof(request));
+        }
+
+        string encodedRoom = Uri.EscapeDataString(roomName.Trim());
+        string encodedIdentity = Uri.EscapeDataString(identity.Trim());
+        Uri targetUri = BuildUri($"api/v1/admin/rooms/{encodedRoom}/participants/{encodedIdentity}/move");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
+        {
+            Content = JsonContent.Create(request, options: JsonOptions),
+        };
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+
+        string? rawAdminToken = null;
+        if (!string.IsNullOrWhiteSpace(adminBearerToken))
+        {
+            rawAdminToken = ExtractBearerToken(adminBearerToken);
+            httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawAdminToken);
+        }
+
+        string? safeCsrf = null;
+        if (!string.IsNullOrWhiteSpace(csrfToken))
+        {
+            safeCsrf = SanitizeHeaderValue(csrfToken);
+            httpRequest.Headers.TryAddWithoutValidation("X-CSRF-Token", safeCsrf);
+        }
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<MoveChannelParticipantResponse>(
+            response, cancellationToken, rawAdminToken, safeCsrf)
+            .ConfigureAwait(false);
+    }
+
     private void EnsureSameOrigin(Uri targetUri)
     {
         if (Uri.Compare(

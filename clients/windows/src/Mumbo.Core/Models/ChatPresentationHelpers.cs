@@ -704,3 +704,329 @@ public static class WcagContrastHelper
         return (lighter + 0.05) / (darker + 0.05);
     }
 }
+
+/// <summary>
+/// Geometry metrics for a strictly concentric chat sender capsule
+/// (<c>docs/ui-reference/neomumble-chrome-v3/README.md</c> Section 4):
+/// <c>R = H / 2</c>, equal outer inset <c>p</c> on top/bottom/avatar edge,
+/// circular avatar diameter <c>D = H - 2p</c>, and center coincident with <c>(R, R)</c>.
+/// </summary>
+public readonly record struct ConcentricSenderPillMetrics(
+    double OuterHeight,
+    double CornerRadius,
+    double UniformInset,
+    double AvatarDiameter,
+    double AvatarRadius,
+    double AvatarCenterX,
+    double AvatarCenterY,
+    double InnerPadding,
+    double TrailingPadding);
+
+/// <summary>Pure geometry calculator replicating Apple's <c>MumboChatHeaderMetrics</c>.</summary>
+public static class ConcentricSenderPillMath
+{
+    public const double DefaultContentHeight = 24.0;
+    public const double DefaultUniformInset = 3.0;
+    public const double MinAvatarDiameter = 12.0;
+    public const double DefaultTrailingPadding = 10.0;
+
+    /// <summary>
+    /// Computes strictly concentric outer capsule and circular avatar metrics across DPI/font scales.
+    /// Guarantees <c>CornerRadius == OuterHeight / 2</c>, <c>AvatarDiameter == OuterHeight - 2 * UniformInset</c>,
+    /// and <c>AvatarCenter == (CornerRadius, CornerRadius)</c>.
+    /// </summary>
+    public static ConcentricSenderPillMetrics Compute(
+        double contentHeight = DefaultContentHeight,
+        double uniformInset = DefaultUniformInset,
+        double borderThickness = 1.0,
+        double trailingPadding = DefaultTrailingPadding)
+    {
+        double safeHeight = double.IsFinite(contentHeight) ? Math.Max(0.0, contentHeight) : DefaultContentHeight;
+        double safeBorder = double.IsFinite(borderThickness) ? Math.Max(0.0, borderThickness) : 0.0;
+        double requestedInset = double.IsFinite(uniformInset) ? Math.Max(0.0, uniformInset) : DefaultUniformInset;
+        double p = Math.Max(requestedInset, safeBorder);
+        double h = Math.Max(safeHeight, (2.0 * p) + MinAvatarDiameter);
+        double r = h / 2.0;
+        double d = h - (2.0 * p);
+        double avatarRadius = r - p;
+        double innerPadding = Math.Max(0.0, p - safeBorder);
+        double safeTrailing = double.IsFinite(trailingPadding) ? Math.Max(0.0, trailingPadding) : DefaultTrailingPadding;
+
+        return new ConcentricSenderPillMetrics(
+            OuterHeight: h,
+            CornerRadius: r,
+            UniformInset: p,
+            AvatarDiameter: d,
+            AvatarRadius: avatarRadius,
+            AvatarCenterX: r,
+            AvatarCenterY: r,
+            InnerPadding: innerPadding,
+            TrailingPadding: safeTrailing);
+    }
+
+    /// <summary>
+    /// Computes the WinUI <c>Border.Padding</c> tuple <c>(Left, Top, Right, Bottom)</c>
+    /// so <c>BorderThickness + Padding</c> equals <paramref name="metrics"/>.<see cref="ConcentricSenderPillMetrics.UniformInset"/>
+    /// on top, bottom, and the avatar-side edge (mirrored for local outgoing headers).
+    /// </summary>
+    public static (double Left, double Top, double Right, double Bottom) GetPaddingTuple(
+        ConcentricSenderPillMetrics metrics,
+        bool isLocal,
+        double borderThickness = 1.0)
+    {
+        double safeBorder = double.IsFinite(borderThickness) ? Math.Max(0.0, borderThickness) : 0.0;
+        double avatarSide = Math.Max(0.0, metrics.UniformInset - safeBorder);
+        double trailingSide = Math.Max(0.0, metrics.TrailingPadding - safeBorder);
+        return isLocal
+            ? (trailingSide, avatarSide, avatarSide, avatarSide)
+            : (avatarSide, avatarSide, trailingSide, avatarSide);
+    }
+}
+
+/// <summary>
+/// Visibility state machine for the hidden-by-default pull-to-reveal capsule sidebar search bar
+/// (<c>docs/ui-reference/neomumble-chrome-v3/README.md</c> Section 6).
+/// </summary>
+public sealed class SidebarSearchState
+{
+    public const double RevealThreshold = 28.0;
+
+    public string Query { get; private set; } = string.Empty;
+    public bool IsRevealedByPull { get; private set; }
+    public bool IsRevealedByShortcut { get; private set; }
+    public bool IsFocused { get; private set; }
+
+    public bool ShouldShowBar =>
+        IsRevealedByPull
+        || IsRevealedByShortcut
+        || IsFocused
+        || !string.IsNullOrWhiteSpace(Query);
+
+    /// <summary>Updates pull/overscroll offset measured from top (<c>VerticalOffset == 0</c>).</summary>
+    public bool OnPullOffsetChanged(double offset)
+    {
+        bool previous = ShouldShowBar;
+        if (double.IsFinite(offset) && offset >= RevealThreshold)
+        {
+            IsRevealedByPull = true;
+        }
+
+        return ShouldShowBar != previous;
+    }
+
+    /// <summary>Reveals and focuses the capsule search bar (triggered by <c>Ctrl+F</c>).</summary>
+    public void OnShortcutTriggered()
+    {
+        IsRevealedByShortcut = true;
+        IsFocused = true;
+    }
+
+    /// <summary>Tracks focus transitions; collapses when unfocused and trimmed query is empty.</summary>
+    public void OnFocusChanged(bool isFocused)
+    {
+        IsFocused = isFocused;
+        if (!isFocused && string.IsNullOrWhiteSpace(Query))
+        {
+            IsRevealedByPull = false;
+            IsRevealedByShortcut = false;
+        }
+    }
+
+    /// <summary>Updates the search query; pins bar visible while trimmed query is non-empty.</summary>
+    public void OnQueryChanged(string? query)
+    {
+        Query = query ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(Query) && !IsFocused)
+        {
+            IsRevealedByPull = false;
+            IsRevealedByShortcut = false;
+        }
+    }
+
+    /// <summary>Dismisses the bar on Escape or blank-area tap if the trimmed query is empty.</summary>
+    public void Dismiss()
+    {
+        IsFocused = false;
+        if (string.IsNullOrWhiteSpace(Query))
+        {
+            IsRevealedByPull = false;
+            IsRevealedByShortcut = false;
+        }
+    }
+
+    /// <summary>Clears query, drops focus, and collapses the bar back to zero height.</summary>
+    public void ClearAndCollapse()
+    {
+        Query = string.Empty;
+        IsFocused = false;
+        IsRevealedByPull = false;
+        IsRevealedByShortcut = false;
+    }
+
+    public static int GetTransitionDurationMs(bool animationsEnabled) =>
+        animationsEnabled ? 220 : 0;
+}
+
+/// <summary>Routing decision for a participant drag-to-move or menu-move action.</summary>
+public enum ParticipantMoveActionKind
+{
+    RejectInvalidInput = 0,
+    RejectSameChannel = 1,
+    JoinSelf = 2,
+    AclMovePeer = 3,
+    AdminMovePeer = 4,
+    RejectUnauthorized = 5,
+}
+
+/// <summary>Serialized drag payload carried by WinUI 3 drag-and-drop participant rows.</summary>
+public sealed record DraggedParticipantPayload(
+    string SourceChannelId,
+    string Identity,
+    string DisplayName,
+    bool IsLocal);
+
+/// <summary>Pure drag-to-move authorization, payload, and error-mapping helpers for NeoMumble v3.</summary>
+public static class ParticipantMoveResolver
+{
+    public const string DragDataFormat = "mumbo/participant-move-v3";
+
+    public static bool CanDragParticipant(
+        bool isLocal,
+        string? sourceChannelId,
+        IReadOnlyList<Channel> channels,
+        bool canModerateParticipants)
+    {
+        if (string.IsNullOrWhiteSpace(sourceChannelId) || channels is null || channels.Count < 2)
+        {
+            return false;
+        }
+
+        if (isLocal || canModerateParticipants)
+        {
+            return channels.Any(c => !string.Equals(c.Id, sourceChannelId, StringComparison.Ordinal));
+        }
+
+        Channel? source = channels.FirstOrDefault(c => string.Equals(c.Id, sourceChannelId, StringComparison.Ordinal));
+        if (source?.MyPermissions?.Move != true)
+        {
+            return false;
+        }
+
+        return channels.Any(c =>
+            !string.Equals(c.Id, sourceChannelId, StringComparison.Ordinal)
+            && c.MyPermissions?.Move == true);
+    }
+
+    public static ParticipantMoveActionKind ResolveDrop(
+        string? sourceChannelId,
+        string? targetChannelId,
+        string? identity,
+        bool isLocal,
+        bool sourceAllowsMove,
+        bool targetAllowsMove,
+        bool hasActiveJoinToken,
+        bool canModerateParticipants)
+    {
+        if (string.IsNullOrWhiteSpace(sourceChannelId)
+            || string.IsNullOrWhiteSpace(targetChannelId)
+            || string.IsNullOrWhiteSpace(identity))
+        {
+            return ParticipantMoveActionKind.RejectInvalidInput;
+        }
+
+        if (string.Equals(sourceChannelId, targetChannelId, StringComparison.Ordinal))
+        {
+            return ParticipantMoveActionKind.RejectSameChannel;
+        }
+
+        if (isLocal)
+        {
+            return ParticipantMoveActionKind.JoinSelf;
+        }
+
+        if (sourceAllowsMove && targetAllowsMove && hasActiveJoinToken)
+        {
+            return ParticipantMoveActionKind.AclMovePeer;
+        }
+
+        if (canModerateParticipants)
+        {
+            return ParticipantMoveActionKind.AdminMovePeer;
+        }
+
+        return ParticipantMoveActionKind.RejectUnauthorized;
+    }
+
+    public static string SerializePayload(DraggedParticipantPayload payload)
+    {
+        ArgumentNullException.ThrowIfNull(payload);
+        return System.Text.Json.JsonSerializer.Serialize(payload);
+    }
+
+    public static bool TryDeserializePayload(
+        string? json,
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out DraggedParticipantPayload? payload)
+    {
+        payload = null;
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return false;
+        }
+
+        try
+        {
+            DraggedParticipantPayload? decoded =
+                System.Text.Json.JsonSerializer.Deserialize<DraggedParticipantPayload>(json);
+            if (decoded is null
+                || string.IsNullOrWhiteSpace(decoded.SourceChannelId)
+                || string.IsNullOrWhiteSpace(decoded.Identity))
+            {
+                return false;
+            }
+
+            payload = decoded;
+            return true;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Maps structured error codes from <c>POST /api/v1/channels/{id}/participants/{identity}/move</c>
+    /// to actionable user-facing messages matching Apple's <c>MumboSessionStore.describeMoveError</c>.
+    /// </summary>
+    public static string DescribeMoveError(int statusCode, string? code, string? message = null)
+    {
+        string normalizedCode = (code ?? string.Empty).Trim();
+        string safeMessage = (message ?? string.Empty).Trim();
+
+        return (statusCode, normalizedCode) switch
+        {
+            (400, "invalid_channel_id") => "Invalid source or target channel.",
+            (400, "invalid_identity") => "Invalid participant identity.",
+            (400, "invalid_reason") => "Move reason must be 256 characters or fewer.",
+            (400, "invalid_request") => string.IsNullOrEmpty(safeMessage) ? "Invalid move request." : safeMessage,
+            (401, "unauthorized") => "Your voice session expired. Rejoin a channel and try again.",
+            (403, "move_permission_denied") => "You need Move permission on both the source and target channels.",
+            (403, "permission_denied") => "That participant does not have permission to enter the target channel.",
+            (403, "user_deactivated") => "That account is deactivated and cannot be moved.",
+            (403, "channel_password_required") => "Target channel requires a password.",
+            (403, "invalid_channel_password") => "Incorrect target channel password.",
+            (403, "forbidden") => string.IsNullOrEmpty(safeMessage) ? "Move forbidden." : safeMessage,
+            (404, "channel_not_found") => "Target channel was not found.",
+            (404, "participant_not_found") => "Participant is no longer in the source channel.",
+            (409, "channel_full") => "Target channel is full.",
+            (409, "rpc_switch_rejected") => "The participant's client rejected the channel switch.",
+            (429, "rate_limited") => "Too many move requests. Please wait a moment and try again.",
+            (501, "livekit_rpc_unsupported") => "Server does not support moving participants in this mode.",
+            (502, "livekit_error") => "Media server error while moving participant.",
+            (503, "auth_unavailable") or (503, "livekit_unavailable") => "Server is temporarily unavailable. Please try again.",
+            (504, "rpc_timeout") => "Move timed out waiting for the participant's client.",
+            _ => string.IsNullOrEmpty(safeMessage)
+                ? string.Create(CultureInfo.InvariantCulture, $"Move failed (HTTP {statusCode}: {normalizedCode}).")
+                : safeMessage,
+        };
+    }
+}

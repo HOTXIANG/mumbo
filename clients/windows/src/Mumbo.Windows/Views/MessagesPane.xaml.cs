@@ -1292,17 +1292,27 @@ public sealed partial class MessagesPane : UserControl
 
     private Border CreateSenderHeader(ChatMessage message, bool isLocal)
     {
+        const double borderThickness = 1.0;
         string displayName = string.IsNullOrWhiteSpace(message.SenderDisplayName)
             ? message.SenderIdentity
             : message.SenderDisplayName;
         string initial = WorkspaceFormatting.GetAvatarInitial(message.SenderDisplayName, message.SenderIdentity);
 
+        ConcentricSenderPillMetrics metrics = ConcentricSenderPillMath.Compute(
+            contentHeight: ConcentricSenderPillMath.DefaultContentHeight,
+            uniformInset: ConcentricSenderPillMath.DefaultUniformInset,
+            borderThickness: borderThickness,
+            trailingPadding: ConcentricSenderPillMath.DefaultTrailingPadding);
+        (double padLeft, double padTop, double padRight, double padBottom) =
+            ConcentricSenderPillMath.GetPaddingTuple(metrics, isLocal, borderThickness);
+
         var avatar = new Border
         {
-            Width = 18,
-            Height = 18,
-            CornerRadius = new CornerRadius(9),
+            Width = metrics.AvatarDiameter,
+            Height = metrics.AvatarDiameter,
+            CornerRadius = new CornerRadius(metrics.AvatarRadius),
             Background = _avatarBg,
+            VerticalAlignment = VerticalAlignment.Center,
             Child = new TextBlock
             {
                 Text = initial,
@@ -1352,17 +1362,46 @@ public sealed partial class MessagesPane : UserControl
             headerContent.Children.Add(timeText);
         }
 
-        return new Border
+        var pill = new Border
         {
             HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
-            CornerRadius = new CornerRadius(12),
-            Padding = isLocal ? new Thickness(10, 3, 4, 3) : new Thickness(4, 3, 10, 3),
+            MinHeight = metrics.OuterHeight,
+            CornerRadius = new CornerRadius(metrics.CornerRadius),
+            Padding = new Thickness(padLeft, padTop, padRight, padBottom),
             Background = _senderPillBg,
             BorderBrush = _senderPillBorder,
-            BorderThickness = new Thickness(1),
+            BorderThickness = new Thickness(borderThickness),
             Margin = new Thickness(isLocal ? 0 : IMessageBubbleMetrics.TailWidth, 6, isLocal ? IMessageBubbleMetrics.TailWidth : 0, 2),
             Child = headerContent,
         };
+
+        // Keep avatar diameter (D = H - 2p) and capsule corner radius (R = H / 2) strictly concentric under DPI/font scaling.
+        pill.SizeChanged += (_, args) =>
+        {
+            if (args.NewSize.Height <= 0)
+            {
+                return;
+            }
+
+            ConcentricSenderPillMetrics scaled = ConcentricSenderPillMath.Compute(
+                contentHeight: args.NewSize.Height,
+                uniformInset: ConcentricSenderPillMath.DefaultUniformInset,
+                borderThickness: borderThickness,
+                trailingPadding: ConcentricSenderPillMath.DefaultTrailingPadding);
+            if (Math.Abs(pill.CornerRadius.TopLeft - scaled.CornerRadius) > 0.25)
+            {
+                pill.CornerRadius = new CornerRadius(scaled.CornerRadius);
+            }
+
+            if (Math.Abs(avatar.Width - scaled.AvatarDiameter) > 0.25)
+            {
+                avatar.Width = scaled.AvatarDiameter;
+                avatar.Height = scaled.AvatarDiameter;
+                avatar.CornerRadius = new CornerRadius(scaled.AvatarRadius);
+            }
+        };
+
+        return pill;
     }
 
     private (Brush Background, SolidColorBrush Border) ResolveBubblePalette(
