@@ -156,8 +156,28 @@ type ReadCursor struct {
 	Identity          string    `json:"identity"`
 	ChannelID         string    `json:"channel_id"`
 	LastReadMessageID string    `json:"last_read_message_id"`
+	LastReadSeq       uint64    `json:"last_read_seq,omitempty"`
 	UnreadCount       int       `json:"unread_count"`
 	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+// DirectReadCursor tracks the last read message for a participant inside a
+// symmetric direct-message pair along with their incoming unread count.
+type DirectReadCursor struct {
+	Identity          string    `json:"identity"`
+	PeerIdentity      string    `json:"peer_identity"`
+	LastReadMessageID string    `json:"last_read_message_id"`
+	LastReadSeq       uint64    `json:"last_read_seq,omitempty"`
+	UnreadCount       int       `json:"unread_count"`
+	UpdatedAt         time.Time `json:"updated_at,omitzero"`
+}
+
+// PeerReadReceipt exposes a DM peer's last read position without leaking their unread count.
+type PeerReadReceipt struct {
+	Identity          string    `json:"identity"`
+	LastReadMessageID string    `json:"last_read_message_id"`
+	LastReadSeq       uint64    `json:"last_read_seq,omitempty"`
+	UpdatedAt         time.Time `json:"updated_at,omitzero"`
 }
 
 // MessageStore defines the pluggable persistence contract for control-plane messaging.
@@ -181,12 +201,24 @@ type MessageStore interface {
 	ListDirectMessages(identityA, identityB string, opts ListOptions) (ListResult, error)
 
 	// SetReadCursor persists (identity, channelID) -> lastReadMessageID and returns
-	// the updated cursor with recomputed UnreadCount.
+	// the updated cursor with recomputed UnreadCount. Advances monotonically.
 	SetReadCursor(identity, channelID, lastReadMessageID string) (ReadCursor, error)
 
 	// GetReadCursor returns the persisted cursor (or empty LastReadMessageID when unset)
 	// along with the current UnreadCount for (identity, channelID).
 	GetReadCursor(identity, channelID string) (ReadCursor, error)
+
+	// ListChannelReadCursors returns all persisted non-empty cursors for channelID,
+	// sorted deterministically by updated_at DESC, identity ASC.
+	ListChannelReadCursors(channelID string) ([]ReadCursor, error)
+
+	// SetDirectReadCursor persists (identity, peerIdentity) -> lastReadMessageID
+	// monotonically and returns the updated cursor, whether it advanced, and any error.
+	SetDirectReadCursor(identity, peerIdentity, lastReadMessageID string) (DirectReadCursor, bool, error)
+
+	// GetDirectReadCursor returns the reader's DM cursor (empty LastReadMessageID when unset)
+	// along with their incoming unread count from peerIdentity.
+	GetDirectReadCursor(identity, peerIdentity string) (DirectReadCursor, error)
 }
 
 // ValidateClientMsgID validates that id is a UUID and returns its lowercase canonical form.
@@ -347,6 +379,10 @@ func readCursorKey(identity, channelID string) string {
 	return identity + "\x00" + channelID
 }
 
+func directReadCursorKey(identity, peerIdentity string) string {
+	return identity + "\x00" + peerIdentity
+}
+
 func makeMessageID(seq uint64) string {
 	var buf [4]byte
 	_, _ = rand.Read(buf[:])
@@ -370,11 +406,19 @@ type persistedReadCursor struct {
 	UpdatedAt         time.Time `json:"updated_at"`
 }
 
+type persistedDirectReadCursor struct {
+	Identity          string    `json:"identity"`
+	PeerIdentity      string    `json:"peer_identity"`
+	LastReadMessageID string    `json:"last_read_message_id"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
 type snapshot struct {
-	SchemaVersion int                   `json:"schema_version"`
-	NextSeq       uint64                `json:"next_seq"`
-	Messages      []Message             `json:"messages"`
-	ReadCursors   []persistedReadCursor `json:"read_cursors,omitempty"`
+	SchemaVersion int                         `json:"schema_version"`
+	NextSeq       uint64                      `json:"next_seq"`
+	Messages      []Message                   `json:"messages"`
+	ReadCursors   []persistedReadCursor       `json:"read_cursors,omitempty"`
+	DMReadCursors []persistedDirectReadCursor `json:"dm_read_cursors,omitempty"`
 }
 
 type treeDedupKey struct {
@@ -387,26 +431,28 @@ type treeDedupKey struct {
 // When filePath is non-empty (via NewJSONFileStore), every mutation persists
 // atomically using 0600 temp file -> Sync -> Close -> Rename.
 type MemoryStore struct {
-	mu          sync.RWMutex
-	filePath    string
-	now         func() time.Time
-	nextSeq     uint64
-	messages    []Message
-	byID        map[string]Message
-	byClientID  map[string]Message
-	byTreeDedup map[treeDedupKey][]string
-	readCursors map[string]persistedReadCursor
+	mu            sync.RWMutex
+	filePath      string
+	now           func() time.Time
+	nextSeq       uint64
+	messages      []Message
+	byID          map[string]Message
+	byClientID    map[string]Message
+	byTreeDedup   map[treeDedupKey][]string
+	readCursors   map[string]persistedReadCursor
+	dmReadCursors map[string]persistedDirectReadCursor
 }
 
 // NewMemoryStore creates an empty in-memory MessageStore.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		now:         func() time.Time { return time.Now().UTC() },
-		nextSeq:     1,
-		byID:        make(map[string]Message),
-		byClientID:  make(map[string]Message),
-		byTreeDedup: make(map[treeDedupKey][]string),
-		readCursors: make(map[string]persistedReadCursor),
+		now:           func() time.Time { return time.Now().UTC() },
+		nextSeq:       1,
+		byID:          make(map[string]Message),
+		byClientID:    make(map[string]Message),
+		byTreeDedup:   make(map[treeDedupKey][]string),
+		readCursors:   make(map[string]persistedReadCursor),
+		dmReadCursors: make(map[string]persistedDirectReadCursor),
 	}
 }
 
@@ -486,6 +532,12 @@ func (s *MemoryStore) loadLocked() error {
 		}
 		s.readCursors[readCursorKey(rc.Identity, rc.ChannelID)] = rc
 	}
+	for _, drc := range snap.DMReadCursors {
+		if drc.Identity == "" || drc.PeerIdentity == "" || drc.LastReadMessageID == "" {
+			continue
+		}
+		s.dmReadCursors[directReadCursorKey(drc.Identity, drc.PeerIdentity)] = drc
+	}
 	return nil
 }
 
@@ -504,11 +556,23 @@ func (s *MemoryStore) persistLocked() error {
 		return cursors[i].ChannelID < cursors[j].ChannelID
 	})
 
+	dmCursors := make([]persistedDirectReadCursor, 0, len(s.dmReadCursors))
+	for _, drc := range s.dmReadCursors {
+		dmCursors = append(dmCursors, drc)
+	}
+	sort.Slice(dmCursors, func(i, j int) bool {
+		if dmCursors[i].Identity != dmCursors[j].Identity {
+			return dmCursors[i].Identity < dmCursors[j].Identity
+		}
+		return dmCursors[i].PeerIdentity < dmCursors[j].PeerIdentity
+	})
+
 	snap := snapshot{
 		SchemaVersion: snapshotSchemaVersion,
 		NextSeq:       s.nextSeq,
 		Messages:      s.messages,
 		ReadCursors:   cursors,
+		DMReadCursors: dmCursors,
 	}
 	if snap.Messages == nil {
 		snap.Messages = []Message{}
@@ -911,8 +975,8 @@ func buildListResult(matched []Message, limit int) ListResult {
 	}
 }
 
-// SetReadCursor persists (identity, channelID) -> lastReadMessageID and returns
-// the cursor with recomputed UnreadCount.
+// SetReadCursor persists (identity, channelID) -> lastReadMessageID monotonically
+// and returns the cursor with recomputed UnreadCount.
 func (s *MemoryStore) SetReadCursor(identity, channelID, lastReadMessageID string) (ReadCursor, error) {
 	id, err := validateIdentityField("identity", identity, true)
 	if err != nil {
@@ -940,6 +1004,22 @@ func (s *MemoryStore) SetReadCursor(identity, channelID, lastReadMessageID strin
 
 	key := readCursorKey(id, cid)
 	prev, hadPrev := s.readCursors[key]
+	if hadPrev {
+		if prevMsg, found := s.byID[prev.LastReadMessageID]; found &&
+			(prevMsg.Scope == ScopeChannel || prevMsg.Scope == ScopeTree) &&
+			prevMsg.ChannelID == cid &&
+			prevMsg.Seq > msg.Seq {
+			return ReadCursor{
+				Identity:          prev.Identity,
+				ChannelID:         prev.ChannelID,
+				LastReadMessageID: prev.LastReadMessageID,
+				LastReadSeq:       prevMsg.Seq,
+				UnreadCount:       s.countUnreadLocked(cid, prevMsg.Seq),
+				UpdatedAt:         prev.UpdatedAt,
+			}, nil
+		}
+	}
+
 	rc := persistedReadCursor{
 		Identity:          id,
 		ChannelID:         cid,
@@ -962,6 +1042,7 @@ func (s *MemoryStore) SetReadCursor(identity, channelID, lastReadMessageID strin
 		Identity:          rc.Identity,
 		ChannelID:         rc.ChannelID,
 		LastReadMessageID: rc.LastReadMessageID,
+		LastReadSeq:       msg.Seq,
 		UnreadCount:       unread,
 		UpdatedAt:         rc.UpdatedAt,
 	}, nil
@@ -998,9 +1079,181 @@ func (s *MemoryStore) GetReadCursor(identity, channelID string) (ReadCursor, err
 		Identity:          rc.Identity,
 		ChannelID:         rc.ChannelID,
 		LastReadMessageID: rc.LastReadMessageID,
+		LastReadSeq:       afterSeq,
 		UnreadCount:       s.countUnreadLocked(cid, afterSeq),
 		UpdatedAt:         rc.UpdatedAt,
 	}, nil
+}
+
+// ListChannelReadCursors returns all persisted non-empty cursors for channelID,
+// sorted deterministically by updated_at DESC, identity ASC.
+func (s *MemoryStore) ListChannelReadCursors(channelID string) ([]ReadCursor, error) {
+	cid, err := validateIdentityField("channel_id", channelID, true)
+	if err != nil {
+		return nil, err
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	out := make([]ReadCursor, 0)
+	for _, rc := range s.readCursors {
+		if rc.ChannelID != cid || rc.LastReadMessageID == "" {
+			continue
+		}
+		afterSeq := uint64(0)
+		if m, found := s.byID[rc.LastReadMessageID]; found && (m.Scope == ScopeChannel || m.Scope == ScopeTree) && m.ChannelID == cid {
+			afterSeq = m.Seq
+		}
+		out = append(out, ReadCursor{
+			Identity:          rc.Identity,
+			ChannelID:         rc.ChannelID,
+			LastReadMessageID: rc.LastReadMessageID,
+			LastReadSeq:       afterSeq,
+			UnreadCount:       s.countUnreadLocked(cid, afterSeq),
+			UpdatedAt:         rc.UpdatedAt,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		}
+		return out[i].Identity < out[j].Identity
+	})
+	return out, nil
+}
+
+// SetDirectReadCursor persists (identity, peerIdentity) -> lastReadMessageID monotonically
+// and returns the cursor, whether it advanced, and any error.
+func (s *MemoryStore) SetDirectReadCursor(identity, peerIdentity, lastReadMessageID string) (DirectReadCursor, bool, error) {
+	id, err := validateIdentityField("identity", identity, true)
+	if err != nil {
+		return DirectReadCursor{}, false, err
+	}
+	peerID, err := validateIdentityField("peer_identity", peerIdentity, true)
+	if err != nil {
+		return DirectReadCursor{}, false, err
+	}
+	msgID, err := validateOptionalID("last_read_message_id", lastReadMessageID)
+	if err != nil {
+		return DirectReadCursor{}, false, err
+	}
+	if msgID == "" {
+		return DirectReadCursor{}, false, fmt.Errorf("%w: last_read_message_id is required", ErrInvalidInput)
+	}
+
+	pairKey := directConversationKey(id, peerID)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	msg, ok := s.byID[msgID]
+	if !ok || msg.Scope != ScopeDirect || directConversationKey(msg.SenderIdentity, msg.RecipientIdentity) != pairKey {
+		return DirectReadCursor{}, false, fmt.Errorf("%w: direct message %q not found for conversation", ErrNotFound, msgID)
+	}
+
+	key := directReadCursorKey(id, peerID)
+	prev, hadPrev := s.dmReadCursors[key]
+	var existingSeq uint64
+	if hadPrev {
+		if prevMsg, found := s.byID[prev.LastReadMessageID]; found &&
+			prevMsg.Scope == ScopeDirect &&
+			directConversationKey(prevMsg.SenderIdentity, prevMsg.RecipientIdentity) == pairKey {
+			existingSeq = prevMsg.Seq
+		}
+		if existingSeq > msg.Seq {
+			return DirectReadCursor{
+				Identity:          prev.Identity,
+				PeerIdentity:      prev.PeerIdentity,
+				LastReadMessageID: prev.LastReadMessageID,
+				LastReadSeq:       existingSeq,
+				UnreadCount:       s.countDirectUnreadLocked(id, peerID, existingSeq),
+				UpdatedAt:         prev.UpdatedAt,
+			}, false, nil
+		}
+	}
+
+	drc := persistedDirectReadCursor{
+		Identity:          id,
+		PeerIdentity:      peerID,
+		LastReadMessageID: msgID,
+		UpdatedAt:         s.now(),
+	}
+	s.dmReadCursors[key] = drc
+
+	if err := s.persistLocked(); err != nil {
+		if hadPrev {
+			s.dmReadCursors[key] = prev
+		} else {
+			delete(s.dmReadCursors, key)
+		}
+		return DirectReadCursor{}, false, err
+	}
+
+	advanced := !hadPrev || msg.Seq > existingSeq
+	return DirectReadCursor{
+		Identity:          drc.Identity,
+		PeerIdentity:      drc.PeerIdentity,
+		LastReadMessageID: drc.LastReadMessageID,
+		LastReadSeq:       msg.Seq,
+		UnreadCount:       s.countDirectUnreadLocked(id, peerID, msg.Seq),
+		UpdatedAt:         drc.UpdatedAt,
+	}, advanced, nil
+}
+
+// GetDirectReadCursor returns the reader's DM cursor and incoming unread count from peerIdentity.
+func (s *MemoryStore) GetDirectReadCursor(identity, peerIdentity string) (DirectReadCursor, error) {
+	id, err := validateIdentityField("identity", identity, true)
+	if err != nil {
+		return DirectReadCursor{}, err
+	}
+	peerID, err := validateIdentityField("peer_identity", peerIdentity, true)
+	if err != nil {
+		return DirectReadCursor{}, err
+	}
+
+	pairKey := directConversationKey(id, peerID)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	drc, ok := s.dmReadCursors[directReadCursorKey(id, peerID)]
+	if !ok {
+		return DirectReadCursor{
+			Identity:     id,
+			PeerIdentity: peerID,
+			UnreadCount:  s.countDirectUnreadLocked(id, peerID, 0),
+		}, nil
+	}
+
+	var afterSeq uint64
+	if m, found := s.byID[drc.LastReadMessageID]; found &&
+		m.Scope == ScopeDirect &&
+		directConversationKey(m.SenderIdentity, m.RecipientIdentity) == pairKey {
+		afterSeq = m.Seq
+	}
+	return DirectReadCursor{
+		Identity:          drc.Identity,
+		PeerIdentity:      drc.PeerIdentity,
+		LastReadMessageID: drc.LastReadMessageID,
+		LastReadSeq:       afterSeq,
+		UnreadCount:       s.countDirectUnreadLocked(id, peerID, afterSeq),
+		UpdatedAt:         drc.UpdatedAt,
+	}, nil
+}
+
+func (s *MemoryStore) countDirectUnreadLocked(identity, peerIdentity string, afterSeq uint64) int {
+	unread := 0
+	for i := len(s.messages) - 1; i >= 0; i-- {
+		m := s.messages[i]
+		if m.Seq <= afterSeq {
+			break
+		}
+		if m.Scope == ScopeDirect && m.SenderIdentity == peerIdentity && m.RecipientIdentity == identity {
+			unread++
+		}
+	}
+	return unread
 }
 
 func (s *MemoryStore) countUnreadLocked(channelID string, afterSeq uint64) int {

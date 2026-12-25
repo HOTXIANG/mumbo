@@ -23,7 +23,13 @@ const (
 	// DefaultMaxUploaderBytes is the default per-uploader storage quota (0 = unlimited).
 	DefaultMaxUploaderBytes int64 = 0
 	// DefaultThumbMaxDimension is the default maximum width/height of generated thumbnails.
-	DefaultThumbMaxDimension = 320
+	DefaultThumbMaxDimension = 1024
+	// MinThumbMaxDimension is the minimum allowed non-zero thumbnail max dimension.
+	MinThumbMaxDimension = 128
+	// MaxThumbMaxDimension is the maximum allowed thumbnail max dimension.
+	MaxThumbMaxDimension = 2048
+	// DefaultThumbJPEGQuality is the JPEG encoding quality used for generated thumbnails.
+	DefaultThumbJPEGQuality = 90
 	// DefaultMaxImageDimension caps width and height to prevent decompression bombs.
 	DefaultMaxImageDimension = 8192
 	// DefaultMaxImagePixels caps total decoded pixel count (32 megapixels).

@@ -1129,7 +1129,7 @@ paths:
     put:
       tags: [messages]
       operationId: setChannelReadCursor
-      summary: Persist caller's last read message cursor for a channel
+      summary: Persist caller's last read message cursor for a channel (monotonic)
       parameters:
         - name: id
           in: path
@@ -1174,6 +1174,47 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/channels/{id}/read-cursors:
+    get:
+      tags: [messages]
+      operationId: listChannelReadCursors
+      summary: List all participants' persisted read cursors for a channel
+      description: |
+        Returns all non-empty read cursors for `{id}` sorted deterministically by
+        `updated_at DESC, identity ASC`. Requires a valid
+        `Authorization: Bearer <join JWT>`.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: List of channel read cursors and total reader count
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChannelReadCursorsResponse"
+        "401":
+          description: Missing, invalid, or expired bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Claimed identity does not match authenticated token or blocked by policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/direct-messages/{identity}:
     get:
       tags: [messages]
@@ -1205,11 +1246,11 @@ paths:
             default: 50
       responses:
         "200":
-          description: Paginated direct-message conversation history
+          description: Paginated direct-message conversation history with caller and peer read receipts
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/MessageListResponse"
+                $ref: "#/components/schemas/DirectMessageListResponse"
         "400":
           description: Invalid pagination limit or cursor
           content:
@@ -1294,6 +1335,114 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "429":
           description: Message rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/direct-messages/{identity}/read-cursor:
+    get:
+      tags: [messages]
+      operationId: getDirectReadCursor
+      summary: Fetch caller's DM read cursor and peer's read receipt
+      description: |
+        Strict bidirectional authorization: requires a valid
+        `Authorization: Bearer <join JWT>`. Always sets
+        `Cache-Control: no-store`. Exposes the peer's last read position
+        (`peer_cursor`) without ever exposing the peer's `unread_count`.
+      parameters:
+        - name: identity
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Caller DM read cursor and optional peer read receipt
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DirectReadCursorResponse"
+        "400":
+          description: Missing or invalid peer identity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Third-party access attempt or blocked by policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    put:
+      tags: [messages]
+      operationId: setDirectReadCursor
+      summary: Persist caller's DM read cursor monotonically
+      description: |
+        Strict bidirectional authorization: requires a valid
+        `Authorization: Bearer <join JWT>`. Always sets
+        `Cache-Control: no-store`. Rejects message IDs outside the symmetric
+        conversation between caller and `{identity}` with HTTP `404`. When the
+        cursor advances, emits an ephemeral `read_cursor_updated` SSE event
+        (`scope: "direct"`, no `id:` line) exclusively to authenticated SSE
+        connections belonging to the two DM participants. Never writes to the
+        public SSE ring buffer, `eventLog`, `auditStore`, or `slog`.
+      parameters:
+        - name: identity
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetReadCursorRequest"
+      responses:
+        "200":
+          description: Updated caller DM read cursor and optional peer read receipt
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DirectReadCursorResponse"
+        "400":
+          description: Invalid request or empty `last_read_message_id`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired bearer join token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Spoofed identity, third-party access, or blocked by policy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Message not found in the specified direct-message conversation
           content:
             application/json:
               schema:
@@ -1595,14 +1744,25 @@ paths:
         Streams `text/event-stream` notifications for public channel mutations
         (`channel_created`, `channel_updated`, `channel_deleted`), live
         participant presence updates (`presence_updated`), public messages
-        (`message_created`), and sanitized live stream lifecycle transitions
-        (`live_stream_started`, `live_stream_updated`, `live_stream_ended`).
-        Supports optional `Last-Event-ID` ring-buffer replay, optional `?types=`
-        filtering, periodic `: keepalive` heartbeat comments, and `event: lag`
-        frames on replay gaps or slow-consumer drops. Never emits secrets, raw
-        JWTs, stream keys, WHIP URLs, or admin telemetry. Clears the HTTP
-        response write deadline via `ResponseController.SetWriteDeadline`.
+        (`message_created`), read cursor updates (`read_cursor_updated`), and
+        sanitized live stream lifecycle transitions (`live_stream_started`,
+        `live_stream_updated`, `live_stream_ended`). When an optional
+        `Authorization: Bearer <join JWT>` header is provided (never accepted
+        via URL query parameters), ephemeral `read_cursor_updated` events with
+        `scope: "direct"` (omitting the SSE `id:` line) are delivered
+        exclusively to the two participating identities without entering the
+        ring buffer or advancing public event IDs. Supports optional
+        `Last-Event-ID` ring-buffer replay, optional `?types=` filtering,
+        periodic `: keepalive` heartbeat comments, and `event: lag` frames on
+        replay gaps or slow-consumer drops. Never emits secrets, raw JWTs,
+        stream keys, WHIP URLs, or admin telemetry. Clears the HTTP response
+        write deadline via `ResponseController.SetWriteDeadline`.
       parameters:
+        - name: Authorization
+          in: header
+          description: Optional `Bearer <join JWT>` header for private DM `read_cursor_updated` delivery (never passed in query string)
+          schema:
+            type: string
         - name: Last-Event-ID
           in: header
           description: Replay retained events with ID strictly greater than this value
@@ -1625,6 +1785,7 @@ paths:
                   - $ref: "#/components/schemas/ChannelDeletedEvent"
                   - $ref: "#/components/schemas/PresenceUpdatedEvent"
                   - $ref: "#/components/schemas/MessageCreatedEvent"
+                  - $ref: "#/components/schemas/ReadCursorUpdatedEvent"
                   - $ref: "#/components/schemas/LiveStreamStartedEvent"
                   - $ref: "#/components/schemas/LiveStreamUpdatedEvent"
                   - $ref: "#/components/schemas/LiveStreamEndedEvent"
@@ -5749,6 +5910,13 @@ components:
           format: date-time
         my_permissions:
           $ref: "#/components/schemas/EffectivePermissions"
+        unread_count:
+          type: integer
+          minimum: 0
+          description: Caller's unread message count for this channel (populated only when authenticated via Bearer join JWT)
+        last_read_message_id:
+          type: string
+          description: Caller's last read message ID for this channel (populated only when authenticated via Bearer join JWT)
 
     ACLPermission:
       type: string
@@ -8656,12 +8824,80 @@ components:
           type: string
         last_read_message_id:
           type: string
+        last_read_seq:
+          type: integer
+          format: int64
+          minimum: 0
         unread_count:
           type: integer
           minimum: 0
         updated_at:
           type: string
           format: date-time
+
+    DirectReadCursor:
+      type: object
+      required: [identity, peer_identity, last_read_message_id, unread_count]
+      properties:
+        identity:
+          type: string
+        peer_identity:
+          type: string
+        last_read_message_id:
+          type: string
+        last_read_seq:
+          type: integer
+          format: int64
+          minimum: 0
+        unread_count:
+          type: integer
+          minimum: 0
+          description: Count of incoming messages from peer_identity newer than last_read_seq
+        updated_at:
+          type: string
+          format: date-time
+
+    PeerReadReceipt:
+      type: object
+      description: Peer's DM read position; intentionally omits unread_count.
+      required: [identity, last_read_message_id]
+      properties:
+        identity:
+          type: string
+        last_read_message_id:
+          type: string
+        last_read_seq:
+          type: integer
+          format: int64
+          minimum: 0
+        updated_at:
+          type: string
+          format: date-time
+
+    ChannelReadCursorsResponse:
+      type: object
+      required: [channel_id, read_cursors, total_readers]
+      properties:
+        channel_id:
+          type: string
+        read_cursors:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReadCursor"
+        total_readers:
+          type: integer
+          minimum: 0
+
+    DirectReadCursorResponse:
+      type: object
+      required: [peer_identity, self_cursor]
+      properties:
+        peer_identity:
+          type: string
+        self_cursor:
+          $ref: "#/components/schemas/DirectReadCursor"
+        peer_cursor:
+          $ref: "#/components/schemas/PeerReadReceipt"
 
     SetReadCursorRequest:
       type: object
@@ -8690,6 +8926,80 @@ components:
           type: boolean
         read_cursor:
           $ref: "#/components/schemas/ReadCursor"
+        read_cursors:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReadCursor"
+
+    DirectMessageListResponse:
+      type: object
+      required: [messages, has_more]
+      properties:
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/Message"
+        next_cursor:
+          type: string
+        has_more:
+          type: boolean
+        self_cursor:
+          $ref: "#/components/schemas/DirectReadCursor"
+        peer_cursor:
+          $ref: "#/components/schemas/PeerReadReceipt"
+
+    ReadCursorUpdatedPayload:
+      type: object
+      description: Read cursor update payload; intentionally omits unread_count.
+      required: [scope, identity, last_read_message_id, updated_at]
+      properties:
+        scope:
+          type: string
+          enum: [channel, direct]
+        identity:
+          type: string
+        channel_id:
+          type: string
+        peer_identity:
+          type: string
+        last_read_message_id:
+          type: string
+        last_read_seq:
+          type: integer
+          format: int64
+          minimum: 0
+        updated_at:
+          type: string
+          format: date-time
+
+    ReadCursorUpdatedEvent:
+      type: object
+      description: |
+        SSE event emitted on `/api/v1/events` when a channel or direct-message
+        read cursor advances. For `scope: "direct"`, `id` is `0` (SSE `id:`
+        line omitted) and the event is delivered exclusively to authenticated
+        SSE connections belonging to the two DM participants without entering
+        the ring buffer.
+      required: [id, timestamp, type, read_cursor]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 0
+        timestamp:
+          type: string
+          format: date-time
+        type:
+          type: string
+          enum: [read_cursor_updated]
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        identity:
+          type: string
+        read_cursor:
+          $ref: "#/components/schemas/ReadCursorUpdatedPayload"
 
     MessageCreatedEvent:
       type: object

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func testUUID(n int) string {
@@ -286,6 +287,113 @@ func TestReadCursorsAndJSONPersistence0600(t *testing.T) {
 	dupMsg, dup, err := reloaded.Create(CreateInput{ClientMsgID: testUUID(301), Scope: ScopeChannel, ChannelID: "root", SenderIdentity: "alice", Body: "retry"})
 	if err != nil || !dup || dupMsg.ID != m1.ID {
 		t.Fatalf("reloaded dedup mismatch: dup=%v id=%s err=%v", dup, dupMsg.ID, err)
+	}
+}
+
+func TestChannelCursorMonotonicListAndDirectReadCursorsPersistence(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "messages.json")
+	s, err := NewJSONFileStore(path)
+	if err != nil {
+		t.Fatalf("NewJSONFileStore: %v", err)
+	}
+	curTime := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return curTime }
+
+	m1, _, err := s.Create(CreateInput{ClientMsgID: testUUID(501), Scope: ScopeChannel, ChannelID: "root", SenderIdentity: "alice", Body: "c1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, _, err := s.Create(CreateInput{ClientMsgID: testUUID(502), Scope: ScopeChannel, ChannelID: "root", SenderIdentity: "bob", Body: "c2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Channel monotonic non-regression + LastReadSeq + ListChannelReadCursors ordering.
+	cAlice, err := s.SetReadCursor("alice", "root", m2.ID)
+	if err != nil || cAlice.LastReadSeq != m2.Seq || cAlice.UnreadCount != 0 {
+		t.Fatalf("alice set m2: %+v err=%v", cAlice, err)
+	}
+	cAliceReg, err := s.SetReadCursor("alice", "root", m1.ID)
+	if err != nil || cAliceReg.LastReadMessageID != m2.ID || cAliceReg.LastReadSeq != m2.Seq || cAliceReg.UnreadCount != 0 {
+		t.Fatalf("alice cursor regressed: %+v err=%v", cAliceReg, err)
+	}
+	curTime = curTime.Add(time.Minute)
+	if _, err := s.SetReadCursor("bob", "root", m1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetReadCursor("charlie", "root", m1.ID); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := s.ListChannelReadCursors("root")
+	if err != nil || len(listed) != 3 {
+		t.Fatalf("ListChannelReadCursors: len=%d err=%v", len(listed), err)
+	}
+	// Deterministic order: updated_at DESC, identity ASC -> bob, charlie, alice.
+	if listed[0].Identity != "bob" || listed[1].Identity != "charlie" || listed[2].Identity != "alice" {
+		t.Fatalf("unexpected cursor order: %+v", listed)
+	}
+
+	// Direct messages: incoming-only unread count + monotonic + pair isolation.
+	curTime = curTime.Add(time.Minute)
+	dm1, _, err := s.Create(CreateInput{ClientMsgID: testUUID(511), Scope: ScopeDirect, SenderIdentity: "alice", RecipientIdentity: "bob", Body: "d1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dm2, _, err := s.Create(CreateInput{ClientMsgID: testUUID(512), Scope: ScopeDirect, SenderIdentity: "alice", RecipientIdentity: "bob", Body: "d2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherDM, _, err := s.Create(CreateInput{ClientMsgID: testUUID(513), Scope: ScopeDirect, SenderIdentity: "charlie", RecipientIdentity: "dave", Body: "other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Alice's own sent messages must NOT increment alice's unread count.
+	aliceSelf, err := s.GetDirectReadCursor("alice", "bob")
+	if err != nil || aliceSelf.UnreadCount != 0 || aliceSelf.LastReadMessageID != "" {
+		t.Fatalf("alice initial DM cursor: %+v err=%v", aliceSelf, err)
+	}
+	// Bob sees 2 incoming unread messages from alice.
+	bobSelf, err := s.GetDirectReadCursor("bob", "alice")
+	if err != nil || bobSelf.UnreadCount != 2 {
+		t.Fatalf("bob initial DM cursor: %+v err=%v", bobSelf, err)
+	}
+
+	// Reject channel msg ID and third-party DM msg ID.
+	if _, _, err := s.SetDirectReadCursor("bob", "alice", m1.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for channel msg ID in DM cursor, got %v", err)
+	}
+	if _, _, err := s.SetDirectReadCursor("bob", "alice", otherDM.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for cross-pair DM msg ID, got %v", err)
+	}
+
+	// Advance bob to dm2, then verify dm1 does NOT regress and returns advanced=false.
+	cur, adv, err := s.SetDirectReadCursor("bob", "alice", dm2.ID)
+	if err != nil || !adv || cur.LastReadSeq != dm2.Seq || cur.UnreadCount != 0 {
+		t.Fatalf("bob set dm2: cur=%+v adv=%v err=%v", cur, adv, err)
+	}
+	cur, adv, err = s.SetDirectReadCursor("bob", "alice", dm2.ID)
+	if err != nil || adv || cur.LastReadMessageID != dm2.ID {
+		t.Fatalf("bob re-set dm2 should not advance: cur=%+v adv=%v err=%v", cur, adv, err)
+	}
+	cur, adv, err = s.SetDirectReadCursor("bob", "alice", dm1.ID)
+	if err != nil || adv || cur.LastReadMessageID != dm2.ID || cur.LastReadSeq != dm2.Seq || cur.UnreadCount != 0 {
+		t.Fatalf("bob cursor regressed: cur=%+v adv=%v err=%v", cur, adv, err)
+	}
+
+	// JSON persistence round-trip preserves 0600 mode and DM read cursor.
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions, got info=%v err=%v", info, err)
+	}
+	reloaded, err := NewJSONFileStore(path)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	bobReloaded, err := reloaded.GetDirectReadCursor("bob", "alice")
+	if err != nil || bobReloaded.LastReadMessageID != dm2.ID || bobReloaded.LastReadSeq != dm2.Seq || bobReloaded.UnreadCount != 0 {
+		t.Fatalf("reloaded DM cursor mismatch: %+v err=%v", bobReloaded, err)
 	}
 }
 

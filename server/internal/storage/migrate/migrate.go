@@ -261,6 +261,30 @@ var migrations = []migration{
 			)`,
 		},
 	},
+	{
+		version: 2,
+		name:    "add_dm_read_cursors",
+		sqlite: []string{
+			`CREATE TABLE IF NOT EXISTS dm_read_cursors (
+				identity TEXT NOT NULL,
+				peer_identity TEXT NOT NULL,
+				last_read_message_id TEXT NOT NULL,
+				updated_at TEXT NOT NULL,
+				PRIMARY KEY (identity, peer_identity)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_dm_read_cursors_peer ON dm_read_cursors(peer_identity, identity)`,
+		},
+		postgres: []string{
+			`CREATE TABLE IF NOT EXISTS dm_read_cursors (
+				identity TEXT NOT NULL,
+				peer_identity TEXT NOT NULL,
+				last_read_message_id TEXT NOT NULL,
+				updated_at TEXT NOT NULL,
+				PRIMARY KEY (identity, peer_identity)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_dm_read_cursors_peer ON dm_read_cursors(peer_identity, identity)`,
+		},
+	},
 }
 
 // CurrentVersion returns the highest schema migration version defined in code.

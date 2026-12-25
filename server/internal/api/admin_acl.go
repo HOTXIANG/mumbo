@@ -39,7 +39,9 @@ func (s *Server) registerAdminACLRoutes(mux *http.ServeMux) {
 
 type channelWithPermissions struct {
 	channel.Channel
-	MyPermissions *acl.EffectivePermissions `json:"my_permissions,omitempty"`
+	MyPermissions     *acl.EffectivePermissions `json:"my_permissions,omitempty"`
+	UnreadCount       *int                      `json:"unread_count,omitempty"`
+	LastReadMessageID string                    `json:"last_read_message_id,omitempty"`
 }
 
 type channelACLResponse struct {

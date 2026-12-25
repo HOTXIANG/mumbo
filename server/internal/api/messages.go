@@ -63,10 +63,43 @@ type treeBroadcastResponse struct {
 }
 
 type messageListResponse struct {
-	Messages   []message.Message   `json:"messages"`
-	NextCursor string              `json:"next_cursor,omitempty"`
-	HasMore    bool                `json:"has_more"`
-	ReadCursor *message.ReadCursor `json:"read_cursor,omitempty"`
+	Messages    []message.Message    `json:"messages"`
+	NextCursor  string               `json:"next_cursor,omitempty"`
+	HasMore     bool                 `json:"has_more"`
+	ReadCursor  *message.ReadCursor  `json:"read_cursor,omitempty"`
+	ReadCursors []message.ReadCursor `json:"read_cursors,omitempty"`
+}
+
+type channelReadCursorsResponse struct {
+	ChannelID    string               `json:"channel_id"`
+	ReadCursors  []message.ReadCursor `json:"read_cursors"`
+	TotalReaders int                  `json:"total_readers"`
+}
+
+type directReadCursorResponse struct {
+	PeerIdentity string                   `json:"peer_identity"`
+	SelfCursor   message.DirectReadCursor `json:"self_cursor"`
+	PeerCursor   *message.PeerReadReceipt `json:"peer_cursor,omitempty"`
+}
+
+type directMessageListResponse struct {
+	Messages   []message.Message         `json:"messages"`
+	NextCursor string                    `json:"next_cursor,omitempty"`
+	HasMore    bool                      `json:"has_more"`
+	SelfCursor *message.DirectReadCursor `json:"self_cursor,omitempty"`
+	PeerCursor *message.PeerReadReceipt  `json:"peer_cursor,omitempty"`
+}
+
+func buildPeerReadReceipt(peerCur message.DirectReadCursor) *message.PeerReadReceipt {
+	if peerCur.LastReadMessageID == "" {
+		return nil
+	}
+	return &message.PeerReadReceipt{
+		Identity:          peerCur.Identity,
+		LastReadMessageID: peerCur.LastReadMessageID,
+		LastReadSeq:       peerCur.LastReadSeq,
+		UpdatedAt:         peerCur.UpdatedAt,
+	}
 }
 
 type setReadCursorRequest struct {
@@ -255,6 +288,9 @@ func (s *Server) handleListChannelMessages(w http.ResponseWriter, r *http.Reques
 	if hasCaller {
 		if cur, err := s.messages.GetReadCursor(callerID, channelID); err == nil {
 			resp.ReadCursor = &cur
+		}
+		if cursors, err := s.messages.ListChannelReadCursors(channelID); err == nil && len(cursors) > 0 {
+			resp.ReadCursors = cursors
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -463,11 +499,18 @@ func (s *Server) handleListDirectMessages(w http.ResponseWriter, r *http.Request
 		s.writeMessageError(w, err, "list direct messages")
 		return
 	}
-	writeJSON(w, http.StatusOK, messageListResponse{
+	resp := directMessageListResponse{
 		Messages:   res.Messages,
 		NextCursor: res.NextCursor,
 		HasMore:    res.HasMore,
-	})
+	}
+	if selfCur, err := s.messages.GetDirectReadCursor(authIdentity, peerIdentity); err == nil {
+		resp.SelfCursor = &selfCur
+	}
+	if peerCur, err := s.messages.GetDirectReadCursor(peerIdentity, authIdentity); err == nil {
+		resp.PeerCursor = buildPeerReadReceipt(peerCur)
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleCreateDirectMessage(w http.ResponseWriter, r *http.Request) {
@@ -563,7 +606,8 @@ func (s *Server) handleGetReadCursor(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSetReadCursor(w http.ResponseWriter, r *http.Request) {
 	channelID := strings.TrimSpace(r.PathValue("id"))
-	if _, err := s.channels.Get(channelID); err != nil {
+	ch, err := s.channels.Get(channelID)
+	if err != nil {
 		if errors.Is(err, channel.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "channel_not_found", err.Error())
 			return
@@ -589,12 +633,132 @@ func (s *Server) handleSetReadCursor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	prev, prevErr := s.messages.GetReadCursor(authIdentity, channelID)
 	cur, err := s.messages.SetReadCursor(authIdentity, channelID, req.LastReadMessageID)
 	if err != nil {
 		s.writeMessageError(w, err, "set read cursor")
 		return
 	}
+	if prevErr != nil || prev.LastReadMessageID == "" || cur.LastReadSeq > prev.LastReadSeq {
+		s.publicEvents.PublishChannelReadCursorUpdated(cur, ch.RoomName())
+	}
 	writeJSON(w, http.StatusOK, cur)
+}
+
+func (s *Server) handleListChannelReadCursors(w http.ResponseWriter, r *http.Request) {
+	channelID := strings.TrimSpace(r.PathValue("id"))
+	if _, err := s.channels.Get(channelID); err != nil {
+		if errors.Is(err, channel.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "channel_not_found", err.Error())
+			return
+		}
+		s.logger.Error("lookup channel failed", "channel_id", channelID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to look up channel")
+		return
+	}
+	authIdentity, ok := s.authenticateJoinToken(w, r)
+	if !ok {
+		return
+	}
+	if !verifyClaimedSenderMatches(w, authIdentity, r.URL.Query().Get("identity"), r.Header.Get("X-Mumbo-Identity")) {
+		return
+	}
+	if !s.enforceMessageAccessPolicy(w, r, "read_cursor", channelID, authIdentity) {
+		return
+	}
+	cursors, err := s.messages.ListChannelReadCursors(channelID)
+	if err != nil {
+		s.writeMessageError(w, err, "list channel read cursors")
+		return
+	}
+	if cursors == nil {
+		cursors = []message.ReadCursor{}
+	}
+	writeJSON(w, http.StatusOK, channelReadCursorsResponse{
+		ChannelID:    channelID,
+		ReadCursors:  cursors,
+		TotalReaders: len(cursors),
+	})
+}
+
+func (s *Server) handleGetDirectReadCursor(w http.ResponseWriter, r *http.Request) {
+	peerIdentity := strings.TrimSpace(r.PathValue("identity"))
+	if peerIdentity == "" {
+		writeError(w, http.StatusBadRequest, "invalid_identity", "peer identity is required")
+		return
+	}
+	authIdentity, ok := s.authenticateJoinToken(w, r)
+	if !ok {
+		return
+	}
+	if !verifyDirectMessageAccess(w, r, authIdentity, peerIdentity, "") {
+		return
+	}
+	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeDirect), "direct", authIdentity) {
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	selfCur, err := s.messages.GetDirectReadCursor(authIdentity, peerIdentity)
+	if err != nil {
+		s.writeMessageError(w, err, "get direct read cursor")
+		return
+	}
+	peerCur, err := s.messages.GetDirectReadCursor(peerIdentity, authIdentity)
+	if err != nil {
+		s.writeMessageError(w, err, "get peer direct read cursor")
+		return
+	}
+	writeJSON(w, http.StatusOK, directReadCursorResponse{
+		PeerIdentity: peerIdentity,
+		SelfCursor:   selfCur,
+		PeerCursor:   buildPeerReadReceipt(peerCur),
+	})
+}
+
+func (s *Server) handleSetDirectReadCursor(w http.ResponseWriter, r *http.Request) {
+	peerIdentity := strings.TrimSpace(r.PathValue("identity"))
+	if peerIdentity == "" {
+		writeError(w, http.StatusBadRequest, "invalid_identity", "peer identity is required")
+		return
+	}
+	authIdentity, ok := s.authenticateJoinToken(w, r)
+	if !ok {
+		return
+	}
+
+	var req setReadCursorRequest
+	if err := decodeJSONLimit(w, r, &req, maxJSONBodyBytes); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if !verifyDirectMessageAccess(w, r, authIdentity, peerIdentity, req.Identity) {
+		return
+	}
+	if !s.enforceMessageAccessPolicy(w, r, string(message.ScopeDirect), "direct", authIdentity) {
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	selfCur, advanced, err := s.messages.SetDirectReadCursor(authIdentity, peerIdentity, req.LastReadMessageID)
+	if err != nil {
+		s.writeMessageError(w, err, "set direct read cursor")
+		return
+	}
+	peerCur, err := s.messages.GetDirectReadCursor(peerIdentity, authIdentity)
+	if err != nil {
+		s.writeMessageError(w, err, "get peer direct read cursor")
+		return
+	}
+	// Strictly private SSE fan-out; never logged to eventLog, auditStore, or slog.
+	if advanced {
+		s.publicEvents.PublishDirectReadCursorUpdated(authIdentity, peerIdentity, selfCur)
+	}
+	writeJSON(w, http.StatusOK, directReadCursorResponse{
+		PeerIdentity: peerIdentity,
+		SelfCursor:   selfCur,
+		PeerCursor:   buildPeerReadReceipt(peerCur),
+	})
 }
 
 func collectChannelSubtree(all []channel.Channel, rootID string) ([]string, map[string]string) {
