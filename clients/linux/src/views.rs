@@ -422,6 +422,9 @@ const NEOMUMBLE_CSS: &str = r#"
 .mumbo-bubble-outgoing.mumbo-pos-last {
     border-radius: 18px 5px 18px 18px;
 }
+.mumbo-bubble-outgoing.mumbo-tail-shown {
+    border-bottom-right-radius: 2px;
+}
 .mumbo-bubble-incoming.mumbo-pos-single {
     border-radius: 18px;
 }
@@ -433,6 +436,36 @@ const NEOMUMBLE_CSS: &str = r#"
 }
 .mumbo-bubble-incoming.mumbo-pos-last {
     border-radius: 5px 18px 18px 18px;
+}
+.mumbo-bubble-incoming.mumbo-tail-shown {
+    border-bottom-left-radius: 2px;
+}
+/* RTL mirrored corner-radius matrix (GTK4 CSS border-radius is physical) */
+.mumbo-bubble-outgoing.mumbo-msg-rtl.mumbo-pos-first {
+    border-radius: 18px 18px 18px 5px;
+}
+.mumbo-bubble-outgoing.mumbo-msg-rtl.mumbo-pos-middle {
+    border-radius: 5px 18px 18px 5px;
+}
+.mumbo-bubble-outgoing.mumbo-msg-rtl.mumbo-pos-last {
+    border-radius: 5px 18px 18px 18px;
+}
+.mumbo-bubble-outgoing.mumbo-msg-rtl.mumbo-tail-shown {
+    border-bottom-right-radius: 18px;
+    border-bottom-left-radius: 2px;
+}
+.mumbo-bubble-incoming.mumbo-msg-rtl.mumbo-pos-first {
+    border-radius: 18px 18px 5px 18px;
+}
+.mumbo-bubble-incoming.mumbo-msg-rtl.mumbo-pos-middle {
+    border-radius: 18px 5px 5px 18px;
+}
+.mumbo-bubble-incoming.mumbo-msg-rtl.mumbo-pos-last {
+    border-radius: 18px 5px 18px 18px;
+}
+.mumbo-bubble-incoming.mumbo-msg-rtl.mumbo-tail-shown {
+    border-bottom-left-radius: 18px;
+    border-bottom-right-radius: 2px;
 }
 /* Centered time separator, hover-reveal timestamp, and delivery caption */
 .mumbo-time-separator {
@@ -528,7 +561,6 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 0;
     min-width: 44px;
     min-height: 44px;
-    overflow: hidden;
 }
 .mumbo-dark .mumbo-single-image-card {
     border: 1px solid rgba(255, 255, 255, 0.14);
@@ -541,7 +573,6 @@ const NEOMUMBLE_CSS: &str = r#"
 .mumbo-stack-card {
     border-radius: 18px;
     padding: 0;
-    overflow: hidden;
 }
 .mumbo-dark .mumbo-stack-card {
     background-color: rgba(44, 44, 46, 0.82);
@@ -597,7 +628,6 @@ const NEOMUMBLE_CSS: &str = r#"
 .mumbo-stack-grid-tile {
     border-radius: 12px;
     padding: 0;
-    overflow: hidden;
 }
 .mumbo-dark .mumbo-stack-grid-tile {
     background-color: rgba(44, 44, 46, 0.82);
@@ -5358,7 +5388,11 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     }
     let prev_seen: HashSet<u64> = ctx.seen_message_ids.borrow().clone();
     let is_dark = ctx.widgets.window.has_css_class("mumbo-dark");
-    let is_rtl = ctx.widgets.messages_box.direction() == gtk::TextDirection::Rtl;
+    let is_rtl = ctx
+        .widgets
+        .messages_box
+        .state_flags()
+        .contains(gtk::StateFlags::DIR_RTL);
     let reduced_motion = !animations_enabled();
 
     if snapshot.messages.is_empty() {
@@ -5663,6 +5697,12 @@ fn build_message_bubble_row(
         "mumbo-bubble-incoming"
     });
     bubble.add_css_class(position.css_class());
+    if is_rtl {
+        bubble.add_css_class("mumbo-msg-rtl");
+    }
+    if shows_tail {
+        bubble.add_css_class("mumbo-tail-shown");
+    }
 
     // Reserve `TAIL_WIDTH` on the sender edge so every bubble shares a crisp vertical spine.
     if msg.is_local {
@@ -5718,8 +5758,9 @@ fn build_bubble_tail_area(
     is_dark: bool,
 ) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
-    let overlap = 6;
-    area.set_content_width(TAIL_WIDTH + overlap);
+    // Flush outside the bubble body (zero overlap) to prevent double-composited
+    // alpha seams on semi-transparent incoming / DM bubbles.
+    area.set_content_width(TAIL_WIDTH);
     area.set_content_height(TAIL_HEIGHT + 2);
     area.set_can_target(false);
     area.set_focusable(false);
@@ -5727,43 +5768,18 @@ fn build_bubble_tail_area(
     area.set_draw_func(move |_area, cr, width, height| {
         let w = f64::from(width);
         let h = (f64::from(height) - 1.0).max(1.0);
-        let tw = f64::from(TAIL_WIDTH);
+        let tw = f64::from(TAIL_WIDTH).min(w);
         let th = f64::from(TAIL_HEIGHT).min(h);
-        let base_x = w - tw;
 
         if !physical_right {
             cr.translate(w, 0.0);
             cr.scale(-1.0, 1.0);
         }
 
-        // Smooth curved iMessage Bézier tail anchored inside the corner by `overlap` px.
-        cr.move_to(base_x - 3.0, h - th);
-        cr.line_to(base_x, h - th);
-        cr.curve_to(
-            base_x,
-            h - th * 0.42,
-            base_x + tw * 0.48,
-            h - th * 0.14,
-            base_x + tw,
-            h - 0.5,
-        );
-        cr.curve_to(
-            base_x + tw * 0.48,
-            h + 0.35,
-            base_x + tw * 0.04,
-            h - 0.85,
-            base_x - 1.6,
-            h - 2.6,
-        );
-        cr.curve_to(
-            base_x - 4.2,
-            h - 0.15,
-            base_x - 6.0,
-            h,
-            base_x - f64::from(overlap),
-            h,
-        );
-        cr.line_to(base_x - f64::from(overlap), h - th);
+        // Smooth curved iMessage Bézier tail starting flush at x = 0.0.
+        cr.move_to(0.0, h - th);
+        cr.curve_to(0.0, h - th * 0.42, tw * 0.48, h - th * 0.14, tw, h - 0.5);
+        cr.curve_to(tw * 0.48, h + 0.35, tw * 0.04, h - 0.85, 0.0, h - 2.0);
         cr.close_path();
 
         let (r, g, b, a) = if is_direct {
@@ -5850,9 +5866,9 @@ fn install_blank_area_blur<W: IsA<gtk::Widget>>(widget: &W, window: &adw::Applic
                 return;
             }
         }
-        if let Some(focused) = win.focus() {
+        if let Some(focused) = gtk::prelude::GtkWindowExt::focus(&win) {
             if is_text_input_or_ancestor(&focused) {
-                win.set_focus(None::<&gtk::Widget>);
+                gtk::prelude::GtkWindowExt::set_focus(&win, None::<&gtk::Widget>);
             }
         }
     });
@@ -6282,6 +6298,7 @@ fn fallback_paste_clipboard_text(ctx: &Rc<UiContext>, clipboard: &gdk::Clipboard
     clipboard.read_text_async(None::<&gio::Cancellable>, move |res| {
         if let Ok(Some(text)) = res {
             if let Some(entry) = entry_weak.upgrade() {
+                entry.delete_selection();
                 let mut pos = entry.position();
                 entry.insert_text(text.as_str(), &mut pos);
                 entry.set_position(pos);

@@ -269,6 +269,8 @@ struct GalleryState {
     loading_ids: RefCell<HashSet<String>>,
     closed: Cell<bool>,
     closing: Cell<bool>,
+    transition_gen: Cell<u64>,
+    transition_tick_id: RefCell<Option<gtk::TickCallbackId>>,
     origin_rect: Option<(i32, i32, i32, i32)>,
     reduced_motion: bool,
     return_focus_widget: Option<glib::WeakRef<gtk::Widget>>,
@@ -469,6 +471,8 @@ where
         loading_ids: RefCell::new(HashSet::new()),
         closed: Cell::new(false),
         closing: Cell::new(false),
+        transition_gen: Cell::new(0),
+        transition_tick_id: RefCell::new(None),
         origin_rect: opts.origin_rect,
         reduced_motion: opts.reduced_motion,
         return_focus_widget: opts.return_focus_widget,
@@ -596,6 +600,13 @@ where
                 glib::Propagation::Stop
             }
             QuickLookKeyAction::Close => {
+                if name.as_str() == "space" {
+                    if let Some(focused) = gtk::prelude::GtkWindowExt::focus(&st_key.window) {
+                        if focused.is::<gtk::Button>() {
+                            return glib::Propagation::Proceed;
+                        }
+                    }
+                }
                 begin_close_gallery(&st_key);
                 glib::Propagation::Stop
             }
@@ -611,6 +622,13 @@ where
 }
 
 fn cleanup_gallery_resources(state: &GalleryState) {
+    state
+        .transition_gen
+        .set(state.transition_gen.get().wrapping_add(1));
+    let maybe_tick = state.transition_tick_id.borrow_mut().take();
+    if let Some(tick_id) = maybe_tick {
+        tick_id.remove();
+    }
     state.textures.borrow_mut().clear();
     state.loading_ids.borrow_mut().clear();
     state.failed_ids.borrow_mut().clear();
@@ -655,6 +673,13 @@ fn apply_gallery_stage_frame(state: &GalleryState, raw_progress: f64) {
 }
 
 fn run_gallery_transition(state: &Rc<GalleryState>, closing: bool) {
+    let gen = state.transition_gen.get().wrapping_add(1);
+    state.transition_gen.set(gen);
+    let prev_tick = state.transition_tick_id.borrow_mut().take();
+    if let Some(tick_id) = prev_tick {
+        tick_id.remove();
+    }
+
     let duration_us = if state.reduced_motion {
         REDUCED_MOTION_FADE_DURATION_MS * 1000.0
     } else {
@@ -666,8 +691,8 @@ fn run_gallery_transition(state: &Rc<GalleryState>, closing: bool) {
     let st_tick = Rc::clone(state);
     let start_time: Rc<Cell<Option<i64>>> = Rc::new(Cell::new(None));
     let root_for_tick = state.root.clone();
-    root_for_tick.add_tick_callback(move |_, clock| {
-        if st_tick.closed.get() {
+    let tick_id = root_for_tick.add_tick_callback(move |_, clock| {
+        if st_tick.closed.get() || st_tick.transition_gen.get() != gen {
             return glib::ControlFlow::Break;
         }
         let now = clock.frame_time();
@@ -682,6 +707,7 @@ fn run_gallery_transition(state: &Rc<GalleryState>, closing: bool) {
         let progress = if closing { 1.0 - t } else { t };
         apply_gallery_stage_frame(&st_tick, progress);
         if t >= 1.0 {
+            let _ = st_tick.transition_tick_id.borrow_mut().take();
             if closing {
                 st_tick.window.close();
             }
@@ -690,6 +716,7 @@ fn run_gallery_transition(state: &Rc<GalleryState>, closing: bool) {
             glib::ControlFlow::Continue
         }
     });
+    *state.transition_tick_id.borrow_mut() = Some(tick_id);
 }
 
 fn begin_close_gallery(state: &Rc<GalleryState>) {
@@ -783,12 +810,17 @@ fn refresh_gallery_view(state: &GalleryState) {
             meta.height,
             format_byte_size(meta.size_bytes)
         ));
-    } else if let Some(tex) = state.textures.borrow().get(&id) {
-        state
-            .meta_label
-            .set_text(&format!("{} × {}", tex.width(), tex.height()));
     } else {
-        state.meta_label.set_text("");
+        let dims = state
+            .textures
+            .borrow()
+            .get(&id)
+            .map(|tex| (tex.width(), tex.height()));
+        if let Some((w, h)) = dims {
+            state.meta_label.set_text(&format!("{w} × {h}"));
+        } else {
+            state.meta_label.set_text("");
+        }
     }
 
     if let Some(tex) = state.textures.borrow().get(&id).cloned() {
