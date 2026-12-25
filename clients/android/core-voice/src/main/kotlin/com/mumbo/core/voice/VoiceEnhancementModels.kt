@@ -283,12 +283,15 @@ class VoiceFallbackStateMachine(
     private var config: VoiceEnhancementConfig = VoiceEnhancementConfig(),
     private val allowAutoRecovery: Boolean = true,
 ) {
+    @Volatile
     var requestedTier: VoiceEnhancementTier = config.requestedTier
         private set
 
+    @Volatile
     var activeTier: VoiceEnhancementTier = config.requestedTier
         private set
 
+    @Volatile
     var fallbackReason: VoiceFallbackReason = VoiceFallbackReason.NONE
         private set
 
@@ -304,15 +307,19 @@ class VoiceFallbackStateMachine(
     var consecutiveThermalRecoverySamples: Int = 0
         private set
 
+    @Volatile
     var lastRtf: Double = 0.0
         private set
 
+    @Volatile
     var rtfEma: Double = 0.0
         private set
 
+    @Volatile
     var lastThermalLevel: ThermalLevel = ThermalLevel.NONE
         private set
 
+    @Volatile
     var downgradeCount: Long = 0L
         private set
 
@@ -595,9 +602,9 @@ data class VoiceModelEntry(
     @SerialName("sample_rate_hz")
     val sampleRateHz: Int,
     @SerialName("hop_samples")
-    val hopSamples: Int = VoiceAiConstants.PIPELINE_HOP_SAMPLES,
+    val hopSamples: Int,
     @SerialName("lookahead_samples")
-    val lookaheadSamples: Int = 0,
+    val lookaheadSamples: Int,
     @SerialName("min_client_version")
     val minClientVersion: String,
     val capabilities: VoiceModelCapabilities,

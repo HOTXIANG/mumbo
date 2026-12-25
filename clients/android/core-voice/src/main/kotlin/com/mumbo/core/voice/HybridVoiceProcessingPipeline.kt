@@ -292,7 +292,19 @@ class HybridVoiceProcessingPipeline(
                 BvcLevel.L2A, BvcLevel.L2B -> {
                     val vp = voiceprint
                     if (bvcL2aProcessor != null && vp != null && !vp.isZeroized) {
-                        bvcL2aProcessor.estimateTargetSpeakerProbability(samples, sampleCount, sampleRateHz, vp)
+                        try {
+                            bvcL2aProcessor.estimateTargetSpeakerProbability(samples, sampleCount, sampleRateHz, vp)
+                        } catch (_: IllegalStateException) {
+                            if (vp.isZeroized) {
+                                fallbackStateMachine.forceDowngrade(
+                                    reason = VoiceFallbackReason.VOICEPRINT_MISSING,
+                                    targetTier = VoiceEnhancementTier.STUDIO_AI,
+                                )
+                                0.0f
+                            } else {
+                                throw IllegalStateException("L2a processor failed")
+                            }
+                        }
                     } else if (bvcL1Processor != null) {
                         bvcL1Processor.estimateSpeechProbability(samples, sampleCount, sampleRateHz)
                     } else {
@@ -325,6 +337,16 @@ class HybridVoiceProcessingPipeline(
             targetSpeechProb = pTarget,
             bypass = !resolution.enablePostVadAgc,
         )
+
+        // Guarantee finite, clamped samples even when Post-VAD AGC is bypassed.
+        if (!resolution.enablePostVadAgc) {
+            var i = 0
+            while (i < sampleCount) {
+                val s = samples[i]
+                samples[i] = if (s.isFinite()) s.coerceIn(-1.0f, 1.0f) else 0.0f
+                i += 1
+            }
+        }
 
         return pTarget
     }

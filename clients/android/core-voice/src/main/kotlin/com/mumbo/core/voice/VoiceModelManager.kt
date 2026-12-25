@@ -1,6 +1,7 @@
 package com.mumbo.core.voice
 
 import android.content.Context
+import android.os.Build
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileInputStream
@@ -291,11 +292,12 @@ object VoiceModelValidation {
         return isNioSymbolicLinkIfAvailable(file)
     }
 
-    private fun isNioSymbolicLinkIfAvailable(file: File): Boolean = try {
-        java.nio.file.Files.isSymbolicLink(file.toPath())
-    } catch (_: Throwable) {
-        false
-    }
+    private fun isNioSymbolicLinkIfAvailable(file: File): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { java.nio.file.Files.isSymbolicLink(file.toPath()) }.getOrDefault(false)
+        } else {
+            false
+        }
 }
 
 /**
@@ -403,11 +405,11 @@ class VoiceModelManager(
 
         val candidateUrls = try {
             buildCandidateMirrorUrls(entry)
-        } catch (err: Throwable) {
+        } catch (_: Throwable) {
             return VoiceModelDownloadResult.Failed(
                 modelId = entry.id,
                 code = "invalid_mirror",
-                message = err.message ?: "Mirror URL validation failed",
+                message = "Mirror URL validation failed",
             )
         }
 
@@ -509,16 +511,14 @@ class VoiceModelManager(
                     sizeBytes = bytesWritten,
                     mirrorIndex = mirrorIdx,
                 )
-            } catch (err: IllegalArgumentException) {
+            } catch (_: IllegalArgumentException) {
                 lastCode = "invalid_mirror"
-                lastMessage = err.message ?: "Mirror rejected during download"
+                lastMessage = "Mirror rejected during download from ${VoiceModelValidation.redactUrlForError(uri.toString())}"
             } catch (err: IOException) {
-                lastCode = if (err.message?.contains("size", ignoreCase = true) == true) {
-                    "size_mismatch"
-                } else {
-                    "io_error"
-                }
-                lastMessage = "Download failed from ${VoiceModelValidation.redactUrlForError(uri.toString())}: ${err.message ?: "I/O error"}"
+                val isSizeError = err.message?.contains("size", ignoreCase = true) == true
+                lastCode = if (isSizeError) "size_mismatch" else "io_error"
+                val detail = if (isSizeError) "declared size limit exceeded" else "I/O error"
+                lastMessage = "Download failed from ${VoiceModelValidation.redactUrlForError(uri.toString())}: $detail"
             } catch (_: Throwable) {
                 lastCode = "download_failed"
                 lastMessage = "Download failed from ${VoiceModelValidation.redactUrlForError(uri.toString())}"
@@ -565,9 +565,9 @@ class VoiceModelManager(
         val candidates = LinkedHashMap<String, URI>()
         if (configuredMirrors.isNotEmpty()) {
             val fileSegment = entry.mirrorUrls.first()
-                .substringAfterLast('/')
                 .substringBefore('?')
                 .substringBefore('#')
+                .substringAfterLast('/')
             if (fileSegment.isNotEmpty() && !fileSegment.contains("..") && !fileSegment.contains('\\')) {
                 configuredMirrors.forEach { base ->
                     val validatedBase = VoiceModelValidation.validateMirrorUrl(base)

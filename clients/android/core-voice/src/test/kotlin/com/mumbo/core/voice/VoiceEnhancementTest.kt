@@ -324,7 +324,56 @@ class VoiceEnhancementTest {
             assertThrows(Throwable::class.java) {
                 mgr.parseManifest(mutated)
             }
+
+            // Missing required hop_samples or lookahead_samples must be rejected.
+            val missingHop = sampleFile.readText().replace(Regex("\"hop_samples\":\\s*\\d+,\\s*"), "")
+            assertThrows(Throwable::class.java) {
+                mgr.parseManifest(missingHop)
+            }
+            val missingLookahead = sampleFile.readText().replace(Regex("\"lookahead_samples\":\\s*\\d+,\\s*"), "")
+            assertThrows(Throwable::class.java) {
+                mgr.parseManifest(missingLookahead)
+            }
         }
+    }
+
+    @Test
+    fun `VoiceModelManager redacts IllegalArgumentException and IOException messages and parses query-slash filename`() {
+        val expected = "ok-bytes".encodeToByteArray()
+        val entry = sampleModelEntry(
+            id = "silero.vad.v5",
+            sizeBytes = expected.size.toLong(),
+            sha256 = sha256Hex(expected),
+            mirrors = listOf("https://models.example.invalid/mumbo/silero.vad.v5.onnx?path=a/b&sig=secret-query"),
+        )
+        val modelsDir = tempFolder.newFolder("voice_models_redact")
+
+        val visited = mutableListOf<String>()
+        val iaeMgr = VoiceModelManager(
+            modelsDir = modelsDir,
+            configuredMirrors = listOf("https://custom.example.invalid/mirror/"),
+            downloader = { uri, _, _, _ ->
+                visited.add(uri.toString())
+                throw IllegalArgumentException("Bad redirect https://user:pass@evil.example.invalid/model?sig=secret-query")
+            },
+        )
+        val iaeRes = iaeMgr.downloadModel(entry) as VoiceModelDownloadResult.Failed
+        // Confirm configured mirror joined the filename before '?path=a/b'.
+        assertEquals("https://custom.example.invalid/mirror/silero.vad.v5.onnx", visited.first())
+        assertEquals("invalid_mirror", iaeRes.code)
+        assertFalse(iaeRes.message.contains("secret-query"))
+        assertFalse(iaeRes.message.contains("user:pass"))
+
+        val ioMgr = VoiceModelManager(
+            modelsDir = modelsDir,
+            downloader = { _, _, _, _ ->
+                throw java.io.IOException("https://models.example.invalid/file?sig=secret-query")
+            },
+        )
+        val ioRes = ioMgr.downloadModel(entry) as VoiceModelDownloadResult.Failed
+        assertEquals("io_error", ioRes.code)
+        assertFalse(ioRes.message.contains("secret-query"))
+        assertTrue(modelsDir.listFiles().orEmpty().isEmpty())
     }
 
     // --- 3. LocalVoiceprintStore ---
@@ -477,6 +526,29 @@ class VoiceEnhancementTest {
         // Clear voiceprint wipes in-memory enrollment.
         pipeline.clearVoiceprint()
         assertFalse(pipeline.isVoiceprintEnrolled)
+    }
+
+    @Test
+    fun `HybridVoiceProcessingPipeline sanitizes non-finite denoiser output even when Post-VAD AGC is disabled`() {
+        val pipeline = HybridVoiceProcessingPipeline(
+            initialConfig = VoiceEnhancementConfig(
+                requestedTier = VoiceEnhancementTier.STUDIO_AI,
+                postVadAgcEnabled = false,
+            ),
+            neuralDenoiser = { samples, count, _ ->
+                if (count >= 3) {
+                    samples[0] = Float.NaN
+                    samples[1] = Float.POSITIVE_INFINITY
+                    samples[2] = 5.0f
+                }
+            },
+        )
+        val buf = floatArrayOf(0.1f, 0.2f, 0.3f, -0.4f)
+        pipeline.processCaptureNormalized(buf)
+        assertEquals(0.0f, buf[0], 0.0f)
+        assertEquals(0.0f, buf[1], 0.0f)
+        assertEquals(1.0f, buf[2], 0.0f)
+        assertEquals(-0.4f, buf[3], 1e-6f)
     }
 
     @Test
