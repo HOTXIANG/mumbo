@@ -439,6 +439,13 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
 
     /// Presents the in-app `QLPreviewPanel` for `attachmentIDs[initialIndex]`, exporting the
     /// initial image first for low-latency display and lazily exporting sibling images.
+    public enum LocalKeyAction: Equatable, Sendable {
+        case passThrough
+        case openSpacebarTarget(String)
+        case closePanel
+        case stepPanel(Int)
+    }
+
     public func present(
         attachmentIDs: [String],
         initialIndex: Int,
@@ -448,8 +455,9 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         guard attachmentIDs.indices.contains(initialIndex) else { return }
 
         let targetID = attachmentIDs[initialIndex]
-        // Close and clean up any previous panel session before starting a replacement.
-        cleanupSession(closePanelIfOwned: false)
+        // Deterministically close and clear any prior session (and its assign pointers / temp files)
+        // before beginning a replacement fetch so a failed replacement never leaves a stale panel open.
+        cleanupSession(closePanelIfOwned: true)
 
         let exporter = MumboPreviewFileExporter(
             registerTerminationObserver: true,
@@ -552,64 +560,99 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         }
     }
 
-    private func handleLocalKeyDown(_ event: NSEvent) -> NSEvent? {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+    static func resolveLocalKeyAction(
+        keyCode: UInt16,
+        modifierFlags: NSEvent.ModifierFlags,
+        ownsKeyWindow: Bool,
+        panelIsKey: Bool,
+        ownsPanelControl: Bool,
+        isComposerFocused: Bool,
+        isOtherTextInputFocused: Bool,
+        hasMarkedText: Bool,
+        stateMachine: MumboQuickLookStateMachine
+    ) -> LocalKeyAction {
+        let flags = modifierFlags.intersection(.deviceIndependentFlagsMask)
         let hasModifiers = !flags.intersection([.command, .control, .option]).isEmpty
-        guard !hasModifiers else { return event }
+        guard !hasModifiers else { return .passThrough }
+        guard ownsKeyWindow || panelIsKey else { return .passThrough }
 
+        // Spacebar (keyCode 49)
+        if keyCode == 49 {
+            switch stateMachine.spacebarAction(
+                isComposerFocused: isComposerFocused,
+                isOtherTextInputFocused: isOtherTextInputFocused
+            ) {
+            case .ignored:
+                return .passThrough
+            case .close:
+                return (panelIsKey || ownsPanelControl) ? .closePanel : .passThrough
+            case let .open(attachmentID):
+                return .openSpacebarTarget(attachmentID)
+            }
+        }
+
+        // Escape (keyCode 53): never steal Esc from active IME composition in a focused text input.
+        if keyCode == 53, stateMachine.shouldCloseOnEscape(), panelIsKey || ownsPanelControl {
+            if !panelIsKey && hasMarkedText {
+                return .passThrough
+            }
+            return .closePanel
+        }
+
+        // Left / Right arrows (keyCode 123 / 124): never hijack cursor movement while typing
+        // in the composer or search field with a floating Quick Look panel open.
+        if stateMachine.isOpen,
+           panelIsKey || (ownsPanelControl && !isComposerFocused && !isOtherTextInputFocused) {
+            if keyCode == 123 {
+                return .stepPanel(-1)
+            }
+            if keyCode == 124 {
+                return .stepPanel(1)
+            }
+        }
+
+        return .passThrough
+    }
+
+    private func handleLocalKeyDown(_ event: NSEvent) -> NSEvent? {
         let keyWindow = NSApp.keyWindow
         let ownsKeyWindow = (anchorView?.window != nil && keyWindow === anchorView?.window)
-        let panelIsKey = QLPreviewPanel.sharedPreviewPanelExists()
+        let panelExists = QLPreviewPanel.sharedPreviewPanelExists()
+        let panelIsKey = panelExists
             && keyWindow === QLPreviewPanel.shared()
             && ownsPanelControl
-
-        guard ownsKeyWindow || panelIsKey else {
-            return event
-        }
 
         let firstResponder = keyWindow?.firstResponder
         let isOtherTextInput = (firstResponder is NSTextView) || (firstResponder is NSTextField)
         let isComposerFocused = isComposerFocusedProvider?() ?? false
+        let hasMarkedText = (firstResponder as? NSTextView)?.hasMarkedText() ?? false
 
-        // Spacebar (keyCode 49)
-        if event.keyCode == 49 {
-            switch stateMachine.spacebarAction(
-                isComposerFocused: isComposerFocused,
-                isOtherTextInputFocused: isOtherTextInput
-            ) {
-            case .ignored:
-                return event
-            case .close:
-                if panelIsKey || (QLPreviewPanel.sharedPreviewPanelExists() && ownsPanelControl) {
-                    dismiss()
-                    return nil
-                }
-                return event
-            case let .open(attachmentID):
-                onSpacebarOpenRequest?(attachmentID)
-                return nil
-            }
-        }
+        let action = Self.resolveLocalKeyAction(
+            keyCode: event.keyCode,
+            modifierFlags: event.modifierFlags,
+            ownsKeyWindow: ownsKeyWindow,
+            panelIsKey: panelIsKey,
+            ownsPanelControl: ownsPanelControl && panelExists,
+            isComposerFocused: isComposerFocused,
+            isOtherTextInputFocused: isOtherTextInput,
+            hasMarkedText: hasMarkedText,
+            stateMachine: stateMachine
+        )
 
-        // Escape (keyCode 53)
-        if event.keyCode == 53, stateMachine.shouldCloseOnEscape(), panelIsKey || ownsPanelControl {
+        switch action {
+        case .passThrough:
+            return event
+        case let .openSpacebarTarget(attachmentID):
+            onSpacebarOpenRequest?(attachmentID)
+            return nil
+        case .closePanel:
             dismiss()
             return nil
+        case let .stepPanel(delta):
+            guard panelExists else { return event }
+            stepActivePanel(by: delta)
+            return nil
         }
-
-        // Left / Right arrow stepping (keyCode 123 / 124) while panel is active
-        if stateMachine.isOpen, panelIsKey || ownsPanelControl, QLPreviewPanel.sharedPreviewPanelExists() {
-            if event.keyCode == 123 {
-                stepActivePanel(by: -1)
-                return nil
-            }
-            if event.keyCode == 124 {
-                stepActivePanel(by: 1)
-                return nil
-            }
-        }
-
-        return event
     }
 
     private func stepActivePanel(by delta: Int) {
@@ -626,17 +669,28 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
 
     private func showSharedPanel(selectIndex: Int) {
         guard let panel = QLPreviewPanel.shared() else { return }
-        if let anchorView, let window = anchorView.window, window.firstResponder !== anchorView {
-            window.makeFirstResponder(anchorView)
+        let hadAnchorWindow = (anchorView?.window != nil)
+        var acquiredFirstResponder = false
+        if let anchorView, let window = anchorView.window {
+            if window.firstResponder === anchorView {
+                acquiredFirstResponder = true
+            } else {
+                acquiredFirstResponder = window.makeFirstResponder(anchorView)
+            }
         }
 
-        observePanelClose(panel)
         panel.updateController()
         if !ownsPanelControl {
+            guard !hadAnchorWindow || acquiredFirstResponder else {
+                lastErrorMessage = "Could not acquire Quick Look panel control."
+                cleanupSession(closePanelIfOwned: true)
+                return
+            }
             panel.dataSource = self
             panel.delegate = self
             ownsPanelControl = true
         }
+        observePanelClose(panel)
         panel.reloadData()
         if previewItems.indices.contains(selectIndex) {
             panel.currentPreviewItemIndex = selectIndex
@@ -712,6 +766,22 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         }
     }
 
+    func detachPanelPointers(on panel: QLPreviewPanel, orderOut: Bool) {
+        let dataSourceMatchesSelf = (panel.dataSource as AnyObject?) === self
+        let delegateMatchesSelf = (panel.delegate as AnyObject?) === self
+        let shouldOrderOut = orderOut && (ownsPanelControl || dataSourceMatchesSelf || delegateMatchesSelf)
+        if shouldOrderOut {
+            panel.orderOut(nil)
+        }
+        if dataSourceMatchesSelf {
+            panel.dataSource = nil
+        }
+        if delegateMatchesSelf {
+            panel.delegate = nil
+        }
+        ownsPanelControl = false
+    }
+
     private func cleanupSession(closePanelIfOwned: Bool) {
         fetchTask?.cancel()
         fetchTask = nil
@@ -728,13 +798,11 @@ public final class MacQuickLookPanelController: NSObject, ObservableObject, QLPr
         openingAttachmentID = nil
         previewItems.removeAll()
 
-        if closePanelIfOwned && ownsPanelControl && QLPreviewPanel.sharedPreviewPanelExists(),
-           let panel = QLPreviewPanel.shared() {
-            panel.orderOut(nil)
-            panel.dataSource = nil
-            panel.delegate = nil
-            ownsPanelControl = false
-        } else if !closePanelIfOwned {
+        // QLPreviewPanel.dataSource and delegate are `@property(assign)` (unsafe_unretained),
+        // so ALWAYS nil any pointer referencing `self` even if `ownsPanelControl` was already cleared.
+        if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared() {
+            detachPanelPointers(on: panel, orderOut: closePanelIfOwned)
+        } else {
             ownsPanelControl = false
         }
 

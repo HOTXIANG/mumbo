@@ -339,9 +339,6 @@ public struct MessagesView: View {
         .onPasteCommand(of: [.image, .png, .tiff, .fileURL]) { providers in
             handlePasteProviders(providers)
         }
-        .onChange(of: macQuickLookController.isOpen) { _, open in
-            isMacQuickLookOpen = open
-        }
         .onAppear {
             macQuickLookController.onStateChanged = { open in
                 isMacQuickLookOpen = open
@@ -1040,7 +1037,8 @@ public struct MessagesView: View {
 
         Task { @MainActor in
             defer {
-                if openingAttachmentID == targetID {
+                if quickLookState.shouldApplyAsyncResult(for: generation),
+                   openingAttachmentID == targetID {
                     openingAttachmentID = nil
                 }
             }

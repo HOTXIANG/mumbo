@@ -625,6 +625,7 @@ final class PasteInterceptingNSTextView: NSTextView {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if isEditable,
+           window?.firstResponder === self,
            flags == .command,
            event.charactersIgnoringModifiers?.lowercased() == "v" {
             paste(nil)
@@ -889,11 +890,48 @@ public final class PasteInterceptingUITextView: UITextView {
 
     public override func paste(itemProviders: [NSItemProvider]) {
         guard isEditable else { return }
+        let fileURLProviders = itemProviders.filter {
+            MumboPasteInspector.isFileURLProvider($0)
+        }
         let imageProviders = itemProviders.compactMap { provider -> (NSItemProvider, String)? in
             guard let id = MumboPasteInspector.preferredImageTypeIdentifier(for: provider) else {
                 return nil
             }
             return (provider, id)
+        }
+
+        // Prefer image file URLs over thumbnail/icon representations and reject non-image
+        // file URLs so pasting a PDF/TXT from Files.app never attaches its thumbnail icon.
+        if !fileURLProviders.isEmpty {
+            let group = DispatchGroup()
+            var imageURLs: [URL] = []
+            let lock = NSLock()
+            for provider in fileURLProviders {
+                group.enter()
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    defer { group.leave() }
+                    let url: URL?
+                    if let data = item as? Data {
+                        url = URL(dataRepresentation: data, relativeTo: nil)
+                    } else {
+                        url = item as? URL
+                    }
+                    guard let url, MumboPasteInspector.isImageFileURL(url) else { return }
+                    lock.lock()
+                    imageURLs.append(url)
+                    lock.unlock()
+                }
+            }
+            group.notify(queue: .main) { [weak self] in
+                guard let self else { return }
+                if !imageURLs.isEmpty {
+                    let capacity = max(0, self.capacityProvider?() ?? 0)
+                    self.onPasteImageURLs?(Array(imageURLs.prefix(capacity)), imageURLs.count)
+                } else {
+                    self.fallbackPaste(itemProviders: itemProviders)
+                }
+            }
+            return
         }
 
         if !imageProviders.isEmpty {
@@ -928,14 +966,19 @@ public final class PasteInterceptingUITextView: UITextView {
         super.paste(itemProviders: itemProviders)
     }
 
+    private func fallbackPaste(itemProviders: [NSItemProvider]) {
+        super.paste(itemProviders: itemProviders)
+    }
+
     public override func paste(_ sender: Any?) {
         guard isEditable else { return }
         let pb = UIPasteboard.general
         let providers = pb.itemProviders
+        let hasFileURLProvider = providers.contains { MumboPasteInspector.isFileURLProvider($0) }
         let hasImageProvider = providers.contains {
             MumboPasteInspector.preferredImageTypeIdentifier(for: $0) != nil
         }
-        if hasImageProvider {
+        if hasFileURLProvider || hasImageProvider {
             paste(itemProviders: providers)
             return
         }

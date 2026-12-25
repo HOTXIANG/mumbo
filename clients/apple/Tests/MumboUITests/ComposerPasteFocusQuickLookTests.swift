@@ -378,5 +378,170 @@ final class ComposerPasteFocusQuickLookTests: XCTestCase {
         XCTAssertNil(controller.hoveredAttachmentID)
         XCTAssertNil(controller.selectedAttachmentID)
     }
+
+    @MainActor
+    func testFloatingPanelKeyHandlingRespectsTextInputArrowsAndIMEEscape() {
+        var sm = MumboQuickLookStateMachine()
+        sm.beginOpen(attachmentIDs: ["img-1", "img-2"], initialIndex: 0)
+
+        // When floating panel is open and user is typing in composer/search, Left/Right arrows pass through.
+        XCTAssertEqual(
+            MacQuickLookPanelController.resolveLocalKeyAction(
+                keyCode: 123,
+                modifierFlags: [],
+                ownsKeyWindow: true,
+                panelIsKey: false,
+                ownsPanelControl: true,
+                isComposerFocused: true,
+                isOtherTextInputFocused: true,
+                hasMarkedText: false,
+                stateMachine: sm
+            ),
+            .passThrough
+        )
+        XCTAssertEqual(
+            MacQuickLookPanelController.resolveLocalKeyAction(
+                keyCode: 124,
+                modifierFlags: [],
+                ownsKeyWindow: true,
+                panelIsKey: false,
+                ownsPanelControl: true,
+                isComposerFocused: false,
+                isOtherTextInputFocused: true,
+                hasMarkedText: false,
+                stateMachine: sm
+            ),
+            .passThrough
+        )
+
+        // Escape passes through when IME has marked text while the main window (not panel) is key.
+        XCTAssertEqual(
+            MacQuickLookPanelController.resolveLocalKeyAction(
+                keyCode: 53,
+                modifierFlags: [],
+                ownsKeyWindow: true,
+                panelIsKey: false,
+                ownsPanelControl: true,
+                isComposerFocused: true,
+                isOtherTextInputFocused: true,
+                hasMarkedText: true,
+                stateMachine: sm
+            ),
+            .passThrough
+        )
+
+        // Escape closes panel when no IME composition is active (or when panel itself is key).
+        XCTAssertEqual(
+            MacQuickLookPanelController.resolveLocalKeyAction(
+                keyCode: 53,
+                modifierFlags: [],
+                ownsKeyWindow: true,
+                panelIsKey: false,
+                ownsPanelControl: true,
+                isComposerFocused: true,
+                isOtherTextInputFocused: true,
+                hasMarkedText: false,
+                stateMachine: sm
+            ),
+            .closePanel
+        )
+
+        // When panel is key (or no text input is focused), Left/Right step the preview panel.
+        XCTAssertEqual(
+            MacQuickLookPanelController.resolveLocalKeyAction(
+                keyCode: 124,
+                modifierFlags: [],
+                ownsKeyWindow: false,
+                panelIsKey: true,
+                ownsPanelControl: true,
+                isComposerFocused: false,
+                isOtherTextInputFocused: false,
+                hasMarkedText: false,
+                stateMachine: sm
+            ),
+            .stepPanel(1)
+        )
+        XCTAssertEqual(
+            MacQuickLookPanelController.resolveLocalKeyAction(
+                keyCode: 123,
+                modifierFlags: [],
+                ownsKeyWindow: true,
+                panelIsKey: false,
+                ownsPanelControl: true,
+                isComposerFocused: false,
+                isOtherTextInputFocused: false,
+                hasMarkedText: false,
+                stateMachine: sm
+            ),
+            .stepPanel(-1)
+        )
+    }
+
+    @MainActor
+    func testMacQuickLookControllerReplacementLoadFailureClearsStateAndErrorMessage() async {
+        let controller = MacQuickLookPanelController()
+        let loadError = NSError(domain: "MumboTest", code: 42, userInfo: [NSLocalizedDescriptionKey: "Network unavailable"])
+
+        controller.present(
+            attachmentIDs: ["att-fail"],
+            initialIndex: 0,
+            metadataByID: [:]
+        ) { _, _ in
+            throw loadError
+        }
+
+        // Allow the MainActor Task spawned by `present` to finish.
+        for _ in 0..<20 where controller.isOpen {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertFalse(controller.isOpen)
+        XCTAssertNil(controller.openingAttachmentID)
+        XCTAssertNotNil(controller.lastErrorMessage)
+    }
+
+    @MainActor
+    func testPerformKeyEquivalentIgnoresCmdVWhenTextViewIsNotFirstResponder() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let composer = PasteInterceptingNSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 40))
+        let searchField = NSTextField(frame: NSRect(x: 0, y: 60, width: 200, height: 24))
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 200))
+        container.addSubview(composer)
+        container.addSubview(searchField)
+        window.contentView = container
+
+        var pastedImagesCount = 0
+        composer.isEditable = true
+        composer.capacityProvider = { 4 }
+        composer.onPasteImages = { _, _ in pastedImagesCount += 1 }
+
+        // Simulate focus inside search field rather than composer.
+        _ = window.makeFirstResponder(searchField)
+        XCTAssertFalse(window.firstResponder === composer)
+
+        guard let cmdV = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "v",
+            charactersIgnoringModifiers: "v",
+            isARepeat: false,
+            keyCode: 9
+        ) else {
+            XCTFail("Failed to synthesize Cmd+V NSEvent")
+            return
+        }
+
+        XCTAssertFalse(composer.performKeyEquivalent(with: cmdV))
+        XCTAssertEqual(pastedImagesCount, 0)
+    }
     #endif
 }
