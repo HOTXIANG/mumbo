@@ -362,6 +362,7 @@ export interface WebAppViewState {
   loopback: LoopbackStateSnapshot;
   liveStreamsByChannel: Record<string, LiveStream[]>;
   liveConfigByChannel: Record<string, LiveChannelConfig>;
+  canModerateParticipants: boolean;
   watchedStreamId: string | null;
   subscribedStreamIds: string[];
   autoWatchLive: boolean;
@@ -742,6 +743,7 @@ export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   loopback: { ...INITIAL_LOOPBACK_STATE },
   liveStreamsByChannel: {},
   liveConfigByChannel: {},
+  canModerateParticipants: false,
   watchedStreamId: null,
   subscribedStreamIds: [],
   autoWatchLive: false,
@@ -1880,4 +1882,356 @@ export function computeImagePreviewSize(
     width: Math.max(1, Math.round(naturalWidth * scale)),
     height: Math.max(1, Math.round(naturalHeight * scale)),
   };
+}
+
+// MARK: - NeoMumble Chrome v3 Pure Helpers (#535)
+
+/**
+ * Exact concentric geometry for chat sender header pills (`D = H - 2p`).
+ * Mirrors Apple `MumboChatHeaderMetrics` in `docs/ui-reference/neomumble-chrome-v3/`.
+ */
+export interface ConcentricSenderPillMetrics {
+  height: number;
+  padding: number;
+  borderWidth: number;
+  innerPadding: number;
+  radius: number;
+  avatarDiameter: number;
+  avatarRadius: number;
+  centerX: number;
+  centerY: number;
+}
+
+export const SENDER_PILL_DEFAULT_HEIGHT_PX = 24;
+export const SENDER_PILL_DEFAULT_PADDING_PX = 3;
+export const SENDER_PILL_DEFAULT_BORDER_PX = 1;
+
+export function getConcentricSenderPillMetrics(
+  heightPx: number = SENDER_PILL_DEFAULT_HEIGHT_PX,
+  paddingPx: number = SENDER_PILL_DEFAULT_PADDING_PX,
+  borderWidthPx: number = SENDER_PILL_DEFAULT_BORDER_PX,
+): ConcentricSenderPillMetrics {
+  const borderWidth = Number.isFinite(borderWidthPx) ? Math.max(0, borderWidthPx) : SENDER_PILL_DEFAULT_BORDER_PX;
+  const padding = Number.isFinite(paddingPx) ? Math.max(borderWidth, paddingPx) : Math.max(borderWidth, SENDER_PILL_DEFAULT_PADDING_PX);
+  const rawHeight = Number.isFinite(heightPx) ? heightPx : SENDER_PILL_DEFAULT_HEIGHT_PX;
+  const height = Math.max(rawHeight, 2 * padding + 12);
+  const radius = height / 2;
+  const avatarDiameter = height - 2 * padding;
+  const avatarRadius = radius - padding;
+  const innerPadding = Math.max(0, padding - borderWidth);
+  return {
+    height,
+    padding,
+    borderWidth,
+    innerPadding,
+    radius,
+    avatarDiameter,
+    avatarRadius,
+    centerX: radius,
+    centerY: radius,
+  };
+}
+
+/**
+ * Hidden-by-default pull-to-reveal capsule sidebar search state machine.
+ * Mirrors Apple `SidebarSearchState` in `docs/ui-reference/neomumble-chrome-v3/`.
+ */
+export const SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX = 28;
+
+export interface SidebarSearchState {
+  revealed: boolean;
+  focused: boolean;
+  query: string;
+  shouldShowBar: boolean;
+}
+
+export type SidebarSearchAction =
+  | { type: "pull"; offsetPx: number }
+  | { type: "shortcut_focus" }
+  | { type: "focus" }
+  | { type: "blur" }
+  | { type: "query_change"; query: string }
+  | { type: "escape" }
+  | { type: "blank_tap" };
+
+export const INITIAL_SIDEBAR_SEARCH_STATE: Readonly<SidebarSearchState> = Object.freeze({
+  revealed: false,
+  focused: false,
+  query: "",
+  shouldShowBar: false,
+});
+
+function finalizeSidebarSearchState(
+  revealed: boolean,
+  focused: boolean,
+  query: string,
+): SidebarSearchState {
+  const shouldShowBar = revealed || focused || query.trim().length > 0;
+  return { revealed, focused, query, shouldShowBar };
+}
+
+export function reduceSidebarSearchState(
+  state: SidebarSearchState,
+  action: SidebarSearchAction,
+): SidebarSearchState {
+  switch (action.type) {
+    case "pull": {
+      const offset = Number.isFinite(action.offsetPx) ? action.offsetPx : 0;
+      if (offset >= SIDEBAR_SEARCH_REVEAL_THRESHOLD_PX) {
+        return finalizeSidebarSearchState(true, state.focused, state.query);
+      }
+      return finalizeSidebarSearchState(state.revealed, state.focused, state.query);
+    }
+    case "shortcut_focus":
+      return finalizeSidebarSearchState(true, true, state.query);
+    case "focus":
+      return finalizeSidebarSearchState(true, true, state.query);
+    case "blur": {
+      const hasQuery = state.query.trim().length > 0;
+      return finalizeSidebarSearchState(hasQuery, false, state.query);
+    }
+    case "query_change": {
+      const nextQuery = action.query;
+      const hasQuery = nextQuery.trim().length > 0;
+      const nextRevealed = hasQuery ? true : state.revealed || state.focused;
+      return finalizeSidebarSearchState(nextRevealed, state.focused, nextQuery);
+    }
+    case "escape":
+      return finalizeSidebarSearchState(false, false, "");
+    case "blank_tap": {
+      const hasQuery = state.query.trim().length > 0;
+      return finalizeSidebarSearchState(hasQuery, false, state.query);
+    }
+    default:
+      return state;
+  }
+}
+
+/**
+ * Checks whether a channel carries the ACL `move` permission (defaulting strictly to `false`).
+ */
+export function hasChannelMovePermission(channel: Pick<Channel, "my_permissions"> | undefined): boolean {
+  return channel?.my_permissions?.move === true;
+}
+
+/**
+ * Evaluates whether the local user may move `participantIdentity` from `sourceChannelId`
+ * to an optional `targetChannelId` (`#531` + Apple `#532` parity).
+ */
+export function canMoveParticipant(params: {
+  participantIdentity: string;
+  selfIdentity: string;
+  sourceChannelId: string;
+  targetChannelId?: string;
+  channels: readonly Channel[];
+  canModerateParticipants?: boolean;
+}): boolean {
+  const {
+    participantIdentity,
+    selfIdentity,
+    sourceChannelId,
+    targetChannelId,
+    channels,
+    canModerateParticipants = false,
+  } = params;
+  if (!participantIdentity || !sourceChannelId) return false;
+  if (targetChannelId !== undefined && targetChannelId === sourceChannelId) return false;
+
+  const isSelf = Boolean(selfIdentity) && participantIdentity === selfIdentity;
+  if (isSelf) {
+    if (targetChannelId !== undefined) {
+      return channels.some((c) => c.id === targetChannelId);
+    }
+    return channels.some((c) => c.id !== sourceChannelId);
+  }
+
+  if (canModerateParticipants) {
+    if (targetChannelId !== undefined) {
+      return channels.some((c) => c.id === targetChannelId);
+    }
+    return channels.some((c) => c.id !== sourceChannelId);
+  }
+
+  const source = channels.find((c) => c.id === sourceChannelId);
+  if (!hasChannelMovePermission(source)) return false;
+
+  if (targetChannelId !== undefined) {
+    const target = channels.find((c) => c.id === targetChannelId);
+    return hasChannelMovePermission(target);
+  }
+  return channels.some((c) => c.id !== sourceChannelId && hasChannelMovePermission(c));
+}
+
+export type DragMoveResolution =
+  | { allowed: true; mode: "self_join" | "peer_move" }
+  | {
+      allowed: false;
+      mode: "none";
+      reason: "same_channel" | "not_found" | "unauthorized";
+    };
+
+/**
+ * Resolves a drag-to-move drop target into `self_join`, `peer_move`, or a clean rejection.
+ */
+export function resolveParticipantDragMove(params: {
+  sourceChannelId: string;
+  targetChannelId: string;
+  identity: string;
+  selfIdentity: string;
+  channels: readonly Channel[];
+  canModerateParticipants?: boolean;
+}): DragMoveResolution {
+  const {
+    sourceChannelId,
+    targetChannelId,
+    identity,
+    selfIdentity,
+    channels,
+    canModerateParticipants = false,
+  } = params;
+
+  if (!sourceChannelId || !targetChannelId || !identity) {
+    return { allowed: false, mode: "none", reason: "not_found" };
+  }
+  if (sourceChannelId === targetChannelId) {
+    return { allowed: false, mode: "none", reason: "same_channel" };
+  }
+  const sourceExists = channels.some((c) => c.id === sourceChannelId);
+  const targetExists = channels.some((c) => c.id === targetChannelId);
+  if (!sourceExists || !targetExists) {
+    return { allowed: false, mode: "none", reason: "not_found" };
+  }
+  const isSelf = Boolean(selfIdentity) && identity === selfIdentity;
+  if (isSelf) {
+    return { allowed: true, mode: "self_join" };
+  }
+  if (
+    canMoveParticipant({
+      participantIdentity: identity,
+      selfIdentity,
+      sourceChannelId,
+      targetChannelId,
+      channels,
+      canModerateParticipants,
+    })
+  ) {
+    return { allowed: true, mode: "peer_move" };
+  }
+  return { allowed: false, mode: "none", reason: "unauthorized" };
+}
+
+/**
+ * Validates whether an optional participant `avatar_url` is safe to render in `<img src>`.
+ * Permits only relative root paths (`/…`) and `http:` / `https:` URLs (never `javascript:` or `data:`).
+ */
+export function sanitizeAvatarUrl(raw: string | undefined | null): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.toString();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Determines whether a peer move should fall back cleanly to the admin move endpoint
+ * without flashing an error banner.
+ */
+export function shouldFallbackToAdminMove(params: {
+  canModerateParticipants: boolean;
+  activeJoinToken: string | null | undefined;
+  aclError?: { status?: number; code?: string } | null;
+}): boolean {
+  if (!params.canModerateParticipants) return false;
+  const hasToken = Boolean(params.activeJoinToken && params.activeJoinToken.trim().length > 0);
+  if (!hasToken) return true;
+  if (
+    params.aclError &&
+    params.aclError.status === 403 &&
+    params.aclError.code === "move_permission_denied"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Formats an error from `POST /api/v1/channels/{id}/participants/{identity}/move`
+ * or its admin fallback without exposing sensitive credentials or passwords.
+ */
+export function describeMoveError(
+  error: unknown,
+  secrets: readonly (string | null | undefined)[] = [],
+): string {
+  const errObj =
+    error && typeof error === "object"
+      ? (error as { status?: number; code?: string; message?: string })
+      : null;
+  const status = typeof errObj?.status === "number" ? errObj.status : undefined;
+  const code = typeof errObj?.code === "string" ? errObj.code : "";
+  const rawMessage =
+    typeof errObj?.message === "string"
+      ? errObj.message
+      : error instanceof Error
+        ? error.message
+        : "";
+  const safeMessage = redactSecretsFromError(rawMessage, secrets);
+
+  if (status !== undefined) {
+    switch (`${status}:${code}`) {
+      case "400:invalid_channel_id":
+        return "Invalid source or target channel.";
+      case "400:invalid_identity":
+        return "Invalid participant identity.";
+      case "400:invalid_reason":
+        return "Move reason must be 256 characters or fewer.";
+      case "400:invalid_request":
+        return safeMessage || "Invalid move request.";
+      case "401:unauthorized":
+        return "Your voice session expired. Rejoin a channel and try again.";
+      case "403:move_permission_denied":
+        return "You need Move permission on both the source and target channels.";
+      case "403:permission_denied":
+        return "That participant does not have permission to enter the target channel.";
+      case "403:user_deactivated":
+        return "That account is deactivated and cannot be moved.";
+      case "403:channel_password_required":
+        return "Target channel requires a password.";
+      case "403:invalid_channel_password":
+        return "Incorrect target channel password.";
+      case "403:forbidden":
+        return safeMessage || "Move forbidden.";
+      case "404:channel_not_found":
+        return "Target channel was not found.";
+      case "404:participant_not_found":
+        return "Participant is no longer in the source channel.";
+      case "409:channel_full":
+        return "Target channel is full.";
+      case "409:rpc_switch_rejected":
+        return "The participant's client rejected the channel switch.";
+      case "429:rate_limited":
+        return "Too many move requests. Please wait a moment and try again.";
+      case "501:livekit_rpc_unsupported":
+        return "Server does not support moving participants in this mode.";
+      case "502:livekit_error":
+        return "Media server error while moving participant.";
+      case "503:auth_unavailable":
+      case "503:livekit_unavailable":
+        return "Server is temporarily unavailable. Please try again.";
+      case "504:rpc_timeout":
+        return "Move timed out waiting for the participant's client.";
+      default:
+        return safeMessage || `Move failed (HTTP ${status}${code ? `: ${code}` : ""}).`;
+    }
+  }
+  return safeMessage ? `Move failed: ${safeMessage}` : "Move failed.";
 }

@@ -50,10 +50,17 @@ export function IconSpeakerOff({ size = 16, className }: IconProps) {
 
 export function IconPhoneDown({ size = 16, className }: IconProps) {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" className={className} aria-hidden="true">
-      <path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07" />
-      <path d="M2 3l20 18" />
-      <path d="M6.06 6.06A19.79 19.79 0 0 0 3.12 12a2 2 0 0 0 1.79 1.11h.09" />
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+      <path d="M12 9.2c-2.66 0-5.15.68-7.33 1.88-.58.32-.92.95-.88 1.61l.14 2.13c.04.64.51 1.18 1.14 1.3l2.63.48c.66.12 1.3-.24 1.54-.86l.56-1.45c.14-.36.46-.62.84-.68a9.95 9.95 0 0 1 2.72 0c.38.06.7.32.84.68l.56 1.45c.24.62.88.98 1.54.86l2.63-.48c.63-.12 1.1-.66 1.14-1.3l.14-2.13c.04-.66-.3-1.29-.88-1.61A15.46 15.46 0 0 0 12 9.2Z" />
+    </svg>
+  );
+}
+
+export function IconUser({ size = 14, className }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+      <circle cx="12" cy="8" r="4.25" />
+      <path d="M4.5 19.75c0-3.35 3.36-5.75 7.5-5.75s7.5 2.4 7.5 5.75c0 .69-.56 1.25-1.25 1.25H5.75c-.69 0-1.25-.56-1.25-1.25Z" />
     </svg>
   );
 }

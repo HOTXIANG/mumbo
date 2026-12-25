@@ -6,6 +6,8 @@ import { IconClose } from "./Icons.tsx";
 interface ParticipantAudioModalProps {
   participant: PresenceParticipant;
   preference: ParticipantAudioPreference;
+  canMove?: boolean;
+  onMoveToChannel?: () => void;
   onChange: (partial: { gain?: number; muted?: boolean }) => void;
   onReset: () => void;
   onClose: () => void;
@@ -14,6 +16,8 @@ interface ParticipantAudioModalProps {
 export function ParticipantAudioModal({
   participant,
   preference,
+  canMove = false,
+  onMoveToChannel,
   onChange,
   onReset,
   onClose,
@@ -61,6 +65,20 @@ export function ParticipantAudioModal({
           />
           <span>Mute locally for me</span>
         </label>
+
+        {canMove && onMoveToChannel && (
+          <button
+            type="button"
+            class="btn-glass-pill"
+            aria-label={`Move ${participant.display_name || participant.identity} to channel`}
+            onClick={() => {
+              onClose();
+              onMoveToChannel();
+            }}
+          >
+            Move to Channel…
+          </button>
+        )}
 
         <div style={{ display: "flex", justifyContent: "space-between", gap: "8px" }}>
           <button type="button" class="btn-glass-pill" onClick={onReset}>

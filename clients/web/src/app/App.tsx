@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import type { AttachmentVariant, PresenceParticipant } from "../index.ts";
 import type { MumboWebClientController } from "./client-controller.ts";
 import {
+  canMoveParticipant,
   classifyLatencyTone,
   computeSplitViewEnabled,
   formatChannelSwitchPhaseLabel,
@@ -14,6 +15,7 @@ import { AudioMixerPage } from "./AudioMixerPage.tsx";
 import { PreferencesModal } from "./PreferencesModal.tsx";
 import { ConnectionStatsModal } from "./ConnectionStatsModal.tsx";
 import { ParticipantAudioModal } from "./ParticipantAudioModal.tsx";
+import { MoveParticipantModal, MovePasswordModal } from "./MoveParticipantModal.tsx";
 import { FloatingPttButton } from "./FloatingPttButton.tsx";
 import { LoopbackBanner } from "./LoopbackPanel.tsx";
 import { LiveStageView } from "./LiveStageView.tsx";
@@ -78,6 +80,17 @@ export function App({ controller, onRefreshQoS }: AppProps) {
   const [statsOpen, setStatsOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [audioModalUser, setAudioModalUser] = useState<PresenceParticipant | null>(null);
+  const [movePickerUser, setMovePickerUser] = useState<PresenceParticipant | null>(null);
+  const [pendingMovePassword, setPendingMovePassword] = useState<{
+    sourceChannelId: string;
+    targetChannelId: string;
+    identity: string;
+    participantName: string;
+    targetChannelName: string;
+    errorMessage: string | null;
+    submitting: boolean;
+  } | null>(null);
+  const [searchRevealSignal, setSearchRevealSignal] = useState(0);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const moreTriggerRef = useRef<HTMLButtonElement | null>(null);
 
@@ -127,6 +140,25 @@ export function App({ controller, onRefreshQoS }: AppProps) {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "f" &&
+        state.serverConnected &&
+        state.workspacePage === "channels" &&
+        !state.preferencesOpen &&
+        !statsOpen &&
+        !audioModalUser &&
+        !movePickerUser &&
+        !pendingMovePassword &&
+        !state.goLiveModalOpen
+      ) {
+        e.preventDefault();
+        if (!splitEnabled) setCompactPane("channels");
+        setSearchRevealSignal((prev) => prev + 1);
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "m") {
         e.preventDefault();
         void controller.toggleMuted();
@@ -162,11 +194,60 @@ export function App({ controller, onRefreshQoS }: AppProps) {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [controller, state.transmitMode, state.connectionState.status]);
+  }, [
+    controller,
+    state.transmitMode,
+    state.connectionState.status,
+    state.serverConnected,
+    state.workspacePage,
+    state.preferencesOpen,
+    state.goLiveModalOpen,
+    statsOpen,
+    audioModalUser,
+    movePickerUser,
+    pendingMovePassword,
+    splitEnabled,
+  ]);
 
   const handleJoinChannel = useCallback(
     (id: string) => {
       void controller.joinChannel(id);
+    },
+    [controller],
+  );
+  const handleMoveParticipant = useCallback(
+    async (
+      sourceChannelId: string,
+      targetChannelId: string,
+      identity: string,
+      password?: string,
+    ) => {
+      const result = await controller.moveParticipant(
+        sourceChannelId,
+        targetChannelId,
+        identity,
+        password ? { password } : {},
+      );
+      if (result.passwordRequired) {
+        const curState = controller.getState();
+        const participant = curState.participants.find((p) => p.identity === identity);
+        const target = curState.channels.find((c) => c.id === targetChannelId);
+        setPendingMovePassword({
+          sourceChannelId,
+          targetChannelId,
+          identity,
+          participantName: participant?.display_name || identity,
+          targetChannelName: target?.name || targetChannelId,
+          errorMessage: result.invalidPassword
+            ? (result.error ?? "Incorrect target channel password.")
+            : null,
+          submitting: false,
+        });
+        return;
+      }
+      if (result.ok || !result.stale) {
+        setPendingMovePassword(null);
+      }
     },
     [controller],
   );
@@ -577,6 +658,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
             {(splitEnabled || compactPane === "channels") && (
               <ChannelTreePane
                 state={state}
+                searchRevealSignal={searchRevealSignal}
                 onQueryChange={(q) => controller.setChannelQuery(q)}
                 onToggleCollapse={(id) => controller.toggleChannelCollapsed(id)}
                 onSelectChannel={(id) => {
@@ -587,6 +669,10 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                   void controller.joinChannel(id);
                   if (!splitEnabled) setCompactPane("chat");
                 }}
+                onMoveParticipant={(sourceId, targetId, identity) => {
+                  void handleMoveParticipant(sourceId, targetId, identity);
+                }}
+                onRequestMoveParticipant={(participant) => setMovePickerUser(participant)}
                 onOpenParticipantAudio={(p) => setAudioModalUser(p)}
                 onOpenGoLive={(channelId) => {
                   if (state.joinedChannelId === channelId) {
@@ -710,9 +796,52 @@ export function App({ controller, onRefreshQoS }: AppProps) {
         <ParticipantAudioModal
           participant={audioModalUser}
           preference={state.participantAudio[audioModalUser.identity] ?? { gain: 1, muted: false }}
+          canMove={canMoveParticipant({
+            participantIdentity: audioModalUser.identity,
+            selfIdentity: state.identity,
+            sourceChannelId: audioModalUser.channel_id,
+            channels: state.channels,
+            canModerateParticipants: state.canModerateParticipants,
+          })}
+          onMoveToChannel={() => setMovePickerUser(audioModalUser)}
           onChange={(partial) => controller.setParticipantAudio(audioModalUser.identity, partial)}
           onReset={() => controller.resetParticipantAudio(audioModalUser.identity)}
           onClose={() => setAudioModalUser(null)}
+        />
+      )}
+
+      {movePickerUser && (
+        <MoveParticipantModal
+          participant={movePickerUser}
+          selfIdentity={state.identity}
+          channels={state.channels}
+          canModerateParticipants={state.canModerateParticipants}
+          onSelectTarget={(targetChannelId) => {
+            const targetUser = movePickerUser;
+            setMovePickerUser(null);
+            void handleMoveParticipant(targetUser.channel_id, targetChannelId, targetUser.identity);
+          }}
+          onClose={() => setMovePickerUser(null)}
+        />
+      )}
+
+      {pendingMovePassword && (
+        <MovePasswordModal
+          participantName={pendingMovePassword.participantName}
+          targetChannelName={pendingMovePassword.targetChannelName}
+          errorMessage={pendingMovePassword.errorMessage}
+          submitting={pendingMovePassword.submitting}
+          onSubmit={(password) => {
+            const current = pendingMovePassword;
+            setPendingMovePassword({ ...current, submitting: true, errorMessage: null });
+            void handleMoveParticipant(
+              current.sourceChannelId,
+              current.targetChannelId,
+              current.identity,
+              password,
+            );
+          }}
+          onClose={() => setPendingMovePassword(null)}
         />
       )}
 

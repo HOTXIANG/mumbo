@@ -76,6 +76,7 @@
   --status-yellow: var(--accent-yellow-light);
   --status-orange: var(--accent-orange-light);
   --status-red: var(--accent-red-light);
+  --hangup-icon-color: #ff3b30;
 
   /* Chat bubbles & Liquid Glass (docs/ui-reference/imessage-chat/) */
   --bubble-self-bg: linear-gradient(180deg, #148aff 0%, #0570f5 100%);
@@ -158,6 +159,7 @@
     --status-yellow: var(--accent-yellow);
     --status-orange: var(--accent-orange);
     --status-red: var(--accent-red);
+    --hangup-icon-color: #ff453a;
 
     --bubble-self-bg: linear-gradient(180deg, #148aff 0%, #0570f5 100%);
     --bubble-self-tail-color: #0570f5;
@@ -237,6 +239,7 @@
   --status-yellow: var(--accent-yellow);
   --status-orange: var(--accent-orange);
   --status-red: var(--accent-red);
+  --hangup-icon-color: #ff453a;
 
   --bubble-self-bg: linear-gradient(180deg, #148aff 0%, #0570f5 100%);
   --bubble-self-tail-color: #0570f5;
@@ -668,13 +671,14 @@ textarea:focus-visible {
 }
 
 .toolbar-icon-btn.state-hangup {
-  background: #ff3b30;
-  color: #fff;
+  background: transparent;
+  color: var(--hangup-icon-color);
   border-radius: var(--radius-capsule);
 }
 
 .toolbar-icon-btn.state-hangup:hover:not(:disabled) {
-  background: #d70015;
+  background: var(--glass-clear-hover);
+  color: var(--hangup-icon-color);
 }
 
 .toolbar-icon-btn:disabled {
@@ -763,6 +767,21 @@ textarea:focus-visible {
   border-right: 1px solid var(--border-subtle);
 }
 
+.pane-search-shell {
+  max-height: 0;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+  flex-shrink: 0;
+  transition: max-height 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.16s ease;
+}
+
+.pane-search-shell.revealed {
+  max-height: 52px;
+  opacity: 1;
+  pointer-events: auto;
+}
+
 .pane-search-wrap {
   padding: 10px var(--pane-pad-h) 6px;
   position: relative;
@@ -780,9 +799,9 @@ textarea:focus-visible {
 .pane-search {
   width: 100%;
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-glass);
+  border-radius: var(--radius-capsule);
   background: var(--input-bg);
-  padding: 6px 10px 6px 30px;
+  padding: 6px 12px 6px 32px;
   font-size: 12px;
 }
 
@@ -838,6 +857,16 @@ textarea:focus-visible {
 .channel-row.switching .channel-name {
   color: var(--accent-blue);
   font-weight: 600;
+}
+
+.channel-row.drop-target {
+  border: 1.75px solid var(--accent-blue);
+  background: var(--channel-selected-bg);
+}
+
+.channel-row.drop-denied {
+  border: 1.75px dashed var(--status-red);
+  opacity: 0.72;
 }
 
 .channel-row-spinner {
@@ -1092,38 +1121,67 @@ textarea:focus-visible {
   min-height: 28px;
   padding: 3px 8px;
   border-radius: var(--radius-glass);
-  background: var(--channel-user-bg);
+  background: transparent;
   display: flex;
   align-items: center;
   gap: 7px;
   cursor: pointer;
-  border: 1.5px solid transparent;
-  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+  border: 1px solid transparent;
+  transition: background 0.12s ease, opacity 0.12s ease;
 }
 
-.participant-row.talking {
-  border-color: var(--accent-green);
-  box-shadow: 0 0 0 2px rgba(48, 209, 88, 0.24);
+.participant-row:hover {
+  background: var(--glass-clear-bg);
+}
+
+.participant-row.dragging {
+  opacity: 0.52;
 }
 
 .participant-avatar {
   width: 20px;
   height: 20px;
-  border-radius: 50%;
-  background: rgba(0, 122, 255, 0.24);
-  color: var(--text-primary);
-  font-size: 9px;
-  font-weight: 700;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  border: 2px solid transparent;
 }
 
-.participant-avatar.talking {
+.participant-avatar.bare {
+  background: transparent;
+  border: none;
+  color: var(--text-secondary);
+  transition: color 0.1s ease-out, filter 0.1s ease-out;
+}
+
+.participant-avatar.bare.talking {
+  color: var(--accent-green);
+  filter: drop-shadow(0 0 5px rgba(48, 209, 88, 0.72));
+}
+
+.participant-avatar.has-image {
+  border-radius: 50%;
+  background: transparent;
+  border: 1.75px solid transparent;
+  overflow: hidden;
+  transition: border-color 0.1s ease-out, box-shadow 0.1s ease-out;
+}
+
+.participant-avatar.has-image img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+  display: block;
+}
+
+.participant-avatar.has-image.talking {
   border-color: var(--accent-green);
-  box-shadow: 0 0 8px rgba(48, 209, 88, 0.45);
+  box-shadow: 0 0 5px rgba(48, 209, 88, 0.68);
+}
+
+.participant-name.talking {
+  color: var(--status-green);
 }
 
 .participant-name {
@@ -1271,11 +1329,16 @@ textarea:focus-visible {
 }
 
 .chat-sender {
+  --sender-pill-h: 24px;
+  --sender-pill-pad: 2px;
+  --sender-avatar-d: 18px;
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 10px 4px 5px;
-  border-radius: 999px;
+  height: var(--sender-pill-h);
+  padding: var(--sender-pill-pad) 10px var(--sender-pill-pad) var(--sender-pill-pad);
+  border-radius: var(--radius-capsule);
   background: var(--chat-pill-bg);
   border: 1px solid var(--chat-pill-border);
   -webkit-backdrop-filter: var(--chat-glass-blur);
@@ -1287,14 +1350,21 @@ textarea:focus-visible {
   margin-bottom: 2px;
 }
 
+.chat-sender.is-self {
+  flex-direction: row-reverse;
+  padding-inline-start: 10px;
+  padding-inline-end: var(--sender-pill-pad);
+}
+
 .chat-sender-avatar {
-  width: 18px;
-  height: 18px;
+  width: var(--sender-avatar-d);
+  height: var(--sender-avatar-d);
   border-radius: 50%;
   background: var(--chat-sender-avatar-bg);
   color: var(--chat-sender-avatar-text);
   font-size: 8.5px;
   font-weight: 700;
+  line-height: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1302,7 +1372,7 @@ textarea:focus-visible {
 }
 
 .chat-sender-avatar.self {
-  background: #0a84ff;
+  background: var(--accent-blue-hover);
   color: #ffffff;
 }
 
@@ -1760,6 +1830,138 @@ textarea:focus-visible {
     border-right-color: var(--accent-blue);
     transform: rotate(-45deg);
   }
+
+  .pane-search-shell {
+    transition: opacity 0.12s ease !important;
+  }
+
+  .participant-avatar.bare,
+  .participant-avatar.has-image {
+    transition: none !important;
+  }
+}
+
+/* NeoMumble Chrome v3 — Move Participant Picker & Password Prompt (#535) */
+.move-picker-modal {
+  max-width: 380px;
+}
+
+.move-picker-search-wrap {
+  position: relative;
+}
+
+.move-picker-search-icon {
+  position: absolute;
+  left: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-tertiary);
+  pointer-events: none;
+  display: inline-flex;
+}
+
+.move-picker-search {
+  width: 100%;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-capsule);
+  background: var(--input-bg);
+  padding: 6px 12px 6px 32px;
+  font-size: 12px;
+}
+
+.move-picker-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 280px;
+  overflow-y: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-glass);
+  background: var(--bg-chat);
+}
+
+.move-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 12px;
+  border: none;
+  border-bottom: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.move-picker-row:last-child {
+  border-bottom: none;
+}
+
+.move-picker-row:hover:not(:disabled) {
+  background: var(--glass-clear-bg);
+}
+
+.move-picker-row:disabled {
+  color: var(--text-tertiary);
+  cursor: not-allowed;
+}
+
+.move-picker-hash {
+  display: inline-flex;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+
+.move-picker-hash.current {
+  color: var(--status-green);
+}
+
+.move-picker-hash.allowed {
+  color: var(--accent-blue-hover);
+}
+
+.move-picker-row-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.move-picker-row-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+
+.move-picker-row-sub {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.move-picker-lock {
+  color: var(--status-orange);
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.move-picker-empty {
+  padding: 18px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+
+.move-password-desc {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.move-password-error {
+  font-size: 12px;
+  color: var(--status-red);
 }
 
 /* Audio Loopback Monitoring (Apple benchmark: docs/ui-reference/audio-loopback/) */

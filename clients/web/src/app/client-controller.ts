@@ -67,6 +67,7 @@ import {
   clampSilenceHoldMs,
   clampVadThresholds,
   dedupeAndMergeMessages,
+  describeMoveError,
   dtoToChatMessageEntry,
   formatLiveStreamError,
   getActiveLiveStreams,
@@ -81,6 +82,7 @@ import {
   sanitizeSwitchErrorMessage,
   saveAudioPreferences,
   shouldAdvanceReadCursor,
+  shouldFallbackToAdminMove,
   snapVolumeGain,
   wipeEphemeralWhipSession,
 } from "./state.ts";
@@ -124,6 +126,15 @@ export interface MumboWebClientControllerOptions {
   readCursorDebounceMs?: number;
 }
 
+export interface MoveParticipantResult {
+  ok: boolean;
+  mode?: "self_join" | "acl_move" | "admin_move";
+  passwordRequired?: boolean;
+  invalidPassword?: boolean;
+  error?: string;
+  stale?: boolean;
+}
+
 export const DEFAULT_READ_CURSOR_DEBOUNCE_MS = 350;
 
 export class MumboWebClientController {
@@ -163,6 +174,7 @@ export class MumboWebClientController {
 
   private api: MumboAPIClient | null = null;
   private activeJoinToken: string | null = null;
+  private adminBearerToken: string | null = null;
   private activeEventStreamToken: string | null = null;
   private eventStream: MumboEventStreamClient | null = null;
   private sessionScopeGeneration = 0;
@@ -660,6 +672,7 @@ export class MumboWebClientController {
     this.sessionScopeGeneration += 1;
     this.stopEventStream();
     this.wipeEphemeralWhipSession();
+    this.adminBearerToken = null;
     this.clearReadReceiptAndSyncState(true);
     this.clearAttachmentSessionState(true);
     await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true, clearStreams: true });
@@ -676,6 +689,7 @@ export class MumboWebClientController {
       serverUrl,
       serverConnecting: true,
       serverError: null,
+      canModerateParticipants: false,
       joinedChannelId: null,
       joinedRoomName: null,
     });
@@ -1056,6 +1070,7 @@ export class MumboWebClientController {
       // Ignore teardown errors.
     }
     this.api = null;
+    this.adminBearerToken = null;
     this.mcpBridge.setMediaQoS(null);
     this.rawActiveSpeakerIds = [];
     this.patch({
@@ -1065,6 +1080,7 @@ export class MumboWebClientController {
       serverRttMs: null,
       channels: [],
       participants: [],
+      canModerateParticipants: false,
       joinedChannelId: null,
       joinedRoomName: null,
       channelSwitch: {
@@ -1312,6 +1328,172 @@ export class MumboWebClientController {
 
   resetParticipantAudio(participantId: string): void {
     this.setParticipantAudio(participantId, { gain: 1, muted: false });
+  }
+
+  /**
+   * Configures optional moderator/admin session capability for fallback moves.
+   * Admin bearer tokens stay strictly in volatile memory and are cleared on disconnect.
+   */
+  setAdminSession(options: { canModerate: boolean; token?: string | null }): void {
+    this.adminBearerToken = options.token?.trim() || null;
+    this.patch({ canModerateParticipants: Boolean(options.canModerate) });
+  }
+
+  /**
+   * Moves a participant from `sourceChannelId` to `targetChannelId`:
+   * - Moving self delegates directly to `joinChannel(targetChannelId)`.
+   * - Moving another user calls `POST /api/v1/channels/{id}/participants/{identity}/move`
+   *   with header-only `Authorization: Bearer <activeJoinToken>`.
+   * - Moderator fallback: when `canModerateParticipants` is true and either
+   *   `activeJoinToken` is absent OR ACL move returns `403 move_permission_denied`,
+   *   falls back cleanly to `adminMoveParticipant` with no error flash.
+   * - Captures and validates `(sessionScopeGeneration, serverUrl, identity, activeJoinToken)`
+   *   across every async await and catch block.
+   */
+  async moveParticipant(
+    sourceChannelId: string,
+    targetChannelId: string,
+    identity: string,
+    options: { reason?: string; password?: string } = {},
+  ): Promise<MoveParticipantResult> {
+    const trimmedSource = sourceChannelId.trim();
+    const trimmedTarget = targetChannelId.trim();
+    const trimmedIdentity = identity.trim();
+    if (!trimmedSource || !trimmedTarget || !trimmedIdentity) {
+      return { ok: false, error: "Invalid source, target, or participant." };
+    }
+    if (trimmedSource === trimmedTarget) {
+      return { ok: false, error: "Participant is already in that channel." };
+    }
+
+    const isSelf = Boolean(this.state.identity) && trimmedIdentity === this.state.identity;
+    if (isSelf) {
+      const ok = await this.joinChannel(trimmedTarget);
+      return ok ? { ok: true, mode: "self_join" } : { ok: false, mode: "self_join" };
+    }
+
+    const api = this.api;
+    if (!api) {
+      const msg = "Not connected to a server.";
+      this.pushToast("error", "Move failed", msg);
+      return { ok: false, error: msg };
+    }
+
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.state.identity;
+    const expectedToken = this.activeJoinToken;
+    const expectedAdminToken = this.adminBearerToken;
+    const isSameScope = () =>
+      !this.disposed &&
+      expectedScope === this.sessionScopeGeneration &&
+      expectedServerUrl === this.state.serverUrl &&
+      expectedIdentity === this.state.identity &&
+      expectedToken === this.activeJoinToken;
+
+    const participant = this.state.participants.find((p) => p.identity === trimmedIdentity);
+    const displayName = participant?.display_name || trimmedIdentity;
+    const targetName = this.resolveChannelName(trimmedTarget);
+    const sourceChannel = this.state.channels.find((c) => c.id === trimmedSource);
+    const sourceRoomName = sourceChannel?.room_name || trimmedSource;
+    const trimmedReason = typeof options.reason === "string" ? options.reason.trim() : "";
+    const password = typeof options.password === "string" && options.password.length > 0
+      ? options.password
+      : undefined;
+    const secretsToRedact = [expectedToken, expectedAdminToken, password];
+
+    const runAdminMoveFallback = async (): Promise<MoveParticipantResult> => {
+      if (!isSameScope() || expectedAdminToken !== this.adminBearerToken) {
+        return { ok: false, stale: true };
+      }
+      try {
+        await api.adminMoveParticipant(
+          sourceRoomName,
+          trimmedIdentity,
+          {
+            target_channel_id: trimmedTarget,
+            ...(trimmedReason ? { reason: trimmedReason } : {}),
+          },
+          expectedAdminToken,
+        );
+        if (!isSameScope() || expectedAdminToken !== this.adminBearerToken) {
+          return { ok: false, stale: true };
+        }
+        this.pushToast("success", "Participant moved", `${displayName} → ${targetName}`);
+        await this.refreshServerData();
+        if (!isSameScope() || expectedAdminToken !== this.adminBearerToken) {
+          return { ok: false, stale: true };
+        }
+        return { ok: true, mode: "admin_move" };
+      } catch (adminErr) {
+        if (!isSameScope() || expectedAdminToken !== this.adminBearerToken) {
+          return { ok: false, stale: true };
+        }
+        const message = describeMoveError(adminErr, secretsToRedact);
+        this.pushToast("error", "Move failed", message);
+        return { ok: false, error: message };
+      }
+    };
+
+    const trimmedToken = expectedToken?.trim() ?? "";
+    if (!trimmedToken) {
+      if (
+        shouldFallbackToAdminMove({
+          canModerateParticipants: this.state.canModerateParticipants,
+          activeJoinToken: expectedToken,
+        })
+      ) {
+        return runAdminMoveFallback();
+      }
+      const message = "Join a voice channel before moving participants.";
+      this.pushToast("error", "Move failed", message);
+      return { ok: false, error: message };
+    }
+
+    try {
+      await api.moveChannelParticipant(
+        trimmedSource,
+        trimmedIdentity,
+        {
+          target_channel_id: trimmedTarget,
+          ...(trimmedReason ? { reason: trimmedReason } : {}),
+          ...(password ? { password } : {}),
+        },
+        trimmedToken,
+      );
+      if (!isSameScope()) {
+        return { ok: false, stale: true };
+      }
+      this.pushToast("success", "Participant moved", `${displayName} → ${targetName}`);
+      await this.refreshServerData();
+      if (!isSameScope()) {
+        return { ok: false, stale: true };
+      }
+      return { ok: true, mode: "acl_move" };
+    } catch (err) {
+      if (!isSameScope()) {
+        return { ok: false, stale: true };
+      }
+      if (
+        err instanceof MumboAPIError &&
+        shouldFallbackToAdminMove({
+          canModerateParticipants: this.state.canModerateParticipants,
+          activeJoinToken: expectedToken,
+          aclError: err,
+        })
+      ) {
+        return runAdminMoveFallback();
+      }
+      const message = describeMoveError(err, secretsToRedact);
+      if (err instanceof MumboAPIError && err.status === 403 && err.code === "channel_password_required") {
+        return { ok: false, passwordRequired: true, error: message };
+      }
+      if (err instanceof MumboAPIError && err.status === 403 && err.code === "invalid_channel_password") {
+        return { ok: false, passwordRequired: true, invalidPassword: true, error: message };
+      }
+      this.pushToast("error", "Move failed", message);
+      return { ok: false, error: message };
+    }
   }
 
   async uploadImageAttachment(
