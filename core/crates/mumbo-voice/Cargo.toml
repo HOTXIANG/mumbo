@@ -18,6 +18,10 @@ livekit = ["dep:livekit", "dep:tokio", "dep:tokio-stream"]
 # Optional feature gate for Silero VAD v5 ONNX integration in `bvc_nearfield`.
 # Kept strictly outside `default = []` so default CI builds need no C++ ONNX Runtime.
 bvc-l1-onnx = []
+# Optional neural residual acoustic echo suppressor (ADR 0006, Issue #447).
+# Strictly outside `default = []` so default CI builds stay offline and free
+# of C++ ONNX Runtime dependencies.
+neural-aes-onnx = []
 
 [dependencies]
 mumbo-core = { path = "../mumbo-core", default-features = false }
