@@ -561,7 +561,8 @@ impl LiveStageWidgets {
             let cb = Rc::clone(&on_action);
             let focused = Rc::clone(&focused_track_sid);
             close_watch_button.connect_clicked(move |_| {
-                if let Some(sid) = focused.borrow().clone() {
+                let maybe_sid = focused.borrow().clone();
+                if let Some(sid) = maybe_sid {
                     cb(LiveStageAction::UnwatchStream(sid));
                 }
             });
@@ -577,12 +578,13 @@ impl LiveStageWidgets {
                     return;
                 }
                 let muted = btn.is_active();
+                let track_sid = focused.borrow().clone().unwrap_or_default();
                 if muted {
                     btn.set_icon_name("audio-volume-muted-symbolic");
                     btn.add_css_class("muted");
                     lbl.set_text("0%");
                     cb(LiveStageAction::SetStreamAudioVolume {
-                        track_sid: focused.borrow().clone().unwrap_or_default(),
+                        track_sid,
                         volume: 0.0,
                     });
                 } else {
@@ -591,7 +593,7 @@ impl LiveStageWidgets {
                     let pct = scale.value().clamp(5.0, 100.0);
                     lbl.set_text(&format!("{}%", pct.round() as u32));
                     cb(LiveStageAction::SetStreamAudioVolume {
-                        track_sid: focused.borrow().clone().unwrap_or_default(),
+                        track_sid,
                         volume: (pct / 100.0) as f32,
                     });
                 }
@@ -620,8 +622,9 @@ impl LiveStageWidgets {
                     mute_btn.remove_css_class("muted");
                 }
                 syncing.set(false);
+                let track_sid = focused.borrow().clone().unwrap_or_default();
                 cb(LiveStageAction::SetStreamAudioVolume {
-                    track_sid: focused.borrow().clone().unwrap_or_default(),
+                    track_sid,
                     volume: (pct / 100.0) as f32,
                 });
             });
@@ -731,7 +734,8 @@ impl LiveStageWidgets {
                 })
                 .collect::<Vec<_>>()
                 .join("|");
-            if *self.last_cards_sig.borrow() != sig {
+            let cards_changed = *self.last_cards_sig.borrow() != sig;
+            if cards_changed {
                 *self.last_cards_sig.borrow_mut() = sig;
                 self.rebuild_watch_cards(&streams);
             }
@@ -877,7 +881,8 @@ impl LiveStageWidgets {
                         .collect::<Vec<_>>()
                         .join(",")
                 );
-                if *self.last_thumbs_sig.borrow() != sig {
+                let thumbs_changed = *self.last_thumbs_sig.borrow() != sig;
+                if thumbs_changed {
                     *self.last_thumbs_sig.borrow_mut() = sig;
                     self.rebuild_thumbnails(
                         &streams,

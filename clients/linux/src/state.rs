@@ -2470,7 +2470,11 @@ impl MumboSessionState {
     /// [`VoiceTransport`] (such as `LiveKitVoiceAdapter` room events).
     pub fn sync_voice_state(&mut self) {
         self.voice.sync_from_backend();
-        if self.ephemeral_whip_session.is_some()
+        let has_active_live = self.ephemeral_whip_session.is_some()
+            || self.watched_stream_id.is_some()
+            || !self.subscribed_stream_ids.is_empty()
+            || self.voice.live_tracks_snapshot().local_screen_share.enabled;
+        if has_active_live
             && matches!(
                 self.voice.connection_state(),
                 VoiceConnectionState::Disconnected | VoiceConnectionState::Failed { .. }
@@ -4662,5 +4666,26 @@ mod tests {
             message: "limit".to_string(),
         });
         assert!(limit_msg.contains("maximum"));
+
+        // Unexpected disconnect clears watched/subscribed stream state even without WHIP session.
+        let mut mock = MockVoiceTransport::new();
+        mock.connect(&token).expect("connect mock");
+        mock.seed_remote_video_track(
+            "TR_drop",
+            "bob",
+            "Bob",
+            LiveVideoTrackSource::ScreenShare,
+            640,
+            360,
+        );
+        let mut session2 = MumboSessionState::new(Box::new(mock));
+        session2.apply_join_token("studio", &token).expect("join2");
+        // Seed on transport via a fresh session helper: verify unexpected disconnect path.
+        session2.watched_stream_id = Some("TR_drop".to_string());
+        session2.subscribed_stream_ids = vec!["TR_drop".to_string()];
+        session2.voice.disconnect().expect("simulate drop");
+        session2.sync_voice_state();
+        assert!(session2.snapshot().watched_stream_id.is_none());
+        assert!(session2.snapshot().subscribed_stream_ids.is_empty());
     }
 }

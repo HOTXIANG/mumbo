@@ -1818,10 +1818,6 @@ pub fn build_main_window(app: &adw::Application) {
         if let Some(mw) = maybe_mixer {
             mw.window.close();
         }
-        let maybe_go_live = ctx_close.go_live_dialog.borrow_mut().take();
-        if let Some(gl) = maybe_go_live {
-            gl.window.close();
-        }
         let (cleanup, whip_cleanup) = if let Ok(mut guard) = ctx_close.session.lock() {
             let whip = guard.wipe_ephemeral_whip_session();
             let whip_client = guard.api_client();
@@ -1834,15 +1830,17 @@ pub fn build_main_window(app: &adw::Application) {
         } else {
             (None, None)
         };
+        let maybe_go_live = ctx_close.go_live_dialog.borrow_mut().take();
+        if let Some(gl) = maybe_go_live {
+            gl.window.close();
+        }
         if let Some((client, sid)) = cleanup {
             std::thread::spawn(move || {
                 let _ = client.delete_loopback_session(&sid);
             });
         }
         if let Some((client, (ch_id, ing_id, token))) = whip_cleanup {
-            std::thread::spawn(move || {
-                let _ = client.delete_whip_ingress(&ch_id, &token, &ing_id);
-            });
+            spawn_whip_delete(client, ch_id, ing_id, token);
         }
         if let Some(mut tray) = ctx_close.tray.borrow_mut().take() {
             tray.unregister();
@@ -4215,7 +4213,8 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         if let Some(stage) = ctx.live_stage.borrow().as_ref() {
             stage.apply_snapshot(&snapshot);
         }
-        if let Some(gl) = ctx.go_live_dialog.borrow().as_ref() {
+        let maybe_gl = ctx.go_live_dialog.borrow_mut().take();
+        if let Some(gl) = maybe_gl {
             gl.window.close();
         }
         sync_switch_transition_widgets(ctx, &snapshot, anim_on);
@@ -4326,13 +4325,14 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     rebuild_pending_attachments(ctx);
     rebuild_messages(ctx, &snapshot);
 
-    if let Some(stage) = ctx.live_stage.borrow().as_ref() {
+    if let Some(stage) = ctx.live_stage.borrow().clone() {
         stage.apply_snapshot(&snapshot);
     }
-    if let Some(gl) = ctx.go_live_dialog.borrow().as_ref() {
+    if let Some(gl) = ctx.go_live_dialog.borrow().clone() {
         gl.sync_from_session(&snapshot, &ctx.session);
     }
-    if snapshot.selected_channel_id != *ctx.last_live_fetch_channel.borrow() {
+    let ch_fetch_changed = snapshot.selected_channel_id != *ctx.last_live_fetch_channel.borrow();
+    if ch_fetch_changed {
         *ctx.last_live_fetch_channel.borrow_mut() = snapshot.selected_channel_id.clone();
         if let Some(ch_id) = snapshot.selected_channel_id.clone() {
             fetch_channel_live_streams_async(ctx, ch_id);
@@ -4726,12 +4726,25 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
                 let ch_w = ch_id_menu.clone();
                 watch_item.connect_clicked(move |_| {
                     pop_w.popdown();
-                    if let Ok(mut guard) = ctx_w.session.lock() {
+                    let (snap, need_join_notice) = if let Ok(mut guard) = ctx_w.session.lock() {
                         guard.set_selected_channel_id(Some(ch_w.clone()));
-                        let _ = guard.watch_live_stream(&sid);
-                        let snap = guard.snapshot();
-                        drop(guard);
-                        apply_snapshot(&ctx_w, snap);
+                        let in_channel = guard.active_channel_id() == Some(ch_w.as_str());
+                        if in_channel {
+                            if let Err(err) = guard.watch_live_stream(&sid) {
+                                guard.set_live_error(Some(err.to_string()));
+                            }
+                        }
+                        (guard.snapshot(), !in_channel)
+                    } else {
+                        return;
+                    };
+                    apply_snapshot(&ctx_w, snap);
+                    if need_join_notice {
+                        let toast = adw::Toast::builder()
+                            .title("Join voice in this channel to watch the live stream.")
+                            .use_markup(false)
+                            .build();
+                        ctx_w.widgets.toast_overlay.add_toast(toast);
                     }
                 });
                 menu_box.append(&watch_item);
@@ -6025,7 +6038,8 @@ fn spawn_whip_create(
 }
 
 fn open_go_live_dialog(ctx: &Rc<UiContext>) {
-    if let Some(existing) = ctx.go_live_dialog.borrow().as_ref() {
+    let existing = ctx.go_live_dialog.borrow().clone();
+    if let Some(existing) = existing {
         let snap = ctx.latest_snapshot.borrow().clone();
         existing.sync_from_session(&snap, &ctx.session);
         existing.present();
