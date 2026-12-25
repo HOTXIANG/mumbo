@@ -373,6 +373,44 @@ class AttachmentApiAndCacheTest {
     }
 
     @Test
+    fun `uploadAttachment redacts echoed bearer token and JWT from error responses`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(401)
+                .setBody("""{"error":{"code":"unauthorized","message":"Rejected token $sampleToken"}}"""),
+        )
+        try {
+            client.uploadAttachment(
+                joinToken = sampleToken,
+                bytes = byteArrayOf(1, 2, 3),
+                filename = "test.png",
+                mimeType = "image/png",
+            )
+            fail("Expected HttpError")
+        } catch (err: MumboApiException.HttpError) {
+            assertFalse(err.detailMessage.contains(sampleToken))
+            assertTrue(err.detailMessage.contains("<redacted>"))
+        }
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(500)
+                .setBody("upstream echoed $sampleToken in plain text"),
+        )
+        try {
+            client.downloadAttachment(
+                joinToken = sampleToken,
+                attachmentId = validId1,
+                variant = AttachmentVariant.THUMB,
+            )
+            fail("Expected HttpError")
+        } catch (err: MumboApiException.HttpError) {
+            assertFalse(err.detailMessage.contains(sampleToken))
+            assertTrue(err.detailMessage.contains("<redacted>"))
+        }
+    }
+
+    @Test
     fun `AttachmentCache enforces bounded LRU eviction and variant isolation`() {
         val cache = AttachmentCache(maxBytes = 10L, maxEntries = 3)
         val a = byteArrayOf(1, 2, 3, 4)
@@ -395,9 +433,33 @@ class AttachmentApiAndCacheTest {
         assertEquals(2, cache.entryCount)
         assertEquals(8L, cache.totalBytes)
 
-        // Mutating caller buffer must not corrupt cache
+        // Mutating caller buffer or returned entry buffer must not corrupt cache
         a[0] = 99
+        val fetched = cache.get(validId1, AttachmentVariant.THUMB)
+        assertEquals(1.toByte(), fetched?.bytes?.get(0))
+        fetched!!.bytes[0] = 77
         assertEquals(1.toByte(), cache.get(validId1, AttachmentVariant.THUMB)?.bytes?.get(0))
+
+        // Entries are isolated by (serverUrl, identity)
+        val scoped = AttachmentCache(maxBytes = 100L, maxEntries = 8)
+        scoped.put(
+            attachmentId = validId1,
+            variant = AttachmentVariant.THUMB,
+            bytes = byteArrayOf(10, 20),
+            mimeType = "image/png",
+            eTag = "\"s1\"",
+            serverUrl = "https://a.example/",
+            identity = "alice",
+        )
+        assertNotNull(
+            scoped.get(validId1, AttachmentVariant.THUMB, "https://a.example", "alice"),
+        )
+        assertNull(
+            scoped.get(validId1, AttachmentVariant.THUMB, "https://b.example", "alice"),
+        )
+        assertNull(
+            scoped.get(validId1, AttachmentVariant.THUMB, "https://a.example", "bob"),
+        )
 
         // Oversized entry is skipped and removes previous entry for same key
         cache.put(validId1, AttachmentVariant.THUMB, ByteArray(11), "image/jpeg", "\"huge\"")

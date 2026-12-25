@@ -25,6 +25,7 @@ import com.mumbo.feature.channels.AndroidImageCompressor
 import com.mumbo.feature.channels.ChannelSessionViewModel
 import com.mumbo.feature.channels.ui.ChannelTreeScreen
 import com.mumbo.feature.channels.ui.ServerListScreen
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -55,15 +56,16 @@ class MainActivity : ComponentActivity() {
         if (uris.isEmpty()) return@registerForActivityResult
         lifecycleScope.launch {
             for (uri in uris) {
-                runCatching {
-                    AndroidImageCompressor.readUriBytes(contentResolver, uri)
-                }.onSuccess { source ->
+                try {
+                    val source = AndroidImageCompressor.readUriBytes(contentResolver, uri)
                     viewModel.addPendingImage(
                         rawBytes = source.bytes,
                         displayName = source.displayName,
                         mimeType = source.mimeType,
                     )
-                }.onFailure { err ->
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (err: Throwable) {
                     viewModel.reportAttachmentError(err.message ?: "Unable to read selected image.")
                 }
             }

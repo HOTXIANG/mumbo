@@ -3,7 +3,7 @@ package com.mumbo.core.network
 /**
  * Thread-safe bounded in-memory LRU cache for authenticated image attachments.
  *
- * Entries are keyed strictly by `(attachmentId, variant)` — never by bearer tokens.
+ * Entries are scoped by `(serverUrl, identity, attachmentId, variant)` — never by bearer tokens.
  * Call [clear] on disconnect or channel switch so prior-room imagery is not retained.
  */
 class AttachmentCache(
@@ -11,6 +11,8 @@ class AttachmentCache(
     private val maxEntries: Int = DEFAULT_MAX_ENTRIES,
 ) {
     data class CacheKey(
+        val serverUrl: String,
+        val identity: String,
         val attachmentId: String,
         val variant: AttachmentVariant,
     )
@@ -52,10 +54,17 @@ class AttachmentCache(
     val totalBytes: Long
         get() = synchronized(lock) { currentBytes }
 
-    fun get(attachmentId: String, variant: AttachmentVariant): CacheEntry? {
-        val key = CacheKey(attachmentId, variant)
+    fun get(
+        attachmentId: String,
+        variant: AttachmentVariant,
+        serverUrl: String = "",
+        identity: String = "",
+    ): CacheEntry? {
+        val key = buildKey(serverUrl, identity, attachmentId, variant)
         return synchronized(lock) {
-            entries[key]
+            entries[key]?.let { entry ->
+                entry.copy(bytes = entry.bytes.copyOf())
+            }
         }
     }
 
@@ -65,8 +74,10 @@ class AttachmentCache(
         bytes: ByteArray,
         mimeType: String,
         eTag: String?,
+        serverUrl: String = "",
+        identity: String = "",
     ) {
-        val key = CacheKey(attachmentId, variant)
+        val key = buildKey(serverUrl, identity, attachmentId, variant)
         val incomingBytes = bytes.size.toLong()
         synchronized(lock) {
             entries.remove(key)?.let { previous ->
@@ -92,8 +103,13 @@ class AttachmentCache(
         }
     }
 
-    fun remove(attachmentId: String, variant: AttachmentVariant) {
-        val key = CacheKey(attachmentId, variant)
+    fun remove(
+        attachmentId: String,
+        variant: AttachmentVariant,
+        serverUrl: String = "",
+        identity: String = "",
+    ) {
+        val key = buildKey(serverUrl, identity, attachmentId, variant)
         synchronized(lock) {
             entries.remove(key)?.let { removed ->
                 currentBytes -= removed.sizeBytes
@@ -107,6 +123,18 @@ class AttachmentCache(
             currentBytes = 0L
         }
     }
+
+    private fun buildKey(
+        serverUrl: String,
+        identity: String,
+        attachmentId: String,
+        variant: AttachmentVariant,
+    ): CacheKey = CacheKey(
+        serverUrl = serverUrl.trim().trimEnd('/').lowercase(),
+        identity = identity.trim(),
+        attachmentId = attachmentId,
+        variant = variant,
+    )
 
     companion object {
         const val DEFAULT_MAX_BYTES: Long = 32L * 1024L * 1024L // 32 MiB
