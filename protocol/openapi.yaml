@@ -592,6 +592,204 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/channels/{id}/live/whip:
+    post:
+      tags: [live]
+      operationId: createChannelWHIP
+      summary: Create a self-service WHIP live stream ingress endpoint for a channel
+      description: |
+        Creates a `WHIP_INPUT` LiveKit Ingress endpoint for the target channel.
+        Requires a valid LiveKit join Bearer JWT whose room matches the channel's
+        room, channel `screen_share` ACL permission, and the channel password when
+        password-protected. Fails closed with `409 e2ee_ingress_forbidden` on
+        E2EE-enabled channels and enforces `MUMBO_LIVE_MAX_CONCURRENT_STREAMS`.
+        The returned `stream_key` is a one-time secret delivered only in this `201`
+        response with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`;
+        it is never persisted or returned by `GET /live`, `GET /api/v1/admin/ingress`,
+        logs, events, audits, or MCP tools.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateWHIPRequest"
+      responses:
+        "201":
+          description: WHIP ingress endpoint created (one-time stream_key returned)
+          headers:
+            Cache-Control:
+              description: Always `no-store` so one-time stream keys are never cached
+              schema:
+                type: string
+                enum: [no-store]
+            X-Content-Type-Options:
+              description: Always `nosniff`
+              schema:
+                type: string
+                enum: [nosniff]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateWHIPResponse"
+        "400":
+          description: Invalid channel ID, malformed request, unknown field, title too long, or invalid preset (`invalid_channel_id`, `invalid_request`, `invalid_live_preset`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer join JWT (`unauthorized`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Room mismatch, access policy denial, missing `screen_share` ACL, or invalid/missing channel password (`forbidden`, `screen_share_forbidden`, `channel_password_required`, `invalid_channel_password`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found (`channel_not_found`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: E2EE fail-closed rejection (`e2ee_ingress_forbidden`) or per-channel concurrency limit reached (`live_stream_limit_reached`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: LiveKit Ingress RPC failed (`ingress_error`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: LiveKit Ingress manager unavailable or lacks secret-creation capability (`ingress_unavailable`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/channels/{id}/live:
+    get:
+      tags: [live]
+      operationId: getChannelLive
+      summary: List sanitized live streams for a channel
+      description: |
+        Returns channel live streaming capability metadata and active/pending streams.
+        Strictly omits `stream_key` and `whip_url`. Always responds with `Cache-Control: no-store`.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Sanitized channel live stream status
+          headers:
+            Cache-Control:
+              description: Always `no-store`
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChannelLiveResponse"
+        "400":
+          description: Invalid channel ID (`invalid_channel_id`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Invalid or expired optional Bearer join JWT (`unauthorized`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found (`channel_not_found`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/channels/{id}/live/whip/{ingressID}:
+    delete:
+      tags: [live]
+      operationId: deleteChannelWHIP
+      summary: Delete a channel-scoped WHIP live stream ingress endpoint
+      description: |
+        Deletes a WHIP ingress endpoint belonging to the target channel. Allowed for
+        the stream owner (`owner_identity`), a participant holding channel `write_acl`
+        permission, or an admin principal (`RoleAdmin`). Enforces cross-channel isolation.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: ingressID
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: WHIP ingress endpoint deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteWHIPResponse"
+        "400":
+          description: Invalid channel ID or ingress ID (`invalid_channel_id`, `invalid_ingress_id`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing, invalid, or expired Bearer join JWT / admin credentials (`unauthorized`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Caller is not owner, channel moderator (`write_acl`), or admin, or token room does not match (`forbidden`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel or WHIP ingress not found in this channel (`channel_not_found`, `ingress_not_found`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: LiveKit Ingress RPC failed (`ingress_error`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: LiveKit Ingress manager unavailable (`ingress_unavailable`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/loopback/session:
     post:
       tags: [loopback]
@@ -4520,6 +4718,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Refused on E2EE-enabled channel (`error.code=e2ee_ingress_forbidden`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "502":
           description: LiveKit Ingress RPC failed
           content:
@@ -6332,6 +6536,12 @@ components:
           $ref: "#/components/schemas/AdminSecretField"
         attachment_s3_secret_access_key:
           $ref: "#/components/schemas/AdminSecretField"
+        ingress_public_whip_url:
+          $ref: "#/components/schemas/AdminStringField"
+        live_max_concurrent_streams:
+          $ref: "#/components/schemas/AdminIntField"
+        live_whip_idle_ttl_seconds:
+          $ref: "#/components/schemas/AdminIntField"
 
     PublicStatusResponse:
       type: object
@@ -7720,6 +7930,173 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/AdminIngressSnapshot"
+
+    CreateWHIPRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          maxLength: 128
+        preset:
+          type: string
+          enum: [bypass, 720p30, 1080p60]
+          default: bypass
+        password:
+          type: string
+
+    CreateWHIPResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - ingress_id
+        - channel_id
+        - room_name
+        - participant_identity
+        - owner_identity
+        - title
+        - preset
+        - enable_transcoding
+        - whip_url
+        - stream_key
+        - has_stream_key
+        - status
+        - created_at
+      properties:
+        ingress_id:
+          type: string
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        participant_identity:
+          type: string
+        owner_identity:
+          type: string
+        title:
+          type: string
+        preset:
+          type: string
+          enum: [bypass, 720p30, 1080p60]
+        enable_transcoding:
+          type: boolean
+        whip_url:
+          type: string
+        stream_key:
+          type: string
+          description: One-time WHIP stream key; never persisted or returned again.
+        has_stream_key:
+          type: boolean
+        status:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        idle_expires_at:
+          type: string
+          format: date-time
+
+    ChannelLiveStream:
+      type: object
+      additionalProperties: false
+      required:
+        - stream_id
+        - channel_id
+        - room_name
+        - source
+        - participant_identity
+        - status
+        - has_audio
+        - has_video
+      properties:
+        stream_id:
+          type: string
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        source:
+          type: string
+          enum: [screen_share, whip]
+        ingress_id:
+          type: string
+        participant_identity:
+          type: string
+        owner_identity:
+          type: string
+        title:
+          type: string
+        preset:
+          type: string
+          enum: [bypass, 720p30, 1080p60]
+        enable_transcoding:
+          type: boolean
+        status:
+          type: string
+          enum: [pending, buffering, live, ending, error]
+        has_stream_key:
+          type: boolean
+        track_sid:
+          type: string
+        has_audio:
+          type: boolean
+        has_video:
+          type: boolean
+        started_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    ChannelLiveResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - channel_id
+        - room_name
+        - e2ee_enabled
+        - whip_available
+        - max_concurrent_streams
+        - active_count
+        - streams
+      properties:
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        e2ee_enabled:
+          type: boolean
+        whip_available:
+          type: boolean
+        max_concurrent_streams:
+          type: integer
+          minimum: 1
+        active_count:
+          type: integer
+          minimum: 0
+        streams:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChannelLiveStream"
+
+    DeleteWHIPResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - ingress_id
+        - channel_id
+        - room_name
+        - deleted
+      properties:
+        ingress_id:
+          type: string
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        deleted:
+          type: boolean
 
     MediaConnectionQuality:
       type: string

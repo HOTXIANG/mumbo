@@ -1466,6 +1466,12 @@ func registerMediaTools(srv *Server, store *channel.Store, eventLog *events.Log)
 			return ToolErrorResult(err.Error()), nil
 		}
 		deps := srv.dependencies()
+		roomName := strings.TrimSpace(in.RoomName)
+		// Fail-closed: never allow server-side Ingress on E2EE channels.
+		if ch, ok := store.GetByRoomName(roomName); ok && ch.E2EEEnabled {
+			recordMCPAudit(ctx, deps.Audit, "admin.ingress.create", roomName, "e2ee_enabled", "denied", map[string]any{"channel_id": ch.ID, "e2ee_enabled": true})
+			return ToolErrorResult("e2ee_ingress_forbidden: cannot create ingress endpoint on an E2EE-enabled channel"), nil
+		}
 		if deps.Ingress == nil {
 			return ToolErrorResult("ingress_unavailable: LiveKit Ingress manager is not configured"), nil
 		}
@@ -1473,7 +1479,7 @@ func registerMediaTools(srv *Server, store *channel.Store, eventLog *events.Log)
 		snap, err := deps.Ingress.CreateIngress(callCtx, livekit.CreateIngressRequest{
 			InputType:           in.InputType,
 			Name:                in.Name,
-			RoomName:            in.RoomName,
+			RoomName:            roomName,
 			ParticipantIdentity: in.ParticipantIdentity,
 			ParticipantName:     in.ParticipantName,
 			ParticipantMetadata: in.ParticipantMetadata,

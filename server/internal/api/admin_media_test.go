@@ -55,10 +55,12 @@ func (f *fakeEgressManager) ListEgress(_ context.Context, _ string, _ bool) ([]l
 }
 
 type fakeIngressManager struct {
-	items []livekit.IngressSnapshot
+	createCalls int
+	items       []livekit.IngressSnapshot
 }
 
 func (f *fakeIngressManager) CreateIngress(_ context.Context, req livekit.CreateIngressRequest) (*livekit.IngressSnapshot, error) {
+	f.createCalls++
 	snap := livekit.IngressSnapshot{
 		IngressID:           "IN_test_1",
 		Name:                req.Name,
@@ -245,5 +247,34 @@ func TestAdminIngressCRUD(t *testing.T) {
 	handler.ServeHTTP(delRec, delReq)
 	if delRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on delete ingress, got %d: %s", delRec.Code, delRec.Body.String())
+	}
+}
+
+func TestAdminIngressE2EEFailClosed(t *testing.T) {
+	em := &fakeEgressManager{}
+	im := &fakeIngressManager{}
+	handler, _, secretCh, _, auditStore, _ := newAdminMediaTestServer(t, em, im)
+
+	e2eeBody := []byte(`{"input_type":"WHIP_INPUT","name":"Stage","room_name":"` + secretCh.RoomName() + `","participant_identity":"whip-bot"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/ingress", bytes.NewReader(e2eeBody))
+	req.Header.Set("Authorization", "Bearer test-admin-token-value")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for E2EE ingress create, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "e2ee_ingress_forbidden") {
+		t.Fatalf("expected e2ee_ingress_forbidden error code, got: %s", rec.Body.String())
+	}
+	if im.createCalls != 0 {
+		t.Fatalf("expected ingress CreateIngress NOT to be called on E2EE room, got %d", im.createCalls)
+	}
+
+	page, err := auditStore.Query(context.Background(), audit.Query{Action: "admin.ingress.create", Limit: 10})
+	if err != nil {
+		t.Fatalf("audit query: %v", err)
+	}
+	if len(page.Entries) != 1 || page.Entries[0].Outcome != "denied" || page.Entries[0].Reason != "e2ee_enabled" {
+		t.Fatalf("expected denied audit entry for e2ee_enabled, got %+v", page.Entries)
 	}
 }

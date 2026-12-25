@@ -280,3 +280,100 @@ func TestTwirpIngressLifecycleOmitsStreamKey(t *testing.T) {
 		t.Fatalf("expected ErrInvalidIngressRequest for missing URL, got %v", err)
 	}
 }
+
+func TestTwirpIngressWithSecretAndWHIPVideoOptions(t *testing.T) {
+	const (
+		apiKey    = "devkey"
+		apiSecret = "super-secret-value-for-testing-123"
+		streamKey = "sk-whip-one-time-secret"
+	)
+
+	// Verify BuildWHIPVideoOptions presets.
+	for _, empty := range []string{"", "  ", "bypass", "BYPASS"} {
+		norm, transcode, video, err := BuildWHIPVideoOptions(empty)
+		if err != nil {
+			t.Fatalf("BuildWHIPVideoOptions(%q): unexpected err %v", empty, err)
+		}
+		if norm != WHIPPresetBypass || transcode || video != nil {
+			t.Fatalf("BuildWHIPVideoOptions(%q): got norm=%q transcode=%v video=%v", empty, norm, transcode, video)
+		}
+	}
+
+	norm, transcode, video720, err := BuildWHIPVideoOptions("720p30")
+	if err != nil || norm != WHIPPreset720p30 || !transcode || video720 == nil {
+		t.Fatalf("BuildWHIPVideoOptions(720p30): got norm=%q transcode=%v video=%v err=%v", norm, transcode, video720, err)
+	}
+	if video720.GetSource() != lkproto.TrackSource_SCREEN_SHARE || video720.GetPreset() != lkproto.IngressVideoEncodingPreset_H264_720P_30FPS_3_LAYERS {
+		t.Fatalf("unexpected 720p30 video options: %+v", video720)
+	}
+
+	norm, transcode, video1080, err := BuildWHIPVideoOptions("1080p60")
+	if err != nil || norm != WHIPPreset1080p60 || !transcode || video1080 == nil {
+		t.Fatalf("BuildWHIPVideoOptions(1080p60): got norm=%q transcode=%v video=%v err=%v", norm, transcode, video1080, err)
+	}
+	opts := video1080.GetOptions()
+	if video1080.GetSource() != lkproto.TrackSource_SCREEN_SHARE || opts == nil || opts.GetVideoCodec() != lkproto.VideoCodec_H264_BASELINE || opts.GetFrameRate() != 60 {
+		t.Fatalf("unexpected 1080p60 video options: %+v", video1080)
+	}
+	layers := opts.GetLayers()
+	if len(layers) != 3 ||
+		layers[0].GetWidth() != 1920 || layers[0].GetHeight() != 1080 ||
+		layers[1].GetWidth() != 960 || layers[1].GetHeight() != 540 ||
+		layers[2].GetWidth() != 480 || layers[2].GetHeight() != 270 {
+		t.Fatalf("unexpected 1080p60 simulcast layers: %+v", layers)
+	}
+
+	if _, _, _, err := BuildWHIPVideoOptions("4k120"); !errors.Is(err, ErrInvalidWHIPPreset) || !errors.Is(err, ErrInvalidIngressRequest) {
+		t.Fatalf("expected ErrInvalidWHIPPreset for unsupported preset, got %v", err)
+	}
+
+	var gotReq lkproto.CreateIngressRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/twirp/livekit.Ingress/CreateIngress" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		decodeProtoBody(t, r, &gotReq)
+		writeProtoResponse(t, w, &lkproto.IngressInfo{
+			IngressId:           "IN_whip_1",
+			Name:                gotReq.GetName(),
+			StreamKey:           streamKey,
+			Url:                 "http://ingress:8080/w",
+			InputType:           gotReq.GetInputType(),
+			RoomName:            gotReq.GetRoomName(),
+			ParticipantIdentity: gotReq.GetParticipantIdentity(),
+			State:               &lkproto.IngressState{Status: lkproto.IngressState_ENDPOINT_INACTIVE},
+		})
+	}))
+	defer srv.Close()
+
+	mgr, err := NewTwirpRoomManager(srv.URL, apiKey, apiSecret, WithRetryBaseDelay(0))
+	if err != nil {
+		t.Fatalf("NewTwirpRoomManager: %v", err)
+	}
+
+	res, err := mgr.CreateIngressWithSecret(context.Background(), CreateIngressRequest{
+		InputType:           "WHIP_INPUT",
+		Name:                "OBS Stream",
+		RoomName:            "mumbo-stage",
+		ParticipantIdentity: "whip-alice",
+		EnableTranscoding:   &transcode,
+		Video:               video1080,
+	})
+	if err != nil {
+		t.Fatalf("CreateIngressWithSecret: %v", err)
+	}
+	if res.StreamKey != streamKey || !res.HasStreamKey || res.IngressID != "IN_whip_1" {
+		t.Fatalf("unexpected IngressCreationResult: %+v", res)
+	}
+	if gotReq.GetInputType() != lkproto.IngressInput_WHIP_INPUT || gotReq.GetVideo().GetOptions().GetFrameRate() != 60 {
+		t.Fatalf("unexpected wire request: %+v", &gotReq)
+	}
+	// StreamKey carries json:"-" and must NEVER serialize.
+	rawJSON, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("marshal IngressCreationResult: %v", err)
+	}
+	if strings.Contains(string(rawJSON), streamKey) || strings.Contains(string(rawJSON), `"stream_key"`) {
+		t.Fatalf("IngressCreationResult JSON leaked stream key: %s", rawJSON)
+	}
+}

@@ -79,6 +79,9 @@ type adminConfigResponse struct {
 	AttachmentS3PathStyle       adminBoolField    `json:"attachment_s3_path_style"`
 	AttachmentS3AccessKeyID     adminSecretField  `json:"attachment_s3_access_key_id"`
 	AttachmentS3SecretAccessKey adminSecretField  `json:"attachment_s3_secret_access_key"`
+	IngressPublicWHIPURL        adminStringField  `json:"ingress_public_whip_url"`
+	LiveMaxConcurrentStreams    adminIntField     `json:"live_max_concurrent_streams"`
+	LiveWHIPIdleTTLSeconds      adminIntField     `json:"live_whip_idle_ttl_seconds"`
 }
 
 func (s *Server) handleAdminConfig(w http.ResponseWriter, _ *http.Request) {
@@ -297,6 +300,18 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, _ *http.Request) {
 			Configured: strings.TrimSpace(cfg.AttachmentS3SecretAccessKey) != "",
 			Redacted:   true,
 			Source:     cfg.FieldSource("MUMBO_ATTACHMENT_S3_SECRET_ACCESS_KEY"),
+		},
+		IngressPublicWHIPURL: adminStringField{
+			Value:  redactURLCredentials(cfg.IngressPublicWHIPURL),
+			Source: cfg.FieldSource("MUMBO_INGRESS_PUBLIC_WHIP_URL"),
+		},
+		LiveMaxConcurrentStreams: adminIntField{
+			Value:  int64(cfg.LiveMaxConcurrentStreams),
+			Source: cfg.FieldSource("MUMBO_LIVE_MAX_CONCURRENT_STREAMS"),
+		},
+		LiveWHIPIdleTTLSeconds: adminIntField{
+			Value:  int64(cfg.LiveWHIPIdleTTL.Seconds()),
+			Source: cfg.FieldSource("MUMBO_LIVE_WHIP_IDLE_TTL"),
 		},
 	})
 }

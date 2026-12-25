@@ -88,6 +88,7 @@ type Server struct {
 	loopbackIdentityLimiter *clientRateLimiter
 	adminMutationLimiter    *clientRateLimiter
 	loopbackSessions        *loopbackSessionStore
+	liveSessions            *liveSessionRegistry
 	logger                  *slog.Logger
 }
 
@@ -392,6 +393,9 @@ func NewHandlerWithOptions(
 	if s.loopbackSessions == nil {
 		s.loopbackSessions = newLoopbackSessionStore(nil)
 	}
+	if s.liveSessions == nil {
+		s.liveSessions = newLiveSessionRegistry()
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
@@ -414,6 +418,9 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("DELETE /api/v1/channels/{id}", s.handleDeleteChannel)
 	mux.HandleFunc("POST /api/v1/channels/{id}/token", s.rateLimitMiddleware("token_mint", s.tokenLimiter, s.handleCreateToken))
 	mux.HandleFunc("POST /api/v1/channels/{id}/token/refresh", s.rateLimitMiddleware("token_refresh", s.tokenLimiter, s.handleRefreshToken))
+	mux.HandleFunc("POST /api/v1/channels/{id}/live/whip", s.handleCreateChannelWHIP)
+	mux.HandleFunc("GET /api/v1/channels/{id}/live", s.handleGetChannelLive)
+	mux.HandleFunc("DELETE /api/v1/channels/{id}/live/whip/{ingressID}", s.handleDeleteChannelWHIP)
 	mux.HandleFunc("GET /api/v1/channels/{id}/messages", s.handleListChannelMessages)
 	mux.HandleFunc("POST /api/v1/channels/{id}/messages", s.rateLimitMiddleware("message_send", s.messageLimiter, s.handleCreateChannelMessage))
 	mux.HandleFunc("POST /api/v1/channels/{id}/messages/tree", s.rateLimitMiddleware("message_tree_broadcast", s.treeBroadcastLimiter, s.handleCreateTreeBroadcastMessage))

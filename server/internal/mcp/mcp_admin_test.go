@@ -281,12 +281,19 @@ func TestAdminToolsFullCoverageAndSecurityRules(t *testing.T) {
 		t.Fatalf("update_channel failed: %+v", updRes)
 	}
 
-	// E2EE fail-closed checks: privileged agent/recorder token, start_egress, create_agent_dispatch.
+	// E2EE fail-closed checks: privileged agent/recorder token, start_egress, create_ingress, create_agent_dispatch.
 	if res := callToolJSON(t, srv, "mint_privileged_token", map[string]any{"channel_id": e2eeCh.ID, "identity": "bot", "agent": true}); !res.IsError || !strings.Contains(res.Content[0].Text, "e2ee_incompatible_grant") {
 		t.Fatalf("expected E2EE rejection for agent token, got %+v", res)
 	}
 	if res := callToolJSON(t, srv, "start_egress", map[string]any{"room_name": e2eeCh.RoomName()}); !res.IsError || !strings.Contains(res.Content[0].Text, "e2ee_recording_forbidden") {
 		t.Fatalf("expected E2EE rejection for start_egress, got %+v", res)
+	}
+	ingressCountBefore := len(fakeRM.ingressList)
+	if res := callToolJSON(t, srv, "create_ingress", map[string]any{"input_type": "WHIP_INPUT", "room_name": e2eeCh.RoomName(), "participant_identity": "whip-bot"}); !res.IsError || !strings.Contains(res.Content[0].Text, "e2ee_ingress_forbidden") {
+		t.Fatalf("expected E2EE rejection for create_ingress, got %+v", res)
+	}
+	if len(fakeRM.ingressList) != ingressCountBefore {
+		t.Fatalf("expected CreateIngress NOT to be called on E2EE room")
 	}
 	if res := callToolJSON(t, srv, "create_agent_dispatch", map[string]any{"channel_id": e2eeCh.ID, "agent_name": "assistant"}); !res.IsError || !strings.Contains(res.Content[0].Text, "e2ee_agent_forbidden") {
 		t.Fatalf("expected E2EE rejection for agent dispatch, got %+v", res)
