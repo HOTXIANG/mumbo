@@ -34,10 +34,47 @@ export function ConfigView({ config, locale }: ConfigViewProps) {
         { kind: "value", key: "protocol_version", field: config.protocol_version },
         { kind: "value", key: "listen_addr", field: config.listen_addr },
         { kind: "value", key: "data_path", field: config.data_path },
+        ...(config.db_driver ? [{ kind: "value" as const, key: "db_driver", field: config.db_driver }] : []),
+        ...(config.db_dsn ? [{ kind: "secret" as const, key: "db_dsn", field: config.db_dsn }] : []),
         { kind: "value", key: "token_ttl_seconds", field: config.token_ttl_seconds },
+        ...(config.identity_conflict_policy
+          ? [{ kind: "value" as const, key: "identity_conflict_policy", field: config.identity_conflict_policy }]
+          : []),
         { kind: "value", key: "shutdown_timeout_seconds", field: config.shutdown_timeout_seconds },
+        ...(config.server_loopback_enabled
+          ? [{ kind: "value" as const, key: "server_loopback_enabled", field: config.server_loopback_enabled }]
+          : []),
+        ...(config.public_stats_enabled
+          ? [{ kind: "value" as const, key: "public_stats_enabled", field: config.public_stats_enabled }]
+          : []),
       ],
     },
+    ...(config.auth_mode ||
+    config.instance_passphrase_hash ||
+    config.auth_access_token_ttl_seconds ||
+    config.auth_refresh_token_ttl_seconds ||
+    config.auth_allow_local_accounts
+      ? [
+          {
+            titleKey: "config.group.auth" as Parameters<typeof t>[1],
+            rows: [
+              ...(config.auth_mode ? [{ kind: "value" as const, key: "auth_mode", field: config.auth_mode }] : []),
+              ...(config.instance_passphrase_hash
+                ? [{ kind: "secret" as const, key: "instance_passphrase_hash", field: config.instance_passphrase_hash }]
+                : []),
+              ...(config.auth_access_token_ttl_seconds
+                ? [{ kind: "value" as const, key: "auth_access_token_ttl_seconds", field: config.auth_access_token_ttl_seconds }]
+                : []),
+              ...(config.auth_refresh_token_ttl_seconds
+                ? [{ kind: "value" as const, key: "auth_refresh_token_ttl_seconds", field: config.auth_refresh_token_ttl_seconds }]
+                : []),
+              ...(config.auth_allow_local_accounts
+                ? [{ kind: "value" as const, key: "auth_allow_local_accounts", field: config.auth_allow_local_accounts }]
+                : []),
+            ],
+          },
+        ]
+      : []),
     {
       titleKey: "config.group.livekit",
       rows: [
@@ -56,6 +93,9 @@ export function ConfigView({ config, locale }: ConfigViewProps) {
         { kind: "value", key: "mcp_enabled", field: config.mcp_enabled },
         { kind: "value", key: "mcp_path", field: config.mcp_path },
         { kind: "value", key: "mcp_allow_debug_tools", field: config.mcp_allow_debug_tools },
+        ...(config.mcp_allow_admin_tools
+          ? [{ kind: "value" as const, key: "mcp_allow_admin_tools", field: config.mcp_allow_admin_tools }]
+          : []),
         { kind: "secret", key: "mcp_auth_token", field: config.mcp_auth_token },
       ],
     },
@@ -64,8 +104,13 @@ export function ConfigView({ config, locale }: ConfigViewProps) {
       rows: [
         { kind: "value", key: "admin_enabled", field: config.admin_enabled },
         { kind: "value", key: "admin_listen_addr", field: config.admin_listen_addr },
+        ...(config.admin_mount_path
+          ? [{ kind: "value" as const, key: "admin_mount_path", field: config.admin_mount_path }]
+          : []),
         { kind: "value", key: "admin_cookie_secure", field: config.admin_cookie_secure },
         { kind: "secret", key: "admin_bootstrap_token", field: config.admin_bootstrap_token },
+        ...(config.metrics_addr ? [{ kind: "value" as const, key: "metrics_addr", field: config.metrics_addr }] : []),
+        ...(config.redis_addr ? [{ kind: "value" as const, key: "redis_addr", field: config.redis_addr }] : []),
         { kind: "value", key: "trusted_proxies", field: config.trusted_proxies },
       ],
     },
@@ -73,7 +118,9 @@ export function ConfigView({ config, locale }: ConfigViewProps) {
 
   const hasWarning =
     config.mcp_allow_debug_tools.value ||
+    Boolean(config.mcp_allow_admin_tools?.value) ||
     (config.mcp_enabled.value && !config.mcp_auth_token.configured) ||
+    (config.auth_mode?.value === "passphrase" && !config.instance_passphrase_hash?.configured) ||
     !config.admin_cookie_secure.value ||
     Boolean(config.livekit_api_key.masked?.toLowerCase().startsWith("dev"));
 

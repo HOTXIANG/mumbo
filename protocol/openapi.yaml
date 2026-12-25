@@ -6091,6 +6091,10 @@ components:
           $ref: "#/components/schemas/AdminStringField"
         data_path:
           $ref: "#/components/schemas/AdminStringField"
+        db_driver:
+          $ref: "#/components/schemas/AdminStringField"
+        db_dsn:
+          $ref: "#/components/schemas/AdminSecretField"
         token_ttl_seconds:
           $ref: "#/components/schemas/AdminIntField"
         identity_conflict_policy:
@@ -6117,16 +6121,38 @@ components:
           $ref: "#/components/schemas/AdminStringField"
         mcp_allow_debug_tools:
           $ref: "#/components/schemas/AdminBoolField"
+        mcp_allow_admin_tools:
+          $ref: "#/components/schemas/AdminBoolField"
         mcp_auth_token:
           $ref: "#/components/schemas/AdminSecretField"
         admin_enabled:
           $ref: "#/components/schemas/AdminBoolField"
         admin_listen_addr:
           $ref: "#/components/schemas/AdminStringField"
+        admin_mount_path:
+          $ref: "#/components/schemas/AdminStringField"
         admin_cookie_secure:
           $ref: "#/components/schemas/AdminBoolField"
         admin_bootstrap_token:
           $ref: "#/components/schemas/AdminSecretField"
+        metrics_addr:
+          $ref: "#/components/schemas/AdminStringField"
+        redis_addr:
+          $ref: "#/components/schemas/AdminStringField"
+        server_loopback_enabled:
+          $ref: "#/components/schemas/AdminBoolField"
+        public_stats_enabled:
+          $ref: "#/components/schemas/AdminBoolField"
+        auth_mode:
+          $ref: "#/components/schemas/AdminStringField"
+        instance_passphrase_hash:
+          $ref: "#/components/schemas/AdminSecretField"
+        auth_access_token_ttl_seconds:
+          $ref: "#/components/schemas/AdminIntField"
+        auth_refresh_token_ttl_seconds:
+          $ref: "#/components/schemas/AdminIntField"
+        auth_allow_local_accounts:
+          $ref: "#/components/schemas/AdminBoolField"
         trusted_proxies:
           $ref: "#/components/schemas/AdminStringsField"
 

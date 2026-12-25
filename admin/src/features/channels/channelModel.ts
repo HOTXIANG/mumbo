@@ -2,6 +2,7 @@ import { OpsAPIError, hasRole } from "../../api/client.ts";
 import type {
   AdminRole,
   AdminRoomSummary,
+  AudioProfile,
   Channel,
   UpdateChannelRequest,
 } from "../../api/types.ts";
@@ -20,11 +21,28 @@ export interface ChannelEditDraft {
   position: string;
   maxUsers: string;
   parentId: string;
+  temporary: boolean;
+  audioProfile: AudioProfile;
+  e2eeEnabled: boolean;
+  allowScreenShare: boolean;
+  allowVideo: boolean;
+  newPassword: string;
+  clearPassword: boolean;
 }
 
 export type ChannelPatchResult =
   | { ok: true; patch: UpdateChannelRequest; changedFields: string[] }
-  | { ok: false; error: "no_changes" | "invalid_name" | "invalid_description" | "invalid_position" | "invalid_max_users" | "empty_parent" };
+  | {
+      ok: false;
+      error:
+        | "no_changes"
+        | "invalid_name"
+        | "invalid_description"
+        | "invalid_position"
+        | "invalid_max_users"
+        | "empty_parent"
+        | "password_conflict";
+    };
 
 export function canEditChannels(role: AdminRole, fallbackFromRooms = false): boolean {
   if (fallbackFromRooms) return false;
@@ -181,6 +199,13 @@ export function createChannelEditDraft(channel: Channel): ChannelEditDraft {
     position: String(channel.position),
     maxUsers: String(channel.max_users),
     parentId: channel.parent_id ?? "",
+    temporary: Boolean(channel.temporary),
+    audioProfile: channel.audio_profile ?? "voice",
+    e2eeEnabled: Boolean(channel.e2ee_enabled),
+    allowScreenShare: channel.allow_screen_share ?? true,
+    allowVideo: channel.allow_video ?? true,
+    newPassword: "",
+    clearPassword: false,
   };
 }
 
@@ -243,6 +268,44 @@ export function buildChannelUpdatePatch(
       patch.parent_id = trimmedParent;
       changedFields.push("parent_id");
     }
+    if (draft.temporary !== Boolean(channel.temporary)) {
+      patch.temporary = draft.temporary;
+      changedFields.push("temporary");
+    }
+  }
+
+  const currentProfile: AudioProfile = channel.audio_profile ?? "voice";
+  if (draft.audioProfile !== currentProfile) {
+    patch.audio_profile = draft.audioProfile;
+    changedFields.push("audio_profile");
+  }
+
+  if (draft.e2eeEnabled !== Boolean(channel.e2ee_enabled)) {
+    patch.e2ee_enabled = draft.e2eeEnabled;
+    changedFields.push("e2ee_enabled");
+  }
+
+  const currentScreenShare = channel.allow_screen_share ?? true;
+  if (draft.allowScreenShare !== currentScreenShare) {
+    patch.allow_screen_share = draft.allowScreenShare;
+    changedFields.push("allow_screen_share");
+  }
+
+  const currentVideo = channel.allow_video ?? true;
+  if (draft.allowVideo !== currentVideo) {
+    patch.allow_video = draft.allowVideo;
+    changedFields.push("allow_video");
+  }
+
+  if (draft.clearPassword && draft.newPassword.trim().length > 0) {
+    return { ok: false, error: "password_conflict" };
+  }
+  if (draft.clearPassword) {
+    patch.clear_password = true;
+    changedFields.push("clear_password");
+  } else if (draft.newPassword.trim().length > 0) {
+    patch.password = draft.newPassword;
+    changedFields.push("password");
   }
 
   if (changedFields.length === 0) {

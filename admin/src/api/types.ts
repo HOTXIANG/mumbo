@@ -36,7 +36,10 @@ export interface AdminConfigResponse {
   protocol_version: AdminConfigField<string>;
   listen_addr: AdminConfigField<string>;
   data_path: AdminConfigField<string>;
+  db_driver?: AdminConfigField<string>;
+  db_dsn?: AdminSecretField;
   token_ttl_seconds: AdminConfigField<number>;
+  identity_conflict_policy?: AdminConfigField<string>;
   shutdown_timeout_seconds: AdminConfigField<number>;
   livekit_url: AdminConfigField<string>;
   livekit_api_key: AdminSecretField;
@@ -48,11 +51,22 @@ export interface AdminConfigResponse {
   mcp_enabled: AdminConfigField<boolean>;
   mcp_path: AdminConfigField<string>;
   mcp_allow_debug_tools: AdminConfigField<boolean>;
+  mcp_allow_admin_tools?: AdminConfigField<boolean>;
   mcp_auth_token: AdminSecretField;
   admin_enabled: AdminConfigField<boolean>;
   admin_listen_addr: AdminConfigField<string>;
+  admin_mount_path?: AdminConfigField<string>;
   admin_cookie_secure: AdminConfigField<boolean>;
   admin_bootstrap_token: AdminSecretField;
+  metrics_addr?: AdminConfigField<string>;
+  redis_addr?: AdminConfigField<string>;
+  server_loopback_enabled?: AdminConfigField<boolean>;
+  public_stats_enabled?: AdminConfigField<boolean>;
+  auth_mode?: AdminConfigField<string>;
+  instance_passphrase_hash?: AdminSecretField;
+  auth_access_token_ttl_seconds?: AdminConfigField<number>;
+  auth_refresh_token_ttl_seconds?: AdminConfigField<number>;
+  auth_allow_local_accounts?: AdminConfigField<boolean>;
   trusted_proxies: AdminConfigField<string[]>;
 }
 
@@ -299,6 +313,10 @@ export type PresenceFreshnessSource = "none" | "webhook" | "livekit_poll";
 
 export type ModerationAction = "kick" | "mute" | "deafen" | "move";
 
+export type AudioProfile = "voice" | "low_bandwidth" | "music_hifi";
+
+export type E2EEMode = "none" | "sframe_shared_key" | "sframe_ratchet";
+
 export interface Channel {
   id: string;
   parent_id: string | null;
@@ -306,8 +324,14 @@ export interface Channel {
   description: string;
   position: number;
   max_users: number;
+  temporary?: boolean;
+  has_password?: boolean;
+  audio_profile?: AudioProfile;
+  allow_screen_share?: boolean;
+  allow_video?: boolean;
   room_name: string;
   e2ee_enabled?: boolean;
+  e2ee_mode?: E2EEMode;
   created_at: string;
 }
 
@@ -321,6 +345,13 @@ export interface UpdateChannelRequest {
   description?: string;
   position?: number;
   max_users?: number;
+  temporary?: boolean;
+  password?: string;
+  clear_password?: boolean;
+  audio_profile?: AudioProfile;
+  e2ee_enabled?: boolean;
+  allow_screen_share?: boolean;
+  allow_video?: boolean;
 }
 
 export interface AdminRoomSummary {
@@ -640,4 +671,202 @@ export interface DeleteRegisteredUserResponse {
   revoked_sessions: number;
   disconnected_rooms: string[];
   sync_errors: ACLSyncError[];
+}
+
+export interface AdminInvite {
+  id: string;
+  label?: string;
+  note?: string;
+  max_uses: number;
+  uses: number;
+  created_by?: string;
+  created_at: string;
+  expires_at: string | null;
+  revoked_at?: string | null;
+  revoked_by?: string;
+  updated_at: string;
+  version: number;
+  active: boolean;
+}
+
+export interface AdminInviteListResponse {
+  invites: AdminInvite[];
+}
+
+export interface AdminCreateInviteRequest {
+  label?: string;
+  note?: string;
+  max_uses?: number;
+  expires_at?: string | null;
+}
+
+export interface AdminCreateInviteResponse {
+  invite: AdminInvite;
+  code: string;
+}
+
+export interface AdminUpdateInviteRequest {
+  label?: string;
+  note?: string;
+  max_uses?: number;
+  expires_at?: string | null;
+  version?: number;
+}
+
+export type ACLTargetType = "everyone" | "role" | "identity";
+
+export interface ACLRule {
+  id: string;
+  target_type: ACLTargetType;
+  target?: string;
+  inherit_to_children: boolean;
+  allow?: ACLPermission[];
+  deny?: ACLPermission[];
+}
+
+export interface InheritedACLRule {
+  source_channel_id: string;
+  rule: ACLRule;
+}
+
+export interface EffectivePermissions {
+  traverse: boolean;
+  enter: boolean;
+  speak: boolean;
+  text_message: boolean;
+  screen_share: boolean;
+  screen_share_audio: boolean;
+  camera: boolean;
+  write_acl: boolean;
+}
+
+export interface ChannelACLResponse {
+  channel_id: string;
+  inherit_parent_acl: boolean;
+  rules: ACLRule[];
+  inherited_rules: InheritedACLRule[];
+  version: number;
+  updated_at: string;
+  effective_summary: EffectivePermissions;
+}
+
+export interface PutChannelACLRequest {
+  inherit_parent_acl?: boolean;
+  rules: ACLRule[];
+  version?: number;
+}
+
+export interface PutChannelACLResponse extends ChannelACLResponse {
+  affected_channel_ids: string[];
+  synced_participants: number;
+  sync_errors: ACLSyncError[];
+}
+
+export interface TrackStatsSnapshot {
+  sid: string;
+  name?: string;
+  type: string;
+  source: string;
+  mime_type?: string;
+  codecs?: string[];
+  muted: boolean;
+  simulcast: boolean;
+  width?: number;
+  height?: number;
+}
+
+export interface ParticipantStatsPermission {
+  can_publish: boolean;
+  can_subscribe: boolean;
+  can_publish_data: boolean;
+}
+
+export interface ParticipantStatsSnapshot {
+  identity: string;
+  name: string;
+  sid: string;
+  room_name: string;
+  state: string;
+  joined_at: string;
+  is_publisher: boolean;
+  region?: string;
+  permission: ParticipantStatsPermission;
+  tracks: TrackStatsSnapshot[];
+}
+
+export interface AdminUpdateRoomMetadataRequest {
+  metadata: string;
+  reason?: string;
+}
+
+export interface AdminRoomMetadataResponse {
+  room_name: string;
+  metadata: string;
+  ok: boolean;
+}
+
+export interface AdminUpdateSubscriptionsRequest {
+  track_sids: string[];
+  subscribe: boolean;
+  reason?: string;
+}
+
+export interface AdminUpdateSubscriptionsResponse {
+  room_name: string;
+  identity: string;
+  track_sids: string[];
+  subscribe: boolean;
+  ok: boolean;
+}
+
+export interface AdminCreateTokenRequest {
+  identity: string;
+  display_name?: string;
+  metadata?: string;
+  attributes?: Record<string, string>;
+  can_publish?: boolean;
+  can_subscribe?: boolean;
+  can_publish_data?: boolean;
+  can_publish_sources?: string[];
+  can_update_own_metadata?: boolean;
+  can_subscribe_metrics?: boolean;
+  hidden?: boolean;
+  agent?: boolean;
+  recorder?: boolean;
+}
+
+export interface AdminJoinTokenResponse {
+  url: string;
+  token: string;
+  channel_id: string;
+  room_name: string;
+  identity: string;
+  display_name: string;
+  audio_profile?: AudioProfile;
+  e2ee_enabled: boolean;
+  e2ee_mode: E2EEMode;
+  expires_at: string;
+  token_ttl_seconds: number;
+  server_time: string;
+}
+
+export interface AdminResetUserBioRequest {
+  reason?: string;
+}
+
+export interface UserProfile {
+  user_id: string;
+  display_name?: string;
+  bio: string;
+  has_avatar: boolean;
+  avatar_etag?: string;
+  avatar_mime_type?: string;
+  avatar_size_bytes?: number;
+  updated_at?: string;
+}
+
+export interface AdminResetUserBioResponse {
+  user_id: string;
+  had_bio: boolean;
+  profile: UserProfile;
 }

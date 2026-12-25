@@ -11,6 +11,7 @@ import type {
 import { ConfirmDialog } from "../../components/ConfirmDialog.tsx";
 import type { Locale } from "../../i18n/messages.ts";
 import { t } from "../../i18n/messages.ts";
+import { ParticipantStatsPanel, RoomMetadataPanel } from "./RoomInspectorPanel.tsx";
 import {
   deriveChannelsFromRooms,
   formatAPIErrorMessage,
@@ -71,6 +72,7 @@ export function RoomsView({
   const [moveTargetId, setMoveTargetId] = useState("");
   const [dialogBusy, setDialogBusy] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
+  const [inspectIdentity, setInspectIdentity] = useState<string | null>(null);
   const participantsReqSeqRef = useRef(0);
 
   const canModerate = hasRole(role, "moderator");
@@ -666,6 +668,14 @@ export function RoomsView({
 
                                   <button
                                     type="button"
+                                    class="btn btn-compact"
+                                    onClick={() => setInspectIdentity(p.identity)}
+                                  >
+                                    {t(locale, "rooms.action.stats")}
+                                  </button>
+
+                                  <button
+                                    type="button"
                                     class="btn btn-compact btn-danger-outline"
                                     onClick={() =>
                                       openAction({ kind: "kick", participant: p })
@@ -683,6 +693,24 @@ export function RoomsView({
                   </table>
                 </div>
               )}
+
+              {canModerate && selectedRoomName ? (
+                <RoomMetadataPanel
+                  client={client}
+                  roomName={selectedRoomName}
+                  locale={locale}
+                />
+              ) : null}
+
+              {canModerate && selectedRoomName && inspectIdentity ? (
+                <ParticipantStatsPanel
+                  client={client}
+                  roomName={selectedRoomName}
+                  identity={inspectIdentity}
+                  locale={locale}
+                  onClose={() => setInspectIdentity(null)}
+                />
+              ) : null}
             </>
           )}
         </div>

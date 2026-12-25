@@ -16,29 +16,43 @@ import type {
   AdminCreateAgentDispatchRequest,
   AdminCreateBanRequest,
   AdminCreateIngressRequest,
+  AdminCreateInviteRequest,
+  AdminCreateInviteResponse,
+  AdminCreateTokenRequest,
   AdminDeafenRequest,
   AdminDeleteAgentDispatchResponse,
   AdminEgressActionResponse,
   AdminEgressListResponse,
   AdminIngressListResponse,
+  AdminInvite,
+  AdminInviteListResponse,
+  AdminJoinTokenResponse,
   AdminKickRequest,
   AdminModerationResponse,
   AdminMoveRequest,
   AdminMuteRequest,
   AdminOverviewResponse,
+  AdminResetUserBioRequest,
+  AdminResetUserBioResponse,
   AdminRole,
+  AdminRoomMetadataResponse,
   AdminRoomParticipantsResponse,
   AdminRoomsResponse,
   AdminSessionResponse,
   AdminSetAllowlistModeRequest,
   AdminStartEgressRequest,
   AdminUpdateBanRequest,
+  AdminUpdateInviteRequest,
+  AdminUpdateRoomMetadataRequest,
+  AdminUpdateSubscriptionsRequest,
+  AdminUpdateSubscriptionsResponse,
   AdminUpsertAllowlistEntryRequest,
   AgentDispatchSnapshot,
   AuditPageResponse,
   AuditQueryParams,
   AuthState,
   Channel,
+  ChannelACLResponse,
   ChannelListResponse,
   ChannelRoleOverridesResponse,
   CreateRBACRoleRequest,
@@ -48,6 +62,9 @@ import type {
   ErrorResponse,
   IngressSnapshot,
   MCPDiagnosticsResponse,
+  ParticipantStatsSnapshot,
+  PutChannelACLRequest,
+  PutChannelACLResponse,
   PutChannelRoleOverridesRequest,
   PutChannelRoleOverridesResponse,
   RBACRole,
@@ -180,6 +197,42 @@ export interface OpsAPIClient {
     expectedVersion?: number,
     reason?: string,
   ): Promise<DeleteRegisteredUserResponse>;
+  resetUserBio(
+    userId: string,
+    req?: AdminResetUserBioRequest,
+  ): Promise<AdminResetUserBioResponse>;
+  listInvites(includeRevoked?: boolean): Promise<AdminInviteListResponse>;
+  createInvite(req: AdminCreateInviteRequest): Promise<AdminCreateInviteResponse>;
+  updateInvite(
+    id: string,
+    req: AdminUpdateInviteRequest,
+    expectedVersion?: number,
+  ): Promise<AdminInvite>;
+  revokeInvite(id: string, expectedVersion?: number): Promise<AdminInvite>;
+  deleteInvite(id: string, expectedVersion?: number): Promise<void>;
+  getChannelACL(
+    channelId: string,
+    opts?: { identity?: string; role?: string },
+  ): Promise<ChannelACLResponse>;
+  putChannelACL(
+    channelId: string,
+    req: PutChannelACLRequest,
+    expectedVersion?: number,
+  ): Promise<PutChannelACLResponse>;
+  getParticipantStats(roomName: string, identity: string): Promise<ParticipantStatsSnapshot>;
+  updateRoomMetadata(
+    roomName: string,
+    req: AdminUpdateRoomMetadataRequest,
+  ): Promise<AdminRoomMetadataResponse>;
+  updateParticipantSubscriptions(
+    roomName: string,
+    identity: string,
+    req: AdminUpdateSubscriptionsRequest,
+  ): Promise<AdminUpdateSubscriptionsResponse>;
+  mintAdminChannelToken(
+    channelId: string,
+    req: AdminCreateTokenRequest,
+  ): Promise<AdminJoinTokenResponse>;
   setBearerToken(token: string | null): void;
   setCsrfToken(token: string | null): void;
   getAuthState(): AuthState;
@@ -678,6 +731,138 @@ export class HttpOpsAPIClient implements OpsAPIClient {
       query: query.size > 0 ? query : undefined,
       ifMatchVersion: expectedVersion,
     });
+  }
+
+  resetUserBio(
+    userId: string,
+    req?: AdminResetUserBioRequest,
+  ): Promise<AdminResetUserBioResponse> {
+    const id = encodeSegment(userId, "userId");
+    const body = req?.reason?.trim() ? { reason: req.reason.trim() } : undefined;
+    return this.#request<AdminResetUserBioResponse>("DELETE", `/api/v1/admin/users/${id}/bio`, {
+      body,
+    });
+  }
+
+  listInvites(includeRevoked = true): Promise<AdminInviteListResponse> {
+    const query = new URLSearchParams();
+    query.set("include_revoked", includeRevoked ? "true" : "false");
+    return this.#request<AdminInviteListResponse>("GET", "/api/v1/admin/invites", { query });
+  }
+
+  createInvite(req: AdminCreateInviteRequest): Promise<AdminCreateInviteResponse> {
+    return this.#request<AdminCreateInviteResponse>("POST", "/api/v1/admin/invites", {
+      body: req,
+    });
+  }
+
+  updateInvite(
+    id: string,
+    req: AdminUpdateInviteRequest,
+    expectedVersion?: number,
+  ): Promise<AdminInvite> {
+    const invId = encodeSegment(id, "inviteId");
+    return this.#request<AdminInvite>("PATCH", `/api/v1/admin/invites/${invId}`, {
+      body: req,
+      ifMatchVersion: expectedVersion ?? req.version,
+    });
+  }
+
+  revokeInvite(id: string, expectedVersion?: number): Promise<AdminInvite> {
+    const invId = encodeSegment(id, "inviteId");
+    const query = new URLSearchParams();
+    if (expectedVersion && expectedVersion > 0) {
+      query.set("version", String(Math.floor(expectedVersion)));
+    }
+    return this.#request<AdminInvite>("POST", `/api/v1/admin/invites/${invId}/revoke`, {
+      query: query.size > 0 ? query : undefined,
+      ifMatchVersion: expectedVersion,
+    });
+  }
+
+  deleteInvite(id: string, expectedVersion?: number): Promise<void> {
+    const invId = encodeSegment(id, "inviteId");
+    const query = new URLSearchParams();
+    if (expectedVersion && expectedVersion > 0) {
+      query.set("version", String(Math.floor(expectedVersion)));
+    }
+    return this.#request<void>("DELETE", `/api/v1/admin/invites/${invId}`, {
+      allowNoContent: true,
+      query: query.size > 0 ? query : undefined,
+      ifMatchVersion: expectedVersion,
+    });
+  }
+
+  getChannelACL(
+    channelId: string,
+    opts?: { identity?: string; role?: string },
+  ): Promise<ChannelACLResponse> {
+    const id = encodeSegment(channelId, "channelId");
+    const query = new URLSearchParams();
+    if (opts?.identity?.trim()) query.set("identity", opts.identity.trim());
+    if (opts?.role?.trim()) query.set("role", opts.role.trim());
+    return this.#request<ChannelACLResponse>("GET", `/api/v1/admin/channels/${id}/acl`, {
+      query: query.size > 0 ? query : undefined,
+    });
+  }
+
+  putChannelACL(
+    channelId: string,
+    req: PutChannelACLRequest,
+    expectedVersion?: number,
+  ): Promise<PutChannelACLResponse> {
+    const id = encodeSegment(channelId, "channelId");
+    return this.#request<PutChannelACLResponse>("PUT", `/api/v1/admin/channels/${id}/acl`, {
+      body: req,
+      ifMatchVersion: expectedVersion ?? req.version,
+    });
+  }
+
+  getParticipantStats(roomName: string, identity: string): Promise<ParticipantStatsSnapshot> {
+    const room = encodeSegment(roomName, "roomName");
+    const user = encodeSegment(identity, "identity");
+    return this.#request<ParticipantStatsSnapshot>(
+      "GET",
+      `/api/v1/admin/rooms/${room}/participants/${user}/stats`,
+    );
+  }
+
+  updateRoomMetadata(
+    roomName: string,
+    req: AdminUpdateRoomMetadataRequest,
+  ): Promise<AdminRoomMetadataResponse> {
+    const room = encodeSegment(roomName, "roomName");
+    return this.#request<AdminRoomMetadataResponse>(
+      "PUT",
+      `/api/v1/admin/rooms/${room}/metadata`,
+      { body: req },
+    );
+  }
+
+  updateParticipantSubscriptions(
+    roomName: string,
+    identity: string,
+    req: AdminUpdateSubscriptionsRequest,
+  ): Promise<AdminUpdateSubscriptionsResponse> {
+    const room = encodeSegment(roomName, "roomName");
+    const user = encodeSegment(identity, "identity");
+    return this.#request<AdminUpdateSubscriptionsResponse>(
+      "POST",
+      `/api/v1/admin/rooms/${room}/participants/${user}/subscriptions`,
+      { body: req },
+    );
+  }
+
+  mintAdminChannelToken(
+    channelId: string,
+    req: AdminCreateTokenRequest,
+  ): Promise<AdminJoinTokenResponse> {
+    const id = encodeSegment(channelId, "channelId");
+    return this.#request<AdminJoinTokenResponse>(
+      "POST",
+      `/api/v1/admin/channels/${id}/token`,
+      { body: req },
+    );
   }
 
   async #request<T>(

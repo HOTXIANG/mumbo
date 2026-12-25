@@ -76,6 +76,24 @@ export function deriveSecurityWarnings(input: WarningDerivationInput): SecurityW
     });
   }
 
+  if (config.mcp_allow_admin_tools?.value) {
+    warnings.push({
+      id: "mcp_admin_tools_enabled",
+      severity: "warning",
+      titleKey: "dashboard.warning.mcp_admin_tools_enabled.title",
+      detailKey: "dashboard.warning.mcp_admin_tools_enabled.detail",
+    });
+  }
+
+  if (config.auth_mode?.value === "passphrase" && !config.instance_passphrase_hash?.configured) {
+    warnings.push({
+      id: "passphrase_hash_missing",
+      severity: "critical",
+      titleKey: "dashboard.warning.passphrase_hash_missing.title",
+      detailKey: "dashboard.warning.passphrase_hash_missing.detail",
+    });
+  }
+
   const maskedKey = config.livekit_api_key.masked ?? "";
   if (maskedKey.toLowerCase().startsWith("dev")) {
     warnings.push({

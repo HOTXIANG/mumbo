@@ -17,18 +17,27 @@ import type {
   AdminCreateAgentDispatchRequest,
   AdminCreateBanRequest,
   AdminCreateIngressRequest,
+  AdminCreateInviteRequest,
+  AdminCreateInviteResponse,
+  AdminCreateTokenRequest,
   AdminDeafenRequest,
   AdminDeleteAgentDispatchResponse,
   AdminEgressActionResponse,
   AdminEgressListResponse,
   AdminIngressListResponse,
+  AdminInvite,
+  AdminInviteListResponse,
+  AdminJoinTokenResponse,
   AdminKickRequest,
   AdminModerationResponse,
   AdminMoveRequest,
   AdminMuteRequest,
   AdminOverviewResponse,
   AdminParticipantSummary,
+  AdminResetUserBioRequest,
+  AdminResetUserBioResponse,
   AdminRole,
+  AdminRoomMetadataResponse,
   AdminRoomParticipantsResponse,
   AdminRoomSummary,
   AdminRoomsResponse,
@@ -36,6 +45,10 @@ import type {
   AdminSetAllowlistModeRequest,
   AdminStartEgressRequest,
   AdminUpdateBanRequest,
+  AdminUpdateInviteRequest,
+  AdminUpdateRoomMetadataRequest,
+  AdminUpdateSubscriptionsRequest,
+  AdminUpdateSubscriptionsResponse,
   AdminUpsertAllowlistEntryRequest,
   AgentDispatchSnapshot,
   AuditEntry,
@@ -43,6 +56,7 @@ import type {
   AuditQueryParams,
   AuthState,
   Channel,
+  ChannelACLResponse,
   ChannelListResponse,
   ChannelRoleOverridesResponse,
   CreateRBACRoleRequest,
@@ -51,11 +65,15 @@ import type {
   DeleteRBACRoleResponse,
   DeleteRegisteredUserResponse,
   DiagnosticEvent,
+  EffectivePermissions,
   EgressSnapshot,
   IngressSnapshot,
   MCPDiagnosticsResponse,
   MockScenario,
+  ParticipantStatsSnapshot,
   PresenceFreshnessSource,
+  PutChannelACLRequest,
+  PutChannelACLResponse,
   PutChannelRoleOverridesRequest,
   PutChannelRoleOverridesResponse,
   RBACRole,
@@ -98,7 +116,10 @@ function buildConfig(scenario: MockScenario): AdminConfigResponse {
     protocol_version: { value: "1", source: "default" },
     listen_addr: { value: "0.0.0.0:8080", source: "env" },
     data_path: { value: "/var/lib/mumbo/state.json", source: "env" },
+    db_driver: { value: "sqlite", source: "env" },
+    db_dsn: { configured: true, redacted: true, source: "env" },
     token_ttl_seconds: { value: 3600, source: "default" },
+    identity_conflict_policy: { value: "reject", source: "default" },
     shutdown_timeout_seconds: { value: 10, source: "default" },
     livekit_url: { value: "wss://sfu.example.invalid", source: "env" },
     livekit_api_key: {
@@ -115,6 +136,7 @@ function buildConfig(scenario: MockScenario): AdminConfigResponse {
     mcp_enabled: { value: true, source: "env" },
     mcp_path: { value: "/mcp", source: "default" },
     mcp_allow_debug_tools: { value: securityWarning, source: securityWarning ? "env" : "default" },
+    mcp_allow_admin_tools: { value: securityWarning, source: securityWarning ? "env" : "default" },
     mcp_auth_token: {
       configured: !securityWarning,
       redacted: true,
@@ -122,8 +144,28 @@ function buildConfig(scenario: MockScenario): AdminConfigResponse {
     },
     admin_enabled: { value: true, source: "env" },
     admin_listen_addr: { value: "127.0.0.1:8090", source: "env" },
+    admin_mount_path: { value: "/admin", source: "env" },
     admin_cookie_secure: { value: !securityWarning, source: securityWarning ? "env" : "default" },
     admin_bootstrap_token: { configured: true, redacted: true, source: "env" },
+    metrics_addr: { value: "127.0.0.1:9090", source: "env" },
+    redis_addr: {
+      value: scenario === "unconfigured-redis" ? "" : "127.0.0.1:6379",
+      source: scenario === "unconfigured-redis" ? "default" : "env",
+    },
+    server_loopback_enabled: { value: true, source: "default" },
+    public_stats_enabled: { value: true, source: "default" },
+    auth_mode: {
+      value: securityWarning ? "passphrase" : "hybrid",
+      source: securityWarning ? "env" : "default",
+    },
+    instance_passphrase_hash: {
+      configured: !securityWarning,
+      redacted: true,
+      source: securityWarning ? "default" : "env",
+    },
+    auth_access_token_ttl_seconds: { value: 900, source: "default" },
+    auth_refresh_token_ttl_seconds: { value: 2_592_000, source: "default" },
+    auth_allow_local_accounts: { value: true, source: "default" },
     trusted_proxies: { value: ["127.0.0.1/32"], source: "env" },
   };
 }
@@ -604,7 +646,14 @@ function buildInitialChannels(): Channel[] {
       description: "Default server lobby",
       position: 0,
       max_users: 0,
+      temporary: false,
+      has_password: false,
+      audio_profile: "voice",
+      allow_screen_share: true,
+      allow_video: true,
       room_name: "mumbo-root",
+      e2ee_enabled: false,
+      e2ee_mode: "none",
       created_at: "2026-12-01T00:00:00Z",
     },
     {
@@ -614,7 +663,14 @@ function buildInitialChannels(): Channel[] {
       description: "Open community voice hangout",
       position: 1,
       max_users: 20,
+      temporary: false,
+      has_password: false,
+      audio_profile: "music_hifi",
+      allow_screen_share: true,
+      allow_video: true,
       room_name: "mumbo-ch-lobby",
+      e2ee_enabled: false,
+      e2ee_mode: "none",
       created_at: "2026-12-01T00:05:00Z",
     },
     {
@@ -624,7 +680,14 @@ function buildInitialChannels(): Channel[] {
       description: "Incident response and engineering coordination",
       position: 2,
       max_users: 10,
+      temporary: false,
+      has_password: true,
+      audio_profile: "voice",
+      allow_screen_share: true,
+      allow_video: false,
       room_name: "mumbo-ch-ops",
+      e2ee_enabled: false,
+      e2ee_mode: "none",
       created_at: "2026-12-01T00:10:00Z",
     },
     {
@@ -634,8 +697,14 @@ function buildInitialChannels(): Channel[] {
       description: "High-priority incident bridge (capacity capped, E2EE enabled)",
       position: 0,
       max_users: 2,
+      temporary: true,
+      has_password: true,
+      audio_profile: "low_bandwidth",
+      allow_screen_share: false,
+      allow_video: false,
       room_name: "mumbo-ch-ops-warroom",
       e2ee_enabled: true,
+      e2ee_mode: "sframe_shared_key",
       created_at: "2026-12-02T08:00:00Z",
     },
     {
@@ -956,6 +1025,47 @@ export class MockOpsAPIClient implements OpsAPIClient {
   #channelRoleOverrides: Record<string, ChannelRoleOverridesResponse> = {};
   #users: RegisteredUser[] = buildInitialUsers();
   #nextUserSeq = 4;
+  #invites: AdminInvite[] = [
+    {
+      id: "inv_001",
+      label: "Team Onboarding",
+      note: "Engineering team Q1 cohort",
+      max_uses: 10,
+      uses: 3,
+      created_by: "bootstrap-admin",
+      created_at: "2026-12-20T08:00:00Z",
+      expires_at: "2027-01-31T23:59:59Z",
+      updated_at: "2026-12-23T10:00:00Z",
+      version: 2,
+      active: true,
+    },
+    {
+      id: "inv_002",
+      label: "Revoked Guest Pass",
+      max_uses: 1,
+      uses: 0,
+      created_by: "bootstrap-admin",
+      created_at: "2026-12-18T10:00:00Z",
+      expires_at: null,
+      revoked_at: "2026-12-19T12:00:00Z",
+      revoked_by: "bootstrap-admin",
+      updated_at: "2026-12-19T12:00:00Z",
+      version: 2,
+      active: false,
+    },
+  ];
+  #nextInviteSeq = 3;
+  #channelACLs: Record<string, ChannelACLResponse> = {};
+  #roomMetadata: Record<string, string> = {
+    "mumbo-root": "{\"topic\":\"Welcome to Mumbo\"}",
+    "mumbo-ch-ops": "{\"oncall\":\"team-sre\"}",
+  };
+  #trackSubs: Record<string, Record<string, boolean>> = {};
+  #bios: Record<string, string> = {
+    usr_001: "Platform owner & SRE lead",
+    usr_002: "Voice moderator",
+    usr_003: "Community member",
+  };
 
   constructor(options: MockOpsAPIClientOptions = {}) {
     this.#scenario = options.scenario ?? "healthy";
@@ -1507,6 +1617,39 @@ export class MockOpsAPIClient implements OpsAPIClient {
         throw new OpsAPIError(400, "invalid_channel", "max_users must be a non-negative integer");
       }
       next.max_users = req.max_users;
+    }
+
+    if (req.temporary !== undefined) {
+      if (current.id === "root" && req.temporary) {
+        throw new OpsAPIError(400, "root_channel_protected", "root channel cannot be temporary");
+      }
+      next.temporary = req.temporary;
+    }
+
+    if (req.clear_password && req.password) {
+      throw new OpsAPIError(400, "invalid_channel", "password and clear_password cannot both be set");
+    }
+    if (req.clear_password) {
+      next.has_password = false;
+    } else if (req.password !== undefined) {
+      next.has_password = req.password.trim().length > 0;
+    }
+
+    if (req.audio_profile !== undefined) {
+      next.audio_profile = req.audio_profile;
+    }
+
+    if (req.e2ee_enabled !== undefined) {
+      next.e2ee_enabled = req.e2ee_enabled;
+      next.e2ee_mode = req.e2ee_enabled ? (current.e2ee_mode && current.e2ee_mode !== "none" ? current.e2ee_mode : "sframe_shared_key") : "none";
+    }
+
+    if (req.allow_screen_share !== undefined) {
+      next.allow_screen_share = req.allow_screen_share;
+    }
+
+    if (req.allow_video !== undefined) {
+      next.allow_video = req.allow_video;
     }
 
     const duplicate = this.#channels.some(
@@ -2238,6 +2381,369 @@ export class MockOpsAPIClient implements OpsAPIClient {
       revoked_sessions: 1,
       disconnected_rooms: [],
       sync_errors: [],
+    };
+  }
+
+  async resetUserBio(
+    userId: string,
+    req?: AdminResetUserBioRequest,
+  ): Promise<AdminResetUserBioResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("moderator");
+    const target = this.#users.find((u) => u.id === userId);
+    if (!target) {
+      throw new OpsAPIError(404, "not_found", `user "${userId}" not found`);
+    }
+    const prevBio = this.#bios[userId] ?? "";
+    const hadBio = prevBio.length > 0;
+    this.#bios[userId] = "";
+    this.#appendAudit("user.bio_reset", userId, req?.reason?.trim() ?? "", { had_bio: hadBio });
+    return clone({
+      user_id: userId,
+      had_bio: hadBio,
+      profile: {
+        user_id: userId,
+        display_name: target.display_name,
+        bio: "",
+        has_avatar: false,
+        updated_at: new Date().toISOString(),
+      },
+    });
+  }
+
+  async listInvites(includeRevoked = true): Promise<AdminInviteListResponse> {
+    this.#assertAuthorized();
+    const list = this.#invites.filter((inv) => includeRevoked || !inv.revoked_at);
+    return { invites: clone(list) };
+  }
+
+  async createInvite(req: AdminCreateInviteRequest): Promise<AdminCreateInviteResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+    if (req.max_uses !== undefined && (!Number.isInteger(req.max_uses) || req.max_uses < 0)) {
+      throw new OpsAPIError(400, "invalid_request", "max_uses must be a non-negative integer");
+    }
+    const id = `inv_${String(this.#nextInviteSeq++).padStart(3, "0")}`;
+    const now = new Date().toISOString();
+    const inv: AdminInvite = {
+      id,
+      label: req.label?.trim() || undefined,
+      note: req.note?.trim() || undefined,
+      max_uses: req.max_uses ?? 0,
+      uses: 0,
+      created_by: this.#session().subject,
+      created_at: now,
+      expires_at: req.expires_at ?? null,
+      updated_at: now,
+      version: 1,
+      active: true,
+    };
+    this.#invites.unshift(inv);
+    this.#appendAudit("invite.create", id, "", { max_uses: inv.max_uses });
+    return clone({
+      invite: inv,
+      code: `mumbo-inv-mock-${id}`,
+    });
+  }
+
+  async updateInvite(
+    id: string,
+    req: AdminUpdateInviteRequest,
+    expectedVersion?: number,
+  ): Promise<AdminInvite> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+    const idx = this.#invites.findIndex((i) => i.id === id);
+    if (idx < 0) {
+      throw new OpsAPIError(404, "not_found", `invite "${id}" not found`);
+    }
+    const existing = this.#invites[idx];
+    const ver = expectedVersion ?? req.version;
+    if (ver && ver !== existing.version) {
+      throw new OpsAPIError(409, "version_conflict", `invite version mismatch: expected ${ver}, current ${existing.version}`);
+    }
+    const nextMax = req.max_uses !== undefined ? req.max_uses : existing.max_uses;
+    if (!Number.isInteger(nextMax) || nextMax < 0) {
+      throw new OpsAPIError(400, "invalid_request", "max_uses must be a non-negative integer");
+    }
+    const nextExpires = req.expires_at !== undefined ? req.expires_at : existing.expires_at;
+    const isExpired = nextExpires !== null && Date.parse(nextExpires) <= MOCK_REFERENCE_MS;
+    const updated: AdminInvite = {
+      ...existing,
+      label: req.label !== undefined ? req.label.trim() || undefined : existing.label,
+      note: req.note !== undefined ? req.note.trim() || undefined : existing.note,
+      max_uses: nextMax,
+      expires_at: nextExpires,
+      version: existing.version + 1,
+      updated_at: new Date().toISOString(),
+      active: !existing.revoked_at && !isExpired && (nextMax === 0 || existing.uses < nextMax),
+    };
+    this.#invites[idx] = updated;
+    return clone(updated);
+  }
+
+  async revokeInvite(id: string, expectedVersion?: number): Promise<AdminInvite> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+    const idx = this.#invites.findIndex((i) => i.id === id);
+    if (idx < 0) {
+      throw new OpsAPIError(404, "not_found", `invite "${id}" not found`);
+    }
+    const existing = this.#invites[idx];
+    if (expectedVersion && expectedVersion !== existing.version) {
+      throw new OpsAPIError(409, "version_conflict", `invite version mismatch: expected ${expectedVersion}, current ${existing.version}`);
+    }
+    const now = new Date().toISOString();
+    const updated: AdminInvite = {
+      ...existing,
+      revoked_at: existing.revoked_at ?? now,
+      revoked_by: this.#session().subject,
+      updated_at: now,
+      version: existing.version + 1,
+      active: false,
+    };
+    this.#invites[idx] = updated;
+    return clone(updated);
+  }
+
+  async deleteInvite(id: string, expectedVersion?: number): Promise<void> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+    const idx = this.#invites.findIndex((i) => i.id === id);
+    if (idx < 0) {
+      throw new OpsAPIError(404, "not_found", `invite "${id}" not found`);
+    }
+    const existing = this.#invites[idx];
+    if (expectedVersion && expectedVersion !== existing.version) {
+      throw new OpsAPIError(409, "version_conflict", `invite version mismatch: expected ${expectedVersion}, current ${existing.version}`);
+    }
+    this.#invites.splice(idx, 1);
+  }
+
+  async getChannelACL(
+    channelId: string,
+    opts?: { identity?: string; role?: string },
+  ): Promise<ChannelACLResponse> {
+    this.#assertAuthorized();
+    const ch = this.#channels.find((c) => c.id === channelId);
+    if (!ch) {
+      throw new OpsAPIError(404, "channel_not_found", `channel "${channelId}" not found`);
+    }
+    const existing = this.#channelACLs[channelId];
+    const effective: EffectivePermissions = {
+      traverse: true,
+      enter: true,
+      speak: !opts?.role || opts.role !== "muted",
+      text_message: true,
+      screen_share: ch.allow_screen_share ?? true,
+      screen_share_audio: ch.allow_screen_share ?? true,
+      camera: ch.allow_video ?? true,
+      write_acl: hasRole(this.#role, "admin") || opts?.role === "admin",
+    };
+    if (existing) {
+      return clone({ ...existing, effective_summary: effective });
+    }
+    const parentRule =
+      ch.parent_id !== null
+        ? [
+            {
+              source_channel_id: ch.parent_id,
+              rule: {
+                id: "inh-default-enter",
+                target_type: "everyone" as const,
+                inherit_to_children: true,
+                allow: ["traverse" as const, "enter" as const, "speak" as const],
+              },
+            },
+          ]
+        : [];
+    return clone({
+      channel_id: channelId,
+      inherit_parent_acl: true,
+      rules: [],
+      inherited_rules: parentRule,
+      version: 0,
+      updated_at: MOCK_REFERENCE_TIME,
+      effective_summary: effective,
+    });
+  }
+
+  async putChannelACL(
+    channelId: string,
+    req: PutChannelACLRequest,
+    expectedVersion?: number,
+  ): Promise<PutChannelACLResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+    const ch = this.#channels.find((c) => c.id === channelId);
+    if (!ch) {
+      throw new OpsAPIError(404, "channel_not_found", `channel "${channelId}" not found`);
+    }
+    const existing = this.#channelACLs[channelId];
+    const currentVersion = existing?.version ?? 0;
+    const ver = expectedVersion ?? req.version;
+    if (ver && ver !== currentVersion) {
+      throw new OpsAPIError(409, "version_conflict", `ACL version mismatch: expected ${ver}, current ${currentVersion}`);
+    }
+    const saved: ChannelACLResponse = {
+      channel_id: channelId,
+      inherit_parent_acl: req.inherit_parent_acl ?? true,
+      rules: clone(req.rules),
+      inherited_rules: existing?.inherited_rules ?? [],
+      version: currentVersion + 1,
+      updated_at: new Date().toISOString(),
+      effective_summary: {
+        traverse: true,
+        enter: true,
+        speak: true,
+        text_message: true,
+        screen_share: ch.allow_screen_share ?? true,
+        screen_share_audio: ch.allow_screen_share ?? true,
+        camera: ch.allow_video ?? true,
+        write_acl: true,
+      },
+    };
+    this.#channelACLs[channelId] = saved;
+    return clone({
+      ...saved,
+      affected_channel_ids: [channelId],
+      synced_participants: (this.#participantsByRoom[ch.room_name] ?? []).length,
+      sync_errors: [],
+    });
+  }
+
+  async getParticipantStats(roomName: string, identity: string): Promise<ParticipantStatsSnapshot> {
+    this.#assertAuthorized();
+    this.#assertRole("moderator");
+    const participants = this.#participantsByRoom[roomName] ?? [];
+    const p = participants.find((item) => item.identity === identity);
+    if (!p) {
+      throw new OpsAPIError(404, "participant_not_found", `participant "${identity}" not found in "${roomName}"`);
+    }
+    const subKey = `${roomName}::${identity}`;
+    const subMap = this.#trackSubs[subKey] ?? {};
+    const snap: ParticipantStatsSnapshot = {
+      identity: p.identity,
+      name: p.display_name,
+      sid: `PA_${p.identity}`,
+      room_name: roomName,
+      state: "ACTIVE",
+      joined_at: p.joined_at,
+      is_publisher: !p.is_muted,
+      region: hasRole(this.#role, "admin") ? "us-east-1" : undefined,
+      permission: {
+        can_publish: p.can_publish ?? !p.is_muted,
+        can_subscribe: p.can_subscribe ?? !p.is_deafened,
+        can_publish_data: true,
+      },
+      tracks: [
+        {
+          sid: `TR_audio_${p.identity}`,
+          name: "mic",
+          type: "AUDIO",
+          source: "MICROPHONE",
+          mime_type: "audio/opus",
+          codecs: ["audio/opus"],
+          muted: p.is_muted,
+          simulcast: false,
+        },
+        {
+          sid: `TR_screen_${p.identity}`,
+          name: "screen",
+          type: "VIDEO",
+          source: "SCREEN_SHARE",
+          mime_type: "video/vp8",
+          codecs: ["video/vp8"],
+          muted: subMap[`TR_screen_${p.identity}`] === false,
+          simulcast: true,
+          width: 1920,
+          height: 1080,
+        },
+      ],
+    };
+    return clone(snap);
+  }
+
+  async updateRoomMetadata(
+    roomName: string,
+    req: AdminUpdateRoomMetadataRequest,
+  ): Promise<AdminRoomMetadataResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("moderator");
+    const room = roomName.trim();
+    if (!room) {
+      throw new OpsAPIError(400, "invalid_room_name", "room name is required");
+    }
+    this.#roomMetadata[room] = req.metadata;
+    this.#appendAudit("room_metadata_updated", room, req.reason?.trim() ?? "", {
+      metadata_bytes: req.metadata.length,
+    });
+    return {
+      room_name: room,
+      metadata: req.metadata,
+      ok: true,
+    };
+  }
+
+  async updateParticipantSubscriptions(
+    roomName: string,
+    identity: string,
+    req: AdminUpdateSubscriptionsRequest,
+  ): Promise<AdminUpdateSubscriptionsResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("moderator");
+    if (!req.track_sids || req.track_sids.length === 0) {
+      throw new OpsAPIError(400, "invalid_request", "track_sids must not be empty");
+    }
+    const subKey = `${roomName}::${identity}`;
+    const current = this.#trackSubs[subKey] ?? {};
+    for (const sid of req.track_sids) {
+      current[sid] = req.subscribe;
+    }
+    this.#trackSubs[subKey] = current;
+    return {
+      room_name: roomName,
+      identity,
+      track_sids: [...req.track_sids],
+      subscribe: req.subscribe,
+      ok: true,
+    };
+  }
+
+  async mintAdminChannelToken(
+    channelId: string,
+    req: AdminCreateTokenRequest,
+  ): Promise<AdminJoinTokenResponse> {
+    this.#assertAuthorized();
+    this.#assertRole("admin");
+    const ch = this.#channels.find((c) => c.id === channelId);
+    if (!ch) {
+      throw new OpsAPIError(404, "channel_not_found", `channel "${channelId}" not found`);
+    }
+    if (ch.e2ee_enabled && (req.agent || req.recorder)) {
+      throw new OpsAPIError(
+        409,
+        "e2ee_incompatible_grant",
+        "agent and recorder tokens cannot join E2EE-enabled channels",
+      );
+    }
+    const identity = req.identity.trim();
+    if (!identity) {
+      throw new OpsAPIError(400, "invalid_identity", "identity is required");
+    }
+    return {
+      url: "wss://sfu.example.invalid",
+      token: `mock.jwt.${ch.id}.${identity}`,
+      channel_id: ch.id,
+      room_name: ch.room_name,
+      identity,
+      display_name: req.display_name?.trim() || identity,
+      audio_profile: ch.audio_profile ?? "voice",
+      e2ee_enabled: Boolean(ch.e2ee_enabled),
+      e2ee_mode: ch.e2ee_mode ?? "none",
+      expires_at: "2026-12-25T12:00:00Z",
+      token_ttl_seconds: 3600,
+      server_time: MOCK_REFERENCE_TIME,
     };
   }
 

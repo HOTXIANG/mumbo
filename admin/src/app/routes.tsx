@@ -7,6 +7,7 @@ import { ConfigView } from "../features/config/ConfigView.tsx";
 import { DeploymentOpsView } from "../features/config/DeploymentOpsView.tsx";
 import { DashboardView } from "../features/dashboard/DashboardView.tsx";
 import { EventsView } from "../features/events/EventsView.tsx";
+import { InvitesView } from "../features/invites/InvitesView.tsx";
 import { MCPDiagnosticsView } from "../features/mcp/MCPDiagnosticsView.tsx";
 import { MediaOpsView } from "../features/media/MediaOpsView.tsx";
 import { RolesView } from "../features/roles/RolesView.tsx";
@@ -84,6 +85,17 @@ export function RouteContent({
 
   if (route === "roles") {
     return <RolesView client={client} role={role} locale={locale} />;
+  }
+
+  if (route === "invites") {
+    return (
+      <InvitesView
+        client={client}
+        role={role}
+        locale={locale}
+        referenceNowMs={referenceNowMs}
+      />
+    );
   }
 
   if (route === "dashboard") {

@@ -710,23 +710,30 @@ func TestAdminAuthLifecycleConfigRedactionAndDedicatedHandler(t *testing.T) {
 		mcpSecret       = "mcp-auth-super-secret-value"
 	)
 	cfg := config.Config{
-		ListenAddr:          ":0",
-		LiveKitURL:          "ws://user:pass@localhost:7880",
-		LiveKitAPIKey:       testAPIKey,
-		LiveKitAPISecret:    testAPISecret,
-		ServerName:          "Mumbo Admin Test",
-		ServerVersion:       "0.1.0",
-		ProtocolVersion:     "1",
-		TokenTTL:            time.Hour,
-		ShutdownTimeout:     5 * time.Second,
-		MCPEnabled:          true,
-		MCPPath:             "/mcp",
-		MCPAuthToken:        mcpSecret,
-		AdminEnabled:        true,
-		AdminListenAddr:     config.DefaultAdminListenAddr,
-		AdminBootstrapToken: bootstrapSecret,
-		AdminCookieSecure:   true,
-		TrustedProxies:      []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
+		ListenAddr:            ":0",
+		LiveKitURL:            "ws://user:pass@localhost:7880",
+		LiveKitAPIKey:         testAPIKey,
+		LiveKitAPISecret:      testAPISecret,
+		ServerName:            "Mumbo Admin Test",
+		ServerVersion:         "0.1.0",
+		ProtocolVersion:       "1",
+		DBDriver:              config.DBDriverPostgres,
+		DBDSN:                 "postgres://mumbo:db-secret-pass@127.0.0.1:5432/mumbo?sslmode=disable",
+		TokenTTL:              time.Hour,
+		ShutdownTimeout:       5 * time.Second,
+		MCPEnabled:            true,
+		MCPPath:               "/mcp",
+		MCPAuthToken:          mcpSecret,
+		AdminEnabled:          true,
+		AdminListenAddr:       config.DefaultAdminListenAddr,
+		AdminMountPath:        "/admin",
+		AdminBootstrapToken:   bootstrapSecret,
+		AdminCookieSecure:     true,
+		MetricsAddr:           "127.0.0.1:9090",
+		RedisAddr:             "127.0.0.1:6379",
+		ServerLoopbackEnabled: true,
+		PublicStatsEnabled:    true,
+		TrustedProxies:        []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
 	}
 	store := channel.NewStore()
 	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
@@ -804,7 +811,7 @@ func TestAdminAuthLifecycleConfigRedactionAndDedicatedHandler(t *testing.T) {
 		t.Fatalf("GET /config with cookie: got %d (%s)", rec.Code, rec.Body.String())
 	}
 	bodyStr := rec.Body.String()
-	for _, secret := range []string{testAPISecret, mcpSecret, bootstrapSecret, c.Value, "user:pass@"} {
+	for _, secret := range []string{testAPISecret, mcpSecret, bootstrapSecret, c.Value, "user:pass@", "db-secret-pass", "postgres://"} {
 		if strings.Contains(bodyStr, secret) {
 			t.Fatalf("GET /config leaked secret %q in response: %s", secret, bodyStr)
 		}
@@ -812,6 +819,18 @@ func TestAdminAuthLifecycleConfigRedactionAndDedicatedHandler(t *testing.T) {
 	var cfgResp adminConfigResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &cfgResp); err != nil {
 		t.Fatalf("decode config response: %v", err)
+	}
+	if cfgResp.DBDriver.Value != config.DBDriverPostgres {
+		t.Fatalf("unexpected db_driver: %+v", cfgResp.DBDriver)
+	}
+	if !cfgResp.DBDSN.Configured || !cfgResp.DBDSN.Redacted {
+		t.Fatalf("unexpected db_dsn: %+v", cfgResp.DBDSN)
+	}
+	if cfgResp.AdminMountPath.Value != "/admin" || cfgResp.MetricsAddr.Value != "127.0.0.1:9090" || cfgResp.RedisAddr.Value != "127.0.0.1:6379" {
+		t.Fatalf("unexpected ops fields: mount=%+v metrics=%+v redis=%+v", cfgResp.AdminMountPath, cfgResp.MetricsAddr, cfgResp.RedisAddr)
+	}
+	if !cfgResp.ServerLoopbackEnabled.Value || !cfgResp.PublicStatsEnabled.Value {
+		t.Fatalf("unexpected toggle fields: loopback=%+v stats=%+v", cfgResp.ServerLoopbackEnabled, cfgResp.PublicStatsEnabled)
 	}
 	if !cfgResp.LiveKitAPIKey.Configured || !cfgResp.LiveKitAPIKey.Redacted || cfgResp.LiveKitAPIKey.Masked != "dev***" {
 		t.Fatalf("unexpected masked livekit_api_key: %+v", cfgResp.LiveKitAPIKey)
