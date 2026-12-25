@@ -13,6 +13,7 @@ import (
 
 	"github.com/HOTXIANG/mumbo/server/internal/acl"
 	"github.com/HOTXIANG/mumbo/server/internal/adminauth"
+	"github.com/HOTXIANG/mumbo/server/internal/attachments"
 	"github.com/HOTXIANG/mumbo/server/internal/audit"
 	"github.com/HOTXIANG/mumbo/server/internal/config"
 	"github.com/HOTXIANG/mumbo/server/internal/events"
@@ -149,6 +150,14 @@ func NewAdminHandlerWithOptions(
 	}
 	if s.avatars == nil {
 		s.avatars = profile.NewMemoryAvatarStorage(s.effectiveAvatarMaxBytes())
+	}
+	if s.attachments == nil {
+		s.attachments = attachments.NewMemoryStore(attachments.StoreOptions{
+			OrphanTTL:        cfg.AttachmentOrphanTTL,
+			RetentionTTL:     cfg.AttachmentRetentionTTL,
+			MaxTotalBytes:    cfg.AttachmentMaxTotalBytes,
+			MaxUploaderBytes: cfg.AttachmentMaxUploaderBytes,
+		})
 	}
 	if s.startedAt.IsZero() {
 		s.startedAt = time.Now().UTC()

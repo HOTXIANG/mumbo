@@ -141,6 +141,60 @@ func isExpiredAt(meta Metadata, now time.Time, retentionTTL time.Duration) bool 
 	return false
 }
 
+func newEmptyStats(backend string, opts StoreOptions) Stats {
+	return Stats{
+		Backend:          backend,
+		MaxTotalBytes:    max(opts.MaxTotalBytes, int64(0)),
+		MaxUploaderBytes: max(opts.MaxUploaderBytes, int64(0)),
+		ByMIMEType:       make(map[string]int64),
+		BytesByMIMEType:  make(map[string]int64),
+		ByScope: map[string]int64{
+			string(ScopeChannel): 0,
+			string(ScopeTree):    0,
+			string(ScopeDirect):  0,
+			"unbound":            0,
+		},
+	}
+}
+
+func accumulateMetaStats(stats *Stats, meta Metadata, dedupAware bool) {
+	stats.TotalCount++
+	if meta.Referenced {
+		stats.ReferencedCount++
+	} else {
+		stats.OrphanCount++
+	}
+
+	origBytes := max(meta.SizeBytes, int64(0))
+	var thumbBytes int64
+	if !meta.Encrypted && (!dedupAware || !isDedupedThumb(meta)) {
+		thumbBytes = max(meta.ThumbSizeBytes, int64(0))
+	}
+	itemTotal := origBytes + thumbBytes
+	stats.OriginalBytes += origBytes
+	stats.ThumbBytes += thumbBytes
+	stats.TotalBytes += itemTotal
+
+	mimeType := strings.TrimSpace(meta.MIMEType)
+	if mimeType == "" {
+		mimeType = "unknown"
+	}
+	stats.ByMIMEType[mimeType]++
+	stats.BytesByMIMEType[mimeType] += itemTotal
+
+	scopeKey := string(meta.Scope)
+	if scopeKey == "" {
+		scopeKey = "unbound"
+	}
+	stats.ByScope[scopeKey]++
+}
+
+var (
+	_ StatsProvider = (*MemoryStore)(nil)
+	_ StatsProvider = (*LocalDiskStore)(nil)
+	_ StatsProvider = (*ObjectStore)(nil)
+)
+
 func validateBindCompatibility(meta Metadata, req BindRequest, now time.Time, retentionTTL time.Duration) error {
 	if isExpiredAt(meta, now, retentionTTL) {
 		return ErrExpired
@@ -356,6 +410,25 @@ func (s *MemoryStore) CleanupOrphans(_ context.Context, now time.Time) (int, err
 		}
 	}
 	return removed, nil
+}
+
+// Stats returns privacy-safe aggregate storage counts and byte totals for MemoryStore.
+func (s *MemoryStore) Stats(ctx context.Context) (Stats, error) {
+	if err := ctx.Err(); err != nil {
+		return Stats{}, err
+	}
+	now := s.opts.Now()
+	stats := newEmptyStats("memory", s.opts)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, rec := range s.records {
+		if isExpiredAt(rec.meta, now, s.opts.RetentionTTL) {
+			continue
+		}
+		accumulateMetaStats(&stats, rec.meta, true)
+	}
+	return stats, nil
 }
 
 // LocalDiskStore persists sanitized attachments and thumbnails in a local
@@ -825,6 +898,38 @@ func (s *LocalDiskStore) CleanupOrphans(_ context.Context, now time.Time) (int, 
 	return removed, nil
 }
 
+// Stats returns privacy-safe aggregate storage counts and byte totals for LocalDiskStore,
+// scanning both 2-level sharded directories and legacy flat files.
+func (s *LocalDiskStore) Stats(ctx context.Context) (Stats, error) {
+	if err := ctx.Err(); err != nil {
+		return Stats{}, err
+	}
+	now := s.opts.Now()
+	stats := newEmptyStats("local_disk", s.opts)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	ids, err := s.listMetaIDsLocked()
+	if err != nil {
+		return Stats{}, err
+	}
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return Stats{}, err
+		}
+		meta, err := s.readMetaLocked(id)
+		if err != nil {
+			continue
+		}
+		if isExpiredAt(meta, now, s.opts.RetentionTTL) {
+			continue
+		}
+		accumulateMetaStats(&stats, meta, true)
+	}
+	return stats, nil
+}
+
 func (s *LocalDiskStore) pruneAllEmptyShardDirsLocked() {
 	entries, err := os.ReadDir(s.rootDir)
 	if err != nil {
@@ -1100,6 +1205,48 @@ func (s *ObjectStore) CleanupOrphans(ctx context.Context, now time.Time) (int, e
 		}
 	}
 	return removed, nil
+}
+
+// Stats returns privacy-safe aggregate storage counts and byte totals for ObjectStore.
+func (s *ObjectStore) Stats(ctx context.Context) (Stats, error) {
+	if err := ctx.Err(); err != nil {
+		return Stats{}, err
+	}
+	now := s.opts.Now()
+	stats := newEmptyStats("s3", s.opts)
+
+	keys, err := s.backend.ListKeys(ctx, s.prefix)
+	if err != nil {
+		return Stats{}, err
+	}
+	seen := make(map[string]struct{})
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return Stats{}, err
+		}
+		if !strings.HasSuffix(key, ".meta.json") {
+			continue
+		}
+		name := strings.TrimPrefix(key, s.prefix)
+		id := strings.TrimSuffix(name, ".meta.json")
+		if !IsValidID(id) {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+
+		meta, err := s.loadMeta(ctx, id)
+		if err != nil {
+			continue
+		}
+		if isExpiredAt(meta, now, s.opts.RetentionTTL) {
+			continue
+		}
+		accumulateMetaStats(&stats, meta, false)
+	}
+	return stats, nil
 }
 
 // Cleaner periodically sweeps expired orphan attachments from a Store.
