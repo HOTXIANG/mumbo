@@ -372,7 +372,12 @@ class ChannelSessionViewModel(
                 val presence = runCatching { client.listPresence() }.getOrDefault(emptyList())
                 channels to presence
             }.onSuccess { (channels, presence) ->
-                if (!isScopeValid(scope, matchJoinToken = true)) return@onSuccess
+                if (!isScopeValid(scope, matchJoinToken = true)) {
+                    if (isScopeValid(scope)) {
+                        _uiState.update { it.copy(isRefreshingChannels = false) }
+                    }
+                    return@onSuccess
+                }
                 val canOverwriteUnread = eventSequenceApplied == eventSeqAtStart
                 _uiState.update { current ->
                     current.copy(
@@ -387,7 +392,12 @@ class ChannelSessionViewModel(
                     )
                 }
             }.onFailure { err ->
-                if (!isScopeValid(scope, matchJoinToken = true)) return@onFailure
+                if (!isScopeValid(scope, matchJoinToken = true)) {
+                    if (isScopeValid(scope)) {
+                        _uiState.update { it.copy(isRefreshingChannels = false) }
+                    }
+                    return@onFailure
+                }
                 _uiState.update { it.copy(isRefreshingChannels = false) }
                 showFeedback(
                     FeedbackType.Error,
@@ -2342,8 +2352,15 @@ class ChannelSessionViewModel(
                 } else if (canOverwriteUnread && unreadChangedSameCursor) {
                     // Authoritative server unread_count may increase when new incoming DMs arrive
                     // without advancing self_cursor.last_read_message_id.
-                    nextSelfMap = current.directSelfCursorsByPeer + (peerIdentity to selfCursor)
-                    nextUnreadMap = current.directUnreadCountsByPeer + (peerIdentity to selfCursor.unreadCount.coerceAtLeast(0))
+                    // Preserve any existing non-null lastReadSeq if the partial response omits it.
+                    val preservedSeq = selfCursor.lastReadSeq ?: existingSelf?.lastReadSeq
+                    val mergedSelf = if (preservedSeq != selfCursor.lastReadSeq) {
+                        selfCursor.copy(lastReadSeq = preservedSeq)
+                    } else {
+                        selfCursor
+                    }
+                    nextSelfMap = current.directSelfCursorsByPeer + (peerIdentity to mergedSelf)
+                    nextUnreadMap = current.directUnreadCountsByPeer + (peerIdentity to mergedSelf.unreadCount.coerceAtLeast(0))
                 }
             }
 
