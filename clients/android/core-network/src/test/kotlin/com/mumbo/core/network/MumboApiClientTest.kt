@@ -1,5 +1,6 @@
 package com.mumbo.core.network
 
+import kotlinx.serialization.descriptors.elementNames
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -230,5 +231,127 @@ class MumboApiClientTest {
     @Test(expected = MumboApiException.InvalidUrl::class)
     fun `invalid baseUrl throws InvalidUrl`() {
         MumboApiClient(baseUrl = "not a url")
+    }
+
+    @Test
+    fun `listChannels optional bearer header parses unread_count and omits identity spoofing headers`() = runTest {
+        val token = "eyJhbGciOiJIUzI1NiJ9.chan.sig"
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "channels": [
+                    {
+                      "id": "lobby",
+                      "parent_id": "root",
+                      "name": "Lobby",
+                      "room_name": "mumbo-lobby",
+                      "created_at": "2026-12-25T12:00:00Z",
+                      "unread_count": 7,
+                      "last_read_message_id": "msg_12"
+                    }
+                  ]
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val channels = client.listChannels(bearerToken = token)
+        assertEquals(1, channels.size)
+        assertEquals(7, channels[0].unreadCount)
+        assertEquals("msg_12", channels[0].lastReadMessageId)
+
+        val req = server.takeRequest()
+        assertEquals("Bearer $token", req.getHeader("Authorization"))
+        assertNull(req.getHeader("X-Mumbo-Identity"))
+        assertNull(req.requestUrl?.queryParameter("identity"))
+    }
+
+    @Test
+    fun `channel and direct read cursor endpoints match server contract and omit peer unread_count`() = runTest {
+        val token = "eyJhbGciOiJIUzI1NiJ9.receipt.sig"
+        // 1. GET /api/v1/channels/{id}/read-cursor
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"identity":"maya","channel_id":"lobby","last_read_message_id":"msg_5","last_read_seq":5,"unread_count":2,"updated_at":"2026-12-25T12:01:00Z"}""",
+            ),
+        )
+        val channelCursor = client.getChannelReadCursor("lobby", token)
+        assertEquals(5L, channelCursor.lastReadSeq)
+        assertEquals(2, channelCursor.unreadCount)
+        val req1 = server.takeRequest()
+        assertEquals("GET", req1.method)
+        assertEquals("/api/v1/channels/lobby/read-cursor", req1.path)
+        assertEquals("no-store", req1.getHeader("Cache-Control"))
+        assertEquals("Bearer $token", req1.getHeader("Authorization"))
+
+        // 2. PUT /api/v1/channels/{id}/read-cursor
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"identity":"maya","channel_id":"lobby","last_read_message_id":"msg_7","last_read_seq":7,"unread_count":0,"updated_at":"2026-12-25T12:02:00Z"}""",
+            ),
+        )
+        val updated = client.putChannelReadCursor(
+            "lobby",
+            SetReadCursorRequest(lastReadMessageId = "msg_7"),
+            token,
+        )
+        assertEquals("msg_7", updated.lastReadMessageId)
+        assertEquals(0, updated.unreadCount)
+        val req2 = server.takeRequest()
+        assertEquals("PUT", req2.method)
+        assertEquals("/api/v1/channels/lobby/read-cursor", req2.path)
+        assertTrue(req2.body.readUtf8().contains(""""last_read_message_id":"msg_7""""))
+
+        // 3. GET /api/v1/channels/{id}/read-cursors
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"channel_id":"lobby","read_cursors":[{"identity":"alex","channel_id":"lobby","last_read_message_id":"msg_7","last_read_seq":7,"unread_count":0,"updated_at":"2026-12-25T12:03:00Z"}],"total_readers":1}""",
+            ),
+        )
+        val readers = client.getChannelReadCursors("lobby", token)
+        assertEquals(1, readers.totalReaders)
+        assertEquals("alex", readers.readCursors.single().identity)
+        val req3 = server.takeRequest()
+        assertEquals("GET", req3.method)
+        assertEquals("/api/v1/channels/lobby/read-cursors", req3.path)
+
+        // 4. GET /api/v1/direct-messages/{identity}
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"messages":[{"id":"dm_3","seq":3,"scope":"direct","sender_identity":"alex","sender_display_name":"Alex","recipient_identity":"maya","body":"Hi","created_at":"2026-12-25T12:04:00Z"}],"has_more":false,"self_cursor":{"identity":"maya","peer_identity":"alex","last_read_message_id":"dm_2","last_read_seq":2,"unread_count":1,"updated_at":"2026-12-25T12:04:00Z"},"peer_cursor":{"identity":"alex","last_read_message_id":"dm_1","last_read_seq":1,"updated_at":"2026-12-25T12:03:00Z"}}""",
+            ),
+        )
+        val dms = client.listDirectMessages(peerIdentity = "alex", limit = 25, bearerToken = token)
+        assertEquals(1, dms.messages.size)
+        assertEquals(1, dms.selfCursor?.unreadCount)
+        assertEquals("dm_1", dms.peerCursor?.lastReadMessageId)
+        assertTrue(dms.toString().contains("<redacted>"))
+        val req4 = server.takeRequest()
+        assertEquals("/api/v1/direct-messages/alex?limit=25", req4.path)
+        assertEquals("no-store", req4.getHeader("Cache-Control"))
+
+        // 5. GET & PUT /api/v1/direct-messages/{identity}/read-cursor
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"peer_identity":"alex","self_cursor":{"identity":"maya","peer_identity":"alex","last_read_message_id":"dm_3","last_read_seq":3,"unread_count":0},"peer_cursor":{"identity":"alex","last_read_message_id":"dm_3","last_read_seq":3}}""",
+            ),
+        )
+        val dmCursor = client.putDirectReadCursor(
+            "alex",
+            SetReadCursorRequest(lastReadMessageId = "dm_3"),
+            token,
+        )
+        assertEquals(0, dmCursor.selfCursor.unreadCount)
+        assertEquals("dm_3", dmCursor.peerCursor?.lastReadMessageId)
+        assertTrue(dmCursor.toString().contains("<redacted>"))
+        val req5 = server.takeRequest()
+        assertEquals("PUT", req5.method)
+        assertEquals("/api/v1/direct-messages/alex/read-cursor", req5.path)
+        assertEquals("no-store", req5.getHeader("Cache-Control"))
+
+        // Verify PeerReadReceipt and ReadCursorUpdatedPayload schemas have NO unread_count field.
+        assertFalse(PeerReadReceipt.serializer().descriptor.elementNames.contains("unread_count"))
+        assertFalse(ReadCursorUpdatedPayload.serializer().descriptor.elementNames.contains("unread_count"))
     }
 }

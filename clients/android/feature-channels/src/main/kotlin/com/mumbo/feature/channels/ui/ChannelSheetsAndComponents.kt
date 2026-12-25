@@ -63,9 +63,10 @@ import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.ChatBubble
@@ -74,6 +75,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Headset
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
@@ -82,16 +84,21 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhoneInTalk
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.ScreenShare
+import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Speaker
+import androidx.compose.material.icons.filled.StopScreenShare
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -102,6 +109,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import com.mumbo.feature.channels.ReadReceiptPolicy
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -655,6 +666,16 @@ fun RoomChatPane(
     pendingAttachments: List<PendingAttachment> = emptyList(),
     attachmentMetadataById: Map<String, AttachmentResponse> = emptyMap(),
     onPickImages: () -> Unit = {},
+    onPickFile: () -> Unit = onPickImages,
+    onOpenGoLive: () -> Unit = {},
+    onOpenStreams: () -> Unit = onOpenGoLive,
+    isInVoiceChannel: Boolean = false,
+    isScreenSharing: Boolean = false,
+    activeStreamCount: Int = 0,
+    isDirectChat: Boolean = false,
+    readCountLookup: (ChannelChatMessage) -> Int = { 0 },
+    isDirectReadByPeerLookup: (ChannelChatMessage) -> Boolean = { false },
+    onPrefetchOriginal: (suspend (attachmentId: String) -> ByteArray?)? = null,
     onRemovePendingAttachment: (String) -> Unit = {},
     onRetryPendingAttachment: (String) -> Unit = {},
     loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)? = null,
@@ -672,8 +693,12 @@ fun RoomChatPane(
 
     val textFieldState = rememberTextFieldState()
     var isComposerFocused by remember { mutableStateOf(false) }
+    var showPlusMenu by remember { mutableStateOf(false) }
     var gallerySelection by remember { mutableStateOf<GallerySelection?>(null) }
     var isPhotoStackDragging by remember { mutableStateOf(false) }
+    var isPhotoStackLocked by remember { mutableStateOf(false) }
+    var timelineRootOffset by remember { mutableStateOf(Offset.Zero) }
+    val photoStackBoundsByMsgId = remember { mutableStateMapOf<String, FloatArray>() }
     var revealedTimestampMsgId by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
 
@@ -714,6 +739,12 @@ fun RoomChatPane(
     val hasReadyAttachment = pendingAttachments.any {
         it.status == PendingAttachmentStatus.Ready && !it.attachmentId.isNullOrBlank()
     }
+    val hasPendingAttachment = pendingAttachments.isNotEmpty()
+    val showSendButton = ReadReceiptPolicy.shouldShowComposerSendButton(
+        draftText = draftText,
+        hasReadyAttachment = hasReadyAttachment,
+        hasPendingAttachment = hasPendingAttachment,
+    )
     val canSend = !hasInFlightAttachment && (draftText.isNotBlank() || hasReadyAttachment)
     val canPickMore = pendingAttachments.size < AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE
 
@@ -795,6 +826,8 @@ fun RoomChatPane(
     }
 
     val currentPhotoStackDragging by rememberUpdatedState(isPhotoStackDragging)
+    val currentPhotoStackLocked by rememberUpdatedState(isPhotoStackLocked)
+    val currentTimelineRootOffset by rememberUpdatedState(timelineRootOffset)
 
     Box(
         modifier = modifier
@@ -805,6 +838,11 @@ fun RoomChatPane(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .onGloballyPositioned { coords ->
+                    if (coords.isAttached) {
+                        timelineRootOffset = coords.positionInRoot()
+                    }
+                }
                 // Tap-to-blur on blank timeline whitespace without stealing clicks on links/buttons/cards.
                 .pointerInput(Unit) {
                     detectTapGestures(
@@ -816,11 +854,24 @@ fun RoomChatPane(
                     )
                 }
                 // Horizontal left-swipe gesture reveals per-message timestamps simultaneously (`<= 56dp`).
+                // Gated on ALL 3 Photo Stack conditions per `docs/ui-reference/imessage-chat-v2/` §3.
                 .pointerInput(reducedMotion, swipeRevealMaxPx) {
                     val touchSlop = viewConfiguration.touchSlop
                     awaitEachGesture {
-                        awaitFirstDown(requireUnconsumed = false)
-                        if (currentPhotoStackDragging) return@awaitEachGesture
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val rootX = down.position.x + currentTimelineRootOffset.x
+                        val rootY = down.position.y + currentTimelineRootOffset.y
+                        val startedInPhotoStack = ReadReceiptPolicy.isPointInsideAnyRect(
+                            x = rootX,
+                            y = rootY,
+                            leftTopRightBottoms = photoStackBoundsByMsgId.values,
+                        )
+                        if (currentPhotoStackDragging || currentPhotoStackLocked || startedInPhotoStack) {
+                            if (swipeRevealOffset.value != 0f) {
+                                coroutineScope.launch { swipeRevealOffset.snapTo(0f) }
+                            }
+                            return@awaitEachGesture
+                        }
                         var swipeActive = false
                         var totalDx = 0f
                         var totalDy = 0f
@@ -828,7 +879,7 @@ fun RoomChatPane(
                         while (true) {
                             val event = awaitPointerEvent()
                             val change = event.changes.firstOrNull() ?: break
-                            if (!change.pressed || change.isConsumed || currentPhotoStackDragging) {
+                            if (!change.pressed || change.isConsumed || currentPhotoStackDragging || currentPhotoStackLocked) {
                                 swipeActive = false
                                 break
                             }
@@ -930,6 +981,9 @@ fun RoomChatPane(
                                 position = position,
                                 showSenderHeader = showSenderHeader,
                                 showDeliverySubtitle = showDeliverySubtitle,
+                                isDirectChat = isDirectChat,
+                                readByCount = readCountLookup(msg),
+                                isReadByPeer = isDirectReadByPeerLookup(msg),
                                 swipeOffsetPx = swipeRevealOffset.value,
                                 isTimestampRevealed = isTimestampRevealed,
                                 animateEntrance = isNewArrival,
@@ -943,6 +997,22 @@ fun RoomChatPane(
                                 onPhotoStackDragActiveChange = { dragging ->
                                     isPhotoStackDragging = dragging
                                 },
+                                onPhotoStackInteractionLockChange = { locked ->
+                                    isPhotoStackLocked = locked
+                                },
+                                onPhotoStackBoundsChanged = { bounds ->
+                                    if (bounds != null && !bounds.isEmpty) {
+                                        photoStackBoundsByMsgId[msg.id] = floatArrayOf(
+                                            bounds.left,
+                                            bounds.top,
+                                            bounds.right,
+                                            bounds.bottom,
+                                        )
+                                    } else {
+                                        photoStackBoundsByMsgId.remove(msg.id)
+                                    }
+                                },
+                                onPrefetchOriginal = onPrefetchOriginal,
                                 onOpenGallery = { ids, initialIndex, originBounds ->
                                     if (loadAttachmentBytes != null && ids.isNotEmpty()) {
                                         gallerySelection = GallerySelection(ids, initialIndex, originBounds)
@@ -1040,7 +1110,7 @@ fun RoomChatPane(
                 }
             }
 
-            // Floating capsule composer row: [34dp attach] [20dp rounded pill field] [34dp send]
+            // iMessage v2 capsule composer row: [34dp + menu] [20dp rounded pill field w/ embedded 28dp ↑]
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1053,22 +1123,132 @@ fun RoomChatPane(
                 verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Surface(
-                    shape = CircleShape,
-                    color = palette.glassElevated,
-                    border = palette.glassBorderStroke(palette.chatGlassPillBorder),
-                    modifier = Modifier
-                        .size(NeoMumbleTokens.ChatComposerControlSize)
-                        .neoGlassShadow(palette, CircleShape, elevation = 3.dp)
-                        .clip(CircleShape)
-                        .clickable(enabled = canPickMore, onClick = onPickImages),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Default.AddPhotoAlternate,
-                            contentDescription = "Attach image",
-                            tint = if (canPickMore) palette.labelPrimary else palette.labelTertiary,
-                            modifier = Modifier.size(18.dp),
+                Box {
+                    Surface(
+                        shape = CircleShape,
+                        color = palette.glassElevated,
+                        border = palette.glassBorderStroke(palette.chatGlassPillBorder),
+                        modifier = Modifier
+                            .size(NeoMumbleTokens.ChatComposerControlSize)
+                            .neoGlassShadow(palette, CircleShape, elevation = 3.dp)
+                            .clip(CircleShape)
+                            .clickable { showPlusMenu = true }
+                            .semantics {
+                                contentDescription = if (activeStreamCount > 0) {
+                                    "More composer actions, $activeStreamCount active streams"
+                                } else {
+                                    "More composer actions"
+                                }
+                            },
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = null,
+                                tint = palette.labelPrimary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+
+                    if (activeStreamCount > 0) {
+                        Surface(
+                            shape = CircleShape,
+                            color = palette.unreadBadgeBackground,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .offset(x = 4.dp, y = (-4).dp),
+                        ) {
+                            Text(
+                                text = ReadReceiptPolicy.formatUnreadBadge(activeStreamCount) ?: "",
+                                color = palette.unreadBadgeContent,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFeatureSettings = "tnum",
+                                ),
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                            )
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = showPlusMenu,
+                        onDismissRequest = { showPlusMenu = false },
+                        containerColor = palette.secondaryBackground,
+                    ) {
+                        if (isInVoiceChannel) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = if (isScreenSharing) "Live" else "Go Live",
+                                        color = if (isScreenSharing) NeoMumbleTokens.LiveRed else palette.labelPrimary,
+                                        fontWeight = if (isScreenSharing) FontWeight.SemiBold else FontWeight.Normal,
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = if (isScreenSharing) Icons.Default.StopScreenShare else Icons.Default.Sensors,
+                                        contentDescription = null,
+                                        tint = if (isScreenSharing) NeoMumbleTokens.LiveRed else palette.labelPrimary,
+                                    )
+                                },
+                                onClick = {
+                                    showPlusMenu = false
+                                    onOpenGoLive()
+                                },
+                            )
+                            HorizontalDivider(color = palette.glassBorder)
+                        }
+                        DropdownMenuItem(
+                            text = { Text("Send Image", color = if (canPickMore) palette.labelPrimary else palette.labelTertiary) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Image,
+                                    contentDescription = null,
+                                    tint = if (canPickMore) palette.labelPrimary else palette.labelTertiary,
+                                )
+                            },
+                            enabled = canPickMore,
+                            onClick = {
+                                showPlusMenu = false
+                                onPickImages()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Send File", color = if (canPickMore) palette.labelPrimary else palette.labelTertiary) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.AttachFile,
+                                    contentDescription = null,
+                                    tint = if (canPickMore) palette.labelPrimary else palette.labelTertiary,
+                                )
+                            },
+                            enabled = canPickMore,
+                            onClick = {
+                                showPlusMenu = false
+                                onPickFile()
+                            },
+                        )
+                        HorizontalDivider(color = palette.glassBorder)
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (activeStreamCount > 0) "Streams ($activeStreamCount)" else "Streams",
+                                    color = palette.labelPrimary,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.ScreenShare,
+                                    contentDescription = null,
+                                    tint = if (activeStreamCount > 0) palette.accentBlue else palette.labelPrimary,
+                                )
+                            },
+                            onClick = {
+                                showPlusMenu = false
+                                onOpenStreams()
+                            },
                         )
                     }
                 }
@@ -1090,85 +1270,119 @@ fun RoomChatPane(
                         .heightIn(min = NeoMumbleTokens.ChatComposerControlSize)
                         .neoGlassShadow(palette, fieldShape, elevation = 3.dp),
                 ) {
-                    BasicTextField(
-                        state = textFieldState,
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(
-                            color = palette.labelPrimary,
-                        ),
-                        cursorBrush = SolidColor(palette.accentBlue),
-                        lineLimits = TextFieldLineLimits.MultiLine(
-                            minHeightInLines = 1,
-                            maxHeightInLines = 5,
-                        ),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        onKeyboardAction = { _ -> send() },
-                        decorator = { innerTextField ->
-                            Box(
-                                contentAlignment = Alignment.CenterStart,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 8.dp),
-                            ) {
-                                if (draftText.isEmpty()) {
-                                    Text(
-                                        text = "Message #$channelName",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = palette.labelTertiary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                // `innerTextField()` must always be invoked unconditionally.
-                                innerTextField()
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .contentReceiver(receiveContentListener)
-                            .onFocusChanged { isComposerFocused = it.isFocused },
-                    )
-                }
-
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(NeoMumbleTokens.ChatComposerControlSize)
-                        .then(
-                            if (canSend) {
-                                Modifier
-                                    .shadow(
-                                        elevation = 4.dp,
-                                        shape = CircleShape,
-                                        ambientColor = palette.chatBubbleOutgoingEnd.copy(alpha = 0.35f),
-                                        spotColor = palette.chatBubbleOutgoingEnd.copy(alpha = 0.35f),
-                                    )
-                                    .background(
-                                        brush = Brush.verticalGradient(
-                                            colors = listOf(
-                                                palette.chatBubbleOutgoingStart,
-                                                palette.chatBubbleOutgoingEnd,
-                                            ),
+                    Row(
+                        verticalAlignment = Alignment.Bottom,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        BasicTextField(
+                            state = textFieldState,
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                color = palette.labelPrimary,
+                            ),
+                            cursorBrush = SolidColor(palette.accentBlue),
+                            lineLimits = TextFieldLineLimits.MultiLine(
+                                minHeightInLines = 1,
+                                maxHeightInLines = 5,
+                            ),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            onKeyboardAction = { _ -> send() },
+                            decorator = { innerTextField ->
+                                Box(
+                                    contentAlignment = Alignment.CenterStart,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(
+                                            start = 14.dp,
+                                            end = if (showSendButton) 4.dp else 14.dp,
+                                            top = 8.dp,
+                                            bottom = 8.dp,
                                         ),
-                                        shape = CircleShape,
-                                    )
-                            } else {
-                                Modifier
-                                    .background(palette.glassSurface, CircleShape)
-                                    .border(1.dp, palette.chatGlassPillBorder, CircleShape)
+                                ) {
+                                    if (draftText.isEmpty()) {
+                                        Text(
+                                            text = "Message #$channelName",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = palette.labelTertiary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    // `innerTextField()` must always be invoked unconditionally.
+                                    innerTextField()
+                                }
                             },
+                            modifier = Modifier
+                                .weight(1f)
+                                .contentReceiver(receiveContentListener)
+                                .onFocusChanged { isComposerFocused = it.isFocused },
                         )
-                        .clip(CircleShape)
-                        .clickable(enabled = canSend, onClick = send)
-                        .semantics {
-                            contentDescription = "Send message"
-                        },
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.ArrowUpward,
-                        contentDescription = null,
-                        tint = if (canSend) Color.White else palette.labelTertiary,
-                        modifier = Modifier.size(16.dp),
-                    )
+
+                        AnimatedVisibility(
+                            visible = showSendButton,
+                            enter = if (reducedMotion) {
+                                fadeIn(tween(150))
+                            } else {
+                                fadeIn(tween(150)) + scaleIn(
+                                    initialScale = 0.72f,
+                                    animationSpec = spring(
+                                        dampingRatio = 0.80f,
+                                        stiffness = Spring.StiffnessMedium,
+                                    ),
+                                )
+                            },
+                            exit = if (reducedMotion) {
+                                fadeOut(tween(150))
+                            } else {
+                                fadeOut(tween(150)) + scaleOut(
+                                    targetScale = 0.72f,
+                                    animationSpec = tween(150),
+                                )
+                            },
+                            modifier = Modifier.padding(end = 3.dp, bottom = 3.dp, top = 3.dp),
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(NeoMumbleTokens.ChatComposerEmbeddedSendButtonSize)
+                                    .then(
+                                        if (canSend) {
+                                            Modifier
+                                                .shadow(
+                                                    elevation = 3.dp,
+                                                    shape = CircleShape,
+                                                    ambientColor = palette.chatBubbleOutgoingEnd.copy(alpha = 0.35f),
+                                                    spotColor = palette.chatBubbleOutgoingEnd.copy(alpha = 0.35f),
+                                                )
+                                                .background(
+                                                    brush = Brush.verticalGradient(
+                                                        colors = listOf(
+                                                            palette.chatBubbleOutgoingStart,
+                                                            palette.chatBubbleOutgoingEnd,
+                                                        ),
+                                                    ),
+                                                    shape = CircleShape,
+                                                )
+                                        } else {
+                                            Modifier
+                                                .background(palette.glassSurface, CircleShape)
+                                                .border(1.dp, palette.chatGlassPillBorder, CircleShape)
+                                        },
+                                    )
+                                    .clip(CircleShape)
+                                    .clickable(enabled = canSend, onClick = send)
+                                    .semantics {
+                                        contentDescription = "Send message"
+                                    },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ArrowUpward,
+                                    contentDescription = null,
+                                    tint = if (canSend) Color.White else palette.labelTertiary,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1532,6 +1746,9 @@ private fun ChatBubbleGroupItem(
     position: IMessageBubblePosition,
     showSenderHeader: Boolean,
     showDeliverySubtitle: Boolean,
+    isDirectChat: Boolean = false,
+    readByCount: Int = 0,
+    isReadByPeer: Boolean = false,
     swipeOffsetPx: Float,
     isTimestampRevealed: Boolean,
     animateEntrance: Boolean,
@@ -1540,6 +1757,9 @@ private fun ChatBubbleGroupItem(
     loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)?,
     onToggleTimestampReveal: () -> Unit,
     onPhotoStackDragActiveChange: (Boolean) -> Unit,
+    onPhotoStackInteractionLockChange: (Boolean) -> Unit = {},
+    onPhotoStackBoundsChanged: (Rect?) -> Unit = {},
+    onPrefetchOriginal: (suspend (attachmentId: String) -> ByteArray?)? = null,
     onOpenGallery: (attachmentIds: List<String>, initialIndex: Int, originBounds: Rect?) -> Unit,
     modifier: Modifier = Modifier,
     tone: ChatBubbleTone = when {
@@ -1777,6 +1997,9 @@ private fun ChatBubbleGroupItem(
                     isOutgoing = message.isLocal,
                     onOpenGallery = onOpenGallery,
                     onDragActiveChange = onPhotoStackDragActiveChange,
+                    onInteractionLockChange = onPhotoStackInteractionLockChange,
+                    onStackBoundsChanged = onPhotoStackBoundsChanged,
+                    onPrefetchOriginal = onPrefetchOriginal,
                     modifier = Modifier.padding(
                         top = if (message.body.isNotBlank()) 6.dp else 0.dp,
                         start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth,
@@ -1810,7 +2033,13 @@ private fun ChatBubbleGroupItem(
 
                         MessageDeliveryState.SENT -> {
                             Text(
-                                text = "Delivered",
+                                text = ReadReceiptPolicy.formatDeliveryCaption(
+                                    isDirect = isDirectChat,
+                                    deliveryState = message.deliveryState,
+                                    deliveryError = message.deliveryError,
+                                    readerCount = readByCount,
+                                    isReadByPeer = isReadByPeer,
+                                ),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = palette.labelTertiary,
@@ -1872,9 +2101,22 @@ fun AudioSettingsSheet(
     onSelectAudioDevice: (String) -> Unit,
     onDismiss: () -> Unit,
     onOpenVoiceEnhancement: (() -> Unit)? = null,
+    localInputMonitorLevel: Float = 0f,
+    localInputMonitorDbfs: Float = -60f,
+    isMuted: Boolean = false,
+    onLocalInputMonitorEnabledChange: (Boolean) -> Unit = {},
 ) {
     val palette = rememberNeoMumblePalette()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val currentMonitorToggle by rememberUpdatedState(onLocalInputMonitorEnabledChange)
+
+    // Keep zero-uplink local microphone monitor active only while Preferences sheet is open.
+    DisposableEffect(Unit) {
+        currentMonitorToggle(true)
+        onDispose {
+            currentMonitorToggle(false)
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1977,14 +2219,23 @@ fun AudioSettingsSheet(
                     onSelect = onVadModeChange,
                 )
                 Spacer(modifier = Modifier.height(6.dp))
+                val clampedDbfs = if (localInputMonitorDbfs.isFinite()) {
+                    localInputMonitorDbfs.coerceIn(-60f, 0f).roundToInt()
+                } else {
+                    -60
+                }
                 Text(
-                    text = "Input Level (Preview)",
+                    text = if (isMuted) {
+                        "Input Level · $clampedDbfs dBFS (Muted · local monitor)"
+                    } else {
+                        "Input Level · $clampedDbfs dBFS"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.labelSecondary,
                 )
-                // Offline-safe static preview needle centered inside the hysteresis band
+                // Live zero-uplink local microphone monitor level (animates even while muted).
                 VadAudioMeter(
-                    level = ((audioSettings.lowerThreshold + audioSettings.upperThreshold) / 2f) * 0.72f,
+                    level = if (localInputMonitorLevel.isFinite()) localInputMonitorLevel.coerceIn(0f, 1f) else 0f,
                     lowerThreshold = audioSettings.lowerThreshold,
                     upperThreshold = audioSettings.upperThreshold,
                 )

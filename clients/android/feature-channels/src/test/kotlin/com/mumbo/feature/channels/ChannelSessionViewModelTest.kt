@@ -668,12 +668,18 @@ class ChannelSessionViewModelTest {
         override fun streamEvents(
             lastEventId: String?,
             types: List<String>,
+            bearerToken: String?,
         ): Flow<PublicEvent> {
+            lastSseBearerToken = bearerToken
+            sseTokensSeen.add(bearerToken)
             failSseWith?.let { err ->
                 return flow { throw err }
             }
             return sseEvents
         }
+
+        var lastSseBearerToken: String? = null
+        val sseTokensSeen: MutableList<String?> = mutableListOf()
 
         override suspend fun uploadAttachment(
             joinToken: String,
@@ -734,7 +740,7 @@ class ChannelSessionViewModelTest {
                     body = request.body,
                     format = request.format,
                     attachmentIds = request.attachmentIds,
-                    createdAt = "2026-12-25T00:00:00Z",
+                    createdAt = java.time.Instant.ofEpochMilli(System.currentTimeMillis() + 1_000L).toString(),
                 ),
                 deduplicated = false,
             )

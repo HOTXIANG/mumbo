@@ -41,6 +41,11 @@ interface VoiceTransport {
     fun rotateE2EEKey(): Int? = null
     fun setMediaQoSSink(sink: ((MediaQoSSnapshot?) -> Unit)?) {}
     fun setChannelSwitchHandler(handler: ((ChannelSwitchCommand) -> ChannelSwitchAck)?) {}
+    /**
+     * Enables or disables zero-uplink local microphone input monitoring (e.g. while muted
+     * inside Preferences). Implementations must never publish captured PCM to LiveKit SFU.
+     */
+    fun setLocalInputMonitorEnabled(enabled: Boolean) {}
     fun release() {}
 }
 
@@ -87,6 +92,8 @@ class FakeVoiceTransport(
     var startScreenShareCallCount: Int = 0
         private set
     var stopScreenShareCallCount: Int = 0
+        private set
+    var localInputMonitorEnabled: Boolean = false
         private set
     var failNextStartScreenShareWith: Throwable? = null
     private var mediaQoSSink: ((MediaQoSSnapshot?) -> Unit)? = null
@@ -193,8 +200,11 @@ class FakeVoiceTransport(
                 videoQoSByTrackSid = emptyMap(),
                 participants = emptyList(),
                 switchStatus = ChannelSwitchStatus(generation = nextGen),
+                localInputMonitorLevel = 0f,
+                localInputMonitorDbfs = -60f,
             )
         }
+        localInputMonitorEnabled = false
     }
 
     override fun cancelChannelSwitch(generation: Long?) {
@@ -373,4 +383,22 @@ class FakeVoiceTransport(
 
     fun simulateChannelSwitch(command: ChannelSwitchCommand): ChannelSwitchAck? =
         channelSwitchHandler?.invoke(command)
+
+    override fun setLocalInputMonitorEnabled(enabled: Boolean) {
+        localInputMonitorEnabled = enabled
+        if (!enabled) {
+            _state.update { it.copy(localInputMonitorLevel = 0f, localInputMonitorDbfs = -60f) }
+        }
+    }
+
+    fun emitLocalInputMonitorLevel(level: Float, dbfs: Float) {
+        val safeLevel = if (level.isFinite()) level.coerceIn(0f, 1f) else 0f
+        val safeDbfs = if (dbfs.isFinite()) dbfs.coerceIn(-60f, 0f) else -60f
+        _state.update {
+            it.copy(
+                localInputMonitorLevel = safeLevel,
+                localInputMonitorDbfs = safeDbfs,
+            )
+        }
+    }
 }

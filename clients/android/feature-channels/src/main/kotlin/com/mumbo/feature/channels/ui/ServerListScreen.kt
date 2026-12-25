@@ -79,6 +79,7 @@ fun ServerListScreen(
     onMicVolumeChange: (Float) -> Unit = {},
     onStereoInputChange: (Boolean) -> Unit = {},
     onSelectAudioDevice: (String) -> Unit = {},
+    onLocalInputMonitorEnabledChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -265,6 +266,10 @@ fun ServerListScreen(
             onMicVolumeChange = onMicVolumeChange,
             onStereoInputChange = onStereoInputChange,
             onSelectAudioDevice = onSelectAudioDevice,
+            localInputMonitorLevel = state.localInputMonitorLevel,
+            localInputMonitorDbfs = state.localInputMonitorDbfs,
+            isMuted = state.isMuted,
+            onLocalInputMonitorEnabledChange = onLocalInputMonitorEnabledChange,
             onDismiss = { showAudioSettings = false },
         )
     }

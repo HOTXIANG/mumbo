@@ -6,10 +6,13 @@ import com.mumbo.core.network.Channel
 import com.mumbo.core.network.ChannelLiveResponse
 import com.mumbo.core.network.ChannelNode
 import com.mumbo.core.network.CreateWhipIngressResponse
+import com.mumbo.core.network.DirectReadCursor
 import com.mumbo.core.network.FlatChannelRow
 import com.mumbo.core.network.LiveStream
 import com.mumbo.core.network.LiveStreamPreset
+import com.mumbo.core.network.PeerReadReceipt
 import com.mumbo.core.network.PresenceParticipant
+import com.mumbo.core.network.ReadCursorDto
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.ServerInfo
 import com.mumbo.core.network.buildChannelTree
@@ -314,6 +317,8 @@ data class ChannelChatMessage(
     val timestampEpochMs: Long = 0L,
     val deliveryState: MessageDeliveryState = MessageDeliveryState.SENT,
     val deliveryError: String? = null,
+    val seq: Long = 0L,
+    val clientMsgId: String = "",
 )
 
 data class ChannelSessionUiState(
@@ -364,6 +369,15 @@ data class ChannelSessionUiState(
     val ephemeralWhipSession: EphemeralWhipSession? = null,
     val liveVideoTracks: List<LiveVideoTrackInfo> = emptyList(),
     val videoQoSByTrackSid: Map<String, VideoQoSSnapshot> = emptyMap(),
+    // Read receipts & unread counts (#523). DM cursors strictly isolated and wiped on disconnect.
+    val unreadCountsByChannel: Map<String, Int> = emptyMap(),
+    val channelReadCursorsByChannel: Map<String, List<ReadCursorDto>> = emptyMap(),
+    val directUnreadCountsByPeer: Map<String, Int> = emptyMap(),
+    val directSelfCursorsByPeer: Map<String, DirectReadCursor> = emptyMap(),
+    val directPeerReceiptsByPeer: Map<String, PeerReadReceipt> = emptyMap(),
+    // Live local microphone input monitor (zero SFU uplink, stays live while muted).
+    val localInputMonitorLevel: Float = 0f,
+    val localInputMonitorDbfs: Float = -60f,
 ) {
     val participantsByChannel: Map<String, List<VoiceParticipant>>
         get() {
@@ -451,4 +465,21 @@ data class ChannelSessionUiState(
 
     fun userAudioOverride(userId: String): UserAudioOverride =
         userAudioOverrides[userId] ?: UserAudioOverride()
+
+    fun unreadCountForChannel(channelId: String): Int =
+        unreadCountsByChannel[channelId] ?: 0
+
+    fun unreadCountForDirectPeer(peerIdentity: String): Int =
+        directUnreadCountsByPeer[peerIdentity] ?: 0
+
+    fun readCountForChannelMessage(channelId: String, message: ChannelChatMessage): Int {
+        if (!message.isLocal || message.isSystem) return 0
+        val cursors = channelReadCursorsByChannel[channelId].orEmpty()
+        return ReadReceiptPolicy.countOtherChannelReaders(
+            cursors = cursors,
+            localIdentity = activeBookmark?.identity,
+            targetMessageId = message.id,
+            targetSeq = message.seq,
+        )
+    }
 }

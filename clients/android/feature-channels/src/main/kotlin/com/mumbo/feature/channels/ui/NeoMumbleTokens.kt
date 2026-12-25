@@ -47,6 +47,8 @@ data class NeoMumblePalette(
     val normalRowTint: Color,
     val countBadgeBackground: Color,
     val countBadgeContent: Color,
+    val unreadBadgeBackground: Color,
+    val unreadBadgeContent: Color,
     val orangeBadgeBackground: Color,
     val chatBubbleOutgoing: Color,
     val chatBubbleIncoming: Color,
@@ -131,6 +133,7 @@ object NeoMumbleTokens {
     val ChatPendingTileMaxHeight: Dp = 58.dp
     val ChatPendingTileCornerRadius: Dp = 12.dp
     val ChatComposerControlSize: Dp = 34.dp
+    val ChatComposerEmbeddedSendButtonSize: Dp = 28.dp
     val ChatComposerFieldCornerRadius: Dp = 20.dp
     val ChatOppositeBubbleMinSpacer: Dp = 48.dp
 
@@ -212,6 +215,9 @@ object NeoMumbleTokens {
         normalRowTint = Color(0xFF1C1C1E).copy(alpha = 0.92f),
         countBadgeBackground = Color.White.copy(alpha = 0.14f),
         countBadgeContent = Color(0xFFE5E5EA),
+        // WCAG AA contrast: #FFFFFF on #0066CC = 5.57:1 (>= 4.5:1)
+        unreadBadgeBackground = Color(0xFF0066CC),
+        unreadBadgeContent = Color(0xFFFFFFFF),
         orangeBadgeBackground = Color(0xFFFF9F0A).copy(alpha = 0.22f),
         chatBubbleOutgoing = Color(0xFF148AFF),
         chatBubbleIncoming = Color(0xFF2C2C2E),
@@ -275,6 +281,9 @@ object NeoMumbleTokens {
         normalRowTint = Color.White.copy(alpha = 0.95f),
         countBadgeBackground = Color.Black.copy(alpha = 0.09f),
         countBadgeContent = Color(0xFF3C3C43),
+        // WCAG AA contrast: #FFFFFF on #0066CC = 5.57:1 (>= 4.5:1)
+        unreadBadgeBackground = Color(0xFF0066CC),
+        unreadBadgeContent = Color(0xFFFFFFFF),
         orangeBadgeBackground = Color(0xFFFF9500).copy(alpha = 0.18f),
         chatBubbleOutgoing = Color(0xFF148AFF),
         chatBubbleIncoming = Color(0xFFE9E9EB),

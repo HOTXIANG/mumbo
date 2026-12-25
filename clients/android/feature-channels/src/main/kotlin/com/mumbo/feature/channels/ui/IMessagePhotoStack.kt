@@ -17,7 +17,12 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.positionChange
+import com.mumbo.feature.channels.PhotoStackGestureAxis
+import com.mumbo.feature.channels.ReadReceiptPolicy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -101,6 +106,9 @@ fun IMessagePhotoStack(
     isOutgoing: Boolean,
     onOpenGallery: (attachmentIds: List<String>, initialIndex: Int, originBounds: Rect?) -> Unit,
     onDragActiveChange: (Boolean) -> Unit = {},
+    onInteractionLockChange: (Boolean) -> Unit = {},
+    onStackBoundsChanged: (Rect?) -> Unit = {},
+    onPrefetchOriginal: (suspend (attachmentId: String) -> ByteArray?)? = null,
     modifier: Modifier = Modifier,
 ) {
     if (attachmentIds.isEmpty()) return
@@ -110,6 +118,7 @@ fun IMessagePhotoStack(
             attachmentId = attachmentIds.first(),
             metadata = metadataById[attachmentIds.first()],
             loadAttachmentBytes = loadAttachmentBytes,
+            onPrefetchOriginal = onPrefetchOriginal,
             onOpen = { bounds -> onOpenGallery(attachmentIds, 0, bounds) },
             modifier = modifier,
         )
@@ -159,6 +168,8 @@ fun IMessagePhotoStack(
     DisposableEffect(Unit) {
         onDispose {
             onDragActiveChange(false)
+            onInteractionLockChange(false)
+            onStackBoundsChanged(null)
         }
     }
 
@@ -218,7 +229,12 @@ fun IMessagePhotoStack(
                         .size(
                             width = NeoMumbleTokens.IMessageStackCardMaxWidth,
                             height = NeoMumbleTokens.IMessageStackCardMaxHeight,
-                        ),
+                        )
+                        .onGloballyPositioned { coords ->
+                            if (coords.isAttached) {
+                                onStackBoundsChanged(coords.boundsInRoot())
+                            }
+                        },
                 ) {
                     orderedLayers.forEach { (layerDepth, attachmentIndex) ->
                         val id = attachmentIds.getOrNull(attachmentIndex) ?: return@forEach
@@ -308,57 +324,81 @@ fun IMessagePhotoStack(
                                         if (isFront) {
                                             Modifier
                                                 .pointerInput(attachmentIds.size, safeIndex, reducedMotion) {
-                                                    detectHorizontalDragGestures(
-                                                        onDragStart = {
-                                                            onDragActiveChange(true)
-                                                        },
-                                                        onDragCancel = {
-                                                            onDragActiveChange(false)
-                                                            coroutineScope.launch {
-                                                                dragOffsetX.animateTo(
-                                                                    0f,
-                                                                    if (reducedMotion) {
-                                                                        tween(100)
-                                                                    } else {
-                                                                        spring(
-                                                                            dampingRatio = 0.82f,
-                                                                            stiffness = Spring.StiffnessMedium,
-                                                                        )
-                                                                    },
-                                                                )
+                                                    val touchSlop = viewConfiguration.touchSlop
+                                                    awaitEachGesture {
+                                                        awaitFirstDown(
+                                                            requireUnconsumed = false,
+                                                            pass = PointerEventPass.Initial,
+                                                        )
+                                                        onInteractionLockChange(true)
+                                                        var lockAxis = PhotoStackGestureAxis.UNDECIDED
+                                                        var totalDx = 0f
+                                                        var totalDy = 0f
+                                                        var dragging = false
+                                                        try {
+                                                            while (true) {
+                                                                val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                                                val change = event.changes.firstOrNull() ?: break
+                                                                if (!change.pressed) break
+                                                                val delta = change.positionChange()
+                                                                totalDx += delta.x
+                                                                totalDy += delta.y
+
+                                                                if (lockAxis == PhotoStackGestureAxis.UNDECIDED) {
+                                                                    lockAxis = ReadReceiptPolicy.resolvePhotoStackGestureLock(
+                                                                        totalDx = totalDx,
+                                                                        totalDy = totalDy,
+                                                                        touchSlopPx = touchSlop,
+                                                                    )
+                                                                    if (lockAxis == PhotoStackGestureAxis.HORIZONTAL) {
+                                                                        dragging = true
+                                                                        onDragActiveChange(true)
+                                                                        onPrefetchOriginal?.let { prefetch ->
+                                                                            coroutineScope.launch { prefetch(id) }
+                                                                        }
+                                                                    } else if (lockAxis == PhotoStackGestureAxis.VERTICAL) {
+                                                                        // Yield vertical drag cleanly to LazyColumn scroll.
+                                                                        break
+                                                                    }
+                                                                }
+
+                                                                if (lockAxis == PhotoStackGestureAxis.HORIZONTAL) {
+                                                                    change.consume()
+                                                                    val next = (dragOffsetX.value + delta.x).coerceIn(-220f, 220f)
+                                                                    coroutineScope.launch {
+                                                                        dragOffsetX.snapTo(next)
+                                                                    }
+                                                                }
                                                             }
-                                                        },
-                                                        onDragEnd = {
-                                                            onDragActiveChange(false)
-                                                            val dx = dragOffsetX.value
-                                                            if (abs(dx) >= swipeThresholdPx) {
-                                                                if (dx < 0f) cycleBy(1) else cycleBy(-1)
+                                                        } finally {
+                                                            onInteractionLockChange(false)
+                                                            if (dragging) {
+                                                                onDragActiveChange(false)
+                                                                val dx = dragOffsetX.value
+                                                                if (abs(dx) >= swipeThresholdPx) {
+                                                                    if (dx < 0f) cycleBy(1) else cycleBy(-1)
+                                                                }
+                                                                coroutineScope.launch {
+                                                                    dragOffsetX.animateTo(
+                                                                        0f,
+                                                                        if (reducedMotion) {
+                                                                            tween(100)
+                                                                        } else {
+                                                                            spring(
+                                                                                dampingRatio = 0.82f,
+                                                                                stiffness = Spring.StiffnessMedium,
+                                                                            )
+                                                                        },
+                                                                    )
+                                                                }
                                                             }
-                                                            coroutineScope.launch {
-                                                                dragOffsetX.animateTo(
-                                                                    0f,
-                                                                    if (reducedMotion) {
-                                                                        tween(100)
-                                                                    } else {
-                                                                        spring(
-                                                                            dampingRatio = 0.82f,
-                                                                            stiffness = Spring.StiffnessMedium,
-                                                                        )
-                                                                    },
-                                                                )
-                                                            }
-                                                        },
-                                                        onHorizontalDrag = { change, dragAmount ->
-                                                            change.consume()
-                                                            coroutineScope.launch {
-                                                                dragOffsetX.snapTo(
-                                                                    (dragOffsetX.value + dragAmount).coerceIn(-220f, 220f),
-                                                                )
-                                                            }
-                                                        },
-                                                    )
+                                                        }
+                                                    }
                                                 }
                                                 .clickable {
+                                                    onPrefetchOriginal?.let { prefetch ->
+                                                        coroutineScope.launch { prefetch(id) }
+                                                    }
                                                     onOpenGallery(attachmentIds, safeIndex, frontCardBounds)
                                                 }
                                         } else {
@@ -532,11 +572,13 @@ private fun SingleFramelessPhotoCard(
     attachmentId: String,
     metadata: AttachmentResponse?,
     loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)?,
+    onPrefetchOriginal: (suspend (attachmentId: String) -> ByteArray?)? = null,
     onOpen: (originBounds: Rect?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
     val shape = RoundedCornerShape(NeoMumbleTokens.ChatImageCornerRadius)
+    val coroutineScope = rememberCoroutineScope()
     var decodedSize by remember(attachmentId) { mutableStateOf<Pair<Float, Float>?>(null) }
     var cardBounds by remember(attachmentId) { mutableStateOf<Rect?>(null) }
 
@@ -584,7 +626,12 @@ private fun SingleFramelessPhotoCard(
                 color = palette.imessageSingleImageBorder,
                 shape = shape,
             )
-            .clickable { onOpen(cardBounds) }
+            .clickable {
+                onPrefetchOriginal?.let { prefetch ->
+                    coroutineScope.launch { prefetch(attachmentId) }
+                }
+                onOpen(cardBounds)
+            }
             .semantics { contentDescription = "Image attachment, tap to open fullscreen viewer" },
     ) {
         AttachmentThumbnailImage(

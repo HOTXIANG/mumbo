@@ -1,9 +1,16 @@
 package com.mumbo.core.voice
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.view.View
+import androidx.core.content.ContextCompat
 import com.mumbo.core.mcp.ClientMcpBridge
 import com.mumbo.core.mcp.MediaConnectionQuality
 import com.mumbo.core.mcp.MediaICEState
@@ -52,6 +59,116 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
+import kotlin.math.log10
+import kotlin.math.sqrt
+
+/**
+ * Decoupled zero-uplink local microphone input level monitor interface.
+ * Strictly isolated from LiveKit SFU publishing so Preferences can animate live
+ * microphone levels while muted.
+ */
+interface LocalMicMonitor {
+    fun start(onLevel: (level: Float, dbfs: Float) -> Unit)
+    fun stop()
+}
+
+/**
+ * Computes normalized meter level (`0f..1f`) and dBFS (`-60f..0f`) from 16-bit PCM samples.
+ * Pure Kotlin helper safe for offline JVM unit tests.
+ */
+fun computeMicRmsLevelAndDbfs(pcm: ShortArray, count: Int): Pair<Float, Float> {
+    if (pcm.isEmpty() || count <= 0) return 0f to -60f
+    val safeCount = count.coerceAtMost(pcm.size)
+    var sumSquares = 0.0
+    for (i in 0 until safeCount) {
+        val sample = pcm[i].toDouble() / 32768.0
+        sumSquares += sample * sample
+    }
+    val rms = sqrt(sumSquares / safeCount.toDouble())
+    val dbfs = if (rms <= 1e-6) {
+        -60f
+    } else {
+        (20.0 * log10(rms)).toFloat().coerceIn(-60f, 0f)
+    }
+    val normalized = ((dbfs + 60f) / 60f).coerceIn(0f, 1f)
+    return normalized to dbfs
+}
+
+private class AudioRecordLocalMicMonitor(
+    private val context: Context,
+) : LocalMicMonitor {
+    private val monitorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var monitorJob: Job? = null
+
+    @SuppressLint("MissingPermission")
+    override fun start(onLevel: (level: Float, dbfs: Float) -> Unit) {
+        if (monitorJob?.isActive == true) return
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            onLevel(0f, -60f)
+            return
+        }
+        monitorJob = monitorScope.launch {
+            val sampleRate = 16_000
+            val channelConfig = AudioFormat.CHANNEL_IN_MONO
+            val encoding = AudioFormat.ENCODING_PCM_16BIT
+            val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, encoding)
+            if (minBuf <= 0) {
+                onLevel(0f, -60f)
+                return@launch
+            }
+            val bufferSize = maxOf(minBuf, 2048)
+            var recorder: AudioRecord? = null
+            try {
+                val created = AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    sampleRate,
+                    channelConfig,
+                    encoding,
+                    bufferSize,
+                )
+                if (created.state != AudioRecord.STATE_INITIALIZED) {
+                    runCatching { created.release() }
+                    onLevel(0f, -60f)
+                    return@launch
+                }
+                recorder = created
+                created.startRecording()
+                val pcm = ShortArray(1024)
+                while (isActive) {
+                    val read = created.read(pcm, 0, pcm.size)
+                    if (read > 0) {
+                        val (level, dbfs) = computeMicRmsLevelAndDbfs(pcm, read)
+                        onLevel(level, dbfs)
+                    } else if (read < 0) {
+                        break
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: SecurityException) {
+                onLevel(0f, -60f)
+            } catch (_: Throwable) {
+                onLevel(0f, -60f)
+            } finally {
+                recorder?.let {
+                    runCatching { it.stop() }
+                    runCatching { it.release() }
+                }
+                onLevel(0f, -60f)
+            }
+        }
+    }
+
+    override fun stop() {
+        monitorJob?.cancel()
+        monitorJob = null
+    }
+}
+
 /**
  * [VoiceTransport] implementation backed by the LiveKit Android SDK (`io.livekit:livekit-android`).
  *
@@ -66,7 +183,13 @@ class LiveKitVoiceTransport(
     private var channelSwitchHandler: ((ChannelSwitchCommand) -> ChannelSwitchAck)? = null,
     private val channelSwitchValidator: ChannelSwitchValidator = ChannelSwitchValidator(),
     private val voiceProcessingPipeline: HybridVoiceProcessingPipeline? = null,
+    private val localMicMonitor: LocalMicMonitor? = null,
 ) : VoiceTransport {
+
+    @Volatile
+    private var activeLocalMicMonitor: LocalMicMonitor? = null
+    @Volatile
+    private var isLocalMicMonitorRequested: Boolean = false
 
     @Volatile
     private var overrideAudioProcessorOptions: AudioProcessorOptions? = null
@@ -324,6 +447,7 @@ class LiveKitVoiceTransport(
     override suspend fun disconnect() {
         switchGeneration += 1L
         val nextGen = switchGeneration
+        stopLocalInputMonitorInternal()
         teardownRoom(keepAudioHandler = false)
         activeChannelId = ""
         activeRoomName = ""
@@ -339,6 +463,8 @@ class LiveKitVoiceTransport(
                 videoQoSByTrackSid = emptyMap(),
                 participants = emptyList(),
                 switchStatus = ChannelSwitchStatus(generation = nextGen),
+                localInputMonitorLevel = 0f,
+                localInputMonitorDbfs = -60f,
             )
         }
     }
@@ -559,8 +685,37 @@ class LiveKitVoiceTransport(
     fun voicePipelineTelemetry(): RedactedVoiceTelemetry? =
         voiceProcessingPipeline?.redactedTelemetry()
 
+    override fun setLocalInputMonitorEnabled(enabled: Boolean) {
+        isLocalMicMonitorRequested = enabled
+        if (enabled) {
+            val monitor = activeLocalMicMonitor
+                ?: (localMicMonitor ?: AudioRecordLocalMicMonitor(appContext)).also {
+                    activeLocalMicMonitor = it
+                }
+            monitor.start { level, dbfs ->
+                val safeLevel = if (level.isFinite()) level.coerceIn(0f, 1f) else 0f
+                val safeDbfs = if (dbfs.isFinite()) dbfs.coerceIn(-60f, 0f) else -60f
+                _state.update {
+                    it.copy(
+                        localInputMonitorLevel = safeLevel,
+                        localInputMonitorDbfs = safeDbfs,
+                    )
+                }
+            }
+        } else {
+            stopLocalInputMonitorInternal()
+        }
+    }
+
+    private fun stopLocalInputMonitorInternal() {
+        isLocalMicMonitorRequested = false
+        activeLocalMicMonitor?.stop()
+        _state.update { it.copy(localInputMonitorLevel = 0f, localInputMonitorDbfs = -60f) }
+    }
+
     override fun release() {
         switchGeneration += 1L
+        stopLocalInputMonitorInternal()
         teardownRoom(keepAudioHandler = false)
         scope.cancel()
     }
@@ -993,6 +1148,7 @@ class LiveKitVoiceTransport(
                 activeChannelId = ""
                 activeRoomName = ""
                 VoiceForegroundService.screenShareGuard.reset()
+                stopLocalInputMonitorInternal()
                 requestedVideoTrackSids.clear()
                 streamAudioOverrides.clear()
                 videoStatsPrevBySid.clear()
@@ -1008,6 +1164,8 @@ class LiveKitVoiceTransport(
                         videoQoSByTrackSid = emptyMap(),
                         participants = emptyList(),
                         switchStatus = ChannelSwitchStatus(generation = switchGeneration),
+                        localInputMonitorLevel = 0f,
+                        localInputMonitorDbfs = -60f,
                     )
                 }
             }
